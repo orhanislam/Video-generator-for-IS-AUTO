@@ -1,0 +1,395 @@
+import fs from "fs/promises";
+import path from "path";
+import crypto from "crypto";
+import type {
+  AutopilotConfig,
+  CarListing,
+  PublishedCarRecord,
+  RenderedVideoJob,
+  ScanDiagnostics,
+  StudioSettings,
+} from "../shared/types.js";
+import { getNextSofiaSlotInfo, getSofiaTime, normalizeScheduleSlots } from "./sofia-time.js";
+
+export const DATA_DIR = path.resolve(process.cwd(), "data");
+export const PHOTO_CACHE_DIR = path.join(DATA_DIR, "cache", "photos");
+export const RENDERS_DIR = path.join(DATA_DIR, "renders");
+
+const SETTINGS_FILE = path.join(DATA_DIR, "settings.json");
+const AUTOPILOT_FILE = path.join(DATA_DIR, "autopilot.json");
+const INVENTORY_FILE = path.join(DATA_DIR, "inventory.json");
+const DIAGNOSTICS_FILE = path.join(DATA_DIR, "scan-diagnostics.json");
+const JOBS_FILE = path.join(DATA_DIR, "jobs.json");
+const LEDGER_FILE = path.join(DATA_DIR, "published-ledger.json");
+
+export const MASKED_SECRET = "••••••••••••••••";
+
+export function isMaskedSecret(val?: string | null): boolean {
+  if (!val) return false;
+  return val.includes("••••") || val === MASKED_SECRET;
+}
+
+export const DEFAULT_SETTINGS: StudioSettings = {
+  dealerUrl: "https://isautovarna.mobile.bg",
+  mobileBgProxyUrl: process.env.MOBILE_BG_PROXY_URL || "",
+  maxScanCars: 18,
+  strictOutdoorOnly: true,
+  ttsEngine: "google_free",
+  googleCloudTtsApiKey: process.env.GOOGLE_CLOUD_TTS_API_KEY || "",
+  googleCloudVoiceName: "bg-BG-Standard-A",
+  geminiApiKey: process.env.GEMINI_API_KEY || "",
+  geminiVoiceName: "Charon",
+  defaultAspectRatio: "9:16",
+  defaultFramingMode: "cinema_stage",
+  branding: {
+    dealerTitle: "IS AUTO ВАРНА",
+    dealerSubtitle: "ВНОС • ПРОДАЖБА • ЛИЗИНГ • БАРТЕР",
+    cityAndAddress: "гр. Варна, Бизнес Парк Варна, сграда B6",
+    phone: "0899 266 666",
+    showPriceBadge: true,
+    showSpecsBar: true,
+    showZoneIndicator: true,
+    showSubtitles: true,
+    accentColor: "#e62e3d",
+  },
+};
+
+export const DEFAULT_AUTOPILOT: AutopilotConfig = {
+  enabled: false,
+  timezone: "Europe/Sofia",
+  scheduleTimes: ["11:30", "16:30", "19:30"],
+  videosPerSlot: 1,
+  autoScanBeforeRun: true,
+  aspectRatio: "9:16",
+  framingMode: "cinema_stage",
+  ttsEngine: "google_free",
+  uploadPostEnabled: true,
+  uploadPostApiKey: process.env.UPLOAD_POST_API_KEY || "",
+  uploadPostUser: process.env.UPLOAD_POST_USER || "isautovarna",
+  uploadPostPlatforms: ["tiktok", "instagram", "youtube"],
+  postMode: "DIRECT_POST",
+  antiSpamCooldownMinutes: 60,
+  completedScheduleSlots: [],
+  lastRunStatus: "idle",
+  lastRunMessage: "Готов за автоматично генериране и публикуване по график (Europe/Sofia).",
+  totalAutopilotVideos: 0,
+  historyLog: [],
+};
+
+export async function ensureDataDirs(): Promise<void> {
+  await fs.mkdir(DATA_DIR, { recursive: true });
+  await fs.mkdir(PHOTO_CACHE_DIR, { recursive: true });
+  await fs.mkdir(RENDERS_DIR, { recursive: true });
+}
+
+const writeLocks = new Map<string, Promise<void>>();
+
+async function writeJsonAtomic(filePath: string, data: unknown): Promise<void> {
+  const prev = writeLocks.get(filePath) || Promise.resolve();
+  const next = prev
+    .catch(() => {})
+    .then(async () => {
+      await ensureDataDirs();
+      const json = JSON.stringify(data, null, 2);
+      const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+      const bakPath = `${filePath}.bak`;
+      await fs.writeFile(tmpPath, json, "utf-8");
+      try {
+        await fs.copyFile(filePath, bakPath);
+      } catch {
+        // First write may not have existing file
+      }
+      await fs.rename(tmpPath, filePath);
+    });
+  writeLocks.set(filePath, next);
+  await next;
+}
+
+async function readJsonSafe<T>(filePath: string, fallback: T): Promise<T> {
+  try {
+    const raw = await fs.readFile(filePath, "utf-8");
+    return JSON.parse(raw) as T;
+  } catch {
+    try {
+      const bak = await fs.readFile(`${filePath}.bak`, "utf-8");
+      return JSON.parse(bak) as T;
+    } catch {
+      return fallback;
+    }
+  }
+}
+
+export async function readSettings(): Promise<StudioSettings> {
+  const raw = await readJsonSafe<Partial<StudioSettings>>(SETTINGS_FILE, {});
+  return {
+    ...DEFAULT_SETTINGS,
+    ...raw,
+    branding: {
+      ...DEFAULT_SETTINGS.branding,
+      ...(raw.branding || {}),
+    },
+  };
+}
+
+export async function saveSettings(patch: Partial<StudioSettings>): Promise<StudioSettings> {
+  const current = await readSettings();
+  const next: StudioSettings = {
+    ...current,
+    ...patch,
+    googleCloudTtsApiKey: isMaskedSecret(patch.googleCloudTtsApiKey)
+      ? current.googleCloudTtsApiKey
+      : patch.googleCloudTtsApiKey !== undefined
+        ? patch.googleCloudTtsApiKey.trim()
+        : current.googleCloudTtsApiKey,
+    geminiApiKey: isMaskedSecret(patch.geminiApiKey)
+      ? current.geminiApiKey
+      : patch.geminiApiKey !== undefined
+        ? patch.geminiApiKey.trim()
+        : current.geminiApiKey,
+    branding: {
+      ...current.branding,
+      ...(patch.branding || {}),
+    },
+  };
+  await writeJsonAtomic(SETTINGS_FILE, next);
+  return next;
+}
+
+export function toClientSafeSettings(s: StudioSettings): StudioSettings {
+  const hasCloud = Boolean(s.googleCloudTtsApiKey && s.googleCloudTtsApiKey.trim().length > 0);
+  const hasGemini = Boolean(s.geminiApiKey && s.geminiApiKey.trim().length > 0);
+  return {
+    ...s,
+    googleCloudTtsApiKey: hasCloud ? MASKED_SECRET : "",
+    hasGoogleCloudTtsApiKey: hasCloud,
+    geminiApiKey: hasGemini ? MASKED_SECRET : "",
+    hasGeminiApiKey: hasGemini,
+  };
+}
+
+export async function readAutopilotConfig(): Promise<AutopilotConfig> {
+  const raw = await readJsonSafe<Partial<AutopilotConfig>>(AUTOPILOT_FILE, {});
+  const scheduleTimes = normalizeScheduleSlots(raw.scheduleTimes || DEFAULT_AUTOPILOT.scheduleTimes);
+  const sofia = getSofiaTime();
+  const nextSlot = getNextSofiaSlotInfo(scheduleTimes);
+
+  return {
+    ...DEFAULT_AUTOPILOT,
+    ...raw,
+    timezone: "Europe/Sofia",
+    scheduleTimes: scheduleTimes.length > 0 ? scheduleTimes : DEFAULT_AUTOPILOT.scheduleTimes,
+    uploadPostPlatforms:
+      Array.isArray(raw.uploadPostPlatforms) && raw.uploadPostPlatforms.length > 0
+        ? raw.uploadPostPlatforms
+        : DEFAULT_AUTOPILOT.uploadPostPlatforms,
+    completedScheduleSlots: Array.isArray(raw.completedScheduleSlots)
+      ? raw.completedScheduleSlots.slice(-80)
+      : [],
+    historyLog: Array.isArray(raw.historyLog) ? raw.historyLog.slice(0, 50) : [],
+    serverSofiaTime: sofia.timeHms,
+    serverSofiaDate: sofia.fullBulgarianText,
+    nextScheduledSlotText: nextSlot?.formattedText || "Няма зададен слот",
+  };
+}
+
+export async function saveAutopilotConfig(patch: Partial<AutopilotConfig>): Promise<AutopilotConfig> {
+  const current = await readAutopilotConfig();
+  const nextSlots =
+    patch.scheduleTimes !== undefined
+      ? normalizeScheduleSlots(patch.scheduleTimes)
+      : current.scheduleTimes;
+
+  const next: AutopilotConfig = {
+    ...current,
+    ...patch,
+    timezone: "Europe/Sofia",
+    scheduleTimes: nextSlots,
+    uploadPostApiKey: isMaskedSecret(patch.uploadPostApiKey)
+      ? current.uploadPostApiKey
+      : patch.uploadPostApiKey !== undefined
+        ? patch.uploadPostApiKey.trim().replace(/^Apikey\s+/i, "")
+        : current.uploadPostApiKey,
+    completedScheduleSlots: Array.isArray(patch.completedScheduleSlots)
+      ? Array.from(new Set(patch.completedScheduleSlots)).slice(-80)
+      : current.completedScheduleSlots,
+    historyLog: Array.isArray(patch.historyLog)
+      ? patch.historyLog.slice(0, 50)
+      : current.historyLog,
+  };
+  await writeJsonAtomic(AUTOPILOT_FILE, next);
+  return readAutopilotConfig();
+}
+
+export function toClientSafeAutopilotConfig(cfg: AutopilotConfig): AutopilotConfig {
+  const hasKey = Boolean(cfg.uploadPostApiKey && cfg.uploadPostApiKey.trim().length > 0);
+  return {
+    ...cfg,
+    uploadPostApiKey: hasKey ? MASKED_SECRET : "",
+    hasUploadPostApiKey: hasKey,
+  };
+}
+
+export async function readInventory(): Promise<CarListing[]> {
+  const cars = await readJsonSafe<CarListing[]>(INVENTORY_FILE, []);
+  const ledger = await readPublishedLedger();
+  return cars.map((c) => ({
+    ...c,
+    publishedInfo: findPublishedRecordForCar(c, ledger),
+  }));
+}
+
+export async function saveInventory(cars: CarListing[]): Promise<void> {
+  await writeJsonAtomic(INVENTORY_FILE, cars);
+}
+
+export async function updateCarInInventory(
+  carId: string,
+  updater: (car: CarListing) => CarListing,
+): Promise<CarListing | null> {
+  const cars = await readJsonSafe<CarListing[]>(INVENTORY_FILE, []);
+  const idx = cars.findIndex((c) => c.id === carId);
+  if (idx === -1) return null;
+  cars[idx] = updater(cars[idx]);
+  await writeJsonAtomic(INVENTORY_FILE, cars);
+  const ledger = await readPublishedLedger();
+  return {
+    ...cars[idx],
+    publishedInfo: findPublishedRecordForCar(cars[idx], ledger),
+  };
+}
+
+export async function readScanDiagnostics(): Promise<ScanDiagnostics | null> {
+  return readJsonSafe<ScanDiagnostics | null>(DIAGNOSTICS_FILE, null);
+}
+
+export async function saveScanDiagnostics(diag: ScanDiagnostics): Promise<void> {
+  await writeJsonAtomic(DIAGNOSTICS_FILE, diag);
+}
+
+export async function readJobs(): Promise<RenderedVideoJob[]> {
+  return readJsonSafe<RenderedVideoJob[]>(JOBS_FILE, []);
+}
+
+export async function saveJob(job: RenderedVideoJob): Promise<void> {
+  const jobs = await readJobs();
+  const idx = jobs.findIndex((j) => j.id === job.id);
+  if (idx >= 0) {
+    jobs[idx] = job;
+  } else {
+    jobs.unshift(job);
+  }
+  await writeJsonAtomic(JOBS_FILE, jobs.slice(0, 100));
+}
+
+export async function updateJob(
+  jobId: string,
+  updater: (job: RenderedVideoJob) => void,
+): Promise<RenderedVideoJob | null> {
+  const jobs = await readJobs();
+  const idx = jobs.findIndex((j) => j.id === jobId);
+  if (idx === -1) return null;
+  updater(jobs[idx]);
+  await writeJsonAtomic(JOBS_FILE, jobs);
+  return jobs[idx];
+}
+
+export async function readPublishedLedger(): Promise<PublishedCarRecord[]> {
+  return readJsonSafe<PublishedCarRecord[]>(LEDGER_FILE, []);
+}
+
+export function buildCanonicalCarSignature(params: {
+  make?: string;
+  model?: string;
+  title: string;
+  year?: number;
+  powerHp?: number;
+  mileageKm?: number;
+  priceEur?: number;
+}): string {
+  const normTitle = String(params.title || "")
+    .toLowerCase()
+    .replace(/[^a-zа-я0-9]+/gi, " ")
+    .trim()
+    .split(/\s+/)
+    .slice(0, 4)
+    .join("_");
+  const raw = [
+    (params.make || "").toLowerCase().trim(),
+    (params.model || "").toLowerCase().trim(),
+    normTitle,
+    params.year || 0,
+    params.powerHp || 0,
+    Math.round((params.mileageKm || 0) / 1000),
+  ].join("|");
+  return "sig_" + crypto.createHash("sha256").update(raw).digest("hex").slice(0, 16);
+}
+
+export function findPublishedRecordForCar(
+  car: Pick<CarListing, "id" | "externalId" | "carSignature" | "sourceUrl">,
+  ledger: PublishedCarRecord[],
+): PublishedCarRecord | null {
+  const normUrl = (u: string) => u.replace(/^https?:\/\/(www\.)?/, "").split("?")[0].toLowerCase();
+  const targetUrl = normUrl(car.sourceUrl || "");
+
+  for (const rec of ledger) {
+    if (rec.carId === car.id) return rec;
+    if (car.externalId && rec.externalId && rec.externalId === car.externalId) return rec;
+    if (car.carSignature && rec.carSignature && rec.carSignature === car.carSignature) return rec;
+    if (targetUrl && rec.sourceUrl && normUrl(rec.sourceUrl) === targetUrl) return rec;
+  }
+  return null;
+}
+
+export async function checkDuplicateUploadGuard(params: {
+  carId: string;
+  externalId?: string;
+  carSignature?: string;
+  sourceUrl?: string;
+  videoSha256?: string;
+}): Promise<{ blocked: boolean; record?: PublishedCarRecord; reason?: string }> {
+  const ledger = await readPublishedLedger();
+  const matchByCar = findPublishedRecordForCar(
+    {
+      id: params.carId,
+      externalId: params.externalId || "",
+      carSignature: params.carSignature || "",
+      sourceUrl: params.sourceUrl || "",
+    },
+    ledger,
+  );
+  if (matchByCar) {
+    return {
+      blocked: true,
+      record: matchByCar,
+      reason: `Колата „${matchByCar.carTitle}“ вече е публикувана на ${matchByCar.publishedAtSofia} (Request ID: ${matchByCar.requestId}). Повторното качване е блокирано.`,
+    };
+  }
+  if (params.videoSha256) {
+    const matchByHash = ledger.find((r) => r.videoSha256 && r.videoSha256 === params.videoSha256);
+    if (matchByHash) {
+      return {
+        blocked: true,
+        record: matchByHash,
+        reason: `Идентичен видео файл (SHA-256) вече е публикуван за „${matchByHash.carTitle}“ на ${matchByHash.publishedAtSofia}.`,
+      };
+    }
+  }
+  return { blocked: false };
+}
+
+export async function recordPublishedCarInLedger(record: PublishedCarRecord): Promise<void> {
+  const ledger = await readPublishedLedger();
+  ledger.unshift(record);
+  await writeJsonAtomic(LEDGER_FILE, ledger.slice(0, 500));
+}
+
+export async function removeLedgerRecord(carId: string): Promise<void> {
+  const ledger = await readPublishedLedger();
+  const filtered = ledger.filter((r) => r.carId !== carId);
+  await writeJsonAtomic(LEDGER_FILE, filtered);
+}
+
+export async function computeFileSha256(filePath: string): Promise<string> {
+  const buf = await fs.readFile(filePath);
+  return crypto.createHash("sha256").update(buf).digest("hex");
+}

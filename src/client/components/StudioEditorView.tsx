@@ -1,0 +1,926 @@
+import React, { useEffect, useRef, useState } from "react";
+import {
+  ArrowLeftRight,
+  ChevronDown,
+  ChevronUp,
+  Download,
+  Eye,
+  EyeOff,
+  Film,
+  Image as ImageIcon,
+  Plus,
+  Send,
+  Sparkles,
+  Trash2,
+  Volume2,
+} from "lucide-react";
+import type {
+  BrandingConfig,
+  PhotoZone,
+  RenderedVideoJob,
+  ScriptSegment,
+  StudioSettings,
+  TtsEngineType,
+  VideoAspectRatio,
+  VideoFramingMode,
+} from "../../shared/types";
+import {
+  assignSynchronizedPhotosToSegments,
+  buildDeterministicBulgarianScript,
+  detectZoneFromBulgarianText,
+  type ScriptStylePreset,
+} from "../../shared/script-sync";
+import { studioApi, type ClientCarListing, type ClientCarPhoto } from "../api";
+
+interface StudioEditorViewProps {
+  car: ClientCarListing | null;
+  allCars: ClientCarListing[];
+  settings: StudioSettings;
+  latestJobForCar: RenderedVideoJob | null;
+  onSelectCar: (car: ClientCarListing) => void;
+  onCarUpdated: (car: ClientCarListing) => void;
+  onJobCompleted: (job: RenderedVideoJob) => void;
+  onSettingsSaved: (settings: StudioSettings) => void;
+  onPublishJob: (jobId: string) => Promise<void>;
+}
+
+export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
+  car,
+  allCars,
+  settings,
+  latestJobForCar,
+  onSelectCar,
+  onCarUpdated,
+  onJobCompleted,
+  onSettingsSaved,
+  onPublishJob,
+}) => {
+  const [segments, setSegments] = useState<ScriptSegment[]>(() =>
+    car ? buildDeterministicBulgarianScript(car, "dynamic_reel") : [],
+  );
+  const [thumbAtlas, setThumbAtlas] = useState<Record<string, string>>({});
+  const [thumbsReadyCarId, setThumbsReadyCarId] = useState<string | null>(null);
+  const [autoDetectZones, setAutoDetectZones] = useState(true);
+  const [showFullDetails, setShowFullDetails] = useState(false);
+  const [aspectRatio, setAspectRatio] = useState<VideoAspectRatio>(settings.defaultAspectRatio);
+  const [framingMode, setFramingMode] = useState<VideoFramingMode>(settings.defaultFramingMode);
+  const [ttsEngine, setTtsEngine] = useState<TtsEngineType>(settings.ttsEngine);
+  const [branding, setBranding] = useState<BrandingConfig>(settings.branding);
+
+  const [apiKeyDraft, setApiKeyDraft] = useState("");
+  const [loadingScript, setLoadingScript] = useState(false);
+  const [previewingAudioId, setPreviewingAudioId] = useState<string | null>(null);
+  const [audioPreviewUrl, setAudioPreviewUrl] = useState<string | null>(null);
+  const [audioEngineLabel, setAudioEngineLabel] = useState<string>("");
+
+  const [rendering, setRendering] = useState(false);
+  const [renderStatusMsg, setRenderStatusMsg] = useState("");
+  const [activeJob, setActiveJob] = useState<RenderedVideoJob | null>(latestJobForCar);
+  const [publishing, setPublishing] = useState(false);
+  const [feedback, setFeedback] = useState<{ type: "info" | "success" | "error"; text: string } | null>(
+    null,
+  );
+
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+
+  useEffect(() => {
+    setActiveJob(latestJobForCar);
+  }, [latestJobForCar]);
+
+  useEffect(() => {
+    if (!car) return;
+    setFeedback(null);
+    // 1. Instant 0ms client-side Bulgarian script & photo sync
+    setSegments(buildDeterministicBulgarianScript(car, "dynamic_reel"));
+
+    // 2. Load all thumbnails in 1 single batch request (eliminates burst image requests)
+    let cancelled = false;
+    setThumbsReadyCarId(null);
+    studioApi
+      .getCarThumbnails(car.id)
+      .then((res) => {
+        if (!cancelled) {
+          setThumbAtlas(res.thumbnails || {});
+          setThumbsReadyCarId(car.id);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setThumbsReadyCarId(car.id);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [car?.id]);
+
+  if (!car) {
+    return (
+      <div className="panel" style={{ padding: "48px 24px", textAlign: "center" }}>
+        <h2 style={{ marginTop: 0 }}>Изберете автомобил за Видео Студиото</h2>
+        <p style={{ color: "var(--text-secondary)" }}>
+          Изберете кола от секция „Автопарк & Сканер“, за да класифицирате снимките и да генерирате
+          синхронизирана видео реклама.
+        </p>
+      </div>
+    );
+  }
+
+  const thumbsReady = thumbsReadyCarId === car.id;
+  const getThumbSrc = (p: ClientCarPhoto) =>
+    thumbAtlas[p.id] || (thumbsReady ? p.localPreviewUrl || p.url : "");
+  const exteriorPhotos = car.photos.filter((p) => p.zone === "exterior");
+  const interiorPhotos = car.photos.filter((p) => p.zone === "interior");
+  const photoById = new Map<string, ClientCarPhoto>(car.photos.map((p) => [p.id, p]));
+
+  const handlePhotoZoneSwap = async (photo: ClientCarPhoto) => {
+    const nextZone: PhotoZone = photo.zone === "exterior" ? "interior" : "exterior";
+    const optimisticCar: ClientCarListing = {
+      ...car,
+      photos: car.photos.map((p) => (p.id === photo.id ? { ...p, zone: nextZone } : p)),
+    };
+    onCarUpdated(optimisticCar);
+    setSegments((prev) => assignSynchronizedPhotosToSegments(optimisticCar, prev));
+    try {
+      const res = await studioApi.updatePhoto(car.id, photo.id, { zone: nextZone });
+      onCarUpdated(res.car);
+      setSegments((prev) => assignSynchronizedPhotosToSegments(res.car, prev));
+    } catch {}
+  };
+
+  const handlePhotoExcludeToggle = async (photo: ClientCarPhoto) => {
+    const nextExcluded = !photo.excluded;
+    const optimisticCar: ClientCarListing = {
+      ...car,
+      photos: car.photos.map((p) => (p.id === photo.id ? { ...p, excluded: nextExcluded } : p)),
+    };
+    onCarUpdated(optimisticCar);
+    setSegments((prev) => assignSynchronizedPhotosToSegments(optimisticCar, prev));
+    try {
+      const res = await studioApi.updatePhoto(car.id, photo.id, { excluded: nextExcluded });
+      onCarUpdated(res.car);
+      setSegments((prev) => assignSynchronizedPhotosToSegments(res.car, prev));
+    } catch {}
+  };
+
+  const handleRegenerateScript = async (preset: ScriptStylePreset) => {
+    // Immediate 0ms deterministic regeneration
+    setSegments(buildDeterministicBulgarianScript(car, preset));
+    // Optional Gemini LLM polish if API key is configured
+    if (settings.hasGeminiApiKey) {
+      setLoadingScript(true);
+      try {
+        const res = await studioApi.generateScript(car.id, preset);
+        setSegments(res.segments);
+      } catch {
+        // Keep deterministic script
+      } finally {
+        setLoadingScript(false);
+      }
+    }
+  };
+
+  const handleSegmentTextChange = (segId: string, newText: string) => {
+    const updated = segments.map((s) => {
+      if (s.id !== segId) return s;
+      const nextZone = autoDetectZones ? detectZoneFromBulgarianText(newText, s.zone) : s.zone;
+      return { ...s, text: newText, zone: nextZone };
+    });
+    setSegments(assignSynchronizedPhotosToSegments(car, updated));
+  };
+
+  const handleSegmentZoneFlip = (segId: string) => {
+    const updated: ScriptSegment[] = segments.map((s) =>
+      s.id === segId
+        ? {
+            ...s,
+            zone: s.zone === "exterior" ? "interior" : "exterior",
+            label:
+              s.zone === "exterior"
+                ? "Интериор и екстри вътре"
+                : "Външна част и визия",
+          }
+        : s,
+    );
+    setSegments(assignSynchronizedPhotosToSegments(car, updated));
+  };
+
+  const handleAddSegment = (zone: PhotoZone) => {
+    const next: ScriptSegment[] = [
+      ...segments,
+      {
+        id: `seg_custom_${Date.now()}`,
+        order: segments.length,
+        label: zone === "interior" ? "Допълнителен интериорен акцент" : "Допълнителен външен акцент",
+        zone,
+        text:
+          zone === "interior"
+            ? "Вътре в салона се отличават удобните седалки, мултимедията и безупречната поддръжка."
+            : "Отвън автомобилът привлича погледа с оригинални джанти и динамичен профил.",
+        assignedPhotoIds: [],
+      },
+    ];
+    setSegments(assignSynchronizedPhotosToSegments(car, next));
+  };
+
+  const handleRemoveSegment = (segId: string) => {
+    if (segments.length <= 1) return;
+    const next = segments.filter((s) => s.id !== segId);
+    setSegments(assignSynchronizedPhotosToSegments(car, next));
+  };
+
+  const handlePreviewVoice = async (text: string, idKey: string) => {
+    setPreviewingAudioId(idKey);
+    setFeedback(null);
+    try {
+      const res = await studioApi.previewTts({ text, engine: ttsEngine });
+      setAudioPreviewUrl(res.audioDataUrl);
+      setAudioEngineLabel(`${res.engineLabel} (${res.durationSec.toFixed(1)} сек.)`);
+      setTimeout(() => {
+        audioRef.current?.play().catch(() => {});
+      }, 60);
+    } catch (err: any) {
+      setFeedback({ type: "error", text: err.message });
+    } finally {
+      setPreviewingAudioId(null);
+    }
+  };
+
+  const handleSaveInlineApiKey = async () => {
+    if (!apiKeyDraft.trim()) return;
+    try {
+      const patch =
+        ttsEngine === "gemini_studio"
+          ? { geminiApiKey: apiKeyDraft.trim(), ttsEngine }
+          : { googleCloudTtsApiKey: apiKeyDraft.trim(), ttsEngine };
+      const res = await studioApi.saveSettings(patch);
+      onSettingsSaved(res.settings);
+      setApiKeyDraft("");
+      setFeedback({ type: "success", text: "API ключът за TTS е запазен успешно!" });
+    } catch (err: any) {
+      setFeedback({ type: "error", text: err.message });
+    }
+  };
+
+  const handleRenderVideo = async () => {
+    setRendering(true);
+    setFeedback(null);
+    setRenderStatusMsg("Синтезиране на българско озвучаване и рендиране на 1080p HD видео...");
+
+    // Poll job progress every 1.4s while rendering
+    const poll = window.setInterval(async () => {
+      try {
+        const res = await studioApi.getJobs();
+        const running = res.jobs.find(
+          (j) => j.carId === car.id && (j.status === "synthesizing_tts" || j.status === "rendering_video"),
+        );
+        if (running) {
+          setRenderStatusMsg(`${running.stageMessage} (${running.progress}%)`);
+        }
+      } catch {}
+    }, 1400);
+
+    try {
+      const res = await studioApi.renderVideo({
+        carId: car.id,
+        segments,
+        aspectRatio,
+        framingMode,
+        ttsEngine,
+        branding,
+      });
+      setActiveJob(res.job);
+      setSegments(res.job.segments);
+      onJobCompleted(res.job);
+      setFeedback({
+        type: "success",
+        text: `Готово! Рендирано ${res.job.aspectRatio} HD видео (${res.job.durationSec.toFixed(1)} сек.) със 100% синхронизация Външни ↔ Вътрешни снимки.`,
+      });
+    } catch (err: any) {
+      setFeedback({ type: "error", text: err.message });
+    } finally {
+      window.clearInterval(poll);
+      setRendering(false);
+      setRenderStatusMsg("");
+    }
+  };
+
+  const handlePublishActiveJob = async () => {
+    if (!activeJob) return;
+    setPublishing(true);
+    setFeedback(null);
+    try {
+      await onPublishJob(activeJob.id);
+      setFeedback({
+        type: "success",
+        text: "Видеото и корицата са качени успешно чрез Upload-Post API и записани в защитния регистър!",
+      });
+    } catch (err: any) {
+      setFeedback({ type: "error", text: err.message });
+    } finally {
+      setPublishing(false);
+    }
+  };
+
+  return (
+    <div className="studio-workspace">
+      <div className="studio-left-col">
+        {feedback && <div className={`alert-banner ${feedback.type}`}>{feedback.text}</div>}
+
+        {/* 1. Selected Car Selector & Extracted Real Data */}
+        <div className="panel">
+          <div className="panel-header">
+            <div>
+              <h2>1. Избран автомобил от IS AUTO Варна</h2>
+              <p>Реални технически данни, екстри и пълно описание от обявата</p>
+            </div>
+            <select
+              id="studio-car-switcher"
+              className="form-select"
+              style={{ maxWidth: 340 }}
+              value={car.id}
+              onChange={(e) => {
+                const found = allCars.find((c) => c.id === e.target.value);
+                if (found) onSelectCar(found);
+              }}
+            >
+              {allCars.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.isOutdoorDaylight ? "☀ " : "🏢 "}
+                  {c.title.slice(0, 48)} — {c.priceText}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="panel-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", gap: 12, alignItems: "center" }}>
+              <div>
+                <h3 style={{ margin: "0 0 6px", fontSize: 18 }}>{car.title}</h3>
+                <div className="specs-row">
+                  <span className="spec-chip" style={{ background: "var(--brand-crimson)", color: "#fff", fontWeight: 700 }}>
+                    {car.priceText}
+                  </span>
+                  {car.specs.year > 0 && <span className="spec-chip">{car.specs.year} г.</span>}
+                  {car.specs.powerHp > 0 && <span className="spec-chip">{car.specs.powerHp} к.с.</span>}
+                  {car.specs.displacementCc > 0 && (
+                    <span className="spec-chip">{car.specs.displacementCc} куб.см</span>
+                  )}
+                  {car.specs.fuel && <span className="spec-chip">{car.specs.fuel}</span>}
+                  {car.specs.transmission && <span className="spec-chip">{car.specs.transmission}</span>}
+                  {car.specs.mileageKm > 0 && (
+                    <span className="spec-chip">
+                      {car.specs.mileageKm.toLocaleString("bg-BG").replace(/,/g, " ")} км
+                    </span>
+                  )}
+                  {car.specs.color && <span className="spec-chip">Цвят: {car.specs.color}</span>}
+                </div>
+              </div>
+
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => setShowFullDetails((v) => !v)}
+              >
+                {showFullDetails ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
+                {showFullDetails ? "Скрий описание и екстри" : "Пълно описание и екстри"}
+              </button>
+            </div>
+
+            {showFullDetails && (
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "1fr 1fr",
+                  gap: 14,
+                  paddingTop: 10,
+                  borderTop: "1px solid var(--border-subtle)",
+                }}
+              >
+                <div>
+                  <strong style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+                    Външни екстри ({car.exteriorExtras.length}) & Вътрешни екстри ({car.interiorExtras.length}):
+                  </strong>
+                  <div className="specs-row" style={{ marginTop: 8 }}>
+                    {car.exteriorExtras.slice(0, 8).map((ex, i) => (
+                      <span key={`e_${i}`} className="spec-chip" style={{ borderLeft: "2px solid var(--brand-crimson)" }}>
+                        {ex}
+                      </span>
+                    ))}
+                    {car.interiorExtras.slice(0, 10).map((ix, i) => (
+                      <span key={`i_${i}`} className="spec-chip" style={{ borderLeft: "2px solid var(--status-sky)" }}>
+                        {ix}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+                <div>
+                  <strong style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+                    Текстово описание от обявата:
+                  </strong>
+                  <pre
+                    style={{
+                      margin: "8px 0 0",
+                      maxHeight: 150,
+                      overflowY: "auto",
+                      whiteSpace: "pre-wrap",
+                      fontSize: 12,
+                      color: "var(--text-secondary)",
+                      background: "var(--bg-input)",
+                      padding: 10,
+                      borderRadius: 8,
+                    }}
+                  >
+                    {car.description}
+                  </pre>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* 2. Classified Exterior vs Interior Photo Trays */}
+        <div className="panel">
+          <div className="panel-header">
+            <div>
+              <h2>2. Класификация на снимки: Външни (Екстериор) ↔ Вътрешни (Интериор)</h2>
+              <p>
+                Автоматично разпознати снимки. Натиснете стрелката върху снимка за ръчно прехвърляне
+                между Външни и Вътрешни.
+              </p>
+            </div>
+          </div>
+          <div className="panel-body">
+            <div className="photo-zones-grid">
+              {/* Exterior Tray */}
+              <div className="zone-tray">
+                <div className="zone-tray-header">
+                  <span className="zone-pill exterior">
+                    ВЪНШНИ • ЕКСТЕРИОР ({exteriorPhotos.filter((p) => !p.excluded).length})
+                  </span>
+                  <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                    Показват се при говор за визия и двигател
+                  </span>
+                </div>
+                <div className="thumbs-grid">
+                  {exteriorPhotos.map((p) => {
+                    const src = getThumbSrc(p);
+                    return (
+                      <div
+                        key={p.id}
+                        className={`photo-thumb-card ${p.excluded ? "excluded" : ""}`}
+                        title={p.zoneReason}
+                      >
+                        {src && <img src={src} alt="Екстериор" />}
+                        <div className="photo-thumb-overlay">
+                          <button
+                            type="button"
+                            className="thumb-mini-btn"
+                            onClick={() => handlePhotoZoneSwap(p)}
+                            title="Премести във Вътрешни (Интериор)"
+                          >
+                            <ArrowLeftRight size={11} /> Интериор
+                          </button>
+                          <button
+                            type="button"
+                            className="thumb-mini-btn"
+                            onClick={() => handlePhotoExcludeToggle(p)}
+                            title={p.excluded ? "Включи снимката" : "Изключи снимката"}
+                          >
+                            {p.excluded ? <EyeOff size={11} /> : <Eye size={11} />}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Interior Tray */}
+              <div className="zone-tray">
+                <div className="zone-tray-header">
+                  <span className="zone-pill interior">
+                    ВЪТРЕШНИ • ИНТЕРИОР ({interiorPhotos.filter((p) => !p.excluded).length})
+                  </span>
+                  <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                    Показват се при говор за салон и екстри вътре
+                  </span>
+                </div>
+                <div className="thumbs-grid">
+                  {interiorPhotos.map((p) => {
+                    const src = getThumbSrc(p);
+                    return (
+                      <div
+                        key={p.id}
+                        className={`photo-thumb-card ${p.excluded ? "excluded" : ""}`}
+                        title={p.zoneReason}
+                      >
+                        {src && <img src={src} alt="Интериор" />}
+                        <div className="photo-thumb-overlay">
+                          <button
+                            type="button"
+                            className="thumb-mini-btn"
+                            onClick={() => handlePhotoZoneSwap(p)}
+                            title="Премести във Външни (Екстериор)"
+                          >
+                            <ArrowLeftRight size={11} /> Екстериор
+                          </button>
+                          <button
+                            type="button"
+                            className="thumb-mini-btn"
+                            onClick={() => handlePhotoExcludeToggle(p)}
+                            title={p.excluded ? "Включи снимката" : "Изключи снимката"}
+                          >
+                            {p.excluded ? <EyeOff size={11} /> : <Eye size={11} />}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* 3. Synchronized Bulgarian Script & Voice-to-Photo Timeline */}
+        <div className="panel">
+          <div className="panel-header" style={{ flexWrap: "wrap" }}>
+            <div>
+              <h2>3. Рекламен сценарий и синхронизация Глас ↔ Снимки</h2>
+              <p>
+                При говор за външната част се показват само външните снимки; при говор за интериора —
+                само вътрешните (и обратното).
+              </p>
+            </div>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={loadingScript}
+                onClick={() => handleRegenerateScript("dynamic_reel")}
+              >
+                <Sparkles size={14} /> TikTok Hook
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={loadingScript}
+                onClick={() => handleRegenerateScript("luxury_review")}
+              >
+                Премиум Ревю
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={loadingScript}
+                onClick={() => handleRegenerateScript("leasing_offer")}
+              >
+                Лизинг Оферта
+              </button>
+            </div>
+          </div>
+
+          <div className="panel-body" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
+              <label className="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={autoDetectZones}
+                  onChange={(e) => setAutoDetectZones(e.target.checked)}
+                />
+                <span>
+                  Автоматично разпознаване на Екстериор ↔ Интериор според думите в текста при писане
+                </span>
+              </label>
+
+              <div style={{ display: "flex", gap: 8 }}>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => handleAddSegment("exterior")}
+                >
+                  <Plus size={14} /> + Външна сцена
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => handleAddSegment("interior")}
+                >
+                  <Plus size={14} /> + Вътрешна сцена
+                </button>
+              </div>
+            </div>
+
+            {audioPreviewUrl && (
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 12,
+                  padding: "8px 12px",
+                  borderRadius: 10,
+                  background: "var(--bg-elevated)",
+                }}
+              >
+                <span style={{ fontSize: 12.5, fontWeight: 700 }}>{audioEngineLabel}</span>
+                <audio ref={audioRef} src={audioPreviewUrl} controls style={{ height: 32, flex: 1 }} />
+              </div>
+            )}
+
+            <div className="segments-list">
+              {segments.map((seg, idx) => (
+                <div key={seg.id} className="segment-card">
+                  <div className="segment-card-top">
+                    <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                      <button
+                        type="button"
+                        className={`zone-pill ${seg.zone}`}
+                        style={{ cursor: "pointer" }}
+                        onClick={() => handleSegmentZoneFlip(seg.id)}
+                        title="Натиснете за превключване Екстериор ↔ Интериор"
+                      >
+                        <ArrowLeftRight size={12} />
+                        {seg.zone === "exterior"
+                          ? "ЕКСТЕРИОР (Само външни снимки)"
+                          : "ИНТЕРИОР (Само вътрешни снимки)"}
+                      </button>
+                      <strong style={{ fontSize: 13.5 }}>
+                        Сцена {idx + 1}: {seg.label}
+                      </strong>
+                    </div>
+
+                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      {seg.startSec !== undefined && seg.endSec !== undefined && (
+                        <span className="timecode-tag">
+                          {seg.startSec.toFixed(2)}s – {seg.endSec.toFixed(2)}s
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        disabled={previewingAudioId === seg.id}
+                        onClick={() => handlePreviewVoice(seg.text, seg.id)}
+                      >
+                        <Volume2 size={14} />
+                        {previewingAudioId === seg.id ? "Синтез..." : "Чуй"}
+                      </button>
+                      {segments.length > 1 && (
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => handleRemoveSegment(seg.id)}
+                          title="Премахни сцена"
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <textarea
+                    className="segment-textarea"
+                    value={seg.text}
+                    onChange={(e) => handleSegmentTextChange(seg.id, e.target.value)}
+                  />
+
+                  <div className="segment-filmstrip">
+                    <span style={{ fontSize: 11.5, color: "var(--text-muted)", marginRight: 4, whiteSpace: "nowrap" }}>
+                      Кадри по време на гласа:
+                    </span>
+                    {seg.assignedPhotoIds.map((pid) => {
+                      const ph = photoById.get(pid);
+                      if (!ph) return null;
+                      const src = getThumbSrc(ph);
+                      if (!src) return null;
+                      return (
+                        <img
+                          key={pid}
+                          src={src}
+                          alt={seg.zone}
+                          title={`${ph.zone === "exterior" ? "Външна" : "Вътрешна"} снимка`}
+                        />
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Right Sticky Video Monitor & Format / TTS / Branding Controls */}
+      <aside className="studio-right-monitor">
+        <div className="panel">
+          <div className="panel-header">
+            <div>
+              <h2>Видео Формат, Български TTS & Монитор</h2>
+              <p>Автокъща IS AUTO Варна — 1080p HD</p>
+            </div>
+          </div>
+
+          <div className="panel-body" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <div className={`video-monitor-box ${aspectRatio === "9:16" ? "vertical" : "horizontal"}`}>
+              {activeJob && activeJob.status === "completed" && activeJob.videoUrl ? (
+                <video
+                  key={activeJob.videoUrl}
+                  src={activeJob.videoUrl}
+                  poster={activeJob.coverUrl}
+                  controls
+                  playsInline
+                />
+              ) : (
+                <div style={{ padding: 24, textAlign: "center", color: "var(--text-muted)" }}>
+                  <Film size={36} style={{ marginBottom: 8, opacity: 0.65 }} />
+                  <div style={{ fontWeight: 700, color: "var(--text-secondary)", marginBottom: 4 }}>
+                    {rendering
+                      ? renderStatusMsg || "Рендиране на видео..."
+                      : `Готов за рендиране (${aspectRatio === "9:16" ? "1080×1920" : "1920×1080"})`}
+                  </div>
+                  <div style={{ fontSize: 12 }}>
+                    Плавни Ken Burns движения, субтитри и IS AUTO Варна брандинг
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {activeJob && activeJob.status === "completed" && activeJob.videoUrl && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                <div style={{ display: "flex", gap: 8 }}>
+                  <a
+                    href={activeJob.videoUrl}
+                    download={`${car.id}.mp4`}
+                    className="btn btn-secondary btn-sm"
+                    style={{ flex: 1 }}
+                  >
+                    <Download size={14} /> Изтегли MP4
+                  </a>
+                  {activeJob.coverUrl && (
+                    <a
+                      href={activeJob.coverUrl}
+                      download={`${car.id}_cover.jpg`}
+                      className="btn btn-secondary btn-sm"
+                      style={{ flex: 1 }}
+                    >
+                      <ImageIcon size={14} /> Корица JPG
+                    </a>
+                  )}
+                </div>
+
+                <button
+                  id="btn-publish-active-video"
+                  type="button"
+                  className="btn btn-emerald"
+                  disabled={publishing || Boolean(activeJob.uploadPostPublished)}
+                  onClick={handlePublishActiveJob}
+                >
+                  <Send size={15} />
+                  {activeJob.uploadPostPublished
+                    ? `Качено (ID: ${activeJob.uploadPostRequestId})`
+                    : publishing
+                      ? "Качване към Upload-Post..."
+                      : "Качи сега (Upload-Post API)"}
+                </button>
+              </div>
+            )}
+
+            <div className="form-group">
+              <label className="form-label" htmlFor="select-aspect-ratio">
+                Видео формат и резолюция
+              </label>
+              <select
+                id="select-aspect-ratio"
+                className="form-select"
+                value={aspectRatio}
+                onChange={(e) => setAspectRatio(e.target.value as VideoAspectRatio)}
+              >
+                <option value="9:16">9:16 Вертикално (1080×1920 TikTok / Reels / Shorts)</option>
+                <option value="16:9">16:9 Хоризонтално (1920×1080 YouTube / Уеб)</option>
+              </select>
+            </div>
+
+            {aspectRatio === "9:16" && (
+              <div className="form-group">
+                <label className="form-label" htmlFor="select-framing-mode">
+                  Кадриране на автомобила (9:16)
+                </label>
+                <select
+                  id="select-framing-mode"
+                  className="form-select"
+                  value={framingMode}
+                  onChange={(e) => setFramingMode(e.target.value as VideoFramingMode)}
+                >
+                  <option value="cinema_stage">
+                    Cinema Stage (Цял автомобил 100% видим + замъглен фон)
+                  </option>
+                  <option value="full_bleed_pan">
+                    Full-Screen Pan (Пълен екран с панорамно движение)
+                  </option>
+                </select>
+              </div>
+            )}
+
+            <div className="form-group">
+              <label className="form-label" htmlFor="select-tts-engine">
+                Българско озвучаване (Google TTS)
+              </label>
+              <select
+                id="select-tts-engine"
+                className="form-select"
+                value={ttsEngine}
+                onChange={(e) => setTtsEngine(e.target.value as TtsEngineType)}
+              >
+                <option value="google_free">
+                  Вграден безплатен Google TTS (Български — Веднага без ключ)
+                </option>
+                <option value="gemini_studio">
+                  Google Gemini Studio TTS (API ключ — Студиен глас Charon)
+                </option>
+                <option value="google_cloud">
+                  Google Cloud Text-to-Speech API (API ключ — bg-BG)
+                </option>
+              </select>
+            </div>
+
+            {((ttsEngine === "gemini_studio" && !settings.hasGeminiApiKey) ||
+              (ttsEngine === "google_cloud" && !settings.hasGoogleCloudTtsApiKey)) && (
+              <div
+                style={{
+                  padding: 10,
+                  borderRadius: 8,
+                  background: "var(--bg-input)",
+                  border: "1px solid var(--border-strong)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 8,
+                }}
+              >
+                <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                  Въведете {ttsEngine === "gemini_studio" ? "Gemini Studio" : "Google Cloud TTS"} API
+                  ключ (при липса ще се ползва вграденият безплатен Google TTS):
+                </span>
+                <div style={{ display: "flex", gap: 6 }}>
+                  <input
+                    type="password"
+                    className="form-input"
+                    placeholder="AIzaSy..."
+                    value={apiKeyDraft}
+                    onChange={(e) => setApiKeyDraft(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={handleSaveInlineApiKey}
+                  >
+                    Запази
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
+              <label className="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={branding.showSubtitles}
+                  onChange={(e) => setBranding({ ...branding, showSubtitles: e.target.checked })}
+                />
+                <span>Динамични български субтитри (караоке акцент)</span>
+              </label>
+              <label className="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={branding.showPriceBadge}
+                  onChange={(e) => setBranding({ ...branding, showPriceBadge: e.target.checked })}
+                />
+                <span>Показвай цена и лизинг бадж</span>
+              </label>
+              <label className="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={branding.showZoneIndicator}
+                  onChange={(e) =>
+                    setBranding({ ...branding, showZoneIndicator: e.target.checked })
+                  }
+                />
+                <span>Индикатор ЕКСТЕРИОР / ИНТЕРИОР горе вдясно</span>
+              </label>
+            </div>
+
+            <button
+              id="btn-render-video"
+              type="button"
+              className="btn btn-primary"
+              style={{ padding: "12px 18px", fontSize: 14.5 }}
+              disabled={rendering || segments.length === 0}
+              onClick={handleRenderVideo}
+            >
+              <Film size={17} />
+              {rendering ? "Рендиране в ход..." : "Рендирай 1080p HD Видео + Корица"}
+            </button>
+          </div>
+        </div>
+      </aside>
+    </div>
+  );
+};

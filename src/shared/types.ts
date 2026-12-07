@@ -1,0 +1,241 @@
+export type PhotoZone = "exterior" | "interior";
+
+export type OutdoorEnvironment = "outdoor_daylight" | "indoor_showroom" | "unknown";
+
+export interface ClassifiedPhoto {
+  id: string;
+  url: string;
+  localCachePath?: string;
+  index: number;
+  zone: PhotoZone;
+  zoneConfidence: number; // 0..1
+  zoneReason: string;
+  environment: OutdoorEnvironment;
+  outdoorScore: number; // 0..1 (higher = outdoor daylight)
+  environmentReason: string;
+  width?: number;
+  height?: number;
+  excluded?: boolean;
+  manualOverride?: boolean;
+}
+
+export interface CarTechnicalSpecs {
+  make: string;
+  model: string;
+  year: number;
+  fuel: string;
+  powerHp: number;
+  displacementCc: number;
+  transmission: string;
+  bodyType: string;
+  mileageKm: number;
+  color: string;
+  euroStandard: string;
+  city: string;
+}
+
+export interface CarListing {
+  id: string; // deterministic canonical ID (e.g. mobilebg_11793115798774775 or isauto_1006)
+  externalId: string; // raw ad number
+  source: "mobile_bg" | "isauto_official_sync" | "manual_import";
+  sourceUrl: string;
+  mobileBgUrl?: string;
+  title: string;
+  priceText: string;
+  priceEur: number;
+  priceBgn?: number;
+  vatNote?: string;
+  specs: CarTechnicalSpecs;
+  extras: string[];
+  exteriorExtras: string[];
+  interiorExtras: string[];
+  description: string;
+  dealerName: string;
+  dealerCity: string;
+  dealerAddress: string;
+  dealerPhone: string;
+  photos: ClassifiedPhoto[];
+  isOutdoorDaylight: boolean;
+  outdoorConfidence: number; // 0..1
+  outdoorSummary: string;
+  carSignature: string; // strict anti-duplicate physical car fingerprint
+  scannedAt: number;
+  publishedInfo?: PublishedCarRecord | null;
+}
+
+export interface ScriptSegment {
+  id: string;
+  order: number;
+  label: string;
+  zone: PhotoZone; // "exterior" -> ONLY exterior photos; "interior" -> ONLY interior photos
+  zoneAutoDetected?: boolean;
+  text: string;
+  assignedPhotoIds: string[];
+  durationSec?: number;
+  startSec?: number;
+  endSec?: number;
+}
+
+export interface WordTiming {
+  word: string;
+  start: number;
+  end: number;
+  zone: PhotoZone;
+  segmentId: string;
+}
+
+export type TtsEngineType = "google_free" | "google_cloud" | "gemini_studio";
+
+export type VideoAspectRatio = "9:16" | "16:9";
+
+export type VideoFramingMode = "cinema_stage" | "full_bleed_pan";
+
+export interface BrandingConfig {
+  dealerTitle: string;
+  dealerSubtitle: string;
+  cityAndAddress: string;
+  phone: string;
+  showPriceBadge: boolean;
+  showSpecsBar: boolean;
+  showZoneIndicator: boolean;
+  showSubtitles: boolean;
+  accentColor: string;
+}
+
+export interface RenderRequest {
+  carId: string;
+  segments: ScriptSegment[];
+  aspectRatio: VideoAspectRatio;
+  framingMode: VideoFramingMode;
+  ttsEngine: TtsEngineType;
+  voiceName?: string;
+  branding: BrandingConfig;
+  isAutopilot?: boolean;
+  scheduleSlotKey?: string;
+}
+
+export interface RenderedVideoJob {
+  id: string;
+  carId: string;
+  carTitle: string;
+  carPriceText: string;
+  carSignature: string;
+  sourceUrl: string;
+  aspectRatio: VideoAspectRatio;
+  framingMode: VideoFramingMode;
+  ttsEngineUsed: string;
+  status: "queued" | "synthesizing_tts" | "rendering_video" | "completed" | "failed";
+  progress: number; // 0..100
+  stageMessage: string;
+  segments: ScriptSegment[];
+  wordTimings: WordTiming[];
+  durationSec: number;
+  videoUrl?: string;
+  coverUrl?: string;
+  audioUrl?: string;
+  videoFilePath?: string;
+  coverFilePath?: string;
+  videoSha256?: string;
+  caption: string;
+  createdAt: number;
+  completedAt?: number;
+  isAutopilot: boolean;
+  scheduleSlotKey?: string;
+  error?: string;
+  uploadPostPublished?: boolean;
+  uploadPostRequestId?: string;
+  uploadPostPlatforms?: UploadPlatform[];
+  uploadPostPublishedAt?: number;
+  uploadPostError?: string;
+}
+
+export type UploadPlatform = "tiktok" | "instagram" | "youtube";
+export type UploadPostMode = "DIRECT_POST" | "SELF_ONLY" | "MEDIA_UPLOAD";
+
+export interface PublishedCarRecord {
+  carId: string;
+  externalId: string;
+  carSignature: string;
+  carTitle: string;
+  sourceUrl: string;
+  jobId: string;
+  videoSha256: string;
+  platforms: UploadPlatform[];
+  postMode: UploadPostMode;
+  requestId: string;
+  publishedAt: number;
+  publishedAtSofia: string;
+  scheduleSlotKey?: string;
+}
+
+export interface AutopilotHistoryEntry {
+  id: string;
+  timestamp: number;
+  sofiaTime: string;
+  slotKey?: string;
+  carId?: string;
+  carTitle?: string;
+  jobId?: string;
+  action: "scan" | "render" | "publish" | "skip_duplicate" | "error";
+  status: "success" | "warning" | "error";
+  message: string;
+  requestId?: string;
+}
+
+export interface StudioSettings {
+  dealerUrl: string;
+  mobileBgProxyUrl: string;
+  maxScanCars: number;
+  strictOutdoorOnly: boolean;
+  ttsEngine: TtsEngineType;
+  googleCloudTtsApiKey: string;
+  hasGoogleCloudTtsApiKey?: boolean;
+  googleCloudVoiceName: string;
+  geminiApiKey: string;
+  hasGeminiApiKey?: boolean;
+  geminiVoiceName: string;
+  defaultAspectRatio: VideoAspectRatio;
+  defaultFramingMode: VideoFramingMode;
+  branding: BrandingConfig;
+}
+
+export interface AutopilotConfig {
+  enabled: boolean;
+  timezone: "Europe/Sofia";
+  scheduleTimes: string[]; // e.g. ["11:30", "16:30", "19:30"]
+  videosPerSlot: number;
+  autoScanBeforeRun: boolean;
+  aspectRatio: VideoAspectRatio;
+  framingMode: VideoFramingMode;
+  ttsEngine: TtsEngineType;
+  uploadPostEnabled: boolean;
+  uploadPostApiKey: string;
+  hasUploadPostApiKey?: boolean;
+  uploadPostUser: string;
+  uploadPostPlatforms: UploadPlatform[];
+  postMode: UploadPostMode;
+  antiSpamCooldownMinutes: number;
+  completedScheduleSlots: string[];
+  lastRunAt?: number;
+  lastPublishAt?: number;
+  lastRunStatus: "idle" | "running" | "completed" | "failed";
+  lastRunMessage: string;
+  totalAutopilotVideos: number;
+  historyLog: AutopilotHistoryEntry[];
+  serverSofiaTime?: string;
+  serverSofiaDate?: string;
+  nextScheduledSlotText?: string;
+}
+
+export interface ScanDiagnostics {
+  startedAt: number;
+  finishedAt: number;
+  primaryTarget: string;
+  mobileBgDirectStatus: "ok" | "geo_blocked_403" | "network_error" | "not_tried";
+  mobileBgStatusDetail: string;
+  activeSourceUsed: "mobile_bg" | "isauto_official_sync" | "manual_import";
+  totalCandidatesFound: number;
+  totalAnalyzed: number;
+  outdoorSelectedCount: number;
+  indoorRejectedCount: number;
+}
