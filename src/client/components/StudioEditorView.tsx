@@ -886,11 +886,13 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                 <div style={{ display: "flex", gap: 8 }}>
                   <a
                     href={activeJob.videoUrl}
-                    download={`${car.id}.mp4`}
+                    download={`${car.id}.${activeJob.videoMimeType?.includes("webm") ? "webm" : "mp4"}`}
                     className="btn btn-secondary btn-sm"
                     style={{ flex: 1 }}
                   >
-                    <Download size={14} /> Изтегли MP4
+                    <Download size={14} /> Изтегли{" "}
+                    {activeJob.videoMimeType?.includes("webm") ? "WEBM" : "MP4"} (
+                    {activeJob.durationSec.toFixed(1)}s)
                   </a>
                   {activeJob.coverUrl && (
                     <a

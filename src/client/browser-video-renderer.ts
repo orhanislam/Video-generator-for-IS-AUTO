@@ -12,14 +12,19 @@ import type {
   WordTiming,
 } from "../shared/types";
 import {
-  alignAcousticPcmToSpokenTokens,
-  buildDisplayToSpokenMapForSegments,
   groupWordsIntoSubtitlePhrases,
-  projectSpokenTimingsToDisplaySegments,
   selectActiveSubtitlePhraseAndWord,
   type PrebundledTtsEntry,
   type SubtitlePhraseGroup,
 } from "../shared/acoustic-subtitle-aligner";
+import {
+  Muxer as Mp4Muxer,
+  ArrayBufferTarget as Mp4ArrayBufferTarget,
+} from "mp4-muxer";
+import {
+  Muxer as WebmMuxer,
+  ArrayBufferTarget as WebmArrayBufferTarget,
+} from "webm-muxer";
 import { calculateCarLeasingQuote } from "../shared/leasing-calculator";
 import {
   assignSynchronizedPhotosToSegments,
@@ -835,40 +840,352 @@ function renderBrowserCoverFrame(params: {
 }
 
 import {
-  synthesizeBrowserBulgarianAudio,
-  synthesizeUnifiedGeminiStudioBrowserAudio,
+  resampleAudioBufferMono,
+  synthesizeSampleLockedBrowserTimeline,
 } from "./browser-tts";
 
-async function resampleAudioBufferMono(
-  buf: AudioBuffer,
-  targetRate: number,
-): Promise<Float32Array> {
-  if (buf.sampleRate === targetRate || typeof OfflineAudioContext === "undefined") {
-    return buf.getChannelData(0);
+async function encodeBrowserVideoWithWebCodecs(params: {
+  canvas: HTMLCanvasElement;
+  ctx: CanvasRenderingContext2D;
+  W: number;
+  H: number;
+  fps: number;
+  totalFrames: number;
+  masterBuffer: AudioBuffer;
+  shots: BrowserShot[];
+  phrases: SubtitlePhraseGroup[];
+  car: ClientCarListing;
+  branding: RenderRequest["branding"];
+  aspectRatio: RenderRequest["aspectRatio"];
+  framingMode: RenderRequest["framingMode"];
+  onProgress?: (pct: number, stage: string) => void;
+}): Promise<Blob | null> {
+  if (
+    typeof VideoEncoder === "undefined" ||
+    typeof AudioEncoder === "undefined" ||
+    typeof VideoFrame === "undefined" ||
+    typeof AudioData === "undefined"
+  ) {
+    return null;
   }
-  const targetLen = Math.max(1, Math.ceil(buf.duration * targetRate));
-  const offCtx = new OfflineAudioContext(1, targetLen, targetRate);
-  const src = offCtx.createBufferSource();
-  src.buffer = buf;
-  src.connect(offCtx.destination);
-  src.start(0);
-  const rendered = await offCtx.startRendering();
-  return rendered.getChannelData(0);
-}
 
-function appendSilenceTailToAudioBuffer(
-  audioCtx: AudioContext,
-  buf: AudioBuffer,
-  tailSec = 0.75,
-): AudioBuffer {
-  const rate = buf.sampleRate || audioCtx.sampleRate || 24000;
-  const tailSamples = Math.max(1, Math.round(tailSec * rate));
-  const channels = Math.max(1, buf.numberOfChannels);
-  const out = audioCtx.createBuffer(channels, buf.length + tailSamples, rate);
-  for (let ch = 0; ch < channels; ch++) {
-    out.getChannelData(ch).set(buf.getChannelData(ch), 0);
+  const {
+    canvas,
+    ctx,
+    W,
+    H,
+    fps,
+    totalFrames,
+    masterBuffer,
+    shots,
+    phrases,
+    car,
+    branding,
+    aspectRatio,
+    framingMode,
+    onProgress,
+  } = params;
+  const exactDurationSec = totalFrames / fps;
+
+  const runEncoderPipeline = async (opts: {
+    container: "mp4" | "webm";
+    mimeType: string;
+    videoConfig: VideoEncoderConfig;
+    audioConfig: AudioEncoderConfig;
+    audioSampleRate: number;
+    muxerVideoCodec: "avc" | "V_VP9" | "V_VP8";
+    muxerAudioCodec: "aac" | "A_OPUS";
+  }): Promise<Blob | null> => {
+    const rawPcm =
+      masterBuffer.sampleRate === opts.audioSampleRate
+        ? masterBuffer.getChannelData(0)
+        : await resampleAudioBufferMono(masterBuffer, opts.audioSampleRate);
+
+    const exactAudioSamples = Math.max(1, Math.round(exactDurationSec * opts.audioSampleRate));
+    const exactAudioPcm = new Float32Array(exactAudioSamples);
+    exactAudioPcm.set(rawPcm.subarray(0, Math.min(rawPcm.length, exactAudioSamples)), 0);
+
+    let addVideoChunk: (chunk: EncodedVideoChunk, meta?: EncodedVideoChunkMetadata) => void;
+    let addAudioChunk: (chunk: EncodedAudioChunk, meta?: EncodedAudioChunkMetadata) => void;
+    let finalizeAndGetBuffer: () => ArrayBuffer;
+
+    if (opts.container === "mp4") {
+      const target = new Mp4ArrayBufferTarget();
+      const muxer = new Mp4Muxer({
+        target,
+        video: {
+          codec: "avc",
+          width: W,
+          height: H,
+          frameRate: fps,
+        },
+        audio: {
+          codec: "aac",
+          numberOfChannels: 1,
+          sampleRate: opts.audioSampleRate,
+        },
+        fastStart: "in-memory",
+        firstTimestampBehavior: "strict",
+      });
+      addVideoChunk = (chunk, meta) => muxer.addVideoChunk(chunk, meta);
+      addAudioChunk = (chunk, meta) => muxer.addAudioChunk(chunk, meta);
+      finalizeAndGetBuffer = () => {
+        muxer.finalize();
+        return target.buffer;
+      };
+    } else {
+      const target = new WebmArrayBufferTarget();
+      const muxer = new WebmMuxer({
+        target,
+        video: {
+          codec: opts.muxerVideoCodec === "V_VP8" ? "V_VP8" : "V_VP9",
+          width: W,
+          height: H,
+          frameRate: fps,
+        },
+        audio: {
+          codec: "A_OPUS",
+          numberOfChannels: 1,
+          sampleRate: opts.audioSampleRate,
+        },
+        firstTimestampBehavior: "strict",
+      });
+      addVideoChunk = (chunk, meta) => muxer.addVideoChunk(chunk, meta);
+      addAudioChunk = (chunk, meta) => muxer.addAudioChunk(chunk, meta);
+      finalizeAndGetBuffer = () => {
+        muxer.finalize();
+        return target.buffer;
+      };
+    }
+
+    let encoderError: Error | null = null;
+    let videoChunks = 0;
+    let audioChunks = 0;
+
+    const videoEncoder = new VideoEncoder({
+      output: (chunk, meta) => {
+        videoChunks++;
+        addVideoChunk(chunk, meta);
+      },
+      error: (err) => {
+        encoderError = err instanceof Error ? err : new Error(String(err));
+      },
+    });
+
+    const audioEncoder = new AudioEncoder({
+      output: (chunk, meta) => {
+        audioChunks++;
+        addAudioChunk(chunk, meta);
+      },
+      error: (err) => {
+        encoderError = err instanceof Error ? err : new Error(String(err));
+      },
+    });
+
+    try {
+      videoEncoder.configure(opts.videoConfig);
+      audioEncoder.configure(opts.audioConfig);
+
+      const frameDurationUs = Math.round(1_000_000 / fps);
+      const audioChunkFrames = 4096;
+      let audioCursor = 0;
+
+      for (let f = 0; f < totalFrames; f++) {
+        if (encoderError) throw encoderError;
+        const t = f / fps;
+        renderBrowserFrame({
+          ctx,
+          W,
+          H,
+          t,
+          shots,
+          phrases,
+          car,
+          branding,
+          aspectRatio,
+          framingMode,
+        });
+
+        const timestampUs = Math.round((f * 1_000_000) / fps);
+        const vf = new VideoFrame(canvas, {
+          timestamp: timestampUs,
+          duration: frameDurationUs,
+        });
+        videoEncoder.encode(vf, { keyFrame: f === 0 || f % (fps * 2) === 0 });
+        vf.close();
+
+        const targetAudioSample =
+          f === totalFrames - 1
+            ? exactAudioSamples
+            : Math.min(exactAudioSamples, Math.round(((f + 1) / fps) * opts.audioSampleRate));
+
+        while (audioCursor < targetAudioSample) {
+          const len =
+            f === totalFrames - 1
+              ? Math.min(audioChunkFrames, exactAudioSamples - audioCursor)
+              : Math.min(audioChunkFrames, targetAudioSample - audioCursor);
+          if (len <= 0) break;
+          const pcmChunk = new Float32Array(
+            exactAudioPcm.subarray(audioCursor, audioCursor + len),
+          );
+          const audioData = new AudioData({
+            format: "f32",
+            sampleRate: opts.audioSampleRate,
+            numberOfFrames: len,
+            numberOfChannels: 1,
+            timestamp: Math.round((audioCursor / opts.audioSampleRate) * 1_000_000),
+            data: pcmChunk,
+          });
+          audioEncoder.encode(audioData);
+          audioData.close();
+          audioCursor += len;
+        }
+
+        if (f % 10 === 0 || f === totalFrames - 1 || videoEncoder.encodeQueueSize > 8) {
+          onProgress?.(
+            Math.min(97, 30 + Math.round(((f + 1) / totalFrames) * 67)),
+            `Offline 1080p HD кодиране (${Math.round(((f + 1) / totalFrames) * 100)}%)...`,
+          );
+          while (
+            (videoEncoder.encodeQueueSize > 8 || audioEncoder.encodeQueueSize > 12) &&
+            !encoderError
+          ) {
+            await new Promise((r) => setTimeout(r, 4));
+          }
+          if (f % 15 === 0) {
+            await new Promise((r) => setTimeout(r, 0));
+          }
+        }
+      }
+
+      await Promise.all([videoEncoder.flush(), audioEncoder.flush()]);
+      if (encoderError) throw encoderError;
+      if (videoChunks === 0 || audioChunks === 0) {
+        return null;
+      }
+
+      onProgress?.(98, "Финализиране и запис на финалния контейнер...");
+      const buffer = finalizeAndGetBuffer();
+      return new Blob([buffer], { type: opts.mimeType });
+    } catch {
+      return null;
+    } finally {
+      try {
+        if (videoEncoder.state !== "closed") videoEncoder.close();
+      } catch {}
+      try {
+        if (audioEncoder.state !== "closed") audioEncoder.close();
+      } catch {}
+    }
+  };
+
+  // 1) Primary target: True MP4 (H.264 / AVC + AAC) via mp4-muxer
+  const aacSampleRates = Array.from(new Set([masterBuffer.sampleRate, 44100, 48000])).filter(
+    (r) => Number.isFinite(r) && r >= 8000,
+  );
+  let supportedAacRate: number | null = null;
+  for (const rate of aacSampleRates) {
+    try {
+      const res = await AudioEncoder.isConfigSupported({
+        codec: "mp4a.40.2",
+        numberOfChannels: 1,
+        sampleRate: rate,
+        bitrate: 128_000,
+      });
+      if (res.supported) {
+        supportedAacRate = rate;
+        break;
+      }
+    } catch {}
   }
-  return out;
+
+  if (supportedAacRate) {
+    const h264Codecs = [
+      "avc1.64002a",
+      "avc1.640029",
+      "avc1.4d402a",
+      "avc1.4d4029",
+      "avc1.42e02a",
+      "avc1.42e029",
+      "avc1.42002a",
+    ];
+    for (const codec of h264Codecs) {
+      const videoConfig: VideoEncoderConfig = {
+        codec,
+        width: W,
+        height: H,
+        bitrate: 8_000_000,
+        framerate: fps,
+        avc: { format: "avc" },
+      };
+      try {
+        const res = await VideoEncoder.isConfigSupported(videoConfig);
+        if (!res.supported) continue;
+        const blob = await runEncoderPipeline({
+          container: "mp4",
+          mimeType: "video/mp4",
+          videoConfig,
+          audioConfig: {
+            codec: "mp4a.40.2",
+            numberOfChannels: 1,
+            sampleRate: supportedAacRate,
+            bitrate: 128_000,
+          },
+          audioSampleRate: supportedAacRate,
+          muxerVideoCodec: "avc",
+          muxerAudioCodec: "aac",
+        });
+        if (blob) return blob;
+      } catch {}
+    }
+  }
+
+  // 2) Secondary WebCodecs target: True WebM (VP9 / VP8 + Opus @ 48 kHz) via webm-muxer
+  try {
+    const opusRes = await AudioEncoder.isConfigSupported({
+      codec: "opus",
+      numberOfChannels: 1,
+      sampleRate: 48000,
+      bitrate: 128_000,
+    });
+    if (opusRes.supported) {
+      const webmCodecs: Array<{ codec: string; muxerCodec: "V_VP9" | "V_VP8" }> = [
+        { codec: "vp09.00.41.08", muxerCodec: "V_VP9" },
+        { codec: "vp09.00.40.08", muxerCodec: "V_VP9" },
+        { codec: "vp8", muxerCodec: "V_VP8" },
+      ];
+      for (const candidate of webmCodecs) {
+        const videoConfig: VideoEncoderConfig = {
+          codec: candidate.codec,
+          width: W,
+          height: H,
+          bitrate: 8_000_000,
+          framerate: fps,
+        };
+        try {
+          const res = await VideoEncoder.isConfigSupported(videoConfig);
+          if (!res.supported) continue;
+          const blob = await runEncoderPipeline({
+            container: "webm",
+            mimeType: "video/webm",
+            videoConfig,
+            audioConfig: {
+              codec: "opus",
+              numberOfChannels: 1,
+              sampleRate: 48000,
+              bitrate: 128_000,
+            },
+            audioSampleRate: 48000,
+            muxerVideoCodec: candidate.muxerCodec,
+            muxerAudioCodec: "A_OPUS",
+          });
+          if (blob) return blob;
+        } catch {}
+      }
+    }
+  } catch {}
+
+  return null;
 }
 
 /**
@@ -926,133 +1243,40 @@ export async function renderCarVideoInBrowser(params: {
           : "Синтезиране на българско озвучаване (TTS) за всички сцени...",
     );
 
-    const timedSegments: ScriptSegment[] = [];
-    const wordTimings: WordTiming[] = [];
-    let unifiedMasterBuffer: AudioBuffer;
-    let engineUsedLabel = "Борислав Neural БГ";
-    const breathGap = 0.16;
-    let totalDurationSec = 10;
+    const {
+      masterBuffer: unifiedMasterBuffer,
+      timedSegments,
+      wordTimings,
+      engineLabel: engineUsedLabel,
+    } = await synthesizeSampleLockedBrowserTimeline({
+      segments: syncedSegments,
+      engine: req.ttsEngine,
+      voiceName: req.voiceName,
+      prebundledTtsMap: params.prebundledTtsMap,
+      googleCloudKey: params.googleCloudKey,
+      geminiKey: params.geminiKey,
+      geminiVoiceName: req.voiceName || params.geminiVoiceName,
+      elevenLabsKey: params.elevenLabsKey,
+      elevenLabsVoiceId: req.voiceName || params.elevenLabsVoiceId,
+      audioCtx,
+    });
 
-    if (req.ttsEngine === "gemini_studio" || req.ttsEngine === "elevenlabs") {
-      const unified = await synthesizeUnifiedGeminiStudioBrowserAudio({
-        segments: syncedSegments,
-        engine: req.ttsEngine,
-        geminiKey: params.geminiKey || "",
-        geminiVoiceName: req.voiceName || params.geminiVoiceName,
-        elevenLabsKey: params.elevenLabsKey || "",
-        elevenLabsVoiceId: req.voiceName || params.elevenLabsVoiceId,
-        audioCtx,
-      });
-      unifiedMasterBuffer = appendSilenceTailToAudioBuffer(audioCtx, unified.masterBuffer, 0.75);
-      engineUsedLabel = unified.engineLabel;
-      timedSegments.push(...unified.timedSegments);
-      if (timedSegments.length > 0) {
-        const lastIdx = timedSegments.length - 1;
-        const last = timedSegments[lastIdx];
-        timedSegments[lastIdx] = {
-          ...last,
-          endSec: Number(unifiedMasterBuffer.duration.toFixed(3)),
-          durationSec: Number((unifiedMasterBuffer.duration - (last.startSec ?? 0)).toFixed(3)),
-        };
-      }
-      wordTimings.push(...unified.wordTimings);
-      totalDurationSec = Math.max(3, unifiedMasterBuffer.duration);
-    } else {
-      const segmentEntries: Array<{
-        seg: ScriptSegment;
-        buf: AudioBuffer;
-        nativeSpokenWords?: import("../shared/acoustic-subtitle-aligner").RawSpokenWordTiming[];
-      }> = [];
-
-      for (let i = 0; i < syncedSegments.length; i++) {
-        const seg = syncedSegments[i];
-        const ttsRes = await synthesizeBrowserBulgarianAudio({
-          text: seg.text,
-          engine: req.ttsEngine,
-          prebundledTtsMap: params.prebundledTtsMap,
-          googleCloudKey: params.googleCloudKey,
-          geminiKey: params.geminiKey,
-          geminiVoiceName: req.voiceName || params.geminiVoiceName,
-          elevenLabsKey: params.elevenLabsKey,
-          elevenLabsVoiceId: req.voiceName || params.elevenLabsVoiceId,
-        });
-        engineUsedLabel = ttsRes.engineLabel;
-        const decoded = await audioCtx.decodeAudioData(ttsRes.arrayBuffer.slice(0));
-        segmentEntries.push({
-          seg,
-          buf: decoded,
-          nativeSpokenWords: ttsRes.nativeSpokenWords,
-        });
-      }
-
-      // Stitch all segments into one sample-accurate AudioBuffer with exact breath gaps + 0.75s outro tail
-      const targetRate = segmentEntries[0]?.buf.sampleRate || audioCtx.sampleRate || 24000;
-      const breathSamples = Math.round(breathGap * targetRate);
-      const tailSamples = Math.round(0.75 * targetRate);
-      const monoChunks: Float32Array[] = [];
-      for (const entry of segmentEntries) {
-        monoChunks.push(await resampleAudioBufferMono(entry.buf, targetRate));
-      }
-
-      const totalSamples =
-        monoChunks.reduce((s, c) => s + c.length, 0) +
-        Math.max(0, monoChunks.length - 1) * breathSamples +
-        tailSamples;
-
-      unifiedMasterBuffer = audioCtx.createBuffer(1, Math.max(1, totalSamples), targetRate);
-      const masterChannel = unifiedMasterBuffer.getChannelData(0);
-
-      let cursorSample = 0;
-      for (let idx = 0; idx < segmentEntries.length; idx++) {
-        const { seg, nativeSpokenWords } = segmentEntries[idx];
-        const chunkPcm = monoChunks[idx];
-        const segStartSec = cursorSample / targetRate;
-        const speechDurSec = chunkPcm.length / targetRate;
-
-        masterChannel.set(chunkPcm, cursorSample);
-
-        const segDisplayMap = buildDisplayToSpokenMapForSegments([seg]);
-        const expectedCount = segDisplayMap.flatSpokenTokens.length;
-        const hasNative =
-          Boolean(nativeSpokenWords) &&
-          nativeSpokenWords!.length >= Math.max(2, Math.floor(expectedCount * 0.65));
-
-        const spokenLocal = hasNative
-          ? nativeSpokenWords!
-          : alignAcousticPcmToSpokenTokens(chunkPcm, targetRate, segDisplayMap.flatSpokenTokens);
-
-        const projected = projectSpokenTimingsToDisplaySegments({
-          segments: [seg],
-          displayMap: segDisplayMap,
-          spokenTimings: spokenLocal,
-          isExternalNative: hasNative,
-          totalAudioDurSec: speechDurSec,
-        });
-
-        const isLast = idx === segmentEntries.length - 1;
-        const pauseSec = isLast ? tailSamples / targetRate : breathSamples / targetRate;
-        const segEndSec = segStartSec + speechDurSec + pauseSec;
-
-        timedSegments.push({
-          ...seg,
-          order: idx,
-          startSec: Number(segStartSec.toFixed(3)),
-          endSec: Number(segEndSec.toFixed(3)),
-          durationSec: Number((segEndSec - segStartSec).toFixed(3)),
-        });
-
-        for (const w of projected.wordTimings) {
-          wordTimings.push({
-            ...w,
-            start: Number((segStartSec + w.start).toFixed(3)),
-            end: Number((segStartSec + w.end).toFixed(3)),
-          });
-        }
-
-        cursorSample += chunkPcm.length + (isLast ? tailSamples : breathSamples);
-      }
-
-      totalDurationSec = Math.max(3, unifiedMasterBuffer.duration);
+    const FPS = 30;
+    const totalFrames = Math.max(1, Math.round(unifiedMasterBuffer.duration * FPS));
+    const exactDurationSec = totalFrames / FPS;
+    const totalDurationSec = exactDurationSec;
+    if (timedSegments.length > 0) {
+      const lastIdx = timedSegments.length - 1;
+      const lastSeg = timedSegments[lastIdx];
+      const clampedEnd = Number(exactDurationSec.toFixed(3));
+      timedSegments[lastIdx] = {
+        ...lastSeg,
+        endSec: clampedEnd,
+        durationSec:
+          lastSeg.startSec !== undefined
+            ? Number(Math.max(0.1, clampedEnd - lastSeg.startSec).toFixed(3))
+            : lastSeg.durationSec,
+      };
     }
 
     params.onProgress?.(28, "Зареждане на HD външни и вътрешни снимки...");
@@ -1080,6 +1304,9 @@ export async function renderCarVideoInBrowser(params: {
         endSec: slot.endSec,
         motionPreset: presetIdx++,
       });
+    }
+    if (shots.length > 0) {
+      shots[shots.length - 1].endSec = exactDurationSec;
     }
 
     const canvas = document.createElement("canvas");
@@ -1123,17 +1350,36 @@ export async function renderCarVideoInBrowser(params: {
       framingMode: req.framingMode,
     });
 
-    // Mux 30fps Canvas stream + single sample-locked Real Bulgarian TTS Audio stream
-    const videoStream = canvas.captureStream(30);
-    const dest = audioCtx.createMediaStreamDestination();
-    const src = audioCtx.createBufferSource();
-    src.buffer = unifiedMasterBuffer;
-    src.connect(dest);
+    // Primary offline WebCodecs encoder (true H.264/MP4 or VP9/WebM, zero real-time jitter)
+    let videoBlob: Blob | null = await encodeBrowserVideoWithWebCodecs({
+      canvas,
+      ctx,
+      W,
+      H,
+      fps: FPS,
+      totalFrames,
+      masterBuffer: unifiedMasterBuffer,
+      shots,
+      phrases,
+      car,
+      branding: req.branding,
+      aspectRatio: req.aspectRatio,
+      framingMode: req.framingMode,
+      onProgress: params.onProgress,
+    });
 
-    const combined = new MediaStream([
-      ...videoStream.getVideoTracks(),
-      ...dest.stream.getAudioTracks(),
-    ]);
+    if (!videoBlob) {
+      // Fallback: Mux 30fps Canvas stream + single sample-locked Real Bulgarian TTS Audio stream
+      const videoStream = canvas.captureStream(30);
+      const dest = audioCtx.createMediaStreamDestination();
+      const src = audioCtx.createBufferSource();
+      src.buffer = unifiedMasterBuffer;
+      src.connect(dest);
+
+      const combined = new MediaStream([
+        ...videoStream.getVideoTracks(),
+        ...dest.stream.getAudioTracks(),
+      ]);
 
     const mimeCandidates = [
       "video/mp4;codecs=avc1.42E01E,mp4a.40.2",
@@ -1199,15 +1445,17 @@ export async function renderCarVideoInBrowser(params: {
             : syncedAudioSec + (perfElapsedSec - syncedPerfSec),
         );
 
-        const doneByAudio = audioEnded && elapsedSec >= totalDurationSec - 0.05;
-        const emergencyTimeout = perfElapsedSec >= totalDurationSec + 8;
-        if (doneByAudio || emergencyTimeout) {
+        const doneByTime =
+          elapsedSec >= exactDurationSec ||
+          (audioEnded && elapsedSec >= exactDurationSec - 0.03);
+        const emergencyTimeout = perfElapsedSec >= exactDurationSec + 1.5;
+        if (doneByTime || emergencyTimeout) {
           window.clearInterval(timer);
           resolve();
           return;
         }
 
-        const renderT = Math.min(totalDurationSec, elapsedSec);
+        const renderT = Math.min(exactDurationSec, elapsedSec);
         renderBrowserFrame({
           ctx,
           W,
@@ -1221,18 +1469,18 @@ export async function renderCarVideoInBrowser(params: {
           framingMode: req.framingMode,
         });
         params.onProgress?.(
-          Math.min(98, 30 + Math.round((renderT / totalDurationSec) * 68)),
-          `Запис на 1080p видео + български глас (${Math.round((renderT / totalDurationSec) * 100)}%)...`,
+          Math.min(98, 30 + Math.round((renderT / exactDurationSec) * 68)),
+          `Запис на 1080p видео + български глас (${Math.round((renderT / exactDurationSec) * 100)}%)...`,
         );
       }, 16);
     });
 
-    // Render clean closing frame & flush MediaRecorder encoder queue before stopping
+    // Render clean closing frame & stop MediaRecorder immediately without post-speech tail padding
     renderBrowserFrame({
       ctx,
       W,
       H,
-      t: totalDurationSec,
+      t: exactDurationSec,
       shots,
       phrases,
       car,
@@ -1244,14 +1492,14 @@ export async function renderCarVideoInBrowser(params: {
     try {
       recorder.requestData();
     } catch {}
-    await new Promise((r) => setTimeout(r, 240));
 
     recorder.stop();
-    const videoBlob = await donePromise;
+    videoBlob = await donePromise;
     try {
       videoStream.getTracks().forEach((tr) => tr.stop());
       dest.stream.getTracks().forEach((tr) => tr.stop());
     } catch {}
+    }
 
     const videoUrl = URL.createObjectURL(videoBlob);
     const coverUrl = URL.createObjectURL(coverBlob);
@@ -1272,8 +1520,9 @@ export async function renderCarVideoInBrowser(params: {
       stageMessage: "Готово!",
       segments: timedSegments,
       wordTimings,
-      durationSec: Number(totalDurationSec.toFixed(2)),
+      durationSec: Number(exactDurationSec.toFixed(2)),
       videoUrl,
+      videoMimeType: videoBlob.type || "video/mp4",
       coverUrl,
       caption,
       createdAt: Date.now(),

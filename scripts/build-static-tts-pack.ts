@@ -9,8 +9,12 @@ import {
   buildDeterministicBulgarianScript,
   type ScriptStylePreset,
 } from "../src/shared/script-sync.js";
-import { normalizeBulgarianCarTextForStudioTts } from "../src/shared/bulgarian-tts-normalizer.js";
-import type { PrebundledTtsClip, RawSpokenWordTiming } from "../src/shared/acoustic-subtitle-aligner.js";
+import {
+  buildSingleTextDisplayToSpokenMap,
+  trimAndCalibrateSpeechPcm,
+  type PrebundledTtsClip,
+  type RawSpokenWordTiming,
+} from "../src/shared/acoustic-subtitle-aligner.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -22,17 +26,16 @@ function normalizeKey(rawText: string): string {
 
 /**
  * Synthesizes studio-grade Bulgarian voiceover using `bg-BG-BorislavNeural` (`--rate=-5% --pitch=-2Hz`)
- * + Shure SM7B broadcast EQ + exact millisecond WordBoundary JSON timestamps (matching `islamicreelsupdated`).
- * Omits `silenceremove` so WordBoundary offsets stay 100% locked to the mastered MP3 samples.
+ * + Shure SM7B broadcast EQ + 0ms-calibrated WordBoundary JSON timestamps + dead-tail trimming.
  */
 async function synthesizeStudioBorislavPackClip(
   rawText: string,
   cacheDir: string,
 ): Promise<PrebundledTtsClip> {
-  const spoken = normalizeBulgarianCarTextForStudioTts(rawText);
+  const spoken = buildSingleTextDisplayToSpokenMap(rawText).unifiedSpokenText;
   const hash = crypto
     .createHash("sha1")
-    .update(`borislav_v4::${spoken}`)
+    .update(`borislav_v5::${spoken}`)
     .digest("hex")
     .slice(0, 22);
   const cachedMp3 = path.join(cacheDir, `${hash}.mp3`);
@@ -58,6 +61,8 @@ async function synthesizeStudioBorislavPackClip(
   const txtPath = path.join(tmpDir, "input.txt");
   const rawMp3 = path.join(tmpDir, "raw.mp3");
   const rawJson = path.join(tmpDir, "words.json");
+  const rawF32 = path.join(tmpDir, "eq24k.f32");
+  const trimF32 = path.join(tmpDir, "trim24k.f32");
   const alignScript = path.resolve(process.cwd(), "scripts", "edge_tts_align.py");
 
   try {
@@ -89,25 +94,73 @@ async function synthesizeStudioBorislavPackClip(
       rawMp3,
       "-af",
       sm7bEqOnly,
+      "-f",
+      "f32le",
       "-ar",
       "24000",
       "-ac",
       "1",
+      rawF32,
+    ]);
+
+    const f32Buf = await fs.readFile(rawF32);
+    const pcm = new Float32Array(
+      f32Buf.buffer.slice(f32Buf.byteOffset, f32Buf.byteOffset + f32Buf.byteLength),
+    );
+    const wordsRaw = await fs.readFile(rawJson, "utf-8").catch(() => "[]");
+    const rawWords = JSON.parse(wordsRaw) as RawSpokenWordTiming[];
+
+    const trimmed = trimAndCalibrateSpeechPcm({
+      pcm,
+      sampleRate: 24000,
+      nativeSpokenWords: rawWords,
+      leadPadSec: 0.025,
+      tailPadSec: 0.055,
+    });
+
+    // Gentle -1.0 dBTP peak normalization with 0 timeline shift
+    let peak = 0.001;
+    for (let i = 0; i < trimmed.pcm.length; i++) {
+      const a = Math.abs(trimmed.pcm[i]);
+      if (a > peak) peak = a;
+    }
+    const gain = Math.min(2.2, 0.891 / peak);
+    const normPcm = new Float32Array(trimmed.pcm.length);
+    for (let i = 0; i < trimmed.pcm.length; i++) {
+      normPcm[i] = trimmed.pcm[i] * gain;
+    }
+
+    await fs.writeFile(
+      trimF32,
+      Buffer.from(normPcm.buffer, normPcm.byteOffset, normPcm.byteLength),
+    );
+
+    await execFileAsync("ffmpeg", [
+      "-y",
+      "-f",
+      "f32le",
+      "-ar",
+      "24000",
+      "-ac",
+      "1",
+      "-i",
+      trimF32,
       "-c:a",
       "libmp3lame",
       "-b:a",
-      "48k",
+      "64k",
+      "-write_xing",
+      "0",
       cachedMp3,
     ]);
 
-    const wordsRaw = await fs.readFile(rawJson, "utf-8").catch(() => "[]");
-    const words = JSON.parse(wordsRaw) as RawSpokenWordTiming[];
-    await fs.writeFile(cachedJson, JSON.stringify(words), "utf-8");
+    const finalWords = trimmed.calibratedNativeWords || rawWords;
+    await fs.writeFile(cachedJson, JSON.stringify(finalWords), "utf-8");
     const mp3Buf = await fs.readFile(cachedMp3);
 
     return {
       audio: `data:audio/mpeg;base64,${mp3Buf.toString("base64")}`,
-      words,
+      words: finalWords,
     };
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
@@ -116,7 +169,7 @@ async function synthesizeStudioBorislavPackClip(
 
 async function main() {
   const dataDir = path.resolve(process.cwd(), "data");
-  const cacheDir = path.join(dataDir, "cache", "tts-packs-borislav-v4");
+  const cacheDir = path.join(dataDir, "cache", "tts-packs-borislav-v5");
   const outManifestPath = path.join(dataDir, "cache", "car-tts-packs.json");
   await fs.mkdir(cacheDir, { recursive: true });
 

@@ -153,6 +153,7 @@ export interface RenderedVideoJob {
   wordTimings: WordTiming[];
   durationSec: number;
   videoUrl?: string;
+  videoMimeType?: string;
   coverUrl?: string;
   audioUrl?: string;
   videoFilePath?: string;

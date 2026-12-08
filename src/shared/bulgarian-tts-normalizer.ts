@@ -302,6 +302,7 @@ export function normalizeBulgarianCarTextForStudioTts(rawText: string): string {
     [/\bInfinitY\b/gi, "Инфинити"],
     [/\bAndroid\b/gi, "Андроид"],
     [/\bCarPlay\b/gi, "Карплей"],
+    [/\bBluetooth\b/gi, "Блутут"],
     [/\bSkoda\b/gi, "Шкода"],
     [/\bHyundai\b/gi, "Хюндай"],
     [/\bNissan\b/gi, "Нисан"],

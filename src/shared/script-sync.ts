@@ -717,6 +717,14 @@ export function buildClauseSyncedShotTimeline(
     }
   }
 
+  if (
+    slots.length > 0 &&
+    timedSegments.length > 0 &&
+    timedSegments[timedSegments.length - 1].endSec !== undefined
+  ) {
+    slots[slots.length - 1].endSec = timedSegments[timedSegments.length - 1].endSec!;
+  }
+
   return slots;
 }
 

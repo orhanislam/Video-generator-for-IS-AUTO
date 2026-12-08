@@ -81,13 +81,21 @@ const BG_CLITICS = new Set([
 
 function computeBulgarianPhoneticWeight(cleanWord: string): number {
   const lower = cleanWord.toLowerCase();
-  if (!lower) return 0.5;
+  if (!lower) return 0.45;
   if (BG_CLITICS.has(lower)) {
-    return 0.28 + lower.length * 0.22;
+    return 0.22 + lower.length * 0.14;
   }
-  const vowels = (lower.match(/[аеиоуъюя]/gu) || []).length;
-  const consonants = Math.max(0, lower.length - vowels);
-  return 0.16 + Math.max(1, vowels) * 0.76 + consonants * 0.23;
+  const rawVowels = (lower.match(/[аеиоуъюяaeiouy]/gu) || []).length;
+  const vowelPairs = (lower.match(/[аеиоуъюяaeiouy]{2}/gu) || []).length;
+  const effSyllables = Math.max(1, rawVowels - vowelPairs * 0.35);
+  const consonants = Math.max(0, lower.length - rawVowels);
+  const clusters = (lower.match(/[^аеиоуъюяaeiouy]{2,}/gu) || []).length;
+  return (
+    0.34 +
+    Math.pow(effSyllables, 0.78) * 0.68 +
+    consonants * 0.14 +
+    clusters * 0.14
+  );
 }
 
 function splitCleanDisplayTokens(text: string): string[] {
@@ -106,6 +114,22 @@ function splitCleanDisplayTokens(text: string): string[] {
       if (tokens.length > 0) {
         tokens[tokens.length - 1] = `${tokens[tokens.length - 1]} —`;
       }
+      continue;
+    }
+
+    // Merge split building code ("сграда" + "Б" + "6!" -> "сграда" + "Б 6!")
+    const prevClean =
+      tokens.length > 0
+        ? tokens[tokens.length - 1].replace(/[.,;:!?…—–\s]+$/gu, "")
+        : "";
+    if (
+      /сграда$/iu.test(prevClean) &&
+      /^[BВБ]$/iu.test(tok) &&
+      next &&
+      /^\d{1,3}([.,;:!?…]*)$/.test(next)
+    ) {
+      tokens.push(`${tok} ${next}`);
+      i += 1;
       continue;
     }
 
@@ -249,14 +273,17 @@ function expandDisplayTokenToSpoken(
   if (/^км\.?$/i.test(core)) return `километра${punct}`;
 
   // 4. Context-aware multi-word automotive terms split across whitespace
-  if (/сграда$/i.test(prevClean) && /^[BВБ]\s*\d+$/i.test(core)) {
+  if (/сграда$/iu.test(prevClean) && /^[BВБ]\s*\d+$/iu.test(core)) {
     const d = Number(core.replace(/[^\d]/g, ""));
     return `Бе ${integerToBulgarianWords(d, "neuter")}${punct}`;
   }
-  if (/^IS$/i.test(core) && nextClean && /^AUTO[.,;:!?…]*$/i.test(nextClean)) {
+  if (/сграда$/iu.test(prevClean) && /^[BВБ]$/iu.test(core) && /^\d{1,3}[.,;:!?…]*$/.test(nextClean)) {
+    return `Бе`;
+  }
+  if (/^(?:IS|ИС)$/iu.test(core) && nextClean && /^(?:AUTO|АУТО)[.,;:!?…]*$/iu.test(nextClean)) {
     return `И Ес`;
   }
-  if (/^AUTO$/i.test(core) && prevClean && /^IS$/i.test(prevClean)) {
+  if (/^(?:AUTO|АУТО)$/iu.test(core) && prevClean && /^(?:IS|ИС)$/iu.test(prevClean)) {
     return `Ауто${punct}`;
   }
   if (/^Side$/i.test(core) && nextClean && /^Ass(?:\.|ist)?[.,;:!?…]*$/i.test(nextClean)) {
@@ -307,7 +334,7 @@ function expandDisplayTokenToSpoken(
 }
 
 /**
- * Builds an exact 1:N mapping from visible display words ("49 900", "2024", "к.с.,", "B6!")
+ * Builds an exact 1:N mapping from visible display words ("49 900", "2024", "к.с.,", "Б 6!")
  * to the exact spoken Bulgarian words TTS speaks, preserving punctuation & paragraph pause priors.
  */
 export function buildDisplayToSpokenMapForSegments(segments: ScriptSegment[]): DisplayToSpokenMap {
@@ -396,6 +423,374 @@ export function buildDisplayToSpokenMapForSegments(segments: ScriptSegment[]): D
 }
 
 /**
+ * Single-source canonical spoken text helper for any individual text clip or preview,
+ * guaranteeing TTS reads the exact same spoken tokens that the subtitle mapper projects.
+ */
+export function buildSingleTextDisplayToSpokenMap(
+  text: string,
+  zone: PhotoZone = "exterior",
+  segmentId = "seg_single",
+): DisplayToSpokenMap {
+  return buildDisplayToSpokenMapForSegments([
+    {
+      id: segmentId,
+      order: 0,
+      label: "",
+      zone,
+      text,
+      assignedPhotoIds: [],
+    },
+  ]);
+}
+
+export interface SynthesisTokenChunk {
+  segmentIndex: number;
+  segmentId: string;
+  isLastChunkInSegment: boolean;
+  isLastChunkOverall: boolean;
+  spokenText: string;
+  firstSpokenIdx: number;
+  lastSpokenIdx: number;
+}
+
+/**
+ * Splits a `DisplayToSpokenMap` strictly along segment boundaries and sentence/clause boundaries
+ * up to `maxChars` so every synthesized TTS chunk retains exact `[firstSpokenIdx, lastSpokenIdx]` ownership.
+ */
+export function splitDisplayMapIntoSynthesisChunks(
+  segments: ScriptSegment[],
+  displayMap: DisplayToSpokenMap,
+  maxChars = 300,
+): SynthesisTokenChunk[] {
+  const chunks: SynthesisTokenChunk[] = [];
+
+  for (let sIdx = 0; sIdx < segments.length; sIdx++) {
+    const segTokens = displayMap.displayTokens.filter((d) => d.segmentIndex === sIdx);
+    if (segTokens.length === 0) continue;
+
+    interface AtomicSpan {
+      firstSpokenIdx: number;
+      lastSpokenIdx: number;
+      text: string;
+    }
+
+    const formatSpokenRange = (startIdx: number, endIdx: number) =>
+      displayMap.flatSpokenTokens
+        .slice(startIdx, endIdx + 1)
+        .map((t) => t.raw)
+        .join(" ")
+        .replace(/\s+([,.!?…;:])/g, "$1")
+        .replace(/\s{2,}/g, " ")
+        .trim();
+
+    // 1. Group display tokens into sentence-terminated spans (never split inside a single display token)
+    const sentences: AtomicSpan[] = [];
+    let sStart = segTokens[0].firstSpokenIdx;
+    for (let i = 0; i < segTokens.length; i++) {
+      const d = segTokens[i];
+      const isLastInSeg = i === segTokens.length - 1;
+      if (d.pausePrior >= 2 || isLastInSeg) {
+        sentences.push({
+          firstSpokenIdx: sStart,
+          lastSpokenIdx: d.lastSpokenIdx,
+          text: formatSpokenRange(sStart, d.lastSpokenIdx),
+        });
+        if (!isLastInSeg) sStart = segTokens[i + 1].firstSpokenIdx;
+      }
+    }
+
+    // 2. Sub-split overly long sentences at clause boundaries (or display-token boundaries)
+    const pieces: AtomicSpan[] = [];
+    for (const sent of sentences) {
+      if (sent.text.length <= maxChars + 35) {
+        pieces.push(sent);
+        continue;
+      }
+
+      const sentDisps = segTokens.filter(
+        (d) => d.firstSpokenIdx >= sent.firstSpokenIdx && d.lastSpokenIdx <= sent.lastSpokenIdx,
+      );
+      const clauses: AtomicSpan[] = [];
+      let cStart = sent.firstSpokenIdx;
+      for (let i = 0; i < sentDisps.length; i++) {
+        const d = sentDisps[i];
+        const isLast = i === sentDisps.length - 1;
+        if (d.pausePrior >= 1 || isLast) {
+          clauses.push({
+            firstSpokenIdx: cStart,
+            lastSpokenIdx: d.lastSpokenIdx,
+            text: formatSpokenRange(cStart, d.lastSpokenIdx),
+          });
+          if (!isLast) cStart = sentDisps[i + 1].firstSpokenIdx;
+        }
+      }
+
+      let curFirst = -1;
+      let curLast = -1;
+      let curText = "";
+      for (const cl of clauses) {
+        if (cl.text.length > maxChars) {
+          if (curFirst >= 0) {
+            pieces.push({ firstSpokenIdx: curFirst, lastSpokenIdx: curLast, text: curText });
+            curFirst = -1;
+            curLast = -1;
+            curText = "";
+          }
+          const clDisps = sentDisps.filter(
+            (d) => d.firstSpokenIdx >= cl.firstSpokenIdx && d.lastSpokenIdx <= cl.lastSpokenIdx,
+          );
+          let wFirst = -1;
+          let wLast = -1;
+          let wText = "";
+          for (const cd of clDisps) {
+            const dText = formatSpokenRange(cd.firstSpokenIdx, cd.lastSpokenIdx);
+            if (wFirst < 0) {
+              wFirst = cd.firstSpokenIdx;
+              wLast = cd.lastSpokenIdx;
+              wText = dText;
+            } else if (wText.length + 1 + dText.length <= maxChars) {
+              wLast = cd.lastSpokenIdx;
+              wText = formatSpokenRange(wFirst, wLast);
+            } else {
+              pieces.push({ firstSpokenIdx: wFirst, lastSpokenIdx: wLast, text: wText });
+              wFirst = cd.firstSpokenIdx;
+              wLast = cd.lastSpokenIdx;
+              wText = dText;
+            }
+          }
+          if (wFirst >= 0) {
+            pieces.push({ firstSpokenIdx: wFirst, lastSpokenIdx: wLast, text: wText });
+          }
+          continue;
+        }
+
+        if (curFirst < 0) {
+          curFirst = cl.firstSpokenIdx;
+          curLast = cl.lastSpokenIdx;
+          curText = cl.text;
+        } else if (curText.length + 1 + cl.text.length <= maxChars) {
+          curLast = cl.lastSpokenIdx;
+          curText = formatSpokenRange(curFirst, curLast);
+        } else {
+          pieces.push({ firstSpokenIdx: curFirst, lastSpokenIdx: curLast, text: curText });
+          curFirst = cl.firstSpokenIdx;
+          curLast = cl.lastSpokenIdx;
+          curText = cl.text;
+        }
+      }
+      if (curFirst >= 0) {
+        pieces.push({ firstSpokenIdx: curFirst, lastSpokenIdx: curLast, text: curText });
+      }
+    }
+
+    // 3. Merge adjacent pieces within `maxChars`
+    const segChunks: Array<{ firstSpokenIdx: number; lastSpokenIdx: number; text: string }> = [];
+    let gFirst = -1;
+    let gLast = -1;
+    let gText = "";
+    for (const p of pieces) {
+      if (gFirst < 0) {
+        gFirst = p.firstSpokenIdx;
+        gLast = p.lastSpokenIdx;
+        gText = p.text;
+      } else if (gText.length + 1 + p.text.length <= maxChars) {
+        gLast = p.lastSpokenIdx;
+        gText = formatSpokenRange(gFirst, gLast);
+      } else {
+        segChunks.push({ firstSpokenIdx: gFirst, lastSpokenIdx: gLast, text: gText });
+        gFirst = p.firstSpokenIdx;
+        gLast = p.lastSpokenIdx;
+        gText = p.text;
+      }
+    }
+    if (gFirst >= 0) {
+      segChunks.push({ firstSpokenIdx: gFirst, lastSpokenIdx: gLast, text: gText });
+    }
+
+    segChunks.forEach((sc, cIdx) => {
+      chunks.push({
+        segmentIndex: sIdx,
+        segmentId: segments[sIdx].id,
+        isLastChunkInSegment: cIdx === segChunks.length - 1,
+        isLastChunkOverall: false,
+        spokenText: sc.text,
+        firstSpokenIdx: sc.firstSpokenIdx,
+        lastSpokenIdx: sc.lastSpokenIdx,
+      });
+    });
+  }
+
+  if (chunks.length > 0) {
+    chunks[chunks.length - 1].isLastChunkOverall = true;
+  }
+
+  return chunks;
+}
+
+export interface TrimAndCalibrateResult {
+  pcm: Float32Array;
+  durationSec: number;
+  cutStartSec: number;
+  calibratedNativeWords?: RawSpokenWordTiming[];
+}
+
+/**
+ * 5ms Sibilant-Aware PCM Speech Trimmer & Native Timestamp Auto-Calibrator:
+ * - Preserves quiet Bulgarian sibilants (/с/, /ш/, /ст/, /ф/, /х/) via zero-crossing rate + RMS.
+ * - Calibrates MP3 encoder/decoder delay against native `WordBoundary`/ElevenLabs timestamps.
+ * - Strips bloated TTS trailing dead silence (0.45s-1.5s) cleanly down to `lastWord.end + ~55ms`
+ *   with smooth 10ms/22ms cosine fades so words never clip and videos finish crisply.
+ */
+export function trimAndCalibrateSpeechPcm(params: {
+  pcm: Float32Array;
+  sampleRate: number;
+  nativeSpokenWords?: RawSpokenWordTiming[];
+  leadPadSec?: number;
+  tailPadSec?: number;
+}): TrimAndCalibrateResult {
+  const { pcm, sampleRate, nativeSpokenWords } = params;
+  const sr = Math.max(8000, sampleRate || 24000);
+  const totalDur = pcm.length / sr;
+  const leadPadSec = params.leadPadSec ?? 0.025;
+  const tailPadSec = params.tailPadSec ?? 0.055;
+
+  if (pcm.length < sr * 0.08) {
+    return {
+      pcm: pcm.slice(),
+      durationSec: totalDur,
+      cutStartSec: 0,
+      calibratedNativeWords: nativeSpokenWords ? nativeSpokenWords.map((w) => ({ ...w })) : undefined,
+    };
+  }
+
+  const frameSec = 0.005;
+  const frameSamples = Math.max(1, Math.floor(sr * frameSec));
+  const nFrames = Math.max(1, Math.floor(pcm.length / frameSamples));
+  const rms = new Float32Array(nFrames);
+  const zcr = new Float32Array(nFrames);
+
+  for (let f = 0; f < nFrames; f++) {
+    const off = f * frameSamples;
+    let sq = 0;
+    let crossings = 0;
+    let prev = pcm[off] || 0;
+    for (let i = 0; i < frameSamples; i++) {
+      const s = pcm[off + i] || 0;
+      sq += s * s;
+      if (i > 0 && ((s >= 0 && prev < 0) || (s < 0 && prev >= 0))) crossings++;
+      prev = s;
+    }
+    rms[f] = Math.sqrt(sq / frameSamples);
+    zcr[f] = crossings / frameSamples;
+  }
+
+  const sortedRms = Array.from(rms).sort((a, b) => a - b);
+  const noiseFloor = sortedRms[Math.floor(nFrames * 0.1)] || 0;
+  const p95 = Math.max(0.001, sortedRms[Math.floor(nFrames * 0.95)] || sortedRms[nFrames - 1] || 0.001);
+
+  const voicedThresh = Math.max(noiseFloor * 2.8, p95 * 0.022);
+  const sibilantThresh = Math.max(noiseFloor * 2.0, p95 * 0.007);
+  const softTailThresh = Math.max(noiseFloor * 1.6, p95 * 0.005);
+
+  const isFrameActive = (f: number) =>
+    rms[f] >= voicedThresh || (zcr[f] >= 0.16 && rms[f] >= sibilantThresh);
+
+  let firstF = 0;
+  while (
+    firstF < nFrames - 1 &&
+    !(isFrameActive(firstF) && (isFrameActive(firstF + 1) || rms[firstF + 1] >= sibilantThresh))
+  ) {
+    firstF++;
+  }
+  if (firstF >= nFrames - 1) firstF = 0;
+  for (let back = 0; back < 4 && firstF > 0; back++) {
+    if (rms[firstF - 1] >= softTailThresh || (zcr[firstF - 1] >= 0.14 && rms[firstF - 1] >= noiseFloor * 1.5)) {
+      firstF--;
+    } else {
+      break;
+    }
+  }
+
+  let lastF = nFrames - 1;
+  while (
+    lastF > firstF &&
+    !(isFrameActive(lastF) && (isFrameActive(lastF - 1) || rms[lastF - 1] >= sibilantThresh))
+  ) {
+    lastF--;
+  }
+  if (lastF <= firstF) lastF = nFrames - 1;
+  for (let fwd = 0; fwd < 6 && lastF < nFrames - 1; fwd++) {
+    if (rms[lastF + 1] >= softTailThresh || (zcr[lastF + 1] >= 0.15 && rms[lastF + 1] >= noiseFloor * 1.4)) {
+      lastF++;
+    } else {
+      break;
+    }
+  }
+
+  const acousticFirstOnsetSec = firstF * frameSec;
+  const acousticLastOffsetSec = (lastF + 1) * frameSec;
+
+  let cutStartSec: number;
+  let cutEndSec: number;
+  let calibratedWords: RawSpokenWordTiming[] | undefined;
+
+  if (nativeSpokenWords && nativeSpokenWords.length > 0) {
+    const rawShift = acousticFirstOnsetSec - nativeSpokenWords[0].start;
+    const appliedShift = Math.abs(rawShift) <= 0.18 ? rawShift : 0;
+    const shifted = nativeSpokenWords.map((w) => {
+      const s = Math.max(0, w.start + appliedShift);
+      const e = Math.max(s + 0.035, w.end + appliedShift);
+      return { word: w.word, start: s, end: e };
+    });
+
+    cutStartSec = Math.max(0, Math.min(acousticFirstOnsetSec, shifted[0].start) - leadPadSec);
+    const lastWordEnd = shifted[shifted.length - 1].end;
+    cutEndSec = Math.min(
+      totalDur,
+      Math.max(
+        cutStartSec + 0.12,
+        Math.min(lastWordEnd + 0.16, Math.max(lastWordEnd + 0.045, acousticLastOffsetSec + tailPadSec)),
+      ),
+    );
+
+    const trimmedDur = Math.max(0.08, cutEndSec - cutStartSec);
+    calibratedWords = shifted.map((w) => {
+      const s = Math.max(0, Math.min(trimmedDur - 0.035, w.start - cutStartSec));
+      const e = Math.min(trimmedDur, Math.max(s + 0.035, w.end - cutStartSec));
+      return {
+        word: w.word,
+        start: Number(s.toFixed(3)),
+        end: Number(e.toFixed(3)),
+      };
+    });
+  } else {
+    cutStartSec = Math.max(0, acousticFirstOnsetSec - leadPadSec);
+    cutEndSec = Math.min(totalDur, Math.max(cutStartSec + 0.12, acousticLastOffsetSec + tailPadSec));
+  }
+
+  const startSample = Math.max(0, Math.min(pcm.length - 1, Math.floor(cutStartSec * sr)));
+  const endSample = Math.max(startSample + 1, Math.min(pcm.length, Math.ceil(cutEndSec * sr)));
+  const sliced = pcm.slice(startSample, endSample);
+
+  const fadeInSamples = Math.min(Math.floor(sr * 0.01), Math.floor(sliced.length * 0.15));
+  for (let i = 0; i < fadeInSamples; i++) {
+    sliced[i] *= 0.5 - 0.5 * Math.cos((Math.PI * i) / Math.max(1, fadeInSamples));
+  }
+  const fadeOutSamples = Math.min(Math.floor(sr * 0.022), Math.floor(sliced.length * 0.2));
+  for (let i = 0; i < fadeOutSamples; i++) {
+    const idx = sliced.length - 1 - i;
+    sliced[idx] *= 0.5 - 0.5 * Math.cos((Math.PI * i) / Math.max(1, fadeOutSamples));
+  }
+
+  return {
+    pcm: sliced,
+    durationSec: sliced.length / sr,
+    cutStartSec: Number((startSample / sr).toFixed(4)),
+    calibratedNativeWords: calibratedWords,
+  };
+}
+
+/**
  * Parses ElevenLabs `/with-timestamps` character-level alignment into word-level timings
  * (1:1 port of islamicreelsupdated/src/lib/tts.functions.ts `parseElevenLabsTimings`).
  */
@@ -465,8 +860,8 @@ export function parseElevenLabsCharacterAlignment(
 }
 
 /**
- * 2-Stage Acoustic Pause-Island DP + Syllable-Valley Forced Aligner:
- * Locks every spoken Bulgarian word to real speech/silence islands and consonant onsets in PCM audio
+ * 2-Stage 5ms Sibilant-Aware Pause-Island DP + Monotonic Viterbi Forced Aligner:
+ * Locks every spoken Bulgarian word to real speech/silence islands and consonant/sibilant onsets in PCM audio
  * for TTS engines that do not return word timestamps (e.g. Gemini Studio TTS Charon, Google Cloud TTS).
  */
 export function alignAcousticPcmToSpokenTokens(
@@ -487,65 +882,112 @@ export function alignAcousticPcmToSpokenTokens(
     }));
   }
 
-  // 10ms RMS envelope
-  const frameSec = 0.01;
+  // 5ms RMS + ZCR envelope (captures unvoiced Bulgarian sibilants /с/, /ш/, /щ/, /ф/)
+  const frameSec = 0.005;
   const frameSamples = Math.max(1, Math.floor(sr * frameSec));
   const nFrames = Math.max(1, Math.floor(pcmData.length / frameSamples));
   const rms = new Float32Array(nFrames);
-  let peak = 0.001;
+  const zcr = new Float32Array(nFrames);
 
   for (let f = 0; f < nFrames; f++) {
     const off = f * frameSamples;
     let sq = 0;
+    let crossings = 0;
+    let prev = pcmData[off] || 0;
     for (let i = 0; i < frameSamples; i++) {
       const s = pcmData[off + i] || 0;
       sq += s * s;
+      if (i > 0 && ((s >= 0 && prev < 0) || (s < 0 && prev >= 0))) crossings++;
+      prev = s;
     }
-    const r = Math.sqrt(sq / frameSamples);
-    rms[f] = r;
-    if (r > peak) peak = r;
+    rms[f] = Math.sqrt(sq / frameSamples);
+    zcr[f] = crossings / frameSamples;
   }
 
-  const vowelThresh = peak * 0.032;
-  const onsetThresh = peak * 0.006;
+  const sortedRms = Array.from(rms).sort((a, b) => a - b);
+  const noiseFloor = sortedRms[Math.floor(nFrames * 0.1)] || 0;
+  const p95 = Math.max(0.001, sortedRms[Math.floor(nFrames * 0.95)] || sortedRms[nFrames - 1] || 0.001);
+
+  const voicedThresh = Math.max(noiseFloor * 2.8, p95 * 0.022);
+  const sibilantThresh = Math.max(noiseFloor * 2.0, p95 * 0.007);
+  const softTailThresh = Math.max(noiseFloor * 1.6, p95 * 0.005);
+
+  const isActiveFrame = (f: number) =>
+    rms[f] >= voicedThresh || (zcr[f] >= 0.16 && rms[f] >= sibilantThresh);
 
   const refineOnsetBack = (fIdx: number, minF: number) => {
     let cur = fIdx;
-    const limit = Math.max(minF, fIdx - 9);
-    while (cur > limit && rms[cur - 1] >= onsetThresh) cur--;
+    const limit = Math.max(minF, fIdx - 12);
+    while (
+      cur > limit &&
+      (rms[cur - 1] >= softTailThresh || (zcr[cur - 1] >= 0.14 && rms[cur - 1] >= noiseFloor * 1.5))
+    ) {
+      cur--;
+    }
     return Math.max(minF, cur - 1);
   };
 
   let firstFrame = 0;
-  while (firstFrame < nFrames - 1 && rms[firstFrame] < vowelThresh) firstFrame++;
+  while (
+    firstFrame < nFrames - 1 &&
+    !(isActiveFrame(firstFrame) && (isActiveFrame(firstFrame + 1) || rms[firstFrame + 1] >= sibilantThresh))
+  ) {
+    firstFrame++;
+  }
+  if (firstFrame >= nFrames - 1) firstFrame = 0;
   firstFrame = refineOnsetBack(firstFrame, 0);
 
   let lastFrame = nFrames - 1;
-  while (lastFrame > firstFrame && rms[lastFrame] < vowelThresh) lastFrame--;
+  while (
+    lastFrame > firstFrame &&
+    !(isActiveFrame(lastFrame) && (isActiveFrame(lastFrame - 1) || rms[lastFrame - 1] >= sibilantThresh))
+  ) {
+    lastFrame--;
+  }
+  if (lastFrame <= firstFrame) lastFrame = nFrames - 1;
+  for (let fwd = 0; fwd < 6 && lastFrame < nFrames - 1; fwd++) {
+    if (rms[lastFrame + 1] >= softTailThresh || (zcr[lastFrame + 1] >= 0.15 && rms[lastFrame + 1] >= noiseFloor * 1.4)) {
+      lastFrame++;
+    } else {
+      break;
+    }
+  }
 
-  // Cumulative compressed speech activity curve (pauses advance 0 phonetic progress)
+  // Positive log-energy onset flux (peaks at syllable/consonant releases)
+  const logE = new Float32Array(nFrames);
+  const onset = new Float32Array(nFrames);
+  const eps = noiseFloor * 0.5 + 1e-5;
+  for (let f = 0; f < nFrames; f++) {
+    logE[f] = Math.log(rms[f] + eps);
+    onset[f] = Math.max(0, logE[f] - logE[Math.max(0, f - 3)]);
+  }
+
+  // Cumulative compressed speech activity curve (silence pauses advance 0 phonetic progress)
   const speechEnergy = new Float64Array(nFrames + 1);
   for (let f = 0; f < nFrames; f++) {
-    const active = rms[f] >= onsetThresh ? Math.pow(rms[f] / peak, 0.3) : 0;
-    speechEnergy[f + 1] = speechEnergy[f] + active;
+    const active = isActiveFrame(f) || rms[f] >= softTailThresh;
+    const normRms = Math.min(1.5, rms[f] / p95);
+    const sibBoost = zcr[f] >= 0.16 && rms[f] >= sibilantThresh ? Math.min(0.5, normRms * 3.0) : 0;
+    const val = active ? Math.pow(Math.max(normRms, sibBoost), 0.25) : 0;
+    speechEnergy[f + 1] = speechEnergy[f] + val;
   }
   const totalSpeechE = Math.max(0.001, speechEnergy[lastFrame + 1] - speechEnergy[firstFrame]);
 
-  // Detect interior silence islands >= 110ms inside [firstFrame, lastFrame]
+  // Detect interior silence islands >= 85ms inside [firstFrame, lastFrame]
   interface PauseIsland {
     startFrame: number;
     endFrame: number;
     durSec: number;
   }
   const pauses: PauseIsland[] = [];
-  let fPtr = firstFrame + 5;
-  while (fPtr <= lastFrame - 5) {
-    if (rms[fPtr] < vowelThresh) {
+  let fPtr = firstFrame + 8;
+  while (fPtr <= lastFrame - 8) {
+    if (!isActiveFrame(fPtr)) {
       const s = fPtr;
-      while (fPtr <= lastFrame && rms[fPtr] < vowelThresh) fPtr++;
+      while (fPtr <= lastFrame && !isActiveFrame(fPtr)) fPtr++;
       const dur = (fPtr - s) * frameSec;
-      if (dur >= 0.11 && fPtr <= lastFrame - 3) {
-        const refinedEnd = refineOnsetBack(fPtr, s + 2);
+      if (dur >= 0.085 && fPtr <= lastFrame - 5) {
+        const refinedEnd = refineOnsetBack(fPtr, s + 3);
         pauses.push({ startFrame: s, endFrame: refinedEnd, durSec: dur });
       }
     } else {
@@ -557,7 +999,7 @@ export function alignAcousticPcmToSpokenTokens(
   for (let i = 0; i < W; i++) cumPhon[i + 1] = cumPhon[i] + flatSpokenTokens[i].phonWeight;
   const totalPhon = cumPhon[W] || 1;
 
-  const pauseSkipCost = (dur: number) => (dur >= 0.34 ? 5.0 : dur >= 0.22 ? 1.8 : 0.65);
+  const pauseSkipCost = (dur: number) => (dur >= 0.32 ? 5.0 : dur >= 0.2 ? 1.8 : 0.6);
 
   const P = pauses.length;
   interface IslandSpan {
@@ -574,13 +1016,11 @@ export function alignAcousticPcmToSpokenTokens(
     const prevPauseArr = Array.from({ length: P }, () => new Int32Array(W).fill(-1));
     const prevWordArr = Array.from({ length: P }, () => new Int32Array(W).fill(0));
 
-    // Cumulative skip cost of pauses 0..p-1
     const prefSkipCost = new Float64Array(P + 1);
     for (let p = 0; p < P; p++) prefSkipCost[p + 1] = prefSkipCost[p] + pauseSkipCost(pauses[p].durSec);
 
     for (let p = 0; p < P; p++) {
       const pFracE = (speechEnergy[pauses[p].startFrame] - speechEnergy[firstFrame]) / totalSpeechE;
-      // Only consider word boundaries within reasonable window around pFracE unless W is small
       const centerW = Math.round(pFracE * W);
       const minW = Math.max(1, Math.min(W - 1, centerW - Math.max(24, Math.ceil(W * 0.35))));
       const maxW = Math.min(W - 1, Math.max(1, centerW + Math.max(24, Math.ceil(W * 0.35))));
@@ -589,18 +1029,17 @@ export function alignAcousticPcmToSpokenTokens(
         const tok = flatSpokenTokens[w - 1];
         const pauseMatchBonus =
           tok.pausePrior >= 2
-            ? pauses[p].durSec >= 0.42
+            ? pauses[p].durSec >= 0.38
               ? -1.4
               : -0.7
             : tok.pausePrior === 1
               ? pauses[p].durSec < 0.6
                 ? -1.1
                 : -0.4
-              : pauses[p].durSec >= 0.35
+              : pauses[p].durSec >= 0.32
                 ? 1.8
                 : 0.65;
 
-        // Option A: skip pauses 0..p-1 and make `p` the first matched pause at word boundary `w`
         if (p <= 3) {
           let skippedStrong0 = 0;
           for (let k = 0; k < w - 1; k++) {
@@ -620,7 +1059,6 @@ export function alignAcousticPcmToSpokenTokens(
           }
         }
 
-        // Option B: transition from matched pause `prevP` (allowing up to 3 skipped pauses)
         const minPrevP = Math.max(0, p - 4);
         for (let prevP = p - 1; prevP >= minPrevP; prevP--) {
           const skipBetweenCost = prefSkipCost[p] - prefSkipCost[prevP + 1];
@@ -654,10 +1092,9 @@ export function alignAcousticPcmToSpokenTokens(
       }
     }
 
-    // Find best final matched pause (allowing trailing short pauses to be skipped)
     let bestEndP = -1;
     let bestEndW = -1;
-    let bestTotalCost = prefSkipCost[P] + 8.0; // baseline of skipping all pauses
+    let bestTotalCost = prefSkipCost[P] + 8.0;
     for (let p = Math.max(0, P - 4); p < P; p++) {
       const tailSkip = prefSkipCost[P] - prefSkipCost[p + 1];
       const lastEndE = (speechEnergy[pauses[p].endFrame] - speechEnergy[firstFrame]) / totalSpeechE;
@@ -717,46 +1154,164 @@ export function alignAcousticPcmToSpokenTokens(
     islands.push({ wStart: 0, wEnd: W, fStart: firstFrame, fEnd: lastFrame + 1 });
   }
 
-  // Sub-island syllable-energy interpolation + ±70ms local RMS valley snapping
+  // Stage 2: Sub-island Monotonic Viterbi DP over 5ms dip + onset boundaries
+  const boundaryCost = new Float32Array(nFrames + 1);
+  for (let f = 0; f < nFrames; f++) {
+    const dipNorm = Math.min(1.2, rms[f] / p95);
+    // Penalize splitting inside an ongoing sibilant fricative, but never at a sibilant word onset
+    const midSibilantPenalty =
+      f > 0 && zcr[f - 1] >= 0.2 && zcr[f] >= 0.2 && rms[f - 1] >= sibilantThresh && rms[f] >= sibilantThresh
+        ? 0.22
+        : 0;
+    const onsetReward = Math.min(0.45, onset[Math.min(nFrames - 1, f + 1)] * 0.22);
+    boundaryCost[f] = dipNorm * 0.72 - onsetReward + midSibilantPenalty;
+  }
+
   const out: RawSpokenWordTiming[] = [];
   for (const isl of islands) {
     const count = isl.wEnd - isl.wStart;
     if (count <= 0) continue;
 
+    if (count === 1 || isl.fEnd - isl.fStart <= count * 4) {
+      const span = Math.max(count, isl.fEnd - isl.fStart);
+      const subPhon = new Float64Array(count + 1);
+      for (let i = 0; i < count; i++) subPhon[i + 1] = subPhon[i] + flatSpokenTokens[isl.wStart + i].phonWeight;
+      const tot = subPhon[count] || 1;
+      for (let i = 0; i < count; i++) {
+        const st = (isl.fStart + (subPhon[i] / tot) * span) * frameSec;
+        const en = Math.max(st + 0.04, (isl.fStart + (subPhon[i + 1] / tot) * span) * frameSec);
+        out.push({
+          word: flatSpokenTokens[isl.wStart + i].raw,
+          start: Number(st.toFixed(3)),
+          end: Number(en.toFixed(3)),
+        });
+      }
+      continue;
+    }
+
+    const totalIslFrames = isl.fEnd - isl.fStart;
+    const minWordFrames = Math.max(4, Math.min(9, Math.floor(totalIslFrames / Math.max(1, count * 1.35))));
+
+    const islWeights = new Float64Array(count);
     const subPhon = new Float64Array(count + 1);
     for (let i = 0; i < count; i++) {
-      subPhon[i + 1] = subPhon[i] + flatSpokenTokens[isl.wStart + i].phonWeight;
+      const tok = flatSpokenTokens[isl.wStart + i];
+      const finalLen = tok.pausePrior >= 2 ? 0.25 : tok.pausePrior === 1 ? 0.12 : 0;
+      const wVal = tok.phonWeight + finalLen;
+      islWeights[i] = wVal;
+      subPhon[i + 1] = subPhon[i] + wVal;
     }
     const subTot = subPhon[count] || 1;
     const e0 = speechEnergy[isl.fStart];
     const eSpan = Math.max(0.001, speechEnergy[isl.fEnd] - e0);
 
-    const wordFrames: number[] = [isl.fStart];
+    const expectedF = new Int32Array(count + 1);
+    expectedF[0] = isl.fStart;
+    expectedF[count] = isl.fEnd;
     for (let k = 1; k < count; k++) {
       const targetE = e0 + (subPhon[k] / subTot) * eSpan;
-      const lo = Math.min(isl.fEnd - 1, wordFrames[k - 1] + 2);
-      const hi = Math.max(lo, isl.fEnd - (count - k) * 2);
-
-      let expectedF = lo;
+      const lo = Math.max(isl.fStart + k * minWordFrames, expectedF[k - 1] + minWordFrames);
+      const hi = Math.max(lo, isl.fEnd - (count - k) * minWordFrames);
+      let found = lo;
       for (let fIdx = lo; fIdx <= hi; fIdx++) {
-        expectedF = fIdx;
+        found = fIdx;
         if (speechEnergy[fIdx] >= targetE) break;
       }
+      expectedF[k] = found;
+    }
 
-      const searchLo = Math.max(lo, expectedF - 7);
-      const searchHi = Math.min(hi, expectedF + 7);
-      let bestF = expectedF;
-      let bestScore = 1e9;
-      for (let cand = searchLo; cand <= searchHi; cand++) {
-        const score = rms[cand] / peak + Math.abs(cand - expectedF) * 0.04;
-        if (score < bestScore) {
-          bestScore = score;
-          bestF = cand;
+    const winRadius = 56; // ±280ms search band around phonetic expectation
+    const winLo = new Int32Array(count);
+    const winHi = new Int32Array(count);
+    for (let k = 1; k < count; k++) {
+      const absLo = isl.fStart + k * minWordFrames;
+      const absHi = Math.max(absLo, isl.fEnd - (count - k) * minWordFrames);
+      winLo[k] = Math.max(absLo, Math.min(absHi, expectedF[k] - winRadius));
+      winHi[k] = Math.max(winLo[k], Math.min(absHi, expectedF[k] + winRadius));
+    }
+
+    const INF = 1e9;
+    const dpRows: Float64Array[] = new Array(count);
+    const backRows: Int32Array[] = new Array(count);
+
+    for (let k = 1; k < count; k++) {
+      const len = winHi[k] - winLo[k] + 1;
+      const dpRow = new Float64Array(len).fill(INF);
+      const backRow = new Int32Array(len).fill(isl.fStart);
+      const wordTargetFrac = Math.max(0.012, islWeights[k - 1] / subTot);
+      const expectedSpanFrames = wordTargetFrac * totalIslFrames;
+      const maxSpanFrames = Math.max(90, Math.round(expectedSpanFrames * 2.8));
+
+      if (k === 1) {
+        for (let idx = 0; idx < len; idx++) {
+          const f = winLo[1] + idx;
+          const eFrac = Math.max(0.002, (speechEnergy[f] - e0) / eSpan);
+          const ratio = Math.max(0.25, Math.min(4.0, eFrac / wordTargetFrac));
+          const durCost = Math.pow(Math.log(ratio), 2) * 1.8;
+          const anchorCost = Math.abs(f - expectedF[1]) * 0.008;
+          dpRow[idx] = boundaryCost[f] + durCost + anchorCost;
+          backRow[idx] = isl.fStart;
+        }
+      } else {
+        const prevLo = winLo[k - 1];
+        const prevHi = winHi[k - 1];
+        const prevDp = dpRows[k - 1];
+
+        for (let idx = 0; idx < len; idx++) {
+          const f = winLo[k] + idx;
+          const pMin = Math.max(prevLo, f - maxSpanFrames);
+          const pMax = Math.min(prevHi, f - minWordFrames);
+          let bestCost = INF;
+          let bestPrev = pMin;
+
+          for (let pf = pMin; pf <= pMax; pf++) {
+            const base = prevDp[pf - prevLo];
+            if (base >= INF / 2) continue;
+            const eFrac = Math.max(0.002, (speechEnergy[f] - speechEnergy[pf]) / eSpan);
+            const ratio = Math.max(0.25, Math.min(4.0, eFrac / wordTargetFrac));
+            const durCost = Math.pow(Math.log(ratio), 2) * 1.8;
+            if (base + durCost < bestCost) {
+              bestCost = base + durCost;
+              bestPrev = pf;
+            }
+          }
+
+          const anchorCost = Math.abs(f - expectedF[k]) * 0.008;
+          dpRow[idx] = bestCost + boundaryCost[f] + anchorCost;
+          backRow[idx] = bestPrev;
         }
       }
-      wordFrames.push(bestF);
+
+      dpRows[k] = dpRow;
+      backRows[k] = backRow;
     }
-    wordFrames.push(Math.max(wordFrames[wordFrames.length - 1] + 2, isl.fEnd));
+
+    // Choose optimal final boundary taking the last word's share into account
+    const lastK = count - 1;
+    const lastTargetFrac = Math.max(0.012, islWeights[lastK] / subTot);
+    const lastDp = dpRows[lastK];
+    let bestLastF = expectedF[lastK];
+    let bestFinalScore = INF;
+    for (let idx = 0; idx < lastDp.length; idx++) {
+      const f = winLo[lastK] + idx;
+      const eFrac = Math.max(0.002, (speechEnergy[isl.fEnd] - speechEnergy[f]) / eSpan);
+      const ratio = Math.max(0.25, Math.min(4.0, eFrac / lastTargetFrac));
+      const tailCost = lastDp[idx] + Math.pow(Math.log(ratio), 2) * 1.8;
+      if (tailCost < bestFinalScore) {
+        bestFinalScore = tailCost;
+        bestLastF = f;
+      }
+    }
+
+    const wordFrames = new Array<number>(count + 1);
+    wordFrames[0] = isl.fStart;
+    wordFrames[count] = isl.fEnd;
+    let curF = bestLastF;
+    for (let k = lastK; k >= 1; k--) {
+      wordFrames[k] = curF;
+      const idx = Math.max(0, Math.min(backRows[k].length - 1, curF - winLo[k]));
+      curF = backRows[k][idx];
+    }
 
     for (let i = 0; i < count; i++) {
       const st = wordFrames[i] * frameSec;
@@ -782,6 +1337,31 @@ function foldBulgarianPhonetic(s: string): string {
     .replace(/(.)\1+/g, "$1");
 }
 
+function editSimilarity(a: string, b: string): number {
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  const la = a.length;
+  const lb = b.length;
+  const maxLen = Math.max(la, lb);
+  if (maxLen === 0) return 1;
+  const dp = new Int32Array(lb + 1);
+  for (let j = 0; j <= lb; j++) dp[j] = j;
+  for (let i = 1; i <= la; i++) {
+    let prev = dp[0];
+    dp[0] = i;
+    for (let j = 1; j <= lb; j++) {
+      const tmp = dp[j];
+      if (a[i - 1] === b[j - 1]) {
+        dp[j] = prev;
+      } else {
+        dp[j] = 1 + Math.min(prev, dp[j], dp[j - 1]);
+      }
+      prev = tmp;
+    }
+  }
+  return Math.max(0, 1 - dp[lb] / maxLen);
+}
+
 function bigramSimilarity(a: string, b: string): number {
   if (!a || !b) return 0;
   if (a === b) return 1;
@@ -801,6 +1381,10 @@ function bigramSimilarity(a: string, b: string): number {
     }
   }
   return (2 * hits) / (a.length + b.length - 2);
+}
+
+function lexicalSimilarity(a: string, b: string): number {
+  return Math.max(editSimilarity(a, b), bigramSimilarity(a, b));
 }
 
 /**
@@ -831,7 +1415,7 @@ export function alignExternalSpokenTimingsToExpected(
     for (let i = 0; i < M; i++) {
       const a = foldBulgarianPhonetic(expectedTokens[i].clean);
       const b = foldBulgarianPhonetic(externalTimings[i].word);
-      if (a !== b && bigramSimilarity(a, b) < 0.55) mismatches++;
+      if (a !== b && lexicalSimilarity(a, b) < 0.55) mismatches++;
     }
     if (mismatches <= Math.max(2, Math.floor(M * 0.15))) {
       return expectedTokens.map((t, i) => ({
@@ -898,8 +1482,8 @@ export function alignExternalSpokenTimingsToExpected(
         if (concatExt === targetFold) {
           penalty = (k - 1) * 0.005;
         } else {
-          const sim = bigramSimilarity(concatExt, targetFold);
-          if (sim >= 0.6) {
+          const sim = lexicalSimilarity(concatExt, targetFold);
+          if (sim >= 0.58) {
             penalty = (1 - sim) * 0.8 + (k - 1) * 0.015;
           } else if (k === 1) {
             penalty = 1.05;
@@ -1141,10 +1725,11 @@ export function groupWordsIntoSubtitlePhrases(
 }
 
 /**
- * Zero-lag phrase & single-word selector:
- * - Immediately advances to the next phrase at `nextPhrase.startSec - 0.015` (0ms overlap lag).
- * - Never highlights two words at once.
- * - Drops highlight cleanly during genuine speaker silence pauses (`> 220ms`).
+ * Zero-lag, zero-flicker phrase & single-word selector:
+ * - Hands off cleanly between contiguous phrases (`gap < 350ms`) on the exact same millisecond
+ *   so the dark subtitle box never blinks out for 1-2 frames during breathing pauses.
+ * - Never highlights two words at once, snapping on at `word.start - 16ms` (half a 30fps frame)
+ *   and releasing cleanly within 45ms after the word ends.
  */
 export function selectActiveSubtitlePhraseAndWord(
   phrases: SubtitlePhraseGroup[],
@@ -1152,19 +1737,26 @@ export function selectActiveSubtitlePhraseAndWord(
 ): { phrase: SubtitlePhraseGroup; activeWordIndex: number } | null {
   if (!phrases || phrases.length === 0) return null;
 
+  const LEAD = 0.016;
   let activePhraseIdx = -1;
   for (let i = 0; i < phrases.length; i++) {
     const p = phrases[i];
     const prevEnd = i > 0 ? phrases[i - 1].endSec : -1;
     const nextStart = i + 1 < phrases.length ? phrases[i + 1].startSec : Number.POSITIVE_INFINITY;
+    const gapFromPrev = i > 0 ? p.startSec - prevEnd : 1;
+    const gapToNext = i + 1 < phrases.length ? nextStart - p.endSec : 1;
 
     const minStart =
       i === 0
         ? Math.max(0, p.startSec - 0.03)
-        : p.startSec - prevEnd > 0.045
-          ? Math.max(prevEnd + 0.01, p.startSec - 0.03)
-          : p.startSec - 0.015;
-    const maxEnd = Math.min(p.endSec + 0.12, nextStart - 0.015);
+        : gapFromPrev < 0.35
+          ? p.startSec - LEAD
+          : Math.max(prevEnd + 0.02, p.startSec - 0.03);
+
+    const maxEnd =
+      i + 1 < phrases.length && gapToNext < 0.35
+        ? nextStart - LEAD
+        : Math.min(p.endSec + 0.14, nextStart - 0.02);
 
     if (t >= minStart && t < maxEnd) {
       activePhraseIdx = i;
@@ -1176,7 +1768,7 @@ export function selectActiveSubtitlePhraseAndWord(
 
   let candidateIdx = -1;
   for (let k = 0; k < phrase.words.length; k++) {
-    if (t >= phrase.words[k].start - 0.015) {
+    if (t >= phrase.words[k].start - LEAD) {
       candidateIdx = k;
     } else {
       break;
@@ -1189,10 +1781,10 @@ export function selectActiveSubtitlePhraseAndWord(
 
   const cw = phrase.words[candidateIdx];
   const nextWord = candidateIdx + 1 < phrase.words.length ? phrase.words[candidateIdx + 1] : null;
-  const contiguousNext = nextWord && nextWord.start - cw.end <= 0.22;
+  const contiguousNext = nextWord && nextWord.start - cw.end <= 0.14;
 
   const activeWordIndex =
-    t <= cw.end + 0.09 || (contiguousNext && t < nextWord!.start - 0.015) ? candidateIdx : -1;
+    t <= cw.end + 0.045 || (contiguousNext && t < nextWord!.start - LEAD) ? candidateIdx : -1;
 
   return { phrase, activeWordIndex };
 }

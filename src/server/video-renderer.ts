@@ -894,9 +894,25 @@ export async function renderCarCommercialVideo(
       outputMasterMp3Path: masterAudioPath,
     });
 
+    const totalFrames = Math.max(1, Math.round(narration.totalDurationSec * FPS));
+    const exactDurationSec = totalFrames / FPS;
+    if (narration.timedSegments.length > 0) {
+      const lastIdx = narration.timedSegments.length - 1;
+      const lastSeg = narration.timedSegments[lastIdx];
+      const clampedEnd = Number(exactDurationSec.toFixed(3));
+      narration.timedSegments[lastIdx] = {
+        ...lastSeg,
+        endSec: clampedEnd,
+        durationSec:
+          lastSeg.startSec !== undefined
+            ? Number(Math.max(0.1, clampedEnd - lastSeg.startSec).toFixed(3))
+            : lastSeg.durationSec,
+      };
+    }
+
     job.segments = narration.timedSegments;
     job.wordTimings = narration.wordTimings;
-    job.durationSec = narration.totalDurationSec;
+    job.durationSec = Number(exactDurationSec.toFixed(2));
     job.ttsEngineUsed = narration.engineUsedLabel;
     job.status = "rendering_video";
     job.progress = 26;
@@ -972,6 +988,7 @@ export async function renderCarCommercialVideo(
     if (shots.length === 0) {
       throw new Error("Няма налични снимки за рендиране на видеото.");
     }
+    shots[shots.length - 1].endSec = exactDurationSec;
 
     // Step 3: Render dedicated 1080p Cover Thumbnail JPEG (prefer first exterior shot)
     const heroExteriorShot = shots.find((s) => s.zone === "exterior") || shots[0];
@@ -984,7 +1001,6 @@ export async function renderCarCommercialVideo(
     });
 
     // Step 4: Pipe 30fps RGBA frames into FFmpeg True H.264 High@L4.1 MP4 encoder
-    const totalFrames = Math.max(30, Math.ceil(narration.totalDurationSec * FPS));
     const phrases = groupWordsIntoSubtitlePhrases(
       narration.wordTimings,
       req.aspectRatio === "9:16" ? 3 : 5,
@@ -1009,7 +1025,7 @@ export async function renderCarCommercialVideo(
           "-i",
           "pipe:0",
           "-i",
-          masterAudioPath,
+          narration.masterWavPath || masterAudioPath,
           "-map",
           "0:v:0",
           "-map",
@@ -1036,6 +1052,10 @@ export async function renderCarCommercialVideo(
           "192k",
           "-ar",
           "44100",
+          "-frames:v",
+          String(totalFrames),
+          "-t",
+          exactDurationSec.toFixed(4),
           "-movflags",
           "+faststart",
           "-shortest",
@@ -1091,6 +1111,10 @@ export async function renderCarCommercialVideo(
       };
 
       pumpFrames();
+    }).finally(async () => {
+      if (narration.masterWavPath && narration.masterWavPath !== masterAudioPath) {
+        await fs.unlink(narration.masterWavPath).catch(() => {});
+      }
     });
 
     const videoSha256 = await computeFileSha256(outputMp4Path);
