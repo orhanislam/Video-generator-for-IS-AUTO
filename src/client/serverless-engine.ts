@@ -21,9 +21,15 @@ import type { BootstrapResponse, ClientCarListing } from "./api";
 import { synthesizeBrowserBulgarianAudio } from "./browser-tts";
 import { parseMobileBgHtmlInBrowser, renderCarVideoInBrowser } from "./browser-video-renderer";
 
+const BUILD_TAG =
+  (typeof import.meta !== "undefined" && import.meta.url
+    ? import.meta.url.split("/").pop()?.split("?")[0] || "v3"
+    : "v3"
+  ).replace(/[^a-zA-Z0-9_-]/g, "") || "v3";
+
 const LS_SETTINGS = "isauto_studio_settings_v1";
 const LS_AUTOPILOT = "isauto_studio_autopilot_v1";
-const LS_INVENTORY = "isauto_studio_inventory_v2_clip";
+const LS_INVENTORY = `isauto_studio_inventory_${BUILD_TAG}`;
 const LS_JOBS = "isauto_studio_jobs_v1";
 const LS_LEDGER = "isauto_studio_ledger_v1";
 
@@ -79,7 +85,9 @@ let cachedSeed: BootstrapResponse | null = null;
 
 async function getSeed(): Promise<BootstrapResponse> {
   if (cachedSeed) return cachedSeed;
-  const res = await fetch("./static-data/bootstrap.json");
+  const res = await fetch(`./static-data/bootstrap.json?v=${encodeURIComponent(BUILD_TAG)}`, {
+    cache: "no-cache",
+  });
   if (!res.ok) throw new Error("Неуспешно зареждане на статичния каталог.");
   cachedSeed = (await res.json()) as BootstrapResponse;
   return cachedSeed;
@@ -133,7 +141,10 @@ async function loadStaticCarBundle(carId: string): Promise<StaticCarBundle> {
   const cached = staticCarBundleCache.get(carId);
   if (cached) return cached;
   try {
-    const res = await fetch(`./static-data/cars/${encodeURIComponent(carId)}.json`);
+    const res = await fetch(
+      `./static-data/cars/${encodeURIComponent(carId)}.json?v=${encodeURIComponent(BUILD_TAG)}`,
+      { cache: "no-cache" },
+    );
     if (res.ok) {
       const raw = (await res.json()) as any;
       const bundle: StaticCarBundle =

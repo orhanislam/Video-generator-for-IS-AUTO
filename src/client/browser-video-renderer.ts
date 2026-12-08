@@ -799,14 +799,19 @@ export async function parseMobileBgHtmlInBrowser(
   });
 
   const clip = await getBrowserClipClassifier();
+  const binExt = "a photo of a car seen from the outside";
+  const binInt = "a photo taken inside a car cabin interior";
   const extLabels = [
-    "full exterior view of a whole car or SUV parked outside",
-    "close up of car wheel tire rim or exterior headlight or side mirror",
+    "exterior photo of a whole car, sedan, coupe, SUV, or pickup truck parked outside",
+    "front, side, or rear exterior view of a car with license plate outside a building",
+    "close-up exterior photo of a car wheel, tire, alloy rim, headlight, or side mirror",
+    "exterior view of an open pickup truck cargo bed or car trunk from outside",
   ];
   const intLabels = [
-    "car interior dashboard steering wheel and center console",
-    "car interior front or rear passenger seats upholstery",
-    "close up of car interior door panel buttons multimedia screen or gear shifter",
+    "interior view inside a car cabin showing steering wheel, dashboard, and gauges",
+    "interior photo of car front seats or rear passenger seats upholstery inside cabin",
+    "close-up interior photo of car infotainment screen, backup camera display, or gear shifter",
+    "close-up interior photo of car door panel buttons, speaker grille, sunroof, or trunk switch",
   ];
   const allLabels = [...extLabels, ...intLabels];
 
@@ -820,15 +825,18 @@ export async function parseMobileBgHtmlInBrowser(
 
     if (clip) {
       try {
-        const preds: Array<{ label: string; score: number }> = await clip(u, allLabels);
+        const [binPreds, preds]: [
+          Array<{ label: string; score: number }>,
+          Array<{ label: string; score: number }>,
+        ] = await Promise.all([clip(u, [binExt, binInt]), clip(u, allLabels)]);
+        const bExt = binPreds.find((p) => p.label === binExt)?.score ?? 0.5;
         let extS = 0;
-        let intS = 0;
         for (const p of preds) {
           if (extLabels.includes(p.label)) extS += p.score;
-          else intS += p.score;
         }
-        zone = extS >= intS ? "exterior" : "interior";
-        conf = Number(Math.max(extS, intS).toFixed(2));
+        const ensExt = bExt * 0.55 + extS * 0.45;
+        zone = ensExt >= 0.5 ? "exterior" : "interior";
+        conf = Number(Math.max(ensExt, 1 - ensExt).toFixed(2));
         reason = zone === "exterior" ? "CLIP Vision: Екстериор" : "CLIP Vision: Интериор";
       } catch {}
     }

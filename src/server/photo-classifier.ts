@@ -22,18 +22,25 @@ export interface RawPhotoAnalysisMetrics {
   plateWhitePx: number;
 }
 
-const CLIP_EXT_FULL_LABEL = "full exterior view of a whole car or SUV parked outside";
+const CLIP_BINARY_EXT = "a photo of a car seen from the outside";
+const CLIP_BINARY_INT = "a photo taken inside a car cabin interior";
+
+const CLIP_EXT_FULL_LABELS = [
+  "exterior photo of a whole car, sedan, coupe, SUV, or pickup truck parked outside",
+  "front, side, or rear exterior view of a car with license plate outside a building",
+];
 const CLIP_EXT_DETAIL_LABELS = [
-  "close up of car wheel tire rim brake or exterior headlight or side mirror",
-  "open pickup truck bed or exterior car body panel",
+  "close-up exterior photo of a car wheel, tire, alloy rim, headlight, or side mirror",
+  "exterior view of an open pickup truck cargo bed or car trunk from outside",
 ];
 const CLIP_INT_LABELS = [
-  "car interior dashboard steering wheel and center console",
-  "car interior front or rear passenger seats upholstery",
-  "close up of car interior door panel buttons multimedia screen gear shifter or trunk switch",
+  "interior view inside a car cabin showing steering wheel, dashboard, and gauges",
+  "interior photo of car front seats or rear passenger seats upholstery inside cabin",
+  "close-up interior photo of car infotainment screen, backup camera display, or gear shifter",
+  "close-up interior photo of car door panel buttons, speaker grille, sunroof, or trunk switch",
 ];
 const CLIP_ALL_ZONE_LABELS = [
-  CLIP_EXT_FULL_LABEL,
+  ...CLIP_EXT_FULL_LABELS,
   ...CLIP_EXT_DETAIL_LABELS,
   ...CLIP_INT_LABELS,
 ];
@@ -304,18 +311,20 @@ function scorePhotoOutdoorDaylight(
 }
 
 const BULGARIAN_CLIP_REASON_MAP: Record<string, string> = {
-  [CLIP_EXT_FULL_LABEL]: "CLIP Vision: цял външен изглед на автомобила",
+  [CLIP_EXT_FULL_LABELS[0]]: "CLIP Vision: цял външен изглед на автомобила",
+  [CLIP_EXT_FULL_LABELS[1]]: "CLIP Vision: външен изглед (отпред / профил / отзад)",
   [CLIP_EXT_DETAIL_LABELS[0]]: "CLIP Vision: външен детайл (джанта / фар / огледало)",
   [CLIP_EXT_DETAIL_LABELS[1]]: "CLIP Vision: външна каросерия / багажник отвън",
-  [CLIP_INT_LABELS[0]]: "CLIP Vision: интериор — волан, табло и централна конзола",
+  [CLIP_INT_LABELS[0]]: "CLIP Vision: интериор — волан, табло и уреди",
   [CLIP_INT_LABELS[1]]: "CLIP Vision: интериор — предни / задни седалки и салон",
-  [CLIP_INT_LABELS[2]]: "CLIP Vision: интериор — мултимедия, бутони и панел на врата",
+  [CLIP_INT_LABELS[2]]: "CLIP Vision: интериор — мултимедия, камера и скоростен лост",
+  [CLIP_INT_LABELS[3]]: "CLIP Vision: интериор — бутони на врата, озвучаване и детайли",
 };
 
 /**
- * Classifies all photos of a car listing into Exterior vs Interior using Neural CLIP Vision
- * (`Xenova/clip-vit-base-patch32`) + Outdoor Daylight verification.
- * Also orders full-car exterior angles ahead of close-up wheel/mirror exterior details.
+ * Classifies all photos of a car listing into Exterior vs Interior using a 2-Stage Neural CLIP Vision
+ * Ensemble (`Xenova/clip-vit-base-patch32`: Binary Outside-vs-Inside + 8-Class Automotive Anatomy)
+ * + Outdoor Daylight verification. Orders full-car exterior angles ahead of close-up wheel/mirror details.
  */
 export async function classifyCarGalleryPhotos(
   photoUrls: string[],
@@ -381,27 +390,42 @@ export async function classifyCarGalleryPhotos(
 
     if (clip) {
       try {
-        const preds: Array<{ label: string; score: number }> = await clip(
-          entry.localPath,
-          CLIP_ALL_ZONE_LABELS,
-        );
+        const [binPreds, finePreds]: [
+          Array<{ label: string; score: number }>,
+          Array<{ label: string; score: number }>,
+        ] = await Promise.all([
+          clip(entry.localPath, [CLIP_BINARY_EXT, CLIP_BINARY_INT]),
+          clip(entry.localPath, CLIP_ALL_ZONE_LABELS),
+        ]);
+
+        const binaryExtScore = binPreds.find((p) => p.label === CLIP_BINARY_EXT)?.score ?? 0.5;
+
         let extFullScore = 0;
         let extDetailScore = 0;
-        let intScore = 0;
-        let topPred = preds[0];
+        let intFineScore = 0;
 
-        for (const p of preds) {
-          if (p.label === CLIP_EXT_FULL_LABEL) extFullScore += p.score;
+        for (const p of finePreds) {
+          if (CLIP_EXT_FULL_LABELS.includes(p.label)) extFullScore += p.score;
           else if (CLIP_EXT_DETAIL_LABELS.includes(p.label)) extDetailScore += p.score;
-          else intScore += p.score;
+          else intFineScore += p.score;
         }
 
-        const totalExt = extFullScore + extDetailScore;
-        zone = totalExt >= intScore ? "exterior" : "interior";
-        confidence = Number(Math.max(totalExt, intScore).toFixed(2));
-        isFullExterior = zone === "exterior" && extFullScore >= extDetailScore * 0.7;
+        const fineExtScore = extFullScore + extDetailScore;
+        const ensembleExtScore = binaryExtScore * 0.55 + fineExtScore * 0.45;
+        const ensembleIntScore = 1 - ensembleExtScore;
+
+        zone = ensembleExtScore >= 0.5 ? "exterior" : "interior";
+        confidence = Number(Math.max(ensembleExtScore, ensembleIntScore).toFixed(2));
+        isFullExterior =
+          zone === "exterior" && (binaryExtScore >= 0.72 && extDetailScore < 0.55);
+
+        const matchingZonePred = finePreds.find((p) =>
+          zone === "exterior"
+            ? CLIP_EXT_FULL_LABELS.includes(p.label) || CLIP_EXT_DETAIL_LABELS.includes(p.label)
+            : CLIP_INT_LABELS.includes(p.label),
+        );
         reason =
-          BULGARIAN_CLIP_REASON_MAP[topPred?.label] ||
+          (matchingZonePred && BULGARIAN_CLIP_REASON_MAP[matchingZonePred.label]) ||
           (zone === "exterior" ? "CLIP Vision: Екстериор" : "CLIP Vision: Интериор");
 
         // Evaluate CLIP outdoor vs indoor on the first 4 full exterior shots

@@ -478,15 +478,16 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                         className={`photo-thumb-card ${p.excluded ? "excluded" : ""}`}
                         title={p.zoneReason}
                       >
+                        <span className="photo-zone-tag exterior">ЕКСТЕРИОР</span>
                         {src && <img src={src} alt="Екстериор" />}
                         <div className="photo-thumb-overlay">
                           <button
                             type="button"
                             className="thumb-mini-btn"
                             onClick={() => handlePhotoZoneSwap(p)}
-                            title="Премести във Вътрешни (Интериор)"
+                            title="Премести тази снимка във Вътрешни (Интериор)"
                           >
-                            <ArrowLeftRight size={11} /> Интериор
+                            <ArrowLeftRight size={11} /> Премести →
                           </button>
                           <button
                             type="button"
@@ -522,15 +523,16 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                         className={`photo-thumb-card ${p.excluded ? "excluded" : ""}`}
                         title={p.zoneReason}
                       >
+                        <span className="photo-zone-tag interior">ИНТЕРИОР</span>
                         {src && <img src={src} alt="Интериор" />}
                         <div className="photo-thumb-overlay">
                           <button
                             type="button"
                             className="thumb-mini-btn"
                             onClick={() => handlePhotoZoneSwap(p)}
-                            title="Премести във Външни (Екстериор)"
+                            title="Премести тази снимка във Външни (Екстериор)"
                           >
-                            <ArrowLeftRight size={11} /> Екстериор
+                            <ArrowLeftRight size={11} /> ← Премести
                           </button>
                           <button
                             type="button"
