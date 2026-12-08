@@ -68,6 +68,18 @@ function decorateCarsWithLocalPhotoUrls<T extends { photos: Array<{ localCachePa
   }));
 }
 
+// 0. Healthcheck & Keep-Alive Endpoint (for Docker / Cloud / cron-job.org keep-alive)
+app.get("/api/health", (_req, res) => {
+  const sofia = getSofiaTime();
+  res.json({
+    ok: true,
+    service: "is-auto-varna-video-studio",
+    sofiaTime: sofia.timeHms,
+    sofiaDate: sofia.dateYmd,
+    uptimeSec: Math.round(process.uptime()),
+  });
+});
+
 // 1. Studio Bootstrap State
 app.get("/api/bootstrap", async (_req, res) => {
   try {
