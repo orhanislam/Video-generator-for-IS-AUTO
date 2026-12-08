@@ -7,10 +7,13 @@ ENV PORT=7860
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
+    python3 \
+    python3-pip \
     fonts-roboto \
     fonts-dejavu-core \
     ca-certificates \
     tzdata \
+  && pip3 install --break-system-packages --no-cache-dir edge-tts \
   && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

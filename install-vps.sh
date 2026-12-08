@@ -8,9 +8,10 @@ echo "=========================================================="
 
 export DEBIAN_FRONTEND=noninteractive
 
-echo "[1/5] Инсталиране на FFmpeg, шрифтове за кирилица и базови пакети..."
+echo "[1/5] Инсталиране на FFmpeg, Python edge-tts (BorislavNeural), шрифтове и пакети..."
 sudo apt-get update -qq
-sudo apt-get install -y -qq curl git ffmpeg fonts-roboto fonts-dejavu-core ca-certificates tzdata
+sudo apt-get install -y -qq curl git ffmpeg python3 python3-pip fonts-roboto fonts-dejavu-core ca-certificates tzdata
+sudo pip3 install --break-system-packages -q edge-tts || pip3 install --user -q edge-tts
 sudo timedatectl set-timezone Europe/Sofia 2>/dev/null || true
 
 if ! command -v node >/dev/null 2>&1 || [ "$(node -v | cut -d. -f1 | tr -d 'v')" -lt 20 ]; then

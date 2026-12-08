@@ -1,8 +1,9 @@
 import { PATH_MAP, TtsSession } from "@mintplex-labs/piper-tts-web";
+import { normalizeBulgarianCarTextForStudioTts } from "../shared/bulgarian-tts-normalizer";
 import { resolveLatestGeminiModels } from "../shared/gemini-model-resolver";
 import type { ScriptSegment, TtsEngineType } from "../shared/types";
 
-// Register official Bulgarian neural voice (Dimitar) from huggingface.co/rhasspy/piper-voices
+// Register offline WASM backup Bulgarian neural voice (Dimitar) from huggingface.co/rhasspy/piper-voices
 const BG_PIPER_VOICE_ID = "bg_BG-dimitar-medium";
 (PATH_MAP as Record<string, string>)[BG_PIPER_VOICE_ID] =
   "../../../../rhasspy/piper-voices/resolve/main/bg/bg_BG/dimitar/medium/bg_BG-dimitar-medium.onnx";
@@ -14,40 +15,7 @@ export function normalizeBulgarianTextKey(rawText: string): string {
 }
 
 export function normalizeSpokenBulgarianForBrowserTts(rawText: string): string {
-  let t = String(rawText || "").trim();
-  if (!t) return "";
-  // Strip any accidental stage-direction prefixes so Gemini TTS never reads instructions aloud
-  t = t
-    .replace(
-      /^\s*(?:прочети|изговори|озвучи|tts\s*инструкци\p{L}*|инструкци\p{L}*\s+за\s+tts)[^:\n]{0,180}:\s*/iu,
-      "",
-    )
-    .replace(/\[(?:tts|глас|тон|пауза|инструкци[^\]]*)\]/giu, " ");
-  t = t.replace(/\b(\d{1,3})\s+(\d{3})(?!\d)/g, "$1$2");
-  t = t.replace(/\b(08\d{2})[\s\-]?(\d{3})[\s\-]?(\d{3})\b/g, "$1, $2, $3");
-  t = t.replace(/\b([1-6])\.([0-9])\s*(TDI|TFSI|TSI|CDI|d|i|V6|V8)\b/gi, "$1,$2 $3");
-  t = t
-    .replace(/€/g, " евро ")
-    .replace(/\bEUR\b/gi, " евро ")
-    .replace(/\bлв\.?(?=\s|$|[,.!?])/gi, " лева ")
-    .replace(/\bк\.?\s*с\.?(?=\s|$|[,.!?])/gi, " конски сили ")
-    .replace(/\bкуб\.?\s*см\.?(?=\s|$|[,.!?])/gi, " кубика ")
-    .replace(/\bкм\.?(?=\s|$|[,.!?])/gi, " километра ")
-    .replace(/\b(19\d{2}|20[0-3]\d)\s*г\.?(?=\s|$|[,.!?])/gi, "$1 година ")
-    .replace(/\b4x4\b/gi, " четири по четири ")
-    .replace(/\b4Matic\b/gi, " Форматик ")
-    .replace(/\bxDrive\b/gi, " екс драйв ")
-    .replace(/\bquattro\b/gi, " куатро ")
-    .replace(/\bHuD\b/g, " хед ъп дисплей ")
-    .replace(/\bPDC\b/g, " парктроник ")
-    .replace(/\bLED\b/g, " лед ")
-    .replace(/\bAMG\b/g, " А Ем Ге ")
-    .replace(/\bSUV\b/gi, " джип ")
-    .replace(/\bIS\s*AUTO\b/gi, " ИС АУТО ")
-    .replace(/\bISauto\b/gi, " ИС АУТО ")
-    .replace(/\s+/g, " ")
-    .trim();
-  return t;
+  return normalizeBulgarianCarTextForStudioTts(rawText);
 }
 
 function arrayBufferToBase64(buf: ArrayBuffer): string {
@@ -77,7 +45,6 @@ function dataUrlToArrayBuffer(dataUrl: string): ArrayBuffer {
 }
 
 function rawPcm16ToWavArrayBuffer(rawPcmBytes: Uint8Array, sampleRate = 24000): ArrayBuffer {
-  // Ensure strict 2-byte alignment for 16-bit signed little-endian PCM
   const alignedLen = rawPcmBytes.byteLength & ~1;
   const pcmBytes =
     alignedLen === rawPcmBytes.byteLength ? rawPcmBytes : rawPcmBytes.subarray(0, alignedLen);
@@ -91,8 +58,8 @@ function rawPcm16ToWavArrayBuffer(rawPcmBytes: Uint8Array, sampleRate = 24000): 
   writeStr(8, "WAVE");
   writeStr(12, "fmt ");
   view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true); // PCM
-  view.setUint16(22, 1, true); // Mono
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
   view.setUint32(24, sampleRate, true);
   view.setUint32(28, sampleRate * 2, true);
   view.setUint16(32, 2, true);
@@ -106,7 +73,6 @@ function rawPcm16ToWavArrayBuffer(rawPcmBytes: Uint8Array, sampleRate = 24000): 
 function readWavDurationFast(ab: ArrayBuffer): number | null {
   if (ab.byteLength < 44) return null;
   const view = new DataView(ab);
-  // Check "RIFF" and "WAVE"
   if (view.getUint32(0, false) !== 0x52494646 || view.getUint32(8, false) !== 0x57415645) {
     return null;
   }
@@ -144,9 +110,78 @@ async function getBulgarianPiperSession(): Promise<TtsSession> {
 }
 
 /**
+ * Live Dynamic Cloud BorislavNeural Synthesizer for Browser Static Mode (Zero API key!):
+ * Synthesizes any custom edited Bulgarian sentence or newly imported car listing
+ * using the exact same `bg-BG-BorislavNeural` (`rate=-5%`, `pitch=-2Hz`) studio voice as `islamicreelsupdated`.
+ */
+async function callLiveCloudBorislavNeuralInBrowser(
+  spokenText: string,
+  femaleVoice = false,
+): Promise<{ mp3Buffer: ArrayBuffer; durationSec: number; label: string } | null> {
+  const voiceOption = femaleVoice
+    ? "bg-BG-KalinaNeural - bg-BG (Female)"
+    : "bg-BG-BorislavNeural - bg-BG (Male)";
+  const label = femaleVoice
+    ? "Студиен БГ Глас — Калина Neural (Без ключ)"
+    : "Студиен БГ Глас — Борислав Neural (Като в IslamicReels)";
+  const cacheKey = `borislav_live::${voiceOption}::${spokenText}`;
+  const cached = memorySynthesisCache.get(cacheKey);
+  if (cached) {
+    return { mp3Buffer: cached.arrayBuffer, durationSec: cached.durationSec, label: cached.label };
+  }
+
+  const base = "https://innoai-edge-tts-text-to-speech.hf.space";
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 18_000);
+  try {
+    const postRes = await fetch(`${base}/gradio_api/call/tts_interface`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: controller.signal,
+      body: JSON.stringify({
+        data: [spokenText, voiceOption, -5, -2],
+      }),
+    });
+    if (!postRes.ok) return null;
+    const { event_id } = await postRes.json();
+    if (!event_id) return null;
+
+    const sseRes = await fetch(`${base}/gradio_api/call/tts_interface/${event_id}`, {
+      signal: controller.signal,
+    });
+    if (!sseRes.ok) return null;
+    const sseTxt = await sseRes.text();
+    const dataLine = sseTxt.split("\n").find((l) => l.startsWith("data: "));
+    if (!dataLine) return null;
+
+    const arr = JSON.parse(dataLine.slice(6));
+    const audioUrl =
+      arr?.[0]?.url || (arr?.[0]?.path ? `${base}/gradio_api/file=${arr[0].path}` : null);
+    if (!audioUrl) return null;
+
+    const mp3Res = await fetch(audioUrl, { signal: controller.signal });
+    if (!mp3Res.ok) return null;
+    const mp3Buffer = await mp3Res.arrayBuffer();
+    if (mp3Buffer.byteLength < 800) return null;
+
+    const durationSec = await measureAudioArrayBufferDuration(mp3Buffer);
+    memorySynthesisCache.set(cacheKey, {
+      arrayBuffer: mp3Buffer,
+      mime: "audio/mpeg",
+      label,
+      durationSec,
+    });
+    return { mp3Buffer, durationSec, label };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
  * Calls Google AI Studio (Gemini) TTS using dynamically discovered models
- * (`gemini-3.8-flash-tts` -> `gemini-2.5-flash-preview-tts` -> `gemini-2.5-pro-preview-tts`),
- * converting raw L16 PCM or WAV to a clean standard RIFF WAV ArrayBuffer.
+ * (`gemini-3.8-flash-tts` -> `gemini-2.5-flash-preview-tts` -> `gemini-2.5-pro-preview-tts`).
  */
 async function callGoogleAiStudioGeminiTts(params: {
   spokenText: string;
@@ -205,7 +240,6 @@ async function callGoogleAiStudioGeminiTts(params: {
           const apiMsg = errJson?.error?.message || `HTTP ${res.status}`;
           lastErrorDetail = `${model}: ${apiMsg}`;
 
-          // Invalid API key -> fail immediately with clear message
           if (res.status === 400 && /API_KEY_INVALID|API key not valid/i.test(apiMsg)) {
             throw new Error(
               "Невалиден Google AI Studio API ключ. Проверете дали ключът (AIzaSy...) е копиран изцяло от aistudio.google.com.",
@@ -214,7 +248,6 @@ async function callGoogleAiStudioGeminiTts(params: {
           if (res.status === 403) {
             throw new Error(`Google AI Studio отказа достъп (403): ${apiMsg}`);
           }
-          // Transient rate-limit -> short pause then retry once or hop to next TTS model
           if (res.status === 429 && attempt === 0) {
             await new Promise((r) => setTimeout(r, 2400));
             continue;
@@ -244,7 +277,12 @@ async function callGoogleAiStudioGeminiTts(params: {
         const isRawPcm =
           mime.includes("l16") ||
           mime.includes("pcm") ||
-          !(rawBytes[0] === 0x52 && rawBytes[1] === 0x49 && rawBytes[2] === 0x46 && rawBytes[3] === 0x46);
+          !(
+            rawBytes[0] === 0x52 &&
+            rawBytes[1] === 0x49 &&
+            rawBytes[2] === 0x46 &&
+            rawBytes[3] === 0x46
+          );
 
         const wavBuffer = isRawPcm
           ? rawPcm16ToWavArrayBuffer(rawBytes, sampleRate)
@@ -254,7 +292,7 @@ async function callGoogleAiStudioGeminiTts(params: {
             ) as ArrayBuffer);
 
         const durationSec =
-          readWavDurationFast(wavBuffer) || ( await measureAudioArrayBufferDuration(wavBuffer) );
+          readWavDurationFast(wavBuffer) || (await measureAudioArrayBufferDuration(wavBuffer));
         const label = `Google AI Studio TTS (${model} • ${voice})`;
         memorySynthesisCache.set(cacheKey, {
           arrayBuffer: wavBuffer,
@@ -305,11 +343,6 @@ export function estimatePhoneticTextWeight(text: string): number {
   return Math.max(8, total);
 }
 
-/**
- * Finds exact paragraph pause timestamps `[0, b1], [b1, b2], ..., [b_{N-1}, totalDur]`
- * in a unified narration PCM waveform by snapping proportional phonetic weights to the
- * lowest-RMS natural breath valley around each paragraph transition.
- */
 export function detectSilenceAlignedSegmentWindows(
   pcmData: Float32Array,
   sampleRate: number,
@@ -324,7 +357,6 @@ export function detectSilenceAlignedSegmentWindows(
   const weights = segmentSpokenTexts.map(estimatePhoneticTextWeight);
   const sumW = weights.reduce((a, b) => a + b, 0) || 1;
 
-  // Build 20ms RMS envelope with 70ms window
   const hopSamples = Math.max(1, Math.floor(sampleRate * 0.02));
   const winSamples = Math.max(hopSamples, Math.floor(sampleRate * 0.07));
   const numFrames = Math.max(1, Math.floor((pcmData.length - winSamples) / hopSamples));
@@ -375,7 +407,7 @@ export function detectSilenceAlignedSegmentWindows(
 
     for (let f = startFrame; f <= endFrame; f++) {
       const tSec = (f * hopSamples + winSamples * 0.5) / sampleRate;
-      const normRms = rmsFrames[f] / maxRms; // 0.0 (silence) .. 1.0 (peak speech)
+      const normRms = rmsFrames[f] / maxRms;
       const distPenalty = 0.08 * Math.abs(tSec - expectedSec);
       const cost = normRms + distPenalty;
       if (cost < bestCost) {
@@ -399,11 +431,6 @@ export function detectSilenceAlignedSegmentWindows(
   return windows;
 }
 
-/**
- * Synthesizes an entire multi-segment video narration in ONE single Google AI Studio TTS request
- * (preventing 429 RPM rate limits and keeping 100% consistent studio voice prosody),
- * then decodes and aligns exact Exterior <-> Interior cut timestamps to natural breath pauses.
- */
 export async function synthesizeUnifiedGeminiStudioBrowserAudio(params: {
   segments: ScriptSegment[];
   geminiKey: string;
@@ -417,7 +444,6 @@ export async function synthesizeUnifiedGeminiStudioBrowserAudio(params: {
   const spokenSegments = params.segments.map((s) =>
     normalizeSpokenBulgarianForBrowserTts(s.text),
   );
-  // Join segments with paragraph breaks so Gemini Studio TTS leaves crisp natural breath pauses
   const unifiedSpoken = spokenSegments.filter(Boolean).join("\n\n");
   if (!unifiedSpoken) {
     throw new Error("Сценарият не съдържа текст за озвучаване.");
@@ -536,7 +562,8 @@ export async function synthesizeBrowserBulgarianAudio(params: {
     };
   }
 
-  // 3. Built-in Free Google Bulgarian TTS (`google_free`): 0ms pre-mastered Google BG TTS MP3
+  // 3a. Built-in Studio Voice (`bg-BG-BorislavNeural`, same as IslamicReels):
+  // Instant 0ms pre-mastered BorislavNeural MP3 if text matches preset
   if (params.prebundledTtsMap?.[normKey]) {
     const dataUrl = params.prebundledTtsMap[normKey];
     const ab = dataUrlToArrayBuffer(dataUrl);
@@ -544,12 +571,23 @@ export async function synthesizeBrowserBulgarianAudio(params: {
     return {
       arrayBuffer: ab,
       audioDataUrl: dataUrl,
-      engineLabel: "Google TTS Български (Вграден безплатен)",
+      engineLabel: "Студиен БГ Глас — Борислав Neural (Като в IslamicReels)",
       durationSec: dur,
     };
   }
 
-  // 4. Keyless In-Browser WebAssembly Bulgarian Neural TTS (`bg_BG-dimitar-medium` via Piper ONNX) for custom edited text
+  // 3b. Live Dynamic Cloud `bg-BG-BorislavNeural` (`rate=-5%`, `pitch=-2Hz`) for ANY custom edited text or imported car (Zero API Key!)
+  const liveBorislav = await callLiveCloudBorislavNeuralInBrowser(spoken, false);
+  if (liveBorislav) {
+    return {
+      arrayBuffer: liveBorislav.mp3Buffer,
+      audioDataUrl: `data:audio/mpeg;base64,${arrayBufferToBase64(liveBorislav.mp3Buffer)}`,
+      engineLabel: liveBorislav.label,
+      durationSec: liveBorislav.durationSec,
+    };
+  }
+
+  // 4. Offline In-Browser WebAssembly Bulgarian Neural Backup (`bg_BG-dimitar-medium` via Piper ONNX)
   const cacheKey = `piper_bg::${spoken}`;
   const mem = memorySynthesisCache.get(cacheKey);
   if (mem) {
@@ -564,7 +602,7 @@ export async function synthesizeBrowserBulgarianAudio(params: {
   const session = await getBulgarianPiperSession();
   const wavBlob = await session.predict(spoken);
   const wavAb = await wavBlob.arrayBuffer();
-  const label = "Български Невронен TTS (Вграден без ключ — Dimitar)";
+  const label = "Български Невронен TTS (Офлайн резервен — Dimitar)";
   const dur = readWavDurationFast(wavAb) || (await measureAudioArrayBufferDuration(wavAb));
   memorySynthesisCache.set(cacheKey, {
     arrayBuffer: wavAb,

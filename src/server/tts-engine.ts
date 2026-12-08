@@ -70,7 +70,97 @@ function buildSegmentWordTimings(
 }
 
 /**
- * 1. Built-in Free Keyless Bulgarian Google TTS (`translate.googleapis.com/translate_tts`)
+ * 1a. Primary Built-in Studio Voice (identical to islamicreelsupdated):
+ * Microsoft Edge Neural Bulgarian Male Voice `bg-BG-BorislavNeural` (`--rate=-5% --pitch=-2Hz`)
+ * mastered with Shure SM7B broadcast EQ. Works immediately with zero API key!
+ */
+async function synthesizeWithBorislavNeuralTts(
+  spokenText: string,
+  outMp3Path: string,
+  voiceName = "bg-BG-BorislavNeural",
+): Promise<string> {
+  const voice = /KalinaNeural/i.test(voiceName) ? "bg-BG-KalinaNeural" : "bg-BG-BorislavNeural";
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "isauto_borislav_"));
+  const txtFile = path.join(tmpDir, "input.txt");
+  const rawMp3 = path.join(tmpDir, "raw.mp3");
+
+  try {
+    await fs.writeFile(txtFile, spokenText, "utf-8");
+    const alignScript = path.resolve(process.cwd(), "scripts", "edge_tts_align.py");
+
+    try {
+      await execFileAsync(
+        "python3",
+        [
+          alignScript,
+          "--text-file",
+          txtFile,
+          "--voice",
+          voice,
+          "--rate=-5%",
+          "--pitch=-2Hz",
+          "--write-media",
+          rawMp3,
+        ],
+        { timeout: 30_000 },
+      );
+    } catch {
+      await execFileAsync(
+        "python3",
+        [
+          "-m",
+          "edge_tts",
+          "--voice",
+          voice,
+          "--rate=-5%",
+          "--pitch=-2Hz",
+          "--file",
+          txtFile,
+          "--write-media",
+          rawMp3,
+        ],
+        { timeout: 30_000 },
+      );
+    }
+
+    const st = await fs.stat(rawMp3).catch(() => null);
+    if (!st || st.size < 800) {
+      throw new Error("BorislavNeural не върна валиден аудио файл.");
+    }
+
+    // Broadcast Shure SM7B warmth + crisp clarity + leading/trailing silence trim (same EQ as islamicreelsupdated)
+    const sm7bChain =
+      "silenceremove=start_periods=1:start_silence=0.04:start_threshold=-45dB," +
+      "areverse,silenceremove=start_periods=1:start_silence=0.05:start_threshold=-45dB,areverse," +
+      "highpass=f=65,equalizer=f=125:t=q:w=1.0:g=2.2,equalizer=f=3200:t=q:w=1.2:g=1.4";
+
+    await execFileAsync("ffmpeg", [
+      "-y",
+      "-i",
+      rawMp3,
+      "-af",
+      sm7bChain,
+      "-ar",
+      "44100",
+      "-ac",
+      "1",
+      "-c:a",
+      "libmp3lame",
+      "-b:a",
+      "192k",
+      outMp3Path,
+    ]);
+
+    return voice === "bg-BG-KalinaNeural"
+      ? "Студиен БГ Глас — Калина Neural (Безплатен без ключ)"
+      : "Студиен БГ Глас — Борислав Neural (Като в IslamicReels)";
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+/**
+ * 1b. Emergency fallback keyless Bulgarian Google TTS (`translate.googleapis.com/translate_tts`)
  */
 async function synthesizeWithGoogleFreeTts(spokenText: string, outMp3Path: string): Promise<void> {
   const chunks = splitBulgarianTextForGoogleFreeTts(spokenText, 175);
@@ -360,6 +450,20 @@ async function synthesizeWithGeminiStudioTts(
   throw new Error(`Google AI Studio TTS грешка: ${lastErr}`);
 }
 
+async function synthesizeDefaultKeylessBulgarianStudioVoice(
+  spoken: string,
+  outMp3Path: string,
+  preferredVoice?: string,
+): Promise<string> {
+  try {
+    return await synthesizeWithBorislavNeuralTts(spoken, outMp3Path, preferredVoice);
+  } catch (err) {
+    console.warn("[tts] BorislavNeural failed, falling back to Google Free TTS:", err);
+    await synthesizeWithGoogleFreeTts(spoken, outMp3Path);
+    return "Google TTS Български (Резервен режим)";
+  }
+}
+
 export async function synthesizeSingleBulgarianClip(params: {
   text: string;
   engine: TtsEngineType;
@@ -374,7 +478,7 @@ export async function synthesizeSingleBulgarianClip(params: {
   if (!spoken) throw new Error("Празен текст за TTS синтез.");
 
   const allowFallback = params.allowFallbackToFree !== false;
-  let engineLabel = "Google TTS Български (Вграден безплатен)";
+  let engineLabel = "Студиен БГ Глас — Борислав Neural (Като в IslamicReels)";
 
   if (params.engine === "gemini_studio") {
     const cleanKey = params.geminiApiKey?.trim() || "";
@@ -384,8 +488,7 @@ export async function synthesizeSingleBulgarianClip(params: {
           "Моля, поставете Вашия Google AI Studio (Gemini) API ключ (AIzaSy...) под избора на глас.",
         );
       }
-      await synthesizeWithGoogleFreeTts(spoken, params.outMp3Path);
-      engineLabel = "Google TTS Български (Без Gemini ключ)";
+      engineLabel = await synthesizeDefaultKeylessBulgarianStudioVoice(spoken, params.outMp3Path);
     } else {
       try {
         engineLabel = await synthesizeWithGeminiStudioTts(
@@ -396,9 +499,8 @@ export async function synthesizeSingleBulgarianClip(params: {
         );
       } catch (err) {
         if (!allowFallback) throw err;
-        console.warn("[tts] Gemini Studio TTS failed, falling back to built-in Google BG TTS:", err);
-        await synthesizeWithGoogleFreeTts(spoken, params.outMp3Path);
-        engineLabel = "Google TTS Български (Автоматичен резервен режим)";
+        console.warn("[tts] Gemini Studio TTS failed, falling back to BorislavNeural:", err);
+        engineLabel = await synthesizeDefaultKeylessBulgarianStudioVoice(spoken, params.outMp3Path);
       }
     }
   } else if (params.engine === "google_cloud") {
@@ -407,8 +509,7 @@ export async function synthesizeSingleBulgarianClip(params: {
       if (!allowFallback) {
         throw new Error("Моля, поставете Вашия Google Cloud Text-to-Speech API ключ.");
       }
-      await synthesizeWithGoogleFreeTts(spoken, params.outMp3Path);
-      engineLabel = "Google TTS Български (Без Cloud ключ)";
+      engineLabel = await synthesizeDefaultKeylessBulgarianStudioVoice(spoken, params.outMp3Path);
     } else {
       try {
         await synthesizeWithGoogleCloudTts(
@@ -420,13 +521,16 @@ export async function synthesizeSingleBulgarianClip(params: {
         engineLabel = `Google Cloud TTS (${params.googleCloudVoiceName || "bg-BG-Standard-A"})`;
       } catch (err) {
         if (!allowFallback) throw err;
-        console.warn("[tts] Google Cloud TTS failed, falling back to built-in Google BG TTS:", err);
-        await synthesizeWithGoogleFreeTts(spoken, params.outMp3Path);
-        engineLabel = "Google TTS Български (Автоматичен резервен режим)";
+        console.warn("[tts] Google Cloud TTS failed, falling back to BorislavNeural:", err);
+        engineLabel = await synthesizeDefaultKeylessBulgarianStudioVoice(spoken, params.outMp3Path);
       }
     }
   } else {
-    await synthesizeWithGoogleFreeTts(spoken, params.outMp3Path);
+    engineLabel = await synthesizeDefaultKeylessBulgarianStudioVoice(
+      spoken,
+      params.outMp3Path,
+      params.googleCloudVoiceName,
+    );
   }
 
   const durationSec = await probeAudioDurationSec(params.outMp3Path);

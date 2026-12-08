@@ -887,7 +887,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
 
             <div className="form-group">
               <label className="form-label" htmlFor="select-tts-engine">
-                Българско озвучаване (Google TTS / Google AI Studio)
+                Българско студийно озвучаване (TTS)
               </label>
               <select
                 id="select-tts-engine"
@@ -899,7 +899,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                 }}
               >
                 <option value="google_free">
-                  Вграден безплатен Google TTS (Български — Веднага без ключ)
+                  Студиен БГ Глас — Борислав Neural (Като в IslamicReels — Веднага без ключ)
                 </option>
                 <option value="gemini_studio">
                   Google AI Studio / Gemini TTS (API ключ — Студиен глас)

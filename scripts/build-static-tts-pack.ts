@@ -9,10 +9,7 @@ import {
   buildDeterministicBulgarianScript,
   type ScriptStylePreset,
 } from "../src/shared/script-sync.js";
-import {
-  normalizeBulgarianCarTextForTts,
-  splitBulgarianTextForGoogleFreeTts,
-} from "../src/server/bulgarian-numbers.js";
+import { normalizeBulgarianCarTextForStudioTts } from "../src/shared/bulgarian-tts-normalizer.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -22,116 +19,73 @@ function normalizeKey(rawText: string): string {
     .replace(/\s+/g, " ");
 }
 
-async function synthesizeCompactGoogleBgMp3(
+/**
+ * Synthesizes studio-grade Bulgarian voiceover using `bg-BG-BorislavNeural` (`--rate=-5% --pitch=-2Hz`)
+ * + Shure SM7B broadcast EQ — exact same rich male voice quality as `islamicreelsupdated`!
+ */
+async function synthesizeStudioBorislavMp3(
   rawText: string,
   cacheDir: string,
 ): Promise<Buffer> {
-  const spoken = normalizeBulgarianCarTextForTts(rawText);
-  const hash = crypto.createHash("sha1").update(spoken).digest("hex").slice(0, 20);
+  const spoken = normalizeBulgarianCarTextForStudioTts(rawText);
+  const hash = crypto
+    .createHash("sha1")
+    .update(`borislav_v2::${spoken}`)
+    .digest("hex")
+    .slice(0, 22);
   const cachedMp3 = path.join(cacheDir, `${hash}.mp3`);
 
   try {
     const existing = await fs.readFile(cachedMp3);
-    if (existing.length > 500) return existing;
+    if (existing.length > 800) return existing;
   } catch {
     // Synthesize fresh
   }
 
-  const chunks = splitBulgarianTextForGoogleFreeTts(spoken, 175);
-  if (chunks.length === 0) throw new Error("Empty spoken text");
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "isauto_borislav_pack_"));
+  const txtPath = path.join(tmpDir, "input.txt");
+  const rawMp3 = path.join(tmpDir, "raw.mp3");
+  const alignScript = path.resolve(process.cwd(), "scripts", "edge_tts_align.py");
 
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "isauto_hf_tts_"));
   try {
-    const chunkFiles: string[] = [];
-    for (let i = 0; i < chunks.length; i++) {
-      const q = encodeURIComponent(chunks[i]);
-      const url = `https://translate.googleapis.com/translate_tts?ie=UTF-8&tl=bg&client=tw-ob&q=${q}`;
-      const res = await fetch(url, {
-        headers: {
-          "User-Agent":
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-          Referer: "https://translate.google.com/",
-        },
-        signal: AbortSignal.timeout(15_000),
-      });
-      if (!res.ok) {
-        throw new Error(`Google Free TTS HTTP ${res.status}`);
-      }
-      const buf = Buffer.from(await res.arrayBuffer());
-      const cf = path.join(tmpDir, `chunk_${i}.mp3`);
-      await fs.writeFile(cf, buf);
-      chunkFiles.push(cf);
-    }
+    await fs.writeFile(txtPath, spoken, "utf-8");
+    await execFileAsync(
+      "python3",
+      [
+        alignScript,
+        "--text-file",
+        txtPath,
+        "--voice",
+        "bg-BG-BorislavNeural",
+        "--rate=-5%",
+        "--pitch=-2Hz",
+        "--write-media",
+        rawMp3,
+      ],
+      { timeout: 35_000 },
+    );
 
-    const afChain =
-      "silenceremove=start_periods=1:start_silence=0.04:start_threshold=-44dB," +
-      "areverse,silenceremove=start_periods=1:start_silence=0.05:start_threshold=-44dB,areverse," +
-      "atempo=1.06,highpass=f=70,equalizer=f=135:t=q:w=1.0:g=2.1,equalizer=f=3300:t=q:w=1.2:g=1.4";
+    const sm7bChain =
+      "silenceremove=start_periods=1:start_silence=0.04:start_threshold=-45dB," +
+      "areverse,silenceremove=start_periods=1:start_silence=0.05:start_threshold=-45dB,areverse," +
+      "highpass=f=65,equalizer=f=125:t=q:w=1.0:g=2.2,equalizer=f=3200:t=q:w=1.2:g=1.4";
 
-    if (chunkFiles.length === 1) {
-      await execFileAsync("ffmpeg", [
-        "-y",
-        "-i",
-        chunkFiles[0],
-        "-af",
-        afChain,
-        "-ar",
-        "24000",
-        "-ac",
-        "1",
-        "-c:a",
-        "libmp3lame",
-        "-b:a",
-        "48k",
-        cachedMp3,
-      ]);
-    } else {
-      const cleaned: string[] = [];
-      for (let i = 0; i < chunkFiles.length; i++) {
-        const cp = path.join(tmpDir, `clean_${i}.mp3`);
-        await execFileAsync("ffmpeg", [
-          "-y",
-          "-i",
-          chunkFiles[i],
-          "-af",
-          afChain,
-          "-ar",
-          "24000",
-          "-ac",
-          "1",
-          "-c:a",
-          "libmp3lame",
-          "-b:a",
-          "48k",
-          cp,
-        ]);
-        cleaned.push(cp);
-      }
-      const listFile = path.join(tmpDir, "list.txt");
-      await fs.writeFile(
-        listFile,
-        cleaned.map((f) => `file '${f.replace(/\\/g, "/")}'`).join("\n"),
-        "utf-8",
-      );
-      await execFileAsync("ffmpeg", [
-        "-y",
-        "-f",
-        "concat",
-        "-safe",
-        "0",
-        "-i",
-        listFile,
-        "-ar",
-        "24000",
-        "-ac",
-        "1",
-        "-c:a",
-        "libmp3lame",
-        "-b:a",
-        "48k",
-        cachedMp3,
-      ]);
-    }
+    await execFileAsync("ffmpeg", [
+      "-y",
+      "-i",
+      rawMp3,
+      "-af",
+      sm7bChain,
+      "-ar",
+      "24000",
+      "-ac",
+      "1",
+      "-c:a",
+      "libmp3lame",
+      "-b:a",
+      "48k",
+      cachedMp3,
+    ]);
 
     return await fs.readFile(cachedMp3);
   } finally {
@@ -141,7 +95,7 @@ async function synthesizeCompactGoogleBgMp3(
 
 async function main() {
   const dataDir = path.resolve(process.cwd(), "data");
-  const cacheDir = path.join(dataDir, "cache", "tts-packs");
+  const cacheDir = path.join(dataDir, "cache", "tts-packs-borislav-v2");
   const outManifestPath = path.join(dataDir, "cache", "car-tts-packs.json");
   await fs.mkdir(cacheDir, { recursive: true });
 
@@ -158,34 +112,39 @@ async function main() {
   const commonPack: Record<string, string> = {};
   for (const txt of extraCommonTexts) {
     const key = normalizeKey(txt);
-    const mp3 = await synthesizeCompactGoogleBgMp3(key, cacheDir);
+    const mp3 = await synthesizeStudioBorislavMp3(key, cacheDir);
     commonPack[key] = `data:audio/mpeg;base64,${mp3.toString("base64")}`;
   }
 
   const allCarPacks: Record<string, Record<string, string>> = {};
 
   for (const car of cars) {
-    const texts = new Set<string>();
-    for (const preset of presets) {
-      const segs = buildDeterministicBulgarianScript(car, preset);
-      for (const s of segs) {
-        if (s.text?.trim()) texts.add(normalizeKey(s.text));
-      }
-      const fullText = segs
-        .map((s) => s.text.trim())
-        .filter(Boolean)
-        .join(" ");
-      if (fullText) texts.add(normalizeKey(fullText));
-    }
+    const texts = Array.from(
+      new Set(
+        presets.flatMap((preset) => {
+          const segs = buildDeterministicBulgarianScript(car, preset);
+          const list = segs.map((s) => normalizeKey(s.text)).filter(Boolean);
+          const full = normalizeKey(segs.map((s) => s.text.trim()).filter(Boolean).join(" "));
+          return full ? [...list, full] : list;
+        }),
+      ),
+    );
 
     const carPack: Record<string, string> = { ...commonPack };
-    for (const txt of texts) {
-      const mp3 = await synthesizeCompactGoogleBgMp3(txt, cacheDir);
-      carPack[txt] = `data:audio/mpeg;base64,${mp3.toString("base64")}`;
+    const concurrency = 2;
+    for (let i = 0; i < texts.length; i += concurrency) {
+      const slice = texts.slice(i, i + concurrency);
+      await Promise.all(
+        slice.map(async (txt) => {
+          const mp3 = await synthesizeStudioBorislavMp3(txt, cacheDir);
+          carPack[txt] = `data:audio/mpeg;base64,${mp3.toString("base64")}`;
+        }),
+      );
     }
+
     allCarPacks[car.id] = carPack;
     console.log(
-      `[tts-pack] ✔ ${car.id}: pre-mastered ${Object.keys(carPack).length} Google BG TTS clips`,
+      `[tts-pack] ✔ ${car.id}: pre-mastered ${Object.keys(carPack).length} BorislavNeural studio clips`,
     );
   }
 

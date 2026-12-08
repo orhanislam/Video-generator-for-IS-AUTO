@@ -258,8 +258,10 @@ export const AutopilotView: React.FC<AutopilotViewProps> = ({
                   value={form.ttsEngine}
                   onChange={(e) => setForm({ ...form, ttsEngine: e.target.value as TtsEngineType })}
                 >
-                  <option value="google_free">Вграден безплатен Google TTS</option>
-                  <option value="gemini_studio">Google Gemini Studio TTS</option>
+                  <option value="google_free">
+                    Борислав Neural — Студиен БГ Глас (Като в IslamicReels — Без ключ)
+                  </option>
+                  <option value="gemini_studio">Google AI Studio / Gemini TTS</option>
                   <option value="google_cloud">Google Cloud TTS</option>
                 </select>
               </div>

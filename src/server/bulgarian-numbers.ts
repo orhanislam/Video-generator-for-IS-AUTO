@@ -4,44 +4,10 @@
  * Bulgarian Google TTS / Cloud TTS / Gemini Studio TTS pronounces specs fluently.
  */
 
+import { normalizeBulgarianCarTextForStudioTts } from "../shared/bulgarian-tts-normalizer.js";
+
 export function normalizeBulgarianCarTextForTts(rawText: string): string {
-  let t = String(rawText || "").trim();
-  if (!t) return "";
-
-  // Collapse space-separated thousands: "27 900" -> "27900", "220 500" -> "220500"
-  t = t.replace(/\b(\d{1,3})\s+(\d{3})(?!\d)/g, "$1$2");
-  t = t.replace(/\b(\d{1,3})\s+(\d{3})(?!\d)/g, "$1$2");
-
-  // Phone number formatting so TTS reads digits rhythmically: "0899 266 666" -> "0899, 266, 666"
-  t = t.replace(/\b(08\d{2})[\s\-]?(\d{3})[\s\-]?(\d{3})\b/g, "$1, $2, $3");
-
-  // Engine displacement liter notation: "3.0 TDI" / "3.0d" / "4.0TDI" -> "3,0 ..."
-  t = t.replace(/\b([1-6])\.([0-9])\s*(TDI|TFSI|TSI|CDI|d|i|BiTurbo|V6|V8|V10)\b/gi, "$1,$2 $3");
-
-  // Common automotive acronyms & units in Bulgarian listings
-  t = t
-    .replace(/€/g, " евро ")
-    .replace(/\bEUR\b/gi, " евро ")
-    .replace(/\bлв\.?(?=\s|$|[,.!?])/gi, " лева ")
-    .replace(/\bк\.?\s*с\.?(?=\s|$|[,.!?])/gi, " конски сили ")
-    .replace(/\bкуб\.?\s*см\.?(?=\s|$|[,.!?])/gi, " кубика ")
-    .replace(/\bкм\.?(?=\s|$|[,.!?])/gi, " километра ")
-    .replace(/\b(19\d{2}|20[0-3]\d)\s*г\.?(?=\s|$|[,.!?])/gi, "$1 година ")
-    .replace(/\b4x4\b/gi, " четири по четири ")
-    .replace(/\b4Matic\b/gi, " Форматик ")
-    .replace(/\bxDrive\b/gi, " екс драйв ")
-    .replace(/\bquattro\b/gi, " куатро ")
-    .replace(/\bHuD\b/g, " хед ъп дисплей ")
-    .replace(/\bPDC\b/g, " парктроник ")
-    .replace(/\bLED\b/g, " лед ")
-    .replace(/\bAMG\b/g, " А Ем Ге ")
-    .replace(/\bSUV\b/gi, " джип ")
-    .replace(/\bIS\s*AUTO\b/gi, " ИС АУТО ")
-    .replace(/\bISauto\b/gi, " ИС АУТО ")
-    .replace(/\s+/g, " ")
-    .trim();
-
-  return t;
+  return normalizeBulgarianCarTextForStudioTts(rawText);
 }
 
 /**
