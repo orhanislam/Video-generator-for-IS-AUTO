@@ -43,6 +43,24 @@ export interface BootstrapResponse {
   ledger: PublishedCarRecord[];
 }
 
+import { serverlessStudioApi } from "./serverless-engine";
+
+let runtimeMode: "unknown" | "node_server" | "static_cloud" = "unknown";
+
+async function detectMode(): Promise<"node_server" | "static_cloud"> {
+  if (runtimeMode !== "unknown") return runtimeMode;
+  try {
+    const res = await fetch("/api/health", { method: "GET" });
+    const ct = res.headers.get("content-type") || "";
+    if (res.ok && ct.includes("application/json")) {
+      runtimeMode = "node_server";
+      return runtimeMode;
+    }
+  } catch {}
+  runtimeMode = "static_cloud";
+  return runtimeMode;
+}
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...init,
@@ -59,88 +77,114 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const studioApi = {
-  bootstrap: () => requestJson<BootstrapResponse>("/api/bootstrap"),
+  bootstrap: async () =>
+    (await detectMode()) === "static_cloud"
+      ? serverlessStudioApi.bootstrap()
+      : requestJson<BootstrapResponse>("/api/bootstrap"),
 
-  scanInventory: (params?: { dealerUrl?: string; maxCars?: number; proxyUrl?: string }) =>
-    requestJson<{ ok: boolean; cars: ClientCarListing[]; diagnostics: ScanDiagnostics }>(
-      "/api/scan",
-      {
-        method: "POST",
-        body: JSON.stringify(params || {}),
-      },
-    ),
+  scanInventory: async (params?: { dealerUrl?: string; maxCars?: number; proxyUrl?: string }) =>
+    (await detectMode()) === "static_cloud"
+      ? serverlessStudioApi.scanInventory()
+      : requestJson<{ ok: boolean; cars: ClientCarListing[]; diagnostics: ScanDiagnostics }>(
+          "/api/scan",
+          {
+            method: "POST",
+            body: JSON.stringify(params || {}),
+          },
+        ),
 
-  getScanStatus: () =>
-    requestJson<{ ok: boolean; scanState: BootstrapResponse["scanState"] }>("/api/scan/status"),
+  getScanStatus: async () =>
+    (await detectMode()) === "static_cloud"
+      ? serverlessStudioApi.getScanStatus()
+      : requestJson<{ ok: boolean; scanState: BootstrapResponse["scanState"] }>("/api/scan/status"),
 
-  importListing: (params: { url?: string; html?: string }) =>
-    requestJson<{ ok: boolean; car: ClientCarListing; inventory: ClientCarListing[] }>(
-      "/api/import-listing",
-      {
-        method: "POST",
-        body: JSON.stringify(params),
-      },
-    ),
+  importListing: async (params: { url?: string; html?: string }) =>
+    (await detectMode()) === "static_cloud"
+      ? serverlessStudioApi.importListing(params)
+      : requestJson<{ ok: boolean; car: ClientCarListing; inventory: ClientCarListing[] }>(
+          "/api/import-listing",
+          {
+            method: "POST",
+            body: JSON.stringify(params),
+          },
+        ),
 
-  getCarThumbnails: (carId: string) =>
-    requestJson<{ ok: boolean; thumbnails: Record<string, string> }>(
-      `/api/cars/${encodeURIComponent(carId)}/thumbnails`,
-    ),
+  getCarThumbnails: async (carId: string) =>
+    (await detectMode()) === "static_cloud"
+      ? serverlessStudioApi.getCarThumbnails(carId)
+      : requestJson<{ ok: boolean; thumbnails: Record<string, string> }>(
+          `/api/cars/${encodeURIComponent(carId)}/thumbnails`,
+        ),
 
-  updatePhoto: (
+  updatePhoto: async (
     carId: string,
     photoId: string,
     patch: { zone?: PhotoZone; excluded?: boolean },
   ) =>
-    requestJson<{ ok: boolean; car: ClientCarListing }>(
-      `/api/cars/${encodeURIComponent(carId)}/photos/${encodeURIComponent(photoId)}`,
-      {
-        method: "PATCH",
-        body: JSON.stringify(patch),
-      },
-    ),
+    (await detectMode()) === "static_cloud"
+      ? serverlessStudioApi.updatePhoto(carId, photoId, patch)
+      : requestJson<{ ok: boolean; car: ClientCarListing }>(
+          `/api/cars/${encodeURIComponent(carId)}/photos/${encodeURIComponent(photoId)}`,
+          {
+            method: "PATCH",
+            body: JSON.stringify(patch),
+          },
+        ),
 
-  updateCarOutdoor: (carId: string, isOutdoorDaylight: boolean) =>
-    requestJson<{ ok: boolean; car: ClientCarListing }>(
-      `/api/cars/${encodeURIComponent(carId)}/outdoor`,
-      {
-        method: "PATCH",
-        body: JSON.stringify({ isOutdoorDaylight }),
-      },
-    ),
+  updateCarOutdoor: async (carId: string, isOutdoorDaylight: boolean) =>
+    (await detectMode()) === "static_cloud"
+      ? serverlessStudioApi.updateCarOutdoor(carId, isOutdoorDaylight)
+      : requestJson<{ ok: boolean; car: ClientCarListing }>(
+          `/api/cars/${encodeURIComponent(carId)}/outdoor`,
+          {
+            method: "PATCH",
+            body: JSON.stringify({ isOutdoorDaylight }),
+          },
+        ),
 
-  generateScript: (carId: string, preset?: "dynamic_reel" | "luxury_review" | "leasing_offer") =>
-    requestJson<{ ok: boolean; segments: ScriptSegment[] }>("/api/script/generate", {
-      method: "POST",
-      body: JSON.stringify({ carId, preset }),
-    }),
+  generateScript: async (carId: string, preset?: "dynamic_reel" | "luxury_review" | "leasing_offer") =>
+    (await detectMode()) === "static_cloud"
+      ? serverlessStudioApi.generateScript(carId, preset)
+      : requestJson<{ ok: boolean; segments: ScriptSegment[] }>("/api/script/generate", {
+          method: "POST",
+          body: JSON.stringify({ carId, preset }),
+        }),
 
-  syncScript: (carId: string, segments: ScriptSegment[], autoDetectZones = false) =>
-    requestJson<{ ok: boolean; segments: ScriptSegment[] }>("/api/script/sync", {
-      method: "POST",
-      body: JSON.stringify({ carId, segments, autoDetectZones }),
-    }),
+  syncScript: async (carId: string, segments: ScriptSegment[], autoDetectZones = false) =>
+    (await detectMode()) === "static_cloud"
+      ? serverlessStudioApi.syncScript(carId, segments, autoDetectZones)
+      : requestJson<{ ok: boolean; segments: ScriptSegment[] }>("/api/script/sync", {
+          method: "POST",
+          body: JSON.stringify({ carId, segments, autoDetectZones }),
+        }),
 
-  previewTts: (params: { text: string; engine: TtsEngineType; voiceName?: string }) =>
-    requestJson<{
-      ok: boolean;
-      engineLabel: string;
-      durationSec: number;
-      audioDataUrl: string;
-    }>("/api/tts/preview", {
-      method: "POST",
-      body: JSON.stringify(params),
-    }),
+  previewTts: async (params: { text: string; engine: TtsEngineType; voiceName?: string }) =>
+    (await detectMode()) === "static_cloud"
+      ? serverlessStudioApi.previewTts(params)
+      : requestJson<{
+          ok: boolean;
+          engineLabel: string;
+          durationSec: number;
+          audioDataUrl: string;
+        }>("/api/tts/preview", {
+          method: "POST",
+          body: JSON.stringify(params),
+        }),
 
-  renderVideo: (payload: RenderRequest) =>
-    requestJson<{ ok: boolean; job: RenderedVideoJob }>("/api/render", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    }),
+  renderVideo: async (payload: RenderRequest) =>
+    (await detectMode()) === "static_cloud"
+      ? serverlessStudioApi.renderVideo(payload)
+      : requestJson<{ ok: boolean; job: RenderedVideoJob }>("/api/render", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        }),
 
-  getJobs: () => requestJson<{ ok: boolean; jobs: RenderedVideoJob[] }>("/api/jobs"),
+  getJobs: async () =>
+    (await detectMode()) === "static_cloud"
+      ? serverlessStudioApi.getJobs()
+      : requestJson<{ ok: boolean; jobs: RenderedVideoJob[] }>("/api/jobs"),
 
-  publishJob: (
+  publishJob: async (
     jobId: string,
     params?: {
       platforms?: UploadPlatform[];
@@ -148,49 +192,59 @@ export const studioApi = {
       caption?: string;
     },
   ) =>
-    requestJson<{
-      ok: boolean;
-      published: boolean;
-      requestId?: string;
-      jobs: RenderedVideoJob[];
-      ledger: PublishedCarRecord[];
-      inventory: ClientCarListing[];
-    }>(`/api/jobs/${encodeURIComponent(jobId)}/publish`, {
-      method: "POST",
-      body: JSON.stringify(params || {}),
-    }),
+    (await detectMode()) === "static_cloud"
+      ? serverlessStudioApi.publishJob(jobId, params)
+      : requestJson<{
+          ok: boolean;
+          published: boolean;
+          requestId?: string;
+          jobs: RenderedVideoJob[];
+          ledger: PublishedCarRecord[];
+          inventory: ClientCarListing[];
+        }>(`/api/jobs/${encodeURIComponent(jobId)}/publish`, {
+          method: "POST",
+          body: JSON.stringify(params || {}),
+        }),
 
-  saveSettings: (patch: Partial<StudioSettings>) =>
-    requestJson<{ ok: boolean; settings: StudioSettings }>("/api/settings", {
-      method: "POST",
-      body: JSON.stringify(patch),
-    }),
+  saveSettings: async (patch: Partial<StudioSettings>) =>
+    (await detectMode()) === "static_cloud"
+      ? serverlessStudioApi.saveSettings(patch)
+      : requestJson<{ ok: boolean; settings: StudioSettings }>("/api/settings", {
+          method: "POST",
+          body: JSON.stringify(patch),
+        }),
 
-  saveAutopilot: (patch: Partial<AutopilotConfig>) =>
-    requestJson<{ ok: boolean; autopilot: AutopilotConfig }>("/api/autopilot/config", {
-      method: "POST",
-      body: JSON.stringify(patch),
-    }),
+  saveAutopilot: async (patch: Partial<AutopilotConfig>) =>
+    (await detectMode()) === "static_cloud"
+      ? serverlessStudioApi.saveAutopilot(patch)
+      : requestJson<{ ok: boolean; autopilot: AutopilotConfig }>("/api/autopilot/config", {
+          method: "POST",
+          body: JSON.stringify(patch),
+        }),
 
-  runAutopilotNow: () =>
-    requestJson<{
-      ok: boolean;
-      message: string;
-      renderedJobs: RenderedVideoJob[];
-      autopilot: AutopilotConfig;
-      jobs: RenderedVideoJob[];
-      ledger: PublishedCarRecord[];
-      inventory: ClientCarListing[];
-    }>("/api/autopilot/run-now", {
-      method: "POST",
-    }),
+  runAutopilotNow: async () =>
+    (await detectMode()) === "static_cloud"
+      ? serverlessStudioApi.runAutopilotNow()
+      : requestJson<{
+          ok: boolean;
+          message: string;
+          renderedJobs: RenderedVideoJob[];
+          autopilot: AutopilotConfig;
+          jobs: RenderedVideoJob[];
+          ledger: PublishedCarRecord[];
+          inventory: ClientCarListing[];
+        }>("/api/autopilot/run-now", {
+          method: "POST",
+        }),
 
-  unlockLedgerCar: (carId: string) =>
-    requestJson<{
-      ok: boolean;
-      ledger: PublishedCarRecord[];
-      inventory: ClientCarListing[];
-    }>(`/api/ledger/${encodeURIComponent(carId)}`, {
-      method: "DELETE",
-    }),
+  unlockLedgerCar: async (carId: string) =>
+    (await detectMode()) === "static_cloud"
+      ? serverlessStudioApi.unlockLedgerCar(carId)
+      : requestJson<{
+          ok: boolean;
+          ledger: PublishedCarRecord[];
+          inventory: ClientCarListing[];
+        }>(`/api/ledger/${encodeURIComponent(carId)}`, {
+          method: "DELETE",
+        }),
 };

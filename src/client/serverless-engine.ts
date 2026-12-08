@@ -1,0 +1,623 @@
+import type {
+  AutopilotConfig,
+  PhotoZone,
+  PublishedCarRecord,
+  RenderedVideoJob,
+  RenderRequest,
+  ScanDiagnostics,
+  ScriptSegment,
+  StudioSettings,
+  TtsEngineType,
+  UploadPlatform,
+  UploadPostMode,
+} from "../shared/types";
+import {
+  assignSynchronizedPhotosToSegments,
+  buildDeterministicBulgarianScript,
+  detectZoneFromBulgarianText,
+  type ScriptStylePreset,
+} from "../shared/script-sync";
+import type { BootstrapResponse, ClientCarListing } from "./api";
+import { parseMobileBgHtmlInBrowser, renderCarVideoInBrowser } from "./browser-video-renderer";
+
+const LS_SETTINGS = "isauto_studio_settings_v1";
+const LS_AUTOPILOT = "isauto_studio_autopilot_v1";
+const LS_INVENTORY = "isauto_studio_inventory_v1";
+const LS_JOBS = "isauto_studio_jobs_v1";
+const LS_LEDGER = "isauto_studio_ledger_v1";
+
+const inMemoryBlobs = new Map<string, { video?: Blob; cover?: Blob }>();
+
+function getSofiaClockNow() {
+  const now = new Date();
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Europe/Sofia",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  }).formatToParts(now);
+  const g = (t: string) => parts.find((p) => p.type === t)?.value || "00";
+  const dateYmd = `${g("year")}-${g("month")}-${g("day")}`;
+  const h = g("hour") === "24" ? "00" : g("hour");
+  const timeHm = `${h}:${g("minute")}`;
+  const timeHms = `${timeHm}:${g("second")}`;
+  const fullBulgarianText = new Intl.DateTimeFormat("bg-BG", {
+    timeZone: "Europe/Sofia",
+    weekday: "short",
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  }).format(now);
+  return { dateYmd, timeHm, timeHms, fullBulgarianText };
+}
+
+function readLs<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeLs(key: string, val: unknown): void {
+  try {
+    localStorage.setItem(key, JSON.stringify(val));
+  } catch {}
+}
+
+let cachedSeed: BootstrapResponse | null = null;
+
+async function getSeed(): Promise<BootstrapResponse> {
+  if (cachedSeed) return cachedSeed;
+  const res = await fetch("./static-data/bootstrap.json");
+  if (!res.ok) throw new Error("Неуспешно зареждане на статичния каталог.");
+  cachedSeed = (await res.json()) as BootstrapResponse;
+  return cachedSeed;
+}
+
+function buildCaption(car: ClientCarListing): string {
+  const { specs } = car;
+  const specBullets = [
+    specs.year ? `📅 ${specs.year} г.` : "",
+    specs.fuel ? `⛽ ${specs.fuel}` : "",
+    specs.powerHp ? `⚡ ${specs.powerHp} к.с.` : "",
+    specs.transmission ? `⚙️ ${specs.transmission}` : "",
+  ]
+    .filter(Boolean)
+    .join(" | ");
+  return [
+    `🔥 ${car.title}`,
+    `💶 Цена: ${car.priceText} (Възможен лизинг и бартер!)`,
+    specBullets,
+    `📍 Автокъща IS AUTO Варна — Бизнес Парк Варна, сграда B6`,
+    `📞 За оглед и тест драйв: ${car.dealerPhone || "0899 266 666"}`,
+    `#isauto #isautovarna #варна #автокъща #автомобили #лизинг #mobilebg`,
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+function hydratePublishedFlag(
+  cars: ClientCarListing[],
+  ledger: PublishedCarRecord[],
+): ClientCarListing[] {
+  return cars.map((c) => ({
+    ...c,
+    publishedInfo:
+      ledger.find(
+        (r) =>
+          r.carId === c.id ||
+          (c.carSignature && r.carSignature === c.carSignature),
+      ) || null,
+  }));
+}
+
+const staticCarPhotoPackCache = new Map<string, Record<string, string>>();
+
+async function loadStaticCarPhotoPack(carId: string): Promise<Record<string, string>> {
+  const cached = staticCarPhotoPackCache.get(carId);
+  if (cached) return cached;
+  try {
+    const res = await fetch(`./static-data/cars/${encodeURIComponent(carId)}.json`);
+    if (res.ok) {
+      const data = (await res.json()) as Record<string, string>;
+      staticCarPhotoPackCache.set(carId, data);
+      return data;
+    }
+  } catch {}
+  return {};
+}
+
+export const serverlessStudioApi = {
+  async bootstrap(): Promise<BootstrapResponse> {
+    const seed = await getSeed();
+    const sofiaClock = getSofiaClockNow();
+    const settings = readLs<StudioSettings>(LS_SETTINGS, seed.settings);
+    const autopilot = readLs<AutopilotConfig>(LS_AUTOPILOT, seed.autopilot);
+    const ledger = readLs<PublishedCarRecord[]>(LS_LEDGER, seed.ledger || []);
+    const rawInv = readLs<ClientCarListing[]>(LS_INVENTORY, seed.inventory);
+    const jobs = readLs<RenderedVideoJob[]>(LS_JOBS, seed.jobs);
+
+    return {
+      ok: true,
+      sofiaClock,
+      scanState: { running: false, message: "Готов", progress: 100 },
+      autopilotBusy: false,
+      settings: {
+        ...settings,
+        hasGeminiApiKey: Boolean(settings.geminiApiKey),
+        hasGoogleCloudTtsApiKey: Boolean(settings.googleCloudTtsApiKey),
+      },
+      autopilot: {
+        ...autopilot,
+        hasUploadPostApiKey: Boolean(autopilot.uploadPostApiKey),
+        serverSofiaTime: sofiaClock.timeHms,
+        serverSofiaDate: sofiaClock.fullBulgarianText,
+      },
+      inventory: hydratePublishedFlag(rawInv, ledger),
+      diagnostics: seed.diagnostics,
+      jobs,
+      ledger,
+    };
+  },
+
+  async scanInventory(): Promise<{
+    ok: boolean;
+    cars: ClientCarListing[];
+    diagnostics: ScanDiagnostics;
+  }> {
+    const seed = await getSeed();
+    const ledger = readLs<PublishedCarRecord[]>(LS_LEDGER, seed.ledger || []);
+    const existing = readLs<ClientCarListing[]>(LS_INVENTORY, seed.inventory);
+    const manual = existing.filter((c) => c.source === "manual_import");
+    const merged = [
+      ...manual,
+      ...seed.inventory.filter((s) => !manual.some((m) => m.id === s.id)),
+    ];
+    writeLs(LS_INVENTORY, merged);
+    return {
+      ok: true,
+      cars: hydratePublishedFlag(merged, ledger),
+      diagnostics: {
+        ...(seed.diagnostics as ScanDiagnostics),
+        finishedAt: Date.now(),
+      },
+    };
+  },
+
+  async getScanStatus() {
+    return { ok: true, scanState: { running: false, message: "Готов", progress: 100 } };
+  },
+
+  async importListing(params: { url?: string; html?: string }) {
+    if (!params.html || params.html.trim().length < 80) {
+      throw new Error(
+        "В безплатния браузърен облачен режим поставете HTML кода (Ctrl+U / View Source) на обявата от mobile.bg в полето за HTML код.",
+      );
+    }
+    const car = await parseMobileBgHtmlInBrowser(params.html, params.url);
+    const boot = await this.bootstrap();
+    const nextInv = [car, ...boot.inventory.filter((c) => c.id !== car.id)];
+    writeLs(LS_INVENTORY, nextInv);
+    return { ok: true, car, inventory: nextInv };
+  },
+
+  async getCarThumbnails(carId: string) {
+    const [boot, pack] = await Promise.all([this.bootstrap(), loadStaticCarPhotoPack(carId)]);
+    const car = boot.inventory.find((c) => c.id === carId);
+    const thumbnails: Record<string, string> = {};
+    if (car) {
+      for (const p of car.photos) {
+        thumbnails[p.id] = pack[p.id] || p.localPreviewUrl || p.url;
+      }
+    }
+    return { ok: true, thumbnails };
+  },
+
+  async updatePhoto(
+    carId: string,
+    photoId: string,
+    patch: { zone?: PhotoZone; excluded?: boolean },
+  ) {
+    const boot = await this.bootstrap();
+    let updatedCar: ClientCarListing | null = null;
+    const nextInv = boot.inventory.map((c) => {
+      if (c.id !== carId) return c;
+      updatedCar = {
+        ...c,
+        photos: c.photos.map((p) =>
+          p.id === photoId
+            ? {
+                ...p,
+                ...(patch.zone ? { zone: patch.zone } : {}),
+                ...(typeof patch.excluded === "boolean" ? { excluded: patch.excluded } : {}),
+              }
+            : p,
+        ),
+      };
+      return updatedCar;
+    });
+    if (!updatedCar) throw new Error("Колата не е намерена");
+    writeLs(LS_INVENTORY, nextInv);
+    return { ok: true, car: updatedCar };
+  },
+
+  async updateCarOutdoor(carId: string, isOutdoorDaylight: boolean) {
+    const boot = await this.bootstrap();
+    let updatedCar: ClientCarListing | null = null;
+    const nextInv = boot.inventory.map((c) => {
+      if (c.id !== carId) return c;
+      updatedCar = {
+        ...c,
+        isOutdoorDaylight,
+        outdoorSummary: isOutdoorDaylight
+          ? "Снимана навън (Одобрена ръчно)"
+          : "Маркирана като закрита снимка",
+      };
+      return updatedCar;
+    });
+    if (!updatedCar) throw new Error("Колата не е намерена");
+    writeLs(LS_INVENTORY, nextInv);
+    return { ok: true, car: updatedCar };
+  },
+
+  async generateScript(carId: string, preset?: ScriptStylePreset) {
+    const boot = await this.bootstrap();
+    const car = boot.inventory.find((c) => c.id === carId);
+    if (!car) throw new Error("Колата не е намерена");
+    return {
+      ok: true,
+      segments: buildDeterministicBulgarianScript(car, preset || "dynamic_reel"),
+    };
+  },
+
+  async syncScript(carId: string, segments: ScriptSegment[], autoDetectZones = false) {
+    const boot = await this.bootstrap();
+    const car = boot.inventory.find((c) => c.id === carId);
+    if (!car) throw new Error("Колата не е намерена");
+    const norm = segments.map((s, idx) => ({
+      ...s,
+      order: idx,
+      zone: autoDetectZones ? detectZoneFromBulgarianText(s.text, s.zone) : s.zone,
+    }));
+    return { ok: true, segments: assignSynchronizedPhotosToSegments(car, norm) };
+  },
+
+  async previewTts(params: { text: string; engine: TtsEngineType }) {
+    const boot = await this.bootstrap();
+    const qText = params.text.slice(0, 180);
+
+    if (params.engine === "google_cloud" && boot.settings.googleCloudTtsApiKey) {
+      const res = await fetch(
+        `https://texttospeech.googleapis.com/v1/text:synthesize?key=${encodeURIComponent(boot.settings.googleCloudTtsApiKey)}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            input: { text: params.text },
+            voice: { languageCode: "bg-BG", name: "bg-BG-Standard-A" },
+            audioConfig: { audioEncoding: "MP3", speakingRate: 1.04 },
+          }),
+        },
+      );
+      if (res.ok) {
+        const j = await res.json();
+        return {
+          ok: true,
+          engineLabel: "Google Cloud TTS (bg-BG)",
+          durationSec: Math.max(2, params.text.split(/\s+/).length * 0.42),
+          audioDataUrl: `data:audio/mpeg;base64,${j.audioContent}`,
+        };
+      }
+    }
+
+    // Direct Google Bulgarian TTS URL works natively in <audio src="..."> (`cross-origin-resource-policy: cross-origin`)
+    const gUrl = `https://translate.googleapis.com/translate_tts?ie=UTF-8&tl=bg&client=tw-ob&q=${encodeURIComponent(qText)}`;
+    return {
+      ok: true,
+      engineLabel: "Google TTS Български (Вграден безплатен)",
+      durationSec: Math.max(2, qText.split(/\s+/).length * 0.44),
+      audioDataUrl: gUrl,
+    };
+  },
+
+  async renderVideo(payload: RenderRequest) {
+    const [boot, pack] = await Promise.all([
+      this.bootstrap(),
+      loadStaticCarPhotoPack(payload.carId),
+    ]);
+    const rawCar = boot.inventory.find((c) => c.id === payload.carId);
+    if (!rawCar) throw new Error("Избраният автомобил не е намерен.");
+
+    const car: ClientCarListing = {
+      ...rawCar,
+      photos: rawCar.photos.map((p) => ({
+        ...p,
+        localPreviewUrl: pack[p.id] || p.localPreviewUrl || p.url,
+      })),
+    };
+
+    const rendered = await renderCarVideoInBrowser({
+      car,
+      req: payload,
+      googleCloudKey: boot.settings.googleCloudTtsApiKey,
+      geminiKey: boot.settings.geminiApiKey,
+      caption: buildCaption(car),
+    });
+
+    inMemoryBlobs.set(rendered.job.id, {
+      video: rendered.videoBlob,
+      cover: rendered.coverBlob,
+    });
+
+    const nextJobs = [rendered.job, ...boot.jobs];
+    writeLs(LS_JOBS, nextJobs);
+    return { ok: true, job: rendered.job };
+  },
+
+  async getJobs() {
+    const boot = await this.bootstrap();
+    return { ok: true, jobs: boot.jobs };
+  },
+
+  async publishJob(
+    jobId: string,
+    params?: {
+      platforms?: UploadPlatform[];
+      postMode?: UploadPostMode;
+      caption?: string;
+    },
+  ) {
+    const boot = await this.bootstrap();
+    const job = boot.jobs.find((j) => j.id === jobId);
+    if (!job) throw new Error("Видеото не е намерено.");
+
+    // Strict Anti-Duplicate Check
+    const dup = boot.ledger.find(
+      (r) =>
+        r.carId === job.carId ||
+        (job.carSignature && r.carSignature === job.carSignature),
+    );
+    if (dup) {
+      throw new Error(
+        `Защита от дублиране: „${dup.carTitle}“ вече е качена на ${dup.publishedAtSofia} (${dup.requestId}).`,
+      );
+    }
+
+    const rawKey = (boot.autopilot.uploadPostApiKey || "").trim().replace(/^Apikey\s+/i, "");
+    const user = (boot.autopilot.uploadPostUser || "").trim();
+    if (!rawKey || rawKey.includes("••••")) {
+      throw new Error("Въведете и запазете Вашия Upload-Post API ключ в секция Автопилот.");
+    }
+    if (!user) {
+      throw new Error("Въведете Upload-Post User в секция Автопилот.");
+    }
+
+    let videoBlob = inMemoryBlobs.get(job.id)?.video;
+    let coverBlob = inMemoryBlobs.get(job.id)?.cover;
+
+    if (!videoBlob && job.videoUrl) {
+      const vr = await fetch(job.videoUrl);
+      videoBlob = await vr.blob();
+    }
+    if (!coverBlob && job.coverUrl) {
+      const cr = await fetch(job.coverUrl);
+      coverBlob = await cr.blob();
+    }
+    if (!videoBlob) {
+      throw new Error("Видео файлът не е наличен в паметта. Рендирайте видеото отново.");
+    }
+
+    const platforms = params?.platforms || boot.autopilot.uploadPostPlatforms || ["tiktok"];
+    const postMode = params?.postMode || boot.autopilot.postMode || "DIRECT_POST";
+    const captionText = (params?.caption || job.caption || job.carTitle).slice(0, 2200);
+
+    const form = new FormData();
+    form.append("user", user);
+    form.append("title", captionText);
+    form.append("tiktok_description", captionText);
+    for (const p of platforms) form.append("platform[]", p);
+
+    if (postMode === "MEDIA_UPLOAD") {
+      form.append("post_mode", "MEDIA_UPLOAD");
+      form.append("tiktokPostMode", "MEDIA_UPLOAD");
+      form.append("upload_to_draft", "true");
+      form.append("privacy_level", "SELF_ONLY");
+    } else if (postMode === "SELF_ONLY") {
+      form.append("post_mode", "DIRECT_POST");
+      form.append("tiktokPostMode", "DIRECT_POST");
+      form.append("privacy_level", "SELF_ONLY");
+      form.append("tiktok_privacy_level", "SELF_ONLY");
+    } else {
+      form.append("post_mode", "DIRECT_POST");
+      form.append("tiktokPostMode", "DIRECT_POST");
+      form.append("privacy_level", "PUBLIC_TO_EVERYONE");
+      form.append("tiktok_privacy_level", "PUBLIC_TO_EVERYONE");
+    }
+
+    form.append("video", videoBlob, "is-auto-varna-ad.mp4");
+    if (coverBlob) {
+      form.append("cover", coverBlob, "is-auto-varna-cover.jpg");
+      form.append("tiktok_cover", coverBlob, "is-auto-varna-cover.jpg");
+    }
+
+    const res = await fetch("https://api.upload-post.com/api/upload", {
+      method: "POST",
+      headers: { Authorization: `Apikey ${rawKey}` },
+      body: form,
+    });
+    const json = await res.json().catch(() => null);
+    if (!res.ok || json?.success === false) {
+      throw new Error(json?.message || json?.error || `Upload-Post HTTP ${res.status}`);
+    }
+
+    const requestId = String(json?.request_id || json?.id || `up_${Date.now()}`);
+    const sofia = getSofiaClockNow();
+    const rec: PublishedCarRecord = {
+      carId: job.carId,
+      externalId: job.carId,
+      carSignature: job.carSignature,
+      carTitle: job.carTitle,
+      sourceUrl: job.sourceUrl,
+      jobId: job.id,
+      videoSha256: `sha_${job.id}`,
+      platforms,
+      postMode,
+      requestId,
+      publishedAt: Date.now(),
+      publishedAtSofia: sofia.fullBulgarianText,
+    };
+
+    const nextLedger = [rec, ...boot.ledger];
+    const nextJobs = boot.jobs.map((j) =>
+      j.id === job.id
+        ? { ...j, uploadPostPublished: true, uploadPostRequestId: requestId }
+        : j,
+    );
+    writeLs(LS_LEDGER, nextLedger);
+    writeLs(LS_JOBS, nextJobs);
+
+    return {
+      ok: true,
+      published: true,
+      requestId,
+      jobs: nextJobs,
+      ledger: nextLedger,
+      inventory: hydratePublishedFlag(boot.inventory, nextLedger),
+    };
+  },
+
+  async saveSettings(patch: Partial<StudioSettings>) {
+    const boot = await this.bootstrap();
+    const next: StudioSettings = {
+      ...boot.settings,
+      ...patch,
+      googleCloudTtsApiKey:
+        patch.googleCloudTtsApiKey && !patch.googleCloudTtsApiKey.includes("••••")
+          ? patch.googleCloudTtsApiKey
+          : boot.settings.googleCloudTtsApiKey,
+      geminiApiKey:
+        patch.geminiApiKey && !patch.geminiApiKey.includes("••••")
+          ? patch.geminiApiKey
+          : boot.settings.geminiApiKey,
+      branding: {
+        ...boot.settings.branding,
+        ...(patch.branding || {}),
+      },
+    };
+    writeLs(LS_SETTINGS, next);
+    return {
+      ok: true,
+      settings: {
+        ...next,
+        hasGeminiApiKey: Boolean(next.geminiApiKey),
+        hasGoogleCloudTtsApiKey: Boolean(next.googleCloudTtsApiKey),
+      },
+    };
+  },
+
+  async saveAutopilot(patch: Partial<AutopilotConfig>) {
+    const boot = await this.bootstrap();
+    const next: AutopilotConfig = {
+      ...boot.autopilot,
+      ...patch,
+      uploadPostApiKey:
+        patch.uploadPostApiKey && !patch.uploadPostApiKey.includes("••••")
+          ? patch.uploadPostApiKey
+          : boot.autopilot.uploadPostApiKey,
+    };
+    writeLs(LS_AUTOPILOT, next);
+    return {
+      ok: true,
+      autopilot: {
+        ...next,
+        hasUploadPostApiKey: Boolean(next.uploadPostApiKey),
+      },
+    };
+  },
+
+  async runAutopilotNow() {
+    const boot = await this.bootstrap();
+    const nextCar = boot.inventory.find((c) => c.isOutdoorDaylight && !c.publishedInfo);
+    if (!nextCar) {
+      throw new Error("Всички налични Outdoor коли вече са публикувани (Защитата от дублиране е активна).");
+    }
+
+    const segments = buildDeterministicBulgarianScript(nextCar, "dynamic_reel");
+    const renderRes = await this.renderVideo({
+      carId: nextCar.id,
+      segments,
+      aspectRatio: boot.autopilot.aspectRatio,
+      framingMode: boot.autopilot.framingMode,
+      ttsEngine: boot.autopilot.ttsEngine,
+      branding: boot.settings.branding,
+      isAutopilot: true,
+    });
+
+    const sofia = getSofiaClockNow();
+    let msg = `Рендирано ${boot.autopilot.aspectRatio} HD видео за „${nextCar.title}“.`;
+
+    if (
+      boot.autopilot.uploadPostEnabled &&
+      boot.autopilot.uploadPostApiKey &&
+      !boot.autopilot.uploadPostApiKey.includes("••••")
+    ) {
+      const pub = await this.publishJob(renderRes.job.id);
+      msg = `Рендирано и качено в Upload-Post (${pub.requestId})!`;
+    }
+
+    const refreshed = await this.bootstrap();
+    const updatedAp: AutopilotConfig = {
+      ...refreshed.autopilot,
+      totalAutopilotVideos: (refreshed.autopilot.totalAutopilotVideos || 0) + 1,
+      lastRunStatus: "completed",
+      lastRunMessage: msg,
+      historyLog: [
+        {
+          id: `h_${Date.now()}`,
+          timestamp: Date.now(),
+          sofiaTime: `${sofia.dateYmd} ${sofia.timeHms}`,
+          carId: nextCar.id,
+          carTitle: nextCar.title,
+          jobId: renderRes.job.id,
+          action: "render" as const,
+          status: "success" as const,
+          message: msg,
+        },
+        ...(refreshed.autopilot.historyLog || []),
+      ].slice(0, 40),
+    };
+    writeLs(LS_AUTOPILOT, updatedAp);
+
+    const finalBoot = await this.bootstrap();
+    return {
+      ok: true,
+      message: msg,
+      renderedJobs: [renderRes.job],
+      autopilot: finalBoot.autopilot,
+      jobs: finalBoot.jobs,
+      ledger: finalBoot.ledger,
+      inventory: finalBoot.inventory,
+    };
+  },
+
+  async unlockLedgerCar(carId: string) {
+    const boot = await this.bootstrap();
+    const nextLedger = boot.ledger.filter((r) => r.carId !== carId);
+    writeLs(LS_LEDGER, nextLedger);
+    return {
+      ok: true,
+      ledger: nextLedger,
+      inventory: hydratePublishedFlag(boot.inventory, nextLedger),
+    };
+  },
+};

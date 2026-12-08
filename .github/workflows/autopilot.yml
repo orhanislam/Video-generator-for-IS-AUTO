@@ -1,0 +1,60 @@
+name: IS AUTO Varna — Free 24/7 Video Autopilot (Europe/Sofia)
+
+on:
+  workflow_dispatch:
+  schedule:
+    # 09:30, 14:30, 17:30 UTC -> ~11:30, 16:30, 19:30 Europe/Sofia
+    - cron: "30 9,14,17 * * *"
+
+permissions:
+  contents: write
+
+jobs:
+  autopilot:
+    runs-on: ubuntu-latest
+    env:
+      TZ: Europe/Sofia
+      UPLOAD_POST_API_KEY: ${{ secrets.UPLOAD_POST_API_KEY }}
+      UPLOAD_POST_USER: ${{ secrets.UPLOAD_POST_USER }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GOOGLE_CLOUD_TTS_API_KEY: ${{ secrets.GOOGLE_CLOUD_TTS_API_KEY }}
+      MOBILE_BG_PROXY_URL: ${{ secrets.MOBILE_BG_PROXY_URL }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install FFmpeg & Cyrillic Fonts
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-roboto fonts-dejavu-core
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Restore anti-duplicate published ledger cache
+        uses: actions/cache@v4
+        with:
+          path: data/published-ledger.json
+          key: isauto-ledger-${{ github.run_id }}
+          restore-keys: |
+            isauto-ledger-
+
+      - name: Run IS AUTO Varna Autopilot Cycle
+        run: npx tsx scripts/run-autopilot-cli.ts
+
+      - name: Upload rendered 1080p MP4 & Cover artifact
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-auto-varna-rendered-videos
+          path: |
+            data/renders/*.mp4
+            data/renders/*_cover.jpg
+            data/published-ledger.json
+          if-no-files-found: ignore

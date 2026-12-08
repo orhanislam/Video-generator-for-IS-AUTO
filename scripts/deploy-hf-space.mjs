@@ -1,16 +1,35 @@
 #!/usr/bin/env node
 /**
- * Automated Free 24/7 Cloud Deployer to Hugging Face Docker Spaces (2 vCPU, 16 GB RAM, 0 EUR, no card required).
- * Uses pure HTTPS Hugging Face Hub API (https://huggingface.co/api/...) with HF_TOKEN.
+ * Automated Free Public Cloud Deployer to Hugging Face Static Spaces (`sdk: "static"`, 100% Free for all accounts).
+ * Packages the built Vite Web Studio + real scanned IS AUTO Varna cars and CORS-clean JSON photo packs
+ * (`static-data/bootstrap.json` + `static-data/cars/<carId>.json`), containing strictly UTF-8 text/JSON files
+ * so Hugging Face's inline commit API accepts 100% of assets without LFS/Xet binary rejections!
  */
 import fs from "node:fs/promises";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import sharp from "sharp";
 
 const execFileAsync = promisify(execFile);
-
 const SPACE_SLUG = process.env.HF_SPACE_NAME || "is-auto-varna-studio";
+
+async function collectTextFilesRecursive(dir, baseDir = dir) {
+  const entries = await fs.readdir(dir, { withFileTypes: true });
+  const results = [];
+  for (const e of entries) {
+    const full = path.join(dir, e.name);
+    if (e.isDirectory()) {
+      results.push(...(await collectTextFilesRecursive(full, baseDir)));
+    } else if (/\.(html|js|css|json|md|svg|txt)$/i.test(e.name)) {
+      results.push({
+        fullPath: full,
+        relPath: path.relative(baseDir, full).replace(/\\/g, "/"),
+      });
+    }
+  }
+  return results;
+}
 
 async function main() {
   const token = (process.env.HF_TOKEN || "").trim();
@@ -19,35 +38,179 @@ async function main() {
     process.exit(1);
   }
 
-  const authHeaders = {
-    Authorization: `Bearer ${token}`,
-  };
+  const authHeaders = { Authorization: `Bearer ${token}` };
 
   // 1. Resolve Hugging Face username
-  const whoRes = await fetch("https://huggingface.co/api/whoami-v2", {
-    headers: authHeaders,
-  });
+  const whoRes = await fetch("https://huggingface.co/api/whoami-v2", { headers: authHeaders });
   if (!whoRes.ok) {
     throw new Error(`whoami-v2 HTTP ${whoRes.status}: ${await whoRes.text()}`);
   }
   const who = await whoRes.json();
   const username = who.name;
-  if (!username) throw new Error("Could not resolve Hugging Face username from token.");
-
   const repoId = `${username}/${SPACE_SLUG}`;
-  console.log(`[hf-deploy] Authenticated as "${username}". Target Space: ${repoId}`);
+  console.log(`[hf-deploy] Authenticated as "${username}". Target Free Space: ${repoId}`);
 
-  // 2. Create Docker Space (idempotent if already exists)
+  // 2. Clean & build fresh production frontend bundle (`dist/`)
+  const distDir = path.resolve(process.cwd(), "dist");
+  await fs.rm(distDir, { recursive: true, force: true }).catch(() => {});
+  console.log("[hf-deploy] Building production Web Studio bundle...");
+  await execFileAsync("npm", ["run", "build"]);
+
+  const staticDataDir = path.join(distDir, "static-data");
+  const staticCarsDir = path.join(staticDataDir, "cars");
+  await fs.mkdir(staticCarsDir, { recursive: true });
+
+  // 3. Package real scanned IS AUTO Varna inventory & JSON base64 photo packs
+  const dataDir = path.resolve(process.cwd(), "data");
+  const rawInv = JSON.parse(
+    await fs.readFile(path.join(dataDir, "inventory.json"), "utf-8").catch(() => "[]"),
+  );
+  const rawDiag = JSON.parse(
+    await fs.readFile(path.join(dataDir, "scan-diagnostics.json"), "utf-8").catch(() => "null"),
+  );
+
+  const exportedCars = [];
+  for (const car of rawInv) {
+    const carPhotoPack = {};
+    const newPhotos = [];
+    const heroPhoto =
+      (car.photos || []).find((p) => p.zone === "exterior" && !p.excluded) ||
+      (car.photos || [])[0];
+
+    for (const p of car.photos || []) {
+      let heroDataUrl = p.url;
+      if (p.localCachePath) {
+        try {
+          const srcBuf = await fs.readFile(p.localCachePath);
+          // High-clarity 860x645 JPEG for Studio trays & 1080p Canvas Video Renderer
+          const hiBuf = await sharp(srcBuf)
+            .resize({ width: 860, height: 645, fit: "inside", withoutEnlargement: true })
+            .jpeg({ quality: 78, mozjpeg: true })
+            .toBuffer();
+          carPhotoPack[p.id] = `data:image/jpeg;base64,${hiBuf.toString("base64")}`;
+
+          // Fast 540x360 card cover only for the hero thumbnail in bootstrap.json
+          if (heroPhoto && p.id === heroPhoto.id) {
+            const cardBuf = await sharp(srcBuf)
+              .resize({ width: 540, height: 360, fit: "cover" })
+              .jpeg({ quality: 74, mozjpeg: true })
+              .toBuffer();
+            heroDataUrl = `data:image/jpeg;base64,${cardBuf.toString("base64")}`;
+          } else {
+            heroDataUrl = carPhotoPack[p.id];
+          }
+        } catch {}
+      }
+
+      newPhotos.push({
+        ...p,
+        localCachePath: undefined,
+        localPreviewUrl: heroPhoto && p.id === heroPhoto.id ? heroDataUrl : p.url,
+      });
+    }
+
+    await fs.writeFile(
+      path.join(staticCarsDir, `${car.id}.json`),
+      JSON.stringify(carPhotoPack),
+      "utf-8",
+    );
+
+    exportedCars.push({ ...car, photos: newPhotos });
+  }
+
+  const bootstrapSeed = {
+    ok: true,
+    sofiaClock: {
+      dateYmd: "2026-12-08",
+      timeHm: "12:00",
+      timeHms: "12:00:00",
+      fullBulgarianText: "Europe/Sofia",
+    },
+    scanState: { running: false, message: "Готов", progress: 100 },
+    autopilotBusy: false,
+    settings: {
+      dealerUrl: "https://isautovarna.mobile.bg",
+      mobileBgProxyUrl: "",
+      maxScanCars: 16,
+      strictOutdoorOnly: true,
+      ttsEngine: "google_free",
+      googleCloudTtsApiKey: "",
+      googleCloudVoiceName: "bg-BG-Standard-A",
+      geminiApiKey: "",
+      geminiVoiceName: "Charon",
+      defaultAspectRatio: "9:16",
+      defaultFramingMode: "cinema_stage",
+      branding: {
+        dealerTitle: "IS AUTO ВАРНА",
+        dealerSubtitle: "ВНОС • ПРОДАЖБА • ЛИЗИНГ • БАРТЕР",
+        cityAndAddress: "гр. Варна, Бизнес Парк Варна, сграда B6",
+        phone: "0899 266 666",
+        showPriceBadge: true,
+        showSpecsBar: true,
+        showZoneIndicator: true,
+        showSubtitles: true,
+        accentColor: "#e62e3d",
+      },
+    },
+    autopilot: {
+      enabled: false,
+      timezone: "Europe/Sofia",
+      scheduleTimes: ["11:30", "16:30", "19:30"],
+      videosPerSlot: 1,
+      autoScanBeforeRun: true,
+      aspectRatio: "9:16",
+      framingMode: "cinema_stage",
+      ttsEngine: "google_free",
+      uploadPostEnabled: true,
+      uploadPostApiKey: "",
+      uploadPostUser: "isautovarna",
+      uploadPostPlatforms: ["tiktok", "instagram", "youtube"],
+      postMode: "DIRECT_POST",
+      antiSpamCooldownMinutes: 60,
+      completedScheduleSlots: [],
+      lastRunStatus: "idle",
+      lastRunMessage: "Готов за автоматично генериране и публикуване по график (Europe/Sofia).",
+      totalAutopilotVideos: 0,
+      historyLog: [],
+      nextScheduledSlotText: "11:30 ч. / 16:30 ч. / 19:30 ч. (Europe/Sofia)",
+    },
+    inventory: exportedCars,
+    diagnostics: rawDiag,
+    jobs: [],
+    ledger: [],
+  };
+
+  await fs.writeFile(
+    path.join(staticDataDir, "bootstrap.json"),
+    JSON.stringify(bootstrapSeed),
+    "utf-8",
+  );
+
+  // Write Hugging Face Static Space README.md inside distDir
+  const hfReadme = [
+    "---",
+    "title: IS AUTO Varna Video Studio",
+    "emoji: 🚗",
+    "colorFrom: red",
+    "colorTo: gray",
+    "sdk: static",
+    "app_file: index.html",
+    "pinned: false",
+    "---",
+    "",
+    "# Автокъща IS AUTO Варна — Видео Студио & Автопилот",
+    "Уеб студио за автоматично сканиране на outdoor коли от IS AUTO Варна, синхронизация Екстериор/Интериор, български Google TTS и Upload-Post публикуване.",
+  ].join("\n");
+  await fs.writeFile(path.join(distDir, "README.md"), hfReadme, "utf-8");
+
+  // 4. Ensure Free Static Space exists on Hugging Face
   const createRes = await fetch("https://huggingface.co/api/repos/create", {
     method: "POST",
-    headers: {
-      ...authHeaders,
-      "Content-Type": "application/json",
-    },
+    headers: { ...authHeaders, "Content-Type": "application/json" },
     body: JSON.stringify({
       type: "space",
       name: SPACE_SLUG,
-      sdk: "docker",
+      sdk: "static",
       private: false,
     }),
   });
@@ -58,79 +221,77 @@ async function main() {
       throw new Error(`repos/create HTTP ${createRes.status}: ${txt}`);
     }
   }
-  console.log(`[hf-deploy] Docker Space ensured: https://huggingface.co/spaces/${repoId}`);
+  console.log(`[hf-deploy] ✔ Free Static Space ready: https://huggingface.co/spaces/${repoId}`);
 
-  // 3. Collect all git-tracked text files and build NDJSON commit payload
-  const { stdout } = await execFileAsync("git", ["ls-files"]);
-  const trackedFiles = stdout
-    .split(/\r?\n/)
-    .map((s) => s.trim())
-    .filter(Boolean);
+  // 5. Upload strictly text/JSON files in clean <= 3.5 MB NDJSON commit batches
+  const allTextFiles = await collectTextFilesRecursive(distDir);
+  console.log(`[hf-deploy] Uploading ${allTextFiles.length} UTF-8 text/JSON files...`);
 
-  const ndjsonLines = [
-    JSON.stringify({
-      key: "header",
-      value: {
-        summary: "Deploy IS AUTO Varna Video Studio & Autopilot",
-        description: "Automated Docker Space deployment",
-      },
-    }),
-  ];
+  let batch = [];
+  let batchBytes = 0;
+  let batchNum = 0;
 
-  for (const relPath of trackedFiles) {
-    let content = await fs.readFile(path.resolve(process.cwd(), relPath), "utf-8");
-    if (relPath === "README.md" && !content.startsWith("---\n")) {
-      content =
-        [
-          "---",
-          "title: IS AUTO Varna Video Studio",
-          "emoji: 🚗",
-          "colorFrom: red",
-          "colorTo: gray",
-          "sdk: docker",
-          "app_port: 7860",
-          "---",
-          "",
-        ].join("\n") + content;
+  const flushBatch = async () => {
+    if (batch.length === 0) return;
+    batchNum++;
+    const lines = [
+      JSON.stringify({
+        key: "header",
+        value: { summary: `Deploy IS AUTO Varna Studio (batch ${batchNum})` },
+      }),
+      ...batch,
+    ];
+    const commitRes = await fetch(`https://huggingface.co/api/spaces/${repoId}/commit/main`, {
+      method: "POST",
+      headers: { ...authHeaders, "Content-Type": "application/x-ndjson" },
+      body: lines.join("\n") + "\n",
+    });
+    if (!commitRes.ok) {
+      throw new Error(
+        `commit/main batch ${batchNum} HTTP ${commitRes.status}: ${await commitRes.text()}`,
+      );
     }
+    console.log(
+      `[hf-deploy]   ✔ Uploaded batch ${batchNum} (${batch.length} files, ${(batchBytes / 1024 / 1024).toFixed(2)} MB)`,
+    );
+    batch = [];
+    batchBytes = 0;
+  };
 
-    ndjsonLines.push(
+  allTextFiles.sort((a, b) => {
+    const aCars = a.relPath.includes("/cars/") ? 1 : 0;
+    const bCars = b.relPath.includes("/cars/") ? 1 : 0;
+    return aCars - bCars;
+  });
+
+  for (const f of allTextFiles) {
+    const rawBuf = await fs.readFile(f.fullPath);
+    if (batch.length > 0 && batchBytes + rawBuf.length > 3_500_000) {
+      await flushBatch();
+    }
+    batch.push(
       JSON.stringify({
         key: "file",
         value: {
-          content: Buffer.from(content, "utf-8").toString("base64"),
-          path: relPath,
+          content: rawBuf.toString("base64"),
+          path: f.relPath,
           encoding: "base64",
         },
       }),
     );
+    batchBytes += rawBuf.length;
   }
+  await flushBatch();
 
-  const commitRes = await fetch(
-    `https://huggingface.co/api/spaces/${repoId}/commit/main`,
-    {
-      method: "POST",
-      headers: {
-        ...authHeaders,
-        "Content-Type": "application/x-ndjson",
-      },
-      body: ndjsonLines.join("\n") + "\n",
-    },
-  );
+  const subdomain = `${username}-${SPACE_SLUG}`.toLowerCase().replace(/[^a-z0-9-]+/g, "-");
+  const staticDirectUrl = `https://${subdomain}.static.hf.space`;
+  const spaceViewerUrl = `https://huggingface.co/spaces/${repoId}`;
 
-  if (!commitRes.ok) {
-    throw new Error(`commit/main HTTP ${commitRes.status}: ${await commitRes.text()}`);
-  }
-
-  const subdomain = `${username}-${SPACE_SLUG}`
-    .toLowerCase()
-    .replace(/[^a-z0-9-]+/g, "-");
-  const directAppUrl = `https://${subdomain}.hf.space`;
-  const spacePageUrl = `https://huggingface.co/spaces/${repoId}`;
-
-  console.log(`[hf-deploy] ✔ Code pushed successfully!`);
-  console.log(`[hf-deploy] Direct App URL: ${directAppUrl}`);
-  console.log(`[hf-deploy] Space Build URL: ${spacePageUrl}`);
+  console.log("\n==========================================================");
+  console.log("✅ ДЕПЛОЙНАТО УСПЕШНО НА HUGGING FACE (100% БЕЗПЛАТНО)!");
+  console.log(`🌐 Директен адрес на студиото: ${staticDirectUrl}`);
+  console.log(`🤗 Hugging Face Space адрес:   ${spaceViewerUrl}`);
+  console.log("==========================================================");
 }
 
 main().catch((err) => {
