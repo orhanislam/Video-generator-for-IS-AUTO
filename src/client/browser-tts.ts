@@ -7,7 +7,10 @@ import {
   type PrebundledTtsEntry,
   type RawSpokenWordTiming,
 } from "../shared/acoustic-subtitle-aligner";
-import { normalizeBulgarianCarTextForStudioTts } from "../shared/bulgarian-tts-normalizer";
+import {
+  normalizeBulgarianCarTextForStudioTts,
+  splitSpokenTextForGeminiTts,
+} from "../shared/bulgarian-tts-normalizer";
 import { resolveLatestGeminiModels } from "../shared/gemini-model-resolver";
 import type { ScriptSegment, TtsEngineType, WordTiming } from "../shared/types";
 
@@ -110,7 +113,7 @@ function readWavDurationFast(ab: ArrayBuffer): number | null {
  * - 65 Hz Highpass (removes sub-bass rumble)
  * - 125 Hz Peaking +2.2 dB (deep studio radio chest warmth)
  * - 3200 Hz Peaking +1.4 dB (crisp broadcast articulation)
- * - Gentle broadcast leveling + -45 dB leading/trailing dead-air trim + -1.0 dBTP normalization
+ * - Gentle broadcast leveling + relative peak-aware leading/trailing trim (160ms tail safety margin) + -1.0 dBTP normalization
  */
 async function masterAudioArrayBufferWithShureSm7b(rawArrayBuffer: ArrayBuffer): Promise<{
   wavBuffer: ArrayBuffer;
@@ -171,16 +174,23 @@ async function masterAudioArrayBufferWithShureSm7b(rawArrayBuffer: ArrayBuffer):
   const rendered = await offline.startRendering();
   const ch = rendered.getChannelData(0);
 
-  // Trim leading/trailing dead air (< -45 dB ~ 0.0056) leaving 45ms breath margin
-  const thresh = 0.0056;
-  const margin = Math.floor(targetRate * 0.045);
+  // Measure overall peak first so relative silence gate never clips soft consonants at phrase ends
+  let rawPeak = 0.001;
+  for (let i = 0; i < ch.length; i++) {
+    const a = Math.abs(ch[i]);
+    if (a > rawPeak) rawPeak = a;
+  }
+
+  const thresh = Math.max(0.0012, Math.min(0.004, rawPeak * 0.0045));
+  const leadMargin = Math.floor(targetRate * 0.05);
+  const tailMargin = Math.floor(targetRate * 0.16);
   let firstActive = 0;
   while (firstActive < ch.length && Math.abs(ch[firstActive]) < thresh) firstActive++;
   let lastActive = ch.length - 1;
   while (lastActive > firstActive && Math.abs(ch[lastActive]) < thresh) lastActive--;
 
-  const trimStart = Math.max(0, firstActive - margin);
-  const trimEnd = Math.min(ch.length, lastActive + margin);
+  const trimStart = Math.max(0, firstActive - leadMargin);
+  const trimEnd = Math.min(ch.length, lastActive + tailMargin);
   const didTrim = trimEnd > trimStart + Math.floor(targetRate * 0.15);
   const trimmed = didTrim ? ch.subarray(trimStart, trimEnd) : ch;
   const trimStartSec = didTrim ? Number((trimStart / targetRate).toFixed(4)) : 0;
@@ -305,35 +315,23 @@ async function callLiveCloudBorislavNeuralInBrowser(
  * 1. PRIMARY STUDIO VOICE FROM ISLAMICREELS (`gemini-tts.ts`):
  * Google AI Studio / Gemini TTS (`Charon` by default) + Shure SM7B Broadcast Mastering.
  */
-async function callGoogleAiStudioGeminiTts(params: {
-  spokenText: string;
+async function fetchSingleGeminiTtsChunkWav(params: {
+  chunkText: string;
   apiKey: string;
-  voiceName?: string;
-}): Promise<{ wavBuffer: ArrayBuffer; modelUsed: string; voiceUsed: string; durationSec: number }> {
-  const apiKey = String(params.apiKey || "").trim();
-  if (!apiKey || apiKey.includes("••••")) {
-    throw new Error(
-      "Моля, поставете Вашия GEMINI_API_KEY от IslamicReels (aistudio.google.com) в полето под избора на глас.",
-    );
-  }
-
-  const voice = params.voiceName?.trim() || "Charon";
-  const cacheKey = `gemini_studio_sm7b::${voice}::${params.spokenText}`;
-  const cached = memorySynthesisCache.get(cacheKey);
+  voice: string;
+  ttsModels: string[];
+}): Promise<{ wavBuffer: ArrayBuffer; modelUsed: string }> {
+  const { chunkText, apiKey, voice, ttsModels } = params;
+  const chunkCacheKey = `gemini_chunk_v2::${voice}::${chunkText}`;
+  const cached = memorySynthesisCache.get(chunkCacheKey);
   if (cached) {
-    return {
-      wavBuffer: cached.arrayBuffer,
-      modelUsed: cached.label,
-      voiceUsed: voice,
-      durationSec: cached.durationSec,
-    };
+    return { wavBuffer: cached.arrayBuffer, modelUsed: cached.label };
   }
 
-  const ttsModels = await resolveLatestGeminiModels(apiKey, "tts");
   let lastErrorDetail = "Няма отговор от Google AI Studio TTS.";
 
   for (const model of ttsModels) {
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = 0; attempt < 3; attempt++) {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 50_000);
       try {
@@ -344,7 +342,7 @@ async function callGoogleAiStudioGeminiTts(params: {
             headers: { "Content-Type": "application/json" },
             signal: controller.signal,
             body: JSON.stringify({
-              contents: [{ parts: [{ text: params.spokenText }] }],
+              contents: [{ parts: [{ text: chunkText }] }],
               generationConfig: {
                 responseModalities: ["AUDIO"],
                 speechConfig: {
@@ -370,65 +368,98 @@ async function callGoogleAiStudioGeminiTts(params: {
           if (res.status === 403) {
             throw new Error(`Google AI Studio отказа достъп (403): ${apiMsg}`);
           }
-          if (res.status === 429 && attempt === 0) {
-            await new Promise((r) => setTimeout(r, 2400));
+          if (res.status === 429 && attempt < 2) {
+            await new Promise((r) => setTimeout(r, attempt === 0 ? 5500 : 12000));
             continue;
           }
           break;
         }
 
         const json = await res.json();
-        const inline = json?.candidates?.[0]?.content?.parts?.find(
+        const audioParts = (json?.candidates?.[0]?.content?.parts || []).filter(
           (p: any) => p?.inlineData?.data,
-        )?.inlineData;
+        );
 
-        if (!inline?.data) {
+        if (audioParts.length === 0) {
           lastErrorDetail = `${model} не върна аудио поток.`;
           break;
         }
 
-        const rawBytes = base64ToUint8Array(inline.data);
-        if (rawBytes.byteLength < 1000) {
+        const decodedArrays = audioParts.map((p: any) => ({
+          bytes: base64ToUint8Array(p.inlineData.data),
+          mime: String(p.inlineData.mimeType || "").toLowerCase(),
+        }));
+        const totalByteLen = decodedArrays.reduce((s: number, d: any) => s + d.bytes.byteLength, 0);
+        if (totalByteLen < 800) {
           lastErrorDetail = `${model} върна твърде кратък аудио буфер.`;
           break;
         }
 
-        const mime = String(inline.mimeType || "").toLowerCase();
-        const rateMatch = mime.match(/rate=(\d+)/);
+        let wavBuffer: ArrayBuffer;
+        const firstMime = decodedArrays[0].mime;
+        const firstBytes = decodedArrays[0].bytes;
+        const rateMatch = firstMime.match(/rate=(\d+)/);
         const sampleRate = rateMatch ? Number(rateMatch[1]) : 24000;
         const isRawPcm =
-          mime.includes("l16") ||
-          mime.includes("pcm") ||
+          firstMime.includes("l16") ||
+          firstMime.includes("pcm") ||
           !(
-            rawBytes[0] === 0x52 &&
-            rawBytes[1] === 0x49 &&
-            rawBytes[2] === 0x46 &&
-            rawBytes[3] === 0x46
+            firstBytes[0] === 0x52 &&
+            firstBytes[1] === 0x49 &&
+            firstBytes[2] === 0x46 &&
+            firstBytes[3] === 0x46
           );
 
-        const unmasteredWav = isRawPcm
-          ? rawPcm16ToWavArrayBuffer(rawBytes, sampleRate)
-          : (rawBytes.buffer.slice(
-              rawBytes.byteOffset,
-              rawBytes.byteOffset + rawBytes.byteLength,
-            ) as ArrayBuffer);
+        if (isRawPcm || decodedArrays.length === 1) {
+          if (isRawPcm) {
+            const combined = new Uint8Array(totalByteLen);
+            let off = 0;
+            for (const d of decodedArrays) {
+              combined.set(d.bytes, off);
+              off += d.bytes.byteLength;
+            }
+            wavBuffer = rawPcm16ToWavArrayBuffer(combined, sampleRate);
+          } else {
+            wavBuffer = firstBytes.buffer.slice(
+              firstBytes.byteOffset,
+              firstBytes.byteOffset + firstBytes.byteLength,
+            ) as ArrayBuffer;
+          }
+        } else {
+          // Multiple encapsulated parts: decode and join cleanly via AudioContext
+          const ctx = new AudioContext();
+          try {
+            const pcmList: Float32Array[] = [];
+            let rate = 24000;
+            for (const d of decodedArrays) {
+              const ab = d.bytes.buffer.slice(
+                d.bytes.byteOffset,
+                d.bytes.byteOffset + d.bytes.byteLength,
+              ) as ArrayBuffer;
+              const buf = await ctx.decodeAudioData(ab);
+              rate = buf.sampleRate;
+              pcmList.push(buf.getChannelData(0).slice());
+            }
+            const joined = new Float32Array(pcmList.reduce((s, a) => s + a.length, 0));
+            let o = 0;
+            for (const a of pcmList) {
+              joined.set(a, o);
+              o += a.length;
+            }
+            wavBuffer = floatMonoToWavArrayBuffer(joined, rate);
+          } finally {
+            await ctx.close().catch(() => {});
+          }
+        }
 
-        // Apply exact Shure SM7B Broadcast EQ & -1 dBTP mastering from islamicreelsupdated!
-        const mastered = await masterAudioArrayBufferWithShureSm7b(unmasteredWav);
-        const label = `Google AI Studio TTS (${model} • ${voice} • SM7B Master)`;
-        memorySynthesisCache.set(cacheKey, {
-          arrayBuffer: mastered.wavBuffer,
+        memorySynthesisCache.set(chunkCacheKey, {
+          arrayBuffer: wavBuffer,
           mime: "audio/wav",
-          label,
-          durationSec: mastered.durationSec,
+          label: model,
+          durationSec: readWavDurationFast(wavBuffer) || 4,
         });
 
-        return {
-          wavBuffer: mastered.wavBuffer,
-          modelUsed: model,
-          voiceUsed: voice,
-          durationSec: mastered.durationSec,
-        };
+        return { wavBuffer, modelUsed: model };
       } catch (err: any) {
         if (
           err instanceof Error &&
@@ -448,6 +479,115 @@ async function callGoogleAiStudioGeminiTts(params: {
   throw new Error(
     `Google AI Studio TTS грешка: ${lastErrorDetail}. Проверете API ключа или квотата си.`,
   );
+}
+
+/**
+ * 1. PRIMARY STUDIO VOICE FROM ISLAMICREELS (`gemini-tts.ts`):
+ * Google AI Studio / Gemini TTS (`Charon` by default) + sentence-aware multi-chunking (no truncation!) + Shure SM7B Broadcast Mastering.
+ */
+async function callGoogleAiStudioGeminiTts(params: {
+  spokenText: string;
+  apiKey: string;
+  voiceName?: string;
+}): Promise<{ wavBuffer: ArrayBuffer; modelUsed: string; voiceUsed: string; durationSec: number }> {
+  const apiKey = String(params.apiKey || "").trim();
+  if (!apiKey || apiKey.includes("••••")) {
+    throw new Error(
+      "Моля, поставете Вашия GEMINI_API_KEY от IslamicReels (aistudio.google.com) в полето под избора на глас.",
+    );
+  }
+
+  const voice = params.voiceName?.trim() || "Charon";
+  const cacheKey = `gemini_studio_sm7b_v2::${voice}::${params.spokenText}`;
+  const cached = memorySynthesisCache.get(cacheKey);
+  if (cached) {
+    return {
+      wavBuffer: cached.arrayBuffer,
+      modelUsed: cached.label,
+      voiceUsed: voice,
+      durationSec: cached.durationSec,
+    };
+  }
+
+  const ttsModels = await resolveLatestGeminiModels(apiKey, "tts");
+  const chunks = splitSpokenTextForGeminiTts(params.spokenText, 340);
+
+  let combinedUnmasteredWav: ArrayBuffer;
+  let modelUsed = ttsModels[0] || "gemini-2.5-flash-preview-tts";
+
+  if (chunks.length <= 1) {
+    const single = await fetchSingleGeminiTtsChunkWav({
+      chunkText: chunks[0] || params.spokenText,
+      apiKey,
+      voice,
+      ttsModels,
+    });
+    combinedUnmasteredWav = single.wavBuffer;
+    modelUsed = single.modelUsed;
+  } else {
+    const decodeCtx = new AudioContext();
+    const pcmChunks: Float32Array[] = [];
+    let targetRate = 24000;
+    try {
+      for (let i = 0; i < chunks.length; i++) {
+        const res = await fetchSingleGeminiTtsChunkWav({
+          chunkText: chunks[i],
+          apiKey,
+          voice,
+          ttsModels,
+        });
+        modelUsed = res.modelUsed;
+        const decoded = await decodeCtx.decodeAudioData(res.wavBuffer.slice(0));
+        if (i === 0) targetRate = decoded.sampleRate || 24000;
+        if (decoded.sampleRate === targetRate) {
+          pcmChunks.push(decoded.getChannelData(0).slice());
+        } else {
+          const off = new OfflineAudioContext(
+            1,
+            Math.max(1, Math.ceil(decoded.duration * targetRate)),
+            targetRate,
+          );
+          const s = off.createBufferSource();
+          s.buffer = decoded;
+          s.connect(off.destination);
+          s.start(0);
+          const resampled = await off.startRendering();
+          pcmChunks.push(resampled.getChannelData(0).slice());
+        }
+      }
+    } finally {
+      await decodeCtx.close().catch(() => {});
+    }
+
+    const gapSamples = Math.floor(targetRate * 0.14);
+    const totalLen =
+      pcmChunks.reduce((s, c) => s + c.length, 0) +
+      Math.max(0, pcmChunks.length - 1) * gapSamples;
+    const merged = new Float32Array(totalLen);
+    let off = 0;
+    pcmChunks.forEach((c, idx) => {
+      merged.set(c, off);
+      off += c.length + (idx < pcmChunks.length - 1 ? gapSamples : 0);
+    });
+    combinedUnmasteredWav = floatMonoToWavArrayBuffer(merged, targetRate);
+  }
+
+  // Apply exact Shure SM7B Broadcast EQ & -1 dBTP mastering from islamicreelsupdated!
+  const mastered = await masterAudioArrayBufferWithShureSm7b(combinedUnmasteredWav);
+  const label = `Google AI Studio TTS (${modelUsed} • ${voice} • SM7B Master)`;
+  memorySynthesisCache.set(cacheKey, {
+    arrayBuffer: mastered.wavBuffer,
+    mime: "audio/wav",
+    label,
+    durationSec: mastered.durationSec,
+  });
+
+  return {
+    wavBuffer: mastered.wavBuffer,
+    modelUsed,
+    voiceUsed: voice,
+    durationSec: mastered.durationSec,
+  };
 }
 
 function splitForElevenLabs(txt: string, maxChars = 360): string[] {

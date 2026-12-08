@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { calculateCarLeasingQuote } from "../../shared/leasing-calculator.js";
-import { normalizeBulgarianCarTextForStudioTts } from "../../shared/bulgarian-tts-normalizer.js";
+import {
+  normalizeBulgarianCarTextForStudioTts,
+  splitSpokenTextForGeminiTts,
+} from "../../shared/bulgarian-tts-normalizer.js";
 import { buildDisplayToSpokenMapForSegments } from "../../shared/acoustic-subtitle-aligner.js";
 import {
   buildClauseSyncedShotTimeline,
@@ -160,6 +163,30 @@ async function runTests() {
     "Expected interior speech clause inside segment to trigger interior photo!",
   );
   console.log("✔ Test 7 passed: Clause-level Exterior <-> Interior synchronization verified");
+
+  // 8. Full-script Gemini TTS chunking preserves 100% of every word through ending ("сграда Бе шест!")
+  const fullScriptSegs = buildDeterministicBulgarianScript(sampleCar, "dynamic_reel");
+  const fullNormalized = normalizeBulgarianCarTextForStudioTts(
+    fullScriptSegs.map((s) => s.text).join(" "),
+  );
+  assert.ok(fullNormalized.length > 400, `Expected full normalized script > 400 chars, got ${fullNormalized.length}`);
+  const geminiChunks = splitSpokenTextForGeminiTts(fullNormalized, 340);
+  assert.ok(geminiChunks.length >= 2, `Expected >=2 Gemini TTS chunks, got ${geminiChunks.length}`);
+  for (const chunk of geminiChunks) {
+    assert.ok(chunk.length <= 350, `Expected chunk <=350 chars, got ${chunk.length}: ${chunk}`);
+  }
+  const origWords = fullNormalized.trim().split(/\s+/);
+  const chunkWords = geminiChunks.join(" ").trim().split(/\s+/);
+  assert.deepEqual(
+    chunkWords,
+    origWords,
+    "Expected splitSpokenTextForGeminiTts to preserve 100% of words in exact order without tail loss",
+  );
+  assert.ok(
+    geminiChunks[geminiChunks.length - 1].includes("Бе шест"),
+    `Expected final Gemini TTS chunk to include end address ("Бе шест"), got: ${geminiChunks[geminiChunks.length - 1]}`,
+  );
+  console.log("✔ Test 8 passed: Full-script Gemini TTS chunking preserves 100% of words through ending");
 }
 
 runTests().catch((err) => {

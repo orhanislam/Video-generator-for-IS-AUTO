@@ -217,6 +217,31 @@ function wrapTextLines(
   return lines;
 }
 
+function formatShortZoneBadge(zone: PhotoZone, shotTag?: string): string {
+  switch (shotTag) {
+    case "ext_front_hero":
+      return "ЕКСТЕРИОР • ОТПРЕД";
+    case "ext_side_profile":
+      return "ЕКСТЕРИОР • ПРОФИЛ";
+    case "ext_rear":
+      return "ЕКСТЕРИОР • ОТЗАД";
+    case "ext_detail":
+      return "ЕКСТЕРИОР • ДЕТАЙЛ";
+    case "int_cockpit":
+      return "ИНТЕРИОР • ТАБЛО";
+    case "int_screen_console":
+      return "ИНТЕРИОР • ЕКРАН";
+    case "int_front_seats":
+      return "ИНТЕРИОР • САЛОН";
+    case "int_rear_seats":
+      return "ИНТЕРИОР • СЕДАЛКИ";
+    case "int_detail":
+      return "ИНТЕРИОР • ДЕТАЙЛИ";
+    default:
+      return zone === "interior" ? "ИНТЕРИОР • САЛОН" : "ЕКСТЕРИОР • ВИЗИЯ";
+  }
+}
+
 function renderVideoFrame(params: {
   ctx: SKRSContext2D;
   W: number;
@@ -229,7 +254,7 @@ function renderVideoFrame(params: {
   aspectRatio: VideoAspectRatio;
   framingMode: VideoFramingMode;
 }): void {
-  const { ctx, W, H, t, shots, phrases, car, branding, aspectRatio, framingMode } = params;
+  const { ctx, W, H, t, shots, phrases, car, branding, aspectRatio } = params;
   const isVertical = aspectRatio === "9:16";
   const accent = branding.accentColor || "#e62e3d";
   const quote = calculateCarLeasingQuote(car);
@@ -266,111 +291,55 @@ function renderVideoFrame(params: {
 
   // Dark cinema vignette wash for sharp HUD & subtitles
   const bgGrad = ctx.createLinearGradient(0, 0, 0, H);
-  bgGrad.addColorStop(0, "rgba(7, 9, 14, 0.86)");
-  bgGrad.addColorStop(0.2, "rgba(7, 9, 14, 0.44)");
-  bgGrad.addColorStop(0.68, "rgba(7, 9, 14, 0.56)");
-  bgGrad.addColorStop(1, "rgba(7, 9, 14, 0.92)");
+  bgGrad.addColorStop(0, "rgba(7, 9, 14, 0.88)");
+  bgGrad.addColorStop(0.2, "rgba(7, 9, 14, 0.48)");
+  bgGrad.addColorStop(0.68, "rgba(7, 9, 14, 0.58)");
+  bgGrad.addColorStop(1, "rgba(7, 9, 14, 0.94)");
   ctx.fillStyle = bgGrad;
   ctx.fillRect(0, 0, W, H);
 
-  // 2. 100% Uncropped Whole-Photo Cinema Card
-  const areaX = isVertical ? (framingMode === "full_bleed_pan" ? 10 : 22) : 180;
-  const areaY = isVertical ? 252 : 112;
-  const areaW = isVertical ? (framingMode === "full_bleed_pan" ? W - 20 : W - 44) : W - 360;
-  const areaH = isVertical ? 810 : 714;
-
-  if (isFadingIn && prevShot) {
-    drawUncroppedCinemaPhotoCard(
-      ctx,
-      prevShot.slide.sharpImg,
-      areaX,
-      areaY,
-      areaW,
-      areaH,
-      1,
-      prevShot.motionPreset,
-      1 - fadeAlpha * 0.65,
-    );
-    drawUncroppedCinemaPhotoCard(
-      ctx,
-      shot.slide.sharpImg,
-      areaX,
-      areaY,
-      areaW,
-      areaH,
-      shotProgress,
-      shot.motionPreset,
-      fadeAlpha,
-    );
-  } else {
-    drawUncroppedCinemaPhotoCard(
-      ctx,
-      shot.slide.sharpImg,
-      areaX,
-      areaY,
-      areaW,
-      areaH,
-      shotProgress,
-      shot.motionPreset,
-      1,
-    );
-  }
-
-  // 3. Branding Header, Shot Sub-Tag Pill, Price + 20% Down + Monthly Installment HUD
-  const rawZoneTag =
-    shot.slide.photo.shotLabelBg ||
-    (shot.zone === "interior" ? "Интериор • Салон" : "Екстериор • Визия");
-  const zoneTagText = rawZoneTag.toUpperCase();
+  const zoneTagText = formatShortZoneBadge(shot.zone, shot.slide.photo.shotTag);
+  const shortTitle = car.title.split("/").slice(0, 2).join(" • ").trim();
 
   if (isVertical) {
-    // Safe top margin y=74 (clears TikTok/Reels status bar & search header)
-    drawIsAutoBrandEmblem(ctx, 40, 74, 1.05, accent);
+    // 100% TikTok Safe Zone: y >= 216 clears Top Search Bar; x <= 936 clears Right Like/Comment rail; y <= 1485 clears Bottom Caption!
+    drawIsAutoBrandEmblem(ctx, 34, 216, 1.24, accent);
 
-    // Dynamic zone & semantic shot sub-tag on top-right
     if (branding.showZoneIndicator) {
-      ctx.font = `700 17px ${FONT_STACK}`;
-      const zw = Math.min(450, ctx.measureText(zoneTagText).width + 36);
-      const zx = W - 40 - zw;
-      drawRoundedRect(ctx, zx, 80, zw, 44, 12);
+      ctx.font = `800 22px ${FONT_STACK}`;
+      const zw = Math.min(430, ctx.measureText(zoneTagText).width + 44);
+      const zx = W - 34 - zw;
+      drawRoundedRect(ctx, zx, 222, zw, 56, 14);
       ctx.fillStyle =
-        shot.zone === "interior" ? "rgba(22, 27, 40, 0.90)" : "rgba(230, 46, 61, 0.92)";
+        shot.zone === "interior" ? "rgba(22, 27, 40, 0.94)" : "rgba(230, 46, 61, 0.94)";
       ctx.fill();
-      ctx.strokeStyle = "rgba(255,255,255,0.22)";
-      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = "rgba(255,255,255,0.28)";
+      ctx.lineWidth = 2;
       ctx.stroke();
 
       ctx.fillStyle = "#ffffff";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(zoneTagText, zx + zw / 2, 102, zw - 20);
+      ctx.fillText(zoneTagText, zx + zw / 2, 250, zw - 24);
     }
 
-    // Car Title Headline above stage (y = 148..238)
-    const shortTitle = car.title.split("/").slice(0, 2).join(" • ").trim();
-    ctx.font = `800 36px ${FONT_STACK}`;
-    ctx.fillStyle = "#ffffff";
+    // Large mobile-readable Car Title
+    ctx.font = `800 42px ${FONT_STACK}`;
     ctx.textAlign = "left";
     ctx.textBaseline = "top";
-    const titleLines = wrapTextLines(ctx, shortTitle, W - 80, 2);
+    const titleLines = wrapTextLines(ctx, shortTitle, W - 68, 2);
     titleLines.forEach((line, idx) => {
-      ctx.fillText(line, 40, 148 + idx * 44);
+      const ty = 296 + idx * 46;
+      ctx.lineJoin = "round";
+      ctx.lineWidth = 4;
+      ctx.strokeStyle = "rgba(0, 0, 0, 0.72)";
+      ctx.strokeText(line, 34, ty);
+      ctx.fillStyle = "#ffffff";
+      ctx.fillText(line, 34, ty);
     });
 
-    // HUD Row 1: Price (with Без ДДС status if applicable) + Specs Ribbon (y = 1078)
-    const row1Y = 1078;
-    let curX = 28;
-    if (branding.showPriceBadge && quote.priceBadgeText) {
-      ctx.font = `800 25px ${FONT_STACK}`;
-      const pw = Math.min(430, ctx.measureText(quote.priceBadgeText).width + 40);
-      drawRoundedRect(ctx, curX, row1Y, pw, 54, 14);
-      ctx.fillStyle = accent;
-      ctx.fill();
-      ctx.fillStyle = "#ffffff";
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      ctx.fillText(quote.priceBadgeText, curX + pw / 2, row1Y + 27, pw - 20);
-      curX += pw + 12;
-    }
+    const afterTitleY = 296 + Math.max(1, titleLines.length) * 46 + 8;
+    let stageTopY = afterTitleY + 10;
 
     if (branding.showSpecsBar) {
       const specItems = [
@@ -379,150 +348,224 @@ function renderVideoFrame(params: {
         car.specs.fuel || "",
         car.specs.transmission === "Автоматична" ? "Автоматик" : car.specs.transmission,
       ].filter(Boolean);
-      const specLine = specItems.join(" • ");
+      const specLine = specItems.join("  •  ");
       if (specLine) {
-        ctx.font = `700 20px ${FONT_STACK}`;
-        const maxSpecW = W - 28 - curX;
-        if (maxSpecW > 180) {
-          drawRoundedRect(ctx, curX, row1Y, maxSpecW, 54, 14);
-          ctx.fillStyle = "rgba(17, 20, 28, 0.88)";
-          ctx.fill();
-          ctx.strokeStyle = "rgba(255,255,255,0.16)";
-          ctx.lineWidth = 1.5;
-          ctx.stroke();
-          ctx.fillStyle = "#e5e7eb";
-          ctx.textAlign = "center";
-          ctx.textBaseline = "middle";
-          ctx.fillText(specLine, curX + maxSpecW / 2, row1Y + 27, maxSpecW - 20);
-        }
+        drawRoundedRect(ctx, 34, afterTitleY, W - 68, 52, 14);
+        ctx.fillStyle = "rgba(13, 16, 24, 0.92)";
+        ctx.fill();
+        ctx.strokeStyle = "rgba(255,255,255,0.20)";
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+        ctx.font = `800 26px ${FONT_STACK}`;
+        ctx.fillStyle = "#f3f4f6";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(specLine, W / 2, afterTitleY + 26, W - 96);
+        stageTopY = afterTitleY + 64;
       }
     }
 
-    // HUD Row 2: Official IS AUTO Calculator Leasing Bar (20% Down + Monthly Installment, y = 1144)
-    if (branding.showLeasingBar !== false && quote.hasPrice) {
-      const barX = 28;
-      const barY = 1144;
-      const barW = W - 56;
-      const barH = 78;
+    // 100% Uncropped Whole-Photo Cinema Stage (left-aligned inside x=28..938 so right-side TikTok icons NEVER clip car)
+    const areaX = 28;
+    const areaY = stageTopY;
+    const areaW = 910;
+    const areaH = Math.max(460, 1066 - stageTopY);
 
-      drawRoundedRect(ctx, barX, barY, barW, barH, 16);
-      ctx.fillStyle = "rgba(11, 14, 22, 0.92)";
-      ctx.fill();
-      ctx.strokeStyle = "rgba(255, 255, 255, 0.18)";
-      ctx.lineWidth = 1.5;
-      ctx.stroke();
-
-      // Left Half: 20% Първоначална вноска
-      ctx.textAlign = "left";
-      ctx.textBaseline = "top";
-      ctx.font = `700 13px ${FONT_STACK}`;
-      ctx.fillStyle = "#9ca3af";
-      ctx.fillText(quote.downPaymentShortLabel, barX + 20, barY + 13, 470);
-
-      ctx.font = `800 24px ${FONT_STACK}`;
-      ctx.fillStyle = "#ffffff";
-      ctx.fillText(quote.downPaymentValueText, barX + 20, barY + 35, 470);
-
-      // Right Half: Highlighted Monthly Installment pill
-      const mX = barX + Math.floor(barW * 0.50);
-      const mW = barX + barW - 10 - mX;
-      drawRoundedRect(ctx, mX, barY + 8, mW, barH - 16, 12);
-      ctx.fillStyle = "rgba(16, 185, 129, 0.14)";
-      ctx.fill();
-      ctx.strokeStyle = "rgba(74, 222, 128, 0.42)";
-      ctx.lineWidth = 1.2;
-      ctx.stroke();
-
-      ctx.font = `700 13px ${FONT_STACK}`;
-      ctx.fillStyle = "#86efac";
-      ctx.fillText(`МЕСЕЧНА ВНОСКА (${quote.termMonths} МЕС.)`, mX + 16, barY + 15, mW - 32);
-
-      ctx.font = `800 25px ${FONT_STACK}`;
-      ctx.fillStyle = "#4ade80";
-      ctx.fillText(quote.monthlyValueText, mX + 16, barY + 38, mW - 32);
+    if (isFadingIn && prevShot) {
+      drawUncroppedCinemaPhotoCard(
+        ctx,
+        prevShot.slide.sharpImg,
+        areaX,
+        areaY,
+        areaW,
+        areaH,
+        1,
+        prevShot.motionPreset,
+        1 - fadeAlpha * 0.65,
+      );
+      drawUncroppedCinemaPhotoCard(
+        ctx,
+        shot.slide.sharpImg,
+        areaX,
+        areaY,
+        areaW,
+        areaH,
+        shotProgress,
+        shot.motionPreset,
+        fadeAlpha,
+      );
+    } else {
+      drawUncroppedCinemaPhotoCard(
+        ctx,
+        shot.slide.sharpImg,
+        areaX,
+        areaY,
+        areaW,
+        areaH,
+        shotProgress,
+        shot.motionPreset,
+        1,
+      );
     }
 
-    // 4. Synchronized Karaoke Subtitles (y = 1365 safe zone below Leasing Bar, above Footer)
-    if (branding.showSubtitles) {
-      const sel = selectActiveSubtitlePhraseAndWord(phrases, t);
-      if (sel) {
-        drawSubtitlePhraseBox(
-          ctx,
-          sel.phrase,
-          sel.activeWordIndex,
-          W / 2,
-          1365,
-          W - 120,
-          39,
-          accent,
-        );
-      }
-    }
+    // Lower HUD column strictly inside TikTok safe width x = 32..936 (safeW = 904)
+    const safeLeft = 32;
+    const safeRight = 936;
+    const safeW = safeRight - safeLeft;
 
-    // 5. Dealership Footer Strip (y = 1765)
-    const footerText = `${branding.cityAndAddress}  •  тел. ${branding.phone}`;
-    ctx.font = `600 21px ${FONT_STACK}`;
-    const fw = Math.min(W - 72, ctx.measureText(footerText).width + 46);
-    drawRoundedRect(ctx, (W - fw) / 2, 1765, fw, 46, 23);
-    ctx.fillStyle = "rgba(10, 12, 18, 0.85)";
-    ctx.fill();
-    ctx.strokeStyle = "rgba(255,255,255,0.15)";
-    ctx.lineWidth = 1;
-    ctx.stroke();
-    ctx.fillStyle = "#f3f4f6";
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-    ctx.fillText(footerText, W / 2, 1788, fw - 26);
-  } else {
-    // 16:9 Horizontal Widescreen (1920 x 1080) with 100% Uncropped Photo
-    drawIsAutoBrandEmblem(ctx, 48, 32, 1.05, accent);
-
-    const shortTitle = car.title.split("/").slice(0, 2).join(" • ").trim();
-    ctx.font = `800 32px ${FONT_STACK}`;
-    ctx.fillStyle = "#ffffff";
-    ctx.textAlign = "left";
-    ctx.textBaseline = "middle";
-    ctx.fillText(shortTitle, 332, 61, W - 820);
-
+    // Row 1: Crimson Price Pill + High-Contrast Contact/Dealer Pill (y = 1078..1144)
+    const row1Y = 1078;
+    let curX = safeLeft;
     if (branding.showPriceBadge && quote.priceBadgeText) {
-      ctx.font = `800 27px ${FONT_STACK}`;
-      const pw = Math.min(440, ctx.measureText(quote.priceBadgeText).width + 48);
-      drawRoundedRect(ctx, W - 48 - pw, 32, pw, 58, 14);
+      ctx.font = `800 32px ${FONT_STACK}`;
+      const pw = Math.min(480, ctx.measureText(quote.priceBadgeText).width + 44);
+      drawRoundedRect(ctx, curX, row1Y, pw, 66, 16);
       ctx.fillStyle = accent;
       ctx.fill();
       ctx.fillStyle = "#ffffff";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(quote.priceBadgeText, W - 48 - pw / 2, 61, pw - 22);
+      ctx.fillText(quote.priceBadgeText, curX + pw / 2, row1Y + 33, pw - 22);
+      curX += pw + 12;
     }
 
-    if (branding.showZoneIndicator) {
-      ctx.font = `700 15px ${FONT_STACK}`;
-      const zw = Math.min(340, ctx.measureText(zoneTagText).width + 30);
-      drawRoundedRect(ctx, 48, 102, zw, 36, 10);
-      ctx.fillStyle =
-        shot.zone === "interior" ? "rgba(20, 24, 34, 0.90)" : "rgba(230, 46, 61, 0.90)";
+    const contactText = `${branding.phone} • Варна B6`;
+    const contactW = safeRight - curX;
+    if (contactW > 220) {
+      drawRoundedRect(ctx, curX, row1Y, contactW, 66, 16);
+      ctx.fillStyle = "rgba(11, 14, 22, 0.92)";
+      ctx.fill();
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.22)";
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+      ctx.font = `800 25px ${FONT_STACK}`;
+      ctx.fillStyle = "#fde68a";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(contactText, curX + contactW / 2, row1Y + 33, contactW - 22);
+    }
+
+    // Row 2: Large Mobile-Readable Two-Row Leasing Calculator Box (y = 1154..1310)
+    if (branding.showLeasingBar !== false && quote.hasPrice) {
+      const barY = 1154;
+      const barH = 156;
+
+      drawRoundedRect(ctx, safeLeft, barY, safeW, barH, 18);
+      ctx.fillStyle = "rgba(10, 13, 21, 0.94)";
+      ctx.fill();
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.22)";
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+
+      // Sub-Row A: 20% Down Payment
+      const downLabel =
+        quote.vatMode === "excl_vat" ? "20% ПЪРВОНАЧАЛНА (+ДДС):" : "20% ПЪРВОНАЧАЛНА ВНОСКА:";
+      ctx.font = `800 22px ${FONT_STACK}`;
+      ctx.fillStyle = "#e5e7eb";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText(downLabel, safeLeft + 18, barY + 39, 430);
+
+      ctx.font = `800 32px ${FONT_STACK}`;
+      ctx.fillStyle = "#ffffff";
+      ctx.textAlign = "right";
+      ctx.fillText(quote.downPaymentValueText, safeRight - 18, barY + 39, 400);
+
+      // Sub-Row B: Highlighted Monthly Installment
+      drawRoundedRect(ctx, safeLeft + 12, barY + 78, safeW - 24, 66, 13);
+      ctx.fillStyle = "rgba(16, 185, 129, 0.17)";
+      ctx.fill();
+      ctx.strokeStyle = "rgba(74, 222, 128, 0.52)";
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+
+      ctx.font = `800 22px ${FONT_STACK}`;
+      ctx.fillStyle = "#bbf7d0";
+      ctx.textAlign = "left";
+      ctx.fillText(`МЕСЕЧНА ВНОСКА (${quote.termMonths} МЕС.):`, safeLeft + 26, barY + 111, 410);
+
+      ctx.font = `800 35px ${FONT_STACK}`;
+      ctx.fillStyle = "#4ade80";
+      ctx.textAlign = "right";
+      ctx.fillText(quote.monthlyValueText, safeRight - 26, barY + 111, 410);
+    }
+
+    // Row 3: Giant Synchronized Karaoke Subtitles strictly inside TikTok safe box (y = 1322..1475, centerX = 484)
+    if (branding.showSubtitles) {
+      const sel = selectActiveSubtitlePhraseAndWord(phrases, t);
+      if (sel) {
+        drawSubtitlePhraseBox(
+          ctx,
+          sel.phrase,
+          sel.activeWordIndex,
+          (safeLeft + safeRight) / 2,
+          1322,
+          safeW - 56,
+          46,
+          accent,
+        );
+      }
+    }
+  } else {
+    // 16:9 Horizontal Widescreen (1920 x 1080) with Large Readable HUD & Uncropped Car Photo
+    drawIsAutoBrandEmblem(ctx, 48, 28, 1.12, accent);
+
+    ctx.font = `800 38px ${FONT_STACK}`;
+    ctx.fillStyle = "#ffffff";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillText(shortTitle, 344, 59, W - 850);
+
+    if (branding.showPriceBadge && quote.priceBadgeText) {
+      ctx.font = `800 33px ${FONT_STACK}`;
+      const pw = Math.min(480, ctx.measureText(quote.priceBadgeText).width + 52);
+      drawRoundedRect(ctx, W - 48 - pw, 28, pw, 62, 16);
+      ctx.fillStyle = accent;
       ctx.fill();
       ctx.fillStyle = "#ffffff";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(zoneTagText, 48 + zw / 2, 120, zw - 18);
+      ctx.fillText(quote.priceBadgeText, W - 48 - pw / 2, 59, pw - 24);
+    }
+
+    if (branding.showZoneIndicator) {
+      ctx.font = `800 20px ${FONT_STACK}`;
+      const zw = Math.min(360, ctx.measureText(zoneTagText).width + 38);
+      drawRoundedRect(ctx, 48, 102, zw, 44, 12);
+      ctx.fillStyle =
+        shot.zone === "interior" ? "rgba(20, 24, 34, 0.92)" : "rgba(230, 46, 61, 0.92)";
+      ctx.fill();
+      ctx.fillStyle = "#ffffff";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(zoneTagText, 48 + zw / 2, 124, zw - 20);
+    }
+
+    const areaX = 180;
+    const areaY = 104;
+    const areaW = W - 360;
+    const areaH = 706;
+    if (isFadingIn && prevShot) {
+      drawUncroppedCinemaPhotoCard(ctx, prevShot.slide.sharpImg, areaX, areaY, areaW, areaH, 1, prevShot.motionPreset, 1 - fadeAlpha * 0.65);
+      drawUncroppedCinemaPhotoCard(ctx, shot.slide.sharpImg, areaX, areaY, areaW, areaH, shotProgress, shot.motionPreset, fadeAlpha);
+    } else {
+      drawUncroppedCinemaPhotoCard(ctx, shot.slide.sharpImg, areaX, areaY, areaW, areaH, shotProgress, shot.motionPreset, 1);
     }
 
     if (branding.showLeasingBar !== false && quote.hasPrice) {
-      const leaseLine = `20% ПЪРВОНАЧАЛНА ВНОСКА: ${quote.downPaymentValueText}   •   МЕСЕЧНА ВНОСКА (${quote.termMonths} МЕС.): ${quote.monthlyValueText}`;
-      ctx.font = `800 21px ${FONT_STACK}`;
-      const lw = Math.min(W - 120, ctx.measureText(leaseLine).width + 54);
-      drawRoundedRect(ctx, (W - lw) / 2, 836, lw, 46, 13);
-      ctx.fillStyle = "rgba(11, 14, 22, 0.92)";
+      const leaseLine = `20% ПЪРВОНАЧАЛНА: ${quote.downPaymentValueText}   •   МЕСЕЧНА ВНОСКА (${quote.termMonths} МЕС.): ${quote.monthlyValueText}`;
+      ctx.font = `800 26px ${FONT_STACK}`;
+      const lw = Math.min(W - 100, ctx.measureText(leaseLine).width + 58);
+      drawRoundedRect(ctx, (W - lw) / 2, 822, lw, 54, 15);
+      ctx.fillStyle = "rgba(11, 14, 22, 0.94)";
       ctx.fill();
-      ctx.strokeStyle = "rgba(74, 222, 128, 0.38)";
-      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = "rgba(74, 222, 128, 0.48)";
+      ctx.lineWidth = 1.8;
       ctx.stroke();
       ctx.fillStyle = "#4ade80";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(leaseLine, W / 2, 859, lw - 24);
+      ctx.fillText(leaseLine, W / 2, 849, lw - 26);
     }
 
     if (branding.showSubtitles) {
@@ -533,9 +576,9 @@ function renderVideoFrame(params: {
           sel.phrase,
           sel.activeWordIndex,
           W / 2,
-          896,
-          W - 360,
-          38,
+          890,
+          W - 340,
+          44,
           accent,
         );
       }
@@ -549,15 +592,15 @@ function renderVideoFrame(params: {
       `${branding.cityAndAddress} • ${branding.phone}`,
     ].filter(Boolean);
     const footerLine = specItems.join("   |   ");
-    ctx.font = `600 20px ${FONT_STACK}`;
-    const fw = Math.min(W - 108, ctx.measureText(footerLine).width + 54);
-    drawRoundedRect(ctx, (W - fw) / 2, H - 58, fw, 42, 21);
-    ctx.fillStyle = "rgba(10, 12, 18, 0.86)";
+    ctx.font = `700 22px ${FONT_STACK}`;
+    const fw = Math.min(W - 96, ctx.measureText(footerLine).width + 58);
+    drawRoundedRect(ctx, (W - fw) / 2, H - 56, fw, 44, 22);
+    ctx.fillStyle = "rgba(10, 12, 18, 0.88)";
     ctx.fill();
     ctx.fillStyle = "#e5e7eb";
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    ctx.fillText(footerLine, W / 2, H - 37, fw - 30);
+    ctx.fillText(footerLine, W / 2, H - 34, fw - 30);
   }
 }
 
@@ -595,8 +638,8 @@ function drawSubtitlePhraseBox(
   }
   if (currentLine.length > 0) lines.push(currentLine);
 
-  const lineHeight = fontSize * 1.36;
-  const boxH = lines.length * lineHeight + 28;
+  const lineHeight = fontSize * 1.32;
+  const boxH = lines.length * lineHeight + 24;
   let widestLine = 0;
   for (const ln of lines) {
     const lw = ln.reduce(
@@ -605,36 +648,40 @@ function drawSubtitlePhraseBox(
     );
     if (lw > widestLine) widestLine = lw;
   }
-  const boxW = Math.min(maxWidth + 48, widestLine + 52);
+  const boxW = Math.min(maxWidth + 46, widestLine + 50);
 
   // Dark glass subtitle backdrop pill
   drawRoundedRect(ctx, centerX - boxW / 2, topY, boxW, boxH, 20);
-  ctx.fillStyle = "rgba(9, 11, 16, 0.84)";
+  ctx.fillStyle = "rgba(7, 9, 14, 0.92)";
   ctx.fill();
-  ctx.strokeStyle = "rgba(255, 255, 255, 0.14)";
-  ctx.lineWidth = 1.5;
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.22)";
+  ctx.lineWidth = 2;
   ctx.stroke();
 
-  // Render each word with active karaoke pill highlight
+  // Render each word with crisp stroke outline + active karaoke pill highlight
   lines.forEach((ln, lineIdx) => {
     const lw = ln.reduce(
       (s, it, idx) => s + ctx.measureText(it.w.word).width + (idx > 0 ? spaceW : 0),
       0,
     );
     let xCursor = centerX - lw / 2;
-    const yMid = topY + 14 + lineIdx * lineHeight + lineHeight / 2;
+    const yMid = topY + 12 + lineIdx * lineHeight + lineHeight / 2;
 
     for (const item of ln) {
       const ww = ctx.measureText(item.w.word).width;
       const isActive = item.idx === activeWordIndex;
 
       if (isActive) {
-        drawRoundedRect(ctx, xCursor - 8, yMid - fontSize * 0.62, ww + 16, fontSize * 1.24, 10);
+        drawRoundedRect(ctx, xCursor - 9, yMid - fontSize * 0.60, ww + 18, fontSize * 1.20, 11);
         ctx.fillStyle = accent;
         ctx.fill();
       }
 
       ctx.textAlign = "left";
+      ctx.lineJoin = "round";
+      ctx.lineWidth = 3.5;
+      ctx.strokeStyle = "rgba(0, 0, 0, 0.78)";
+      ctx.strokeText(item.w.word, xCursor, yMid);
       ctx.fillStyle = "#ffffff";
       ctx.fillText(item.w.word, xCursor, yMid);
       xCursor += ww + spaceW;
@@ -645,7 +692,7 @@ function drawSubtitlePhraseBox(
 }
 
 /**
- * Generates a dedicated high-conversion 1080p Cover Image (`cover.jpg`) with 100% uncropped hero photo & Leasing HUD.
+ * Generates a dedicated high-conversion 1080p Cover Image (`cover.jpg`) with TikTok-safe framing & bold Leasing HUD.
  */
 async function renderCoverImageJpg(params: {
   heroSlide: PreparedSlide;
@@ -665,108 +712,112 @@ async function renderCoverImageJpg(params: {
   const ctx = canvas.getContext("2d");
 
   ctx.drawImage(heroSlide.blurredBgImg, 0, 0, W, H);
-  ctx.fillStyle = "rgba(8, 10, 15, 0.62)";
+  ctx.fillStyle = "rgba(8, 10, 15, 0.64)";
   ctx.fillRect(0, 0, W, H);
 
   if (isVertical) {
-    drawIsAutoBrandEmblem(ctx, 40, 86, 1.12, accent);
+    // Everything positioned inside TikTok safe zone: y = 216 .. 1485, lower cards inside x = 32 .. 936
+    drawIsAutoBrandEmblem(ctx, 34, 216, 1.24, accent);
 
     const shortTitle = car.title.split("/").slice(0, 2).join(" • ").trim();
-    ctx.font = `800 44px ${FONT_STACK}`;
+    ctx.font = `800 45px ${FONT_STACK}`;
     ctx.fillStyle = "#ffffff";
     ctx.textAlign = "left";
     ctx.textBaseline = "top";
-    const lines = wrapTextLines(ctx, shortTitle, W - 80, 2);
-    lines.forEach((ln, i) => ctx.fillText(ln, 40, 168 + i * 52));
+    const lines = wrapTextLines(ctx, shortTitle, W - 68, 2);
+    lines.forEach((ln, i) => ctx.fillText(ln, 34, 300 + i * 50));
 
-    // 100% Uncropped Hero Photo Center Stage
-    drawUncroppedCinemaPhotoCard(ctx, heroSlide.sharpImg, 22, 286, W - 44, 816, 0.5, 0, 1, true);
+    const stageTop = 300 + Math.max(1, lines.length) * 50 + 16;
+    drawUncroppedCinemaPhotoCard(ctx, heroSlide.sharpImg, 28, stageTop, 910, 1068 - stageTop, 0.5, 0, 1, true);
+
+    const safeLeft = 32;
+    const safeRight = 936;
+    const safeW = safeRight - safeLeft;
 
     if (quote.priceBadgeText) {
-      ctx.font = `800 42px ${FONT_STACK}`;
+      ctx.font = `800 40px ${FONT_STACK}`;
       const priceLabel = `${quote.priceBadgeText}  •  ЛИЗИНГ`;
-      const pw = Math.min(W - 64, ctx.measureText(priceLabel).width + 64);
-      drawRoundedRect(ctx, (W - pw) / 2, 1134, pw, 78, 18);
+      drawRoundedRect(ctx, safeLeft, 1084, safeW, 74, 18);
       ctx.fillStyle = accent;
       ctx.fill();
       ctx.fillStyle = "#ffffff";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(priceLabel, W / 2, 1173, pw - 28);
+      ctx.fillText(priceLabel, (safeLeft + safeRight) / 2, 1121, safeW - 32);
     }
 
     if (branding.showLeasingBar !== false && quote.hasPrice) {
-      const barW = W - 64;
-      const barY = 1234;
-      drawRoundedRect(ctx, 32, barY, barW, 92, 18);
-      ctx.fillStyle = "rgba(11, 14, 22, 0.94)";
+      const barY = 1172;
+      drawRoundedRect(ctx, safeLeft, barY, safeW, 132, 18);
+      ctx.fillStyle = "rgba(10, 13, 21, 0.94)";
       ctx.fill();
-      ctx.strokeStyle = "rgba(74, 222, 128, 0.45)";
+      ctx.strokeStyle = "rgba(74, 222, 128, 0.52)";
       ctx.lineWidth = 2;
       ctx.stroke();
 
-      ctx.font = `700 17px ${FONT_STACK}`;
-      ctx.fillStyle = "#d1d5db";
+      ctx.font = `800 26px ${FONT_STACK}`;
+      ctx.fillStyle = "#e5e7eb";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(`${quote.downPaymentShortLabel}: ${quote.downPaymentValueText}`, W / 2, barY + 28, barW - 36);
+      ctx.fillText(`${quote.downPaymentShortLabel}: ${quote.downPaymentValueText}`, (safeLeft + safeRight) / 2, barY + 38, safeW - 36);
 
-      ctx.font = `800 30px ${FONT_STACK}`;
+      ctx.font = `800 36px ${FONT_STACK}`;
       ctx.fillStyle = "#4ade80";
-      ctx.fillText(`МЕСЕЧНА ВНОСКА: ${quote.monthlyValueText}`, W / 2, barY + 64, barW - 36);
+      ctx.fillText(`МЕСЕЧНА ВНОСКА: ${quote.monthlyValueText}`, (safeLeft + safeRight) / 2, barY + 92, safeW - 36);
     }
 
     const specsSummary = [
       car.specs.year ? `${car.specs.year} г.` : "",
       car.specs.powerHp ? `${car.specs.powerHp} к.с.` : "",
       car.specs.fuel || "",
-      car.specs.transmission || "",
+      car.specs.transmission === "Автоматична" ? "Автоматик" : car.specs.transmission,
     ]
       .filter(Boolean)
       .join("  •  ");
 
     if (specsSummary) {
-      ctx.font = `700 28px ${FONT_STACK}`;
-      ctx.fillStyle = "#e5e7eb";
+      ctx.font = `800 27px ${FONT_STACK}`;
+      ctx.fillStyle = "#f3f4f6";
       ctx.textAlign = "center";
-      ctx.fillText(specsSummary, W / 2, 1380, W - 84);
+      ctx.fillText(specsSummary, (safeLeft + safeRight) / 2, 1344, safeW);
     }
 
-    ctx.font = `600 23px ${FONT_STACK}`;
-    ctx.fillStyle = "#9ca3af";
-    ctx.fillText(`${branding.cityAndAddress} • ${branding.phone}`, W / 2, 1445, W - 84);
+    ctx.font = `700 25px ${FONT_STACK}`;
+    ctx.fillStyle = "#fde68a";
+    ctx.textAlign = "center";
+    ctx.fillText(`${branding.cityAndAddress} • ${branding.phone}`, (safeLeft + safeRight) / 2, 1398, safeW);
   } else {
-    drawIsAutoBrandEmblem(ctx, 56, 42, 1.15, accent);
-    drawUncroppedCinemaPhotoCard(ctx, heroSlide.sharpImg, 180, 122, W - 360, 720, 0.5, 0, 1, true);
+    drawIsAutoBrandEmblem(ctx, 56, 38, 1.18, accent);
+    drawUncroppedCinemaPhotoCard(ctx, heroSlide.sharpImg, 180, 118, W - 360, 720, 0.5, 0, 1, true);
 
     const shortTitle = car.title.split("/").slice(0, 2).join(" • ").trim();
-    ctx.font = `800 48px ${FONT_STACK}`;
+    ctx.font = `800 50px ${FONT_STACK}`;
     ctx.fillStyle = "#ffffff";
     ctx.textAlign = "left";
     ctx.textBaseline = "bottom";
     ctx.fillText(shortTitle, 56, H - 104, W - 560);
 
     if (quote.priceBadgeText) {
-      ctx.font = `800 38px ${FONT_STACK}`;
-      const pw = Math.min(480, ctx.measureText(quote.priceBadgeText).width + 58);
-      drawRoundedRect(ctx, W - 56 - pw, H - 170, pw, 76, 16);
+      ctx.font = `800 40px ${FONT_STACK}`;
+      const pw = Math.min(500, ctx.measureText(quote.priceBadgeText).width + 62);
+      drawRoundedRect(ctx, W - 56 - pw, H - 174, pw, 80, 16);
       ctx.fillStyle = accent;
       ctx.fill();
       ctx.fillStyle = "#ffffff";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(quote.priceBadgeText, W - 56 - pw / 2, H - 132, pw - 22);
+      ctx.fillText(quote.priceBadgeText, W - 56 - pw / 2, H - 134, pw - 22);
     }
 
     if (branding.showLeasingBar !== false && quote.hasPrice) {
-      ctx.font = `800 24px ${FONT_STACK}`;
+      ctx.font = `800 28px ${FONT_STACK}`;
       ctx.fillStyle = "#4ade80";
       ctx.textAlign = "left";
       ctx.textBaseline = "middle";
       ctx.fillText(
         `20% първоначална: ${quote.downPaymentValueText}   •   Месечна вноска: ${quote.monthlyValueText}`,
         56,
-        H - 54,
+        H - 52,
         W - 112,
       );
     }
@@ -937,7 +988,7 @@ export async function renderCarCommercialVideo(
     const totalFrames = Math.max(30, Math.ceil(narration.totalDurationSec * FPS));
     const phrases = groupWordsIntoSubtitlePhrases(
       narration.wordTimings,
-      req.aspectRatio === "9:16" ? 4 : 6,
+      req.aspectRatio === "9:16" ? 3 : 5,
     );
 
     const canvas = createCanvas(W, H);

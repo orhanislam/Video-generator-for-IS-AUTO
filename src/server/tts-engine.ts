@@ -12,6 +12,7 @@ import {
   type RawSpokenWordTiming,
 } from "../shared/acoustic-subtitle-aligner.js";
 import { resolveLatestGeminiModels } from "../shared/gemini-model-resolver.js";
+import { splitSpokenTextForGeminiTts } from "../shared/bulgarian-tts-normalizer.js";
 import {
   normalizeBulgarianCarTextForTts,
   splitBulgarianTextForGoogleFreeTts,
@@ -341,20 +342,17 @@ async function synthesizeWithGoogleCloudTts(
   }
 }
 
-/**
- * 3. Google AI Studio (Gemini) TTS API (`gemini-3.8-flash-tts` -> auto-discovered active TTS models)
- */
-async function synthesizeWithGeminiStudioTts(
-  spokenText: string,
+async function synthesizeGeminiServerChunk(
+  chunkText: string,
   apiKey: string,
   voiceName: string,
+  models: string[],
   outMp3Path: string,
 ): Promise<string> {
-  const models = await resolveLatestGeminiModels(apiKey, "tts");
   let lastErr = "Google AI Studio (Gemini) TTS недостъпен";
 
   for (const model of models) {
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = 0; attempt < 3; attempt++) {
       try {
         const res = await fetch(
           `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`,
@@ -362,7 +360,7 @@ async function synthesizeWithGeminiStudioTts(
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
-              contents: [{ parts: [{ text: spokenText }] }],
+              contents: [{ parts: [{ text: chunkText }] }],
               generationConfig: {
                 responseModalities: ["AUDIO"],
                 speechConfig: {
@@ -388,28 +386,30 @@ async function synthesizeWithGeminiStudioTts(
           if (res.status === 403) {
             throw new Error(`Google AI Studio отказа достъп (403): ${apiMsg}`);
           }
-          if (res.status === 429 && attempt === 0) {
-            await new Promise((r) => setTimeout(r, 2400));
+          if (res.status === 429 && attempt < 2) {
+            await new Promise((r) => setTimeout(r, attempt === 0 ? 5500 : 12000));
             continue;
           }
           break;
         }
 
         const json: any = await res.json();
-        const inlineData = json?.candidates?.[0]?.content?.parts?.find(
+        const audioParts = (json?.candidates?.[0]?.content?.parts || []).filter(
           (p: any) => p?.inlineData?.data,
-        )?.inlineData;
-        if (!inlineData?.data) {
+        );
+        if (audioParts.length === 0) {
           lastErr = `${model} не върна аудио данни`;
           break;
         }
 
-        const rawBuf = Buffer.from(inlineData.data, "base64");
-        if (rawBuf.length < 1000) {
+        const bufs = audioParts.map((p: any) => Buffer.from(p.inlineData.data, "base64"));
+        const rawBuf = Buffer.concat(bufs);
+        if (rawBuf.length < 800) {
           lastErr = `${model} върна твърде кратък аудио буфер`;
           break;
         }
-        const mime = String(inlineData.mimeType || "").toLowerCase();
+
+        const mime = String(audioParts[0].inlineData.mimeType || "").toLowerCase();
         const rateMatch = mime.match(/rate=(\d+)/);
         const sampleRate = rateMatch ? Number(rateMatch[1]) : 24000;
         const isRawPcm =
@@ -423,11 +423,12 @@ async function synthesizeWithGeminiStudioTts(
           const inputArgs = isRawPcm
             ? ["-f", "s16le", "-ar", String(sampleRate), "-ac", "1", "-i", tmpIn]
             : ["-i", tmpIn];
+          // Leading-only dead-air gate (-50 dB) so soft final consonants are NEVER clipped
           await execFileAsync("ffmpeg", [
             "-y",
             ...inputArgs,
             "-af",
-            "silenceremove=start_periods=1:start_silence=0.05:start_threshold=-45dB,highpass=f=65,equalizer=f=125:t=q:w=1.0:g=2.0,equalizer=f=3200:t=q:w=1.2:g=1.3",
+            "silenceremove=start_periods=1:start_silence=0.05:start_threshold=-50dB,highpass=f=65,equalizer=f=125:t=q:w=1.0:g=2.0,equalizer=f=3200:t=q:w=1.2:g=1.3",
             "-ar",
             "44100",
             "-ac",
@@ -457,6 +458,80 @@ async function synthesizeWithGeminiStudioTts(
   }
 
   throw new Error(`Google AI Studio TTS грешка: ${lastErr}`);
+}
+
+/**
+ * 3. Google AI Studio (Gemini) TTS API (`gemini-2.5-flash-preview-tts` -> auto-discovered active TTS models)
+ */
+async function synthesizeWithGeminiStudioTts(
+  spokenText: string,
+  apiKey: string,
+  voiceName: string,
+  outMp3Path: string,
+): Promise<string> {
+  const models = await resolveLatestGeminiModels(apiKey, "tts");
+  const chunks = splitSpokenTextForGeminiTts(spokenText, 340);
+
+  if (chunks.length <= 1) {
+    return synthesizeGeminiServerChunk(
+      chunks[0] || spokenText,
+      apiKey,
+      voiceName,
+      models,
+      outMp3Path,
+    );
+  }
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "isauto_gem_chunks_"));
+  try {
+    const gapMp3 = path.join(tmpDir, "gap.mp3");
+    await execFileAsync("ffmpeg", [
+      "-y",
+      "-f",
+      "lavfi",
+      "-i",
+      "anullsrc=r=44100:cl=mono",
+      "-t",
+      "0.14",
+      "-c:a",
+      "libmp3lame",
+      "-b:a",
+      "192k",
+      gapMp3,
+    ]);
+
+    const partsList: string[] = [];
+    let engineLabel = `Google AI Studio TTS (${voiceName || "Charon"})`;
+
+    for (let i = 0; i < chunks.length; i++) {
+      const chunkMp3 = path.join(tmpDir, `chunk_${i}.mp3`);
+      engineLabel = await synthesizeGeminiServerChunk(chunks[i], apiKey, voiceName, models, chunkMp3);
+      partsList.push(chunkMp3);
+      if (i < chunks.length - 1) partsList.push(gapMp3);
+    }
+
+    const listFile = path.join(tmpDir, "list.txt");
+    await fs.writeFile(
+      listFile,
+      partsList.map((f) => `file '${f.replace(/\\/g, "/")}'`).join("\n"),
+      "utf-8",
+    );
+    await execFileAsync("ffmpeg", [
+      "-y",
+      "-f",
+      "concat",
+      "-safe",
+      "0",
+      "-i",
+      listFile,
+      "-c",
+      "copy",
+      outMp3Path,
+    ]);
+    return engineLabel;
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
 }
 
 function splitForElevenLabsServer(txt: string, maxChars = 360): string[] {
@@ -891,13 +966,14 @@ export async function synthesizeSegmentedNarration(params: {
         );
       }
 
-      // Normalize loudness + add 0.32s tail pad (preserves timing of all preceding speech samples)
+      // Normalize loudness + add 0.75s outro tail pad (preserves all preceding speech offsets & prevents player cutoff)
+      const tailPad = 0.75;
       await execFileAsync("ffmpeg", [
         "-y",
         "-i",
         rawSpeechMp3,
         "-af",
-        "loudnorm=I=-14:TP=-1.2:LRA=11,apad=pad_dur=0.32",
+        `loudnorm=I=-14:TP=-1.2:LRA=11,apad=pad_dur=${tailPad}`,
         "-ar",
         "44100",
         "-ac",
@@ -910,6 +986,7 @@ export async function synthesizeSegmentedNarration(params: {
       ]);
 
       const exactMasterDur = await probeAudioDurationSec(params.outputMasterMp3Path);
+      const speechDur = Math.max(0.5, exactMasterDur - tailPad);
       const expectedSpokenCount = displayMap.flatSpokenTokens.length;
       const useNative =
         Boolean(nativeSpokenWords) &&
@@ -932,8 +1009,14 @@ export async function synthesizeSegmentedNarration(params: {
         displayMap,
         spokenTimings,
         isExternalNative: useNative,
-        totalAudioDurSec: exactMasterDur,
+        totalAudioDurSec: speechDur,
       });
+
+      if (projected.timedSegments.length > 0) {
+        const lastSeg = projected.timedSegments[projected.timedSegments.length - 1];
+        lastSeg.endSec = Number(exactMasterDur.toFixed(3));
+        lastSeg.durationSec = Number((exactMasterDur - (lastSeg.startSec || 0)).toFixed(3));
+      }
 
       return {
         timedSegments: projected.timedSegments,
@@ -944,7 +1027,7 @@ export async function synthesizeSegmentedNarration(params: {
     }
 
     const breathSec = 0.16;
-    const tailPadSec = 0.34;
+    const tailPadSec = 0.75;
     const breathMp3 = path.join(tmpDir, "breath.mp3");
     const tailMp3 = path.join(tmpDir, "tail.mp3");
 

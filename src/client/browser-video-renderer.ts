@@ -220,6 +220,17 @@ function wrapLines(
   return lines;
 }
 
+function formatShortZoneBadge(rawLabel: string, zone: "exterior" | "interior" | "unknown"): string {
+  const clean = rawLabel.trim();
+  const base =
+    clean && clean.length <= 24
+      ? clean
+      : zone === "interior"
+        ? "Интериор • Салон"
+        : "Екстериор • Визия";
+  return base.toUpperCase();
+}
+
 function drawSubtitles(
   ctx: CanvasRenderingContext2D,
   phrase: SubtitlePhraseGroup,
@@ -231,14 +242,14 @@ function drawSubtitles(
   accent: string,
 ): void {
   ctx.save();
-  ctx.font = `800 ${fontSize}px ${FONT_STACK}`;
+  ctx.font = `900 ${fontSize}px ${FONT_STACK}`;
   ctx.textBaseline = "middle";
 
   const indexedWords = phrase.words.map((w, idx) => ({ w, idx }));
   const lines: Array<Array<{ w: WordTiming; idx: number }>> = [];
   let cur: Array<{ w: WordTiming; idx: number }> = [];
   let curW = 0;
-  const spaceW = ctx.measureText(" ").width * 1.15;
+  const spaceW = ctx.measureText(" ").width * 1.18;
 
   for (const item of indexedWords) {
     const ww = ctx.measureText(item.w.word).width;
@@ -253,8 +264,8 @@ function drawSubtitles(
   }
   if (cur.length > 0) lines.push(cur);
 
-  const lh = fontSize * 1.36;
-  const boxH = lines.length * lh + 28;
+  const lh = fontSize * 1.32;
+  const boxH = lines.length * lh + 30;
   let widest = 0;
   for (const ln of lines) {
     const lw = ln.reduce(
@@ -263,14 +274,16 @@ function drawSubtitles(
     );
     if (lw > widest) widest = lw;
   }
-  const boxW = Math.min(maxWidth + 48, widest + 52);
+  const boxW = Math.min(maxWidth + 52, widest + 56);
 
-  drawRoundedRect(ctx, centerX - boxW / 2, topY, boxW, boxH, 20);
-  ctx.fillStyle = "rgba(9, 11, 16, 0.84)";
+  drawRoundedRect(ctx, centerX - boxW / 2, topY, boxW, boxH, 22);
+  ctx.fillStyle = "rgba(8, 10, 15, 0.88)";
   ctx.fill();
-  ctx.strokeStyle = "rgba(255, 255, 255, 0.15)";
-  ctx.lineWidth = 1.5;
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.20)";
+  ctx.lineWidth = 2;
   ctx.stroke();
+
+  const outlineW = Math.max(4, Math.round(fontSize * 0.14));
 
   lines.forEach((ln, lineIdx) => {
     const lw = ln.reduce(
@@ -278,16 +291,20 @@ function drawSubtitles(
       0,
     );
     let x = centerX - lw / 2;
-    const yMid = topY + 14 + lineIdx * lh + lh / 2;
+    const yMid = topY + 15 + lineIdx * lh + lh / 2;
     for (const item of ln) {
       const ww = ctx.measureText(item.w.word).width;
       const active = item.idx === activeWordIndex;
       if (active) {
-        drawRoundedRect(ctx, x - 8, yMid - fontSize * 0.62, ww + 16, fontSize * 1.24, 10);
+        drawRoundedRect(ctx, x - 9, yMid - fontSize * 0.62, ww + 18, fontSize * 1.24, 12);
         ctx.fillStyle = accent;
         ctx.fill();
       }
       ctx.textAlign = "left";
+      ctx.strokeStyle = "rgba(0, 0, 0, 0.92)";
+      ctx.lineWidth = outlineW;
+      ctx.lineJoin = "round";
+      ctx.strokeText(item.w.word, x, yMid);
       ctx.fillStyle = "#ffffff";
       ctx.fillText(item.w.word, x, yMid);
       x += ww + spaceW;
@@ -339,18 +356,27 @@ function renderBrowserFrame(params: {
   }
 
   const bgGrad = ctx.createLinearGradient(0, 0, 0, H);
-  bgGrad.addColorStop(0, "rgba(7, 9, 14, 0.86)");
+  bgGrad.addColorStop(0, "rgba(7, 9, 14, 0.88)");
   bgGrad.addColorStop(0.2, "rgba(7, 9, 14, 0.44)");
-  bgGrad.addColorStop(0.68, "rgba(7, 9, 14, 0.56)");
-  bgGrad.addColorStop(1, "rgba(7, 9, 14, 0.92)");
+  bgGrad.addColorStop(0.68, "rgba(7, 9, 14, 0.58)");
+  bgGrad.addColorStop(1, "rgba(7, 9, 14, 0.94)");
   ctx.fillStyle = bgGrad;
   ctx.fillRect(0, 0, W, H);
 
-  // 2. 100% Uncropped Whole-Photo Cinema Card
-  const areaX = isVertical ? (framingMode === "full_bleed_pan" ? 10 : 22) : 180;
-  const areaY = isVertical ? 252 : 112;
-  const areaW = isVertical ? (framingMode === "full_bleed_pan" ? W - 20 : W - 44) : W - 360;
-  const areaH = isVertical ? 810 : 714;
+  // TikTok 9:16 Safe Zone constants:
+  // - Top overlays (LIVE / Search / Status): y = 0..212 -> start HUD at y >= 216
+  // - Right action rail (Like / Comment / Share): x >= 940 -> keep stage + HUD inside x <= 936
+  // - Bottom caption/music bar: y >= 1505 -> end subtitles & HUD by y <= 1485
+  const safeLeft = 32;
+  const safeRight = 936;
+  const safeW = safeRight - safeLeft; // 904 px
+  const safeCenterX = safeLeft + safeW / 2; // 484 px
+
+  // 2. 100% Uncropped Whole-Photo Cinema Card inside TikTok safe margins
+  const areaX = isVertical ? (framingMode === "full_bleed_pan" ? 20 : 28) : 180;
+  const areaY = isVertical ? 404 : 112;
+  const areaW = isVertical ? safeRight - areaX : W - 360;
+  const areaH = isVertical ? 540 : 700;
 
   if (isFading && prevShot) {
     drawUncroppedCinemaPhotoCard(
@@ -392,46 +418,49 @@ function renderBrowserFrame(params: {
   const rawZoneTag =
     shot.slide.photo.shotLabelBg ||
     (shot.zone === "interior" ? "Интериор • Салон" : "Екстериор • Визия");
-  const zoneTagText = rawZoneTag.toUpperCase();
+  const zoneTagText = formatShortZoneBadge(rawZoneTag, shot.zone);
 
   if (isVertical) {
-    drawIsAutoEmblem(ctx, 40, 74, 1.05, accent);
+    // Top bar cleanly below y = 212 TikTok header
+    drawIsAutoEmblem(ctx, safeLeft, 218, 1.02, accent);
     if (branding.showZoneIndicator) {
-      ctx.font = `700 17px ${FONT_STACK}`;
-      const zw = Math.min(450, ctx.measureText(zoneTagText).width + 36);
-      const zx = W - 40 - zw;
-      drawRoundedRect(ctx, zx, 80, zw, 44, 12);
+      ctx.font = `800 20px ${FONT_STACK}`;
+      const zw = Math.min(390, ctx.measureText(zoneTagText).width + 42);
+      const zx = safeRight - zw;
+      drawRoundedRect(ctx, zx, 222, zw, 50, 14);
       ctx.fillStyle =
-        shot.zone === "interior" ? "rgba(22, 27, 40, 0.90)" : "rgba(230, 46, 61, 0.92)";
+        shot.zone === "interior" ? "rgba(22, 27, 40, 0.92)" : "rgba(230, 46, 61, 0.94)";
       ctx.fill();
-      ctx.strokeStyle = "rgba(255,255,255,0.22)";
+      ctx.strokeStyle = "rgba(255,255,255,0.24)";
       ctx.lineWidth = 1.5;
       ctx.stroke();
       ctx.fillStyle = "#ffffff";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(zoneTagText, zx + zw / 2, 102, zw - 20);
+      ctx.fillText(zoneTagText, zx + zw / 2, 247, zw - 20);
     }
 
     const shortTitle = car.title.split("/").slice(0, 2).join(" • ").trim();
-    ctx.font = `800 36px ${FONT_STACK}`;
+    ctx.font = `800 42px ${FONT_STACK}`;
     ctx.fillStyle = "#ffffff";
     ctx.textAlign = "left";
     ctx.textBaseline = "top";
-    wrapLines(ctx, shortTitle, W - 80, 2).forEach((ln, idx) => ctx.fillText(ln, 40, 148 + idx * 44));
+    wrapLines(ctx, shortTitle, safeW, 2).forEach((ln, idx) =>
+      ctx.fillText(ln, safeLeft, 294 + idx * 48, safeW),
+    );
 
-    const row1Y = 1078;
-    let curX = 28;
+    const row1Y = 958;
+    let curX = safeLeft;
     if (branding.showPriceBadge && quote.priceBadgeText) {
-      ctx.font = `800 25px ${FONT_STACK}`;
-      const pw = Math.min(430, ctx.measureText(quote.priceBadgeText).width + 40);
-      drawRoundedRect(ctx, curX, row1Y, pw, 54, 14);
+      ctx.font = `800 32px ${FONT_STACK}`;
+      const pw = Math.min(410, ctx.measureText(quote.priceBadgeText).width + 44);
+      drawRoundedRect(ctx, curX, row1Y, pw, 62, 14);
       ctx.fillStyle = accent;
       ctx.fill();
       ctx.fillStyle = "#ffffff";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(quote.priceBadgeText, curX + pw / 2, row1Y + 27, pw - 20);
+      ctx.fillText(quote.priceBadgeText, curX + pw / 2, row1Y + 31, pw - 20);
       curX += pw + 12;
     }
 
@@ -444,134 +473,147 @@ function renderBrowserFrame(params: {
       ]
         .filter(Boolean)
         .join(" • ");
-      const maxSpecW = W - 28 - curX;
+      const maxSpecW = safeRight - curX;
       if (specLine && maxSpecW > 180) {
-        drawRoundedRect(ctx, curX, row1Y, maxSpecW, 54, 14);
-        ctx.fillStyle = "rgba(17, 20, 28, 0.88)";
+        drawRoundedRect(ctx, curX, row1Y, maxSpecW, 62, 14);
+        ctx.fillStyle = "rgba(17, 20, 28, 0.90)";
         ctx.fill();
-        ctx.strokeStyle = "rgba(255,255,255,0.16)";
+        ctx.strokeStyle = "rgba(255,255,255,0.20)";
         ctx.lineWidth = 1.5;
         ctx.stroke();
-        ctx.font = `700 20px ${FONT_STACK}`;
-        ctx.fillStyle = "#e5e7eb";
+        ctx.font = `800 26px ${FONT_STACK}`;
+        ctx.fillStyle = "#f3f4f6";
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
-        ctx.fillText(specLine, curX + maxSpecW / 2, row1Y + 27, maxSpecW - 20);
+        ctx.fillText(specLine, curX + maxSpecW / 2, row1Y + 31, maxSpecW - 22);
       }
     }
 
     if (branding.showLeasingBar !== false && quote.hasPrice) {
-      const barX = 28;
-      const barY = 1144;
-      const barW = W - 56;
-      const barH = 78;
+      const barX = safeLeft;
+      const barY = 1034;
+      const barW = safeW;
+      const barH = 100;
 
       drawRoundedRect(ctx, barX, barY, barW, barH, 16);
-      ctx.fillStyle = "rgba(11, 14, 22, 0.92)";
+      ctx.fillStyle = "rgba(11, 14, 22, 0.94)";
       ctx.fill();
-      ctx.strokeStyle = "rgba(255, 255, 255, 0.18)";
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.20)";
       ctx.lineWidth = 1.5;
       ctx.stroke();
 
+      const splitX = Math.floor(barW * 0.49);
       ctx.textAlign = "left";
       ctx.textBaseline = "top";
-      ctx.font = `700 13px ${FONT_STACK}`;
-      ctx.fillStyle = "#9ca3af";
-      ctx.fillText(quote.downPaymentShortLabel, barX + 20, barY + 13, 470);
+      ctx.font = `700 17px ${FONT_STACK}`;
+      ctx.fillStyle = "#cbd5e1";
+      ctx.fillText(quote.downPaymentShortLabel, barX + 18, barY + 14, splitX - 28);
 
-      ctx.font = `800 24px ${FONT_STACK}`;
+      ctx.font = `800 32px ${FONT_STACK}`;
       ctx.fillStyle = "#ffffff";
-      ctx.fillText(quote.downPaymentValueText, barX + 20, barY + 35, 470);
+      ctx.fillText(quote.downPaymentValueText, barX + 18, barY + 42, splitX - 28);
 
-      const mX = barX + Math.floor(barW * 0.5);
-      const mW = barX + barW - 10 - mX;
+      const mX = barX + splitX;
+      const mW = barW - splitX - 8;
       drawRoundedRect(ctx, mX, barY + 8, mW, barH - 16, 12);
-      ctx.fillStyle = "rgba(16, 185, 129, 0.14)";
+      ctx.fillStyle = "rgba(16, 185, 129, 0.16)";
       ctx.fill();
-      ctx.strokeStyle = "rgba(74, 222, 128, 0.42)";
-      ctx.lineWidth = 1.2;
+      ctx.strokeStyle = "rgba(74, 222, 128, 0.48)";
+      ctx.lineWidth = 1.5;
       ctx.stroke();
 
-      ctx.font = `700 13px ${FONT_STACK}`;
-      ctx.fillStyle = "#86efac";
-      ctx.fillText(`МЕСЕЧНА ВНОСКА (${quote.termMonths} МЕС.)`, mX + 16, barY + 15, mW - 32);
+      ctx.font = `700 17px ${FONT_STACK}`;
+      ctx.fillStyle = "#a7f3d0";
+      ctx.fillText(`МЕСЕЧНА ВНОСКА (${quote.termMonths} М.)`, mX + 16, barY + 14, mW - 32);
 
-      ctx.font = `800 25px ${FONT_STACK}`;
+      ctx.font = `800 35px ${FONT_STACK}`;
       ctx.fillStyle = "#4ade80";
-      ctx.fillText(quote.monthlyValueText, mX + 16, barY + 38, mW - 32);
+      ctx.fillText(quote.monthlyValueText, mX + 16, barY + 42, mW - 32);
     }
 
     if (branding.showSubtitles) {
       const sel = selectActiveSubtitlePhraseAndWord(phrases, t);
       if (sel) {
-        drawSubtitles(ctx, sel.phrase, sel.activeWordIndex, W / 2, 1365, W - 120, 39, accent);
+        drawSubtitles(
+          ctx,
+          sel.phrase,
+          sel.activeWordIndex,
+          safeCenterX,
+          1168,
+          safeW - 56,
+          46,
+          accent,
+        );
       }
     }
 
     const footerText = `${branding.cityAndAddress}  •  тел. ${branding.phone}`;
-    ctx.font = `600 21px ${FONT_STACK}`;
-    const fw = Math.min(W - 72, ctx.measureText(footerText).width + 46);
-    drawRoundedRect(ctx, (W - fw) / 2, 1765, fw, 46, 23);
-    ctx.fillStyle = "rgba(10, 12, 18, 0.85)";
+    ctx.font = `700 25px ${FONT_STACK}`;
+    const fw = Math.min(safeW, ctx.measureText(footerText).width + 48);
+    drawRoundedRect(ctx, safeCenterX - fw / 2, 1418, fw, 54, 27);
+    ctx.fillStyle = "rgba(10, 12, 18, 0.90)";
     ctx.fill();
-    ctx.fillStyle = "#f3f4f6";
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.16)";
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    ctx.fillStyle = "#f9fafb";
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    ctx.fillText(footerText, W / 2, 1788, fw - 26);
+    ctx.fillText(footerText, safeCenterX, 1445, fw - 28);
   } else {
     drawIsAutoEmblem(ctx, 48, 32, 1.05, accent);
     const shortTitle = car.title.split("/").slice(0, 2).join(" • ").trim();
-    ctx.font = `800 32px ${FONT_STACK}`;
+    ctx.font = `800 38px ${FONT_STACK}`;
     ctx.fillStyle = "#ffffff";
     ctx.textAlign = "left";
     ctx.textBaseline = "middle";
     ctx.fillText(shortTitle, 332, 61, W - 820);
 
     if (branding.showPriceBadge && quote.priceBadgeText) {
-      ctx.font = `800 27px ${FONT_STACK}`;
-      const pw = Math.min(440, ctx.measureText(quote.priceBadgeText).width + 48);
-      drawRoundedRect(ctx, W - 48 - pw, 32, pw, 58, 14);
+      ctx.font = `800 31px ${FONT_STACK}`;
+      const pw = Math.min(460, ctx.measureText(quote.priceBadgeText).width + 48);
+      drawRoundedRect(ctx, W - 48 - pw, 32, pw, 62, 14);
       ctx.fillStyle = accent;
       ctx.fill();
       ctx.fillStyle = "#ffffff";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(quote.priceBadgeText, W - 48 - pw / 2, 61, pw - 22);
+      ctx.fillText(quote.priceBadgeText, W - 48 - pw / 2, 63, pw - 22);
     }
 
     if (branding.showZoneIndicator) {
-      ctx.font = `700 15px ${FONT_STACK}`;
-      const zw = Math.min(340, ctx.measureText(zoneTagText).width + 30);
-      drawRoundedRect(ctx, 48, 102, zw, 36, 10);
+      ctx.font = `800 18px ${FONT_STACK}`;
+      const zw = Math.min(360, ctx.measureText(zoneTagText).width + 34);
+      drawRoundedRect(ctx, 48, 102, zw, 40, 11);
       ctx.fillStyle =
-        shot.zone === "interior" ? "rgba(20, 24, 34, 0.90)" : "rgba(230, 46, 61, 0.90)";
+        shot.zone === "interior" ? "rgba(20, 24, 34, 0.92)" : "rgba(230, 46, 61, 0.92)";
       ctx.fill();
       ctx.fillStyle = "#ffffff";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(zoneTagText, 48 + zw / 2, 120, zw - 18);
+      ctx.fillText(zoneTagText, 48 + zw / 2, 122, zw - 18);
     }
 
     if (branding.showLeasingBar !== false && quote.hasPrice) {
       const leaseLine = `20% ПЪРВОНАЧАЛНА ВНОСКА: ${quote.downPaymentValueText}   •   МЕСЕЧНА ВНОСКА (${quote.termMonths} МЕС.): ${quote.monthlyValueText}`;
-      ctx.font = `800 21px ${FONT_STACK}`;
-      const lw = Math.min(W - 120, ctx.measureText(leaseLine).width + 54);
-      drawRoundedRect(ctx, (W - lw) / 2, 836, lw, 46, 13);
-      ctx.fillStyle = "rgba(11, 14, 22, 0.92)";
+      ctx.font = `800 26px ${FONT_STACK}`;
+      const lw = Math.min(W - 100, ctx.measureText(leaseLine).width + 58);
+      drawRoundedRect(ctx, (W - lw) / 2, 822, lw, 54, 14);
+      ctx.fillStyle = "rgba(11, 14, 22, 0.94)";
       ctx.fill();
-      ctx.strokeStyle = "rgba(74, 222, 128, 0.38)";
+      ctx.strokeStyle = "rgba(74, 222, 128, 0.44)";
       ctx.lineWidth = 1.5;
       ctx.stroke();
       ctx.fillStyle = "#4ade80";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(leaseLine, W / 2, 859, lw - 24);
+      ctx.fillText(leaseLine, W / 2, 849, lw - 28);
     }
 
     if (branding.showSubtitles) {
       const sel = selectActiveSubtitlePhraseAndWord(phrases, t);
       if (sel) {
-        drawSubtitles(ctx, sel.phrase, sel.activeWordIndex, W / 2, 896, W - 360, 38, accent);
+        drawSubtitles(ctx, sel.phrase, sel.activeWordIndex, W / 2, 890, W - 260, 46, accent);
       }
     }
 
@@ -583,15 +625,15 @@ function renderBrowserFrame(params: {
       `${branding.cityAndAddress} • ${branding.phone}`,
     ].filter(Boolean);
     const footerLine = specItems.join("   |   ");
-    ctx.font = `600 20px ${FONT_STACK}`;
-    const fw = Math.min(W - 108, ctx.measureText(footerLine).width + 54);
-    drawRoundedRect(ctx, (W - fw) / 2, H - 58, fw, 42, 21);
-    ctx.fillStyle = "rgba(10, 12, 18, 0.86)";
+    ctx.font = `700 24px ${FONT_STACK}`;
+    const fw = Math.min(W - 96, ctx.measureText(footerLine).width + 58);
+    drawRoundedRect(ctx, (W - fw) / 2, H - 58, fw, 46, 23);
+    ctx.fillStyle = "rgba(10, 12, 18, 0.88)";
     ctx.fill();
-    ctx.fillStyle = "#e5e7eb";
+    ctx.fillStyle = "#f3f4f6";
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    ctx.fillText(footerLine, W / 2, H - 37, fw - 30);
+    ctx.fillText(footerLine, W / 2, H - 35, fw - 30);
   }
 }
 
@@ -610,53 +652,64 @@ function renderBrowserCoverFrame(params: {
   const quote = calculateCarLeasingQuote(car);
 
   drawBlurredAmbientBackdrop(ctx, heroSlide.img, W, H, 1);
-  ctx.fillStyle = "rgba(8, 10, 15, 0.62)";
+  ctx.fillStyle = "rgba(8, 10, 15, 0.64)";
   ctx.fillRect(0, 0, W, H);
 
   if (isVertical) {
-    drawIsAutoEmblem(ctx, 40, 86, 1.12, accent);
+    const safeLeft = 32;
+    const safeRight = 936;
+    const safeW = safeRight - safeLeft;
+    const safeCenterX = safeLeft + safeW / 2;
+
+    drawIsAutoEmblem(ctx, safeLeft, 218, 1.05, accent);
 
     const shortTitle = car.title.split("/").slice(0, 2).join(" • ").trim();
     ctx.font = `800 44px ${FONT_STACK}`;
     ctx.fillStyle = "#ffffff";
     ctx.textAlign = "left";
     ctx.textBaseline = "top";
-    wrapLines(ctx, shortTitle, W - 80, 2).forEach((ln, i) => ctx.fillText(ln, 40, 168 + i * 52));
+    wrapLines(ctx, shortTitle, safeW, 2).forEach((ln, i) =>
+      ctx.fillText(ln, safeLeft, 296 + i * 50, safeW),
+    );
 
-    drawUncroppedCinemaPhotoCard(ctx, heroSlide.img, 22, 286, W - 44, 816, 0.5, 0, 1, true);
+    drawUncroppedCinemaPhotoCard(ctx, heroSlide.img, 28, 412, safeRight - 28, 560, 0.5, 0, 1, true);
 
     if (quote.priceBadgeText) {
-      ctx.font = `800 42px ${FONT_STACK}`;
+      ctx.font = `800 36px ${FONT_STACK}`;
       const priceLabel = `${quote.priceBadgeText}  •  ЛИЗИНГ`;
-      const pw = Math.min(W - 64, ctx.measureText(priceLabel).width + 64);
-      drawRoundedRect(ctx, (W - pw) / 2, 1134, pw, 78, 18);
+      const pw = Math.min(safeW, ctx.measureText(priceLabel).width + 58);
+      drawRoundedRect(ctx, safeCenterX - pw / 2, 992, pw, 72, 18);
       ctx.fillStyle = accent;
       ctx.fill();
       ctx.fillStyle = "#ffffff";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(priceLabel, W / 2, 1173, pw - 28);
+      ctx.fillText(priceLabel, safeCenterX, 1028, pw - 28);
     }
 
     if (branding.showLeasingBar !== false && quote.hasPrice) {
-      const barW = W - 64;
-      const barY = 1234;
-      drawRoundedRect(ctx, 32, barY, barW, 92, 18);
-      ctx.fillStyle = "rgba(11, 14, 22, 0.94)";
+      const barY = 1084;
+      drawRoundedRect(ctx, safeLeft, barY, safeW, 118, 18);
+      ctx.fillStyle = "rgba(11, 14, 22, 0.95)";
       ctx.fill();
-      ctx.strokeStyle = "rgba(74, 222, 128, 0.45)";
+      ctx.strokeStyle = "rgba(74, 222, 128, 0.48)";
       ctx.lineWidth = 2;
       ctx.stroke();
 
-      ctx.font = `700 17px ${FONT_STACK}`;
+      ctx.font = `700 20px ${FONT_STACK}`;
       ctx.fillStyle = "#d1d5db";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(`${quote.downPaymentShortLabel}: ${quote.downPaymentValueText}`, W / 2, barY + 28, barW - 36);
+      ctx.fillText(
+        `${quote.downPaymentShortLabel}: ${quote.downPaymentValueText}`,
+        safeCenterX,
+        barY + 36,
+        safeW - 36,
+      );
 
-      ctx.font = `800 30px ${FONT_STACK}`;
+      ctx.font = `800 35px ${FONT_STACK}`;
       ctx.fillStyle = "#4ade80";
-      ctx.fillText(`МЕСЕЧНА ВНОСКА: ${quote.monthlyValueText}`, W / 2, barY + 64, barW - 36);
+      ctx.fillText(`МЕСЕЧНА ВНОСКА: ${quote.monthlyValueText}`, safeCenterX, barY + 84, safeW - 36);
     }
 
     const specsSummary = [
@@ -668,19 +721,21 @@ function renderBrowserCoverFrame(params: {
       .filter(Boolean)
       .join("  •  ");
     if (specsSummary) {
-      ctx.font = `700 28px ${FONT_STACK}`;
-      ctx.fillStyle = "#e5e7eb";
+      ctx.font = `800 28px ${FONT_STACK}`;
+      ctx.fillStyle = "#f3f4f6";
       ctx.textAlign = "center";
-      ctx.fillText(specsSummary, W / 2, 1380, W - 84);
+      ctx.textBaseline = "middle";
+      ctx.fillText(specsSummary, safeCenterX, 1252, safeW);
     }
 
-    ctx.font = `600 23px ${FONT_STACK}`;
-    ctx.fillStyle = "#9ca3af";
+    ctx.font = `700 25px ${FONT_STACK}`;
+    ctx.fillStyle = "#cbd5e1";
     ctx.textAlign = "center";
-    ctx.fillText(`${branding.cityAndAddress} • ${branding.phone}`, W / 2, 1445, W - 84);
+    ctx.textBaseline = "middle";
+    ctx.fillText(`${branding.cityAndAddress} • ${branding.phone}`, safeCenterX, 1316, safeW);
   } else {
     drawIsAutoEmblem(ctx, 56, 42, 1.15, accent);
-    drawUncroppedCinemaPhotoCard(ctx, heroSlide.img, 180, 122, W - 360, 720, 0.5, 0, 1, true);
+    drawUncroppedCinemaPhotoCard(ctx, heroSlide.img, 180, 122, W - 360, 700, 0.5, 0, 1, true);
 
     const shortTitle = car.title.split("/").slice(0, 2).join(" • ").trim();
     ctx.font = `800 48px ${FONT_STACK}`;
@@ -702,7 +757,7 @@ function renderBrowserCoverFrame(params: {
     }
 
     if (branding.showLeasingBar !== false && quote.hasPrice) {
-      ctx.font = `800 24px ${FONT_STACK}`;
+      ctx.font = `800 26px ${FONT_STACK}`;
       ctx.fillStyle = "#4ade80";
       ctx.textAlign = "left";
       ctx.textBaseline = "middle";
@@ -738,6 +793,21 @@ async function resampleAudioBufferMono(
   return rendered.getChannelData(0);
 }
 
+function appendSilenceTailToAudioBuffer(
+  audioCtx: AudioContext,
+  buf: AudioBuffer,
+  tailSec = 0.75,
+): AudioBuffer {
+  const rate = buf.sampleRate || audioCtx.sampleRate || 24000;
+  const tailSamples = Math.max(1, Math.round(tailSec * rate));
+  const channels = Math.max(1, buf.numberOfChannels);
+  const out = audioCtx.createBuffer(channels, buf.length + tailSamples, rate);
+  for (let ch = 0; ch < channels; ch++) {
+    out.getChannelData(ch).set(buf.getChannelData(ch), 0);
+  }
+  return out;
+}
+
 /**
  * In-Browser 1080p HD Video + Cover Renderer for Static Cloud Hosting (Hugging Face Static Space).
  * Always synthesizes real Bulgarian voiceover (Google AI Studio Gemini TTS / ElevenLabs / BorislavNeural / Cloud)
@@ -763,6 +833,7 @@ export async function renderCarVideoInBrowser(params: {
   // Unlock AudioContext immediately inside the click gesture and keep it alive during async TTS network calls
   const audioCtx = new AudioContext();
   let keepAliveOsc: OscillatorNode | null = null;
+  let wakeLockSentinel: { release?: () => Promise<void> } | null = null;
   try {
     await audioCtx.resume().catch(() => {});
     const zeroGain = audioCtx.createGain();
@@ -772,6 +843,14 @@ export async function renderCarVideoInBrowser(params: {
     keepAliveOsc.connect(zeroGain);
     zeroGain.connect(audioCtx.destination);
     keepAliveOsc.start();
+  } catch {}
+  try {
+    const navAny = navigator as unknown as {
+      wakeLock?: { request?: (kind: "screen") => Promise<{ release?: () => Promise<void> }> };
+    };
+    if (navAny?.wakeLock?.request) {
+      wakeLockSentinel = await navAny.wakeLock.request("screen");
+    }
   } catch {}
 
   try {
@@ -801,11 +880,20 @@ export async function renderCarVideoInBrowser(params: {
         elevenLabsVoiceId: req.voiceName || params.elevenLabsVoiceId,
         audioCtx,
       });
-      unifiedMasterBuffer = unified.masterBuffer;
+      unifiedMasterBuffer = appendSilenceTailToAudioBuffer(audioCtx, unified.masterBuffer, 0.75);
       engineUsedLabel = unified.engineLabel;
       timedSegments.push(...unified.timedSegments);
+      if (timedSegments.length > 0) {
+        const lastIdx = timedSegments.length - 1;
+        const last = timedSegments[lastIdx];
+        timedSegments[lastIdx] = {
+          ...last,
+          endSec: Number(unifiedMasterBuffer.duration.toFixed(3)),
+          durationSec: Number((unifiedMasterBuffer.duration - (last.startSec ?? 0)).toFixed(3)),
+        };
+      }
       wordTimings.push(...unified.wordTimings);
-      totalDurationSec = Math.max(3, unified.masterBuffer.duration + 0.35);
+      totalDurationSec = Math.max(3, unifiedMasterBuffer.duration);
     } else {
       const segmentEntries: Array<{
         seg: ScriptSegment;
@@ -834,10 +922,10 @@ export async function renderCarVideoInBrowser(params: {
         });
       }
 
-      // Stitch all segments into one sample-accurate AudioBuffer with exact breath gaps
+      // Stitch all segments into one sample-accurate AudioBuffer with exact breath gaps + 0.75s outro tail
       const targetRate = segmentEntries[0]?.buf.sampleRate || audioCtx.sampleRate || 24000;
       const breathSamples = Math.round(breathGap * targetRate);
-      const tailSamples = Math.round(0.32 * targetRate);
+      const tailSamples = Math.round(0.75 * targetRate);
       const monoChunks: Float32Array[] = [];
       for (const entry of segmentEntries) {
         monoChunks.push(await resampleAudioBufferMono(entry.buf, targetRate));
@@ -901,7 +989,7 @@ export async function renderCarVideoInBrowser(params: {
         cursorSample += chunkPcm.length + (isLast ? tailSamples : breathSamples);
       }
 
-      totalDurationSec = Math.max(3, totalSamples / targetRate);
+      totalDurationSec = Math.max(3, unifiedMasterBuffer.duration);
     }
 
     params.onProgress?.(28, "Зареждане на HD външни и вътрешни снимки...");
@@ -935,7 +1023,7 @@ export async function renderCarVideoInBrowser(params: {
     canvas.width = W;
     canvas.height = H;
     const ctx = canvas.getContext("2d")!;
-    const phrases = groupWordsIntoSubtitlePhrases(wordTimings, req.aspectRatio === "9:16" ? 4 : 6);
+    const phrases = groupWordsIntoSubtitlePhrases(wordTimings, req.aspectRatio === "9:16" ? 3 : 5);
 
     // Render Cover JPEG (prefer first exterior shot)
     const heroSlide = shots.find((s) => s.zone === "exterior")?.slide || shots[0]?.slide;
@@ -1009,8 +1097,15 @@ export async function renderCarVideoInBrowser(params: {
     });
 
     // Start MediaRecorder & schedule audio simultaneously against the WebAudio hardware sample clock
+    if (audioCtx.state !== "running") {
+      await audioCtx.resume().catch(() => {});
+    }
     const audioStartCtxTime = audioCtx.currentTime + 0.025;
     const startPerf = performance.now() + 25;
+    let audioEnded = false;
+    src.onended = () => {
+      audioEnded = true;
+    };
     src.start(audioStartCtxTime);
     recorder.start(250);
 
@@ -1021,6 +1116,9 @@ export async function renderCarVideoInBrowser(params: {
 
     await new Promise<void>((resolve) => {
       const timer = window.setInterval(() => {
+        if (audioCtx.state === "suspended") {
+          void audioCtx.resume().catch(() => {});
+        }
         const nowPerf = performance.now();
         const ctxNow = audioCtx.currentTime;
         if (ctxNow > lastCtxTime + 0.0005) {
@@ -1038,16 +1136,20 @@ export async function renderCarVideoInBrowser(params: {
             : syncedAudioSec + (perfElapsedSec - syncedPerfSec),
         );
 
-        if (elapsedSec >= totalDurationSec) {
+        const doneByAudio = audioEnded && elapsedSec >= totalDurationSec - 0.05;
+        const emergencyTimeout = perfElapsedSec >= totalDurationSec + 8;
+        if (doneByAudio || emergencyTimeout) {
           window.clearInterval(timer);
           resolve();
           return;
         }
+
+        const renderT = Math.min(totalDurationSec, elapsedSec);
         renderBrowserFrame({
           ctx,
           W,
           H,
-          t: elapsedSec,
+          t: renderT,
           shots,
           phrases,
           car,
@@ -1056,14 +1158,37 @@ export async function renderCarVideoInBrowser(params: {
           framingMode: req.framingMode,
         });
         params.onProgress?.(
-          Math.min(98, 30 + Math.round((elapsedSec / totalDurationSec) * 68)),
-          `Запис на 1080p видео + български глас (${Math.round((elapsedSec / totalDurationSec) * 100)}%)...`,
+          Math.min(98, 30 + Math.round((renderT / totalDurationSec) * 68)),
+          `Запис на 1080p видео + български глас (${Math.round((renderT / totalDurationSec) * 100)}%)...`,
         );
       }, 16);
     });
 
+    // Render clean closing frame & flush MediaRecorder encoder queue before stopping
+    renderBrowserFrame({
+      ctx,
+      W,
+      H,
+      t: totalDurationSec,
+      shots,
+      phrases,
+      car,
+      branding: req.branding,
+      aspectRatio: req.aspectRatio,
+      framingMode: req.framingMode,
+    });
+    params.onProgress?.(98, "Финализиране и запис на последните кадри...");
+    try {
+      recorder.requestData();
+    } catch {}
+    await new Promise((r) => setTimeout(r, 240));
+
     recorder.stop();
     const videoBlob = await donePromise;
+    try {
+      videoStream.getTracks().forEach((tr) => tr.stop());
+      dest.stream.getTracks().forEach((tr) => tr.stop());
+    } catch {}
 
     const videoUrl = URL.createObjectURL(videoBlob);
     const coverUrl = URL.createObjectURL(coverBlob);
@@ -1098,6 +1223,7 @@ export async function renderCarVideoInBrowser(params: {
     try {
       keepAliveOsc?.stop();
     } catch {}
+    await wakeLockSentinel?.release?.().catch(() => {});
     await audioCtx.close().catch(() => {});
   }
 }

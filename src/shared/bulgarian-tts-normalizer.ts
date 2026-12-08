@@ -361,3 +361,53 @@ export function normalizeBulgarianCarTextForStudioTts(rawText: string): string {
     .replace(/\s{2,}/g, " ")
     .trim();
 }
+
+/**
+ * Splits normalized spoken Bulgarian car commercials into ~180-340 char natural sentence chunks
+ * so Google AI Studio (Gemini Flash TTS) never truncates final CTA / leasing sentences due to single-turn output caps.
+ */
+export function splitSpokenTextForGeminiTts(spokenText: string, maxChars = 340): string[] {
+  const clean = String(spokenText || "").replace(/\s+/g, " ").trim();
+  if (!clean) return [];
+  if (clean.length <= maxChars) return [clean];
+
+  const rawSentences = clean.split(/(?<=[.!?…])\s+/).filter(Boolean);
+  const atomicPieces: string[] = [];
+
+  for (const sentence of rawSentences) {
+    if (sentence.length <= maxChars + 40) {
+      atomicPieces.push(sentence);
+      continue;
+    }
+    const clauses = sentence.split(/(?<=[,;—])\s+/).filter(Boolean);
+    let sub = "";
+    for (const clause of clauses) {
+      if (!sub) {
+        sub = clause;
+      } else if ((sub + " " + clause).length <= maxChars) {
+        sub += " " + clause;
+      } else {
+        atomicPieces.push(sub);
+        sub = clause;
+      }
+    }
+    if (sub) atomicPieces.push(sub);
+  }
+
+  const chunks: string[] = [];
+  let cur = "";
+  for (const piece of atomicPieces) {
+    if (!cur) {
+      cur = piece;
+    } else if ((cur + " " + piece).length <= maxChars) {
+      cur += " " + piece;
+    } else {
+      chunks.push(cur);
+      cur = piece;
+    }
+  }
+  if (cur) chunks.push(cur);
+
+  return chunks.length > 0 ? chunks : [clean];
+}
+
