@@ -10,6 +10,7 @@ import {
   type ScriptStylePreset,
 } from "../src/shared/script-sync.js";
 import { normalizeBulgarianCarTextForStudioTts } from "../src/shared/bulgarian-tts-normalizer.js";
+import type { PrebundledTtsClip, RawSpokenWordTiming } from "../src/shared/acoustic-subtitle-aligner.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -21,23 +22,34 @@ function normalizeKey(rawText: string): string {
 
 /**
  * Synthesizes studio-grade Bulgarian voiceover using `bg-BG-BorislavNeural` (`--rate=-5% --pitch=-2Hz`)
- * + Shure SM7B broadcast EQ — exact same rich male voice quality as `islamicreelsupdated`!
+ * + Shure SM7B broadcast EQ + exact millisecond WordBoundary JSON timestamps (matching `islamicreelsupdated`).
+ * Omits `silenceremove` so WordBoundary offsets stay 100% locked to the mastered MP3 samples.
  */
-async function synthesizeStudioBorislavMp3(
+async function synthesizeStudioBorislavPackClip(
   rawText: string,
   cacheDir: string,
-): Promise<Buffer> {
+): Promise<PrebundledTtsClip> {
   const spoken = normalizeBulgarianCarTextForStudioTts(rawText);
   const hash = crypto
     .createHash("sha1")
-    .update(`borislav_v3::${spoken}`)
+    .update(`borislav_v4::${spoken}`)
     .digest("hex")
     .slice(0, 22);
   const cachedMp3 = path.join(cacheDir, `${hash}.mp3`);
+  const cachedJson = path.join(cacheDir, `${hash}.json`);
 
   try {
-    const existing = await fs.readFile(cachedMp3);
-    if (existing.length > 800) return existing;
+    const [existingMp3, existingWordsRaw] = await Promise.all([
+      fs.readFile(cachedMp3),
+      fs.readFile(cachedJson, "utf-8"),
+    ]);
+    const words = JSON.parse(existingWordsRaw) as RawSpokenWordTiming[];
+    if (existingMp3.length > 800 && Array.isArray(words) && words.length > 0) {
+      return {
+        audio: `data:audio/mpeg;base64,${existingMp3.toString("base64")}`,
+        words,
+      };
+    }
   } catch {
     // Synthesize fresh
   }
@@ -45,6 +57,7 @@ async function synthesizeStudioBorislavMp3(
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "isauto_borislav_pack_"));
   const txtPath = path.join(tmpDir, "input.txt");
   const rawMp3 = path.join(tmpDir, "raw.mp3");
+  const rawJson = path.join(tmpDir, "words.json");
   const alignScript = path.resolve(process.cwd(), "scripts", "edge_tts_align.py");
 
   try {
@@ -61,13 +74,13 @@ async function synthesizeStudioBorislavMp3(
         "--pitch=-2Hz",
         "--write-media",
         rawMp3,
+        "--write-json",
+        rawJson,
       ],
-      { timeout: 35_000 },
+      { timeout: 75_000 },
     );
 
-    const sm7bChain =
-      "silenceremove=start_periods=1:start_silence=0.04:start_threshold=-45dB," +
-      "areverse,silenceremove=start_periods=1:start_silence=0.05:start_threshold=-45dB,areverse," +
+    const sm7bEqOnly =
       "highpass=f=65,equalizer=f=125:t=q:w=1.0:g=2.2,equalizer=f=3200:t=q:w=1.2:g=1.4";
 
     await execFileAsync("ffmpeg", [
@@ -75,7 +88,7 @@ async function synthesizeStudioBorislavMp3(
       "-i",
       rawMp3,
       "-af",
-      sm7bChain,
+      sm7bEqOnly,
       "-ar",
       "24000",
       "-ac",
@@ -87,7 +100,15 @@ async function synthesizeStudioBorislavMp3(
       cachedMp3,
     ]);
 
-    return await fs.readFile(cachedMp3);
+    const wordsRaw = await fs.readFile(rawJson, "utf-8").catch(() => "[]");
+    const words = JSON.parse(wordsRaw) as RawSpokenWordTiming[];
+    await fs.writeFile(cachedJson, JSON.stringify(words), "utf-8");
+    const mp3Buf = await fs.readFile(cachedMp3);
+
+    return {
+      audio: `data:audio/mpeg;base64,${mp3Buf.toString("base64")}`,
+      words,
+    };
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
   }
@@ -95,7 +116,7 @@ async function synthesizeStudioBorislavMp3(
 
 async function main() {
   const dataDir = path.resolve(process.cwd(), "data");
-  const cacheDir = path.join(dataDir, "cache", "tts-packs-borislav-v3");
+  const cacheDir = path.join(dataDir, "cache", "tts-packs-borislav-v4");
   const outManifestPath = path.join(dataDir, "cache", "car-tts-packs.json");
   await fs.mkdir(cacheDir, { recursive: true });
 
@@ -109,14 +130,13 @@ async function main() {
     "Отвън автомобилът привлича погледа с оригинални джанти и динамичен профил.",
   ];
 
-  const commonPack: Record<string, string> = {};
+  const commonPack: Record<string, PrebundledTtsClip> = {};
   for (const txt of extraCommonTexts) {
     const key = normalizeKey(txt);
-    const mp3 = await synthesizeStudioBorislavMp3(key, cacheDir);
-    commonPack[key] = `data:audio/mpeg;base64,${mp3.toString("base64")}`;
+    commonPack[key] = await synthesizeStudioBorislavPackClip(key, cacheDir);
   }
 
-  const allCarPacks: Record<string, Record<string, string>> = {};
+  const allCarPacks: Record<string, Record<string, PrebundledTtsClip>> = {};
 
   for (const car of cars) {
     const texts = Array.from(
@@ -130,21 +150,20 @@ async function main() {
       ),
     );
 
-    const carPack: Record<string, string> = { ...commonPack };
+    const carPack: Record<string, PrebundledTtsClip> = { ...commonPack };
     const concurrency = 2;
     for (let i = 0; i < texts.length; i += concurrency) {
       const slice = texts.slice(i, i + concurrency);
       await Promise.all(
         slice.map(async (txt) => {
-          const mp3 = await synthesizeStudioBorislavMp3(txt, cacheDir);
-          carPack[txt] = `data:audio/mpeg;base64,${mp3.toString("base64")}`;
+          carPack[txt] = await synthesizeStudioBorislavPackClip(txt, cacheDir);
         }),
       );
     }
 
     allCarPacks[car.id] = carPack;
     console.log(
-      `[tts-pack] ✔ ${car.id}: pre-mastered ${Object.keys(carPack).length} BorislavNeural studio clips`,
+      `[tts-pack] ✔ ${car.id}: pre-mastered ${Object.keys(carPack).length} BorislavNeural studio clips + WordBoundary JSON`,
     );
   }
 

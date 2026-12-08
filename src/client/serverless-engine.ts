@@ -11,6 +11,7 @@ import type {
   UploadPlatform,
   UploadPostMode,
 } from "../shared/types";
+import type { PrebundledTtsEntry } from "../shared/acoustic-subtitle-aligner";
 import {
   assignSynchronizedPhotosToSegments,
   buildDeterministicBulgarianScript,
@@ -132,7 +133,7 @@ function hydratePublishedFlag(
 
 interface StaticCarBundle {
   photos: Record<string, string>;
-  tts: Record<string, string>;
+  tts: Record<string, PrebundledTtsEntry>;
 }
 
 const staticCarBundleCache = new Map<string, StaticCarBundle>();
@@ -151,7 +152,7 @@ async function loadStaticCarBundle(carId: string): Promise<StaticCarBundle> {
         raw && typeof raw === "object" && ("photos" in raw || "tts" in raw)
           ? {
               photos: (raw.photos as Record<string, string>) || {},
-              tts: (raw.tts as Record<string, string>) || {},
+              tts: (raw.tts as Record<string, PrebundledTtsEntry>) || {},
             }
           : {
               photos: (raw as Record<string, string>) || {},
@@ -349,7 +350,7 @@ export const serverlessStudioApi = {
     carId?: string;
   }) {
     const boot = await this.bootstrap();
-    let prebundledTtsMap: Record<string, string> = {};
+    let prebundledTtsMap: Record<string, PrebundledTtsEntry> = {};
     if (params.carId) {
       const bundle = await loadStaticCarBundle(params.carId);
       prebundledTtsMap = bundle.tts;

@@ -10,6 +10,15 @@ import type {
   VideoFramingMode,
   WordTiming,
 } from "../shared/types";
+import {
+  alignAcousticPcmToSpokenTokens,
+  buildDisplayToSpokenMapForSegments,
+  groupWordsIntoSubtitlePhrases,
+  projectSpokenTimingsToDisplaySegments,
+  selectActiveSubtitlePhraseAndWord,
+  type PrebundledTtsEntry,
+  type SubtitlePhraseGroup,
+} from "../shared/acoustic-subtitle-aligner";
 import { assignSynchronizedPhotosToSegments } from "../shared/script-sync";
 import type { ClientCarListing, ClientCarPhoto } from "./api";
 
@@ -26,12 +35,6 @@ interface BrowserShot {
   startSec: number;
   endSec: number;
   motionPreset: number;
-}
-
-interface SubtitlePhrase {
-  words: WordTiming[];
-  startSec: number;
-  endSec: number;
 }
 
 function loadHtmlImage(src: string): Promise<HTMLImageElement> {
@@ -192,30 +195,10 @@ function wrapLines(
   return lines;
 }
 
-function groupWords(words: WordTiming[], maxWords = 5): SubtitlePhrase[] {
-  const phrases: SubtitlePhrase[] = [];
-  let buf: WordTiming[] = [];
-  for (let i = 0; i < words.length; i++) {
-    const w = words[i];
-    buf.push(w);
-    const endsPunct = /[.!?…,;:]$/.test(w.word);
-    const nextDiff = i + 1 < words.length && words[i + 1].segmentId !== w.segmentId;
-    const chars = buf.reduce((s, x) => s + x.word.length, 0);
-    if (buf.length >= maxWords || chars >= 30 || endsPunct || nextDiff) {
-      phrases.push({ words: buf, startSec: buf[0].start, endSec: buf[buf.length - 1].end });
-      buf = [];
-    }
-  }
-  if (buf.length > 0) {
-    phrases.push({ words: buf, startSec: buf[0].start, endSec: buf[buf.length - 1].end });
-  }
-  return phrases;
-}
-
 function drawSubtitles(
   ctx: CanvasRenderingContext2D,
-  phrase: SubtitlePhrase,
-  t: number,
+  phrase: SubtitlePhraseGroup,
+  activeWordIndex: number,
   centerX: number,
   topY: number,
   maxWidth: number,
@@ -226,19 +209,20 @@ function drawSubtitles(
   ctx.font = `800 ${fontSize}px ${FONT_STACK}`;
   ctx.textBaseline = "middle";
 
-  const lines: WordTiming[][] = [];
-  let cur: WordTiming[] = [];
+  const indexedWords = phrase.words.map((w, idx) => ({ w, idx }));
+  const lines: Array<Array<{ w: WordTiming; idx: number }>> = [];
+  let cur: Array<{ w: WordTiming; idx: number }> = [];
   let curW = 0;
   const spaceW = ctx.measureText(" ").width * 1.15;
 
-  for (const w of phrase.words) {
-    const ww = ctx.measureText(w.word).width;
+  for (const item of indexedWords) {
+    const ww = ctx.measureText(item.w.word).width;
     if (cur.length > 0 && curW + spaceW + ww > maxWidth) {
       lines.push(cur);
-      cur = [w];
+      cur = [item];
       curW = ww;
     } else {
-      cur.push(w);
+      cur.push(item);
       curW += (cur.length > 1 ? spaceW : 0) + ww;
     }
   }
@@ -248,7 +232,10 @@ function drawSubtitles(
   const boxH = lines.length * lh + 28;
   let widest = 0;
   for (const ln of lines) {
-    const lw = ln.reduce((s, w, idx) => s + ctx.measureText(w.word).width + (idx > 0 ? spaceW : 0), 0);
+    const lw = ln.reduce(
+      (s, it, idx) => s + ctx.measureText(it.w.word).width + (idx > 0 ? spaceW : 0),
+      0,
+    );
     if (lw > widest) widest = lw;
   }
   const boxW = Math.min(maxWidth + 48, widest + 52);
@@ -261,12 +248,15 @@ function drawSubtitles(
   ctx.stroke();
 
   lines.forEach((ln, lineIdx) => {
-    const lw = ln.reduce((s, w, idx) => s + ctx.measureText(w.word).width + (idx > 0 ? spaceW : 0), 0);
+    const lw = ln.reduce(
+      (s, it, idx) => s + ctx.measureText(it.w.word).width + (idx > 0 ? spaceW : 0),
+      0,
+    );
     let x = centerX - lw / 2;
     const yMid = topY + 14 + lineIdx * lh + lh / 2;
-    for (const w of ln) {
-      const ww = ctx.measureText(w.word).width;
-      const active = t >= w.start - 0.04 && t <= w.end + 0.06;
+    for (const item of ln) {
+      const ww = ctx.measureText(item.w.word).width;
+      const active = item.idx === activeWordIndex;
       if (active) {
         drawRoundedRect(ctx, x - 8, yMid - fontSize * 0.62, ww + 16, fontSize * 1.24, 10);
         ctx.fillStyle = accent;
@@ -274,7 +264,7 @@ function drawSubtitles(
       }
       ctx.textAlign = "left";
       ctx.fillStyle = "#ffffff";
-      ctx.fillText(w.word, x, yMid);
+      ctx.fillText(item.w.word, x, yMid);
       x += ww + spaceW;
     }
   });
@@ -288,7 +278,7 @@ function renderBrowserFrame(params: {
   H: number;
   t: number;
   shots: BrowserShot[];
-  phrases: SubtitlePhrase[];
+  phrases: SubtitlePhraseGroup[];
   car: ClientCarListing;
   branding: BrandingConfig;
   aspectRatio: VideoAspectRatio;
@@ -429,9 +419,9 @@ function renderBrowserFrame(params: {
     }
 
     if (branding.showSubtitles) {
-      const activePhrase = phrases.find((p) => t >= p.startSec - 0.08 && t <= p.endSec + 0.18);
-      if (activePhrase) {
-        drawSubtitles(ctx, activePhrase, t, W / 2, 1430, W - 120, 40, accent);
+      const sel = selectActiveSubtitlePhraseAndWord(phrases, t);
+      if (sel) {
+        drawSubtitles(ctx, sel.phrase, sel.activeWordIndex, W / 2, 1430, W - 120, 40, accent);
       }
     }
 
@@ -467,9 +457,9 @@ function renderBrowserFrame(params: {
     }
 
     if (branding.showSubtitles) {
-      const activePhrase = phrases.find((p) => t >= p.startSec - 0.08 && t <= p.endSec + 0.18);
-      if (activePhrase) {
-        drawSubtitles(ctx, activePhrase, t, W / 2, H - 175, W - 360, 42, accent);
+      const sel = selectActiveSubtitlePhraseAndWord(phrases, t);
+      if (sel) {
+        drawSubtitles(ctx, sel.phrase, sel.activeWordIndex, W / 2, H - 175, W - 360, 42, accent);
       }
     }
   }
@@ -480,15 +470,32 @@ import {
   synthesizeUnifiedGeminiStudioBrowserAudio,
 } from "./browser-tts";
 
+async function resampleAudioBufferMono(
+  buf: AudioBuffer,
+  targetRate: number,
+): Promise<Float32Array> {
+  if (buf.sampleRate === targetRate || typeof OfflineAudioContext === "undefined") {
+    return buf.getChannelData(0);
+  }
+  const targetLen = Math.max(1, Math.ceil(buf.duration * targetRate));
+  const offCtx = new OfflineAudioContext(1, targetLen, targetRate);
+  const src = offCtx.createBufferSource();
+  src.buffer = buf;
+  src.connect(offCtx.destination);
+  src.start(0);
+  const rendered = await offCtx.startRendering();
+  return rendered.getChannelData(0);
+}
+
 /**
  * In-Browser 1080p HD Video + Cover Renderer for Static Cloud Hosting (Hugging Face Static Space).
- * Always synthesizes real Bulgarian voiceover (Google AI Studio Gemini TTS / Google BG TTS / Piper Neural BG / Cloud)
- * and muxes the real audio directly into the recorded video stream with exact Exterior <-> Interior photo sync.
+ * Always synthesizes real Bulgarian voiceover (Google AI Studio Gemini TTS / ElevenLabs / BorislavNeural / Cloud)
+ * and aligns subtitles 1:1 in real time via native WordBoundary/character timestamps or Acoustic PCM Forced Alignment.
  */
 export async function renderCarVideoInBrowser(params: {
   car: ClientCarListing;
   req: RenderRequest;
-  prebundledTtsMap?: Record<string, string>;
+  prebundledTtsMap?: Record<string, PrebundledTtsEntry>;
   googleCloudKey?: string;
   geminiKey?: string;
   geminiVoiceName?: string;
@@ -528,8 +535,7 @@ export async function renderCarVideoInBrowser(params: {
 
     const timedSegments: ScriptSegment[] = [];
     const wordTimings: WordTiming[] = [];
-    const segmentBuffers: AudioBuffer[] = [];
-    let unifiedMasterBuffer: AudioBuffer | null = null;
+    let unifiedMasterBuffer: AudioBuffer;
     let engineUsedLabel = "Борислав Neural БГ";
     const breathGap = 0.16;
     let totalDurationSec = 10;
@@ -546,34 +552,16 @@ export async function renderCarVideoInBrowser(params: {
       });
       unifiedMasterBuffer = unified.masterBuffer;
       engineUsedLabel = unified.engineLabel;
-
-      syncedSegments.forEach((seg, idx) => {
-        const win = unified.segmentWindows[idx] || {
-          startSec: 0,
-          endSec: unified.masterBuffer.duration,
-        };
-        const startSec = win.startSec;
-        const endSec = win.endSec;
-        const speechDur = Math.max(0.3, endSec - startSec);
-        timedSegments.push({
-          ...seg,
-          order: idx,
-          startSec: Number(startSec.toFixed(3)),
-          endSec: Number(endSec.toFixed(3)),
-          durationSec: Number(speechDur.toFixed(3)),
-        });
-
-        const words = seg.text.trim().split(/\s+/).filter(Boolean);
-        words.forEach((w, wi) => {
-          const ws = startSec + (wi / Math.max(1, words.length)) * Math.max(0.2, speechDur - 0.08);
-          const we =
-            startSec + ((wi + 1) / Math.max(1, words.length)) * Math.max(0.2, speechDur - 0.08);
-          wordTimings.push({ word: w, start: ws, end: we, zone: seg.zone, segmentId: seg.id });
-        });
-      });
-
+      timedSegments.push(...unified.timedSegments);
+      wordTimings.push(...unified.wordTimings);
       totalDurationSec = Math.max(3, unified.masterBuffer.duration + 0.35);
     } else {
+      const segmentEntries: Array<{
+        seg: ScriptSegment;
+        buf: AudioBuffer;
+        nativeSpokenWords?: import("../shared/acoustic-subtitle-aligner").RawSpokenWordTiming[];
+      }> = [];
+
       for (let i = 0; i < syncedSegments.length; i++) {
         const seg = syncedSegments[i];
         const ttsRes = await synthesizeBrowserBulgarianAudio({
@@ -588,34 +576,81 @@ export async function renderCarVideoInBrowser(params: {
         });
         engineUsedLabel = ttsRes.engineLabel;
         const decoded = await audioCtx.decodeAudioData(ttsRes.arrayBuffer.slice(0));
-        segmentBuffers.push(decoded);
+        segmentEntries.push({
+          seg,
+          buf: decoded,
+          nativeSpokenWords: ttsRes.nativeSpokenWords,
+        });
       }
 
-      let cursor = 0;
-      syncedSegments.forEach((seg, idx) => {
-        const words = seg.text.trim().split(/\s+/).filter(Boolean);
-        const speechDur = segmentBuffers[idx].duration;
-        const segTotalDur = speechDur + breathGap;
-        const startSec = cursor;
-        const endSec = cursor + segTotalDur;
+      // Stitch all segments into one sample-accurate AudioBuffer with exact breath gaps
+      const targetRate = segmentEntries[0]?.buf.sampleRate || audioCtx.sampleRate || 24000;
+      const breathSamples = Math.round(breathGap * targetRate);
+      const tailSamples = Math.round(0.32 * targetRate);
+      const monoChunks: Float32Array[] = [];
+      for (const entry of segmentEntries) {
+        monoChunks.push(await resampleAudioBufferMono(entry.buf, targetRate));
+      }
+
+      const totalSamples =
+        monoChunks.reduce((s, c) => s + c.length, 0) +
+        Math.max(0, monoChunks.length - 1) * breathSamples +
+        tailSamples;
+
+      unifiedMasterBuffer = audioCtx.createBuffer(1, Math.max(1, totalSamples), targetRate);
+      const masterChannel = unifiedMasterBuffer.getChannelData(0);
+
+      let cursorSample = 0;
+      for (let idx = 0; idx < segmentEntries.length; idx++) {
+        const { seg, nativeSpokenWords } = segmentEntries[idx];
+        const chunkPcm = monoChunks[idx];
+        const segStartSec = cursorSample / targetRate;
+        const speechDurSec = chunkPcm.length / targetRate;
+
+        masterChannel.set(chunkPcm, cursorSample);
+
+        const segDisplayMap = buildDisplayToSpokenMapForSegments([seg]);
+        const expectedCount = segDisplayMap.flatSpokenTokens.length;
+        const hasNative =
+          Boolean(nativeSpokenWords) &&
+          nativeSpokenWords!.length >= Math.max(2, Math.floor(expectedCount * 0.65));
+
+        const spokenLocal = hasNative
+          ? nativeSpokenWords!
+          : alignAcousticPcmToSpokenTokens(chunkPcm, targetRate, segDisplayMap.flatSpokenTokens);
+
+        const projected = projectSpokenTimingsToDisplaySegments({
+          segments: [seg],
+          displayMap: segDisplayMap,
+          spokenTimings: spokenLocal,
+          isExternalNative: hasNative,
+          totalAudioDurSec: speechDurSec,
+        });
+
+        const isLast = idx === segmentEntries.length - 1;
+        const pauseSec = isLast ? tailSamples / targetRate : breathSamples / targetRate;
+        const segEndSec = segStartSec + speechDurSec + pauseSec;
+
         timedSegments.push({
           ...seg,
           order: idx,
-          startSec: Number(startSec.toFixed(3)),
-          endSec: Number(endSec.toFixed(3)),
-          durationSec: Number(segTotalDur.toFixed(3)),
+          startSec: Number(segStartSec.toFixed(3)),
+          endSec: Number(segEndSec.toFixed(3)),
+          durationSec: Number((segEndSec - segStartSec).toFixed(3)),
         });
 
-        words.forEach((w, wi) => {
-          const ws = startSec + (wi / Math.max(1, words.length)) * Math.max(0.2, speechDur - 0.06);
-          const we =
-            startSec + ((wi + 1) / Math.max(1, words.length)) * Math.max(0.2, speechDur - 0.06);
-          wordTimings.push({ word: w, start: ws, end: we, zone: seg.zone, segmentId: seg.id });
-        });
-        cursor = endSec;
-      });
+        for (const w of projected.wordTimings) {
+          wordTimings.push({
+            ...w,
+            start: Number((segStartSec + w.start).toFixed(3)),
+            end: Number((segStartSec + w.end).toFixed(3)),
+          });
+        }
 
-      totalDurationSec = Math.max(3, cursor + 0.25);
+        cursorSample += chunkPcm.length + (isLast ? tailSamples : breathSamples);
+      }
+
+      totalDurationSec = Math.max(3, totalSamples / targetRate);
     }
 
     params.onProgress?.(28, "Зареждане на HD външни и вътрешни снимки...");
@@ -666,7 +701,7 @@ export async function renderCarVideoInBrowser(params: {
     canvas.width = W;
     canvas.height = H;
     const ctx = canvas.getContext("2d")!;
-    const phrases = groupWords(wordTimings, req.aspectRatio === "9:16" ? 4 : 6);
+    const phrases = groupWordsIntoSubtitlePhrases(wordTimings, req.aspectRatio === "9:16" ? 4 : 6);
 
     // Render Cover JPEG
     renderBrowserFrame({
@@ -689,25 +724,26 @@ export async function renderCarVideoInBrowser(params: {
       await audioCtx.resume().catch(() => {});
     }
 
-    // Mux 30fps Canvas stream + Real Bulgarian TTS Audio stream
+    // Prime canvas with t = 0 frame BEFORE capturing stream & starting MediaRecorder
+    renderBrowserFrame({
+      ctx,
+      W,
+      H,
+      t: 0,
+      shots,
+      phrases,
+      car,
+      branding: req.branding,
+      aspectRatio: req.aspectRatio,
+      framingMode: req.framingMode,
+    });
+
+    // Mux 30fps Canvas stream + single sample-locked Real Bulgarian TTS Audio stream
     const videoStream = canvas.captureStream(30);
     const dest = audioCtx.createMediaStreamDestination();
-
-    if (unifiedMasterBuffer) {
-      const src = audioCtx.createBufferSource();
-      src.buffer = unifiedMasterBuffer;
-      src.connect(dest);
-      src.start(audioCtx.currentTime + 0.05);
-    } else {
-      let offset = audioCtx.currentTime + 0.05;
-      for (const ab of segmentBuffers) {
-        const src = audioCtx.createBufferSource();
-        src.buffer = ab;
-        src.connect(dest);
-        src.start(offset);
-        offset += ab.duration + breathGap;
-      }
-    }
+    const src = audioCtx.createBufferSource();
+    src.buffer = unifiedMasterBuffer;
+    src.connect(dest);
 
     const combined = new MediaStream([
       ...videoStream.getVideoTracks(),
@@ -738,13 +774,36 @@ export async function renderCarVideoInBrowser(params: {
       };
     });
 
+    // Start MediaRecorder & schedule audio simultaneously against the WebAudio hardware sample clock
+    const audioStartCtxTime = audioCtx.currentTime + 0.025;
+    const startPerf = performance.now() + 25;
+    src.start(audioStartCtxTime);
     recorder.start(250);
-    // Monotonic hardware clock — never freezes even if browser iframe throttles WebAudio state
-    const startPerf = performance.now();
+
+    let lastCtxTime = audioCtx.currentTime;
+    let lastCtxAdvancePerf = performance.now();
+    let syncedAudioSec = Math.max(0, lastCtxTime - audioStartCtxTime);
+    let syncedPerfSec = (lastCtxAdvancePerf - startPerf) / 1000;
 
     await new Promise<void>((resolve) => {
       const timer = window.setInterval(() => {
-        const elapsedSec = Math.max(0, (performance.now() - startPerf) / 1000);
+        const nowPerf = performance.now();
+        const ctxNow = audioCtx.currentTime;
+        if (ctxNow > lastCtxTime + 0.0005) {
+          lastCtxTime = ctxNow;
+          lastCtxAdvancePerf = nowPerf;
+          syncedAudioSec = ctxNow - audioStartCtxTime;
+          syncedPerfSec = (nowPerf - startPerf) / 1000;
+        }
+
+        const perfElapsedSec = (nowPerf - startPerf) / 1000;
+        const elapsedSec = Math.max(
+          0,
+          nowPerf - lastCtxAdvancePerf < 150
+            ? ctxNow - audioStartCtxTime
+            : syncedAudioSec + (perfElapsedSec - syncedPerfSec),
+        );
+
         if (elapsedSec >= totalDurationSec) {
           window.clearInterval(timer);
           resolve();
@@ -766,7 +825,7 @@ export async function renderCarVideoInBrowser(params: {
           Math.min(98, 30 + Math.round((elapsedSec / totalDurationSec) * 68)),
           `Запис на 1080p видео + български глас (${Math.round((elapsedSec / totalDurationSec) * 100)}%)...`,
         );
-      }, 33);
+      }, 16);
     });
 
     recorder.stop();

@@ -15,6 +15,11 @@ import type {
   VideoFramingMode,
   WordTiming,
 } from "../shared/types.js";
+import {
+  groupWordsIntoSubtitlePhrases,
+  selectActiveSubtitlePhraseAndWord,
+  type SubtitlePhraseGroup,
+} from "../shared/acoustic-subtitle-aligner.js";
 import { fetchAndCachePhoto } from "./photo-classifier.js";
 import { assignSynchronizedPhotosToSegments, buildSocialCaptionForCar } from "./script-generator.js";
 import {
@@ -51,42 +56,6 @@ interface TimelineShot {
   endSec: number;
   motionPreset: number;
   segmentLabel: string;
-}
-
-interface SubtitlePhrase {
-  words: WordTiming[];
-  startSec: number;
-  endSec: number;
-}
-
-function groupWordsIntoPhrases(words: WordTiming[], maxWordsPerPhrase = 5): SubtitlePhrase[] {
-  const phrases: SubtitlePhrase[] = [];
-  let buf: WordTiming[] = [];
-
-  for (let i = 0; i < words.length; i++) {
-    const w = words[i];
-    buf.push(w);
-    const endsPunct = /[.!?…,;:]$/.test(w.word);
-    const nextSegDiff = i + 1 < words.length && words[i + 1].segmentId !== w.segmentId;
-    const charLen = buf.reduce((s, x) => s + x.word.length, 0);
-
-    if (buf.length >= maxWordsPerPhrase || charLen >= 30 || endsPunct || nextSegDiff) {
-      phrases.push({
-        words: buf,
-        startSec: buf[0].start,
-        endSec: buf[buf.length - 1].end,
-      });
-      buf = [];
-    }
-  }
-  if (buf.length > 0) {
-    phrases.push({
-      words: buf,
-      startSec: buf[0].start,
-      endSec: buf[buf.length - 1].end,
-    });
-  }
-  return phrases;
 }
 
 function drawRoundedRect(
@@ -253,7 +222,7 @@ function renderVideoFrame(params: {
   H: number;
   t: number;
   shots: TimelineShot[];
-  phrases: SubtitlePhrase[];
+  phrases: SubtitlePhraseGroup[];
   car: CarListing;
   branding: BrandingConfig;
   aspectRatio: VideoAspectRatio;
@@ -468,9 +437,18 @@ function renderVideoFrame(params: {
 
     // 4. Synchronized Karaoke Subtitles (y = 1385..1560 safe zone above TikTok bottom caption)
     if (branding.showSubtitles) {
-      const activePhrase = phrases.find((p) => t >= p.startSec - 0.08 && t <= p.endSec + 0.18);
-      if (activePhrase) {
-        drawSubtitlePhraseBox(ctx, activePhrase, t, W / 2, 1430, W - 120, 40, accent);
+      const sel = selectActiveSubtitlePhraseAndWord(phrases, t);
+      if (sel) {
+        drawSubtitlePhraseBox(
+          ctx,
+          sel.phrase,
+          sel.activeWordIndex,
+          W / 2,
+          1430,
+          W - 120,
+          40,
+          accent,
+        );
       }
     }
 
@@ -526,9 +504,18 @@ function renderVideoFrame(params: {
     }
 
     if (branding.showSubtitles) {
-      const activePhrase = phrases.find((p) => t >= p.startSec - 0.08 && t <= p.endSec + 0.18);
-      if (activePhrase) {
-        drawSubtitlePhraseBox(ctx, activePhrase, t, W / 2, H - 175, W - 360, 42, accent);
+      const sel = selectActiveSubtitlePhraseAndWord(phrases, t);
+      if (sel) {
+        drawSubtitlePhraseBox(
+          ctx,
+          sel.phrase,
+          sel.activeWordIndex,
+          W / 2,
+          H - 175,
+          W - 360,
+          42,
+          accent,
+        );
       }
     }
 
@@ -554,8 +541,8 @@ function renderVideoFrame(params: {
 
 function drawSubtitlePhraseBox(
   ctx: SKRSContext2D,
-  phrase: SubtitlePhrase,
-  t: number,
+  phrase: SubtitlePhraseGroup,
+  activeWordIndex: number,
   centerX: number,
   topY: number,
   maxWidth: number,
@@ -567,19 +554,20 @@ function drawSubtitlePhraseBox(
   ctx.textBaseline = "middle";
 
   // Arrange phrase words into 1 or 2 centered lines
-  const lines: WordTiming[][] = [];
-  let currentLine: WordTiming[] = [];
+  const indexedWords = phrase.words.map((w, idx) => ({ w, idx }));
+  const lines: Array<Array<{ w: WordTiming; idx: number }>> = [];
+  let currentLine: Array<{ w: WordTiming; idx: number }> = [];
   let currentWidth = 0;
   const spaceW = ctx.measureText(" ").width * 1.15;
 
-  for (const w of phrase.words) {
-    const ww = ctx.measureText(w.word).width;
+  for (const item of indexedWords) {
+    const ww = ctx.measureText(item.w.word).width;
     if (currentLine.length > 0 && currentWidth + spaceW + ww > maxWidth) {
       lines.push(currentLine);
-      currentLine = [w];
+      currentLine = [item];
       currentWidth = ww;
     } else {
-      currentLine.push(w);
+      currentLine.push(item);
       currentWidth += (currentLine.length > 1 ? spaceW : 0) + ww;
     }
   }
@@ -589,7 +577,10 @@ function drawSubtitlePhraseBox(
   const boxH = lines.length * lineHeight + 28;
   let widestLine = 0;
   for (const ln of lines) {
-    const lw = ln.reduce((s, w, idx) => s + ctx.measureText(w.word).width + (idx > 0 ? spaceW : 0), 0);
+    const lw = ln.reduce(
+      (s, it, idx) => s + ctx.measureText(it.w.word).width + (idx > 0 ? spaceW : 0),
+      0,
+    );
     if (lw > widestLine) widestLine = lw;
   }
   const boxW = Math.min(maxWidth + 48, widestLine + 52);
@@ -604,13 +595,16 @@ function drawSubtitlePhraseBox(
 
   // Render each word with active karaoke pill highlight
   lines.forEach((ln, lineIdx) => {
-    const lw = ln.reduce((s, w, idx) => s + ctx.measureText(w.word).width + (idx > 0 ? spaceW : 0), 0);
+    const lw = ln.reduce(
+      (s, it, idx) => s + ctx.measureText(it.w.word).width + (idx > 0 ? spaceW : 0),
+      0,
+    );
     let xCursor = centerX - lw / 2;
     const yMid = topY + 14 + lineIdx * lineHeight + lineHeight / 2;
 
-    for (const w of ln) {
-      const ww = ctx.measureText(w.word).width;
-      const isActive = t >= w.start - 0.04 && t <= w.end + 0.06;
+    for (const item of ln) {
+      const ww = ctx.measureText(item.w.word).width;
+      const isActive = item.idx === activeWordIndex;
 
       if (isActive) {
         drawRoundedRect(ctx, xCursor - 8, yMid - fontSize * 0.62, ww + 16, fontSize * 1.24, 10);
@@ -620,7 +614,7 @@ function drawSubtitlePhraseBox(
 
       ctx.textAlign = "left";
       ctx.fillStyle = "#ffffff";
-      ctx.fillText(w.word, xCursor, yMid);
+      ctx.fillText(item.w.word, xCursor, yMid);
       xCursor += ww + spaceW;
     }
   });
@@ -917,7 +911,10 @@ export async function renderCarCommercialVideo(
 
     // Step 4: Pipe 30fps RGBA frames into FFmpeg True H.264 High@L4.1 MP4 encoder
     const totalFrames = Math.max(30, Math.ceil(narration.totalDurationSec * FPS));
-    const phrases = groupWordsIntoPhrases(narration.wordTimings, req.aspectRatio === "9:16" ? 4 : 6);
+    const phrases = groupWordsIntoSubtitlePhrases(
+      narration.wordTimings,
+      req.aspectRatio === "9:16" ? 4 : 6,
+    );
 
     const canvas = createCanvas(W, H);
     const ctx = canvas.getContext("2d");
