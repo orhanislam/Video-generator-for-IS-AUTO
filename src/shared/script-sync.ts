@@ -366,17 +366,6 @@ export function detectVisualFeatureFromText(
       preferredTags: ["int_gear_climate", "int_screen_console", "int_cockpit", "int_detail"],
     };
   }
-  if (
-    /памет|\bmemory\b|озвуч|аудио|burmester|bose|harman|bowers|meridian|bang|infinity|амбиент|осветени\s+прагове/i.test(
-      low,
-    )
-  ) {
-    return {
-      featureKey: "door_audio_memory",
-      zone: "interior",
-      preferredTags: ["int_detail", "int_front_seats", "int_screen_console", "int_cockpit"],
-    };
-  }
   if (/задн[иа]\s+седалк|втори\s+ред|isofix|изофикс|задна.*щора/i.test(low)) {
     return {
       featureKey: "rear_seats",
@@ -385,7 +374,7 @@ export function detectVisualFeatureFromText(
     };
   }
   if (
-    /седалк|кожа|кожен|алкантар|велур|подгрев|отопляем|обдухван|вентилац|масаж|лумбал|рекаро|стелки|салон/i.test(
+    /седалк|кожа|кожен|алкантар|велур|подгрев|отопляем|обдухван|вентилац|масаж|лумбал|памет|\bmemory\b|рекаро|стелки|салон/i.test(
       low,
     )
   ) {
@@ -393,6 +382,17 @@ export function detectVisualFeatureFromText(
       featureKey: "front_seats",
       zone: "interior",
       preferredTags: ["int_front_seats", "int_rear_seats", "int_detail", "int_cockpit"],
+    };
+  }
+  if (
+    /озвуч|аудио|burmester|bose|harman|bowers|meridian|bang|infinity|амбиент|осветени\s+прагове/i.test(
+      low,
+    )
+  ) {
+    return {
+      featureKey: "door_audio_memory",
+      zone: "interior",
+      preferredTags: ["int_detail", "int_front_seats", "int_screen_console", "int_cockpit"],
     };
   }
   if (/багажник|багажно/i.test(low)) {
