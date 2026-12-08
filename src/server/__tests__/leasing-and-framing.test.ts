@@ -187,6 +187,111 @@ async function runTests() {
     `Expected final Gemini TTS chunk to include end address ("Бе шест"), got: ${geminiChunks[geminiChunks.length - 1]}`,
   );
   console.log("✔ Test 8 passed: Full-script Gemini TTS chunking preserves 100% of words through ending");
+
+  // 9. Granular spoken feature -> exact CLIP photo matching ("джанти" -> ext_wheel, "волан" -> int_cockpit, "камера" -> int_screen_console)
+  const cleCar = inventory.find((c) => c.id === "isauto_1030");
+  const cayenneCar = inventory.find((c) => c.id === "isauto_1046");
+  assert.ok(cleCar, "Expected isauto_1030 in inventory.json");
+  assert.ok(cayenneCar, "Expected isauto_1046 in inventory.json");
+
+  const cleWheelPhoto = cleCar.photos.find((p) => p.shotTag === "ext_wheel");
+  const cayenneWheelPhoto = cayenneCar.photos.find((p) => p.shotTag === "ext_wheel");
+  assert.ok(cleWheelPhoto, "Expected isauto_1030 to have ext_wheel photo");
+  assert.ok(cayenneWheelPhoto, "Expected isauto_1046 to have ext_wheel photo");
+  assert.ok(
+    cleWheelPhoto.localCachePath?.includes("117d34303c15335909b9"),
+    `Expected CLE wheel photo 117d34303c15335909b9.jpg, got ${cleWheelPhoto.localCachePath}`,
+  );
+
+  const featureSegs: ScriptSegment[] = [
+    {
+      id: "seg_ext_feat",
+      order: 0,
+      label: "Екстериор детайли",
+      zone: "exterior",
+      text: "Отвън впечатлява с 4Matic, алуминиеви джанти, LED фарове.",
+      assignedPhotoIds: [],
+      startSec: 0,
+      endSec: 6.4,
+    },
+    {
+      id: "seg_int_feat",
+      order: 1,
+      label: "Интериор детайли",
+      zone: "interior",
+      text: "Вътре има отопляем волан и камера 360.",
+      assignedPhotoIds: [],
+      startSec: 6.4,
+      endSec: 11.2,
+    },
+  ];
+
+  // Construct deterministic ~0.8s/word timing aligned cleanly to comma/sentence boundaries
+  const extTokens = featureSegs[0].text.split(/\s+/);
+  const intTokens = featureSegs[1].text.split(/\s+/);
+  const featureWords: WordTiming[] = [
+    ...extTokens.map((w, i) => ({
+      word: w,
+      start: Number((i * 0.78).toFixed(3)),
+      end: Number(((i + 1) * 0.78 - 0.04).toFixed(3)),
+      zone: "exterior" as const,
+      segmentId: "seg_ext_feat",
+    })),
+    ...intTokens.map((w, i) => ({
+      word: w,
+      start: Number((6.4 + i * 0.65).toFixed(3)),
+      end: Number((6.4 + (i + 1) * 0.65 - 0.04).toFixed(3)),
+      zone: "interior" as const,
+      segmentId: "seg_int_feat",
+    })),
+  ];
+
+  const cleTimeline = buildClauseSyncedShotTimeline(cleCar, featureSegs, featureWords);
+  const cleWheelSlot = cleTimeline.find((s) => /джант/i.test(s.spokenClause));
+  assert.ok(cleWheelSlot, "Expected dedicated spoken clause slot for 'алуминиеви джанти'");
+  assert.equal(
+    cleWheelSlot.shotTag,
+    "ext_wheel",
+    `Expected ext_wheel when speaking джанти, got ${cleWheelSlot.shotTag} (${cleWheelSlot.photoId})`,
+  );
+  assert.equal(
+    cleWheelSlot.photoId,
+    cleWheelPhoto.id,
+    "Expected CLE 'джанти' slot to pick the exact AMG wheel photo rather than ext_mirror",
+  );
+
+  // Split interior clause naturally at "и" / comma to verify both cockpit and screen lookup
+  const intSplitSegs: ScriptSegment[] = [
+    {
+      id: "seg_int_cockpit",
+      order: 0,
+      label: "Волан",
+      zone: "interior",
+      text: "Разполагате с отопляем волан, камера 360.",
+      assignedPhotoIds: [],
+      startSec: 0,
+      endSec: 4.8,
+    },
+  ];
+  const intSplitWords: WordTiming[] = intSplitSegs[0].text.split(/\s+/).map((w, i) => ({
+    word: w,
+    start: Number((i * 0.78).toFixed(3)),
+    end: Number(((i + 1) * 0.78 - 0.04).toFixed(3)),
+    zone: "interior" as const,
+    segmentId: "seg_int_cockpit",
+  }));
+
+  const cleIntTimeline = buildClauseSyncedShotTimeline(cleCar, intSplitSegs, intSplitWords);
+  const cleCockpitSlot = cleIntTimeline.find((s) => /волан/i.test(s.spokenClause));
+  assert.ok(cleCockpitSlot, "Expected 'волан' clause slot on CLE");
+  assert.equal(cleCockpitSlot.shotTag, "int_cockpit");
+
+  const cayenneTimeline = buildClauseSyncedShotTimeline(cayenneCar, intSplitSegs, intSplitWords);
+  const cayenneCameraSlot = cayenneTimeline.find((s) => /камера/i.test(s.spokenClause));
+  assert.ok(cayenneCameraSlot, "Expected 'камера' clause slot on Cayenne");
+  assert.equal(cayenneCameraSlot.shotTag, "int_screen_console");
+
+  console.log("✔ Test 9 passed: Granular spoken feature -> photo matching ('джанти' -> ext_wheel, 'волан' -> int_cockpit, 'камера' -> int_screen_console) verified");
 }
 
 runTests().catch((err) => {

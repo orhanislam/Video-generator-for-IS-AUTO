@@ -3,7 +3,16 @@ import path from "path";
 import crypto from "crypto";
 import sharp from "sharp";
 import type { ClassifiedPhoto, OutdoorEnvironment, PhotoShotTag, PhotoZone } from "../shared/types.js";
+import {
+  CLIP_EXT_FEATURE_DEFS,
+  CLIP_INT_FEATURE_DEFS,
+  DETAIL_CLOSEUP_SHOT_TAGS,
+  PHOTO_SHOT_LABELS_BG,
+  SHOT_TAG_SORT_ORDER,
+} from "../shared/photo-shot-tags.js";
 import { PHOTO_CACHE_DIR, ensureDataDirs } from "./storage.js";
+
+export { PHOTO_SHOT_LABELS_BG };
 
 export interface RawPhotoAnalysisMetrics {
   width: number;
@@ -21,18 +30,6 @@ export interface RawPhotoAnalysisMetrics {
   allDarkPct: number;
   plateWhitePx: number;
 }
-
-export const PHOTO_SHOT_LABELS_BG: Record<PhotoShotTag, string> = {
-  ext_front_hero: "Екстериор • Отпред",
-  ext_side_profile: "Екстериор • Профил",
-  ext_rear: "Екстериор • Отзад",
-  ext_detail: "Екстериор • Детайл",
-  int_cockpit: "Интериор • Волан и табло",
-  int_screen_console: "Интериор • Мултимедия",
-  int_front_seats: "Интериор • Предни седалки",
-  int_rear_seats: "Интериор • Задни седалки",
-  int_detail: "Интериор • Детайл",
-};
 
 const CLIP_BINARY_EXT = "a photo of a car seen from the outside";
 const CLIP_BINARY_INT = "a photo taken inside a car cabin interior";
@@ -398,18 +395,6 @@ const PROMPT_DEF_BY_LABEL = new Map<string, ClipShotPromptDef>(
   CLIP_SHOT_PROMPT_DEFS.map((d) => [d.label, d]),
 );
 
-const SHOT_TAG_SORT_ORDER: Record<PhotoShotTag, number> = {
-  ext_front_hero: 0,
-  ext_side_profile: 1,
-  ext_rear: 2,
-  ext_detail: 3,
-  int_cockpit: 10,
-  int_screen_console: 11,
-  int_front_seats: 12,
-  int_rear_seats: 13,
-  int_detail: 14,
-};
-
 async function analyzePreparedEntries(
   rawEntries: Array<{
     id?: string;
@@ -449,6 +434,7 @@ async function analyzePreparedEntries(
     let confidence = 0.85;
     let reason = "";
     let shotTag: PhotoShotTag = zone === "exterior" ? "ext_front_hero" : "int_cockpit";
+    let featureScores: Partial<Record<PhotoShotTag, number>> = {};
     let isFullExterior = zone === "exterior";
     let clipOutdoorProb: number | undefined;
 
@@ -483,6 +469,21 @@ async function analyzePreparedEntries(
           ? 0.99
           : Number(Math.max(ensembleExtScore, ensembleIntScore).toFixed(2));
 
+        // Stage 2: Fine-grained 16-tag automotive feature identification within the verified zone
+        const featureDefs = zone === "exterior" ? CLIP_EXT_FEATURE_DEFS : CLIP_INT_FEATURE_DEFS;
+        const featurePreds: Array<{ label: string; score: number }> = await clip(
+          entry.localPath,
+          featureDefs.map((d) => d.label),
+        );
+        const featByLabel = new Map(featureDefs.map((d) => [d.label, d]));
+        for (const fp of featurePreds) {
+          const def = featByLabel.get(fp.label);
+          if (!def) continue;
+          const prev = featureScores[def.shotTag] ?? 0;
+          featureScores[def.shotTag] = Math.max(prev, Number(fp.score.toFixed(3)));
+        }
+
+        const bestFeatDef = featurePreds[0] ? featByLabel.get(featurePreds[0].label) : undefined;
         const matchingZonePred = finePreds.find((p) => {
           const def = PROMPT_DEF_BY_LABEL.get(p.label);
           return def?.zone === zone;
@@ -490,21 +491,28 @@ async function analyzePreparedEntries(
         const bestDef = matchingZonePred ? PROMPT_DEF_BY_LABEL.get(matchingZonePred.label) : undefined;
 
         shotTag =
+          bestFeatDef?.shotTag ||
           bestDef?.shotTag ||
           (zone === "exterior" ? (extDetailScore > extFullScore ? "ext_detail" : "ext_front_hero") : "int_cockpit");
 
         // Keep listing cover image #0 as front hero if CLIP saw exterior full body
-        if (zone === "exterior" && entry.index === 0 && shotTag === "ext_detail" && extFullScore >= 0.28) {
+        if (
+          zone === "exterior" &&
+          entry.index === 0 &&
+          DETAIL_CLOSEUP_SHOT_TAGS.has(shotTag) &&
+          extFullScore >= 0.28
+        ) {
           shotTag = "ext_front_hero";
         }
 
         isFullExterior =
           zone === "exterior" &&
-          shotTag !== "ext_detail" &&
-          binaryExtScore >= 0.65 &&
-          extDetailScore < 0.55;
+          !DETAIL_CLOSEUP_SHOT_TAGS.has(shotTag) &&
+          binaryExtScore >= 0.62 &&
+          extDetailScore < 0.58;
 
         reason =
+          bestFeatDef?.reasonBg ||
           bestDef?.reasonBg ||
           (zone === "exterior" ? "CLIP Vision: Екстериор" : "CLIP Vision: Интериор");
 
@@ -559,6 +567,7 @@ async function analyzePreparedEntries(
         zoneReason: reason,
         shotTag,
         shotLabelBg: PHOTO_SHOT_LABELS_BG[shotTag],
+        ...(Object.keys(featureScores).length > 0 ? { featureScores } : {}),
         environment: envInfo.environment,
         outdoorScore: envInfo.outdoorScore,
         environmentReason: envInfo.reason,

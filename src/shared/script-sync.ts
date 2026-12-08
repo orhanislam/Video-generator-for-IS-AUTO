@@ -7,6 +7,7 @@ import type {
   WordTiming,
 } from "./types.js";
 import { calculateCarLeasingQuote } from "./leasing-calculator.js";
+import { DETAIL_CLOSEUP_SHOT_TAGS } from "./photo-shot-tags.js";
 
 export type ScriptStylePreset = "dynamic_reel" | "luxury_review" | "leasing_offer";
 
@@ -251,48 +252,191 @@ export interface SyncedTimelineSlot {
   spokenClause: string;
 }
 
-function resolvePreferredShotTagsForClause(clauseText: string, zone: PhotoZone, isFirstSlot: boolean): PhotoShotTag[] {
-  const low = clauseText.toLowerCase();
-  if (zone === "interior") {
-    if (/волан|мултиволан|табло|арматур|километраж|уреди|педали/i.test(low)) {
-      return ["int_cockpit", "int_screen_console", "int_front_seats", "int_rear_seats", "int_detail"];
-    }
-    if (/навигац|екран|дисплей|мултимеди|камера|аудио|озвуч|климат|carplay|android|bluetooth|navi/i.test(low)) {
-      return ["int_screen_console", "int_cockpit", "int_front_seats", "int_rear_seats", "int_detail"];
-    }
-    if (/задн[иа]\s+седалк|втори\s+ред|пътниц|багаж|isofix|изофикс/i.test(low)) {
-      return ["int_rear_seats", "int_front_seats", "int_cockpit", "int_detail"];
-    }
-    if (/седалк|кожа|алкантар|подгрев|обдухван|вентилац|масаж|памет|салон|рекаро/i.test(low)) {
-      return ["int_front_seats", "int_cockpit", "int_rear_seats", "int_screen_console", "int_detail"];
-    }
-    return ["int_cockpit", "int_front_seats", "int_screen_console", "int_rear_seats", "int_detail"];
+export interface DetectedVisualFeature {
+  featureKey: string | null;
+  zone: PhotoZone;
+  preferredTags: PhotoShotTag[];
+}
+
+export function detectVisualFeatureFromText(
+  text: string,
+  fallbackZone: PhotoZone = "exterior",
+): DetectedVisualFeature {
+  const low = String(text || "").toLowerCase();
+
+  // Exterior specific visual features
+  if (/джант|гуми|runflat|цола|спирачн|керамик/i.test(low)) {
+    return {
+      featureKey: "wheels",
+      zone: "exterior",
+      preferredTags: ["ext_wheel", "ext_side_profile", "ext_front_hero", "ext_detail"],
+    };
+  }
+  if (
+    /фаров|\bled\b|лед\s+(?:фар|светл)|matrix|матричн|ксенон|xenon|биксенон|лазерн|дневни\s+светлини|цифрово\s+осветление|решетка/i.test(
+      low,
+    )
+  ) {
+    return {
+      featureKey: "headlights",
+      zone: "exterior",
+      preferredTags: ["ext_headlight", "ext_front_hero", "ext_side_profile", "ext_detail"],
+    };
+  }
+  if (
+    !/обратно\s+виждане|вътрешно/i.test(low) &&
+    /(?:външн[ио]|сгъваеми|асферично)[^.!?,;]*огледал|външни\s+огледала|мъртва\s+зона|blind\s*spot|side\s*ass/i.test(
+      low,
+    )
+  ) {
+    return {
+      featureKey: "mirrors",
+      zone: "exterior",
+      preferredTags: ["ext_mirror", "ext_front_hero", "ext_side_profile", "ext_detail"],
+    };
+  }
+  if (/панорам|шибедах|стъклен\s+покрив/i.test(low)) {
+    return {
+      featureKey: "roof",
+      zone: "exterior",
+      preferredTags: ["ext_roof", "ext_side_profile", "ext_front_hero", "int_detail"],
+    };
+  }
+  if (/под\s+капака|двигател|конски\s+сили|турбо|кубика/i.test(low)) {
+    return {
+      featureKey: "engine",
+      zone: "exterior",
+      preferredTags: ["ext_engine", "ext_front_hero", "ext_side_profile", "ext_rear"],
+    };
+  }
+  if (
+    /отзад|стопов|спойлер|теглич|ремарке|ауспух|дифузьор|тониран|задно\s+стъкло|сензори\s+за\s+паркиран|парктроник|\bpdc\b/i.test(
+      low,
+    )
+  ) {
+    return {
+      featureKey: "rear_ext",
+      zone: "exterior",
+      preferredTags: ["ext_rear", "ext_side_profile", "ext_front_hero", "ext_detail"],
+    };
+  }
+  if (
+    /профил|силует|линии|окачван|suspension|airmatic|pasm|4x4|4matic|xdrive|quattro|4motion|shadow\s+line|нощен\s+пакет|m\s+пакет|mpack/i.test(
+      low,
+    )
+  ) {
+    return {
+      featureKey: "side_profile",
+      zone: "exterior",
+      preferredTags: ["ext_side_profile", "ext_front_hero", "ext_rear", "ext_wheel"],
+    };
   }
 
-  if (isFirstSlot) {
-    return ["ext_front_hero", "ext_side_profile", "ext_rear", "ext_detail"];
+  // Interior specific visual features
+  if (
+    /волан|мултиволан|табло|арматур|километраж|уреди|бордови|тахометър|virtual|head[\-\s]?up|хед[\-\s]?ъп|педали|дистроник/i.test(
+      low,
+    )
+  ) {
+    return {
+      featureKey: "cockpit",
+      zone: "interior",
+      preferredTags: ["int_cockpit", "int_screen_console", "int_gear_climate", "int_front_seats"],
+    };
   }
-  if (/джант|гуми|фар|лед|ксенон|решетка|спирач|огледал/i.test(low)) {
-    return ["ext_detail", "ext_front_hero", "ext_side_profile", "ext_rear"];
+  if (
+    /навигац|\bnavi\b|мултимеди|екран|дисплей|камера|surround\s+view|360|carplay|android|app[\-\s]?connect|bluetooth|радио|\bdab\b/i.test(
+      low,
+    )
+  ) {
+    return {
+      featureKey: "screen_media",
+      zone: "interior",
+      preferredTags: ["int_screen_console", "int_cockpit", "int_gear_climate", "int_detail"],
+    };
   }
-  if (/отзад|стопов|багажник|теглич|тониран|задно\s+стъкло/i.test(low)) {
-    return ["ext_rear", "ext_side_profile", "ext_front_hero", "ext_detail"];
+  if (
+    /скоростна\s+кутия|скоростен\s+лост|автоматична\s+кутия|\bdsg\b|tiptronic|климатроник|климатик|зонов|йонизатор|старт[\s\/\-]*стоп|безключов|keyless/i.test(
+      low,
+    )
+  ) {
+    return {
+      featureKey: "gear_climate",
+      zone: "interior",
+      preferredTags: ["int_gear_climate", "int_screen_console", "int_cockpit", "int_detail"],
+    };
   }
-  if (/профил|силует|линии|купе|дължина|цвят|боя|панорам/i.test(low)) {
-    return ["ext_side_profile", "ext_front_hero", "ext_rear", "ext_detail"];
+  if (
+    /памет|\bmemory\b|озвуч|аудио|burmester|bose|harman|bowers|meridian|bang|infinity|амбиент|осветени\s+прагове/i.test(
+      low,
+    )
+  ) {
+    return {
+      featureKey: "door_audio_memory",
+      zone: "interior",
+      preferredTags: ["int_detail", "int_front_seats", "int_screen_console", "int_cockpit"],
+    };
   }
-  return ["ext_front_hero", "ext_side_profile", "ext_rear", "ext_detail"];
+  if (/задн[иа]\s+седалк|втори\s+ред|isofix|изофикс|задна.*щора/i.test(low)) {
+    return {
+      featureKey: "rear_seats",
+      zone: "interior",
+      preferredTags: ["int_rear_seats", "int_front_seats", "int_detail", "int_cockpit"],
+    };
+  }
+  if (
+    /седалк|кожа|кожен|алкантар|велур|подгрев|отопляем|обдухван|вентилац|масаж|лумбал|рекаро|стелки|салон/i.test(
+      low,
+    )
+  ) {
+    return {
+      featureKey: "front_seats",
+      zone: "interior",
+      preferredTags: ["int_front_seats", "int_rear_seats", "int_detail", "int_cockpit"],
+    };
+  }
+  if (/багажник|багажно/i.test(low)) {
+    return {
+      featureKey: "trunk",
+      zone: "interior",
+      preferredTags: ["int_trunk", "ext_rear", "int_detail", "int_rear_seats"],
+    };
+  }
+
+  const inferredZone = detectZoneFromBulgarianText(low, fallbackZone);
+  return {
+    featureKey: null,
+    zone: inferredZone,
+    preferredTags:
+      inferredZone === "interior"
+        ? ["int_cockpit", "int_front_seats", "int_screen_console", "int_rear_seats"]
+        : ["ext_front_hero", "ext_side_profile", "ext_rear"],
+  };
+}
+
+function resolvePreferredShotTagsForClause(
+  clauseText: string,
+  zone: PhotoZone,
+  isFirstSlot: boolean,
+): PhotoShotTag[] {
+  const feat = detectVisualFeatureFromText(clauseText, zone);
+  if (isFirstSlot && feat.zone === "exterior" && !feat.featureKey) {
+    return ["ext_front_hero", "ext_side_profile", "ext_rear"];
+  }
+  return feat.preferredTags;
 }
 
 function pickBestPhotoForClause(params: {
   zone: PhotoZone;
   preferredTags: PhotoShotTag[];
+  hasSpecificFeature: boolean;
   preferredIds: string[];
   pool: ClassifiedPhoto[];
   fallbackPool: ClassifiedPhoto[];
   recentlyUsedIds: string[];
 }): ClassifiedPhoto | undefined {
-  const { preferredTags, preferredIds, pool, fallbackPool, recentlyUsedIds } = params;
+  const { preferredTags, hasSpecificFeature, preferredIds, pool, fallbackPool, recentlyUsedIds } =
+    params;
   const searchPool = pool.length > 0 ? pool : fallbackPool;
   if (searchPool.length === 0) return undefined;
 
@@ -307,24 +451,41 @@ function pickBestPhotoForClause(params: {
     const p = searchPool[i];
     let score = 0;
 
-    // 1. Sub-shot semantic tag match
-    if (p.shotTag) {
-      const tagIdx = preferredTags.indexOf(p.shotTag);
-      if (tagIdx === 0) score += 50;
-      else if (tagIdx === 1) score += 32;
-      else if (tagIdx === 2) score += 16;
-      else if (tagIdx >= 3) score += 6;
+    if (hasSpecificFeature) {
+      // Strong deterministic lock onto the matching spoken feature's exact photo
+      const primaryTag = preferredTags[0];
+      const secondaryTag = preferredTags[1];
+      if (p.shotTag === primaryTag) score += 145;
+      else if (secondaryTag && p.shotTag === secondaryTag) score += 48;
+      else if (preferredTags[2] && p.shotTag === preferredTags[2]) score += 20;
+
+      score += (p.featureScores?.[primaryTag] ?? 0) * 95;
+      if (secondaryTag) {
+        score += (p.featureScores?.[secondaryTag] ?? 0) * 28;
+      }
+
+      if (preferredSet.has(p.id)) score += 10;
+
+      if (p.id === lastId && searchPool.length > 1) score -= 180;
+      else if (recentSet.has(p.id)) score -= 24;
+      else if (!recentlyUsedIds.includes(p.id)) score += 15;
+    } else {
+      // Generic intro / transition / pricing clause: prefer whole-car / whole-cabin shots over close-ups
+      if (p.shotTag) {
+        const tagIdx = preferredTags.indexOf(p.shotTag);
+        if (tagIdx === 0) score += 48;
+        else if (tagIdx === 1) score += 34;
+        else if (tagIdx === 2) score += 22;
+        if (DETAIL_CLOSEUP_SHOT_TAGS.has(p.shotTag)) score -= 70;
+      }
+
+      if (preferredSet.has(p.id)) score += 14;
+
+      if (p.id === lastId && searchPool.length > 1) score -= 90;
+      else if (recentSet.has(p.id)) score -= 35;
+      else if (!recentlyUsedIds.includes(p.id)) score += 18;
     }
 
-    // 2. Assigned segment priority
-    if (preferredSet.has(p.id)) score += 14;
-
-    // 3. Avoid immediate repeats & favor unseen photos
-    if (p.id === lastId) score -= 90;
-    else if (recentSet.has(p.id)) score -= 35;
-    else if (!recentlyUsedIds.includes(p.id)) score += 18;
-
-    // 4. Confidence & natural order tie-breaker
     score += (p.zoneConfidence || 0.8) * 6 - i * 0.15;
 
     if (score > bestScore) {
@@ -338,9 +499,9 @@ function pickBestPhotoForClause(params: {
 
 /**
  * Builds a clause-level & feature-matched Exterior <-> Interior visual timeline locked to exact TTS word timings:
- * - Exterior speech clauses ONLY show Exterior photos (preferring hero front, side profile, rear, or wheels/details).
- * - Interior speech clauses ONLY show Interior photos (preferring steering wheel/dashboard, screen/camera, front seats, or rear seats).
- * - Even if a single segment mixes exterior & interior sentences, visuals switch on the exact spoken clause timestamp.
+ * - Splits at comma and sentence boundaries so speaking a specific feature ("алуминиеви джанти", "волан", "камера", etc.)
+ *   immediately triggers its matching CLIP photo shot.
+ * - Generic intro/leasing/CTA clauses stay on wide/full views so close-ups are saved for when their feature is spoken.
  */
 export function buildClauseSyncedShotTimeline(
   car: Pick<CarListing, "photos">,
@@ -363,72 +524,149 @@ export function buildClauseSyncedShotTimeline(
     const sEnd = Math.max(sStart + 0.4, seg.endSec ?? sStart + 4);
     const segWords = wordTimings.filter((w) => w.segmentId === seg.id);
 
-    // Split segment into natural spoken clauses using punctuation + minimum visual hold duration
     interface RawClause {
       startSec: number;
       endSec: number;
+      words: WordTiming[];
       text: string;
       zone: PhotoZone;
+      feat: DetectedVisualFeature;
     }
 
-    const rawClauses: RawClause[] = [];
-    if (segWords.length >= 3) {
+    const atomicChunks: RawClause[] = [];
+    if (segWords.length >= 2) {
       let curWords: WordTiming[] = [];
       for (let wi = 0; wi < segWords.length; wi++) {
         const w = segWords[wi];
         curWords.push(w);
-        const curDur = curWords[curWords.length - 1].end - curWords[0].start;
-        const endsSentence = /[.!?…—–]$/.test(w.word.trim());
-        const endsPause = /[,;:]$/.test(w.word.trim()) && curWords.length >= 4 && curDur >= 1.85;
+        const endsPhrase = /[.!?…—–,;:]$/.test(w.word.trim());
         const isLastWord = wi === segWords.length - 1;
 
-        if (isLastWord || (endsSentence && curDur >= 1.35) || endsPause) {
+        if (isLastWord || endsPhrase) {
           const text = curWords.map((cw) => cw.word).join(" ");
-          const cStart = rawClauses.length === 0 ? sStart : rawClauses[rawClauses.length - 1].endSec;
+          const cStart =
+            atomicChunks.length === 0 ? sStart : atomicChunks[atomicChunks.length - 1].endSec;
           const cEnd = isLastWord
             ? sEnd
             : Math.min(sEnd, (w.end + (segWords[wi + 1]?.start ?? w.end)) * 0.5);
-          const clauseZone = detectZoneFromBulgarianText(text, seg.zone);
+          const feat = detectVisualFeatureFromText(text, seg.zone);
 
-          // Merge ultra-short trailing clause into previous if same zone
-          const prev = rawClauses[rawClauses.length - 1];
-          if (
-            rawClauses.length > 0 &&
-            cEnd - cStart < 1.35 &&
-            prev.zone === clauseZone
-          ) {
-            prev.endSec = cEnd;
-            prev.text = `${prev.text} ${text}`;
-          } else {
-            rawClauses.push({
-              startSec: cStart,
-              endSec: Math.max(cStart + 0.25, cEnd),
-              text,
-              zone: clauseZone,
-            });
-          }
+          atomicChunks.push({
+            startSec: cStart,
+            endSec: Math.max(cStart + 0.2, cEnd),
+            words: [...curWords],
+            text,
+            zone: feat.zone,
+            feat,
+          });
           curWords = [];
         }
       }
     }
 
-    if (rawClauses.length === 0) {
-      rawClauses.push({
+    // Smart merge: coalesce short un-featured intro phrases forward & keep distinct features separate
+    const mergedClauses: RawClause[] = [];
+    for (let i = 0; i < atomicChunks.length; i++) {
+      const chunk = atomicChunks[i];
+      const dur = chunk.endSec - chunk.startSec;
+
+      if (
+        chunk.feat.featureKey === null &&
+        dur < 1.35 &&
+        i + 1 < atomicChunks.length &&
+        (slots.length > 0 || mergedClauses.length > 0)
+      ) {
+        const next = atomicChunks[i + 1];
+        const combinedText = `${chunk.text} ${next.text}`;
+        const combinedFeat = detectVisualFeatureFromText(combinedText, next.zone);
+        atomicChunks[i + 1] = {
+          startSec: chunk.startSec,
+          endSec: next.endSec,
+          words: [...chunk.words, ...next.words],
+          text: combinedText,
+          zone: combinedFeat.zone,
+          feat: next.feat.featureKey ? next.feat : combinedFeat,
+        };
+        continue;
+      }
+
+      const prev = mergedClauses[mergedClauses.length - 1];
+      const sameFeatureCanMerge =
+        prev !== undefined &&
+        prev.feat.featureKey !== null &&
+        chunk.feat.featureKey === prev.feat.featureKey &&
+        chunk.endSec - prev.startSec <= 4.2;
+
+      const shortNeutralTrailing =
+        prev !== undefined &&
+        chunk.feat.featureKey === null &&
+        dur < 1.15 &&
+        prev.zone === chunk.zone;
+
+      const tinyDistinctFeature =
+        prev !== undefined &&
+        chunk.feat.featureKey !== null &&
+        chunk.feat.featureKey !== prev.feat.featureKey &&
+        dur < 0.72 &&
+        prev.zone === chunk.zone;
+
+      if (sameFeatureCanMerge || shortNeutralTrailing || tinyDistinctFeature) {
+        prev.endSec = chunk.endSec;
+        prev.words = [...prev.words, ...chunk.words];
+        prev.text = `${prev.text} ${chunk.text}`;
+        if (prev.feat.featureKey === null && chunk.feat.featureKey !== null) {
+          prev.feat = chunk.feat;
+          prev.zone = chunk.zone;
+        }
+      } else {
+        mergedClauses.push(chunk);
+      }
+    }
+
+    if (mergedClauses.length === 0) {
+      const feat = detectVisualFeatureFromText(seg.text, seg.zone);
+      mergedClauses.push({
         startSec: sStart,
         endSec: sEnd,
+        words: segWords,
         text: seg.text,
         zone: seg.zone,
+        feat,
       });
     }
 
-    // Split long clauses (> 4.5s) into 2 rhythmic shots of the same semantic zone
+    // Split long clauses (>= 4.6s) along exact word midpoints so every half gets its own feature check
     const balancedClauses: RawClause[] = [];
-    for (const c of rawClauses) {
+    for (const c of mergedClauses) {
       const dur = c.endSec - c.startSec;
-      if (dur >= 4.6) {
-        const mid = (c.startSec + c.endSec) * 0.5;
-        balancedClauses.push({ ...c, endSec: mid });
-        balancedClauses.push({ ...c, startSec: mid });
+      if (dur >= 4.6 && c.words.length >= 6) {
+        const midIdx = Math.floor(c.words.length / 2);
+        const w1 = c.words.slice(0, midIdx);
+        const w2 = c.words.slice(midIdx);
+        const midSec = Math.min(
+          c.endSec - 0.3,
+          Math.max(c.startSec + 0.3, (w1[w1.length - 1].end + w2[0].start) * 0.5),
+        );
+        const text1 = w1.map((w) => w.word).join(" ");
+        const text2 = w2.map((w) => w.word).join(" ");
+        const feat1 = detectVisualFeatureFromText(text1, c.zone);
+        const feat2 = detectVisualFeatureFromText(text2, c.zone);
+        balancedClauses.push({
+          startSec: c.startSec,
+          endSec: midSec,
+          words: w1,
+          text: text1,
+          zone: feat1.zone,
+          feat: feat1,
+        });
+        balancedClauses.push({
+          startSec: midSec,
+          endSec: c.endSec,
+          words: w2,
+          text: text2,
+          zone: feat2.zone,
+          feat: feat2,
+        });
       } else {
         balancedClauses.push(c);
       }
@@ -452,6 +690,7 @@ export function buildClauseSyncedShotTimeline(
       const chosen = pickBestPhotoForClause({
         zone: clause.zone,
         preferredTags,
+        hasSpecificFeature: clause.feat.featureKey !== null,
         preferredIds: clause.zone === seg.zone ? assignedForZone : [],
         pool: zonePool,
         fallbackPool,
@@ -462,7 +701,8 @@ export function buildClauseSyncedShotTimeline(
       usedIds.push(chosen.id);
 
       const slotStart = slots.length > 0 ? slots[slots.length - 1].endSec : sStart;
-      const slotEnd = cIdx === balancedClauses.length - 1 ? sEnd : Math.max(slotStart + 0.3, clause.endSec);
+      const slotEnd =
+        cIdx === balancedClauses.length - 1 ? sEnd : Math.max(slotStart + 0.3, clause.endSec);
 
       slots.push({
         photoId: chosen.id,
@@ -492,6 +732,15 @@ const ENGLISH_TO_BG_EXTRA_MAP: Array<[RegExp, string]> = [
   [/^automatic\s+air\s+conditioning$/i, "автоматичен климатроник"],
   [/^ambient\s+interior\s+light$/i, "амбиентно осветление"],
   [/^sun-blind,?\s*rear$/i, "задна слънцезащитна щора"],
+  [/^memory$/i, "памет на седалките"],
+  [/^side\s*ass\.?$/i, "асистент за мъртва зона"],
+  [/^side\s*assist$/i, "асистент за мъртва зона"],
+  [/^virtual$/i, "дигитално табло"],
+  [/^navi$/i, "навигационна система"],
+  [/^m\s*pack$/i, "оригинален M пакет"],
+  [/^mpack$/i, "оригинален M пакет"],
+  [/^m\s+leather\s+steering\s+wheel$/i, "спортен кожен M волан"],
+  [/^surround\s+view$/i, "360-градусови камери"],
 ];
 
 const MUNDANE_EXTRA_FILTER_RX =
@@ -501,7 +750,7 @@ function getExtraConceptKey(cleanText: string): string {
   const low = cleanText.toLowerCase();
   if (/^pdc$|сензори\s+за\s+паркиран/i.test(low)) return "pdc_sensors";
   if (/навигац|^navi$/i.test(low)) return "navigation";
-  if (/камера|surround\s+view/i.test(low)) return "camera";
+  if (/камера|surround\s+view|360/i.test(low)) return "camera";
   if (/амбиент/i.test(low)) return "ambient_light";
   if (/мултиволан|контроли\s+на\s+волана/i.test(low)) return "mf_steering";
   return low;
@@ -522,20 +771,39 @@ function cleanShortExtra(extra: string): string {
   return clean;
 }
 
-function selectSpokenHighlights(items: string[], maxLen: number, maxCount: number): string[] {
-  const out: string[] = [];
+function selectSpokenHighlights(
+  items: string[],
+  maxLen: number,
+  maxCount: number,
+  preferredShotTags?: Set<PhotoShotTag>,
+  zone: PhotoZone = "exterior",
+): string[] {
+  const candidates: Array<{ clean: string; hasPhotoMatch: boolean; order: number }> = [];
   const seenConcepts = new Set<string>();
-  for (const raw of items) {
-    const clean = cleanShortExtra(raw);
+  for (let i = 0; i < items.length; i++) {
+    const clean = cleanShortExtra(items[i]);
     if (clean.length < 3 || clean.length > maxLen) continue;
     if (MUNDANE_EXTRA_FILTER_RX.test(clean)) continue;
     const concept = getExtraConceptKey(clean);
     if (seenConcepts.has(concept)) continue;
     seenConcepts.add(concept);
-    out.push(clean);
-    if (out.length >= maxCount) break;
+
+    let hasPhotoMatch = false;
+    if (preferredShotTags && preferredShotTags.size > 0) {
+      const feat = detectVisualFeatureFromText(clean, zone);
+      hasPhotoMatch =
+        feat.featureKey !== null &&
+        preferredShotTags.has(feat.preferredTags[0]);
+    }
+    candidates.push({ clean, hasPhotoMatch, order: candidates.length });
   }
-  return out;
+
+  candidates.sort((a, b) => {
+    if (a.hasPhotoMatch !== b.hasPhotoMatch) return a.hasPhotoMatch ? -1 : 1;
+    return a.order - b.order;
+  });
+
+  return candidates.slice(0, maxCount).map((c) => c.clean);
 }
 
 function extractDescriptionHighlights(description: string): string[] {
@@ -554,6 +822,7 @@ function extractDescriptionHighlights(description: string): string[] {
 /**
  * Deterministic instant Bulgarian automotive script builder usable both client-side (0ms) and server-side.
  * - Strictly isolates Exterior vs Interior features per segment.
+ * - Prioritizes spoken features that actually have matching CLIP photos (e.g. "алуминиеви джанти").
  * - Announces exact IS AUTO Calculator 20% down payment (with proper VAT handling) & 60m monthly installment.
  */
 export function buildDeterministicBulgarianScript(
@@ -583,8 +852,32 @@ export function buildDeterministicBulgarianScript(
     ...(car.interiorExtras || []),
   ]);
 
-  const extHighlights = selectSpokenHighlights(cleanCat.exteriorExtras, 42, 4);
-  const intHighlights = selectSpokenHighlights(cleanCat.interiorExtras, 46, 5);
+  const availableTags = new Set<PhotoShotTag>(
+    (car.photos || [])
+      .filter((p) => !p.excluded && p.shotTag)
+      .map((p) => p.shotTag as PhotoShotTag),
+  );
+
+  let extHighlights = selectSpokenHighlights(
+    cleanCat.exteriorExtras,
+    42,
+    4,
+    availableTags,
+    "exterior",
+  );
+  if (
+    availableTags.has("ext_wheel") &&
+    !extHighlights.some((h) => /джант|гуми/i.test(h))
+  ) {
+    extHighlights = ["алуминиеви джанти", ...extHighlights].slice(0, 4);
+  }
+  const intHighlights = selectSpokenHighlights(
+    cleanCat.interiorExtras,
+    46,
+    5,
+    availableTags,
+    "interior",
+  );
 
   const descHighlights = extractDescriptionHighlights(car.description);
 

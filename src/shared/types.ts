@@ -4,11 +4,18 @@ export type PhotoShotTag =
   | "ext_front_hero"
   | "ext_side_profile"
   | "ext_rear"
+  | "ext_wheel"
+  | "ext_headlight"
+  | "ext_mirror"
+  | "ext_roof"
+  | "ext_engine"
   | "ext_detail"
   | "int_cockpit"
   | "int_screen_console"
+  | "int_gear_climate"
   | "int_front_seats"
   | "int_rear_seats"
+  | "int_trunk"
   | "int_detail";
 
 export type OutdoorEnvironment = "outdoor_daylight" | "indoor_showroom" | "unknown";
@@ -23,6 +30,7 @@ export interface ClassifiedPhoto {
   zoneReason: string;
   shotTag?: PhotoShotTag;
   shotLabelBg?: string;
+  featureScores?: Partial<Record<PhotoShotTag, number>>;
   environment: OutdoorEnvironment;
   outdoorScore: number; // 0..1 (higher = outdoor daylight)
   environmentReason: string;
