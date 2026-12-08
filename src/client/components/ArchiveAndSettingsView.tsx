@@ -231,13 +231,13 @@ export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             <div className="form-group">
               <label className="form-label">
-                Google Gemini Studio API ключ (за Gemini TTS & AI сценарий — по избор){" "}
+                Google Gemini Studio API ключ — Глас №1 от IslamicReels (Charon + Shure SM7B){" "}
                 {settings.hasGeminiApiKey ? "✓ Запазен" : ""}
               </label>
               <input
                 type="password"
                 className="form-input"
-                placeholder="AIzaSy... (без ключ работи вграденият безплатен Google TTS)"
+                placeholder="AIzaSy... (GEMINI_API_KEY от Вашия IslamicReels сървър)"
                 value={form.geminiApiKey}
                 onChange={(e) => setForm({ ...form, geminiApiKey: e.target.value })}
               />
@@ -250,10 +250,42 @@ export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
                 value={form.geminiVoiceName}
                 onChange={(e) => setForm({ ...form, geminiVoiceName: e.target.value })}
               >
-                <option value="Charon">Charon (Плътен мъжки студиен глас)</option>
+                <option value="Charon">Charon (Дълбок мъжки студиен глас от IslamicReels)</option>
+                <option value="Orus">Orus (Плътен рекламен мъжки глас)</option>
                 <option value="Fenrir">Fenrir (Енергичен мъжки рекламен глас)</option>
                 <option value="Puck">Puck (Динамичен младежки глас)</option>
                 <option value="Kore">Kore (Ясен женски студиен глас)</option>
+              </select>
+            </div>
+
+            <div className="form-group">
+              <label className="form-label">
+                ElevenLabs API ключ — Глас №2 от IslamicReels (eleven_multilingual_v2 • Adam){" "}
+                {settings.hasElevenLabsApiKey ? "✓ Запазен" : ""}
+              </label>
+              <input
+                type="password"
+                className="form-input"
+                placeholder="sk_... (ELEVENLABS_API_KEY от Вашия IslamicReels сървър)"
+                value={form.elevenLabsApiKey || ""}
+                onChange={(e) => setForm({ ...form, elevenLabsApiKey: e.target.value })}
+              />
+            </div>
+
+            <div className="form-group">
+              <label className="form-label">Глас за ElevenLabs Multilingual v2</label>
+              <select
+                className="form-select"
+                value={form.elevenLabsVoiceId || "pNInz6obpgDQGcFmaJgB"}
+                onChange={(e) => setForm({ ...form, elevenLabsVoiceId: e.target.value })}
+              >
+                <option value="pNInz6obpgDQGcFmaJgB">
+                  Adam (pNInz6obpgDQGcFmaJgB — Основен мъжки глас от IslamicReels)
+                </option>
+                <option value="nPczCjzI2devNBz1zQrb">Brian (Дълбок кинематографичен глас)</option>
+                <option value="onwK4e9ZLuTAKqWW03F9">Daniel (Авторитетен дикторски глас)</option>
+                <option value="N2lVS1w4EtoT3dr4eOWO">Callum (Плътен мъжки глас)</option>
+                <option value="ErXwobaYiN019PkySvjV">Antoni (Топъл рекламен глас)</option>
               </select>
             </div>
 

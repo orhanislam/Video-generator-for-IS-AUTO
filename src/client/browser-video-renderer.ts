@@ -492,6 +492,8 @@ export async function renderCarVideoInBrowser(params: {
   googleCloudKey?: string;
   geminiKey?: string;
   geminiVoiceName?: string;
+  elevenLabsKey?: string;
+  elevenLabsVoiceId?: string;
   caption: string;
   onProgress?: (pct: number, stage: string) => void;
 }): Promise<{ job: RenderedVideoJob; videoBlob: Blob; coverBlob: Blob }> {
@@ -518,24 +520,28 @@ export async function renderCarVideoInBrowser(params: {
     params.onProgress?.(
       10,
       req.ttsEngine === "gemini_studio"
-        ? "Синтезиране на студиен глас от Google AI Studio (Gemini TTS)..."
-        : "Синтезиране на българско озвучаване (TTS) за всички сцени...",
+        ? "Синтезиране на студиен глас Charon от Google AI Studio (SM7B Master)..."
+        : req.ttsEngine === "elevenlabs"
+          ? "Синтезиране на студиен глас Adam от ElevenLabs Multilingual v2 (SM7B Master)..."
+          : "Синтезиране на българско озвучаване (TTS) за всички сцени...",
     );
 
     const timedSegments: ScriptSegment[] = [];
     const wordTimings: WordTiming[] = [];
     const segmentBuffers: AudioBuffer[] = [];
     let unifiedMasterBuffer: AudioBuffer | null = null;
-    let engineUsedLabel = "Google TTS Български";
+    let engineUsedLabel = "Борислав Neural БГ";
     const breathGap = 0.16;
     let totalDurationSec = 10;
 
-    if (req.ttsEngine === "gemini_studio") {
-      // Single-request Google AI Studio TTS for all segments (avoids 429 RPM limit + seamless studio voice)
+    if (req.ttsEngine === "gemini_studio" || req.ttsEngine === "elevenlabs") {
       const unified = await synthesizeUnifiedGeminiStudioBrowserAudio({
         segments: syncedSegments,
+        engine: req.ttsEngine,
         geminiKey: params.geminiKey || "",
         geminiVoiceName: req.voiceName || params.geminiVoiceName,
+        elevenLabsKey: params.elevenLabsKey || "",
+        elevenLabsVoiceId: req.voiceName || params.elevenLabsVoiceId,
         audioCtx,
       });
       unifiedMasterBuffer = unified.masterBuffer;
@@ -577,6 +583,8 @@ export async function renderCarVideoInBrowser(params: {
           googleCloudKey: params.googleCloudKey,
           geminiKey: params.geminiKey,
           geminiVoiceName: req.voiceName || params.geminiVoiceName,
+          elevenLabsKey: params.elevenLabsKey,
+          elevenLabsVoiceId: req.voiceName || params.elevenLabsVoiceId,
         });
         engineUsedLabel = ttsRes.engineLabel;
         const decoded = await audioCtx.decodeAudioData(ttsRes.arrayBuffer.slice(0));

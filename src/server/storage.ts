@@ -39,6 +39,8 @@ export const DEFAULT_SETTINGS: StudioSettings = {
   googleCloudVoiceName: "bg-BG-Standard-A",
   geminiApiKey: process.env.GEMINI_API_KEY || "",
   geminiVoiceName: "Charon",
+  elevenLabsApiKey: process.env.ELEVENLABS_API_KEY || "",
+  elevenLabsVoiceId: process.env.ELEVENLABS_VOICE_ID || "pNInz6obpgDQGcFmaJgB",
   defaultAspectRatio: "9:16",
   defaultFramingMode: "cinema_stage",
   branding: {
@@ -146,6 +148,11 @@ export async function saveSettings(patch: Partial<StudioSettings>): Promise<Stud
       : patch.geminiApiKey !== undefined
         ? patch.geminiApiKey.trim()
         : current.geminiApiKey,
+    elevenLabsApiKey: isMaskedSecret(patch.elevenLabsApiKey)
+      ? current.elevenLabsApiKey
+      : patch.elevenLabsApiKey !== undefined
+        ? patch.elevenLabsApiKey.trim()
+        : current.elevenLabsApiKey,
     branding: {
       ...current.branding,
       ...(patch.branding || {}),
@@ -158,12 +165,15 @@ export async function saveSettings(patch: Partial<StudioSettings>): Promise<Stud
 export function toClientSafeSettings(s: StudioSettings): StudioSettings {
   const hasCloud = Boolean(s.googleCloudTtsApiKey && s.googleCloudTtsApiKey.trim().length > 0);
   const hasGemini = Boolean(s.geminiApiKey && s.geminiApiKey.trim().length > 0);
+  const hasEleven = Boolean(s.elevenLabsApiKey && s.elevenLabsApiKey.trim().length > 0);
   return {
     ...s,
     googleCloudTtsApiKey: hasCloud ? MASKED_SECRET : "",
     hasGoogleCloudTtsApiKey: hasCloud,
     geminiApiKey: hasGemini ? MASKED_SECRET : "",
     hasGeminiApiKey: hasGemini,
+    elevenLabsApiKey: hasEleven ? MASKED_SECRET : "",
+    hasElevenLabsApiKey: hasEleven,
   };
 }
 

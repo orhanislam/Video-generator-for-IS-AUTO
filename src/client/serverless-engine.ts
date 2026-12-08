@@ -168,7 +168,26 @@ export const serverlessStudioApi = {
   async bootstrap(): Promise<BootstrapResponse> {
     const seed = await getSeed();
     const sofiaClock = getSofiaClockNow();
-    const settings = readLs<StudioSettings>(LS_SETTINGS, seed.settings);
+    const rawSettings = readLs<StudioSettings & { _islamicReelsStudioPriorityV1?: boolean }>(
+      LS_SETTINGS,
+      seed.settings,
+    );
+    let settings = rawSettings;
+    if (!rawSettings._islamicReelsStudioPriorityV1) {
+      const upgradedEngine: TtsEngineType = rawSettings.geminiApiKey
+        ? "gemini_studio"
+        : rawSettings.elevenLabsApiKey
+          ? "elevenlabs"
+          : rawSettings.ttsEngine || "google_free";
+      settings = {
+        ...rawSettings,
+        ttsEngine: upgradedEngine,
+        geminiVoiceName: rawSettings.geminiVoiceName || "Charon",
+        elevenLabsVoiceId: rawSettings.elevenLabsVoiceId || "pNInz6obpgDQGcFmaJgB",
+        _islamicReelsStudioPriorityV1: true,
+      };
+      writeLs(LS_SETTINGS, settings);
+    }
     const autopilot = readLs<AutopilotConfig>(LS_AUTOPILOT, seed.autopilot);
     const ledger = readLs<PublishedCarRecord[]>(LS_LEDGER, seed.ledger || []);
     const rawInv = readLs<ClientCarListing[]>(LS_INVENTORY, seed.inventory);
@@ -180,9 +199,13 @@ export const serverlessStudioApi = {
       scanState: { running: false, message: "Готов", progress: 100 },
       autopilotBusy: false,
       settings: {
+        ...seed.settings,
         ...settings,
+        elevenLabsApiKey: settings.elevenLabsApiKey || "",
+        elevenLabsVoiceId: settings.elevenLabsVoiceId || "pNInz6obpgDQGcFmaJgB",
         hasGeminiApiKey: Boolean(settings.geminiApiKey),
         hasGoogleCloudTtsApiKey: Boolean(settings.googleCloudTtsApiKey),
+        hasElevenLabsApiKey: Boolean(settings.elevenLabsApiKey),
       },
       autopilot: {
         ...autopilot,
@@ -342,7 +365,15 @@ export const serverlessStudioApi = {
       prebundledTtsMap,
       googleCloudKey: boot.settings.googleCloudTtsApiKey,
       geminiKey: boot.settings.geminiApiKey,
-      geminiVoiceName: params.voiceName || boot.settings.geminiVoiceName,
+      geminiVoiceName:
+        params.engine === "gemini_studio"
+          ? params.voiceName || boot.settings.geminiVoiceName
+          : boot.settings.geminiVoiceName,
+      elevenLabsKey: boot.settings.elevenLabsApiKey,
+      elevenLabsVoiceId:
+        params.engine === "elevenlabs"
+          ? params.voiceName || boot.settings.elevenLabsVoiceId
+          : boot.settings.elevenLabsVoiceId,
     });
 
     return {
@@ -379,6 +410,8 @@ export const serverlessStudioApi = {
       googleCloudKey: boot.settings.googleCloudTtsApiKey,
       geminiKey: boot.settings.geminiApiKey,
       geminiVoiceName: boot.settings.geminiVoiceName,
+      elevenLabsKey: boot.settings.elevenLabsApiKey,
+      elevenLabsVoiceId: boot.settings.elevenLabsVoiceId,
       caption: buildCaption(car),
       onProgress,
     });
@@ -538,6 +571,10 @@ export const serverlessStudioApi = {
         patch.geminiApiKey && !patch.geminiApiKey.includes("••••")
           ? patch.geminiApiKey
           : boot.settings.geminiApiKey,
+      elevenLabsApiKey:
+        patch.elevenLabsApiKey && !patch.elevenLabsApiKey.includes("••••")
+          ? patch.elevenLabsApiKey
+          : boot.settings.elevenLabsApiKey,
       branding: {
         ...boot.settings.branding,
         ...(patch.branding || {}),
@@ -550,6 +587,7 @@ export const serverlessStudioApi = {
         ...next,
         hasGeminiApiKey: Boolean(next.geminiApiKey),
         hasGoogleCloudTtsApiKey: Boolean(next.googleCloudTtsApiKey),
+        hasElevenLabsApiKey: Boolean(next.elevenLabsApiKey),
       },
     };
   },

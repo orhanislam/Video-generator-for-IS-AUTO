@@ -68,6 +68,9 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
   const [geminiVoiceName, setGeminiVoiceName] = useState<string>(
     settings.geminiVoiceName || "Charon",
   );
+  const [elevenLabsVoiceId, setElevenLabsVoiceId] = useState<string>(
+    settings.elevenLabsVoiceId || "pNInz6obpgDQGcFmaJgB",
+  );
   const [branding, setBranding] = useState<BrandingConfig>(settings.branding);
 
   const [apiKeyDraft, setApiKeyDraft] = useState("");
@@ -90,6 +93,12 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
   useEffect(() => {
     setActiveJob(latestJobForCar);
   }, [latestJobForCar]);
+
+  useEffect(() => {
+    setTtsEngine(settings.ttsEngine);
+    if (settings.geminiVoiceName) setGeminiVoiceName(settings.geminiVoiceName);
+    if (settings.elevenLabsVoiceId) setElevenLabsVoiceId(settings.elevenLabsVoiceId);
+  }, [settings.ttsEngine, settings.geminiVoiceName, settings.elevenLabsVoiceId]);
 
   useEffect(() => {
     if (!car) return;
@@ -232,15 +241,24 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     setSegments(assignSynchronizedPhotosToSegments(car, next));
   };
 
+  const resolveSelectedVoiceParam = () =>
+    ttsEngine === "gemini_studio"
+      ? geminiVoiceName
+      : ttsEngine === "elevenlabs"
+        ? elevenLabsVoiceId
+        : undefined;
+
   const persistPendingInlineApiKeyIfPresent = async () => {
     const trimmed = apiKeyDraft.trim();
     if (!trimmed) return;
     const patch =
       ttsEngine === "gemini_studio"
         ? { geminiApiKey: trimmed, geminiVoiceName, ttsEngine }
-        : ttsEngine === "google_cloud"
-          ? { googleCloudTtsApiKey: trimmed, ttsEngine }
-          : { ttsEngine };
+        : ttsEngine === "elevenlabs"
+          ? { elevenLabsApiKey: trimmed, elevenLabsVoiceId, ttsEngine }
+          : ttsEngine === "google_cloud"
+            ? { googleCloudTtsApiKey: trimmed, ttsEngine }
+            : { ttsEngine };
     const res = await studioApi.saveSettings(patch);
     onSettingsSaved(res.settings);
     setApiKeyDraft("");
@@ -255,7 +273,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
       const res = await studioApi.previewTts({
         text,
         engine: ttsEngine,
-        voiceName: ttsEngine === "gemini_studio" ? geminiVoiceName : undefined,
+        voiceName: resolveSelectedVoiceParam(),
         carId: car.id,
       });
       setAudioPreviewUrl(res.audioDataUrl);
@@ -281,8 +299,10 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
         type: "success",
         text:
           ttsEngine === "gemini_studio"
-            ? "Google AI Studio (Gemini) API ключът е запазен успешно!"
-            : "Google Cloud TTS API ключът е запазен успешно!",
+            ? "Google AI Studio (Gemini — Charon) API ключът е запазен успешно!"
+            : ttsEngine === "elevenlabs"
+              ? "ElevenLabs Multilingual v2 (Adam) API ключът е запазен успешно!"
+              : "Google Cloud TTS API ключът е запазен успешно!",
       });
     } catch (err: any) {
       setFeedback({ type: "error", text: err.message });
@@ -294,8 +314,10 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     setFeedback(null);
     setRenderStatusMsg(
       ttsEngine === "gemini_studio"
-        ? "Синтезиране на студиен глас от Google AI Studio (Gemini TTS)..."
-        : "Синтезиране на българско озвучаване и рендиране на 1080p HD видео...",
+        ? "Синтезиране на студиен глас Charon + Shure SM7B (Google AI Studio)..."
+        : ttsEngine === "elevenlabs"
+          ? "Синтезиране на студиен глас Adam + Shure SM7B (ElevenLabs Multilingual v2)..."
+          : "Синтезиране на българско озвучаване и рендиране на 1080p HD видео...",
     );
 
     // Poll job progress every 1.4s while rendering (Node server mode)
@@ -322,7 +344,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
           aspectRatio,
           framingMode,
           ttsEngine,
-          voiceName: ttsEngine === "gemini_studio" ? geminiVoiceName : undefined,
+          voiceName: resolveSelectedVoiceParam(),
           branding,
         },
         (pct, stage) => {
@@ -887,22 +909,30 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
 
             <div className="form-group">
               <label className="form-label" htmlFor="select-tts-engine">
-                Българско студийно озвучаване (TTS)
+                Българско студийно озвучаване (TTS като в IslamicReels)
               </label>
               <select
                 id="select-tts-engine"
                 className="form-select"
                 value={ttsEngine}
-                onChange={(e) => {
-                  setTtsEngine(e.target.value as TtsEngineType);
+                onChange={async (e) => {
+                  const nextEngine = e.target.value as TtsEngineType;
+                  setTtsEngine(nextEngine);
                   setEditingApiKey(false);
+                  try {
+                    const res = await studioApi.saveSettings({ ttsEngine: nextEngine });
+                    onSettingsSaved(res.settings);
+                  } catch {}
                 }}
               >
-                <option value="google_free">
-                  Студиен БГ Глас — Борислав Neural (Като в IslamicReels — Веднага без ключ)
-                </option>
                 <option value="gemini_studio">
-                  Google AI Studio / Gemini TTS (API ключ — Студиен глас)
+                  Google AI Studio / Gemini TTS — Charon + Shure SM7B (Глас №1 от IslamicReels)
+                </option>
+                <option value="elevenlabs">
+                  ElevenLabs Multilingual v2 — Adam + Shure SM7B (Глас №2 от IslamicReels)
+                </option>
+                <option value="google_free">
+                  Борислав Neural — Вграден БГ глас (Резервен №3 — Веднага без ключ)
                 </option>
                 <option value="google_cloud">
                   Google Cloud Text-to-Speech API (API ключ — bg-BG)
@@ -910,7 +940,28 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
               </select>
             </div>
 
-            {(ttsEngine === "gemini_studio" || ttsEngine === "google_cloud") && (
+            {ttsEngine === "google_free" && (
+              <div
+                style={{
+                  padding: "9px 11px",
+                  borderRadius: 9,
+                  background: "var(--bg-input)",
+                  border: "1px solid var(--border-subtle)",
+                  fontSize: 11.8,
+                  lineHeight: 1.45,
+                  color: "var(--text-secondary)",
+                }}
+              >
+                💡 За 100% идентичен студиен глас с последните облачни видеа на{" "}
+                <strong>IslamicReels</strong> изберете по-горе{" "}
+                <strong>Google AI Studio — Charon</strong> (с Вашия <code>GEMINI_API_KEY</code>) или{" "}
+                <strong>ElevenLabs v2 — Adam</strong> (с Вашия <code>ELEVENLABS_API_KEY</code>).
+              </div>
+            )}
+
+            {(ttsEngine === "gemini_studio" ||
+              ttsEngine === "elevenlabs" ||
+              ttsEngine === "google_cloud") && (
               <div
                 style={{
                   padding: 11,
@@ -925,7 +976,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                 {ttsEngine === "gemini_studio" && (
                   <div className="form-group" style={{ marginBottom: 0 }}>
                     <label className="form-label" htmlFor="select-gemini-voice">
-                      Студиен глас от Google AI Studio
+                      Студиен глас от Google AI Studio (+ Shure SM7B EQ)
                     </label>
                     <select
                       id="select-gemini-voice"
@@ -940,7 +991,9 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                         } catch {}
                       }}
                     >
-                      <option value="Charon">Charon (Дълбок мъжки студиен глас)</option>
+                      <option value="Charon">
+                        Charon (Дълбок мъжки глас — Основен глас №1 от IslamicReels)
+                      </option>
                       <option value="Orus">Orus (Плътен рекламен мъжки глас)</option>
                       <option value="Fenrir">Fenrir (Енергичен мъжки глас)</option>
                       <option value="Puck">Puck (Динамичен младежки глас)</option>
@@ -950,7 +1003,45 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                   </div>
                 )}
 
+                {ttsEngine === "elevenlabs" && (
+                  <div className="form-group" style={{ marginBottom: 0 }}>
+                    <label className="form-label" htmlFor="select-elevenlabs-voice">
+                      Студиен глас от ElevenLabs Multilingual v2 (+ Shure SM7B EQ)
+                    </label>
+                    <select
+                      id="select-elevenlabs-voice"
+                      className="form-select"
+                      value={elevenLabsVoiceId}
+                      onChange={async (e) => {
+                        const v = e.target.value;
+                        setElevenLabsVoiceId(v);
+                        try {
+                          const res = await studioApi.saveSettings({ elevenLabsVoiceId: v });
+                          onSettingsSaved(res.settings);
+                        } catch {}
+                      }}
+                    >
+                      <option value="pNInz6obpgDQGcFmaJgB">
+                        Adam (Дълбок реалистичен глас — Глас №2 от IslamicReels)
+                      </option>
+                      <option value="nPczCjzI2devNBz1zQrb">
+                        Brian (Дълбок кинематографичен мъжки глас)
+                      </option>
+                      <option value="onwK4e9ZLuTAKqWW03F9">
+                        Daniel (Авторитетен дикторски мъжки глас)
+                      </option>
+                      <option value="N2lVS1w4EtoT3dr4eOWO">
+                        Callum (Плътен мъжки рекламен глас)
+                      </option>
+                      <option value="ErXwobaYiN019PkySvjV">
+                        Antoni (Топъл мъжки рекламен глас)
+                      </option>
+                    </select>
+                  </div>
+                )}
+
                 {((ttsEngine === "gemini_studio" && settings.hasGeminiApiKey) ||
+                  (ttsEngine === "elevenlabs" && settings.hasElevenLabsApiKey) ||
                   (ttsEngine === "google_cloud" && settings.hasGoogleCloudTtsApiKey)) &&
                 !editingApiKey ? (
                   <div
@@ -969,8 +1060,12 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                       }}
                     >
                       ✓ API ключът за{" "}
-                      {ttsEngine === "gemini_studio" ? "Google AI Studio" : "Google Cloud TTS"} е
-                      активен
+                      {ttsEngine === "gemini_studio"
+                        ? "Google AI Studio (Charon)"
+                        : ttsEngine === "elevenlabs"
+                          ? "ElevenLabs v2 (Adam)"
+                          : "Google Cloud TTS"}{" "}
+                      е активен
                     </span>
                     <button
                       type="button"
@@ -985,15 +1080,17 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                     <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
                       Поставете Вашия{" "}
                       {ttsEngine === "gemini_studio"
-                        ? "Google AI Studio (aistudio.google.com)"
-                        : "Google Cloud TTS"}{" "}
-                      API ключ:
+                        ? "GEMINI_API_KEY от IslamicReels (aistudio.google.com)"
+                        : ttsEngine === "elevenlabs"
+                          ? "ELEVENLABS_API_KEY от IslamicReels (elevenlabs.io)"
+                          : "Google Cloud TTS API ключ"}
+                      :
                     </span>
                     <div style={{ display: "flex", gap: 6 }}>
                       <input
                         type="password"
                         className="form-input"
-                        placeholder="AIzaSy..."
+                        placeholder={ttsEngine === "elevenlabs" ? "sk_..." : "AIzaSy..."}
                         value={apiKeyDraft}
                         onChange={(e) => setApiKeyDraft(e.target.value)}
                       />

@@ -338,6 +338,11 @@ app.post("/api/tts/preview", async (req, res) => {
       googleCloudVoiceName: req.body?.voiceName || settings.googleCloudVoiceName,
       geminiApiKey: settings.geminiApiKey,
       geminiVoiceName: req.body?.voiceName || settings.geminiVoiceName,
+      elevenLabsApiKey: settings.elevenLabsApiKey,
+      elevenLabsVoiceId:
+        engine === "elevenlabs"
+          ? req.body?.voiceName || settings.elevenLabsVoiceId
+          : settings.elevenLabsVoiceId,
       outMp3Path: tmpMp3,
       allowFallbackToFree: false,
     });

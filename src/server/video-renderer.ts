@@ -804,6 +804,11 @@ export async function renderCarCommercialVideo(
       googleCloudVoiceName: req.voiceName || settings.googleCloudVoiceName,
       geminiApiKey: settings.geminiApiKey,
       geminiVoiceName: req.voiceName || settings.geminiVoiceName,
+      elevenLabsApiKey: settings.elevenLabsApiKey,
+      elevenLabsVoiceId:
+        req.ttsEngine === "elevenlabs"
+          ? req.voiceName || settings.elevenLabsVoiceId
+          : settings.elevenLabsVoiceId,
       outputMasterMp3Path: masterAudioPath,
     });
 

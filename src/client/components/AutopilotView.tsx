@@ -258,11 +258,16 @@ export const AutopilotView: React.FC<AutopilotViewProps> = ({
                   value={form.ttsEngine}
                   onChange={(e) => setForm({ ...form, ttsEngine: e.target.value as TtsEngineType })}
                 >
-                  <option value="google_free">
-                    Борислав Neural — Студиен БГ Глас (Като в IslamicReels — Без ключ)
+                  <option value="gemini_studio">
+                    Google AI Studio / Gemini TTS — Charon + SM7B (Глас №1 от IslamicReels)
                   </option>
-                  <option value="gemini_studio">Google AI Studio / Gemini TTS</option>
-                  <option value="google_cloud">Google Cloud TTS</option>
+                  <option value="elevenlabs">
+                    ElevenLabs Multilingual v2 — Adam + SM7B (Глас №2 от IslamicReels)
+                  </option>
+                  <option value="google_free">
+                    Борислав Neural — Вграден БГ Глас (Безплатен без ключ)
+                  </option>
+                  <option value="google_cloud">Google Cloud TTS (bg-BG)</option>
                 </select>
               </div>
             </div>

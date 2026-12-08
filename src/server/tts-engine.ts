@@ -450,6 +450,77 @@ async function synthesizeWithGeminiStudioTts(
   throw new Error(`Google AI Studio TTS грешка: ${lastErr}`);
 }
 
+/**
+ * 4. ElevenLabs Multilingual v2 Studio TTS (`eleven_multilingual_v2`, default voice Adam `pNInz6obpgDQGcFmaJgB`)
+ * Ported 1:1 from islamicreelsupdated/src/lib/tts.functions.ts + Shure SM7B Broadcast EQ.
+ */
+async function synthesizeWithElevenLabsTts(
+  spokenText: string,
+  apiKey: string,
+  voiceId: string,
+  outMp3Path: string,
+): Promise<string> {
+  const chosenVoice = (voiceId || "pNInz6obpgDQGcFmaJgB").trim();
+  const res = await fetch(
+    `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(chosenVoice)}`,
+    {
+      method: "POST",
+      headers: {
+        "xi-api-key": apiKey,
+        "Content-Type": "application/json",
+        Accept: "audio/mpeg",
+      },
+      body: JSON.stringify({
+        text: spokenText,
+        model_id: "eleven_multilingual_v2",
+        voice_settings: {
+          stability: 0.5,
+          similarity_boost: 0.8,
+        },
+      }),
+      signal: AbortSignal.timeout(45_000),
+    },
+  );
+
+  if (!res.ok) {
+    const errJson: any = await res.json().catch(() => null);
+    const detail =
+      errJson?.detail?.message || errJson?.detail || errJson?.message || `HTTP ${res.status}`;
+    throw new Error(`ElevenLabs TTS грешка: ${detail}`);
+  }
+
+  const rawBuf = Buffer.from(await res.arrayBuffer());
+  if (rawBuf.length < 1000) {
+    throw new Error("ElevenLabs не върна валиден аудио файл.");
+  }
+
+  const tmpRaw = `${outMp3Path}.el.mp3`;
+  await fs.writeFile(tmpRaw, rawBuf);
+  try {
+    await execFileAsync("ffmpeg", [
+      "-y",
+      "-i",
+      tmpRaw,
+      "-af",
+      "silenceremove=start_periods=1:start_silence=0.05:start_threshold=-45dB,highpass=f=65,equalizer=f=125:t=q:w=1.0:g=2.2,equalizer=f=3200:t=q:w=1.2:g=1.4",
+      "-ar",
+      "44100",
+      "-ac",
+      "1",
+      "-c:a",
+      "libmp3lame",
+      "-b:a",
+      "192k",
+      outMp3Path,
+    ]);
+  } finally {
+    await fs.unlink(tmpRaw).catch(() => {});
+  }
+
+  const voiceLabel = chosenVoice === "pNInz6obpgDQGcFmaJgB" ? "Adam" : chosenVoice.slice(0, 10);
+  return `ElevenLabs Multilingual v2 (${voiceLabel} • SM7B Master)`;
+}
+
 async function synthesizeDefaultKeylessBulgarianStudioVoice(
   spoken: string,
   outMp3Path: string,
@@ -471,6 +542,8 @@ export async function synthesizeSingleBulgarianClip(params: {
   googleCloudVoiceName?: string;
   geminiApiKey?: string;
   geminiVoiceName?: string;
+  elevenLabsApiKey?: string;
+  elevenLabsVoiceId?: string;
   outMp3Path: string;
   allowFallbackToFree?: boolean;
 }): Promise<{ engineLabel: string; durationSec: number }> {
@@ -478,14 +551,14 @@ export async function synthesizeSingleBulgarianClip(params: {
   if (!spoken) throw new Error("Празен текст за TTS синтез.");
 
   const allowFallback = params.allowFallbackToFree !== false;
-  let engineLabel = "Студиен БГ Глас — Борислав Neural (Като в IslamicReels)";
+  let engineLabel = "Вграден БГ Глас — Борислав Neural (Без ключ)";
 
   if (params.engine === "gemini_studio") {
     const cleanKey = params.geminiApiKey?.trim() || "";
     if (!cleanKey) {
       if (!allowFallback) {
         throw new Error(
-          "Моля, поставете Вашия Google AI Studio (Gemini) API ключ (AIzaSy...) под избора на глас.",
+          "Моля, поставете Вашия GEMINI_API_KEY от IslamicReels (aistudio.google.com) под избора на глас.",
         );
       }
       engineLabel = await synthesizeDefaultKeylessBulgarianStudioVoice(spoken, params.outMp3Path);
@@ -500,6 +573,29 @@ export async function synthesizeSingleBulgarianClip(params: {
       } catch (err) {
         if (!allowFallback) throw err;
         console.warn("[tts] Gemini Studio TTS failed, falling back to BorislavNeural:", err);
+        engineLabel = await synthesizeDefaultKeylessBulgarianStudioVoice(spoken, params.outMp3Path);
+      }
+    }
+  } else if (params.engine === "elevenlabs") {
+    const cleanKey = params.elevenLabsApiKey?.trim() || "";
+    if (!cleanKey) {
+      if (!allowFallback) {
+        throw new Error(
+          "Моля, поставете Вашия ELEVENLABS_API_KEY от IslamicReels под избора на глас.",
+        );
+      }
+      engineLabel = await synthesizeDefaultKeylessBulgarianStudioVoice(spoken, params.outMp3Path);
+    } else {
+      try {
+        engineLabel = await synthesizeWithElevenLabsTts(
+          spoken,
+          cleanKey,
+          params.elevenLabsVoiceId || "pNInz6obpgDQGcFmaJgB",
+          params.outMp3Path,
+        );
+      } catch (err) {
+        if (!allowFallback) throw err;
+        console.warn("[tts] ElevenLabs TTS failed, falling back to BorislavNeural:", err);
         engineLabel = await synthesizeDefaultKeylessBulgarianStudioVoice(spoken, params.outMp3Path);
       }
     }
@@ -639,13 +735,6 @@ async function detectMp3SilenceSegmentWindowsServer(
   }
 }
 
-/**
- * Synthesizes each ScriptSegment (`exterior` / `interior`) with exact sample-measured timestamps
- * (`startSec` -> `endSec`) so Exterior <-> Interior photo switches happen at the EXACT millisecond
- * the narrator begins each chapter!
- * When `engine === "gemini_studio"`, synthesizes all paragraphs in ONE single Google AI Studio request
- * and snaps Exterior <-> Interior cuts to the exact breath pauses in the PCM waveform.
- */
 export async function synthesizeSegmentedNarration(params: {
   segments: ScriptSegment[];
   engine: TtsEngineType;
@@ -653,6 +742,8 @@ export async function synthesizeSegmentedNarration(params: {
   googleCloudVoiceName?: string;
   geminiApiKey?: string;
   geminiVoiceName?: string;
+  elevenLabsApiKey?: string;
+  elevenLabsVoiceId?: string;
   outputMasterMp3Path: string;
 }): Promise<{
   timedSegments: ScriptSegment[];
@@ -667,23 +758,40 @@ export async function synthesizeSegmentedNarration(params: {
 
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "isauto_narration_"));
   try {
-    // Fast single-request path for Google AI Studio (Gemini) TTS
-    if (params.engine === "gemini_studio") {
-      const cleanGeminiKey = params.geminiApiKey?.trim() || "";
-      if (!cleanGeminiKey) {
-        throw new Error(
-          "Моля, въведете и запазете Вашия Google AI Studio (Gemini) API ключ (AIzaSy...) под избора на глас.",
-        );
-      }
+    // Fast single-request studio path for Google AI Studio (Charon) & ElevenLabs Multilingual v2 (Adam)
+    if (params.engine === "gemini_studio" || params.engine === "elevenlabs") {
       const spokenList = validSegments.map((s) => normalizeBulgarianCarTextForTts(s.text));
       const unifiedSpoken = spokenList.filter(Boolean).join("\n\n");
-      const rawSpeechMp3 = path.join(tmpDir, "gemini_unified.mp3");
-      const engineUsedLabel = await synthesizeWithGeminiStudioTts(
-        unifiedSpoken,
-        cleanGeminiKey,
-        params.geminiVoiceName || "Charon",
-        rawSpeechMp3,
-      );
+      const rawSpeechMp3 = path.join(tmpDir, "studio_unified.mp3");
+      let engineUsedLabel = "";
+
+      if (params.engine === "elevenlabs") {
+        const cleanElKey = params.elevenLabsApiKey?.trim() || "";
+        if (!cleanElKey) {
+          throw new Error(
+            "Моля, поставете Вашия ELEVENLABS_API_KEY от IslamicReels под избора на глас.",
+          );
+        }
+        engineUsedLabel = await synthesizeWithElevenLabsTts(
+          unifiedSpoken,
+          cleanElKey,
+          params.elevenLabsVoiceId || "pNInz6obpgDQGcFmaJgB",
+          rawSpeechMp3,
+        );
+      } else {
+        const cleanGeminiKey = params.geminiApiKey?.trim() || "";
+        if (!cleanGeminiKey) {
+          throw new Error(
+            "Моля, поставете Вашия GEMINI_API_KEY от IslamicReels (aistudio.google.com) под избора на глас.",
+          );
+        }
+        engineUsedLabel = await synthesizeWithGeminiStudioTts(
+          unifiedSpoken,
+          cleanGeminiKey,
+          params.geminiVoiceName || "Charon",
+          rawSpeechMp3,
+        );
+      }
 
       // Normalize loudness + add 0.32s tail pad
       await execFileAsync("ffmpeg", [
@@ -691,7 +799,7 @@ export async function synthesizeSegmentedNarration(params: {
         "-i",
         rawSpeechMp3,
         "-af",
-        "loudnorm=I=-15:TP=-1.5:LRA=11,apad=pad_dur=0.32",
+        "loudnorm=I=-14:TP=-1.2:LRA=11,apad=pad_dur=0.32",
         "-ar",
         "44100",
         "-ac",

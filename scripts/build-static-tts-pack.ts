@@ -30,7 +30,7 @@ async function synthesizeStudioBorislavMp3(
   const spoken = normalizeBulgarianCarTextForStudioTts(rawText);
   const hash = crypto
     .createHash("sha1")
-    .update(`borislav_v2::${spoken}`)
+    .update(`borislav_v3::${spoken}`)
     .digest("hex")
     .slice(0, 22);
   const cachedMp3 = path.join(cacheDir, `${hash}.mp3`);
@@ -95,7 +95,7 @@ async function synthesizeStudioBorislavMp3(
 
 async function main() {
   const dataDir = path.resolve(process.cwd(), "data");
-  const cacheDir = path.join(dataDir, "cache", "tts-packs-borislav-v2");
+  const cacheDir = path.join(dataDir, "cache", "tts-packs-borislav-v3");
   const outManifestPath = path.join(dataDir, "cache", "car-tts-packs.json");
   await fs.mkdir(cacheDir, { recursive: true });
 

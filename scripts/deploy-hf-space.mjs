@@ -150,6 +150,8 @@ async function main() {
       googleCloudVoiceName: "bg-BG-Standard-A",
       geminiApiKey: "",
       geminiVoiceName: "Charon",
+      elevenLabsApiKey: "",
+      elevenLabsVoiceId: "pNInz6obpgDQGcFmaJgB",
       defaultAspectRatio: "9:16",
       defaultFramingMode: "cinema_stage",
       branding: {

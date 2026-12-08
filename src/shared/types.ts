@@ -84,7 +84,7 @@ export interface WordTiming {
   segmentId: string;
 }
 
-export type TtsEngineType = "google_free" | "google_cloud" | "gemini_studio";
+export type TtsEngineType = "google_free" | "google_cloud" | "gemini_studio" | "elevenlabs";
 
 export type VideoAspectRatio = "9:16" | "16:9";
 
@@ -194,6 +194,9 @@ export interface StudioSettings {
   geminiApiKey: string;
   hasGeminiApiKey?: boolean;
   geminiVoiceName: string;
+  elevenLabsApiKey: string;
+  hasElevenLabsApiKey?: boolean;
+  elevenLabsVoiceId: string;
   defaultAspectRatio: VideoAspectRatio;
   defaultFramingMode: VideoFramingMode;
   branding: BrandingConfig;
