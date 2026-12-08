@@ -709,7 +709,7 @@ async function renderCoverImageJpg(params: {
       ctx.fillStyle = "#d1d5db";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(`20% ПЪРВОНАЧАЛНА: ${quote.downPaymentValueText}`, W / 2, barY + 28, barW - 36);
+      ctx.fillText(`${quote.downPaymentShortLabel}: ${quote.downPaymentValueText}`, W / 2, barY + 28, barW - 36);
 
       ctx.font = `800 30px ${FONT_STACK}`;
       ctx.fillStyle = "#4ade80";

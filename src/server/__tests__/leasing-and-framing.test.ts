@@ -13,13 +13,13 @@ import type { CarListing, ScriptSegment, WordTiming } from "../../shared/types.j
 
 async function runTests() {
   // 1. Exact benchmark from uploaded Excel calculator: Калкулатор_(new).xlsm
-  // GeneralData!L22=33480, F27=60, F29=0.20, F31=0.15 -> Zpayment=6696, Principal=26784, G30=637.18948743303235
+  // Input L22=33480 (wVAT=1, final price without additional VAT) -> Zpayment=6696, Principal=26784, G30=637.18948743303235
   const excelBench = calculateCarLeasingQuote({
     priceEur: 33480,
     priceText: "33 480 €",
-    vatNote: "Без ДДС",
+    vatNote: "Освободен от ДДС",
   });
-  assert.equal(excelBench.vatMode, "excl_vat");
+  assert.equal(excelBench.vatMode, "vat_exempt");
   assert.equal(excelBench.downPaymentExactEur, 6696);
   assert.equal(excelBench.financedPrincipalEur, 26784);
   assert.ok(
@@ -28,43 +28,50 @@ async function runTests() {
   );
   console.log("✔ Test 1 passed: 1:1 parity with Калкулатор_(new).xlsm (33 480 € -> 6 696 € down, 637.19 €/mo)");
 
-  // 2. Excl VAT listing (Mercedes CLE 300: 49 900 € Без ДДС -> 20% subtracted from 49 900 €)
+  // 2. Excl VAT listing (Mercedes CLE 300: 49 900 € Без ДДС):
+  // First add +20% VAT -> 59 880 € с ДДС, then 20% down payment = 11 976 €, principal = 47 904 €, monthly = 1 139.63 € (1 140 €)
   const cleQuote = calculateCarLeasingQuote({
     priceEur: 49900,
     priceText: "49 900 €",
     vatNote: "Без ДДС",
   });
   assert.equal(cleQuote.vatMode, "excl_vat");
-  assert.equal(cleQuote.downPaymentRoundedEur, 9980);
-  assert.equal(cleQuote.financedPrincipalEur, 39920);
-  assert.equal(cleQuote.monthlyInstallmentRoundedEur, 950);
-  assert.equal(cleQuote.downPaymentValueText, "9 980 € без ДДС");
+  assert.equal(cleQuote.grossPriceEur, 59880);
+  assert.equal(cleQuote.downPaymentExactEur, 11976);
+  assert.equal(cleQuote.downPaymentRoundedEur, 11976);
+  assert.equal(cleQuote.financedPrincipalEur, 47904);
+  assert.ok(Math.abs(cleQuote.monthlyInstallmentExactEur - 1139.63) < 0.01);
+  assert.equal(cleQuote.monthlyInstallmentRoundedEur, 1140);
+  assert.equal(cleQuote.downPaymentValueText, "11 976 € с ДДС");
+  assert.equal(cleQuote.monthlyValueText, "1 140 € / мес. с ДДС");
   assert.equal(cleQuote.priceBadgeText, "49 900 € БЕЗ ДДС");
-  console.log("✔ Test 2 passed: Без ДДС (Mercedes CLE 300 -> 20% = 9 980 € без ДДС, 950 €/mo)");
+  console.log("✔ Test 2 passed: Без ДДС (+20% ДДС = 59 880 € -> 20% down = 11 976 € с ДДС, 1 140 €/mo с ДДС)");
 
-  // 3. VAT exempt listing (Toyota Tacoma: 29 900 € Освободен от ДДС -> 20% subtracted from true price)
+  // 3. VAT exempt listing (Toyota Tacoma: 29 900 € Освободен от ДДС -> 20% from true price = 5 980 €)
   const tacomaQuote = calculateCarLeasingQuote({
     priceEur: 29900,
     priceText: "29 900 €",
     vatNote: "Освободен от ДДС",
   });
   assert.equal(tacomaQuote.vatMode, "vat_exempt");
+  assert.equal(tacomaQuote.grossPriceEur, 29900);
   assert.equal(tacomaQuote.downPaymentRoundedEur, 5980);
   assert.equal(tacomaQuote.financedPrincipalEur, 23920);
   assert.equal(tacomaQuote.monthlyInstallmentRoundedEur, 569);
   assert.equal(tacomaQuote.downPaymentValueText, "5 980 €");
   console.log("✔ Test 3 passed: Освободен от ДДС (Toyota Tacoma -> 20% = 5 980 €, 569 €/mo)");
 
-  // 4. Incl VAT explicit formula parity (GeneralData!L23 = L22/1.2 when wVAT=2)
+  // 4. Incl VAT listing (59 880 € С ДДС -> matches 49 900 € Без ДДС + 20% VAT!)
   const inclVatQuote = calculateCarLeasingQuote({
-    priceEur: 36000,
-    priceText: "36 000 €",
+    priceEur: 59880,
+    priceText: "59 880 €",
     vatNote: "С ДДС",
   });
   assert.equal(inclVatQuote.vatMode, "incl_vat");
-  assert.equal(inclVatQuote.basePriceEur, 30000);
-  assert.equal(inclVatQuote.downPaymentExactEur, 6000);
-  console.log("✔ Test 4 passed: Incl VAT base extraction (36 000 € С ДДС -> 30 000 € base, 6 000 € down)");
+  assert.equal(inclVatQuote.grossPriceEur, 59880);
+  assert.equal(inclVatQuote.downPaymentExactEur, 11976);
+  assert.equal(inclVatQuote.monthlyInstallmentRoundedEur, 1140);
+  console.log("✔ Test 4 passed: С ДДС parity (59 880 € С ДДС -> 11 976 € down, 1 140 €/mo)");
 
   // 5. Phonetic & Subtitle Aligner parity for "20%" and "ДДС"
   const spokenSample = cleQuote.spokenOfferSentence;

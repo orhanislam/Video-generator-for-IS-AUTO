@@ -13,10 +13,11 @@ export interface LeasingCalculatorParams {
 export interface CarLeasingQuote {
   hasPrice: boolean;
   vatMode: CarVatMode;
-  vatStatusLabel: string; // e.g. "Без ДДС", "Освободен от ДДС", "С ДДС"
-  vatSuffix: string; // "без ДДС" when excl_vat / incl_vat, otherwise ""
+  vatStatusLabel: string; // e.g. "Без ДДС (+20% ДДС = 59 880 €)", "Освободен от ДДС", "С ДДС"
+  vatSuffix: string; // "с ДДС" when excl_vat / incl_vat, "" when vat_exempt
   rawPriceEur: number;
-  basePriceEur: number;
+  grossPriceEur: number; // price after adding 20% VAT when vatMode === "excl_vat", else rawPriceEur
+  basePriceEur: number; // effective leasing calculation price (= grossPriceEur)
   downPaymentPct: number;
   downPaymentExactEur: number;
   downPaymentRoundedEur: number;
@@ -54,9 +55,12 @@ export function formatBgDec2(value: number): string {
 
 /**
  * Detects VAT basis of an IS AUTO car listing:
- * - "excl_vat": price shown without VAT ("Без ДДС" / "+ ДДС") -> 20% down payment taken from this net price.
- * - "vat_exempt": VAT is not charged ("Освободен от ДДС" / "Не се начислява ДДС" / private / empty) -> 20% down payment taken from the true advertised price.
- * - "incl_vat": explicit VAT-included quote ("С ДДС" / "вкл. ДДС") -> follows GeneralData!L23 = L22 / 1.2.
+ * - "excl_vat": price is without VAT ("Без ДДС" / "+ ДДС") -> first add 20% VAT on top (`rawPriceEur * 1.20`),
+ *   then compute 20% down payment and 60m monthly installment on that total price with VAT.
+ * - "vat_exempt": VAT is not charged ("Освободен от ДДС" / "Не се начислява ДДС" / private / empty) ->
+ *   compute 20% down payment and 60m monthly installment directly on the true advertised price.
+ * - "incl_vat": explicit VAT-included price ("С ДДС" / "вкл. ДДС") -> VAT is already included,
+ *   compute 20% down payment and 60m monthly installment on `rawPriceEur`.
  */
 export function detectCarVatMode(
   car: Pick<CarListing, "priceText" | "vatNote">,
@@ -75,11 +79,12 @@ export function detectCarVatMode(
 }
 
 /**
- * 1:1 TypeScript implementation of `Калкулатор_(new).xlsm` (`GeneralData` + `Lease schedule!G30`):
- *   - `L23 = IF(wVAT=2, L22/1.2, L22)`
- *   - `Zpayment = 0.20 * L23` (20% първоначална вноска)
- *   - `Principal = L23 * (1 - Option) - Zpayment`
- *   - `G30 = PMT(Interest/12, Lperiod - GratisPeriod, -Principal) + (Interest/12) * Option * L23`
+ * 1:1 TypeScript implementation of `Калкулатор_(new).xlsm` (`GeneralData` + `Lease schedule!G30` / `L30`):
+ *   - If price is `Без ДДС` (`excl_vat`): first add 20% VAT (`grossPriceEur = rawPriceEur * 1.20`),
+ *     then compute `20%` down payment (`0.20 * grossPriceEur`) and monthly installment on `0.80 * grossPriceEur`.
+ *   - If VAT is not charged (`vat_exempt`) or already included (`incl_vat`): `grossPriceEur = rawPriceEur`,
+ *     compute `20%` down payment (`0.20 * grossPriceEur`) and monthly installment on `0.80 * grossPriceEur`.
+ *   - `PMT(Interest/12, Lperiod - GratisPeriod, -Principal) + (Interest/12) * Option * basePriceEur`
  */
 export function calculateCarLeasingQuote(
   car: Pick<CarListing, "priceEur" | "priceText" | "vatNote">,
@@ -92,7 +97,8 @@ export function calculateCarLeasingQuote(
 
   const vatMode = detectCarVatMode(car);
   const rawPriceEur = Math.max(0, Number(car.priceEur) || 0);
-  const basePriceEur = vatMode === "incl_vat" ? rawPriceEur / 1.2 : rawPriceEur;
+  const grossPriceEur = vatMode === "excl_vat" ? rawPriceEur * 1.2 : rawPriceEur;
+  const basePriceEur = grossPriceEur;
 
   if (basePriceEur <= 0) {
     return {
@@ -104,8 +110,9 @@ export function calculateCarLeasingQuote(
           : vatMode === "incl_vat"
             ? "С ДДС"
             : "Не се начислява ДДС",
-      vatSuffix: vatMode === "excl_vat" || vatMode === "incl_vat" ? "без ДДС" : "",
+      vatSuffix: vatMode === "excl_vat" || vatMode === "incl_vat" ? "с ДДС" : "",
       rawPriceEur,
+      grossPriceEur: 0,
       basePriceEur: 0,
       downPaymentPct: params.downPaymentPct,
       downPaymentExactEur: 0,
@@ -116,7 +123,7 @@ export function calculateCarLeasingQuote(
       monthlyInstallmentExactEur: 0,
       monthlyInstallmentRoundedEur: 0,
       priceBadgeText: car.priceText || "По запитване",
-      downPaymentShortLabel: "20% първоначална вноска",
+      downPaymentShortLabel: "20% ПЪРВОНАЧАЛНА ВНОСКА",
       downPaymentValueText: "По запитване",
       monthlyValueText: "По запитване",
       spokenOfferSentence: "Предлага се с гъвкави условия за лизинг и възможност за бартер.",
@@ -140,28 +147,32 @@ export function calculateCarLeasingQuote(
     pmt + r * params.residualOptionPct * basePriceEur;
   const monthlyInstallmentRoundedEur = Math.round(monthlyInstallmentExactEur);
 
-  const isVatExclBase = vatMode === "excl_vat" || vatMode === "incl_vat";
-  const vatSuffix = isVatExclBase ? "без ДДС" : "";
+  const hasVatInDeal = vatMode === "excl_vat" || vatMode === "incl_vat";
+  const vatSuffix = hasVatInDeal ? "с ДДС" : "";
+  const rawPriceStr = formatBgInt(rawPriceEur);
+  const grossPriceStr = formatBgInt(grossPriceEur);
+  const downStr = formatBgInt(downPaymentRoundedEur);
+  const monthlyStr = formatBgInt(monthlyInstallmentRoundedEur);
+  const pctInt = Math.round(params.downPaymentPct * 100);
+
   const vatStatusLabel =
     vatMode === "excl_vat"
-      ? "Без ДДС"
+      ? `${rawPriceStr} € без ДДС → ${grossPriceStr} € с 20% ДДС`
       : vatMode === "incl_vat"
         ? "С ДДС"
         : car.vatNote?.trim() || "Не се начислява ДДС";
 
-  const pctInt = Math.round(params.downPaymentPct * 100);
-  const basePriceStr = formatBgInt(basePriceEur);
-  const downStr = formatBgInt(downPaymentRoundedEur);
-  const monthlyStr = formatBgInt(monthlyInstallmentRoundedEur);
-
   const priceBadgeText =
     vatMode === "excl_vat"
-      ? `${basePriceStr} € БЕЗ ДДС`
+      ? `${rawPriceStr} € БЕЗ ДДС`
       : vatMode === "incl_vat"
-        ? `${formatBgInt(rawPriceEur)} € С ДДС`
-        : `${formatBgInt(rawPriceEur)} €`;
+        ? `${rawPriceStr} € С ДДС`
+        : `${rawPriceStr} €`;
 
-  const downPaymentShortLabel = `${pctInt}% ПЪРВОНАЧАЛНА ВНОСКА`;
+  const downPaymentShortLabel =
+    vatMode === "excl_vat"
+      ? `${pctInt}% ПЪРВОНАЧАЛНА (ОТ ${grossPriceStr} € С ДДС)`
+      : `${pctInt}% ПЪРВОНАЧАЛНА ВНОСКА`;
   const downPaymentValueText = vatSuffix
     ? `${downStr} € ${vatSuffix}`
     : `${downStr} €`;
@@ -171,11 +182,11 @@ export function calculateCarLeasingQuote(
 
   let spokenOfferSentence: string;
   if (vatMode === "excl_vat") {
-    spokenOfferSentence = `Цена: ${basePriceStr} евро без ДДС — с ${pctInt}% първоначална вноска от ${downStr} евро без ДДС и месечна вноска ${monthlyStr} евро.`;
+    spokenOfferSentence = `Цена: ${rawPriceStr} евро без ДДС, или ${grossPriceStr} евро с ДДС — с ${pctInt}% първоначална вноска от ${downStr} евро и месечна вноска ${monthlyStr} евро.`;
   } else if (vatMode === "incl_vat") {
-    spokenOfferSentence = `Цена: ${formatBgInt(rawPriceEur)} евро — с ${pctInt}% първоначална вноска без ДДС от ${downStr} евро и месечна вноска ${monthlyStr} евро.`;
+    spokenOfferSentence = `Цена: ${rawPriceStr} евро с ДДС — с ${pctInt}% първоначална вноска от ${downStr} евро и месечна вноска ${monthlyStr} евро.`;
   } else {
-    spokenOfferSentence = `Цена: ${basePriceStr} евро — с ${pctInt}% първоначална вноска от ${downStr} евро и месечна вноска само ${monthlyStr} евро.`;
+    spokenOfferSentence = `Цена: ${rawPriceStr} евро — с ${pctInt}% първоначална вноска от ${downStr} евро и месечна вноска само ${monthlyStr} евро.`;
   }
 
   return {
@@ -184,6 +195,7 @@ export function calculateCarLeasingQuote(
     vatStatusLabel,
     vatSuffix,
     rawPriceEur,
+    grossPriceEur: Number(grossPriceEur.toFixed(2)),
     basePriceEur: Number(basePriceEur.toFixed(2)),
     downPaymentPct: params.downPaymentPct,
     downPaymentExactEur: Number(downPaymentExactEur.toFixed(2)),
