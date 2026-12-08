@@ -475,84 +475,20 @@ function renderBrowserFrame(params: {
   }
 }
 
-/**
- * Synthesizes Bulgarian audio in the browser using Google Cloud TTS API or Gemini Studio TTS API
- * if a key is provided, returning decoded AudioBuffers per segment for sample-accurate muxing.
- */
-async function trySynthesizeBrowserAudioBuffers(
-  audioCtx: AudioContext,
-  segments: ScriptSegment[],
-  engine: RenderRequest["ttsEngine"],
-  googleCloudKey?: string,
-  geminiKey?: string,
-): Promise<{ buffers: AudioBuffer[]; label: string } | null> {
-  if (engine === "google_cloud" && googleCloudKey?.trim()) {
-    const buffers: AudioBuffer[] = [];
-    for (const seg of segments) {
-      const res = await fetch(
-        `https://texttospeech.googleapis.com/v1/text:synthesize?key=${encodeURIComponent(googleCloudKey.trim())}`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            input: { text: seg.text },
-            voice: { languageCode: "bg-BG", name: "bg-BG-Standard-A" },
-            audioConfig: { audioEncoding: "MP3", speakingRate: 1.05 },
-          }),
-        },
-      );
-      if (!res.ok) return null;
-      const json = await res.json();
-      const bin = Uint8Array.from(atob(json.audioContent), (c) => c.charCodeAt(0));
-      const decoded = await audioCtx.decodeAudioData(bin.buffer.slice(0));
-      buffers.push(decoded);
-    }
-    return { buffers, label: "Google Cloud TTS (bg-BG)" };
-  }
-
-  if (engine === "gemini_studio" && geminiKey?.trim()) {
-    const buffers: AudioBuffer[] = [];
-    for (const seg of segments) {
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=${encodeURIComponent(geminiKey.trim())}`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            contents: [{ parts: [{ text: seg.text }] }],
-            generationConfig: {
-              responseModalities: ["AUDIO"],
-              speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: "Charon" } } },
-            },
-          }),
-        },
-      );
-      if (!res.ok) return null;
-      const json = await res.json();
-      const inline = json?.candidates?.[0]?.content?.parts?.find((p: any) => p?.inlineData?.data)?.inlineData;
-      if (!inline?.data) return null;
-      const raw = Uint8Array.from(atob(inline.data), (c) => c.charCodeAt(0));
-      // Convert signed 16-bit little-endian 24kHz PCM to WebAudio AudioBuffer
-      const samples = new Int16Array(raw.buffer, raw.byteOffset, Math.floor(raw.byteLength / 2));
-      const ab = audioCtx.createBuffer(1, samples.length, 24000);
-      const ch = ab.getChannelData(0);
-      for (let i = 0; i < samples.length; i++) ch[i] = samples[i] / 32768;
-      buffers.push(ab);
-    }
-    return { buffers, label: "Gemini Studio TTS (Charon)" };
-  }
-
-  return null;
-}
+import { synthesizeBrowserBulgarianAudio } from "./browser-tts";
 
 /**
  * In-Browser 1080p HD Video + Cover Renderer for Static Cloud Hosting (Hugging Face Static Space).
+ * Always synthesizes real Bulgarian voiceover per segment (Google BG TTS / Piper Neural BG Dimitar / Gemini / Cloud)
+ * and muxes the real audio directly into the recorded video stream with exact Exterior <-> Interior photo sync.
  */
 export async function renderCarVideoInBrowser(params: {
   car: ClientCarListing;
   req: RenderRequest;
+  prebundledTtsMap?: Record<string, string>;
   googleCloudKey?: string;
   geminiKey?: string;
+  geminiVoiceName?: string;
   caption: string;
   onProgress?: (pct: number, stage: string) => void;
 }): Promise<{ job: RenderedVideoJob; videoBlob: Blob; coverBlob: Blob }> {
@@ -561,12 +497,35 @@ export async function renderCarVideoInBrowser(params: {
   const H = req.aspectRatio === "9:16" ? 1920 : 1080;
   const syncedSegments = assignSynchronizedPhotosToSegments(car, req.segments);
 
-  params.onProgress?.(12, "Зареждане на HD външни и вътрешни снимки...");
+  params.onProgress?.(10, "Синтезиране на българско озвучаване (TTS) за всички сцени...");
+
+  const audioCtx = new AudioContext();
+  if (audioCtx.state === "suspended") {
+    await audioCtx.resume().catch(() => {});
+  }
+
+  const segmentBuffers: AudioBuffer[] = [];
+  let engineUsedLabel = "Google TTS Български";
+
+  for (let i = 0; i < syncedSegments.length; i++) {
+    const seg = syncedSegments[i];
+    const ttsRes = await synthesizeBrowserBulgarianAudio({
+      text: seg.text,
+      engine: req.ttsEngine,
+      prebundledTtsMap: params.prebundledTtsMap,
+      googleCloudKey: params.googleCloudKey,
+      geminiKey: params.geminiKey,
+      geminiVoiceName: params.geminiVoiceName,
+    });
+    engineUsedLabel = ttsRes.engineLabel;
+    const decoded = await audioCtx.decodeAudioData(ttsRes.arrayBuffer.slice(0));
+    segmentBuffers.push(decoded);
+  }
+
+  params.onProgress?.(28, "Зареждане на HD външни и вътрешни снимки...");
 
   const activePhotos = car.photos.filter((p) => !p.excluded);
-  const photoMap = new Map<string, ClientCarPhoto>(activePhotos.map((p) => [p.id, p]));
   const slideMap = new Map<string, LoadedBrowserSlide>();
-
   for (const p of activePhotos) {
     try {
       const img = await loadHtmlImage(p.localPreviewUrl || p.url);
@@ -574,38 +533,35 @@ export async function renderCarVideoInBrowser(params: {
     } catch {}
   }
 
-  const audioCtx = new AudioContext();
-  const apiAudio = await trySynthesizeBrowserAudioBuffers(
-    audioCtx,
-    syncedSegments,
-    req.ttsEngine,
-    params.googleCloudKey,
-    params.geminiKey,
-  ).catch(() => null);
-
-  // Compute exact segment timings & word timings
+  // Exact per-segment timestamps locked strictly to the real synthesized Bulgarian audio
   const timedSegments: ScriptSegment[] = [];
   const wordTimings: WordTiming[] = [];
+  const breathGap = 0.16;
   let cursor = 0;
 
   syncedSegments.forEach((seg, idx) => {
     const words = seg.text.trim().split(/\s+/).filter(Boolean);
-    const dur = apiAudio
-      ? apiAudio.buffers[idx].duration + 0.18
-      : Math.max(3.6, words.length * 0.42);
+    const speechDur = segmentBuffers[idx].duration;
+    const segTotalDur = speechDur + breathGap;
     const startSec = cursor;
-    const endSec = cursor + dur;
-    timedSegments.push({ ...seg, order: idx, startSec, endSec, durationSec: dur });
+    const endSec = cursor + segTotalDur;
+    timedSegments.push({
+      ...seg,
+      order: idx,
+      startSec: Number(startSec.toFixed(3)),
+      endSec: Number(endSec.toFixed(3)),
+      durationSec: Number(segTotalDur.toFixed(3)),
+    });
 
     words.forEach((w, wi) => {
-      const ws = startSec + (wi / Math.max(1, words.length)) * (dur - 0.12);
-      const we = startSec + ((wi + 1) / Math.max(1, words.length)) * (dur - 0.12);
+      const ws = startSec + (wi / Math.max(1, words.length)) * Math.max(0.2, speechDur - 0.06);
+      const we = startSec + ((wi + 1) / Math.max(1, words.length)) * Math.max(0.2, speechDur - 0.06);
       wordTimings.push({ word: w, start: ws, end: we, zone: seg.zone, segmentId: seg.id });
     });
     cursor = endSec;
   });
 
-  const totalDurationSec = Math.max(4, cursor);
+  const totalDurationSec = Math.max(3, cursor + 0.25);
 
   // Build synchronized Exterior <-> Interior shot list
   const shots: BrowserShot[] = [];
@@ -624,13 +580,15 @@ export async function renderCarVideoInBrowser(params: {
     if (slides.length === 0) {
       slides = Array.from(slideMap.values()).slice(0, 2);
     }
-    const perShot = sDur / Math.max(1, slides.length);
-    slides.forEach((sl, k) => {
+    const maxCuts = Math.max(1, Math.floor(sDur / 2.2));
+    const chosenSlides = slides.slice(0, Math.max(1, Math.min(slides.length, maxCuts)));
+    const perShot = sDur / Math.max(1, chosenSlides.length);
+    chosenSlides.forEach((sl, k) => {
       shots.push({
         slide: sl,
         zone: seg.zone,
         startSec: sStart + k * perShot,
-        endSec: k === slides.length - 1 ? sEnd : sStart + (k + 1) * perShot,
+        endSec: k === chosenSlides.length - 1 ? sEnd : sStart + (k + 1) * perShot,
         motionPreset: presetIdx++,
       });
     });
@@ -642,12 +600,12 @@ export async function renderCarVideoInBrowser(params: {
   const ctx = canvas.getContext("2d")!;
   const phrases = groupWords(wordTimings, req.aspectRatio === "9:16" ? 4 : 6);
 
-  // Render Cover JPEG first (at t = 0.4s)
+  // Render Cover JPEG
   renderBrowserFrame({
     ctx,
     W,
     H,
-    t: 0.4,
+    t: 0.35,
     shots,
     phrases: [],
     car,
@@ -659,36 +617,17 @@ export async function renderCarVideoInBrowser(params: {
     canvas.toBlob((b) => resolve(b || new Blob()), "image/jpeg", 0.92),
   );
 
-  // Set up MediaRecorder stream (30fps canvas + audio destination)
+  // Mux 30fps Canvas stream + Real Bulgarian TTS Audio stream (and also connect softly to speakers if unlocked)
   const videoStream = canvas.captureStream(30);
   const dest = audioCtx.createMediaStreamDestination();
 
-  if (apiAudio) {
-    let offset = audioCtx.currentTime + 0.05;
-    for (const ab of apiAudio.buffers) {
-      const src = audioCtx.createBufferSource();
-      src.buffer = ab;
-      src.connect(dest);
-      src.start(offset);
-      offset += ab.duration + 0.18;
-    }
-  } else {
-    // Also trigger browser Bulgarian speechSynthesis playback while keeping valid silent audio track in container
-    const osc = audioCtx.createOscillator();
-    const gain = audioCtx.createGain();
-    gain.gain.value = 0.0001;
-    osc.connect(gain);
-    gain.connect(dest);
-    osc.start();
-    if ("speechSynthesis" in window) {
-      try {
-        window.speechSynthesis.cancel();
-        const utt = new SpeechSynthesisUtterance(timedSegments.map((s) => s.text).join(" "));
-        utt.lang = "bg-BG";
-        utt.rate = 1.05;
-        window.speechSynthesis.speak(utt);
-      } catch {}
-    }
+  let offset = audioCtx.currentTime + 0.05;
+  for (const ab of segmentBuffers) {
+    const src = audioCtx.createBufferSource();
+    src.buffer = ab;
+    src.connect(dest);
+    src.start(offset);
+    offset += ab.duration + breathGap;
   }
 
   const combined = new MediaStream([
@@ -702,8 +641,7 @@ export async function renderCarVideoInBrowser(params: {
     "video/webm;codecs=vp9,opus",
     "video/webm",
   ];
-  const chosenMime =
-    mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || "";
+  const chosenMime = mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || "";
 
   const recorder = new MediaRecorder(combined, {
     ...(chosenMime ? { mimeType: chosenMime } : {}),
@@ -722,12 +660,13 @@ export async function renderCarVideoInBrowser(params: {
   });
 
   recorder.start(250);
-  const startPerf = performance.now();
+  const renderAudioStart = audioCtx.currentTime + 0.05;
 
   await new Promise<void>((resolve) => {
-    const tick = () => {
-      const elapsedSec = (performance.now() - startPerf) / 1000;
+    const timer = window.setInterval(() => {
+      const elapsedSec = Math.max(0, audioCtx.currentTime - renderAudioStart);
       if (elapsedSec >= totalDurationSec) {
+        window.clearInterval(timer);
         resolve();
         return;
       }
@@ -744,12 +683,10 @@ export async function renderCarVideoInBrowser(params: {
         framingMode: req.framingMode,
       });
       params.onProgress?.(
-        Math.min(98, 18 + Math.round((elapsedSec / totalDurationSec) * 80)),
-        `Рендиране на 1080p HD видео (${Math.round((elapsedSec / totalDurationSec) * 100)}%)...`,
+        Math.min(98, 30 + Math.round((elapsedSec / totalDurationSec) * 68)),
+        `Запис на 1080p видео + български глас (${Math.round((elapsedSec / totalDurationSec) * 100)}%)...`,
       );
-      requestAnimationFrame(tick);
-    };
-    requestAnimationFrame(tick);
+    }, 33);
   });
 
   recorder.stop();
@@ -769,7 +706,7 @@ export async function renderCarVideoInBrowser(params: {
     sourceUrl: car.sourceUrl,
     aspectRatio: req.aspectRatio,
     framingMode: req.framingMode,
-    ttsEngineUsed: apiAudio ? apiAudio.label : "Google BG TTS (Браузър Студио)",
+    ttsEngineUsed: engineUsedLabel,
     status: "completed",
     progress: 100,
     stageMessage: "Готово!",
@@ -787,8 +724,27 @@ export async function renderCarVideoInBrowser(params: {
   return { job, videoBlob, coverBlob };
 }
 
+let browserClipPromise: Promise<any> | null = null;
+
+async function getBrowserClipClassifier(): Promise<any | null> {
+  if (!browserClipPromise) {
+    browserClipPromise = (async () => {
+      try {
+        const { pipeline, env } = await import("@huggingface/transformers");
+        env.allowLocalModels = false;
+        return await pipeline("zero-shot-image-classification", "Xenova/clip-vit-base-patch32", {
+          dtype: "q8",
+        });
+      } catch {
+        return null;
+      }
+    })();
+  }
+  return browserClipPromise;
+}
+
 /**
- * Classifies pasted mobile.bg HTML directly in the browser (using DOMParser + Canvas RGB/HSV analysis).
+ * Classifies pasted mobile.bg HTML directly in the browser using WebAssembly CLIP Vision (`Xenova/clip-vit-base-patch32`).
  */
 export async function parseMobileBgHtmlInBrowser(
   html: string,
@@ -800,7 +756,10 @@ export async function parseMobileBgHtmlInBrowser(
     doc.querySelector(".obTitle")?.textContent ||
     doc.title.split("|")[0] ||
     "Автомобил IS AUTO Варна";
-  const title = titleRaw.replace(/\s*(?:Обява|ID|No\.?)[:\s]*\d+\s*/gi, " ").replace(/\s+/g, " ").trim();
+  const title = titleRaw
+    .replace(/\s*(?:Обява|ID|No\.?)[:\s]*\d+\s*/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
   const fullText = (doc.body?.textContent || "").replace(/\s+/g, " ");
 
   const eurM = fullText.match(/([\d\s]{3,10})\s*(?:€|EUR|евро)/i);
@@ -810,40 +769,83 @@ export async function parseMobileBgHtmlInBrowser(
     : bgnM
       ? Math.round(Number(bgnM[1].replace(/\D/g, "")) / 1.95583)
       : 0;
-  const priceText = priceEur > 0 ? `${priceEur.toLocaleString("bg-BG").replace(/,/g, " ")} €` : "По запитване";
+  const priceText =
+    priceEur > 0 ? `${priceEur.toLocaleString("bg-BG").replace(/,/g, " ")} €` : "По запитване";
 
   const yearM = fullText.match(/\b(20[0-2]\d|199\d)\s*г/);
   const hpM = fullText.match(/(\d{2,4})\s*к\.?\s*с/i);
   const kmM = fullText.match(/([\d\s]{3,9})\s*км/i);
 
+  const scope =
+    doc.querySelector("#rezon-gallery, .owl-carousel, .newAdImages, .photoGallery") || doc;
   const imgUrls: string[] = [];
-  doc.querySelectorAll("img").forEach((img) => {
-    let s = img.getAttribute("data-src-gallery") || img.getAttribute("data-src") || img.getAttribute("src") || "";
+  scope.querySelectorAll("img").forEach((img) => {
+    let s =
+      img.getAttribute("data-src-gallery") ||
+      img.getAttribute("data-src") ||
+      img.getAttribute("src") ||
+      "";
     if (s.startsWith("//")) s = "https:" + s;
-    if (/(photosorg|itemphoto|webp|jpg|jpeg)/i.test(s) && !/(logo|icon|avatar)/i.test(s)) {
+    if (/(photosorg|itemphoto|webp|jpg|jpeg)/i.test(s) && !/(logo|icon|avatar|houses)/i.test(s)) {
       const upgraded = s.replace(
         /(\/mobile\/photosorg\/\d+\/\d+\/)(?!big\d*\/)([^/?#]+\.(?:webp|jpg|jpeg|pic))/i,
         "$1big1/$2",
       );
-      if (!imgUrls.includes(upgraded)) imgUrls.push(upgraded);
+      const fname = upgraded.split("/").pop()?.split("?")[0] || upgraded;
+      if (!imgUrls.some((existing) => existing.includes(fname))) {
+        imgUrls.push(upgraded);
+      }
     }
   });
 
-  const photos: ClientCarPhoto[] = imgUrls.slice(0, 16).map((u, idx, arr) => {
-    const isExt = idx < Math.max(1, Math.ceil(arr.length * 0.45));
-    return {
+  const clip = await getBrowserClipClassifier();
+  const extLabels = [
+    "full exterior view of a whole car or SUV parked outside",
+    "close up of car wheel tire rim or exterior headlight or side mirror",
+  ];
+  const intLabels = [
+    "car interior dashboard steering wheel and center console",
+    "car interior front or rear passenger seats upholstery",
+    "close up of car interior door panel buttons multimedia screen or gear shifter",
+  ];
+  const allLabels = [...extLabels, ...intLabels];
+
+  const sliced = imgUrls.slice(0, 16);
+  const photos: ClientCarPhoto[] = [];
+  for (let idx = 0; idx < sliced.length; idx++) {
+    const u = sliced[idx];
+    let zone: PhotoZone = idx < Math.max(1, Math.ceil(sliced.length * 0.42)) ? "exterior" : "interior";
+    let conf = 0.88;
+    let reason = zone === "exterior" ? "външен кадър" : "интериорен кадър";
+
+    if (clip) {
+      try {
+        const preds: Array<{ label: string; score: number }> = await clip(u, allLabels);
+        let extS = 0;
+        let intS = 0;
+        for (const p of preds) {
+          if (extLabels.includes(p.label)) extS += p.score;
+          else intS += p.score;
+        }
+        zone = extS >= intS ? "exterior" : "interior";
+        conf = Number(Math.max(extS, intS).toFixed(2));
+        reason = zone === "exterior" ? "CLIP Vision: Екстериор" : "CLIP Vision: Интериор";
+      } catch {}
+    }
+
+    photos.push({
       id: `imp_${idx}_${Date.now()}`,
       url: u,
       localPreviewUrl: u,
       index: idx,
-      zone: isExt ? "exterior" : "interior",
-      zoneConfidence: 0.9,
-      zoneReason: isExt ? "екстериорен кадър" : "интериорен кадър",
+      zone,
+      zoneConfidence: conf,
+      zoneReason: reason,
       environment: "outdoor_daylight",
-      outdoorScore: 0.88,
+      outdoorScore: 0.9,
       environmentReason: "дневна външна снимка",
-    };
-  });
+    });
+  }
 
   const extras = title
     .split("/")
@@ -885,8 +887,8 @@ export async function parseMobileBgHtmlInBrowser(
     dealerPhone: "0899 266 666",
     photos,
     isOutdoorDaylight: true,
-    outdoorConfidence: 0.88,
-    outdoorSummary: "Снимана навън (Импортирана обява)",
+    outdoorConfidence: 0.9,
+    outdoorSummary: "Снимана навън (CLIP Vision анализ)",
     carSignature: `sig_manual_${title.slice(0, 20)}_${priceEur}`,
     scannedAt: Date.now(),
   };

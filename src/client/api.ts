@@ -158,7 +158,12 @@ export const studioApi = {
           body: JSON.stringify({ carId, segments, autoDetectZones }),
         }),
 
-  previewTts: async (params: { text: string; engine: TtsEngineType; voiceName?: string }) =>
+  previewTts: async (params: {
+    text: string;
+    engine: TtsEngineType;
+    voiceName?: string;
+    carId?: string;
+  }) =>
     (await detectMode()) === "static_cloud"
       ? serverlessStudioApi.previewTts(params)
       : requestJson<{
@@ -171,9 +176,12 @@ export const studioApi = {
           body: JSON.stringify(params),
         }),
 
-  renderVideo: async (payload: RenderRequest) =>
+  renderVideo: async (
+    payload: RenderRequest,
+    onProgress?: (pct: number, stage: string) => void,
+  ) =>
     (await detectMode()) === "static_cloud"
-      ? serverlessStudioApi.renderVideo(payload)
+      ? serverlessStudioApi.renderVideo(payload, onProgress)
       : requestJson<{ ok: boolean; job: RenderedVideoJob }>("/api/render", {
           method: "POST",
           body: JSON.stringify(payload),

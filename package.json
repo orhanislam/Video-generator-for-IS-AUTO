@@ -10,9 +10,12 @@
     "build": "vite build",
     "start": "NODE_ENV=production tsx src/server/index.ts",
     "typecheck": "tsc --noEmit",
-    "test": "tsx src/server/__tests__/studio-pipeline.test.ts"
+    "test": "tsx src/server/__tests__/studio-pipeline.test.ts",
+    "deploy:hf": "node scripts/deploy-hf-space.mjs"
   },
   "dependencies": {
+    "@huggingface/transformers": "^4.3.2",
+    "@mintplex-labs/piper-tts-web": "^1.0.5",
     "@napi-rs/canvas": "^0.1.68",
     "cheerio": "^1.0.0",
     "cors": "^2.8.5",

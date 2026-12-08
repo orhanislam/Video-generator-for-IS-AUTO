@@ -60,13 +60,22 @@ async function main() {
   const staticCarsDir = path.join(staticDataDir, "cars");
   await fs.mkdir(staticCarsDir, { recursive: true });
 
-  // 3. Package real scanned IS AUTO Varna inventory & JSON base64 photo packs
+  // 3. Pre-synthesize real Google Bulgarian TTS MP3 packs for all cars & presets
+  console.log("[hf-deploy] Pre-synthesizing real Bulgarian Google TTS voiceover packs...");
+  await execFileAsync("./node_modules/.bin/tsx", ["scripts/build-static-tts-pack.ts"]);
+
+  // 4. Package real CLIP-classified IS AUTO Varna inventory + JSON photo & TTS bundles
   const dataDir = path.resolve(process.cwd(), "data");
   const rawInv = JSON.parse(
     await fs.readFile(path.join(dataDir, "inventory.json"), "utf-8").catch(() => "[]"),
   );
   const rawDiag = JSON.parse(
     await fs.readFile(path.join(dataDir, "scan-diagnostics.json"), "utf-8").catch(() => "null"),
+  );
+  const carTtsPacks = JSON.parse(
+    await fs
+      .readFile(path.join(dataDir, "cache", "car-tts-packs.json"), "utf-8")
+      .catch(() => "{}"),
   );
 
   const exportedCars = [];
@@ -111,7 +120,10 @@ async function main() {
 
     await fs.writeFile(
       path.join(staticCarsDir, `${car.id}.json`),
-      JSON.stringify(carPhotoPack),
+      JSON.stringify({
+        photos: carPhotoPack,
+        tts: carTtsPacks[car.id] || {},
+      }),
       "utf-8",
     );
 

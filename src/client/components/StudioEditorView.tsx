@@ -232,11 +232,14 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     setPreviewingAudioId(idKey);
     setFeedback(null);
     try {
-      const res = await studioApi.previewTts({ text, engine: ttsEngine });
+      const res = await studioApi.previewTts({ text, engine: ttsEngine, carId: car.id });
       setAudioPreviewUrl(res.audioDataUrl);
       setAudioEngineLabel(`${res.engineLabel} (${res.durationSec.toFixed(1)} сек.)`);
       setTimeout(() => {
-        audioRef.current?.play().catch(() => {});
+        if (audioRef.current) {
+          audioRef.current.load();
+          audioRef.current.play().catch(() => {});
+        }
       }, 60);
     } catch (err: any) {
       setFeedback({ type: "error", text: err.message });
@@ -266,7 +269,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     setFeedback(null);
     setRenderStatusMsg("Синтезиране на българско озвучаване и рендиране на 1080p HD видео...");
 
-    // Poll job progress every 1.4s while rendering
+    // Poll job progress every 1.4s while rendering (Node server mode)
     const poll = window.setInterval(async () => {
       try {
         const res = await studioApi.getJobs();
@@ -280,14 +283,19 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     }, 1400);
 
     try {
-      const res = await studioApi.renderVideo({
-        carId: car.id,
-        segments,
-        aspectRatio,
-        framingMode,
-        ttsEngine,
-        branding,
-      });
+      const res = await studioApi.renderVideo(
+        {
+          carId: car.id,
+          segments,
+          aspectRatio,
+          framingMode,
+          ttsEngine,
+          branding,
+        },
+        (pct, stage) => {
+          setRenderStatusMsg(`${stage} (${pct}%)`);
+        },
+      );
       setActiveJob(res.job);
       setSegments(res.job.segments);
       onJobCompleted(res.job);
@@ -555,6 +563,23 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
             <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
               <button
                 type="button"
+                className="btn btn-primary btn-sm"
+                disabled={previewingAudioId === "full_script" || segments.length === 0}
+                onClick={() =>
+                  handlePreviewVoice(
+                    segments
+                      .map((s) => s.text.trim())
+                      .filter(Boolean)
+                      .join(" "),
+                    "full_script",
+                  )
+                }
+              >
+                <Volume2 size={14} />
+                {previewingAudioId === "full_script" ? "Синтез..." : "Чуй целия сценарий"}
+              </button>
+              <button
+                type="button"
                 className="btn btn-secondary btn-sm"
                 disabled={loadingScript}
                 onClick={() => handleRegenerateScript("dynamic_reel")}
@@ -623,7 +648,12 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                 }}
               >
                 <span style={{ fontSize: 12.5, fontWeight: 700 }}>{audioEngineLabel}</span>
-                <audio ref={audioRef} src={audioPreviewUrl} controls style={{ height: 32, flex: 1 }} />
+                <audio
+                  ref={audioRef}
+                  src={audioPreviewUrl}
+                  controls
+                  style={{ height: 32, flex: 1 }}
+                />
               </div>
             )}
 

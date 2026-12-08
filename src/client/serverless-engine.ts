@@ -18,11 +18,12 @@ import {
   type ScriptStylePreset,
 } from "../shared/script-sync";
 import type { BootstrapResponse, ClientCarListing } from "./api";
+import { synthesizeBrowserBulgarianAudio } from "./browser-tts";
 import { parseMobileBgHtmlInBrowser, renderCarVideoInBrowser } from "./browser-video-renderer";
 
 const LS_SETTINGS = "isauto_studio_settings_v1";
 const LS_AUTOPILOT = "isauto_studio_autopilot_v1";
-const LS_INVENTORY = "isauto_studio_inventory_v1";
+const LS_INVENTORY = "isauto_studio_inventory_v2_clip";
 const LS_JOBS = "isauto_studio_jobs_v1";
 const LS_LEDGER = "isauto_studio_ledger_v1";
 
@@ -121,20 +122,35 @@ function hydratePublishedFlag(
   }));
 }
 
-const staticCarPhotoPackCache = new Map<string, Record<string, string>>();
+interface StaticCarBundle {
+  photos: Record<string, string>;
+  tts: Record<string, string>;
+}
 
-async function loadStaticCarPhotoPack(carId: string): Promise<Record<string, string>> {
-  const cached = staticCarPhotoPackCache.get(carId);
+const staticCarBundleCache = new Map<string, StaticCarBundle>();
+
+async function loadStaticCarBundle(carId: string): Promise<StaticCarBundle> {
+  const cached = staticCarBundleCache.get(carId);
   if (cached) return cached;
   try {
     const res = await fetch(`./static-data/cars/${encodeURIComponent(carId)}.json`);
     if (res.ok) {
-      const data = (await res.json()) as Record<string, string>;
-      staticCarPhotoPackCache.set(carId, data);
-      return data;
+      const raw = (await res.json()) as any;
+      const bundle: StaticCarBundle =
+        raw && typeof raw === "object" && ("photos" in raw || "tts" in raw)
+          ? {
+              photos: (raw.photos as Record<string, string>) || {},
+              tts: (raw.tts as Record<string, string>) || {},
+            }
+          : {
+              photos: (raw as Record<string, string>) || {},
+              tts: {},
+            };
+      staticCarBundleCache.set(carId, bundle);
+      return bundle;
     }
   } catch {}
-  return {};
+  return { photos: {}, tts: {} };
 }
 
 export const serverlessStudioApi = {
@@ -212,12 +228,12 @@ export const serverlessStudioApi = {
   },
 
   async getCarThumbnails(carId: string) {
-    const [boot, pack] = await Promise.all([this.bootstrap(), loadStaticCarPhotoPack(carId)]);
+    const [boot, bundle] = await Promise.all([this.bootstrap(), loadStaticCarBundle(carId)]);
     const car = boot.inventory.find((c) => c.id === carId);
     const thumbnails: Record<string, string> = {};
     if (car) {
       for (const p of car.photos) {
-        thumbnails[p.id] = pack[p.id] || p.localPreviewUrl || p.url;
+        thumbnails[p.id] = bundle.photos[p.id] || p.localPreviewUrl || p.url;
       }
     }
     return { ok: true, thumbnails };
@@ -292,48 +308,47 @@ export const serverlessStudioApi = {
     return { ok: true, segments: assignSynchronizedPhotosToSegments(car, norm) };
   },
 
-  async previewTts(params: { text: string; engine: TtsEngineType }) {
+  async previewTts(params: {
+    text: string;
+    engine: TtsEngineType;
+    voiceName?: string;
+    carId?: string;
+  }) {
     const boot = await this.bootstrap();
-    const qText = params.text.slice(0, 180);
-
-    if (params.engine === "google_cloud" && boot.settings.googleCloudTtsApiKey) {
-      const res = await fetch(
-        `https://texttospeech.googleapis.com/v1/text:synthesize?key=${encodeURIComponent(boot.settings.googleCloudTtsApiKey)}`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            input: { text: params.text },
-            voice: { languageCode: "bg-BG", name: "bg-BG-Standard-A" },
-            audioConfig: { audioEncoding: "MP3", speakingRate: 1.04 },
-          }),
-        },
-      );
-      if (res.ok) {
-        const j = await res.json();
-        return {
-          ok: true,
-          engineLabel: "Google Cloud TTS (bg-BG)",
-          durationSec: Math.max(2, params.text.split(/\s+/).length * 0.42),
-          audioDataUrl: `data:audio/mpeg;base64,${j.audioContent}`,
-        };
+    let prebundledTtsMap: Record<string, string> = {};
+    if (params.carId) {
+      const bundle = await loadStaticCarBundle(params.carId);
+      prebundledTtsMap = bundle.tts;
+    } else {
+      for (const b of staticCarBundleCache.values()) {
+        Object.assign(prebundledTtsMap, b.tts);
       }
     }
 
-    // Direct Google Bulgarian TTS URL works natively in <audio src="..."> (`cross-origin-resource-policy: cross-origin`)
-    const gUrl = `https://translate.googleapis.com/translate_tts?ie=UTF-8&tl=bg&client=tw-ob&q=${encodeURIComponent(qText)}`;
+    const res = await synthesizeBrowserBulgarianAudio({
+      text: params.text,
+      engine: params.engine,
+      prebundledTtsMap,
+      googleCloudKey: boot.settings.googleCloudTtsApiKey,
+      geminiKey: boot.settings.geminiApiKey,
+      geminiVoiceName: params.voiceName || boot.settings.geminiVoiceName,
+    });
+
     return {
       ok: true,
-      engineLabel: "Google TTS Български (Вграден безплатен)",
-      durationSec: Math.max(2, qText.split(/\s+/).length * 0.44),
-      audioDataUrl: gUrl,
+      engineLabel: res.engineLabel,
+      durationSec: res.durationSec,
+      audioDataUrl: res.audioDataUrl,
     };
   },
 
-  async renderVideo(payload: RenderRequest) {
-    const [boot, pack] = await Promise.all([
+  async renderVideo(
+    payload: RenderRequest,
+    onProgress?: (pct: number, stage: string) => void,
+  ) {
+    const [boot, bundle] = await Promise.all([
       this.bootstrap(),
-      loadStaticCarPhotoPack(payload.carId),
+      loadStaticCarBundle(payload.carId),
     ]);
     const rawCar = boot.inventory.find((c) => c.id === payload.carId);
     if (!rawCar) throw new Error("Избраният автомобил не е намерен.");
@@ -342,16 +357,19 @@ export const serverlessStudioApi = {
       ...rawCar,
       photos: rawCar.photos.map((p) => ({
         ...p,
-        localPreviewUrl: pack[p.id] || p.localPreviewUrl || p.url,
+        localPreviewUrl: bundle.photos[p.id] || p.localPreviewUrl || p.url,
       })),
     };
 
     const rendered = await renderCarVideoInBrowser({
       car,
       req: payload,
+      prebundledTtsMap: bundle.tts,
       googleCloudKey: boot.settings.googleCloudTtsApiKey,
       geminiKey: boot.settings.geminiApiKey,
+      geminiVoiceName: boot.settings.geminiVoiceName,
       caption: buildCaption(car),
+      onProgress,
     });
 
     inMemoryBlobs.set(rendered.job.id, {
