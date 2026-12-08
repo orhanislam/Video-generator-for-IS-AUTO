@@ -247,6 +247,10 @@ export function normalizeBulgarianCarTextForStudioTts(rawText: string): string {
     /\b(\d{1,7})\s*(?:км\.?|километра)(?=\s|$|[,.!?])/gi,
     (_m, n) => `${integerToBulgarianWords(Number(n), "masculine")} километра`,
   );
+  t = t.replace(/\b(\d{1,3})\s*%/g, (_m, n) => {
+    const val = Number(n);
+    return val === 1 ? "един процент" : `${integerToBulgarianWords(val, "masculine")} процента`;
+  });
 
   // 7. Popular car makes, models, & automotive abbreviations in Cyrillic phonetics so TTS
   // never pronounces raw slashes ("наклонена черта"), abbreviations, or slurred acronyms
@@ -254,6 +258,7 @@ export function normalizeBulgarianCarTextForStudioTts(rawText: string): string {
     [/(?<!\p{L})ИС\s*АУТО(?!\p{L})/giu, "И Ес Ауто"],
     [/\bIS\s*AUTO\b/gi, "И Ес Ауто"],
     [/\bISauto\b/gi, "И Ес Ауто"],
+    [/(?<!\p{L})ДДС(?!\p{L})/giu, "Де Де Се"],
     [/(?<!\p{L})Дистр\.?(?!\p{L})/giu, "Дистроник"],
     [/(?<!\p{L})МултиВолан(?!\p{L})/gu, "мултиволан"],
     [/\bStart\s*\/\s*Stop\b/gi, "Старт Стоп"],

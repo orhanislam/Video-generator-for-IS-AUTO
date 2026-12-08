@@ -2,7 +2,7 @@ import fs from "fs/promises";
 import path from "path";
 import crypto from "crypto";
 import sharp from "sharp";
-import type { ClassifiedPhoto, OutdoorEnvironment, PhotoZone } from "../shared/types.js";
+import type { ClassifiedPhoto, OutdoorEnvironment, PhotoShotTag, PhotoZone } from "../shared/types.js";
 import { PHOTO_CACHE_DIR, ensureDataDirs } from "./storage.js";
 
 export interface RawPhotoAnalysisMetrics {
@@ -22,28 +22,112 @@ export interface RawPhotoAnalysisMetrics {
   plateWhitePx: number;
 }
 
+export const PHOTO_SHOT_LABELS_BG: Record<PhotoShotTag, string> = {
+  ext_front_hero: "Екстериор • Отпред",
+  ext_side_profile: "Екстериор • Профил",
+  ext_rear: "Екстериор • Отзад",
+  ext_detail: "Екстериор • Детайл",
+  int_cockpit: "Интериор • Волан и табло",
+  int_screen_console: "Интериор • Мултимедия",
+  int_front_seats: "Интериор • Предни седалки",
+  int_rear_seats: "Интериор • Задни седалки",
+  int_detail: "Интериор • Детайл",
+};
+
 const CLIP_BINARY_EXT = "a photo of a car seen from the outside";
 const CLIP_BINARY_INT = "a photo taken inside a car cabin interior";
 
-const CLIP_EXT_FULL_LABELS = [
-  "exterior photo of a whole car, sedan, coupe, SUV, or pickup truck parked outside",
-  "front, side, or rear exterior view of a car with license plate outside a building",
+interface ClipShotPromptDef {
+  label: string;
+  zone: PhotoZone;
+  shotTag: PhotoShotTag;
+  isFullExterior: boolean;
+  reasonBg: string;
+}
+
+const CLIP_SHOT_PROMPT_DEFS: ClipShotPromptDef[] = [
+  {
+    label: "front three-quarter exterior view of a whole car showing grille and headlights outdoors",
+    zone: "exterior",
+    shotTag: "ext_front_hero",
+    isFullExterior: true,
+    reasonBg: "CLIP Vision: външен изглед отпред / три четвърти",
+  },
+  {
+    label: "side profile exterior view of a whole car showing doors and silhouette outdoors",
+    zone: "exterior",
+    shotTag: "ext_side_profile",
+    isFullExterior: true,
+    reasonBg: "CLIP Vision: цял страничен профил на автомобила",
+  },
+  {
+    label: "rear exterior view of a car showing taillights, trunk, and bumper outdoors",
+    zone: "exterior",
+    shotTag: "ext_rear",
+    isFullExterior: true,
+    reasonBg: "CLIP Vision: външен изглед отзад и стопове",
+  },
+  {
+    label: "close-up exterior photo of a car alloy wheel, tire, headlight, or side mirror",
+    zone: "exterior",
+    shotTag: "ext_detail",
+    isFullExterior: false,
+    reasonBg: "CLIP Vision: външен детайл (джанта / фар / огледало)",
+  },
+  {
+    label: "exterior view of an open pickup truck cargo bed or open trunk from outside",
+    zone: "exterior",
+    shotTag: "ext_rear",
+    isFullExterior: false,
+    reasonBg: "CLIP Vision: външна каросерия / багажник отвън",
+  },
+  {
+    label: "interior view inside a car cabin showing steering wheel, dashboard, and gauges",
+    zone: "interior",
+    shotTag: "int_cockpit",
+    isFullExterior: false,
+    reasonBg: "CLIP Vision: интериор — волан, табло и уреди",
+  },
+  {
+    label: "close-up interior photo of car infotainment screen, backup camera display, or center console",
+    zone: "interior",
+    shotTag: "int_screen_console",
+    isFullExterior: false,
+    reasonBg: "CLIP Vision: интериор — мултимедия, навигация и конзола",
+  },
+  {
+    label: "interior photo of front driver and passenger seats upholstery inside a car cabin",
+    zone: "interior",
+    shotTag: "int_front_seats",
+    isFullExterior: false,
+    reasonBg: "CLIP Vision: интериор — предни седалки и салон",
+  },
+  {
+    label: "interior photo of rear passenger back seats bench inside a car cabin",
+    zone: "interior",
+    shotTag: "int_rear_seats",
+    isFullExterior: false,
+    reasonBg: "CLIP Vision: интериор — задни седалки",
+  },
+  {
+    label: "close-up interior photo of car door panel buttons, speaker grille, sunroof, or switch",
+    zone: "interior",
+    shotTag: "int_detail",
+    isFullExterior: false,
+    reasonBg: "CLIP Vision: интериор — бутони, озвучаване и детайли",
+  },
 ];
-const CLIP_EXT_DETAIL_LABELS = [
-  "close-up exterior photo of a car wheel, tire, alloy rim, headlight, or side mirror",
-  "exterior view of an open pickup truck cargo bed or car trunk from outside",
-];
-const CLIP_INT_LABELS = [
-  "interior view inside a car cabin showing steering wheel, dashboard, and gauges",
-  "interior photo of car front seats or rear passenger seats upholstery inside cabin",
-  "close-up interior photo of car infotainment screen, backup camera display, or gear shifter",
-  "close-up interior photo of car door panel buttons, speaker grille, sunroof, or trunk switch",
-];
-const CLIP_ALL_ZONE_LABELS = [
-  ...CLIP_EXT_FULL_LABELS,
-  ...CLIP_EXT_DETAIL_LABELS,
-  ...CLIP_INT_LABELS,
-];
+
+const CLIP_EXT_FULL_LABELS = CLIP_SHOT_PROMPT_DEFS.filter(
+  (d) => d.zone === "exterior" && d.isFullExterior,
+).map((d) => d.label);
+const CLIP_EXT_DETAIL_LABELS = CLIP_SHOT_PROMPT_DEFS.filter(
+  (d) => d.zone === "exterior" && !d.isFullExterior,
+).map((d) => d.label);
+const CLIP_INT_LABELS = CLIP_SHOT_PROMPT_DEFS.filter((d) => d.zone === "interior").map(
+  (d) => d.label,
+);
+const CLIP_ALL_ZONE_LABELS = CLIP_SHOT_PROMPT_DEFS.map((d) => d.label);
 
 const CLIP_OUTDOOR_LABEL =
   "a car parked outdoors in open natural daylight on asphalt in front of a building or trees";
@@ -310,21 +394,243 @@ function scorePhotoOutdoorDaylight(
   };
 }
 
-const BULGARIAN_CLIP_REASON_MAP: Record<string, string> = {
-  [CLIP_EXT_FULL_LABELS[0]]: "CLIP Vision: цял външен изглед на автомобила",
-  [CLIP_EXT_FULL_LABELS[1]]: "CLIP Vision: външен изглед (отпред / профил / отзад)",
-  [CLIP_EXT_DETAIL_LABELS[0]]: "CLIP Vision: външен детайл (джанта / фар / огледало)",
-  [CLIP_EXT_DETAIL_LABELS[1]]: "CLIP Vision: външна каросерия / багажник отвън",
-  [CLIP_INT_LABELS[0]]: "CLIP Vision: интериор — волан, табло и уреди",
-  [CLIP_INT_LABELS[1]]: "CLIP Vision: интериор — предни / задни седалки и салон",
-  [CLIP_INT_LABELS[2]]: "CLIP Vision: интериор — мултимедия, камера и скоростен лост",
-  [CLIP_INT_LABELS[3]]: "CLIP Vision: интериор — бутони на врата, озвучаване и детайли",
+const PROMPT_DEF_BY_LABEL = new Map<string, ClipShotPromptDef>(
+  CLIP_SHOT_PROMPT_DEFS.map((d) => [d.label, d]),
+);
+
+const SHOT_TAG_SORT_ORDER: Record<PhotoShotTag, number> = {
+  ext_front_hero: 0,
+  ext_side_profile: 1,
+  ext_rear: 2,
+  ext_detail: 3,
+  int_cockpit: 10,
+  int_screen_console: 11,
+  int_front_seats: 12,
+  int_rear_seats: 13,
+  int_detail: 14,
 };
 
+async function analyzePreparedEntries(
+  rawEntries: Array<{
+    id?: string;
+    url: string;
+    localPath: string;
+    index: number;
+    metrics: RawPhotoAnalysisMetrics;
+    manualZone?: PhotoZone;
+    excluded?: boolean;
+  }>,
+): Promise<{
+  photos: ClassifiedPhoto[];
+  isOutdoorDaylight: boolean;
+  outdoorConfidence: number;
+  outdoorSummary: string;
+}> {
+  const total = rawEntries.length;
+  if (total === 0) {
+    return {
+      photos: [],
+      isOutdoorDaylight: false,
+      outdoorConfidence: 0,
+      outdoorSummary: "Няма достъпни снимки за анализ",
+    };
+  }
+
+  const clip = await getClipZeroShotClassifier();
+
+  const classifiedItems: Array<{
+    photo: ClassifiedPhoto;
+    isFullExterior: boolean;
+  }> = [];
+
+  for (let idx = 0; idx < rawEntries.length; idx++) {
+    const entry = rawEntries[idx];
+    let zone: PhotoZone = entry.manualZone || "exterior";
+    let confidence = 0.85;
+    let reason = "";
+    let shotTag: PhotoShotTag = zone === "exterior" ? "ext_front_hero" : "int_cockpit";
+    let isFullExterior = zone === "exterior";
+    let clipOutdoorProb: number | undefined;
+
+    if (clip) {
+      try {
+        const [binPreds, finePreds]: [
+          Array<{ label: string; score: number }>,
+          Array<{ label: string; score: number }>,
+        ] = await Promise.all([
+          clip(entry.localPath, [CLIP_BINARY_EXT, CLIP_BINARY_INT]),
+          clip(entry.localPath, CLIP_ALL_ZONE_LABELS),
+        ]);
+
+        const binaryExtScore = binPreds.find((p) => p.label === CLIP_BINARY_EXT)?.score ?? 0.5;
+
+        let extFullScore = 0;
+        let extDetailScore = 0;
+
+        for (const p of finePreds) {
+          if (CLIP_EXT_FULL_LABELS.includes(p.label)) extFullScore += p.score;
+          else if (CLIP_EXT_DETAIL_LABELS.includes(p.label)) extDetailScore += p.score;
+        }
+
+        const fineExtScore = extFullScore + extDetailScore;
+        const ensembleExtScore = binaryExtScore * 0.55 + fineExtScore * 0.45;
+        const ensembleIntScore = 1 - ensembleExtScore;
+
+        if (!entry.manualZone) {
+          zone = ensembleExtScore >= 0.5 ? "exterior" : "interior";
+        }
+        confidence = entry.manualZone
+          ? 0.99
+          : Number(Math.max(ensembleExtScore, ensembleIntScore).toFixed(2));
+
+        const matchingZonePred = finePreds.find((p) => {
+          const def = PROMPT_DEF_BY_LABEL.get(p.label);
+          return def?.zone === zone;
+        });
+        const bestDef = matchingZonePred ? PROMPT_DEF_BY_LABEL.get(matchingZonePred.label) : undefined;
+
+        shotTag =
+          bestDef?.shotTag ||
+          (zone === "exterior" ? (extDetailScore > extFullScore ? "ext_detail" : "ext_front_hero") : "int_cockpit");
+
+        // Keep listing cover image #0 as front hero if CLIP saw exterior full body
+        if (zone === "exterior" && entry.index === 0 && shotTag === "ext_detail" && extFullScore >= 0.28) {
+          shotTag = "ext_front_hero";
+        }
+
+        isFullExterior =
+          zone === "exterior" &&
+          shotTag !== "ext_detail" &&
+          binaryExtScore >= 0.65 &&
+          extDetailScore < 0.55;
+
+        reason =
+          bestDef?.reasonBg ||
+          (zone === "exterior" ? "CLIP Vision: Екстериор" : "CLIP Vision: Интериор");
+
+        // Evaluate CLIP outdoor vs indoor on the first 4 full exterior shots
+        if (zone === "exterior" && isFullExterior && idx < 5) {
+          const envPreds: Array<{ label: string; score: number }> = await clip(entry.localPath, [
+            CLIP_OUTDOOR_LABEL,
+            CLIP_INDOOR_LABEL,
+          ]);
+          const outPred = envPreds.find((x) => x.label === CLIP_OUTDOOR_LABEL);
+          if (outPred) clipOutdoorProb = outPred.score;
+        }
+      } catch {
+        const fb = fallbackPixelZoneScore(entry.metrics, idx, total);
+        if (!entry.manualZone) zone = fb.zone;
+        confidence = fb.confidence;
+        reason = fb.reason;
+        isFullExterior = zone === "exterior" && fb.isFullExterior;
+        shotTag = zone === "exterior" ? (isFullExterior ? "ext_front_hero" : "ext_detail") : "int_cockpit";
+      }
+    } else {
+      const fb = fallbackPixelZoneScore(entry.metrics, idx, total);
+      if (!entry.manualZone) zone = fb.zone;
+      confidence = fb.confidence;
+      reason = fb.reason;
+      isFullExterior = zone === "exterior" && fb.isFullExterior;
+      shotTag = zone === "exterior" ? (isFullExterior ? "ext_front_hero" : "ext_detail") : "int_cockpit";
+    }
+
+    const envInfo =
+      zone === "exterior" && isFullExterior
+        ? scorePhotoOutdoorDaylight(entry.metrics, clipOutdoorProb)
+        : zone === "exterior"
+          ? scorePhotoOutdoorDaylight(entry.metrics)
+          : {
+              environment: "unknown" as OutdoorEnvironment,
+              outdoorScore: 0.5,
+              reason: "интериорна снимка",
+            };
+
+    classifiedItems.push({
+      isFullExterior,
+      photo: {
+        id:
+          entry.id ||
+          `photo_${idx + 1}_${crypto.createHash("md5").update(entry.url).digest("hex").slice(0, 8)}`,
+        url: entry.url,
+        localCachePath: entry.localPath,
+        index: entry.index,
+        zone,
+        zoneConfidence: confidence,
+        zoneReason: reason,
+        shotTag,
+        shotLabelBg: PHOTO_SHOT_LABELS_BG[shotTag],
+        environment: envInfo.environment,
+        outdoorScore: envInfo.outdoorScore,
+        environmentReason: envInfo.reason,
+        width: entry.metrics.width,
+        height: entry.metrics.height,
+        ...(entry.excluded ? { excluded: true } : {}),
+        ...(entry.manualZone ? { manualOverride: true } : {}),
+      },
+    });
+  }
+
+  // Sort exterior photos in walkaround order (Front -> Profile -> Rear -> Detail)
+  // and interior photos in cabin tour order (Cockpit -> Screen/Console -> Front Seats -> Rear Seats -> Detail)
+  const sortGroup = (items: ClassifiedPhoto[]) =>
+    items.sort((a, b) => {
+      const sa = a.shotTag ? SHOT_TAG_SORT_ORDER[a.shotTag] : 99;
+      const sb = b.shotTag ? SHOT_TAG_SORT_ORDER[b.shotTag] : 99;
+      if (sa !== sb) return sa - sb;
+      return a.index - b.index;
+    });
+
+  const fullExteriors = sortGroup(
+    classifiedItems.filter((x) => x.photo.zone === "exterior" && x.isFullExterior).map((x) => x.photo),
+  );
+  const detailExteriors = sortGroup(
+    classifiedItems.filter((x) => x.photo.zone === "exterior" && !x.isFullExterior).map((x) => x.photo),
+  );
+  const interiors = sortGroup(
+    classifiedItems.filter((x) => x.photo.zone === "interior").map((x) => x.photo),
+  );
+
+  const photos = [...fullExteriors, ...detailExteriors, ...interiors];
+
+  if (!photos.some((p) => p.zone === "exterior") && photos.length > 0) {
+    photos[0].zone = "exterior";
+    photos[0].shotTag = "ext_front_hero";
+    photos[0].shotLabelBg = PHOTO_SHOT_LABELS_BG.ext_front_hero;
+  }
+
+  const primaryExteriors = (
+    fullExteriors.length > 0 ? fullExteriors : photos.filter((p) => p.zone === "exterior")
+  ).slice(0, 5);
+  const avgOutdoorScore =
+    primaryExteriors.reduce((sum, p) => sum + p.outdoorScore, 0) /
+    Math.max(1, primaryExteriors.length);
+  const outdoorCount = primaryExteriors.filter((p) => p.environment === "outdoor_daylight").length;
+
+  const isOutdoorDaylight =
+    avgOutdoorScore >= 0.58 && outdoorCount >= Math.ceil(primaryExteriors.length * 0.6);
+
+  const topReason =
+    primaryExteriors.find((p) =>
+      isOutdoorDaylight
+        ? p.environment === "outdoor_daylight"
+        : p.environment === "indoor_showroom",
+    )?.environmentReason || "";
+
+  const outdoorSummary = isOutdoorDaylight
+    ? `Снимана навън (дневна светлина — ${Math.round(avgOutdoorScore * 100)}% увереност${topReason ? `: ${topReason}` : ""})`
+    : `Закрито хале / навес (${Math.round((1 - avgOutdoorScore) * 100)}% закрито${topReason ? `: ${topReason}` : ""})`;
+
+  return {
+    photos,
+    isOutdoorDaylight,
+    outdoorConfidence: Number(avgOutdoorScore.toFixed(2)),
+    outdoorSummary,
+  };
+}
+
 /**
- * Classifies all photos of a car listing into Exterior vs Interior using a 2-Stage Neural CLIP Vision
- * Ensemble (`Xenova/clip-vit-base-patch32`: Binary Outside-vs-Inside + 8-Class Automotive Anatomy)
- * + Outdoor Daylight verification. Orders full-car exterior angles ahead of close-up wheel/mirror details.
+ * Classifies all photos of a car listing into Exterior vs Interior + 9 fine-grained automotive shot angles
+ * using our 2-Stage Neural CLIP Vision Ensemble (`Xenova/clip-vit-base-patch32`) + Outdoor Daylight check.
  */
 export async function classifyCarGalleryPhotos(
   photoUrls: string[],
@@ -363,167 +669,58 @@ export async function classifyCarGalleryPhotos(
     }
   }
 
-  const total = rawEntries.length;
-  if (total === 0) {
-    return {
-      photos: [],
-      isOutdoorDaylight: false,
-      outdoorConfidence: 0,
-      outdoorSummary: "Няма достъпни снимки за анализ",
-    };
-  }
+  return analyzePreparedEntries(rawEntries);
+}
 
-  const clip = await getClipZeroShotClassifier();
-
-  const classifiedItems: Array<{
-    photo: ClassifiedPhoto;
-    isFullExterior: boolean;
+/**
+ * Re-runs fine-grained CLIP semantic shotTag analysis on already-cached photos without re-downloading.
+ */
+export async function reclassifyCachedCarGalleryPhotos(
+  existingPhotos: ClassifiedPhoto[],
+): Promise<{
+  photos: ClassifiedPhoto[];
+  isOutdoorDaylight: boolean;
+  outdoorConfidence: number;
+  outdoorSummary: string;
+}> {
+  const sortedByOriginalIndex = [...existingPhotos].sort((a, b) => a.index - b.index);
+  const rawEntries: Array<{
+    id?: string;
+    url: string;
+    localPath: string;
+    index: number;
+    metrics: RawPhotoAnalysisMetrics;
+    manualZone?: PhotoZone;
+    excluded?: boolean;
   }> = [];
 
-  for (let idx = 0; idx < rawEntries.length; idx++) {
-    const entry = rawEntries[idx];
-    let zone: PhotoZone = "exterior";
-    let confidence = 0.85;
-    let reason = "";
-    let isFullExterior = false;
-    let clipOutdoorProb: number | undefined;
-
-    if (clip) {
-      try {
-        const [binPreds, finePreds]: [
-          Array<{ label: string; score: number }>,
-          Array<{ label: string; score: number }>,
-        ] = await Promise.all([
-          clip(entry.localPath, [CLIP_BINARY_EXT, CLIP_BINARY_INT]),
-          clip(entry.localPath, CLIP_ALL_ZONE_LABELS),
-        ]);
-
-        const binaryExtScore = binPreds.find((p) => p.label === CLIP_BINARY_EXT)?.score ?? 0.5;
-
-        let extFullScore = 0;
-        let extDetailScore = 0;
-        let intFineScore = 0;
-
-        for (const p of finePreds) {
-          if (CLIP_EXT_FULL_LABELS.includes(p.label)) extFullScore += p.score;
-          else if (CLIP_EXT_DETAIL_LABELS.includes(p.label)) extDetailScore += p.score;
-          else intFineScore += p.score;
-        }
-
-        const fineExtScore = extFullScore + extDetailScore;
-        const ensembleExtScore = binaryExtScore * 0.55 + fineExtScore * 0.45;
-        const ensembleIntScore = 1 - ensembleExtScore;
-
-        zone = ensembleExtScore >= 0.5 ? "exterior" : "interior";
-        confidence = Number(Math.max(ensembleExtScore, ensembleIntScore).toFixed(2));
-        isFullExterior =
-          zone === "exterior" && (binaryExtScore >= 0.72 && extDetailScore < 0.55);
-
-        const matchingZonePred = finePreds.find((p) =>
-          zone === "exterior"
-            ? CLIP_EXT_FULL_LABELS.includes(p.label) || CLIP_EXT_DETAIL_LABELS.includes(p.label)
-            : CLIP_INT_LABELS.includes(p.label),
-        );
-        reason =
-          (matchingZonePred && BULGARIAN_CLIP_REASON_MAP[matchingZonePred.label]) ||
-          (zone === "exterior" ? "CLIP Vision: Екстериор" : "CLIP Vision: Интериор");
-
-        // Evaluate CLIP outdoor vs indoor on the first 4 full exterior shots
-        if (zone === "exterior" && isFullExterior && idx < 5) {
-          const envPreds: Array<{ label: string; score: number }> = await clip(entry.localPath, [
-            CLIP_OUTDOOR_LABEL,
-            CLIP_INDOOR_LABEL,
-          ]);
-          const outPred = envPreds.find((x) => x.label === CLIP_OUTDOOR_LABEL);
-          if (outPred) clipOutdoorProb = outPred.score;
-        }
-      } catch {
-        const fb = fallbackPixelZoneScore(entry.metrics, idx, total);
-        zone = fb.zone;
-        confidence = fb.confidence;
-        reason = fb.reason;
-        isFullExterior = fb.isFullExterior;
+  for (let i = 0; i < sortedByOriginalIndex.length; i++) {
+    const p = sortedByOriginalIndex[i];
+    try {
+      let localPath = p.localCachePath || "";
+      let buffer: Buffer | null = null;
+      if (localPath) {
+        buffer = await fs.readFile(localPath).catch(() => null);
       }
-    } else {
-      const fb = fallbackPixelZoneScore(entry.metrics, idx, total);
-      zone = fb.zone;
-      confidence = fb.confidence;
-      reason = fb.reason;
-      isFullExterior = fb.isFullExterior;
+      if (!buffer) {
+        const fetched = await fetchAndCachePhoto(p.url);
+        localPath = fetched.localPath;
+        buffer = fetched.buffer;
+      }
+      const metrics = await extractPhotoMetrics(buffer);
+      rawEntries.push({
+        id: p.id,
+        url: p.url,
+        localPath,
+        index: typeof p.index === "number" ? p.index : i,
+        metrics,
+        manualZone: p.manualOverride ? p.zone : undefined,
+        excluded: p.excluded,
+      });
+    } catch {
+      // Skip unreadable photos only if unreachable
     }
-
-    const envInfo =
-      zone === "exterior" && isFullExterior
-        ? scorePhotoOutdoorDaylight(entry.metrics, clipOutdoorProb)
-        : zone === "exterior"
-          ? scorePhotoOutdoorDaylight(entry.metrics)
-          : {
-              environment: "unknown" as OutdoorEnvironment,
-              outdoorScore: 0.5,
-              reason: "интериорна снимка",
-            };
-
-    classifiedItems.push({
-      isFullExterior,
-      photo: {
-        id: `photo_${idx + 1}_${crypto.createHash("md5").update(entry.url).digest("hex").slice(0, 8)}`,
-        url: entry.url,
-        localCachePath: entry.localPath,
-        index: idx,
-        zone,
-        zoneConfidence: confidence,
-        zoneReason: reason,
-        environment: envInfo.environment,
-        outdoorScore: envInfo.outdoorScore,
-        environmentReason: envInfo.reason,
-        width: entry.metrics.width,
-        height: entry.metrics.height,
-      },
-    });
   }
 
-  // Sort exterior photos so full-car angles come before close-up wheel/mirror detail shots,
-  // preserving natural walkaround order within each group.
-  const fullExteriors = classifiedItems
-    .filter((x) => x.photo.zone === "exterior" && x.isFullExterior)
-    .map((x) => x.photo);
-  const detailExteriors = classifiedItems
-    .filter((x) => x.photo.zone === "exterior" && !x.isFullExterior)
-    .map((x) => x.photo);
-  const interiors = classifiedItems
-    .filter((x) => x.photo.zone === "interior")
-    .map((x) => x.photo);
-
-  const photos = [...fullExteriors, ...detailExteriors, ...interiors];
-
-  if (!photos.some((p) => p.zone === "exterior") && photos.length > 0) {
-    photos[0].zone = "exterior";
-  }
-
-  const primaryExteriors = (fullExteriors.length > 0 ? fullExteriors : photos.filter((p) => p.zone === "exterior")).slice(0, 5);
-  const avgOutdoorScore =
-    primaryExteriors.reduce((sum, p) => sum + p.outdoorScore, 0) /
-    Math.max(1, primaryExteriors.length);
-  const outdoorCount = primaryExteriors.filter((p) => p.environment === "outdoor_daylight").length;
-
-  const isOutdoorDaylight =
-    avgOutdoorScore >= 0.58 && outdoorCount >= Math.ceil(primaryExteriors.length * 0.6);
-
-  const topReason =
-    primaryExteriors.find((p) =>
-      isOutdoorDaylight
-        ? p.environment === "outdoor_daylight"
-        : p.environment === "indoor_showroom",
-    )?.environmentReason || "";
-
-  const outdoorSummary = isOutdoorDaylight
-    ? `Снимана навън (дневна светлина — ${Math.round(avgOutdoorScore * 100)}% увереност${topReason ? `: ${topReason}` : ""})`
-    : `Закрито хале / навес (${Math.round((1 - avgOutdoorScore) * 100)}% закрито${topReason ? `: ${topReason}` : ""})`;
-
-  return {
-    photos,
-    isOutdoorDaylight,
-    outdoorConfidence: Number(avgOutdoorScore.toFixed(2)),
-    outdoorSummary,
-  };
+  return analyzePreparedEntries(rawEntries);
 }

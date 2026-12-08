@@ -198,11 +198,22 @@ function expandDisplayTokenToSpoken(
     return `${integerToBulgarianWords(Number(core), "neuter")}${punct}`;
   }
 
-  // 2. Context-aware numeric tokens paired with trailing unit tokens
+  // 2. Context-aware numeric & percentage tokens
+  const pctMatch = core.match(/^(\d{1,3})%$/);
+  if (pctMatch) {
+    const pctVal = Number(pctMatch[1]);
+    return pctVal === 1
+      ? `един процент${punct}`
+      : `${integerToBulgarianWords(pctVal, "masculine")} процента${punct}`;
+  }
+
   const collapsedNum = core.replace(/[\s\u00A0]/g, "");
   if (/^\d{1,7}$/.test(collapsedNum)) {
     const numVal = Number(collapsedNum);
     const nextNoPunct = nextClean.toLowerCase();
+    if (/^%[.,;:!?…]*$/i.test(nextNoPunct)) {
+      return `${integerToBulgarianWords(numVal, "masculine")}${punct}`;
+    }
     if (/^(?:г\.?|година)[.,;:!?…]*$/i.test(nextNoPunct) && numVal >= 1980 && numVal <= 2039) {
       return `${yearToBulgarianFeminineOrdinal(numVal)}${punct}`;
     }
@@ -223,6 +234,11 @@ function expandDisplayTokenToSpoken(
   }
 
   // 3. Standalone Bulgarian automotive unit tokens
+  if (/^%$/.test(core)) {
+    const prevNum = Number(prevClean.replace(/[^\d]/g, ""));
+    return prevNum === 1 ? `процент${punct}` : `процента${punct}`;
+  }
+  if (/^ддс$/iu.test(core)) return `Де Де Се${punct}`;
   if (/^(?:€|eur)$/i.test(core)) return `евро${punct}`;
   if (/^лв\.?$/i.test(core)) return `лева${punct}`;
   if (/^г\.?$/i.test(core) && prevClean && /^\d{4}$/.test(prevClean)) {

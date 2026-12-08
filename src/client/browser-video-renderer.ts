@@ -2,6 +2,7 @@ import type {
   BrandingConfig,
   CarListing,
   ClassifiedPhoto,
+  PhotoShotTag,
   PhotoZone,
   RenderedVideoJob,
   RenderRequest,
@@ -19,7 +20,12 @@ import {
   type PrebundledTtsEntry,
   type SubtitlePhraseGroup,
 } from "../shared/acoustic-subtitle-aligner";
-import { assignSynchronizedPhotosToSegments } from "../shared/script-sync";
+import { calculateCarLeasingQuote } from "../shared/leasing-calculator";
+import {
+  assignSynchronizedPhotosToSegments,
+  buildClauseSyncedShotTimeline,
+  categorizeExtras,
+} from "../shared/script-sync";
 import type { ClientCarListing, ClientCarPhoto } from "./api";
 
 const FONT_STACK = '"Manrope", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
@@ -120,55 +126,74 @@ function drawIsAutoEmblem(
   ctx.restore();
 }
 
-function drawKenBurns(
+function drawBlurredAmbientBackdrop(
   ctx: CanvasRenderingContext2D,
   img: HTMLImageElement,
-  boxX: number,
-  boxY: number,
-  boxW: number,
-  boxH: number,
-  progress: number,
-  preset: number,
+  W: number,
+  H: number,
   alpha = 1,
 ): void {
-  const ease = 0.5 - 0.5 * Math.cos(Math.PI * Math.max(0, Math.min(1, progress)));
-  let zoom = 1.04;
-  let panX = 0;
-  let panY = 0;
-
-  switch (preset % 4) {
-    case 0:
-      zoom = 1.02 + 0.08 * ease;
-      panX = -0.02 + 0.04 * ease;
-      break;
-    case 1:
-      zoom = 1.1 - 0.07 * ease;
-      panY = 0.015 - 0.03 * ease;
-      break;
-    case 2:
-      zoom = 1.07;
-      panX = -0.035 + 0.07 * ease;
-      break;
-    default:
-      zoom = 1.07;
-      panX = 0.035 - 0.07 * ease;
-      break;
-  }
-
   const iw = img.naturalWidth || 1280;
   const ih = img.naturalHeight || 960;
-  const finalScale = Math.max(boxW / iw, boxH / ih) * zoom;
-  const drawW = iw * finalScale;
-  const drawH = ih * finalScale;
-  const maxShiftX = Math.max(0, (drawW - boxW) * 0.5);
-  const maxShiftY = Math.max(0, (drawH - boxH) * 0.5);
-
-  const dx = boxX + (boxW - drawW) * 0.5 + panX * Math.min(boxW * 0.4, maxShiftX * 1.6);
-  const dy = boxY + (boxH - drawH) * 0.5 + panY * Math.min(boxH * 0.4, maxShiftY * 1.6);
+  const coverScale = Math.max((W + 80) / iw, (H + 80) / ih);
+  const bw = iw * coverScale;
+  const bh = ih * coverScale;
+  const bx = (W - bw) * 0.5;
+  const by = (H - bh) * 0.5;
 
   ctx.save();
   ctx.globalAlpha = alpha;
+  ctx.filter = "blur(24px) brightness(0.55) saturate(1.15)";
+  ctx.drawImage(img, bx, by, bw, bh);
+  ctx.restore();
+}
+
+function drawUncroppedCinemaPhotoCard(
+  ctx: CanvasRenderingContext2D,
+  img: HTMLImageElement,
+  areaX: number,
+  areaY: number,
+  areaW: number,
+  areaH: number,
+  progress: number,
+  preset: number,
+  alpha = 1,
+  staticFrame = false,
+): void {
+  const ease = 0.5 - 0.5 * Math.cos(Math.PI * Math.max(0, Math.min(1, progress)));
+  const breathe = staticFrame
+    ? 1.0
+    : preset % 2 === 0
+      ? 0.985 + 0.015 * ease
+      : 1.0 - 0.015 * ease;
+
+  const iw = img.naturalWidth || 1280;
+  const ih = img.naturalHeight || 960;
+  const fitScale = Math.min(areaW / iw, areaH / ih);
+  const drawW = iw * fitScale * breathe;
+  const drawH = ih * fitScale * breathe;
+  const dx = areaX + (areaW - drawW) * 0.5;
+  const dy = areaY + (areaH - drawH) * 0.5;
+
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  drawRoundedRect(ctx, dx - 6, dy + 8, drawW + 12, drawH + 12, 28);
+  ctx.fillStyle = "rgba(0, 0, 0, 0.36)";
+  ctx.fill();
+  drawRoundedRect(ctx, dx, dy, drawW, drawH, 24);
+  ctx.fillStyle = "#090b10";
+  ctx.fill();
+
+  ctx.save();
+  drawRoundedRect(ctx, dx, dy, drawW, drawH, 24);
+  ctx.clip();
   ctx.drawImage(img, dx, dy, drawW, drawH);
+  ctx.restore();
+
+  drawRoundedRect(ctx, dx, dy, drawW, drawH, 24);
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.24)";
+  ctx.stroke();
   ctx.restore();
 }
 
@@ -287,6 +312,7 @@ function renderBrowserFrame(params: {
   const { ctx, W, H, t, shots, phrases, car, branding, aspectRatio, framingMode } = params;
   const isVertical = aspectRatio === "9:16";
   const accent = branding.accentColor || "#e62e3d";
+  const quote = calculateCarLeasingQuote(car);
 
   let shotIdx = shots.findIndex((s) => t >= s.startSec && t < s.endSec);
   if (shotIdx === -1) shotIdx = t < (shots[0]?.startSec || 0) ? 0 : shots.length - 1;
@@ -297,103 +323,116 @@ function renderBrowserFrame(params: {
   const localT = t - shot.startSec;
   const shotProgress = Math.max(0, Math.min(1, localT / shotDur));
   const prevShot = shotIdx > 0 ? shots[shotIdx - 1] : null;
-  const fadeWindow = prevShot && prevShot.zone !== shot.zone ? 0.22 : 0.35;
+  const fadeWindow = prevShot && prevShot.zone !== shot.zone ? 0.22 : 0.34;
   const isFading = prevShot !== null && localT < fadeWindow;
   const fadeAlpha = isFading ? Math.max(0, Math.min(1, localT / fadeWindow)) : 1;
 
   ctx.fillStyle = "#090b10";
   ctx.fillRect(0, 0, W, H);
 
-  if (isVertical && framingMode === "cinema_stage") {
-    ctx.save();
-    ctx.filter = "blur(24px) brightness(0.52)";
-    ctx.drawImage(shot.slide.img, -40, -40, W + 80, H + 80);
-    ctx.restore();
-
-    const bgGrad = ctx.createLinearGradient(0, 0, 0, H);
-    bgGrad.addColorStop(0, "rgba(7, 9, 14, 0.78)");
-    bgGrad.addColorStop(0.25, "rgba(7, 9, 14, 0.35)");
-    bgGrad.addColorStop(0.72, "rgba(7, 9, 14, 0.45)");
-    bgGrad.addColorStop(1, "rgba(7, 9, 14, 0.90)");
-    ctx.fillStyle = bgGrad;
-    ctx.fillRect(0, 0, W, H);
-
-    const stageX = 30;
-    const stageY = 335;
-    const stageW = W - 60;
-    const stageH = 885;
-
-    ctx.save();
-    drawRoundedRect(ctx, stageX, stageY, stageW, stageH, 28);
-    ctx.clip();
-    if (isFading && prevShot) {
-      drawKenBurns(ctx, prevShot.slide.img, stageX, stageY, stageW, stageH, 1, prevShot.motionPreset, 1);
-      drawKenBurns(ctx, shot.slide.img, stageX, stageY, stageW, stageH, shotProgress, shot.motionPreset, fadeAlpha);
-    } else {
-      drawKenBurns(ctx, shot.slide.img, stageX, stageY, stageW, stageH, shotProgress, shot.motionPreset, 1);
-    }
-    ctx.restore();
-
-    drawRoundedRect(ctx, stageX, stageY, stageW, stageH, 28);
-    ctx.lineWidth = 2;
-    ctx.strokeStyle = "rgba(255, 255, 255, 0.18)";
-    ctx.stroke();
+  // 1. Blurred ambient backdrop
+  if (isFading && prevShot) {
+    drawBlurredAmbientBackdrop(ctx, prevShot.slide.img, W, H, 1);
+    drawBlurredAmbientBackdrop(ctx, shot.slide.img, W, H, fadeAlpha);
   } else {
-    if (isFading && prevShot) {
-      drawKenBurns(ctx, prevShot.slide.img, 0, 0, W, H, 1, prevShot.motionPreset, 1);
-      drawKenBurns(ctx, shot.slide.img, 0, 0, W, H, shotProgress, shot.motionPreset, fadeAlpha);
-    } else {
-      drawKenBurns(ctx, shot.slide.img, 0, 0, W, H, shotProgress, shot.motionPreset, 1);
-    }
-    const topGrad = ctx.createLinearGradient(0, 0, 0, isVertical ? 420 : 230);
-    topGrad.addColorStop(0, "rgba(7, 9, 14, 0.82)");
-    topGrad.addColorStop(1, "rgba(7, 9, 14, 0)");
-    ctx.fillStyle = topGrad;
-    ctx.fillRect(0, 0, W, isVertical ? 420 : 230);
-
-    const botGrad = ctx.createLinearGradient(0, H - (isVertical ? 600 : 310), 0, H);
-    botGrad.addColorStop(0, "rgba(7, 9, 14, 0)");
-    botGrad.addColorStop(1, "rgba(7, 9, 14, 0.88)");
-    ctx.fillStyle = botGrad;
-    ctx.fillRect(0, H - (isVertical ? 600 : 310), W, isVertical ? 600 : 310);
+    drawBlurredAmbientBackdrop(ctx, shot.slide.img, W, H, 1);
   }
 
+  const bgGrad = ctx.createLinearGradient(0, 0, 0, H);
+  bgGrad.addColorStop(0, "rgba(7, 9, 14, 0.86)");
+  bgGrad.addColorStop(0.2, "rgba(7, 9, 14, 0.44)");
+  bgGrad.addColorStop(0.68, "rgba(7, 9, 14, 0.56)");
+  bgGrad.addColorStop(1, "rgba(7, 9, 14, 0.92)");
+  ctx.fillStyle = bgGrad;
+  ctx.fillRect(0, 0, W, H);
+
+  // 2. 100% Uncropped Whole-Photo Cinema Card
+  const areaX = isVertical ? (framingMode === "full_bleed_pan" ? 10 : 22) : 180;
+  const areaY = isVertical ? 252 : 112;
+  const areaW = isVertical ? (framingMode === "full_bleed_pan" ? W - 20 : W - 44) : W - 360;
+  const areaH = isVertical ? 810 : 714;
+
+  if (isFading && prevShot) {
+    drawUncroppedCinemaPhotoCard(
+      ctx,
+      prevShot.slide.img,
+      areaX,
+      areaY,
+      areaW,
+      areaH,
+      1,
+      prevShot.motionPreset,
+      1 - fadeAlpha * 0.65,
+    );
+    drawUncroppedCinemaPhotoCard(
+      ctx,
+      shot.slide.img,
+      areaX,
+      areaY,
+      areaW,
+      areaH,
+      shotProgress,
+      shot.motionPreset,
+      fadeAlpha,
+    );
+  } else {
+    drawUncroppedCinemaPhotoCard(
+      ctx,
+      shot.slide.img,
+      areaX,
+      areaY,
+      areaW,
+      areaH,
+      shotProgress,
+      shot.motionPreset,
+      1,
+    );
+  }
+
+  const rawZoneTag =
+    shot.slide.photo.shotLabelBg ||
+    (shot.zone === "interior" ? "Интериор • Салон" : "Екстериор • Визия");
+  const zoneTagText = rawZoneTag.toUpperCase();
+
   if (isVertical) {
-    drawIsAutoEmblem(ctx, 42, 92, 1.05, accent);
+    drawIsAutoEmblem(ctx, 40, 74, 1.05, accent);
     if (branding.showZoneIndicator) {
-      const zoneText = shot.zone === "interior" ? "ИНТЕРИОР • САЛОН" : "ЕКСТЕРИОР • ВИЗИЯ";
-      ctx.font = `700 18px ${FONT_STACK}`;
-      const zw = ctx.measureText(zoneText).width + 38;
-      const zx = W - 42 - zw;
-      drawRoundedRect(ctx, zx, 99, zw, 44, 12);
-      ctx.fillStyle = shot.zone === "interior" ? "rgba(24, 28, 38, 0.88)" : "rgba(230, 46, 61, 0.90)";
+      ctx.font = `700 17px ${FONT_STACK}`;
+      const zw = Math.min(450, ctx.measureText(zoneTagText).width + 36);
+      const zx = W - 40 - zw;
+      drawRoundedRect(ctx, zx, 80, zw, 44, 12);
+      ctx.fillStyle =
+        shot.zone === "interior" ? "rgba(22, 27, 40, 0.90)" : "rgba(230, 46, 61, 0.92)";
       ctx.fill();
+      ctx.strokeStyle = "rgba(255,255,255,0.22)";
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
       ctx.fillStyle = "#ffffff";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(zoneText, zx + zw / 2, 121);
+      ctx.fillText(zoneTagText, zx + zw / 2, 102, zw - 20);
     }
 
     const shortTitle = car.title.split("/").slice(0, 2).join(" • ").trim();
-    ctx.font = `800 38px ${FONT_STACK}`;
+    ctx.font = `800 36px ${FONT_STACK}`;
     ctx.fillStyle = "#ffffff";
     ctx.textAlign = "left";
     ctx.textBaseline = "top";
-    wrapLines(ctx, shortTitle, W - 84, 2).forEach((ln, idx) => ctx.fillText(ln, 42, 174 + idx * 46));
+    wrapLines(ctx, shortTitle, W - 80, 2).forEach((ln, idx) => ctx.fillText(ln, 40, 148 + idx * 44));
 
-    const infoY = framingMode === "cinema_stage" ? 1244 : 1265;
-    let curX = 42;
-    if (branding.showPriceBadge && car.priceText) {
-      ctx.font = `800 28px ${FONT_STACK}`;
-      const pw = ctx.measureText(car.priceText).width + 44;
-      drawRoundedRect(ctx, curX, infoY, pw, 54, 14);
+    const row1Y = 1078;
+    let curX = 28;
+    if (branding.showPriceBadge && quote.priceBadgeText) {
+      ctx.font = `800 25px ${FONT_STACK}`;
+      const pw = Math.min(430, ctx.measureText(quote.priceBadgeText).width + 40);
+      drawRoundedRect(ctx, curX, row1Y, pw, 54, 14);
       ctx.fillStyle = accent;
       ctx.fill();
       ctx.fillStyle = "#ffffff";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(car.priceText, curX + pw / 2, infoY + 27);
-      curX += pw + 14;
+      ctx.fillText(quote.priceBadgeText, curX + pw / 2, row1Y + 27, pw - 20);
+      curX += pw + 12;
     }
 
     if (branding.showSpecsBar) {
@@ -404,24 +443,68 @@ function renderBrowserFrame(params: {
         car.specs.transmission === "Автоматична" ? "Автоматик" : car.specs.transmission,
       ]
         .filter(Boolean)
-        .join("  •  ");
-      const maxSpecW = W - 42 - curX;
+        .join(" • ");
+      const maxSpecW = W - 28 - curX;
       if (specLine && maxSpecW > 180) {
-        drawRoundedRect(ctx, curX, infoY, maxSpecW, 54, 14);
-        ctx.fillStyle = "rgba(17, 20, 28, 0.86)";
+        drawRoundedRect(ctx, curX, row1Y, maxSpecW, 54, 14);
+        ctx.fillStyle = "rgba(17, 20, 28, 0.88)";
         ctx.fill();
-        ctx.font = `700 22px ${FONT_STACK}`;
+        ctx.strokeStyle = "rgba(255,255,255,0.16)";
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+        ctx.font = `700 20px ${FONT_STACK}`;
         ctx.fillStyle = "#e5e7eb";
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
-        ctx.fillText(specLine, curX + maxSpecW / 2, infoY + 27, maxSpecW - 24);
+        ctx.fillText(specLine, curX + maxSpecW / 2, row1Y + 27, maxSpecW - 20);
       }
+    }
+
+    if (branding.showLeasingBar !== false && quote.hasPrice) {
+      const barX = 28;
+      const barY = 1144;
+      const barW = W - 56;
+      const barH = 78;
+
+      drawRoundedRect(ctx, barX, barY, barW, barH, 16);
+      ctx.fillStyle = "rgba(11, 14, 22, 0.92)";
+      ctx.fill();
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.18)";
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+
+      ctx.textAlign = "left";
+      ctx.textBaseline = "top";
+      ctx.font = `700 13px ${FONT_STACK}`;
+      ctx.fillStyle = "#9ca3af";
+      ctx.fillText(quote.downPaymentShortLabel, barX + 20, barY + 13, 470);
+
+      ctx.font = `800 24px ${FONT_STACK}`;
+      ctx.fillStyle = "#ffffff";
+      ctx.fillText(quote.downPaymentValueText, barX + 20, barY + 35, 470);
+
+      const mX = barX + Math.floor(barW * 0.5);
+      const mW = barX + barW - 10 - mX;
+      drawRoundedRect(ctx, mX, barY + 8, mW, barH - 16, 12);
+      ctx.fillStyle = "rgba(16, 185, 129, 0.14)";
+      ctx.fill();
+      ctx.strokeStyle = "rgba(74, 222, 128, 0.42)";
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+
+      ctx.font = `700 13px ${FONT_STACK}`;
+      ctx.fillStyle = "#86efac";
+      ctx.fillText(`МЕСЕЧНА ВНОСКА (${quote.termMonths} МЕС.)`, mX + 16, barY + 15, mW - 32);
+
+      ctx.font = `800 25px ${FONT_STACK}`;
+      ctx.fillStyle = "#4ade80";
+      ctx.fillText(quote.monthlyValueText, mX + 16, barY + 38, mW - 32);
     }
 
     if (branding.showSubtitles) {
       const sel = selectActiveSubtitlePhraseAndWord(phrases, t);
       if (sel) {
-        drawSubtitles(ctx, sel.phrase, sel.activeWordIndex, W / 2, 1430, W - 120, 40, accent);
+        drawSubtitles(ctx, sel.phrase, sel.activeWordIndex, W / 2, 1365, W - 120, 39, accent);
       }
     }
 
@@ -436,31 +519,199 @@ function renderBrowserFrame(params: {
     ctx.textBaseline = "middle";
     ctx.fillText(footerText, W / 2, 1788, fw - 26);
   } else {
-    drawIsAutoEmblem(ctx, 54, 44, 1.1, accent);
+    drawIsAutoEmblem(ctx, 48, 32, 1.05, accent);
     const shortTitle = car.title.split("/").slice(0, 2).join(" • ").trim();
-    ctx.font = `800 34px ${FONT_STACK}`;
+    ctx.font = `800 32px ${FONT_STACK}`;
     ctx.fillStyle = "#ffffff";
     ctx.textAlign = "left";
     ctx.textBaseline = "middle";
-    ctx.fillText(shortTitle, 348, 74, W - 720);
+    ctx.fillText(shortTitle, 332, 61, W - 820);
 
-    if (branding.showPriceBadge && car.priceText) {
-      ctx.font = `800 30px ${FONT_STACK}`;
-      const pw = ctx.measureText(car.priceText).width + 48;
-      drawRoundedRect(ctx, W - 54 - pw, 44, pw, 60, 14);
+    if (branding.showPriceBadge && quote.priceBadgeText) {
+      ctx.font = `800 27px ${FONT_STACK}`;
+      const pw = Math.min(440, ctx.measureText(quote.priceBadgeText).width + 48);
+      drawRoundedRect(ctx, W - 48 - pw, 32, pw, 58, 14);
       ctx.fillStyle = accent;
       ctx.fill();
       ctx.fillStyle = "#ffffff";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(car.priceText, W - 54 - pw / 2, 74);
+      ctx.fillText(quote.priceBadgeText, W - 48 - pw / 2, 61, pw - 22);
+    }
+
+    if (branding.showZoneIndicator) {
+      ctx.font = `700 15px ${FONT_STACK}`;
+      const zw = Math.min(340, ctx.measureText(zoneTagText).width + 30);
+      drawRoundedRect(ctx, 48, 102, zw, 36, 10);
+      ctx.fillStyle =
+        shot.zone === "interior" ? "rgba(20, 24, 34, 0.90)" : "rgba(230, 46, 61, 0.90)";
+      ctx.fill();
+      ctx.fillStyle = "#ffffff";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(zoneTagText, 48 + zw / 2, 120, zw - 18);
+    }
+
+    if (branding.showLeasingBar !== false && quote.hasPrice) {
+      const leaseLine = `20% ПЪРВОНАЧАЛНА ВНОСКА: ${quote.downPaymentValueText}   •   МЕСЕЧНА ВНОСКА (${quote.termMonths} МЕС.): ${quote.monthlyValueText}`;
+      ctx.font = `800 21px ${FONT_STACK}`;
+      const lw = Math.min(W - 120, ctx.measureText(leaseLine).width + 54);
+      drawRoundedRect(ctx, (W - lw) / 2, 836, lw, 46, 13);
+      ctx.fillStyle = "rgba(11, 14, 22, 0.92)";
+      ctx.fill();
+      ctx.strokeStyle = "rgba(74, 222, 128, 0.38)";
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+      ctx.fillStyle = "#4ade80";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(leaseLine, W / 2, 859, lw - 24);
     }
 
     if (branding.showSubtitles) {
       const sel = selectActiveSubtitlePhraseAndWord(phrases, t);
       if (sel) {
-        drawSubtitles(ctx, sel.phrase, sel.activeWordIndex, W / 2, H - 175, W - 360, 42, accent);
+        drawSubtitles(ctx, sel.phrase, sel.activeWordIndex, W / 2, 896, W - 360, 38, accent);
       }
+    }
+
+    const specItems = [
+      car.specs.year ? `${car.specs.year} г.` : "",
+      car.specs.powerHp ? `${car.specs.powerHp} к.с.` : "",
+      car.specs.fuel || "",
+      car.specs.transmission || "",
+      `${branding.cityAndAddress} • ${branding.phone}`,
+    ].filter(Boolean);
+    const footerLine = specItems.join("   |   ");
+    ctx.font = `600 20px ${FONT_STACK}`;
+    const fw = Math.min(W - 108, ctx.measureText(footerLine).width + 54);
+    drawRoundedRect(ctx, (W - fw) / 2, H - 58, fw, 42, 21);
+    ctx.fillStyle = "rgba(10, 12, 18, 0.86)";
+    ctx.fill();
+    ctx.fillStyle = "#e5e7eb";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(footerLine, W / 2, H - 37, fw - 30);
+  }
+}
+
+function renderBrowserCoverFrame(params: {
+  ctx: CanvasRenderingContext2D;
+  W: number;
+  H: number;
+  heroSlide: LoadedBrowserSlide;
+  car: ClientCarListing;
+  branding: BrandingConfig;
+  aspectRatio: VideoAspectRatio;
+}): void {
+  const { ctx, W, H, heroSlide, car, branding, aspectRatio } = params;
+  const isVertical = aspectRatio === "9:16";
+  const accent = branding.accentColor || "#e62e3d";
+  const quote = calculateCarLeasingQuote(car);
+
+  drawBlurredAmbientBackdrop(ctx, heroSlide.img, W, H, 1);
+  ctx.fillStyle = "rgba(8, 10, 15, 0.62)";
+  ctx.fillRect(0, 0, W, H);
+
+  if (isVertical) {
+    drawIsAutoEmblem(ctx, 40, 86, 1.12, accent);
+
+    const shortTitle = car.title.split("/").slice(0, 2).join(" • ").trim();
+    ctx.font = `800 44px ${FONT_STACK}`;
+    ctx.fillStyle = "#ffffff";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
+    wrapLines(ctx, shortTitle, W - 80, 2).forEach((ln, i) => ctx.fillText(ln, 40, 168 + i * 52));
+
+    drawUncroppedCinemaPhotoCard(ctx, heroSlide.img, 22, 286, W - 44, 816, 0.5, 0, 1, true);
+
+    if (quote.priceBadgeText) {
+      ctx.font = `800 42px ${FONT_STACK}`;
+      const priceLabel = `${quote.priceBadgeText}  •  ЛИЗИНГ`;
+      const pw = Math.min(W - 64, ctx.measureText(priceLabel).width + 64);
+      drawRoundedRect(ctx, (W - pw) / 2, 1134, pw, 78, 18);
+      ctx.fillStyle = accent;
+      ctx.fill();
+      ctx.fillStyle = "#ffffff";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(priceLabel, W / 2, 1173, pw - 28);
+    }
+
+    if (branding.showLeasingBar !== false && quote.hasPrice) {
+      const barW = W - 64;
+      const barY = 1234;
+      drawRoundedRect(ctx, 32, barY, barW, 92, 18);
+      ctx.fillStyle = "rgba(11, 14, 22, 0.94)";
+      ctx.fill();
+      ctx.strokeStyle = "rgba(74, 222, 128, 0.45)";
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      ctx.font = `700 17px ${FONT_STACK}`;
+      ctx.fillStyle = "#d1d5db";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(`20% ПЪРВОНАЧАЛНА: ${quote.downPaymentValueText}`, W / 2, barY + 28, barW - 36);
+
+      ctx.font = `800 30px ${FONT_STACK}`;
+      ctx.fillStyle = "#4ade80";
+      ctx.fillText(`МЕСЕЧНА ВНОСКА: ${quote.monthlyValueText}`, W / 2, barY + 64, barW - 36);
+    }
+
+    const specsSummary = [
+      car.specs.year ? `${car.specs.year} г.` : "",
+      car.specs.powerHp ? `${car.specs.powerHp} к.с.` : "",
+      car.specs.fuel || "",
+      car.specs.transmission || "",
+    ]
+      .filter(Boolean)
+      .join("  •  ");
+    if (specsSummary) {
+      ctx.font = `700 28px ${FONT_STACK}`;
+      ctx.fillStyle = "#e5e7eb";
+      ctx.textAlign = "center";
+      ctx.fillText(specsSummary, W / 2, 1380, W - 84);
+    }
+
+    ctx.font = `600 23px ${FONT_STACK}`;
+    ctx.fillStyle = "#9ca3af";
+    ctx.textAlign = "center";
+    ctx.fillText(`${branding.cityAndAddress} • ${branding.phone}`, W / 2, 1445, W - 84);
+  } else {
+    drawIsAutoEmblem(ctx, 56, 42, 1.15, accent);
+    drawUncroppedCinemaPhotoCard(ctx, heroSlide.img, 180, 122, W - 360, 720, 0.5, 0, 1, true);
+
+    const shortTitle = car.title.split("/").slice(0, 2).join(" • ").trim();
+    ctx.font = `800 48px ${FONT_STACK}`;
+    ctx.fillStyle = "#ffffff";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "bottom";
+    ctx.fillText(shortTitle, 56, H - 104, W - 560);
+
+    if (quote.priceBadgeText) {
+      ctx.font = `800 38px ${FONT_STACK}`;
+      const pw = Math.min(480, ctx.measureText(quote.priceBadgeText).width + 58);
+      drawRoundedRect(ctx, W - 56 - pw, H - 170, pw, 76, 16);
+      ctx.fillStyle = accent;
+      ctx.fill();
+      ctx.fillStyle = "#ffffff";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(quote.priceBadgeText, W - 56 - pw / 2, H - 132, pw - 22);
+    }
+
+    if (branding.showLeasingBar !== false && quote.hasPrice) {
+      ctx.font = `800 24px ${FONT_STACK}`;
+      ctx.fillStyle = "#4ade80";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText(
+        `20% първоначална: ${quote.downPaymentValueText}   •   Месечна вноска: ${quote.monthlyValueText}`,
+        56,
+        H - 54,
+        W - 112,
+      );
     }
   }
 }
@@ -664,36 +915,19 @@ export async function renderCarVideoInBrowser(params: {
       } catch {}
     }
 
-    // Build synchronized Exterior <-> Interior shot list
+    // Build clause-level & feature-matched Exterior <-> Interior shot timeline locked to wordTimings
+    const syncedSlots = buildClauseSyncedShotTimeline(car, timedSegments, wordTimings);
     const shots: BrowserShot[] = [];
     let presetIdx = 0;
-    for (const seg of timedSegments) {
-      const sStart = seg.startSec ?? 0;
-      const sEnd = seg.endSec ?? sStart + 4;
-      const sDur = Math.max(0.4, sEnd - sStart);
-
-      let slides = seg.assignedPhotoIds
-        .map((id) => slideMap.get(id))
-        .filter((s): s is LoadedBrowserSlide => Boolean(s && s.photo.zone === seg.zone));
-      if (slides.length === 0) {
-        slides = Array.from(slideMap.values())
-          .filter((s) => s.photo.zone === seg.zone)
-          .slice(0, 3);
-      }
-      if (slides.length === 0) {
-        slides = Array.from(slideMap.values()).slice(0, 2);
-      }
-      const maxCuts = Math.max(1, Math.floor(sDur / 2.2));
-      const chosenSlides = slides.slice(0, Math.max(1, Math.min(slides.length, maxCuts)));
-      const perShot = sDur / Math.max(1, chosenSlides.length);
-      chosenSlides.forEach((sl, k) => {
-        shots.push({
-          slide: sl,
-          zone: seg.zone,
-          startSec: sStart + k * perShot,
-          endSec: k === chosenSlides.length - 1 ? sEnd : sStart + (k + 1) * perShot,
-          motionPreset: presetIdx++,
-        });
+    for (const slot of syncedSlots) {
+      const sl = slideMap.get(slot.photoId);
+      if (!sl) continue;
+      shots.push({
+        slide: sl,
+        zone: slot.zone,
+        startSec: slot.startSec,
+        endSec: slot.endSec,
+        motionPreset: presetIdx++,
       });
     }
 
@@ -703,19 +937,19 @@ export async function renderCarVideoInBrowser(params: {
     const ctx = canvas.getContext("2d")!;
     const phrases = groupWordsIntoSubtitlePhrases(wordTimings, req.aspectRatio === "9:16" ? 4 : 6);
 
-    // Render Cover JPEG
-    renderBrowserFrame({
-      ctx,
-      W,
-      H,
-      t: 0.35,
-      shots,
-      phrases: [],
-      car,
-      branding: req.branding,
-      aspectRatio: req.aspectRatio,
-      framingMode: req.framingMode,
-    });
+    // Render Cover JPEG (prefer first exterior shot)
+    const heroSlide = shots.find((s) => s.zone === "exterior")?.slide || shots[0]?.slide;
+    if (heroSlide) {
+      renderBrowserCoverFrame({
+        ctx,
+        W,
+        H,
+        heroSlide,
+        car,
+        branding: req.branding,
+        aspectRatio: req.aspectRatio,
+      });
+    }
     const coverBlob: Blob = await new Promise((resolve) =>
       canvas.toBlob((b) => resolve(b || new Blob()), "image/jpeg", 0.92),
     );
@@ -913,8 +1147,16 @@ export async function parseMobileBgHtmlInBrowser(
     : bgnM
       ? Math.round(Number(bgnM[1].replace(/\D/g, "")) / 1.95583)
       : 0;
-  const priceText =
-    priceEur > 0 ? `${priceEur.toLocaleString("bg-BG").replace(/,/g, " ")} €` : "По запитване";
+  const vatNote = /без\s*ддс|\+\s*ддс/i.test(fullText)
+    ? "Без ДДС"
+    : /освободен\s+от\s*ддс|не\s+се\s+начислява\s+ддс/i.test(fullText)
+      ? "Освободен от ДДС"
+      : /с\s*ддс|вкл\.?\s*ддс/i.test(fullText)
+        ? "С ДДС"
+        : "Освободен от ДДС";
+  const formattedEur =
+    priceEur > 0 ? `${priceEur.toString().replace(/\B(?=(\d{3})+(?!\d))/g, " ")} €` : "По запитване";
+  const priceText = vatNote === "Без ДДС" && priceEur > 0 ? `${formattedEur} Без ДДС` : formattedEur;
 
   const yearM = fullText.match(/\b(20[0-2]\d|199\d)\s*г/);
   const hpM = fullText.match(/(\d{2,4})\s*к\.?\s*с/i);
@@ -945,19 +1187,69 @@ export async function parseMobileBgHtmlInBrowser(
   const clip = await getBrowserClipClassifier();
   const binExt = "a photo of a car seen from the outside";
   const binInt = "a photo taken inside a car cabin interior";
-  const extLabels = [
-    "exterior photo of a whole car, sedan, coupe, SUV, or pickup truck parked outside",
-    "front, side, or rear exterior view of a car with license plate outside a building",
-    "close-up exterior photo of a car wheel, tire, alloy rim, headlight, or side mirror",
-    "exterior view of an open pickup truck cargo bed or car trunk from outside",
+  const shotDefs: Array<{
+    label: string;
+    zone: PhotoZone;
+    shotTag: PhotoShotTag;
+    shotLabelBg: string;
+  }> = [
+    {
+      label: "front three-quarter exterior view of a whole car showing grille and headlights outdoors",
+      zone: "exterior",
+      shotTag: "ext_front_hero",
+      shotLabelBg: "Екстериор • Отпред",
+    },
+    {
+      label: "side profile exterior view of a whole car showing doors and silhouette outdoors",
+      zone: "exterior",
+      shotTag: "ext_side_profile",
+      shotLabelBg: "Екстериор • Профил",
+    },
+    {
+      label: "rear exterior view of a car showing taillights, trunk, and bumper outdoors",
+      zone: "exterior",
+      shotTag: "ext_rear",
+      shotLabelBg: "Екстериор • Отзад",
+    },
+    {
+      label: "close-up exterior photo of a car alloy wheel, tire, headlight, or side mirror",
+      zone: "exterior",
+      shotTag: "ext_detail",
+      shotLabelBg: "Екстериор • Детайл",
+    },
+    {
+      label: "interior view inside a car cabin showing steering wheel, dashboard, and gauges",
+      zone: "interior",
+      shotTag: "int_cockpit",
+      shotLabelBg: "Интериор • Волан и табло",
+    },
+    {
+      label: "close-up interior photo of car infotainment screen, backup camera display, or center console",
+      zone: "interior",
+      shotTag: "int_screen_console",
+      shotLabelBg: "Интериор • Мултимедия",
+    },
+    {
+      label: "interior photo of front driver and passenger seats upholstery inside a car cabin",
+      zone: "interior",
+      shotTag: "int_front_seats",
+      shotLabelBg: "Интериор • Предни седалки",
+    },
+    {
+      label: "interior photo of rear passenger back seats bench inside a car cabin",
+      zone: "interior",
+      shotTag: "int_rear_seats",
+      shotLabelBg: "Интериор • Задни седалки",
+    },
+    {
+      label: "close-up interior photo of car door panel buttons, speaker grille, sunroof, or switch",
+      zone: "interior",
+      shotTag: "int_detail",
+      shotLabelBg: "Интериор • Детайл",
+    },
   ];
-  const intLabels = [
-    "interior view inside a car cabin showing steering wheel, dashboard, and gauges",
-    "interior photo of car front seats or rear passenger seats upholstery inside cabin",
-    "close-up interior photo of car infotainment screen, backup camera display, or gear shifter",
-    "close-up interior photo of car door panel buttons, speaker grille, sunroof, or trunk switch",
-  ];
-  const allLabels = [...extLabels, ...intLabels];
+  const extLabels = shotDefs.filter((d) => d.zone === "exterior").map((d) => d.label);
+  const allLabels = shotDefs.map((d) => d.label);
 
   const sliced = imgUrls.slice(0, 16);
   const photos: ClientCarPhoto[] = [];
@@ -966,6 +1258,8 @@ export async function parseMobileBgHtmlInBrowser(
     let zone: PhotoZone = idx < Math.max(1, Math.ceil(sliced.length * 0.42)) ? "exterior" : "interior";
     let conf = 0.88;
     let reason = zone === "exterior" ? "външен кадър" : "интериорен кадър";
+    let shotTag: PhotoShotTag = zone === "exterior" ? "ext_front_hero" : "int_cockpit";
+    let shotLabelBg = zone === "exterior" ? "Екстериор • Отпред" : "Интериор • Волан и табло";
 
     if (clip) {
       try {
@@ -981,7 +1275,14 @@ export async function parseMobileBgHtmlInBrowser(
         const ensExt = bExt * 0.55 + extS * 0.45;
         zone = ensExt >= 0.5 ? "exterior" : "interior";
         conf = Number(Math.max(ensExt, 1 - ensExt).toFixed(2));
-        reason = zone === "exterior" ? "CLIP Vision: Екстериор" : "CLIP Vision: Интериор";
+        const bestDef = preds
+          .map((p) => shotDefs.find((d) => d.label === p.label))
+          .find((d) => d && d.zone === zone);
+        if (bestDef) {
+          shotTag = bestDef.shotTag;
+          shotLabelBg = bestDef.shotLabelBg;
+        }
+        reason = zone === "exterior" ? `CLIP Vision: ${shotLabelBg}` : `CLIP Vision: ${shotLabelBg}`;
       } catch {}
     }
 
@@ -993,6 +1294,8 @@ export async function parseMobileBgHtmlInBrowser(
       zone,
       zoneConfidence: conf,
       zoneReason: reason,
+      shotTag,
+      shotLabelBg,
       environment: "outdoor_daylight",
       outdoorScore: 0.9,
       environmentReason: "дневна външна снимка",
@@ -1004,6 +1307,7 @@ export async function parseMobileBgHtmlInBrowser(
     .slice(1)
     .map((s) => s.trim())
     .filter(Boolean);
+  const cleanCat = categorizeExtras(extras);
 
   return {
     id: `manual_${Date.now()}`,
@@ -1013,6 +1317,7 @@ export async function parseMobileBgHtmlInBrowser(
     title,
     priceText,
     priceEur,
+    vatNote,
     specs: {
       make: title.split(/\s+/)[0] || "Автомобил",
       model: title.split(/\s+/).slice(1, 3).join(" "),
@@ -1028,8 +1333,8 @@ export async function parseMobileBgHtmlInBrowser(
       city: "Варна",
     },
     extras,
-    exteriorExtras: extras.slice(0, 4),
-    interiorExtras: extras.slice(4),
+    exteriorExtras: cleanCat.exteriorExtras,
+    interiorExtras: cleanCat.interiorExtras,
     description:
       doc.querySelector(".moreInfo .text, .moreInfo")?.textContent?.trim() ||
       `${title} — Автокъща IS AUTO Варна.`,

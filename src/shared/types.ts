@@ -1,5 +1,16 @@
 export type PhotoZone = "exterior" | "interior";
 
+export type PhotoShotTag =
+  | "ext_front_hero"
+  | "ext_side_profile"
+  | "ext_rear"
+  | "ext_detail"
+  | "int_cockpit"
+  | "int_screen_console"
+  | "int_front_seats"
+  | "int_rear_seats"
+  | "int_detail";
+
 export type OutdoorEnvironment = "outdoor_daylight" | "indoor_showroom" | "unknown";
 
 export interface ClassifiedPhoto {
@@ -10,6 +21,8 @@ export interface ClassifiedPhoto {
   zone: PhotoZone;
   zoneConfidence: number; // 0..1
   zoneReason: string;
+  shotTag?: PhotoShotTag;
+  shotLabelBg?: string;
   environment: OutdoorEnvironment;
   outdoorScore: number; // 0..1 (higher = outdoor daylight)
   environmentReason: string;
@@ -97,6 +110,7 @@ export interface BrandingConfig {
   phone: string;
   showPriceBadge: boolean;
   showSpecsBar: boolean;
+  showLeasingBar?: boolean;
   showZoneIndicator: boolean;
   showSubtitles: boolean;
   accentColor: string;

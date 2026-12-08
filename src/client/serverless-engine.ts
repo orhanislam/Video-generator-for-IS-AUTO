@@ -12,6 +12,7 @@ import type {
   UploadPostMode,
 } from "../shared/types";
 import type { PrebundledTtsEntry } from "../shared/acoustic-subtitle-aligner";
+import { calculateCarLeasingQuote } from "../shared/leasing-calculator";
 import {
   assignSynchronizedPhotosToSegments,
   buildDeterministicBulgarianScript,
@@ -24,9 +25,9 @@ import { parseMobileBgHtmlInBrowser, renderCarVideoInBrowser } from "./browser-v
 
 const BUILD_TAG =
   (typeof import.meta !== "undefined" && import.meta.url
-    ? import.meta.url.split("/").pop()?.split("?")[0] || "v3"
-    : "v3"
-  ).replace(/[^a-zA-Z0-9_-]/g, "") || "v3";
+    ? import.meta.url.split("/").pop()?.split("?")[0] || "v4"
+    : "v4"
+  ).replace(/[^a-zA-Z0-9_-]/g, "") || "v4";
 
 const LS_SETTINGS = "isauto_studio_settings_v1";
 const LS_AUTOPILOT = "isauto_studio_autopilot_v1";
@@ -96,6 +97,7 @@ async function getSeed(): Promise<BootstrapResponse> {
 
 function buildCaption(car: ClientCarListing): string {
   const { specs } = car;
+  const quote = calculateCarLeasingQuote(car);
   const specBullets = [
     specs.year ? `📅 ${specs.year} г.` : "",
     specs.fuel ? `⛽ ${specs.fuel}` : "",
@@ -106,7 +108,10 @@ function buildCaption(car: ClientCarListing): string {
     .join(" | ");
   return [
     `🔥 ${car.title}`,
-    `💶 Цена: ${car.priceText} (Възможен лизинг и бартер!)`,
+    `💶 Цена: ${quote.priceBadgeText}`,
+    quote.hasPrice
+      ? `💳 Лизинг (60 мес.): 20% първоначална вноска ${quote.downPaymentValueText} • Месечна вноска ${quote.monthlyValueText}`
+      : `💳 Възможен лизинг и бартер!`,
     specBullets,
     `📍 Автокъща IS AUTO Варна — Бизнес Парк Варна, сграда B6`,
     `📞 За оглед и тест драйв: ${car.dealerPhone || "0899 266 666"}`,

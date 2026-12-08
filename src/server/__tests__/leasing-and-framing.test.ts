@@ -1,0 +1,161 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { calculateCarLeasingQuote } from "../../shared/leasing-calculator.js";
+import { normalizeBulgarianCarTextForStudioTts } from "../../shared/bulgarian-tts-normalizer.js";
+import { buildDisplayToSpokenMapForSegments } from "../../shared/acoustic-subtitle-aligner.js";
+import {
+  buildClauseSyncedShotTimeline,
+  buildDeterministicBulgarianScript,
+  categorizeExtras,
+} from "../../shared/script-sync.js";
+import type { CarListing, ScriptSegment, WordTiming } from "../../shared/types.js";
+
+async function runTests() {
+  // 1. Exact benchmark from uploaded Excel calculator: Калкулатор_(new).xlsm
+  // GeneralData!L22=33480, F27=60, F29=0.20, F31=0.15 -> Zpayment=6696, Principal=26784, G30=637.18948743303235
+  const excelBench = calculateCarLeasingQuote({
+    priceEur: 33480,
+    priceText: "33 480 €",
+    vatNote: "Без ДДС",
+  });
+  assert.equal(excelBench.vatMode, "excl_vat");
+  assert.equal(excelBench.downPaymentExactEur, 6696);
+  assert.equal(excelBench.financedPrincipalEur, 26784);
+  assert.ok(
+    Math.abs(excelBench.monthlyInstallmentExactEur - 637.19) < 0.01,
+    `Expected Excel G30=637.19, got ${excelBench.monthlyInstallmentExactEur}`,
+  );
+  console.log("✔ Test 1 passed: 1:1 parity with Калкулатор_(new).xlsm (33 480 € -> 6 696 € down, 637.19 €/mo)");
+
+  // 2. Excl VAT listing (Mercedes CLE 300: 49 900 € Без ДДС -> 20% subtracted from 49 900 €)
+  const cleQuote = calculateCarLeasingQuote({
+    priceEur: 49900,
+    priceText: "49 900 €",
+    vatNote: "Без ДДС",
+  });
+  assert.equal(cleQuote.vatMode, "excl_vat");
+  assert.equal(cleQuote.downPaymentRoundedEur, 9980);
+  assert.equal(cleQuote.financedPrincipalEur, 39920);
+  assert.equal(cleQuote.monthlyInstallmentRoundedEur, 950);
+  assert.equal(cleQuote.downPaymentValueText, "9 980 € без ДДС");
+  assert.equal(cleQuote.priceBadgeText, "49 900 € БЕЗ ДДС");
+  console.log("✔ Test 2 passed: Без ДДС (Mercedes CLE 300 -> 20% = 9 980 € без ДДС, 950 €/mo)");
+
+  // 3. VAT exempt listing (Toyota Tacoma: 29 900 € Освободен от ДДС -> 20% subtracted from true price)
+  const tacomaQuote = calculateCarLeasingQuote({
+    priceEur: 29900,
+    priceText: "29 900 €",
+    vatNote: "Освободен от ДДС",
+  });
+  assert.equal(tacomaQuote.vatMode, "vat_exempt");
+  assert.equal(tacomaQuote.downPaymentRoundedEur, 5980);
+  assert.equal(tacomaQuote.financedPrincipalEur, 23920);
+  assert.equal(tacomaQuote.monthlyInstallmentRoundedEur, 569);
+  assert.equal(tacomaQuote.downPaymentValueText, "5 980 €");
+  console.log("✔ Test 3 passed: Освободен от ДДС (Toyota Tacoma -> 20% = 5 980 €, 569 €/mo)");
+
+  // 4. Incl VAT explicit formula parity (GeneralData!L23 = L22/1.2 when wVAT=2)
+  const inclVatQuote = calculateCarLeasingQuote({
+    priceEur: 36000,
+    priceText: "36 000 €",
+    vatNote: "С ДДС",
+  });
+  assert.equal(inclVatQuote.vatMode, "incl_vat");
+  assert.equal(inclVatQuote.basePriceEur, 30000);
+  assert.equal(inclVatQuote.downPaymentExactEur, 6000);
+  console.log("✔ Test 4 passed: Incl VAT base extraction (36 000 € С ДДС -> 30 000 € base, 6 000 € down)");
+
+  // 5. Phonetic & Subtitle Aligner parity for "20%" and "ДДС"
+  const spokenSample = cleQuote.spokenOfferSentence;
+  const fullNorm = normalizeBulgarianCarTextForStudioTts(spokenSample);
+  assert.ok(fullNorm.includes("двадесет процента"), `Expected 'двадесет процента' in: ${fullNorm}`);
+  assert.ok(fullNorm.includes("Де Де Се"), `Expected 'Де Де Се' in: ${fullNorm}`);
+
+  const segMock: ScriptSegment[] = [
+    { id: "s1", order: 0, label: "test", zone: "exterior", text: spokenSample, assignedPhotoIds: [] },
+  ];
+  const map = buildDisplayToSpokenMapForSegments(segMock);
+  const fullCleanWords = fullNorm
+    .toLowerCase()
+    .replace(/[.,;:!?…—–\-"«»()]/g, " ")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  const mapCleanWords = map.flatSpokenTokens.map((t) => t.clean.toLowerCase());
+  assert.deepEqual(mapCleanWords, fullCleanWords);
+  console.log("✔ Test 5 passed: 1:1 spoken token parity for '20%' and 'ДДС' subtitle alignment");
+
+  // 6. Zero-leak extras categorization on all inventory.json cars
+  const invRaw = await fs.readFile(path.resolve(process.cwd(), "data/inventory.json"), "utf-8");
+  const inventory = JSON.parse(invRaw) as CarListing[];
+  assert.ok(inventory.length >= 6, "Expected inventory.json cars");
+
+  for (const car of inventory) {
+    const clean = categorizeExtras([
+      ...(car.extras || []),
+      ...(car.exteriorExtras || []),
+      ...(car.interiorExtras || []),
+    ]);
+    for (const ex of clean.exteriorExtras) {
+      if (/външни\s+огледала/i.test(ex)) continue;
+      assert.ok(
+        !/navi|навигац|dsg|\bавтомат\b|android|infinity|floor\s*mats|стелки|седалк|климат|интериор|амбиент|бордови|тахометър|поставки\s+за\s+чаши|педали/i.test(
+          ex,
+        ),
+        `Car ${car.id} exteriorExtra "${ex}" should NOT be in exteriorExtras!`,
+      );
+    }
+    for (const ix of clean.interiorExtras) {
+      assert.ok(
+        !/външни\s+огледала|задно\s+стъкло|измиване\s+на\s+предното|задна\s+чистачка|автоматично\s+включване\s+на\s+фаровете/i.test(
+          ix,
+        ),
+        `Car ${car.id} interiorExtra "${ix}" should NOT be in interiorExtras!`,
+      );
+    }
+
+    const scriptSegs = buildDeterministicBulgarianScript(car, "dynamic_reel");
+    assert.equal(scriptSegs[0].zone, "exterior");
+    assert.equal(scriptSegs[1].zone, "interior");
+    assert.equal(scriptSegs[2].zone, "exterior");
+    assert.ok(scriptSegs[2].text.includes("20% първоначална вноска"));
+  }
+  console.log(`✔ Test 6 passed: Zero exterior/interior extra leaks verified across all ${inventory.length} cars`);
+
+  // 7. Clause-level visual zone switch & shotTag matching in buildClauseSyncedShotTimeline
+  const sampleCar = inventory.find((c) => c.photos.some((p) => p.zone === "interior"))!;
+  const mixedSegs: ScriptSegment[] = [
+    {
+      id: "seg_mix",
+      order: 0,
+      label: "Mixed Test",
+      zone: "exterior",
+      text: "Отвън впечатлява с алуминиеви джанти и спортен профил. Влизаме вътре в интериора при волана, таблото и седалките.",
+      assignedPhotoIds: sampleCar.photos.filter((p) => p.zone === "exterior").map((p) => p.id),
+      startSec: 0,
+      endSec: 8,
+    },
+  ];
+  const fakeWords: WordTiming[] = mixedSegs[0].text.split(/\s+/).map((w, i, arr) => ({
+    word: w,
+    start: Number(((i / arr.length) * 7.8).toFixed(3)),
+    end: Number((((i + 1) / arr.length) * 7.8).toFixed(3)),
+    zone: "exterior",
+    segmentId: "seg_mix",
+  }));
+
+  const timeline = buildClauseSyncedShotTimeline(sampleCar, mixedSegs, fakeWords);
+  assert.ok(timeline.length >= 2, `Expected >=2 clause shots, got ${timeline.length}`);
+  assert.equal(timeline[0].zone, "exterior");
+  assert.ok(
+    timeline.some((s) => s.zone === "interior"),
+    "Expected interior speech clause inside segment to trigger interior photo!",
+  );
+  console.log("✔ Test 7 passed: Clause-level Exterior <-> Interior synchronization verified");
+}
+
+runTests().catch((err) => {
+  console.error("❌ Test failed:", err);
+  process.exit(1);
+});

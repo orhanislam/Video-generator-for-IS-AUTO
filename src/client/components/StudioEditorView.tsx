@@ -27,9 +27,11 @@ import type {
 import {
   assignSynchronizedPhotosToSegments,
   buildDeterministicBulgarianScript,
+  categorizeExtras,
   detectZoneFromBulgarianText,
   type ScriptStylePreset,
 } from "../../shared/script-sync";
+import { calculateCarLeasingQuote, formatBgDec2 } from "../../shared/leasing-calculator";
 import { studioApi, type ClientCarListing, type ClientCarPhoto } from "../api";
 
 interface StudioEditorViewProps {
@@ -419,24 +421,61 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
             <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", gap: 12, alignItems: "center" }}>
               <div>
                 <h3 style={{ margin: "0 0 6px", fontSize: 18 }}>{car.title}</h3>
-                <div className="specs-row">
-                  <span className="spec-chip" style={{ background: "var(--brand-crimson)", color: "#fff", fontWeight: 700 }}>
-                    {car.priceText}
-                  </span>
-                  {car.specs.year > 0 && <span className="spec-chip">{car.specs.year} г.</span>}
-                  {car.specs.powerHp > 0 && <span className="spec-chip">{car.specs.powerHp} к.с.</span>}
-                  {car.specs.displacementCc > 0 && (
-                    <span className="spec-chip">{car.specs.displacementCc} куб.см</span>
-                  )}
-                  {car.specs.fuel && <span className="spec-chip">{car.specs.fuel}</span>}
-                  {car.specs.transmission && <span className="spec-chip">{car.specs.transmission}</span>}
-                  {car.specs.mileageKm > 0 && (
-                    <span className="spec-chip">
-                      {car.specs.mileageKm.toLocaleString("bg-BG").replace(/,/g, " ")} км
-                    </span>
-                  )}
-                  {car.specs.color && <span className="spec-chip">Цвят: {car.specs.color}</span>}
-                </div>
+                {(() => {
+                  const quote = calculateCarLeasingQuote(car);
+                  return (
+                    <>
+                      <div className="specs-row">
+                        <span
+                          className="spec-chip"
+                          style={{ background: "var(--brand-crimson)", color: "#fff", fontWeight: 700 }}
+                        >
+                          {quote.priceBadgeText}
+                        </span>
+                        {car.specs.year > 0 && <span className="spec-chip">{car.specs.year} г.</span>}
+                        {car.specs.powerHp > 0 && <span className="spec-chip">{car.specs.powerHp} к.с.</span>}
+                        {car.specs.displacementCc > 0 && (
+                          <span className="spec-chip">{car.specs.displacementCc} куб.см</span>
+                        )}
+                        {car.specs.fuel && <span className="spec-chip">{car.specs.fuel}</span>}
+                        {car.specs.transmission && <span className="spec-chip">{car.specs.transmission}</span>}
+                        {car.specs.mileageKm > 0 && (
+                          <span className="spec-chip">
+                            {car.specs.mileageKm.toLocaleString("bg-BG").replace(/,/g, " ")} км
+                          </span>
+                        )}
+                        {car.specs.color && <span className="spec-chip">Цвят: {car.specs.color}</span>}
+                      </div>
+
+                      {quote.hasPrice && (
+                        <div className="leasing-offer-strip" style={{ marginTop: 10 }}>
+                          <div className="leasing-col">
+                            <span className="leasing-label">
+                              20% Първоначална вноска ({quote.vatStatusLabel})
+                            </span>
+                            <strong className="leasing-val">
+                              {quote.downPaymentValueText}{" "}
+                              <span style={{ fontWeight: 500, color: "var(--text-muted)", fontSize: 11 }}>
+                                (Главница: {formatBgDec2(quote.financedPrincipalEur)} €)
+                              </span>
+                            </strong>
+                          </div>
+                          <div className="leasing-col highlight">
+                            <span className="leasing-label">
+                              Месечна вноска ({quote.termMonths} мес. • 15% г.л.п.)
+                            </span>
+                            <strong className="leasing-val">
+                              {quote.monthlyValueText}{" "}
+                              <span style={{ fontWeight: 500, color: "var(--text-muted)", fontSize: 11 }}>
+                                (точно {formatBgDec2(quote.monthlyInstallmentExactEur)} €)
+                              </span>
+                            </strong>
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
               </div>
 
               <button
@@ -449,55 +488,62 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
               </button>
             </div>
 
-            {showFullDetails && (
-              <div
-                style={{
-                  display: "grid",
-                  gridTemplateColumns: "1fr 1fr",
-                  gap: 14,
-                  paddingTop: 10,
-                  borderTop: "1px solid var(--border-subtle)",
-                }}
-              >
-                <div>
-                  <strong style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
-                    Външни екстри ({car.exteriorExtras.length}) & Вътрешни екстри ({car.interiorExtras.length}):
-                  </strong>
-                  <div className="specs-row" style={{ marginTop: 8 }}>
-                    {car.exteriorExtras.slice(0, 8).map((ex, i) => (
-                      <span key={`e_${i}`} className="spec-chip" style={{ borderLeft: "2px solid var(--brand-crimson)" }}>
-                        {ex}
-                      </span>
-                    ))}
-                    {car.interiorExtras.slice(0, 10).map((ix, i) => (
-                      <span key={`i_${i}`} className="spec-chip" style={{ borderLeft: "2px solid var(--status-sky)" }}>
-                        {ix}
-                      </span>
-                    ))}
+            {showFullDetails && (() => {
+              const cleanCat = categorizeExtras([
+                ...(car.exteriorExtras || []),
+                ...(car.interiorExtras || []),
+              ]);
+              return (
+                <div
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "1fr 1fr",
+                    gap: 14,
+                    paddingTop: 10,
+                    borderTop: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  <div>
+                    <strong style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+                      Външни екстри ({cleanCat.exteriorExtras.length}) & Вътрешни екстри (
+                      {cleanCat.interiorExtras.length}):
+                    </strong>
+                    <div className="specs-row" style={{ marginTop: 8 }}>
+                      {cleanCat.exteriorExtras.slice(0, 8).map((ex, i) => (
+                        <span key={`e_${i}`} className="spec-chip" style={{ borderLeft: "2px solid var(--brand-crimson)" }}>
+                          {ex}
+                        </span>
+                      ))}
+                      {cleanCat.interiorExtras.slice(0, 10).map((ix, i) => (
+                        <span key={`i_${i}`} className="spec-chip" style={{ borderLeft: "2px solid var(--status-sky)" }}>
+                          {ix}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                  <div>
+                    <strong style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+                      Текстово описание от обявата:
+                    </strong>
+                    <pre
+                      style={{
+                        margin: "8px 0 0",
+                        maxHeight: 150,
+                        overflowY: "auto",
+                        whiteSpace: "pre-wrap",
+                        fontSize: 12,
+                        color: "var(--text-secondary)",
+                        background: "var(--bg-input)",
+                        padding: 10,
+                        borderRadius: 8,
+                      }}
+                    >
+                      {car.description}
+                    </pre>
                   </div>
                 </div>
-                <div>
-                  <strong style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
-                    Текстово описание от обявата:
-                  </strong>
-                  <pre
-                    style={{
-                      margin: "8px 0 0",
-                      maxHeight: 150,
-                      overflowY: "auto",
-                      whiteSpace: "pre-wrap",
-                      fontSize: 12,
-                      color: "var(--text-secondary)",
-                      background: "var(--bg-input)",
-                      padding: 10,
-                      borderRadius: 8,
-                    }}
-                  >
-                    {car.description}
-                  </pre>
-                </div>
-              </div>
-            )}
+              );
+            })()}
           </div>
         </div>
 
@@ -507,8 +553,8 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
             <div>
               <h2>2. Класификация на снимки: Външни (Екстериор) ↔ Вътрешни (Интериор)</h2>
               <p>
-                Автоматично разпознати снимки. Натиснете стрелката върху снимка за ръчно прехвърляне
-                между Външни и Вътрешни.
+                Автоматично разпознати снимки (Отпред, Профил, Отзад, Волан/Табло, Мултимедия, Седалки).
+                Натиснете стрелката върху снимка за ръчно прехвърляне.
               </p>
             </div>
           </div>
@@ -533,8 +579,10 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                         className={`photo-thumb-card ${p.excluded ? "excluded" : ""}`}
                         title={p.zoneReason}
                       >
-                        <span className="photo-zone-tag exterior">ЕКСТЕРИОР</span>
-                        {src && <img src={src} alt="Екстериор" />}
+                        <span className="photo-zone-tag exterior">
+                          {p.shotLabelBg || "ЕКСТЕРИОР"}
+                        </span>
+                        {src && <img src={src} alt={p.shotLabelBg || "Екстериор"} />}
                         <div className="photo-thumb-overlay">
                           <button
                             type="button"
@@ -578,8 +626,10 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                         className={`photo-thumb-card ${p.excluded ? "excluded" : ""}`}
                         title={p.zoneReason}
                       >
-                        <span className="photo-zone-tag interior">ИНТЕРИОР</span>
-                        {src && <img src={src} alt="Интериор" />}
+                        <span className="photo-zone-tag interior">
+                          {p.shotLabelBg || "ИНТЕРИОР"}
+                        </span>
+                        {src && <img src={src} alt={p.shotLabelBg || "Интериор"} />}
                         <div className="photo-thumb-overlay">
                           <button
                             type="button"
@@ -1122,7 +1172,17 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                   checked={branding.showPriceBadge}
                   onChange={(e) => setBranding({ ...branding, showPriceBadge: e.target.checked })}
                 />
-                <span>Показвай цена и лизинг бадж</span>
+                <span>Показвай цена и без ДДС бадж</span>
+              </label>
+              <label className="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={branding.showLeasingBar !== false}
+                  onChange={(e) =>
+                    setBranding({ ...branding, showLeasingBar: e.target.checked })
+                  }
+                />
+                <span>Лизинг лента: 20% първоначална + месечна вноска (60 мес.)</span>
               </label>
               <label className="checkbox-row">
                 <input

@@ -1,15 +1,20 @@
 import type { CarListing, ScriptSegment } from "../shared/types.js";
 import { resolveLatestGeminiModels } from "../shared/gemini-model-resolver.js";
+import { calculateCarLeasingQuote } from "../shared/leasing-calculator.js";
 import {
   assignSynchronizedPhotosToSegments,
+  buildClauseSyncedShotTimeline,
   buildDeterministicBulgarianScript,
+  categorizeExtras,
   detectZoneFromBulgarianText,
   type ScriptStylePreset,
 } from "../shared/script-sync.js";
 
 export {
   assignSynchronizedPhotosToSegments,
+  buildClauseSyncedShotTimeline,
   buildDeterministicBulgarianScript,
+  categorizeExtras,
   detectZoneFromBulgarianText,
   type ScriptStylePreset,
 };
@@ -42,13 +47,19 @@ async function tryGenerateScriptWithGemini(
   preset: ScriptStylePreset,
   apiKey: string,
 ): Promise<ScriptSegment[] | null> {
+  const quote = calculateCarLeasingQuote(car);
+  const cleanCat = categorizeExtras([
+    ...(car.exteriorExtras || []),
+    ...(car.interiorExtras || []),
+  ]);
   const prompt = `Ти си професионален копирайтър за видео реклами (TikTok/Reels/Shorts) на Автокъща IS AUTO Варна.
 Напиши кратък, въздействащ рекламен сценарий на естествен български език (общо 45-70 думи, около 18-24 секунди) САМО по реалните данни на автомобила:
 Заглавие: ${car.title}
-Цена: ${car.priceText}
+Цена: ${quote.priceBadgeText} (${quote.vatStatusLabel})
+Лизинг (по официалния калкулатор IS AUTO, 60 мес.): 20% първоначална вноска: ${quote.downPaymentValueText} | Месечна вноска: ${quote.monthlyValueText}
 Година: ${car.specs.year || ""}, Гориво: ${car.specs.fuel}, Мощност: ${car.specs.powerHp || ""} к.с., Скоростна кутия: ${car.specs.transmission}, Пробег: ${car.specs.mileageKm || ""} км, Цвят: ${car.specs.color}
-Външни екстри: ${car.exteriorExtras.join(", ")}
-Вътрешни екстри: ${car.interiorExtras.join(", ")}
+Външни екстри: ${cleanCat.exteriorExtras.join(", ")}
+Вътрешни екстри: ${cleanCat.interiorExtras.join(", ")}
 Описание: ${car.description.slice(0, 700)}
 Стил: ${preset}
 
@@ -56,9 +67,11 @@ async function tryGenerateScriptWithGemini(
 [
   { "label": "Външна визия", "zone": "exterior", "text": "..." },
   { "label": "Интериор и екстри вътре", "zone": "interior", "text": "..." },
-  { "label": "Двигател, цена и IS AUTO Варна", "zone": "exterior", "text": "..." }
+  { "label": "Двигател, лизинг и IS AUTO Варна", "zone": "exterior", "text": "..." }
 ]
-Правило: Когато zone е "exterior", текстът трябва да говори САМО за външната част, двигателя, цената и Автокъща IS AUTO Варна (Бизнес Парк, сграда B6). Когато zone е "interior", текстът трябва да говори САМО за салона и екстрите вътре.`;
+Правила:
+1) Когато zone е "exterior", говори САМО за външната част, двигателя, цената/лизинга (спомени 20% първоначална вноска и месечната вноска) и Автокъща ИС АУТО Варна (Бизнес Парк, сграда B6).
+2) Когато zone е "interior", говори САМО за салона и екстрите вътре.`;
 
   const models = await resolveLatestGeminiModels(apiKey, "chat");
   for (const model of models.slice(0, 3)) {
@@ -103,6 +116,11 @@ async function tryGenerateScriptWithGemini(
 
 export function buildSocialCaptionForCar(car: CarListing): string {
   const { specs } = car;
+  const quote = calculateCarLeasingQuote(car);
+  const cleanCat = categorizeExtras([
+    ...(car.exteriorExtras || []),
+    ...(car.interiorExtras || []),
+  ]);
   const specBullets = [
     specs.year ? `📅 ${specs.year} г.` : "",
     specs.fuel ? `⛽ ${specs.fuel}` : "",
@@ -113,13 +131,16 @@ export function buildSocialCaptionForCar(car: CarListing): string {
     .filter(Boolean)
     .join(" | ");
 
-  const topExtras = [...car.interiorExtras.slice(0, 4), ...car.exteriorExtras.slice(0, 3)];
+  const topExtras = [...cleanCat.interiorExtras.slice(0, 4), ...cleanCat.exteriorExtras.slice(0, 3)];
   const extrasLine = topExtras.length > 0 ? `✨ Топ екстри: ${topExtras.join(" • ")}` : "";
   const makeTag = (specs.make || "auto").toLowerCase().replace(/[^a-zа-я0-9]/gi, "");
 
   return [
     `🔥 ${car.title}`,
-    `💶 Цена: ${car.priceText} (Възможен лизинг и бартер!)`,
+    `💶 Цена: ${quote.priceBadgeText}`,
+    quote.hasPrice
+      ? `💳 Лизинг (60 мес.): 20% първоначална вноска ${quote.downPaymentValueText} • Месечна вноска ${quote.monthlyValueText}`
+      : `💳 Възможен лизинг и бартер!`,
     specBullets,
     extrasLine,
     `📍 Автокъща IS AUTO Варна — Бизнес Парк Варна, сграда B6`,

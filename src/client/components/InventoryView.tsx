@@ -11,6 +11,7 @@ import {
   Warehouse,
 } from "lucide-react";
 import type { ScanDiagnostics } from "../../shared/types";
+import { calculateCarLeasingQuote } from "../../shared/leasing-calculator";
 import type { ClientCarListing } from "../api";
 
 interface InventoryViewProps {
@@ -202,6 +203,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
               car.photos.find((p) => p.zone === "exterior" && !p.excluded) || car.photos[0];
             const extCount = car.photos.filter((p) => p.zone === "exterior" && !p.excluded).length;
             const intCount = car.photos.filter((p) => p.zone === "interior" && !p.excluded).length;
+            const quote = calculateCarLeasingQuote(car);
 
             return (
               <article key={car.id} className="car-card">
@@ -232,7 +234,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                   </div>
 
                   <div className="car-badges-bottom">
-                    <span className="price-tag">{car.priceText}</span>
+                    <span className="price-tag">{quote.priceBadgeText}</span>
                     <span className="photo-split-tag">
                       {extCount} Външни • {intCount} Вътрешни
                     </span>
@@ -259,6 +261,19 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                       </span>
                     )}
                   </div>
+
+                  {quote.hasPrice && (
+                    <div className="leasing-offer-strip">
+                      <div className="leasing-col">
+                        <span className="leasing-label">20% първоначална</span>
+                        <strong className="leasing-val">{quote.downPaymentValueText}</strong>
+                      </div>
+                      <div className="leasing-col highlight">
+                        <span className="leasing-label">Месечна вноска ({quote.termMonths} мес.)</span>
+                        <strong className="leasing-val">{quote.monthlyValueText}</strong>
+                      </div>
+                    </div>
+                  )}
 
                   <p className="car-outdoor-note">{car.outdoorSummary}</p>
 

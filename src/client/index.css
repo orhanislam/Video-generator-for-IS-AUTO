@@ -467,7 +467,7 @@ a {
 
 .car-card-media {
   position: relative;
-  aspect-ratio: 16 / 10;
+  aspect-ratio: 4 / 3;
   background: #07090d;
   overflow: hidden;
 }
@@ -475,7 +475,7 @@ a {
 .car-card-media img {
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
   display: block;
   transition: transform 280ms ease;
 }
@@ -696,8 +696,48 @@ a {
 .photo-thumb-card img {
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
   display: block;
+}
+
+.leasing-offer-strip {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+}
+
+.leasing-col {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.leasing-col.highlight {
+  padding-left: 8px;
+  border-left: 1px solid var(--border-subtle);
+}
+
+.leasing-label {
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--text-muted);
+}
+
+.leasing-val {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: 800;
+  color: var(--text-primary);
+}
+
+.leasing-col.highlight .leasing-val {
+  color: var(--status-emerald);
 }
 
 .photo-zone-tag {
@@ -705,11 +745,15 @@ a {
   top: 5px;
   left: 5px;
   z-index: 2;
+  max-width: calc(100% - 10px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   padding: 2px 7px;
   border-radius: 5px;
   font-size: 9.5px;
   font-weight: 800;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.03em;
   color: #ffffff;
   pointer-events: none;
   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
