@@ -65,9 +65,13 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
   const [aspectRatio, setAspectRatio] = useState<VideoAspectRatio>(settings.defaultAspectRatio);
   const [framingMode, setFramingMode] = useState<VideoFramingMode>(settings.defaultFramingMode);
   const [ttsEngine, setTtsEngine] = useState<TtsEngineType>(settings.ttsEngine);
+  const [geminiVoiceName, setGeminiVoiceName] = useState<string>(
+    settings.geminiVoiceName || "Charon",
+  );
   const [branding, setBranding] = useState<BrandingConfig>(settings.branding);
 
   const [apiKeyDraft, setApiKeyDraft] = useState("");
+  const [editingApiKey, setEditingApiKey] = useState(false);
   const [loadingScript, setLoadingScript] = useState(false);
   const [previewingAudioId, setPreviewingAudioId] = useState<string | null>(null);
   const [audioPreviewUrl, setAudioPreviewUrl] = useState<string | null>(null);
@@ -228,11 +232,32 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     setSegments(assignSynchronizedPhotosToSegments(car, next));
   };
 
+  const persistPendingInlineApiKeyIfPresent = async () => {
+    const trimmed = apiKeyDraft.trim();
+    if (!trimmed) return;
+    const patch =
+      ttsEngine === "gemini_studio"
+        ? { geminiApiKey: trimmed, geminiVoiceName, ttsEngine }
+        : ttsEngine === "google_cloud"
+          ? { googleCloudTtsApiKey: trimmed, ttsEngine }
+          : { ttsEngine };
+    const res = await studioApi.saveSettings(patch);
+    onSettingsSaved(res.settings);
+    setApiKeyDraft("");
+    setEditingApiKey(false);
+  };
+
   const handlePreviewVoice = async (text: string, idKey: string) => {
     setPreviewingAudioId(idKey);
     setFeedback(null);
     try {
-      const res = await studioApi.previewTts({ text, engine: ttsEngine, carId: car.id });
+      await persistPendingInlineApiKeyIfPresent();
+      const res = await studioApi.previewTts({
+        text,
+        engine: ttsEngine,
+        voiceName: ttsEngine === "gemini_studio" ? geminiVoiceName : undefined,
+        carId: car.id,
+      });
       setAudioPreviewUrl(res.audioDataUrl);
       setAudioEngineLabel(`${res.engineLabel} (${res.durationSec.toFixed(1)} сек.)`);
       setTimeout(() => {
@@ -251,14 +276,14 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
   const handleSaveInlineApiKey = async () => {
     if (!apiKeyDraft.trim()) return;
     try {
-      const patch =
-        ttsEngine === "gemini_studio"
-          ? { geminiApiKey: apiKeyDraft.trim(), ttsEngine }
-          : { googleCloudTtsApiKey: apiKeyDraft.trim(), ttsEngine };
-      const res = await studioApi.saveSettings(patch);
-      onSettingsSaved(res.settings);
-      setApiKeyDraft("");
-      setFeedback({ type: "success", text: "API ключът за TTS е запазен успешно!" });
+      await persistPendingInlineApiKeyIfPresent();
+      setFeedback({
+        type: "success",
+        text:
+          ttsEngine === "gemini_studio"
+            ? "Google AI Studio (Gemini) API ключът е запазен успешно!"
+            : "Google Cloud TTS API ключът е запазен успешно!",
+      });
     } catch (err: any) {
       setFeedback({ type: "error", text: err.message });
     }
@@ -267,14 +292,20 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
   const handleRenderVideo = async () => {
     setRendering(true);
     setFeedback(null);
-    setRenderStatusMsg("Синтезиране на българско озвучаване и рендиране на 1080p HD видео...");
+    setRenderStatusMsg(
+      ttsEngine === "gemini_studio"
+        ? "Синтезиране на студиен глас от Google AI Studio (Gemini TTS)..."
+        : "Синтезиране на българско озвучаване и рендиране на 1080p HD видео...",
+    );
 
     // Poll job progress every 1.4s while rendering (Node server mode)
     const poll = window.setInterval(async () => {
       try {
         const res = await studioApi.getJobs();
         const running = res.jobs.find(
-          (j) => j.carId === car.id && (j.status === "synthesizing_tts" || j.status === "rendering_video"),
+          (j) =>
+            j.carId === car.id &&
+            (j.status === "synthesizing_tts" || j.status === "rendering_video"),
         );
         if (running) {
           setRenderStatusMsg(`${running.stageMessage} (${running.progress}%)`);
@@ -283,6 +314,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     }, 1400);
 
     try {
+      await persistPendingInlineApiKeyIfPresent();
       const res = await studioApi.renderVideo(
         {
           carId: car.id,
@@ -290,6 +322,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
           aspectRatio,
           framingMode,
           ttsEngine,
+          voiceName: ttsEngine === "gemini_studio" ? geminiVoiceName : undefined,
           branding,
         },
         (pct, stage) => {
@@ -301,7 +334,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
       onJobCompleted(res.job);
       setFeedback({
         type: "success",
-        text: `Готово! Рендирано ${res.job.aspectRatio} HD видео (${res.job.durationSec.toFixed(1)} сек.) със 100% синхронизация Външни ↔ Вътрешни снимки.`,
+        text: `Готово! Рендирано ${res.job.aspectRatio} HD видео (${res.job.durationSec.toFixed(1)} сек.) с ${res.job.ttsEngineUsed}.`,
       });
     } catch (err: any) {
       setFeedback({ type: "error", text: err.message });
@@ -854,19 +887,22 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
 
             <div className="form-group">
               <label className="form-label" htmlFor="select-tts-engine">
-                Българско озвучаване (Google TTS)
+                Българско озвучаване (Google TTS / Google AI Studio)
               </label>
               <select
                 id="select-tts-engine"
                 className="form-select"
                 value={ttsEngine}
-                onChange={(e) => setTtsEngine(e.target.value as TtsEngineType)}
+                onChange={(e) => {
+                  setTtsEngine(e.target.value as TtsEngineType);
+                  setEditingApiKey(false);
+                }}
               >
                 <option value="google_free">
                   Вграден безплатен Google TTS (Български — Веднага без ключ)
                 </option>
                 <option value="gemini_studio">
-                  Google Gemini Studio TTS (API ключ — Студиен глас Charon)
+                  Google AI Studio / Gemini TTS (API ключ — Студиен глас)
                 </option>
                 <option value="google_cloud">
                   Google Cloud Text-to-Speech API (API ключ — bg-BG)
@@ -874,39 +910,103 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
               </select>
             </div>
 
-            {((ttsEngine === "gemini_studio" && !settings.hasGeminiApiKey) ||
-              (ttsEngine === "google_cloud" && !settings.hasGoogleCloudTtsApiKey)) && (
+            {(ttsEngine === "gemini_studio" || ttsEngine === "google_cloud") && (
               <div
                 style={{
-                  padding: 10,
-                  borderRadius: 8,
+                  padding: 11,
+                  borderRadius: 9,
                   background: "var(--bg-input)",
                   border: "1px solid var(--border-strong)",
                   display: "flex",
                   flexDirection: "column",
-                  gap: 8,
+                  gap: 9,
                 }}
               >
-                <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-                  Въведете {ttsEngine === "gemini_studio" ? "Gemini Studio" : "Google Cloud TTS"} API
-                  ключ (при липса ще се ползва вграденият безплатен Google TTS):
-                </span>
-                <div style={{ display: "flex", gap: 6 }}>
-                  <input
-                    type="password"
-                    className="form-input"
-                    placeholder="AIzaSy..."
-                    value={apiKeyDraft}
-                    onChange={(e) => setApiKeyDraft(e.target.value)}
-                  />
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-sm"
-                    onClick={handleSaveInlineApiKey}
+                {ttsEngine === "gemini_studio" && (
+                  <div className="form-group" style={{ marginBottom: 0 }}>
+                    <label className="form-label" htmlFor="select-gemini-voice">
+                      Студиен глас от Google AI Studio
+                    </label>
+                    <select
+                      id="select-gemini-voice"
+                      className="form-select"
+                      value={geminiVoiceName}
+                      onChange={async (e) => {
+                        const v = e.target.value;
+                        setGeminiVoiceName(v);
+                        try {
+                          const res = await studioApi.saveSettings({ geminiVoiceName: v });
+                          onSettingsSaved(res.settings);
+                        } catch {}
+                      }}
+                    >
+                      <option value="Charon">Charon (Дълбок мъжки студиен глас)</option>
+                      <option value="Orus">Orus (Плътен рекламен мъжки глас)</option>
+                      <option value="Fenrir">Fenrir (Енергичен мъжки глас)</option>
+                      <option value="Puck">Puck (Динамичен младежки глас)</option>
+                      <option value="Kore">Kore (Ясен женски студиен глас)</option>
+                      <option value="Aoede">Aoede (Топъл женски рекламен глас)</option>
+                    </select>
+                  </div>
+                )}
+
+                {((ttsEngine === "gemini_studio" && settings.hasGeminiApiKey) ||
+                  (ttsEngine === "google_cloud" && settings.hasGoogleCloudTtsApiKey)) &&
+                !editingApiKey ? (
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                    }}
                   >
-                    Запази
-                  </button>
-                </div>
+                    <span
+                      style={{
+                        fontSize: 12,
+                        fontWeight: 700,
+                        color: "var(--status-emerald)",
+                      }}
+                    >
+                      ✓ API ключът за{" "}
+                      {ttsEngine === "gemini_studio" ? "Google AI Studio" : "Google Cloud TTS"} е
+                      активен
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => setEditingApiKey(true)}
+                    >
+                      Смени ключ
+                    </button>
+                  </div>
+                ) : (
+                  <>
+                    <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                      Поставете Вашия{" "}
+                      {ttsEngine === "gemini_studio"
+                        ? "Google AI Studio (aistudio.google.com)"
+                        : "Google Cloud TTS"}{" "}
+                      API ключ:
+                    </span>
+                    <div style={{ display: "flex", gap: 6 }}>
+                      <input
+                        type="password"
+                        className="form-input"
+                        placeholder="AIzaSy..."
+                        value={apiKeyDraft}
+                        onChange={(e) => setApiKeyDraft(e.target.value)}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={handleSaveInlineApiKey}
+                      >
+                        Запази
+                      </button>
+                    </div>
+                  </>
+                )}
               </div>
             )}
 

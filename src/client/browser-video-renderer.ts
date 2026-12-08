@@ -475,11 +475,14 @@ function renderBrowserFrame(params: {
   }
 }
 
-import { synthesizeBrowserBulgarianAudio } from "./browser-tts";
+import {
+  synthesizeBrowserBulgarianAudio,
+  synthesizeUnifiedGeminiStudioBrowserAudio,
+} from "./browser-tts";
 
 /**
  * In-Browser 1080p HD Video + Cover Renderer for Static Cloud Hosting (Hugging Face Static Space).
- * Always synthesizes real Bulgarian voiceover per segment (Google BG TTS / Piper Neural BG Dimitar / Gemini / Cloud)
+ * Always synthesizes real Bulgarian voiceover (Google AI Studio Gemini TTS / Google BG TTS / Piper Neural BG / Cloud)
  * and muxes the real audio directly into the recorded video stream with exact Exterior <-> Interior photo sync.
  */
 export async function renderCarVideoInBrowser(params: {
@@ -497,231 +500,305 @@ export async function renderCarVideoInBrowser(params: {
   const H = req.aspectRatio === "9:16" ? 1920 : 1080;
   const syncedSegments = assignSynchronizedPhotosToSegments(car, req.segments);
 
-  params.onProgress?.(10, "Синтезиране на българско озвучаване (TTS) за всички сцени...");
-
+  // Unlock AudioContext immediately inside the click gesture and keep it alive during async TTS network calls
   const audioCtx = new AudioContext();
-  if (audioCtx.state === "suspended") {
+  let keepAliveOsc: OscillatorNode | null = null;
+  try {
     await audioCtx.resume().catch(() => {});
-  }
+    const zeroGain = audioCtx.createGain();
+    zeroGain.gain.value = 0.00001;
+    keepAliveOsc = audioCtx.createOscillator();
+    keepAliveOsc.frequency.value = 20;
+    keepAliveOsc.connect(zeroGain);
+    zeroGain.connect(audioCtx.destination);
+    keepAliveOsc.start();
+  } catch {}
 
-  const segmentBuffers: AudioBuffer[] = [];
-  let engineUsedLabel = "Google TTS Български";
+  try {
+    params.onProgress?.(
+      10,
+      req.ttsEngine === "gemini_studio"
+        ? "Синтезиране на студиен глас от Google AI Studio (Gemini TTS)..."
+        : "Синтезиране на българско озвучаване (TTS) за всички сцени...",
+    );
 
-  for (let i = 0; i < syncedSegments.length; i++) {
-    const seg = syncedSegments[i];
-    const ttsRes = await synthesizeBrowserBulgarianAudio({
-      text: seg.text,
-      engine: req.ttsEngine,
-      prebundledTtsMap: params.prebundledTtsMap,
-      googleCloudKey: params.googleCloudKey,
-      geminiKey: params.geminiKey,
-      geminiVoiceName: params.geminiVoiceName,
-    });
-    engineUsedLabel = ttsRes.engineLabel;
-    const decoded = await audioCtx.decodeAudioData(ttsRes.arrayBuffer.slice(0));
-    segmentBuffers.push(decoded);
-  }
+    const timedSegments: ScriptSegment[] = [];
+    const wordTimings: WordTiming[] = [];
+    const segmentBuffers: AudioBuffer[] = [];
+    let unifiedMasterBuffer: AudioBuffer | null = null;
+    let engineUsedLabel = "Google TTS Български";
+    const breathGap = 0.16;
+    let totalDurationSec = 10;
 
-  params.onProgress?.(28, "Зареждане на HD външни и вътрешни снимки...");
-
-  const activePhotos = car.photos.filter((p) => !p.excluded);
-  const slideMap = new Map<string, LoadedBrowserSlide>();
-  for (const p of activePhotos) {
-    try {
-      const img = await loadHtmlImage(p.localPreviewUrl || p.url);
-      slideMap.set(p.id, { photo: p, img });
-    } catch {}
-  }
-
-  // Exact per-segment timestamps locked strictly to the real synthesized Bulgarian audio
-  const timedSegments: ScriptSegment[] = [];
-  const wordTimings: WordTiming[] = [];
-  const breathGap = 0.16;
-  let cursor = 0;
-
-  syncedSegments.forEach((seg, idx) => {
-    const words = seg.text.trim().split(/\s+/).filter(Boolean);
-    const speechDur = segmentBuffers[idx].duration;
-    const segTotalDur = speechDur + breathGap;
-    const startSec = cursor;
-    const endSec = cursor + segTotalDur;
-    timedSegments.push({
-      ...seg,
-      order: idx,
-      startSec: Number(startSec.toFixed(3)),
-      endSec: Number(endSec.toFixed(3)),
-      durationSec: Number(segTotalDur.toFixed(3)),
-    });
-
-    words.forEach((w, wi) => {
-      const ws = startSec + (wi / Math.max(1, words.length)) * Math.max(0.2, speechDur - 0.06);
-      const we = startSec + ((wi + 1) / Math.max(1, words.length)) * Math.max(0.2, speechDur - 0.06);
-      wordTimings.push({ word: w, start: ws, end: we, zone: seg.zone, segmentId: seg.id });
-    });
-    cursor = endSec;
-  });
-
-  const totalDurationSec = Math.max(3, cursor + 0.25);
-
-  // Build synchronized Exterior <-> Interior shot list
-  const shots: BrowserShot[] = [];
-  let presetIdx = 0;
-  for (const seg of timedSegments) {
-    const sStart = seg.startSec ?? 0;
-    const sEnd = seg.endSec ?? sStart + 4;
-    const sDur = Math.max(0.4, sEnd - sStart);
-
-    let slides = seg.assignedPhotoIds
-      .map((id) => slideMap.get(id))
-      .filter((s): s is LoadedBrowserSlide => Boolean(s && s.photo.zone === seg.zone));
-    if (slides.length === 0) {
-      slides = Array.from(slideMap.values()).filter((s) => s.photo.zone === seg.zone).slice(0, 3);
-    }
-    if (slides.length === 0) {
-      slides = Array.from(slideMap.values()).slice(0, 2);
-    }
-    const maxCuts = Math.max(1, Math.floor(sDur / 2.2));
-    const chosenSlides = slides.slice(0, Math.max(1, Math.min(slides.length, maxCuts)));
-    const perShot = sDur / Math.max(1, chosenSlides.length);
-    chosenSlides.forEach((sl, k) => {
-      shots.push({
-        slide: sl,
-        zone: seg.zone,
-        startSec: sStart + k * perShot,
-        endSec: k === chosenSlides.length - 1 ? sEnd : sStart + (k + 1) * perShot,
-        motionPreset: presetIdx++,
+    if (req.ttsEngine === "gemini_studio") {
+      // Single-request Google AI Studio TTS for all segments (avoids 429 RPM limit + seamless studio voice)
+      const unified = await synthesizeUnifiedGeminiStudioBrowserAudio({
+        segments: syncedSegments,
+        geminiKey: params.geminiKey || "",
+        geminiVoiceName: req.voiceName || params.geminiVoiceName,
+        audioCtx,
       });
-    });
-  }
+      unifiedMasterBuffer = unified.masterBuffer;
+      engineUsedLabel = unified.engineLabel;
 
-  const canvas = document.createElement("canvas");
-  canvas.width = W;
-  canvas.height = H;
-  const ctx = canvas.getContext("2d")!;
-  const phrases = groupWords(wordTimings, req.aspectRatio === "9:16" ? 4 : 6);
+      syncedSegments.forEach((seg, idx) => {
+        const win = unified.segmentWindows[idx] || {
+          startSec: 0,
+          endSec: unified.masterBuffer.duration,
+        };
+        const startSec = win.startSec;
+        const endSec = win.endSec;
+        const speechDur = Math.max(0.3, endSec - startSec);
+        timedSegments.push({
+          ...seg,
+          order: idx,
+          startSec: Number(startSec.toFixed(3)),
+          endSec: Number(endSec.toFixed(3)),
+          durationSec: Number(speechDur.toFixed(3)),
+        });
 
-  // Render Cover JPEG
-  renderBrowserFrame({
-    ctx,
-    W,
-    H,
-    t: 0.35,
-    shots,
-    phrases: [],
-    car,
-    branding: req.branding,
-    aspectRatio: req.aspectRatio,
-    framingMode: req.framingMode,
-  });
-  const coverBlob: Blob = await new Promise((resolve) =>
-    canvas.toBlob((b) => resolve(b || new Blob()), "image/jpeg", 0.92),
-  );
+        const words = seg.text.trim().split(/\s+/).filter(Boolean);
+        words.forEach((w, wi) => {
+          const ws = startSec + (wi / Math.max(1, words.length)) * Math.max(0.2, speechDur - 0.08);
+          const we =
+            startSec + ((wi + 1) / Math.max(1, words.length)) * Math.max(0.2, speechDur - 0.08);
+          wordTimings.push({ word: w, start: ws, end: we, zone: seg.zone, segmentId: seg.id });
+        });
+      });
 
-  // Mux 30fps Canvas stream + Real Bulgarian TTS Audio stream (and also connect softly to speakers if unlocked)
-  const videoStream = canvas.captureStream(30);
-  const dest = audioCtx.createMediaStreamDestination();
-
-  let offset = audioCtx.currentTime + 0.05;
-  for (const ab of segmentBuffers) {
-    const src = audioCtx.createBufferSource();
-    src.buffer = ab;
-    src.connect(dest);
-    src.start(offset);
-    offset += ab.duration + breathGap;
-  }
-
-  const combined = new MediaStream([
-    ...videoStream.getVideoTracks(),
-    ...dest.stream.getAudioTracks(),
-  ]);
-
-  const mimeCandidates = [
-    "video/mp4;codecs=avc1.42E01E,mp4a.40.2",
-    "video/mp4",
-    "video/webm;codecs=vp9,opus",
-    "video/webm",
-  ];
-  const chosenMime = mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || "";
-
-  const recorder = new MediaRecorder(combined, {
-    ...(chosenMime ? { mimeType: chosenMime } : {}),
-    videoBitsPerSecond: 8_000_000,
-  });
-
-  const chunks: BlobPart[] = [];
-  recorder.ondataavailable = (ev) => {
-    if (ev.data && ev.data.size > 0) chunks.push(ev.data);
-  };
-
-  const donePromise = new Promise<Blob>((resolve) => {
-    recorder.onstop = () => {
-      resolve(new Blob(chunks, { type: chosenMime || "video/webm" }));
-    };
-  });
-
-  recorder.start(250);
-  const renderAudioStart = audioCtx.currentTime + 0.05;
-
-  await new Promise<void>((resolve) => {
-    const timer = window.setInterval(() => {
-      const elapsedSec = Math.max(0, audioCtx.currentTime - renderAudioStart);
-      if (elapsedSec >= totalDurationSec) {
-        window.clearInterval(timer);
-        resolve();
-        return;
+      totalDurationSec = Math.max(3, unified.masterBuffer.duration + 0.35);
+    } else {
+      for (let i = 0; i < syncedSegments.length; i++) {
+        const seg = syncedSegments[i];
+        const ttsRes = await synthesizeBrowserBulgarianAudio({
+          text: seg.text,
+          engine: req.ttsEngine,
+          prebundledTtsMap: params.prebundledTtsMap,
+          googleCloudKey: params.googleCloudKey,
+          geminiKey: params.geminiKey,
+          geminiVoiceName: req.voiceName || params.geminiVoiceName,
+        });
+        engineUsedLabel = ttsRes.engineLabel;
+        const decoded = await audioCtx.decodeAudioData(ttsRes.arrayBuffer.slice(0));
+        segmentBuffers.push(decoded);
       }
-      renderBrowserFrame({
-        ctx,
-        W,
-        H,
-        t: elapsedSec,
-        shots,
-        phrases,
-        car,
-        branding: req.branding,
-        aspectRatio: req.aspectRatio,
-        framingMode: req.framingMode,
+
+      let cursor = 0;
+      syncedSegments.forEach((seg, idx) => {
+        const words = seg.text.trim().split(/\s+/).filter(Boolean);
+        const speechDur = segmentBuffers[idx].duration;
+        const segTotalDur = speechDur + breathGap;
+        const startSec = cursor;
+        const endSec = cursor + segTotalDur;
+        timedSegments.push({
+          ...seg,
+          order: idx,
+          startSec: Number(startSec.toFixed(3)),
+          endSec: Number(endSec.toFixed(3)),
+          durationSec: Number(segTotalDur.toFixed(3)),
+        });
+
+        words.forEach((w, wi) => {
+          const ws = startSec + (wi / Math.max(1, words.length)) * Math.max(0.2, speechDur - 0.06);
+          const we =
+            startSec + ((wi + 1) / Math.max(1, words.length)) * Math.max(0.2, speechDur - 0.06);
+          wordTimings.push({ word: w, start: ws, end: we, zone: seg.zone, segmentId: seg.id });
+        });
+        cursor = endSec;
       });
-      params.onProgress?.(
-        Math.min(98, 30 + Math.round((elapsedSec / totalDurationSec) * 68)),
-        `Запис на 1080p видео + български глас (${Math.round((elapsedSec / totalDurationSec) * 100)}%)...`,
-      );
-    }, 33);
-  });
 
-  recorder.stop();
-  const videoBlob = await donePromise;
-  await audioCtx.close().catch(() => {});
+      totalDurationSec = Math.max(3, cursor + 0.25);
+    }
 
-  const videoUrl = URL.createObjectURL(videoBlob);
-  const coverUrl = URL.createObjectURL(coverBlob);
-  const jobId = `job_${car.id}_${Date.now()}`;
+    params.onProgress?.(28, "Зареждане на HD външни и вътрешни снимки...");
 
-  const job: RenderedVideoJob = {
-    id: jobId,
-    carId: car.id,
-    carTitle: car.title,
-    carPriceText: car.priceText,
-    carSignature: car.carSignature,
-    sourceUrl: car.sourceUrl,
-    aspectRatio: req.aspectRatio,
-    framingMode: req.framingMode,
-    ttsEngineUsed: engineUsedLabel,
-    status: "completed",
-    progress: 100,
-    stageMessage: "Готово!",
-    segments: timedSegments,
-    wordTimings,
-    durationSec: Number(totalDurationSec.toFixed(2)),
-    videoUrl,
-    coverUrl,
-    caption,
-    createdAt: Date.now(),
-    completedAt: Date.now(),
-    isAutopilot: Boolean(req.isAutopilot),
-  };
+    const activePhotos = car.photos.filter((p) => !p.excluded);
+    const slideMap = new Map<string, LoadedBrowserSlide>();
+    for (const p of activePhotos) {
+      try {
+        const img = await loadHtmlImage(p.localPreviewUrl || p.url);
+        slideMap.set(p.id, { photo: p, img });
+      } catch {}
+    }
 
-  return { job, videoBlob, coverBlob };
+    // Build synchronized Exterior <-> Interior shot list
+    const shots: BrowserShot[] = [];
+    let presetIdx = 0;
+    for (const seg of timedSegments) {
+      const sStart = seg.startSec ?? 0;
+      const sEnd = seg.endSec ?? sStart + 4;
+      const sDur = Math.max(0.4, sEnd - sStart);
+
+      let slides = seg.assignedPhotoIds
+        .map((id) => slideMap.get(id))
+        .filter((s): s is LoadedBrowserSlide => Boolean(s && s.photo.zone === seg.zone));
+      if (slides.length === 0) {
+        slides = Array.from(slideMap.values())
+          .filter((s) => s.photo.zone === seg.zone)
+          .slice(0, 3);
+      }
+      if (slides.length === 0) {
+        slides = Array.from(slideMap.values()).slice(0, 2);
+      }
+      const maxCuts = Math.max(1, Math.floor(sDur / 2.2));
+      const chosenSlides = slides.slice(0, Math.max(1, Math.min(slides.length, maxCuts)));
+      const perShot = sDur / Math.max(1, chosenSlides.length);
+      chosenSlides.forEach((sl, k) => {
+        shots.push({
+          slide: sl,
+          zone: seg.zone,
+          startSec: sStart + k * perShot,
+          endSec: k === chosenSlides.length - 1 ? sEnd : sStart + (k + 1) * perShot,
+          motionPreset: presetIdx++,
+        });
+      });
+    }
+
+    const canvas = document.createElement("canvas");
+    canvas.width = W;
+    canvas.height = H;
+    const ctx = canvas.getContext("2d")!;
+    const phrases = groupWords(wordTimings, req.aspectRatio === "9:16" ? 4 : 6);
+
+    // Render Cover JPEG
+    renderBrowserFrame({
+      ctx,
+      W,
+      H,
+      t: 0.35,
+      shots,
+      phrases: [],
+      car,
+      branding: req.branding,
+      aspectRatio: req.aspectRatio,
+      framingMode: req.framingMode,
+    });
+    const coverBlob: Blob = await new Promise((resolve) =>
+      canvas.toBlob((b) => resolve(b || new Blob()), "image/jpeg", 0.92),
+    );
+
+    if (audioCtx.state !== "running") {
+      await audioCtx.resume().catch(() => {});
+    }
+
+    // Mux 30fps Canvas stream + Real Bulgarian TTS Audio stream
+    const videoStream = canvas.captureStream(30);
+    const dest = audioCtx.createMediaStreamDestination();
+
+    if (unifiedMasterBuffer) {
+      const src = audioCtx.createBufferSource();
+      src.buffer = unifiedMasterBuffer;
+      src.connect(dest);
+      src.start(audioCtx.currentTime + 0.05);
+    } else {
+      let offset = audioCtx.currentTime + 0.05;
+      for (const ab of segmentBuffers) {
+        const src = audioCtx.createBufferSource();
+        src.buffer = ab;
+        src.connect(dest);
+        src.start(offset);
+        offset += ab.duration + breathGap;
+      }
+    }
+
+    const combined = new MediaStream([
+      ...videoStream.getVideoTracks(),
+      ...dest.stream.getAudioTracks(),
+    ]);
+
+    const mimeCandidates = [
+      "video/mp4;codecs=avc1.42E01E,mp4a.40.2",
+      "video/mp4",
+      "video/webm;codecs=vp9,opus",
+      "video/webm",
+    ];
+    const chosenMime = mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || "";
+
+    const recorder = new MediaRecorder(combined, {
+      ...(chosenMime ? { mimeType: chosenMime } : {}),
+      videoBitsPerSecond: 8_000_000,
+    });
+
+    const chunks: BlobPart[] = [];
+    recorder.ondataavailable = (ev) => {
+      if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+    };
+
+    const donePromise = new Promise<Blob>((resolve) => {
+      recorder.onstop = () => {
+        resolve(new Blob(chunks, { type: chosenMime || "video/webm" }));
+      };
+    });
+
+    recorder.start(250);
+    // Monotonic hardware clock — never freezes even if browser iframe throttles WebAudio state
+    const startPerf = performance.now();
+
+    await new Promise<void>((resolve) => {
+      const timer = window.setInterval(() => {
+        const elapsedSec = Math.max(0, (performance.now() - startPerf) / 1000);
+        if (elapsedSec >= totalDurationSec) {
+          window.clearInterval(timer);
+          resolve();
+          return;
+        }
+        renderBrowserFrame({
+          ctx,
+          W,
+          H,
+          t: elapsedSec,
+          shots,
+          phrases,
+          car,
+          branding: req.branding,
+          aspectRatio: req.aspectRatio,
+          framingMode: req.framingMode,
+        });
+        params.onProgress?.(
+          Math.min(98, 30 + Math.round((elapsedSec / totalDurationSec) * 68)),
+          `Запис на 1080p видео + български глас (${Math.round((elapsedSec / totalDurationSec) * 100)}%)...`,
+        );
+      }, 33);
+    });
+
+    recorder.stop();
+    const videoBlob = await donePromise;
+
+    const videoUrl = URL.createObjectURL(videoBlob);
+    const coverUrl = URL.createObjectURL(coverBlob);
+    const jobId = `job_${car.id}_${Date.now()}`;
+
+    const job: RenderedVideoJob = {
+      id: jobId,
+      carId: car.id,
+      carTitle: car.title,
+      carPriceText: car.priceText,
+      carSignature: car.carSignature,
+      sourceUrl: car.sourceUrl,
+      aspectRatio: req.aspectRatio,
+      framingMode: req.framingMode,
+      ttsEngineUsed: engineUsedLabel,
+      status: "completed",
+      progress: 100,
+      stageMessage: "Готово!",
+      segments: timedSegments,
+      wordTimings,
+      durationSec: Number(totalDurationSec.toFixed(2)),
+      videoUrl,
+      coverUrl,
+      caption,
+      createdAt: Date.now(),
+      completedAt: Date.now(),
+      isAutopilot: Boolean(req.isAutopilot),
+    };
+
+    return { job, videoBlob, coverBlob };
+  } finally {
+    try {
+      keepAliveOsc?.stop();
+    } catch {}
+    await audioCtx.close().catch(() => {});
+  }
 }
 
 let browserClipPromise: Promise<any> | null = null;

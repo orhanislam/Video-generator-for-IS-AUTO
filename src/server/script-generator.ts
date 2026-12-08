@@ -1,4 +1,5 @@
 import type { CarListing, ScriptSegment } from "../shared/types.js";
+import { resolveLatestGeminiModels } from "../shared/gemini-model-resolver.js";
 import {
   assignSynchronizedPhotosToSegments,
   buildDeterministicBulgarianScript,
@@ -59,37 +60,45 @@ async function tryGenerateScriptWithGemini(
 ]
 Правило: Когато zone е "exterior", текстът трябва да говори САМО за външната част, двигателя, цената и Автокъща IS AUTO Варна (Бизнес Парк, сграда B6). Когато zone е "interior", текстът трябва да говори САМО за салона и екстрите вътре.`;
 
-  const res = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        contents: [{ parts: [{ text: prompt }] }],
-        generationConfig: {
-          responseMimeType: "application/json",
-          temperature: 0.55,
+  const models = await resolveLatestGeminiModels(apiKey, "chat");
+  for (const model of models.slice(0, 3)) {
+    try {
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: prompt }] }],
+            generationConfig: {
+              responseMimeType: "application/json",
+              temperature: 0.55,
+            },
+          }),
+          signal: AbortSignal.timeout(18_000),
         },
-      }),
-      signal: AbortSignal.timeout(18_000),
-    },
-  );
-  if (!res.ok) return null;
-  const json: any = await res.json();
-  const rawTxt = json?.candidates?.[0]?.content?.parts?.[0]?.text;
-  if (!rawTxt) return null;
-  const parsed = JSON.parse(rawTxt);
-  if (!Array.isArray(parsed) || parsed.length < 2) return null;
+      );
+      if (!res.ok) continue;
+      const json: any = await res.json();
+      const rawTxt = json?.candidates?.[0]?.content?.parts?.[0]?.text;
+      if (!rawTxt) continue;
+      const parsed = JSON.parse(rawTxt);
+      if (!Array.isArray(parsed) || parsed.length < 2) continue;
 
-  return parsed.map((item: any, idx: number) => ({
-    id: `seg_${idx + 1}_${Date.now()}`,
-    order: idx,
-    label: String(item.label || (item.zone === "interior" ? "Интериор" : "Екстериор")),
-    zone: item.zone === "interior" ? "interior" : "exterior",
-    zoneAutoDetected: true,
-    text: String(item.text || "").trim(),
-    assignedPhotoIds: [],
-  }));
+      return parsed.map((item: any, idx: number) => ({
+        id: `seg_${idx + 1}_${Date.now()}`,
+        order: idx,
+        label: String(item.label || (item.zone === "interior" ? "Интериор" : "Екстериор")),
+        zone: item.zone === "interior" ? "interior" : "exterior",
+        zoneAutoDetected: true,
+        text: String(item.text || "").trim(),
+        assignedPhotoIds: [],
+      }));
+    } catch {
+      continue;
+    }
+  }
+  return null;
 }
 
 export function buildSocialCaptionForCar(car: CarListing): string {
