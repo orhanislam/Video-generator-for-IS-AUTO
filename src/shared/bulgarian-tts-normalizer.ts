@@ -204,9 +204,9 @@ export function normalizeBulgarianCarTextForStudioTts(rawText: string): string {
   t = t.replace(/\b(\d{1,3})[\s\u00A0](\d{3})(?!\d)/g, "$1$2");
   t = t.replace(/\b(\d{1,3})[\s\u00A0](\d{3})(?!\d)/g, "$1$2");
 
-  // 3. Building codes ("сграда B6" / "сграда В6" -> "сграда Бе шест")
+  // 3. Building codes ("сграда B6" / "сграда В6" / "сграда Б6" -> "сграда Бе шест")
   t = t.replace(
-    /(сграда\s+)[BВ](\d+)/giu,
+    /(сграда\s+)[BВБ]\s*(\d+)/giu,
     (_m, prefix, d) => `${prefix}Бе ${integerToBulgarianWords(Number(d), "neuter")}`,
   );
 
@@ -248,13 +248,25 @@ export function normalizeBulgarianCarTextForStudioTts(rawText: string): string {
     (_m, n) => `${integerToBulgarianWords(Number(n), "masculine")} километра`,
   );
 
-  // 7. Popular car makes, models, & automotive abbreviations in Cyrillic phonetics so BorislavNeural
-  // never switches to an awkward English accent mid-sentence
+  // 7. Popular car makes, models, & automotive abbreviations in Cyrillic phonetics so TTS
+  // never pronounces raw slashes ("наклонена черта"), abbreviations, or slurred acronyms
   const brandPhonetics: Array<[RegExp, string]> = [
+    [/(?<!\p{L})ИС\s*АУТО(?!\p{L})/giu, "И Ес Ауто"],
     [/\bIS\s*AUTO\b/gi, "И Ес Ауто"],
     [/\bISauto\b/gi, "И Ес Ауто"],
+    [/(?<!\p{L})Дистр\.?(?!\p{L})/giu, "Дистроник"],
+    [/(?<!\p{L})МултиВолан(?!\p{L})/gu, "мултиволан"],
+    [/\bStart\s*\/\s*Stop\b/gi, "Старт Стоп"],
+    [/\bUSB\s*\/\s*audio\s*interface\b/gi, "Ю Ес Би аудио интерфейс"],
+    [/\bUSB\b/gi, "Ю Ес Би"],
+    [/\bAUX\b/gi, "Аукс"],
+    [/\bAmbient\s+interior\s+light\b/gi, "амбиентно осветление"],
+    [/\bBrake\s+Energy\s+Regeneration\b/gi, "регенерация на спирачната енергия"],
     [/\bPRE[\-\s]?SAFE\b/gi, "Пре Сейф"],
     [/\bPLUS\b/gi, "Плюс"],
+    [/\bAudio\b/gi, "Аудио"],
+    [/\bCity\b/gi, "Сити"],
+    [/\bRecaro\b/gi, "Рекаро"],
     [/\bMercedes(?:-Benz)?\b/gi, "Мерцедес"],
     [/\bCLE\b/g, "Це Ел Е"],
     [/\bCLA\b/g, "Це Ел А"],
@@ -328,11 +340,19 @@ export function normalizeBulgarianCarTextForStudioTts(rawText: string): string {
     t = t.replace(rx, ` ${rep} `);
   }
 
+  // Replace slashes between words ("водача/пътника" -> "водача и пътника") so TTS never says "наклонена черта"
+  t = t.replace(/([\p{L}\d]+)\s*\/\s*([\p{L}\d]+)/gu, "$1 и $2");
+  // Remove parentheses so TTS flows naturally with commas
+  t = t.replace(/\(\s*([^)]+?)\s*\)/g, ", $1");
+
   // 8. Convert any remaining 1-6 digit standalone numbers (e.g. model numbers "300", "250", "535", "308")
   t = t.replace(/\b(\d{1,6})\b/g, (_m, n) => integerToBulgarianWords(Number(n), "neuter"));
 
   return t
+    .replace(/\.\s*,/g, ",")
+    .replace(/\.\.+/g, ".")
     .replace(/\s+([,.!?])/g, "$1")
+    .replace(/,\s*,+/g, ",")
     .replace(/\s{2,}/g, " ")
     .trim();
 }
