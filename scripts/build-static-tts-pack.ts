@@ -57,114 +57,123 @@ async function synthesizeStudioBorislavPackClip(
     // Synthesize fresh
   }
 
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "isauto_borislav_pack_"));
-  const txtPath = path.join(tmpDir, "input.txt");
-  const rawMp3 = path.join(tmpDir, "raw.mp3");
-  const rawJson = path.join(tmpDir, "words.json");
-  const rawF32 = path.join(tmpDir, "eq24k.f32");
-  const trimF32 = path.join(tmpDir, "trim24k.f32");
-  const alignScript = path.resolve(process.cwd(), "scripts", "edge_tts_align.py");
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "isauto_borislav_pack_"));
+    const txtPath = path.join(tmpDir, "input.txt");
+    const rawMp3 = path.join(tmpDir, "raw.mp3");
+    const rawJson = path.join(tmpDir, "words.json");
+    const rawF32 = path.join(tmpDir, "eq24k.f32");
+    const trimF32 = path.join(tmpDir, "trim24k.f32");
+    const alignScript = path.resolve(process.cwd(), "scripts", "edge_tts_align.py");
 
-  try {
-    await fs.writeFile(txtPath, spoken, "utf-8");
-    await execFileAsync(
-      "python3",
-      [
-        alignScript,
-        "--text-file",
-        txtPath,
-        "--voice",
-        "bg-BG-BorislavNeural",
-        "--rate=-5%",
-        "--pitch=-2Hz",
-        "--write-media",
+    try {
+      await fs.writeFile(txtPath, spoken, "utf-8");
+      await execFileAsync(
+        "python3",
+        [
+          alignScript,
+          "--text-file",
+          txtPath,
+          "--voice",
+          "bg-BG-BorislavNeural",
+          "--rate=-5%",
+          "--pitch=-2Hz",
+          "--write-media",
+          rawMp3,
+          "--write-json",
+          rawJson,
+        ],
+        { timeout: 75_000 },
+      );
+
+      const sm7bEqOnly =
+        "highpass=f=65,equalizer=f=125:t=q:w=1.0:g=2.2,equalizer=f=3200:t=q:w=1.2:g=1.4";
+
+      await execFileAsync("ffmpeg", [
+        "-y",
+        "-i",
         rawMp3,
-        "--write-json",
-        rawJson,
-      ],
-      { timeout: 75_000 },
-    );
+        "-af",
+        sm7bEqOnly,
+        "-f",
+        "f32le",
+        "-ar",
+        "24000",
+        "-ac",
+        "1",
+        rawF32,
+      ]);
 
-    const sm7bEqOnly =
-      "highpass=f=65,equalizer=f=125:t=q:w=1.0:g=2.2,equalizer=f=3200:t=q:w=1.2:g=1.4";
+      const f32Buf = await fs.readFile(rawF32);
+      const pcm = new Float32Array(
+        f32Buf.buffer.slice(f32Buf.byteOffset, f32Buf.byteOffset + f32Buf.byteLength),
+      );
+      const wordsRaw = await fs.readFile(rawJson, "utf-8").catch(() => "[]");
+      const rawWords = JSON.parse(wordsRaw) as RawSpokenWordTiming[];
 
-    await execFileAsync("ffmpeg", [
-      "-y",
-      "-i",
-      rawMp3,
-      "-af",
-      sm7bEqOnly,
-      "-f",
-      "f32le",
-      "-ar",
-      "24000",
-      "-ac",
-      "1",
-      rawF32,
-    ]);
+      const trimmed = trimAndCalibrateSpeechPcm({
+        pcm,
+        sampleRate: 24000,
+        nativeSpokenWords: rawWords,
+        leadPadSec: 0.025,
+        tailPadSec: 0.055,
+      });
 
-    const f32Buf = await fs.readFile(rawF32);
-    const pcm = new Float32Array(
-      f32Buf.buffer.slice(f32Buf.byteOffset, f32Buf.byteOffset + f32Buf.byteLength),
-    );
-    const wordsRaw = await fs.readFile(rawJson, "utf-8").catch(() => "[]");
-    const rawWords = JSON.parse(wordsRaw) as RawSpokenWordTiming[];
+      // Gentle -1.0 dBTP peak normalization with 0 timeline shift
+      let peak = 0.001;
+      for (let i = 0; i < trimmed.pcm.length; i++) {
+        const a = Math.abs(trimmed.pcm[i]);
+        if (a > peak) peak = a;
+      }
+      const gain = Math.min(2.2, 0.891 / peak);
+      const normPcm = new Float32Array(trimmed.pcm.length);
+      for (let i = 0; i < trimmed.pcm.length; i++) {
+        normPcm[i] = trimmed.pcm[i] * gain;
+      }
 
-    const trimmed = trimAndCalibrateSpeechPcm({
-      pcm,
-      sampleRate: 24000,
-      nativeSpokenWords: rawWords,
-      leadPadSec: 0.025,
-      tailPadSec: 0.055,
-    });
+      await fs.writeFile(
+        trimF32,
+        Buffer.from(normPcm.buffer, normPcm.byteOffset, normPcm.byteLength),
+      );
 
-    // Gentle -1.0 dBTP peak normalization with 0 timeline shift
-    let peak = 0.001;
-    for (let i = 0; i < trimmed.pcm.length; i++) {
-      const a = Math.abs(trimmed.pcm[i]);
-      if (a > peak) peak = a;
+      await execFileAsync("ffmpeg", [
+        "-y",
+        "-f",
+        "f32le",
+        "-ar",
+        "24000",
+        "-ac",
+        "1",
+        "-i",
+        trimF32,
+        "-c:a",
+        "libmp3lame",
+        "-b:a",
+        "64k",
+        "-write_xing",
+        "0",
+        cachedMp3,
+      ]);
+
+      const finalWords = trimmed.calibratedNativeWords || rawWords;
+      await fs.writeFile(cachedJson, JSON.stringify(finalWords), "utf-8");
+      const mp3Buf = await fs.readFile(cachedMp3);
+
+      return {
+        audio: `data:audio/mpeg;base64,${mp3Buf.toString("base64")}`,
+        words: finalWords,
+      };
+    } catch (err) {
+      lastErr = err;
+      if (attempt < 2) {
+        await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
+      }
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     }
-    const gain = Math.min(2.2, 0.891 / peak);
-    const normPcm = new Float32Array(trimmed.pcm.length);
-    for (let i = 0; i < trimmed.pcm.length; i++) {
-      normPcm[i] = trimmed.pcm[i] * gain;
-    }
-
-    await fs.writeFile(
-      trimF32,
-      Buffer.from(normPcm.buffer, normPcm.byteOffset, normPcm.byteLength),
-    );
-
-    await execFileAsync("ffmpeg", [
-      "-y",
-      "-f",
-      "f32le",
-      "-ar",
-      "24000",
-      "-ac",
-      "1",
-      "-i",
-      trimF32,
-      "-c:a",
-      "libmp3lame",
-      "-b:a",
-      "64k",
-      "-write_xing",
-      "0",
-      cachedMp3,
-    ]);
-
-    const finalWords = trimmed.calibratedNativeWords || rawWords;
-    await fs.writeFile(cachedJson, JSON.stringify(finalWords), "utf-8");
-    const mp3Buf = await fs.readFile(cachedMp3);
-
-    return {
-      audio: `data:audio/mpeg;base64,${mp3Buf.toString("base64")}`,
-      words: finalWords,
-    };
-  } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
   }
+  throw lastErr instanceof Error ? lastErr : new Error("Failed to synthesize BorislavNeural clip");
 }
 
 async function main() {
@@ -183,14 +192,18 @@ async function main() {
           .filter(Boolean),
       )
     : null;
+  const onlyPrefixArg = process.argv.find((a) => a.startsWith("--only-prefix="));
+  const onlyPrefix = onlyPrefixArg ? onlyPrefixArg.slice("--only-prefix=".length).trim() : "";
 
   const allInventory: CarListing[] = JSON.parse(
     await fs.readFile(path.join(dataDir, "inventory.json"), "utf-8"),
   );
-  // Only pre-master studio TTS packs for БЕЗ ШАТРА (outdoor daylight) cars (or explicitly requested IDs)
-  const cars = allInventory.filter((car) =>
-    onlyIdsSet ? onlyIdsSet.has(car.id) : car.isOutdoorDaylight !== false,
-  );
+  // Only pre-master studio TTS packs for БЕЗ ШАТРА (outdoor daylight) cars (or explicitly requested IDs/prefix)
+  const cars = allInventory.filter((car) => {
+    if (onlyIdsSet) return onlyIdsSet.has(car.id);
+    if (onlyPrefix) return car.id.startsWith(onlyPrefix) && car.isOutdoorDaylight !== false;
+    return car.isOutdoorDaylight !== false;
+  });
 
   const presets: ScriptStylePreset[] = ["dynamic_reel", "luxury_review", "leasing_offer"];
   const extraCommonTexts = [
@@ -211,10 +224,11 @@ async function main() {
     allCarPacks = {};
   }
 
-  const concurrency = 8;
-  let synthesizedSinceSave = 0;
-  for (let cIdx = 0; cIdx < cars.length; cIdx++) {
-    const car = cars[cIdx];
+  // Collect all pending cars and deduplicate their unique clip texts into one flat worker queue
+  const pendingCars: Array<{ car: CarListing; texts: string[] }> = [];
+  const uniqueTextsSet = new Set<string>();
+
+  for (const car of cars) {
     const texts = Array.from(
       new Set(
         presets.flatMap((preset) => {
@@ -223,7 +237,6 @@ async function main() {
         }),
       ),
     );
-
     const existingPack = allCarPacks[car.id];
     if (
       existingPack &&
@@ -232,27 +245,49 @@ async function main() {
     ) {
       continue;
     }
-
-    const carPack: Record<string, PrebundledTtsClip> = { ...commonPack };
-    for (let i = 0; i < texts.length; i += concurrency) {
-      const slice = texts.slice(i, i + concurrency);
-      await Promise.all(
-        slice.map(async (txt) => {
-          carPack[txt] = await synthesizeStudioBorislavPackClip(txt, cacheDir);
-        }),
-      );
-    }
-
-    allCarPacks[car.id] = carPack;
-    synthesizedSinceSave++;
-    console.log(
-      `[tts-pack] ✔ (${cIdx + 1}/${cars.length}) ${car.id}: pre-mastered ${Object.keys(carPack).length} BorislavNeural studio clips + WordBoundary JSON`,
-    );
-    if (synthesizedSinceSave >= 15) {
-      await fs.writeFile(outManifestPath, JSON.stringify(allCarPacks), "utf-8");
-      synthesizedSinceSave = 0;
-    }
+    pendingCars.push({ car, texts });
+    for (const t of texts) uniqueTextsSet.add(t);
   }
+
+  const uniqueQueue = Array.from(uniqueTextsSet);
+  const clipByText = new Map<string, PrebundledTtsClip>();
+  console.log(
+    `[tts-pack] Processing ${pendingCars.length} cars (${uniqueQueue.length} unique clips) with 16 parallel workers...`,
+  );
+
+  let nextIdx = 0;
+  let completed = 0;
+  const workerCount = Math.min(16, Math.max(1, uniqueQueue.length));
+
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const idx = nextIdx++;
+        if (idx >= uniqueQueue.length) break;
+        const txt = uniqueQueue[idx];
+        const clip = await synthesizeStudioBorislavPackClip(txt, cacheDir);
+        clipByText.set(txt, clip);
+        completed++;
+        if (completed % 40 === 0 || completed === uniqueQueue.length) {
+          console.log(
+            `[tts-pack]   ✔ Synthesized/loaded ${completed}/${uniqueQueue.length} unique BorislavNeural clips`,
+          );
+        }
+      }
+    }),
+  );
+
+  for (const { car, texts } of pendingCars) {
+    const carPack: Record<string, PrebundledTtsClip> = { ...commonPack };
+    for (const txt of texts) {
+      const clip = clipByText.get(txt);
+      if (clip) carPack[txt] = clip;
+    }
+    allCarPacks[car.id] = carPack;
+  }
+  console.log(
+    `[tts-pack] ✔ Assembled BorislavNeural packs for ${pendingCars.length} cars (total in manifest: ${Object.keys(allCarPacks).length})`,
+  );
 
   // Prune any cars no longer in inventory
   const activeIds = new Set(allInventory.map((c) => c.id));
