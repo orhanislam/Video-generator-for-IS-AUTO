@@ -205,15 +205,14 @@ async function main() {
   }
 
   let allCarPacks: Record<string, Record<string, PrebundledTtsClip>> = {};
-  if (onlyIdsSet) {
-    try {
-      allCarPacks = JSON.parse(await fs.readFile(outManifestPath, "utf-8"));
-    } catch {
-      allCarPacks = {};
-    }
+  try {
+    allCarPacks = JSON.parse(await fs.readFile(outManifestPath, "utf-8"));
+  } catch {
+    allCarPacks = {};
   }
 
-  const concurrency = 4;
+  const concurrency = 8;
+  let synthesizedSinceSave = 0;
   for (let cIdx = 0; cIdx < cars.length; cIdx++) {
     const car = cars[cIdx];
     const texts = Array.from(
@@ -224,6 +223,15 @@ async function main() {
         }),
       ),
     );
+
+    const existingPack = allCarPacks[car.id];
+    if (
+      existingPack &&
+      !onlyIdsSet &&
+      texts.every((t) => Boolean(existingPack[t]?.audio && existingPack[t]?.words?.length))
+    ) {
+      continue;
+    }
 
     const carPack: Record<string, PrebundledTtsClip> = { ...commonPack };
     for (let i = 0; i < texts.length; i += concurrency) {
@@ -236,9 +244,14 @@ async function main() {
     }
 
     allCarPacks[car.id] = carPack;
+    synthesizedSinceSave++;
     console.log(
       `[tts-pack] ✔ (${cIdx + 1}/${cars.length}) ${car.id}: pre-mastered ${Object.keys(carPack).length} BorislavNeural studio clips + WordBoundary JSON`,
     );
+    if (synthesizedSinceSave >= 15) {
+      await fs.writeFile(outManifestPath, JSON.stringify(allCarPacks), "utf-8");
+      synthesizedSinceSave = 0;
+    }
   }
 
   // Prune any cars no longer in inventory

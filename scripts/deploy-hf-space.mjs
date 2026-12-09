@@ -75,6 +75,7 @@ async function main() {
 
   const staticDataDir = path.join(distDir, "static-data");
   const staticCarsDir = path.join(staticDataDir, "cars");
+  await fs.rm(staticDataDir, { recursive: true, force: true }).catch(() => {});
   await fs.mkdir(staticCarsDir, { recursive: true });
 
   // 3. Pre-synthesize real Bulgarian BorislavNeural TTS MP3 packs for БЕЗ ШАТРА cars
@@ -150,11 +151,11 @@ async function main() {
               carPhotoPack[p.id] = `data:image/jpeg;base64,${hiBuf.toString("base64")}`;
             }
 
-            // Compact 480x320 card cover for fast bootstrap.json across 65+ БЕЗ ШАТРА cars
+            // Compact 420x280 card cover for fast bootstrap.json across 150+ БЕЗ ШАТРА cars
             if (heroPhoto && p.id === heroPhoto.id) {
               const cardBuf = await sharp(srcBuf)
-                .resize({ width: 480, height: 320, fit: "cover" })
-                .jpeg({ quality: 70, mozjpeg: true })
+                .resize({ width: 420, height: 280, fit: "cover" })
+                .jpeg({ quality: 66, mozjpeg: true })
                 .toBuffer();
               heroDataUrl = `data:image/jpeg;base64,${cardBuf.toString("base64")}`;
             } else if (carPhotoPack[p.id]) {

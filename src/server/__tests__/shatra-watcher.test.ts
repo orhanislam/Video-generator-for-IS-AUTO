@@ -5,10 +5,14 @@ import {
 } from "../../shared/shatra-vision-prototypes.js";
 import { classifyNoTentCanopyBuffer, fetchAndCachePhoto } from "../photo-classifier.js";
 import {
+  extractBazarBgExternalId,
+  extractBazarBgPageCards,
   extractIsAutoCatalogPages,
   extractIsAutoExternalId,
   extractMobileBgCanonicalId,
   extractMobileBgListingUrlsAndMaxPage,
+  isNonCarListingTitle,
+  normalizeCarTitleDedupKey,
 } from "../scraper.js";
 
 async function runTests() {
@@ -36,6 +40,40 @@ async function runTests() {
     "Canonical mobile.bg ID must match",
   );
   console.log("  ✔ mobile.bg dynamic multi-page extraction passed (p-1..p-14)");
+
+  // 1b. Test isautovarna.bazar.bg mirror pagination, non-car filtering & cross-source title dedup
+  const mockBazarHtml = `
+    <html><body>
+      <a href="//bazar.bg/obiava-57227870/mercedes-benz-eqs-53-amg" title="Mercedes-Benz EQS 53 AMG/China Blue">
+        <img data-src="https://mobistatic1.focus.bg/mobile/photosorg/447/1/11796730775297447_q9.webp" />
+      </a>
+      <a href="https://bazar.bg/obiava-57227870/mercedes-benz-eqs-53-amg">Mercedes-Benz EQS 53 AMG/China Blue</a>
+      <a href="https://bazar.bg/obiava-50000001/aquabat-sport-boat" title="Моторна лодка Aquabat 21">
+        <img src="https://example.com/boat.jpg" />
+      </a>
+      <a href="https://bazar.bg/obiava-50000002/iveco-stralis-truck" title="Iveco Stralis 460 влекач">
+        <img src="https://example.com/truck.jpg" />
+      </a>
+      <a href="https://isautovarna.bazar.bg/?page=14">14</a>
+    </body></html>
+  `;
+  const baz = extractBazarBgPageCards(mockBazarHtml, 1);
+  assert.equal(baz.maxPageDetected, 14, "Should detect ?page=14 on isautovarna.bazar.bg");
+  assert.equal(baz.cards.length, 1, "Should deduplicate EQS 53 and exclude boat & truck listings");
+  assert.equal(baz.cards[0].externalId, "bazar_57227870");
+  assert.equal(
+    extractBazarBgExternalId("https://bazar.bg/obiava-57227870/mercedes-benz-eqs-53-amg"),
+    "bazar_57227870",
+  );
+  assert.equal(isNonCarListingTitle("Aquabat Sport Cruiser 21"), true);
+  assert.equal(isNonCarListingTitle("Liebherr A914 багер"), true);
+  assert.equal(isNonCarListingTitle("Mercedes-Benz EQS 53 AMG/Burmester"), false);
+  assert.equal(
+    normalizeCarTitleDedupKey("Mercedes-Benz EQS 53 AMG / Burmester"),
+    normalizeCarTitleDedupKey("Mercedes EQS 53 AMG Burmester"),
+    "Cross-source title dedup key must normalize Mercedes-Benz and Mercedes identically",
+  );
+  console.log("  ✔ isautovarna.bazar.bg pagination, non-car filtering & title dedup passed");
 
   // 2. Test isauto.net 12-per-page multi-page slicing
   const cardsHtml = Array.from({ length: 37 }, (_, i) => {
@@ -161,6 +199,22 @@ async function runTests() {
     testedReal++;
   }
   assert.ok(testedReal >= 6, "Expected to verify at least 6 real live listings");
+
+  // 5. Verify live isautovarna.bazar.bg mirror reachability & multi-page structure
+  const bazarRes = await fetch("https://isautovarna.bazar.bg/", {
+    headers: {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    },
+    signal: AbortSignal.timeout(20_000),
+  });
+  assert.equal(bazarRes.ok, true, "Live isautovarna.bazar.bg mirror must be reachable (HTTP 200)");
+  const bazarPage1 = extractBazarBgPageCards(await bazarRes.text(), 1);
+  assert.ok(bazarPage1.cards.length >= 20, `Expected >= 20 listings on bazar.bg page 1, got ${bazarPage1.cards.length}`);
+  assert.ok(bazarPage1.maxPageDetected >= 5, `Expected multi-page pagination on bazar.bg, got ${bazarPage1.maxPageDetected}`);
+  console.log(
+    `  ✔ Live isautovarna.bazar.bg mirror verified (${bazarPage1.cards.length} cars on page 1, >=${bazarPage1.maxPageDetected} pages)!`,
+  );
+
   console.log(
     `  ✔ Real CLIP ViT-B/32 v3 БЕЗ ШАТРА classification verified on ${testedReal} live listings across ${liveCatalog.totalPages} pages!`,
   );

@@ -58,7 +58,7 @@ export interface CarTechnicalSpecs {
 export interface CarListing {
   id: string; // deterministic canonical ID (e.g. mobilebg_11793115798774775 or isauto_1006)
   externalId: string; // raw ad number
-  source: "mobile_bg" | "isauto_official_sync" | "manual_import";
+  source: "mobile_bg" | "bazar_bg_mirror" | "isauto_official_sync" | "manual_import";
   sourceUrl: string;
   mobileBgUrl?: string;
   title: string;
@@ -259,7 +259,7 @@ export interface ScanDiagnostics {
   primaryTarget: string;
   mobileBgDirectStatus: "ok" | "geo_blocked_403" | "network_error" | "not_tried";
   mobileBgStatusDetail: string;
-  activeSourceUsed: "mobile_bg" | "isauto_official_sync" | "manual_import";
+  activeSourceUsed: "mobile_bg" | "bazar_bg_mirror" | "isauto_official_sync" | "manual_import";
   totalCandidatesFound: number;
   totalAnalyzed: number;
   outdoorSelectedCount: number;
