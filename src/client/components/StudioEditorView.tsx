@@ -10,6 +10,7 @@ import {
   Image as ImageIcon,
   Plus,
   Send,
+  Shuffle,
   Sparkles,
   Trash2,
   Volume2,
@@ -26,13 +27,34 @@ import type {
 } from "../../shared/types";
 import {
   assignSynchronizedPhotosToSegments,
-  buildDeterministicBulgarianScript,
+  buildBulgarianScriptWithMeta,
   categorizeExtras,
   detectZoneFromBulgarianText,
+  type ScriptHookMeta,
   type ScriptStylePreset,
 } from "../../shared/script-sync";
 import { calculateCarLeasingQuote, formatBgDec2 } from "../../shared/leasing-calculator";
 import { studioApi, type ClientCarListing, type ClientCarPhoto } from "../api";
+
+const LS_STUDIO_RECENT_HOOKS = "isauto_studio_recent_hooks_v1";
+
+function loadRecentHookIds(): string[] {
+  try {
+    const raw = localStorage.getItem(LS_STUDIO_RECENT_HOOKS);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.slice(-10) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveRecentHookId(hookId: string): string[] {
+  const next = [...loadRecentHookIds().filter((id) => id !== hookId), hookId].slice(-10);
+  try {
+    localStorage.setItem(LS_STUDIO_RECENT_HOOKS, JSON.stringify(next));
+  } catch {}
+  return next;
+}
 
 interface StudioEditorViewProps {
   car: ClientCarListing | null;
@@ -57,8 +79,11 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
   onSettingsSaved,
   onPublishJob,
 }) => {
-  const [segments, setSegments] = useState<ScriptSegment[]>(() =>
-    car ? buildDeterministicBulgarianScript(car, "dynamic_reel") : [],
+  const initialScript = car ? buildBulgarianScriptWithMeta(car, "dynamic_reel") : null;
+  const [segments, setSegments] = useState<ScriptSegment[]>(() => initialScript?.segments || []);
+  const [activePreset, setActivePreset] = useState<ScriptStylePreset>("dynamic_reel");
+  const [activeHookMeta, setActiveHookMeta] = useState<ScriptHookMeta | null>(
+    () => initialScript?.hookMeta || null,
   );
   const [thumbAtlas, setThumbAtlas] = useState<Record<string, string>>({});
   const [thumbsReadyCarId, setThumbsReadyCarId] = useState<string | null>(null);
@@ -105,8 +130,13 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
   useEffect(() => {
     if (!car) return;
     setFeedback(null);
-    // 1. Instant 0ms client-side Bulgarian script & photo sync
-    setSegments(buildDeterministicBulgarianScript(car, "dynamic_reel"));
+    setAudioPreviewUrl(null);
+    // 1. Instant 0ms car-unique Bulgarian script & photo sync (each car gets its own distinct hook!)
+    const built = buildBulgarianScriptWithMeta(car, "dynamic_reel");
+    setActivePreset("dynamic_reel");
+    setSegments(built.segments);
+    setActiveHookMeta(built.hookMeta);
+    saveRecentHookId(built.hookMeta.hookId);
 
     // 2. Load all thumbnails in 1 single batch request (eliminates burst image requests)
     let cancelled = false;
@@ -178,16 +208,41 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
   };
 
   const handleRegenerateScript = async (preset: ScriptStylePreset) => {
-    // Immediate 0ms deterministic regeneration
-    setSegments(buildDeterministicBulgarianScript(car, preset));
-    // Optional Gemini LLM polish if API key is configured
+    const previousHookText = segments[0]?.text || "";
+    const recentIds = loadRecentHookIds();
+    const avoidHookIds = activeHookMeta
+      ? Array.from(new Set([...recentIds, activeHookMeta.hookId])).slice(-10)
+      : recentIds;
+
+    // 1. Immediate 0ms fresh non-repeating Hook & varied Bulgarian script
+    const freshBuilt = buildBulgarianScriptWithMeta(car, preset, {
+      randomize: true,
+      avoidHookIds,
+    });
+    setActivePreset(preset);
+    setSegments(freshBuilt.segments);
+    setActiveHookMeta(freshBuilt.hookMeta);
+    setAudioPreviewUrl(null);
+    saveRecentHookId(freshBuilt.hookMeta.hookId);
+
+    // 2. Optional Gemini AI unique creative hook polish when API key is configured
     if (settings.hasGeminiApiKey) {
       setLoadingScript(true);
       try {
-        const res = await studioApi.generateScript(car.id, preset);
-        setSegments(res.segments);
+        const res = await studioApi.generateScript(car.id, preset, {
+          randomize: true,
+          avoidHookIds,
+          previousHookText,
+        });
+        if (res.segments?.length > 0) {
+          setSegments(res.segments);
+          if (res.hookMeta) {
+            setActiveHookMeta(res.hookMeta);
+            saveRecentHookId(res.hookMeta.hookId);
+          }
+        }
       } catch {
-        // Keep deterministic script
+        // Keep the fresh 0ms randomized script
       } finally {
         setLoadingScript(false);
       }
@@ -686,26 +741,40 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                 {previewingAudioId === "full_script" ? "Синтез..." : "Чуй целия сценарий"}
               </button>
               <button
+                id="btn-new-hook-script"
                 type="button"
-                className="btn btn-secondary btn-sm"
+                className="btn btn-emerald btn-sm"
+                disabled={loadingScript}
+                onClick={() => handleRegenerateScript(activePreset)}
+                title="Генерира изцяло различен начален Hook и нов вариант на сценария при всяко натискане"
+              >
+                <Shuffle size={14} />
+                {loadingScript ? "Пише нов Hook..." : "Нов Hook / Сценарий"}
+              </button>
+              <button
+                type="button"
+                className={`btn btn-sm ${activePreset === "dynamic_reel" ? "btn-secondary" : "btn-ghost"}`}
                 disabled={loadingScript}
                 onClick={() => handleRegenerateScript("dynamic_reel")}
+                title="Нов вирусен TikTok/Reels Hook"
               >
                 <Sparkles size={14} /> TikTok Hook
               </button>
               <button
                 type="button"
-                className="btn btn-secondary btn-sm"
+                className={`btn btn-sm ${activePreset === "luxury_review" ? "btn-secondary" : "btn-ghost"}`}
                 disabled={loadingScript}
                 onClick={() => handleRegenerateScript("luxury_review")}
+                title="Нов Премиум Ревю Hook"
               >
                 Премиум Ревю
               </button>
               <button
                 type="button"
-                className="btn btn-secondary btn-sm"
+                className={`btn btn-sm ${activePreset === "leasing_offer" ? "btn-secondary" : "btn-ghost"}`}
                 disabled={loadingScript}
                 onClick={() => handleRegenerateScript("leasing_offer")}
+                title="Нов Лизинг Оферта Hook"
               >
                 Лизинг Оферта
               </button>
@@ -713,6 +782,31 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
           </div>
 
           <div className="panel-body" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            {activeHookMeta && (
+              <div
+                id="active-hook-badge"
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  padding: "8px 12px",
+                  borderRadius: "var(--radius-sm)",
+                  background: "hsla(154, 64%, 20%, 0.16)",
+                  border: "1px solid hsla(154, 64%, 44%, 0.3)",
+                  fontSize: 12.5,
+                }}
+              >
+                <span>
+                  <strong style={{ color: "var(--status-emerald)" }}>Активен Hook:</strong>{" "}
+                  <strong>{activeHookMeta.hookLabelBg}</strong>
+                </span>
+                <span style={{ color: "var(--text-secondary)", fontSize: 12 }}>
+                  Всяко натискане на „Нов Hook / Сценарий“ създава различен вариант без повторение
+                </span>
+              </div>
+            )}
             <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
               <label className="checkbox-row">
                 <input

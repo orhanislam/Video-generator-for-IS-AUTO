@@ -827,13 +827,325 @@ function extractDescriptionHighlights(description: string): string[] {
   return lines.slice(0, 4);
 }
 
+export interface ScriptHookMeta {
+  hookId: string;
+  hookLabelBg: string;
+  preset: ScriptStylePreset;
+  seed: number;
+  usedGemini?: boolean;
+}
+
+export interface ScriptVariationOptions {
+  /** Explicit seed for reproducible variation. When omitted (and randomize is falsy), derives a car-specific seed so different cars get different hooks automatically. */
+  variantSeed?: number | string;
+  /** Recently used hook IDs to avoid repeating back-to-back. */
+  avoidHookIds?: string[];
+  /** When true, generates a fresh randomized variation every call while avoiding recent hooks. */
+  randomize?: boolean;
+}
+
+export const CREATIVE_HOOK_ANGLES_BG = [
+  "Спри скрола (любопитство — нещо специално паркира пред ИС АУТО Варна)",
+  "Шок от месечната вноска (подчертай колко достъпна е месечната вноска на лизинг)",
+  "Мощност и адреналин (започни с конските сили и динамиката)",
+  "Интерактивен въпрос / оценка от 1 до 10 към зрителя",
+  "Ново горещо попълнение (подчертай, че няма да се задържи дълго)",
+  "POV мечта (представи си да стартираш всяка сутрин с този автомобил)",
+  "Контраст срещу скучните обяви (истински екземпляр без компромиси)",
+  "Премиум класа от пръв поглед (изтънчен тон и престиж)",
+  "Директен въпрос към купувач във Варна",
+  "Готов за тест драйв още днес (усещане за наличност и реална кола)",
+] as const;
+
+function hashStringToUint32(input: string): number {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h >>> 0;
+}
+
+function makeSeededRng(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+interface HookTemplateDef {
+  id: string;
+  labelBg: string;
+  presets: ScriptStylePreset[];
+  eligible?: (ctx: HookTemplateContext) => boolean;
+  render: (ctx: HookTemplateContext) => string;
+}
+
+interface HookTemplateContext {
+  cleanBrandModel: string;
+  colorPhrase: string;
+  year: number;
+  powerHp: number;
+  hasPrice: boolean;
+  monthlyValueText: string;
+  downPaymentValueText: string;
+  priceBadgeText: string;
+}
+
+const HOOK_TEMPLATES: HookTemplateDef[] = [
+  // --- Dynamic Reel / TikTok Hooks (12 distinct angles) ---
+  {
+    id: "reel_scroll_stop",
+    labelBg: "Спри скрола",
+    presets: ["dynamic_reel"],
+    render: (c) =>
+      `Спрете да скролвате за секунда — вижте какво току-що паркира пред ИС АУТО Варна: ${c.cleanBrandModel}${c.colorPhrase}!`,
+  },
+  {
+    id: "reel_power_shock",
+    labelBg: "Мощност и емоция",
+    presets: ["dynamic_reel"],
+    eligible: (c) => c.powerHp >= 180,
+    render: (c) =>
+      `${c.powerHp} конски сили и визия, която обръща глави на всеки светофар — запознайте се с този ${c.cleanBrandModel}${c.colorPhrase}!`,
+  },
+  {
+    id: "reel_monthly_shock",
+    labelBg: "Шок от месечната вноска",
+    presets: ["dynamic_reel", "leasing_offer"],
+    eligible: (c) => c.hasPrice,
+    render: (c) => {
+      const cleanMonthly = c.monthlyValueText.replace(/\s*\/\s*мес\.?/gi, "").trim();
+      return `Вярвате ли, че можете да карате ${c.cleanBrandModel}${c.colorPhrase} срещу ${cleanMonthly} на месец? Погледнете го отблизо!`;
+    },
+  },
+  {
+    id: "reel_rate_1_10",
+    labelBg: "Оценка от 1 до 10",
+    presets: ["dynamic_reel"],
+    render: (c) =>
+      `Оценете този ${c.cleanBrandModel}${c.colorPhrase} от едно до десет — само погледнете как стои на пътя!`,
+  },
+  {
+    id: "reel_fresh_arrival",
+    labelBg: "Ново попълнение",
+    presets: ["dynamic_reel"],
+    render: (c) =>
+      `Ново попълнение в двора на ИС АУТО Варна — и този ${c.cleanBrandModel}${c.colorPhrase} няма да се задържи дълго!`,
+  },
+  {
+    id: "reel_question_dream",
+    labelBg: "Директен въпрос",
+    presets: ["dynamic_reel"],
+    render: (c) =>
+      `Търсите автомобил, който събира погледите, без да правите компромис? Това е ${c.cleanBrandModel}${c.colorPhrase}!`,
+  },
+  {
+    id: "reel_pov_morning",
+    labelBg: "POV мечта",
+    presets: ["dynamic_reel"],
+    render: (c) =>
+      `Представете си да стартирате всяка сутрин с този ${c.cleanBrandModel}${c.colorPhrase}!`,
+  },
+  {
+    id: "reel_no_boring",
+    labelBg: "Срещу скучните обяви",
+    presets: ["dynamic_reel"],
+    render: (c) =>
+      `Забравете скучните обяви — ето един истински ${c.cleanBrandModel}${c.colorPhrase}, готов за път още днес!`,
+  },
+  {
+    id: "reel_year_fresh",
+    labelBg: "Година и състояние",
+    presets: ["dynamic_reel"],
+    eligible: (c) => c.year >= 2018,
+    render: (c) =>
+      `${c.year} година, безупречна визия и нула компромиси — разгледайте този ${c.cleanBrandModel}${c.colorPhrase}!`,
+  },
+  {
+    id: "reel_presence",
+    labelBg: "Присъствие на пътя",
+    presets: ["dynamic_reel"],
+    render: (c) =>
+      `Ако търсите присъствие на пътя, което не остава незабелязано — ${c.cleanBrandModel}${c.colorPhrase} е точно за вас!`,
+  },
+  {
+    id: "reel_ready_today",
+    labelBg: "Готов за път днес",
+    presets: ["dynamic_reel"],
+    render: (c) =>
+      `Наличен във Варна и готов да тръгне с вас още днес — погледнете отблизо този ${c.cleanBrandModel}${c.colorPhrase}!`,
+  },
+  {
+    id: "reel_classic_look",
+    labelBg: "Директен фокус",
+    presets: ["dynamic_reel"],
+    render: (c) =>
+      `Погледнете външната визия на този ${c.cleanBrandModel}${c.colorPhrase}!`,
+  },
+
+  // --- Luxury / Premium Review Hooks (6 distinct angles) ---
+  {
+    id: "lux_first_sight",
+    labelBg: "Класа от пръв поглед",
+    presets: ["luxury_review"],
+    render: (c) =>
+      `Безупречен стил и класа от първия поглед — това е ${c.cleanBrandModel}${c.colorPhrase}, наличен в Автокъща ИС АУТО Варна.`,
+  },
+  {
+    id: "lux_lines",
+    labelBg: "Истински лукс",
+    presets: ["luxury_review"],
+    render: (c) =>
+      `Истинският лукс се познава още отдалеч — погледнете елегантните линии на този ${c.cleanBrandModel}${c.colorPhrase}.`,
+  },
+  {
+    id: "lux_prestige_power",
+    labelBg: "Престиж и динамика",
+    presets: ["luxury_review"],
+    render: (c) =>
+      `Когато престижът и динамиката се срещнат в един автомобил, резултатът е точно този ${c.cleanBrandModel}${c.colorPhrase}.`,
+  },
+  {
+    id: "lux_impression",
+    labelBg: "Впечатление навсякъде",
+    presets: ["luxury_review"],
+    render: (c) =>
+      `Някои коли просто се карат, а други оставят впечатление навсякъде — вижте ${c.cleanBrandModel}${c.colorPhrase} в ИС АУТО Варна.`,
+  },
+  {
+    id: "lux_no_words",
+    labelBg: "Без излишни думи",
+    presets: ["luxury_review"],
+    render: (c) =>
+      `Класа, която не се нуждае от излишни думи — запознайте се с този изключителен ${c.cleanBrandModel}${c.colorPhrase}.`,
+  },
+  {
+    id: "lux_character",
+    labelBg: "Изтънчен характер",
+    presets: ["luxury_review"],
+    render: (c) =>
+      `Изтънчен характер, прецизен дизайн и премиум излъчване — представяме ви ${c.cleanBrandModel}${c.colorPhrase}.`,
+  },
+
+  // --- Leasing Offer Hooks (6 distinct angles) ---
+  {
+    id: "lease_verified",
+    labelBg: "Проверен на лизинг",
+    presets: ["leasing_offer"],
+    render: (c) =>
+      `Търсите проверен премиум автомобил във Варна на гъвкав лизинг? Автокъща ИС АУТО представя ${c.cleanBrandModel}${c.colorPhrase}.`,
+  },
+  {
+    id: "lease_no_block",
+    labelBg: "Без блокиране на капитал",
+    presets: ["leasing_offer"],
+    render: (c) =>
+      `Мечтаете за ${c.cleanBrandModel}${c.colorPhrase}, но не искате да блокирате цялата сума наведнъж? Вижте тази лизингова оферта!`,
+  },
+  {
+    id: "lease_keys_fast",
+    labelBg: "Бързо одобрение",
+    presets: ["leasing_offer"],
+    render: (c) =>
+      `Гъвкаво одобрение за лизинг и ключовете в ръката ви — запознайте се с този ${c.cleanBrandModel}${c.colorPhrase} в ИС АУТО Варна.`,
+  },
+  {
+    id: "lease_20_down",
+    labelBg: "С 20% първоначална",
+    presets: ["leasing_offer"],
+    eligible: (c) => c.hasPrice,
+    render: (c) =>
+      `С едва 20% първоначална вноска този ${c.cleanBrandModel}${c.colorPhrase} може да бъде вашият нов автомобил още тази седмица!`,
+  },
+  {
+    id: "lease_transparent",
+    labelBg: "Прозрачни условия",
+    presets: ["leasing_offer"],
+    render: (c) =>
+      `Прозрачни условия, реални километри и удобна месечна вноска — вижте защо ${c.cleanBrandModel}${c.colorPhrase} си заслужава!`,
+  },
+  {
+    id: "lease_upgrade",
+    labelBg: "Време за ъпгрейд",
+    presets: ["leasing_offer"],
+    render: (c) =>
+      `Време е за ъпгрейд без излишно чакане — ИС АУТО Варна ви представя ${c.cleanBrandModel}${c.colorPhrase} с изгоден лизинг.`,
+  },
+];
+
+const EXTERIOR_BRIDGE_TEMPLATES: Array<(extList: string) => string> = [
+  (ext) => ` Отвън впечатлява с ${ext}.`,
+  (ext) => ` Външната визия изпъква с ${ext}.`,
+  (ext) => ` Екстериорът веднага хваща окото с ${ext}.`,
+  (ext) => ` Само погледнете външните детайли — ${ext}.`,
+  (ext) => ` Отвън автомобилът е оборудван с ${ext}.`,
+  (ext) => ` Линиите на купето се допълват отлично от ${ext}.`,
+];
+
+const EXTERIOR_FALLBACK_TEMPLATES: string[] = [
+  " Външната визия съчетава спортен силует, прецизни линии и безупречно присъствие на пътя.",
+  " Отвън силуетът и пропорциите подчертават уверения и динамичен характер на автомобила.",
+  " Екстериорът впечатлява с чисти линии, отлично запазена боя и стилно излъчване на пътя.",
+];
+
+const INTERIOR_OPENING_TEMPLATES: Array<(intList: string) => string> = [
+  (intList) =>
+    `Влизаме вътре в интериора, където комфортът е на първо място — разполагате с ${intList}.`,
+  (intList) =>
+    `Отваряме вратата към салона и веднага се усеща класата — тук ви очакват ${intList}.`,
+  (intList) =>
+    `Вътре в кабината всичко е създадено за удоволствие от шофирането — имате ${intList}.`,
+  (intList) => `Погледнете интериора отвътре: удобен салон с ${intList}.`,
+  (intList) =>
+    `А вътре в салона обстановката е още по-впечатляваща — получавате ${intList}.`,
+  (intList) => `Настанете се удобно в интериора, където ви посрещат ${intList}.`,
+  (intList) =>
+    `Салонът е отлично запазен и богато оборудван — на разположение са ${intList}.`,
+  (intList) => `Отвътре автомобилът предлага истински уют и технологии: ${intList}.`,
+];
+
+const SPECS_INTRO_TEMPLATES: Array<(specsList: string) => string> = [
+  (s) => `Под капака и на пътя получавате ${s}.`,
+  (s) => `Техническите данни говорят сами за себе си: ${s}.`,
+  (s) => `За динамиката се грижат ${s}.`,
+  (s) => `На пътя разчитате на ${s}.`,
+  (s) => `Автомобилът съчетава ${s}.`,
+  (s) => `Ето и фактите под капака: ${s}.`,
+];
+
+const CTA_TEMPLATES: string[] = [
+  "Очакваме ви в Автокъща ИС АУТО Варна, Бизнес Парк, сграда Б 6!",
+  "Елате за оглед и тест драйв в Автокъща ИС АУТО Варна, Бизнес Парк, сграда Б 6!",
+  "Обадете се още днес или заповядайте в ИС АУТО Варна, Бизнес Парк, сграда Б 6!",
+  "Този автомобил ви очаква на живо в ИС АУТО Варна — Бизнес Парк, сграда Б 6!",
+  "Свържете се с екипа на ИС АУТО Варна и запазете своя тест драйв в Бизнес Парк, сграда Б 6!",
+  "Не чакайте някой друг да го вземе — заповядайте в ИС АУТО Варна, Бизнес Парк, сграда Б 6!",
+  "Проверете го на място в Автокъща ИС АУТО Варна, Бизнес Парк, сграда Б 6 — ключовете ви чакат!",
+];
+
+function rotateHighlightsWithSeed(items: string[], rng: () => number, isRandomized: boolean): string[] {
+  if (!isRandomized || items.length <= 2) return items;
+  // Keep top photo-matched highlight near front while rotating secondary order for fresh scripts
+  const head = items[0];
+  const tail = [...items.slice(1)];
+  for (let i = tail.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    [tail[i], tail[j]] = [tail[j], tail[i]];
+  }
+  return rng() < 0.35 && tail.length > 0 ? [tail[0], head, ...tail.slice(1)] : [head, ...tail];
+}
+
 /**
- * Deterministic instant Bulgarian automotive script builder usable both client-side (0ms) and server-side.
- * - Strictly isolates Exterior vs Interior features per segment.
- * - Prioritizes spoken features that actually have matching CLIP photos (e.g. "алуминиеви джанти").
- * - Announces exact IS AUTO Calculator 20% down payment (with proper VAT handling) & 60m monthly installment.
+ * Generates a fresh, varied Bulgarian automotive script along with metadata about the chosen hook.
+ * - Different cars automatically get different hooks based on their ID/title.
+ * - Passing `{ randomize: true, avoidHookIds }` guarantees a brand-new hook & varied wording every click!
+ * - Strictly isolates Exterior vs Interior features per segment and announces exact IS AUTO Calculator leasing figures.
  */
-export function buildDeterministicBulgarianScript(
+export function buildBulgarianScriptWithMeta(
   car: Pick<
     CarListing,
     | "title"
@@ -845,14 +1157,29 @@ export function buildDeterministicBulgarianScript(
     | "interiorExtras"
     | "description"
     | "photos"
-  >,
+  > & { id?: string },
   preset: ScriptStylePreset = "dynamic_reel",
-): ScriptSegment[] {
+  options?: ScriptVariationOptions,
+): { segments: ScriptSegment[]; hookMeta: ScriptHookMeta } {
   const { specs } = car;
   const cleanBrandModel =
     specs.make && specs.model
       ? `${specs.make} ${specs.model}`
       : car.title.split("/")[0].trim();
+
+  const quote = calculateCarLeasingQuote(car);
+
+  const isRandomized = Boolean(options?.randomize || options?.variantSeed !== undefined);
+  const seed =
+    options?.variantSeed !== undefined
+      ? typeof options.variantSeed === "number"
+        ? options.variantSeed >>> 0
+        : hashStringToUint32(String(options.variantSeed))
+      : options?.randomize
+        ? ((Date.now() ^ Math.floor(Math.random() * 0xffffffff)) >>> 0)
+        : hashStringToUint32(`${car.id || car.title}::${preset}`);
+
+  const rng = makeSeededRng(seed);
 
   // Defensively re-categorize both exterior & interior arrays so zero leaks happen even on older cached data
   const cleanCat = categorizeExtras([
@@ -869,7 +1196,7 @@ export function buildDeterministicBulgarianScript(
   let extHighlights = selectSpokenHighlights(
     cleanCat.exteriorExtras,
     42,
-    4,
+    5,
     availableTags,
     "exterior",
   );
@@ -877,32 +1204,65 @@ export function buildDeterministicBulgarianScript(
     availableTags.has("ext_wheel") &&
     !extHighlights.some((h) => /джант|гуми/i.test(h))
   ) {
-    extHighlights = ["алуминиеви джанти", ...extHighlights].slice(0, 4);
+    extHighlights = ["алуминиеви джанти", ...extHighlights].slice(0, 5);
   }
-  const intHighlights = selectSpokenHighlights(
+  const intHighlightsRaw = selectSpokenHighlights(
     cleanCat.interiorExtras,
     46,
-    5,
+    6,
     availableTags,
     "interior",
   );
 
+  extHighlights = rotateHighlightsWithSeed(extHighlights, rng, isRandomized);
+  const intHighlights = rotateHighlightsWithSeed(intHighlightsRaw, rng, isRandomized);
+
   const descHighlights = extractDescriptionHighlights(car.description);
 
   const colorPhrase = specs.color ? ` в елегантен цвят ${specs.color.toLowerCase()}` : "";
-  const extPackPhrase =
-    extHighlights.length > 0
-      ? ` Отвън впечатлява с ${extHighlights.slice(0, 3).join(", ")}.`
-      : " Външната визия съчетава спортен силует, прецизни линии и безупречно присъствие на пътя.";
+  const hookCtx: HookTemplateContext = {
+    cleanBrandModel,
+    colorPhrase,
+    year: specs.year || 0,
+    powerHp: specs.powerHp || 0,
+    hasPrice: quote.hasPrice,
+    monthlyValueText: quote.monthlyValueText,
+    downPaymentValueText: quote.downPaymentValueText,
+    priceBadgeText: quote.priceBadgeText,
+  };
 
-  let seg1Text = "";
-  if (preset === "leasing_offer") {
-    seg1Text = `Търсите проверен премиум автомобил във Варна? Автокъща ИС АУТО представя ${cleanBrandModel}${colorPhrase}.${extPackPhrase}`;
-  } else if (preset === "luxury_review") {
-    seg1Text = `Безупречен стил и класа от първия поглед — това е ${cleanBrandModel}${colorPhrase}, наличен в Автокъща ИС АУТО Варна.${extPackPhrase}`;
-  } else {
-    seg1Text = `Погледнете външната визия на този ${cleanBrandModel}${colorPhrase}!${extPackPhrase}`;
-  }
+  // Pick eligible hook matching preset while strictly avoiding recently used hook IDs
+  const presetEligible = HOOK_TEMPLATES.filter(
+    (h) => h.presets.includes(preset) && (!h.eligible || h.eligible(hookCtx)),
+  );
+  const allEligible = HOOK_TEMPLATES.filter((h) => !h.eligible || h.eligible(hookCtx));
+  const avoidSet = new Set(options?.avoidHookIds || []);
+  const freshPresetPool = presetEligible.filter((h) => !avoidSet.has(h.id));
+  const freshAnyPool = allEligible.filter((h) => !avoidSet.has(h.id));
+
+  // If user cycled through all hooks of a single preset, allow fresh hooks from other styles or reset excluding only the immediately last hook
+  const lastHookId = options?.avoidHookIds?.[options.avoidHookIds.length - 1];
+  const candidatePool =
+    freshPresetPool.length > 0
+      ? freshPresetPool
+      : freshAnyPool.length > 0 && preset === "dynamic_reel"
+        ? freshAnyPool
+        : presetEligible.filter((h) => h.id !== lastHookId).length > 0
+          ? presetEligible.filter((h) => h.id !== lastHookId)
+          : presetEligible.length > 0
+            ? presetEligible
+            : allEligible;
+
+  const chosenHook = candidatePool[Math.floor(rng() * candidatePool.length)] || HOOK_TEMPLATES[0];
+
+  const extBridgeFn =
+    EXTERIOR_BRIDGE_TEMPLATES[Math.floor(rng() * EXTERIOR_BRIDGE_TEMPLATES.length)];
+  const extFallback =
+    EXTERIOR_FALLBACK_TEMPLATES[Math.floor(rng() * EXTERIOR_FALLBACK_TEMPLATES.length)];
+  const extPackPhrase =
+    extHighlights.length > 0 ? extBridgeFn(extHighlights.slice(0, 3).join(", ")) : extFallback;
+
+  const seg1Text = `${chosenHook.render(hookCtx)}${extPackPhrase}`;
 
   const defaultIntFallback =
     "комфортен салон, мултифункционален волан, климатроник и богата мултимедийна система";
@@ -916,7 +1276,9 @@ export function buildDeterministicBulgarianScript(
   );
   const extraDescNote = interiorDescNote ? ` ${interiorDescNote}` : "";
 
-  const seg2Text = `Влизаме вътре в интериора, където комфортът е на първо място — разполагате с ${intListPhrase}.${extraDescNote}`.trim();
+  const intOpeningFn =
+    INTERIOR_OPENING_TEMPLATES[Math.floor(rng() * INTERIOR_OPENING_TEMPLATES.length)];
+  const seg2Text = `${intOpeningFn(intListPhrase)}${extraDescNote}`.trim();
 
   const engineBits: string[] = [];
   if (specs.fuel) engineBits.push(`${specs.fuel.toLowerCase()} двигател`);
@@ -925,21 +1287,22 @@ export function buildDeterministicBulgarianScript(
   if (specs.year > 0) engineBits.push(`${specs.year} година`);
   if (specs.mileageKm > 0) engineBits.push(`реален пробег ${specs.mileageKm} километра`);
 
+  const specsIntroFn = SPECS_INTRO_TEMPLATES[Math.floor(rng() * SPECS_INTRO_TEMPLATES.length)];
   const specsSentence =
     engineBits.length > 0
-      ? `Под капака и на пътя получавате ${engineBits.join(", ")}.`
+      ? specsIntroFn(engineBits.join(", "))
       : `Автомобилът предлага отлична динамика, сигурност и безупречно техническо състояние.`;
 
-  const quote = calculateCarLeasingQuote(car);
   const priceSentence = quote.spokenOfferSentence;
+  const ctaSentence = CTA_TEMPLATES[Math.floor(rng() * CTA_TEMPLATES.length)];
 
-  const seg3Text = `${specsSentence} ${priceSentence} Очакваме ви в Автокъща ИС АУТО Варна, Бизнес Парк, сграда Б 6!`;
+  const seg3Text = `${specsSentence} ${priceSentence} ${ctaSentence}`;
 
   const rawSegments: ScriptSegment[] = [
     {
       id: "seg_ext_hook",
       order: 0,
-      label: "Външна визия и екстериор",
+      label: `Външна визия и Hook (${chosenHook.labelBg})`,
       zone: "exterior",
       zoneAutoDetected: true,
       text: seg1Text,
@@ -965,5 +1328,88 @@ export function buildDeterministicBulgarianScript(
     },
   ];
 
-  return assignSynchronizedPhotosToSegments(car, rawSegments);
+  return {
+    segments: assignSynchronizedPhotosToSegments(car, rawSegments),
+    hookMeta: {
+      hookId: chosenHook.id,
+      hookLabelBg: chosenHook.labelBg,
+      preset,
+      seed,
+    },
+  };
+}
+
+/**
+ * Instant Bulgarian automotive script builder usable both client-side (0ms) and server-side.
+ * - Automatically selects a distinct hook per car, or a brand-new unseen hook when `options.randomize` is true.
+ * - Strictly isolates Exterior vs Interior features per segment.
+ * - Prioritizes spoken features that actually have matching CLIP photos (e.g. "алуминиеви джанти").
+ * - Announces exact IS AUTO Calculator 20% down payment (with proper VAT handling) & 60m monthly installment.
+ */
+export function buildDeterministicBulgarianScript(
+  car: Pick<
+    CarListing,
+    | "title"
+    | "priceText"
+    | "priceEur"
+    | "vatNote"
+    | "specs"
+    | "exteriorExtras"
+    | "interiorExtras"
+    | "description"
+    | "photos"
+  > & { id?: string },
+  preset: ScriptStylePreset = "dynamic_reel",
+  options?: ScriptVariationOptions,
+): ScriptSegment[] {
+  return buildBulgarianScriptWithMeta(car, preset, options).segments;
+}
+
+export function buildGeminiBulgarianScriptPrompt(
+  car: Pick<
+    CarListing,
+    | "title"
+    | "priceText"
+    | "priceEur"
+    | "vatNote"
+    | "specs"
+    | "exteriorExtras"
+    | "interiorExtras"
+    | "description"
+  >,
+  preset: ScriptStylePreset,
+  angleBg: string,
+  previousHookText?: string,
+): string {
+  const quote = calculateCarLeasingQuote(car);
+  const cleanCat = categorizeExtras([
+    ...(car.exteriorExtras || []),
+    ...(car.interiorExtras || []),
+  ]);
+  const avoidClause = previousHookText?.trim()
+    ? `\nЗАБРАНА ЗА ПОВТОРЕНИЕ: Предишният вариант започваше с „${previousHookText.trim().slice(0, 140)}“. Напиши ИЗЦЯЛО НОВ, свеж и различен начален Hook с различно първо изречение!`
+    : "";
+
+  return `Ти си професионален копирайтър за вирусни видео реклами (TikTok/Reels/Shorts) на Автокъща IS AUTO Варна.
+Напиши кратък, въздействащ рекламен сценарий на естествен, жив български език (общо 50-75 думи, около 20-26 секунди) САМО по реалните данни на автомобила:
+Заглавие: ${car.title}
+Цена: ${quote.priceBadgeText} (${quote.vatStatusLabel})
+Лизинг (по официалния калкулатор IS AUTO, 60 мес.): 20% първоначална вноска: ${quote.downPaymentValueText} | Месечна вноска: ${quote.monthlyValueText}
+Година: ${car.specs.year || ""}, Гориво: ${car.specs.fuel}, Мощност: ${car.specs.powerHp || ""} к.с., Скоростна кутия: ${car.specs.transmission}, Пробег: ${car.specs.mileageKm || ""} км, Цвят: ${car.specs.color}
+Външни екстри: ${cleanCat.exteriorExtras.join(", ")}
+Вътрешни екстри: ${cleanCat.interiorExtras.join(", ")}
+Описание: ${car.description.slice(0, 700)}
+Стил: ${preset}
+ЗАДЪЛЖИТЕЛЕН УНИКАЛЕН HOOK ЪГЪЛ ЗА ТОЗИ ВАРИАНТ: ${angleBg}${avoidClause}
+
+Върни САМО валиден JSON масив от 3 обекта със следната структура:
+[
+  { "label": "Външна визия и Hook", "zone": "exterior", "text": "..." },
+  { "label": "Интериор и екстри вътре", "zone": "interior", "text": "..." },
+  { "label": "Двигател, лизинг и ИС АУТО Варна", "zone": "exterior", "text": "..." }
+]
+Правила:
+1) Първото изречение в сцена 1 трябва да е силен, различен TikTok/Reels hook по зададения ъгъл.
+2) Когато zone е "exterior", говори САМО за външната част, двигателя, цената/лизинга (спомени 20% първоначална вноска ${quote.downPaymentValueText} и месечна вноска ${quote.monthlyValueText}) и Автокъща ИС АУТО Варна, Бизнес Парк, сграда Б 6.
+3) Когато zone е "interior", говори САМО за салона и екстрите вътре (започни с „вътре в салона“ или „в интериора“).`;
 }

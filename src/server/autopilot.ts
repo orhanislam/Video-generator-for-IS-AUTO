@@ -191,6 +191,7 @@ export async function runAutopilotCycle(options?: {
       const segments = await generateSynchronizedBulgarianScript(car, {
         preset: "dynamic_reel",
         geminiApiKey: settings.geminiApiKey,
+        randomize: true,
       });
 
       const job = await renderCarCommercialVideo(car, {

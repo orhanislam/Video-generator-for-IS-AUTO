@@ -3,75 +3,116 @@ import { resolveLatestGeminiModels } from "../shared/gemini-model-resolver.js";
 import { calculateCarLeasingQuote } from "../shared/leasing-calculator.js";
 import {
   assignSynchronizedPhotosToSegments,
+  buildBulgarianScriptWithMeta,
   buildClauseSyncedShotTimeline,
   buildDeterministicBulgarianScript,
+  buildGeminiBulgarianScriptPrompt,
   categorizeExtras,
+  CREATIVE_HOOK_ANGLES_BG,
   detectZoneFromBulgarianText,
+  type ScriptHookMeta,
   type ScriptStylePreset,
+  type ScriptVariationOptions,
 } from "../shared/script-sync.js";
 
 export {
   assignSynchronizedPhotosToSegments,
+  buildBulgarianScriptWithMeta,
   buildClauseSyncedShotTimeline,
   buildDeterministicBulgarianScript,
   categorizeExtras,
   detectZoneFromBulgarianText,
+  type ScriptHookMeta,
   type ScriptStylePreset,
+  type ScriptVariationOptions,
 };
+
+const recentServerHookIds: string[] = [];
+let recentGeminiAngleCursor = Math.floor(Math.random() * CREATIVE_HOOK_ANGLES_BG.length);
+
+function rememberServerHookId(hookId: string): void {
+  if (!hookId) return;
+  recentServerHookIds.push(hookId);
+  if (recentServerHookIds.length > 10) {
+    recentServerHookIds.splice(0, recentServerHookIds.length - 10);
+  }
+}
+
+export async function generateSynchronizedBulgarianScriptWithMeta(
+  car: CarListing,
+  options?: {
+    preset?: ScriptStylePreset;
+    geminiApiKey?: string;
+    variantSeed?: number | string;
+    avoidHookIds?: string[];
+    previousHookText?: string;
+    randomize?: boolean;
+  },
+): Promise<{ segments: ScriptSegment[]; hookMeta: ScriptHookMeta; usedGemini: boolean }> {
+  const preset = options?.preset || "dynamic_reel";
+  const mergedAvoid = Array.from(
+    new Set([...(options?.avoidHookIds || []), ...recentServerHookIds]),
+  ).slice(-10);
+
+  if (options?.geminiApiKey && options.geminiApiKey.trim().length > 10) {
+    try {
+      const llmRes = await tryGenerateScriptWithGemini(
+        car,
+        preset,
+        options.geminiApiKey.trim(),
+        options?.previousHookText,
+      );
+      if (llmRes && llmRes.segments.length >= 3) {
+        rememberServerHookId(llmRes.hookMeta.hookId);
+        return {
+          segments: assignSynchronizedPhotosToSegments(car, llmRes.segments),
+          hookMeta: llmRes.hookMeta,
+          usedGemini: true,
+        };
+      }
+    } catch {
+      // Fallback cleanly to multi-variation Bulgarian hook engine
+    }
+  }
+
+  const built = buildBulgarianScriptWithMeta(car, preset, {
+    variantSeed: options?.variantSeed,
+    avoidHookIds: mergedAvoid,
+    randomize: options?.randomize !== false,
+  });
+  rememberServerHookId(built.hookMeta.hookId);
+  return {
+    segments: built.segments,
+    hookMeta: built.hookMeta,
+    usedGemini: false,
+  };
+}
 
 export async function generateSynchronizedBulgarianScript(
   car: CarListing,
   options?: {
     preset?: ScriptStylePreset;
     geminiApiKey?: string;
+    variantSeed?: number | string;
+    avoidHookIds?: string[];
+    previousHookText?: string;
+    randomize?: boolean;
   },
 ): Promise<ScriptSegment[]> {
-  const preset = options?.preset || "dynamic_reel";
-
-  if (options?.geminiApiKey && options.geminiApiKey.trim().length > 10) {
-    try {
-      const llmSegments = await tryGenerateScriptWithGemini(car, preset, options.geminiApiKey.trim());
-      if (llmSegments && llmSegments.length >= 3) {
-        return assignSynchronizedPhotosToSegments(car, llmSegments);
-      }
-    } catch {
-      // Fallback deterministically
-    }
-  }
-
-  return buildDeterministicBulgarianScript(car, preset);
+  const res = await generateSynchronizedBulgarianScriptWithMeta(car, options);
+  return res.segments;
 }
 
 async function tryGenerateScriptWithGemini(
   car: CarListing,
   preset: ScriptStylePreset,
   apiKey: string,
-): Promise<ScriptSegment[] | null> {
-  const quote = calculateCarLeasingQuote(car);
-  const cleanCat = categorizeExtras([
-    ...(car.exteriorExtras || []),
-    ...(car.interiorExtras || []),
-  ]);
-  const prompt = `Ти си професионален копирайтър за видео реклами (TikTok/Reels/Shorts) на Автокъща IS AUTO Варна.
-Напиши кратък, въздействащ рекламен сценарий на естествен български език (общо 45-70 думи, около 18-24 секунди) САМО по реалните данни на автомобила:
-Заглавие: ${car.title}
-Цена: ${quote.priceBadgeText} (${quote.vatStatusLabel})
-Лизинг (по официалния калкулатор IS AUTO, 60 мес.): 20% първоначална вноска: ${quote.downPaymentValueText} | Месечна вноска: ${quote.monthlyValueText}
-Година: ${car.specs.year || ""}, Гориво: ${car.specs.fuel}, Мощност: ${car.specs.powerHp || ""} к.с., Скоростна кутия: ${car.specs.transmission}, Пробег: ${car.specs.mileageKm || ""} км, Цвят: ${car.specs.color}
-Външни екстри: ${cleanCat.exteriorExtras.join(", ")}
-Вътрешни екстри: ${cleanCat.interiorExtras.join(", ")}
-Описание: ${car.description.slice(0, 700)}
-Стил: ${preset}
-
-Върни САМО валиден JSON масив от 3 или 4 обекта със следната структура:
-[
-  { "label": "Външна визия", "zone": "exterior", "text": "..." },
-  { "label": "Интериор и екстри вътре", "zone": "interior", "text": "..." },
-  { "label": "Двигател, лизинг и IS AUTO Варна", "zone": "exterior", "text": "..." }
-]
-Правила:
-1) Когато zone е "exterior", говори САМО за външната част, двигателя, цената/лизинга (спомени 20% първоначална вноска и месечната вноска) и Автокъща ИС АУТО Варна (Бизнес Парк, сграда B6).
-2) Когато zone е "interior", говори САМО за салона и екстрите вътре.`;
+  previousHookText?: string,
+): Promise<{ segments: ScriptSegment[]; hookMeta: ScriptHookMeta } | null> {
+  const angleIdx = recentGeminiAngleCursor % CREATIVE_HOOK_ANGLES_BG.length;
+  recentGeminiAngleCursor++;
+  const angleBg = CREATIVE_HOOK_ANGLES_BG[angleIdx];
+  const prompt = buildGeminiBulgarianScriptPrompt(car, preset, angleBg, previousHookText);
 
   const models = await resolveLatestGeminiModels(apiKey, "chat");
   for (const model of models.slice(0, 3)) {
@@ -85,7 +126,7 @@ async function tryGenerateScriptWithGemini(
             contents: [{ parts: [{ text: prompt }] }],
             generationConfig: {
               responseMimeType: "application/json",
-              temperature: 0.55,
+              temperature: 0.92,
             },
           }),
           signal: AbortSignal.timeout(18_000),
@@ -98,15 +139,34 @@ async function tryGenerateScriptWithGemini(
       const parsed = JSON.parse(rawTxt);
       if (!Array.isArray(parsed) || parsed.length < 2) continue;
 
-      return parsed.map((item: any, idx: number) => ({
+      const shortAngle = angleBg.split("(")[0].trim();
+      const segments: ScriptSegment[] = parsed.map((item: any, idx: number) => ({
         id: `seg_${idx + 1}_${Date.now()}`,
         order: idx,
-        label: String(item.label || (item.zone === "interior" ? "Интериор" : "Екстериор")),
+        label: String(
+          item.label ||
+            (idx === 0
+              ? `Външна визия и Hook (${shortAngle})`
+              : item.zone === "interior"
+                ? "Интериор"
+                : "Екстериор"),
+        ),
         zone: item.zone === "interior" ? "interior" : "exterior",
         zoneAutoDetected: true,
         text: String(item.text || "").trim(),
         assignedPhotoIds: [],
       }));
+
+      return {
+        segments,
+        hookMeta: {
+          hookId: `gemini_angle_${angleIdx}_${Date.now()}`,
+          hookLabelBg: `Gemini AI • ${shortAngle}`,
+          preset,
+          seed: Date.now() >>> 0,
+          usedGemini: true,
+        },
+      };
     } catch {
       continue;
     }

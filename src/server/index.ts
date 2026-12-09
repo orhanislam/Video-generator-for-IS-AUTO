@@ -23,6 +23,7 @@ import {
   assignSynchronizedPhotosToSegments,
   detectZoneFromBulgarianText,
   generateSynchronizedBulgarianScript,
+  generateSynchronizedBulgarianScriptWithMeta,
   type ScriptStylePreset,
 } from "./script-generator.js";
 import { getSofiaTime } from "./sofia-time.js";
@@ -392,10 +393,17 @@ app.patch("/api/cars/:carId/outdoor", async (req, res) => {
   }
 });
 
-// 5. Generate & Re-Sync Bulgarian Script (Exterior <-> Interior)
+// 5. Generate & Re-Sync Bulgarian Script (Exterior <-> Interior) with fresh unique hook every time
 app.post("/api/script/generate", async (req, res) => {
   try {
-    const { carId, preset } = req.body as { carId: string; preset?: ScriptStylePreset };
+    const { carId, preset, variantSeed, avoidHookIds, previousHookText, randomize } = req.body as {
+      carId: string;
+      preset?: ScriptStylePreset;
+      variantSeed?: number | string;
+      avoidHookIds?: string[];
+      previousHookText?: string;
+      randomize?: boolean;
+    };
     const inventory = await readInventory();
     const car = inventory.find((c) => c.id === carId);
     if (!car) {
@@ -403,11 +411,20 @@ app.post("/api/script/generate", async (req, res) => {
       return;
     }
     const settings = await readSettings();
-    const segments = await generateSynchronizedBulgarianScript(car, {
+    const generated = await generateSynchronizedBulgarianScriptWithMeta(car, {
       preset: preset || "dynamic_reel",
       geminiApiKey: settings.geminiApiKey,
+      variantSeed,
+      avoidHookIds: Array.isArray(avoidHookIds) ? avoidHookIds : undefined,
+      previousHookText: typeof previousHookText === "string" ? previousHookText : undefined,
+      randomize: randomize !== false,
     });
-    res.json({ ok: true, segments });
+    res.json({
+      ok: true,
+      segments: generated.segments,
+      hookMeta: generated.hookMeta,
+      usedGemini: generated.usedGemini,
+    });
   } catch (err: any) {
     res.status(500).json({ ok: false, error: err?.message || String(err) });
   }

@@ -199,12 +199,26 @@ export const studioApi = {
           },
         ),
 
-  generateScript: async (carId: string, preset?: "dynamic_reel" | "luxury_review" | "leasing_offer") =>
+  generateScript: async (
+    carId: string,
+    preset?: "dynamic_reel" | "luxury_review" | "leasing_offer",
+    options?: {
+      variantSeed?: number | string;
+      avoidHookIds?: string[];
+      previousHookText?: string;
+      randomize?: boolean;
+    },
+  ) =>
     (await detectMode()) === "static_cloud"
-      ? serverlessStudioApi.generateScript(carId, preset)
-      : requestJson<{ ok: boolean; segments: ScriptSegment[] }>("/api/script/generate", {
+      ? serverlessStudioApi.generateScript(carId, preset, options)
+      : requestJson<{
+          ok: boolean;
+          segments: ScriptSegment[];
+          hookMeta?: import("../shared/script-sync").ScriptHookMeta;
+          usedGemini?: boolean;
+        }>("/api/script/generate", {
           method: "POST",
-          body: JSON.stringify({ carId, preset }),
+          body: JSON.stringify({ carId, preset, ...(options || {}) }),
         }),
 
   syncScript: async (carId: string, segments: ScriptSegment[], autoDetectZones = false) =>

@@ -14,11 +14,16 @@ import type {
   UploadPostMode,
 } from "../shared/types";
 import type { PrebundledTtsEntry } from "../shared/acoustic-subtitle-aligner";
+import { resolveLatestGeminiModels } from "../shared/gemini-model-resolver";
 import { calculateCarLeasingQuote } from "../shared/leasing-calculator";
 import {
   assignSynchronizedPhotosToSegments,
+  buildBulgarianScriptWithMeta,
   buildDeterministicBulgarianScript,
+  buildGeminiBulgarianScriptPrompt,
+  CREATIVE_HOOK_ANGLES_BG,
   detectZoneFromBulgarianText,
+  type ScriptHookMeta,
   type ScriptStylePreset,
 } from "../shared/script-sync";
 import type { BootstrapResponse, ClientCarListing } from "./api";
@@ -34,6 +39,7 @@ const BUILD_TAG =
 const LS_SETTINGS = "isauto_studio_settings_v1";
 const LS_AUTOPILOT = "isauto_studio_autopilot_v1";
 const LS_WATCHER_CFG = "isauto_studio_watcher_cfg_v1";
+const LS_RECENT_HOOKS = "isauto_studio_recent_hooks_v1";
 const LS_INVENTORY = `isauto_studio_inventory_${BUILD_TAG}`;
 const LS_JOBS = "isauto_studio_jobs_v1";
 const LS_LEDGER = "isauto_studio_ledger_v1";
@@ -458,13 +464,115 @@ export const serverlessStudioApi = {
     return { ok: true, car: updatedCar };
   },
 
-  async generateScript(carId: string, preset?: ScriptStylePreset) {
+  async generateScript(
+    carId: string,
+    preset?: ScriptStylePreset,
+    options?: {
+      variantSeed?: number | string;
+      avoidHookIds?: string[];
+      previousHookText?: string;
+      randomize?: boolean;
+    },
+  ): Promise<{
+    ok: boolean;
+    segments: ScriptSegment[];
+    hookMeta: ScriptHookMeta;
+    usedGemini: boolean;
+  }> {
     const boot = await this.bootstrap();
     const car = boot.inventory.find((c) => c.id === carId);
     if (!car) throw new Error("Колата не е намерена");
+
+    const style = preset || "dynamic_reel";
+    const storedRecent = readLs<string[]>(LS_RECENT_HOOKS, []);
+    const mergedAvoid = Array.from(
+      new Set([...storedRecent, ...(options?.avoidHookIds || [])]),
+    ).slice(-10);
+
+    const apiKey = String(boot.settings.geminiApiKey || "").trim();
+    if (apiKey.length > 10 && !apiKey.includes("••••")) {
+      try {
+        const angleIdx = Math.floor(Math.random() * CREATIVE_HOOK_ANGLES_BG.length);
+        const angleBg = CREATIVE_HOOK_ANGLES_BG[angleIdx];
+        const prompt = buildGeminiBulgarianScriptPrompt(
+          car,
+          style,
+          angleBg,
+          options?.previousHookText,
+        );
+        const models = await resolveLatestGeminiModels(apiKey, "chat");
+        for (const model of models.slice(0, 2)) {
+          const res = await fetch(
+            `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                contents: [{ parts: [{ text: prompt }] }],
+                generationConfig: {
+                  responseMimeType: "application/json",
+                  temperature: 0.92,
+                },
+              }),
+              signal: AbortSignal.timeout(16_000),
+            },
+          );
+          if (!res.ok) continue;
+          const json: any = await res.json();
+          const rawTxt = json?.candidates?.[0]?.content?.parts?.[0]?.text;
+          if (!rawTxt) continue;
+          const parsed = JSON.parse(rawTxt);
+          if (!Array.isArray(parsed) || parsed.length < 2) continue;
+
+          const shortAngle = angleBg.split("(")[0].trim();
+          const llmSegs: ScriptSegment[] = parsed.map((item: any, idx: number) => ({
+            id: `seg_${idx + 1}_${Date.now()}`,
+            order: idx,
+            label: String(
+              item.label ||
+                (idx === 0
+                  ? `Външна визия и Hook (${shortAngle})`
+                  : item.zone === "interior"
+                    ? "Интериор"
+                    : "Екстериор"),
+            ),
+            zone: item.zone === "interior" ? "interior" : "exterior",
+            zoneAutoDetected: true,
+            text: String(item.text || "").trim(),
+            assignedPhotoIds: [],
+          }));
+          const hookMeta: ScriptHookMeta = {
+            hookId: `gemini_angle_${angleIdx}_${Date.now()}`,
+            hookLabelBg: `Gemini AI • ${shortAngle}`,
+            preset: style,
+            seed: Date.now() >>> 0,
+            usedGemini: true,
+          };
+          return {
+            ok: true,
+            segments: assignSynchronizedPhotosToSegments(car, llmSegs),
+            hookMeta,
+            usedGemini: true,
+          };
+        }
+      } catch {
+        // Fallback to multi-variation Bulgarian hook engine
+      }
+    }
+
+    const built = buildBulgarianScriptWithMeta(car, style, {
+      variantSeed: options?.variantSeed,
+      avoidHookIds: mergedAvoid,
+      randomize: options?.randomize !== false,
+    });
+    const nextRecent = [...mergedAvoid, built.hookMeta.hookId].slice(-10);
+    writeLs(LS_RECENT_HOOKS, nextRecent);
+
     return {
       ok: true,
-      segments: buildDeterministicBulgarianScript(car, preset || "dynamic_reel"),
+      segments: built.segments,
+      hookMeta: built.hookMeta,
+      usedGemini: false,
     };
   },
 
@@ -761,7 +869,8 @@ export const serverlessStudioApi = {
       throw new Error("Всички налични Outdoor коли вече са публикувани (Защитата от дублиране е активна).");
     }
 
-    const segments = buildDeterministicBulgarianScript(nextCar, "dynamic_reel");
+    const scriptRes = await this.generateScript(nextCar.id, "dynamic_reel", { randomize: true });
+    const segments = scriptRes.segments;
     const renderRes = await this.renderVideo({
       carId: nextCar.id,
       segments,
