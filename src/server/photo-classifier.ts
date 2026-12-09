@@ -16,6 +16,7 @@ import {
   scoreNoTentCanopyFromEmbeddings,
   type ShatraScoreBreakdown,
 } from "../shared/shatra-vision-prototypes.js";
+import { resolveLatestGeminiModels } from "../shared/gemini-model-resolver.js";
 import { PHOTO_CACHE_DIR, ensureDataDirs } from "./storage.js";
 
 export { PHOTO_SHOT_LABELS_BG };
@@ -40,6 +41,8 @@ export interface RawPhotoAnalysisMetrics {
 
 const CLIP_BINARY_EXT = "a photo of a car seen from the outside";
 const CLIP_BINARY_INT = "a photo taken inside a car cabin interior";
+const CLIP_REAL_VEHICLE = "a real photograph of a vehicle";
+const CLIP_PLAIN_LOGO = "a plain black and red company logo graphic with no vehicle";
 
 interface ClipShotPromptDef {
   label: string;
@@ -134,6 +137,8 @@ const ALL_STATIC_CLIP_PROMPTS = Array.from(
   new Set([
     CLIP_BINARY_EXT,
     CLIP_BINARY_INT,
+    CLIP_REAL_VEHICLE,
+    CLIP_PLAIN_LOGO,
     ...CLIP_ALL_ZONE_LABELS,
     ...CLIP_EXT_FEATURE_DEFS.map((d) => d.label),
     ...CLIP_INT_FEATURE_DEFS.map((d) => d.label),
@@ -279,40 +284,71 @@ async function askGeminiNoTentTieBreaker(
       "You are inspecting a car dealership photo from IS AUTO Bulgaria.",
       "Classify strictly whether this car is photographed OUTDOORS WITH NO TENT/CANOPY OVERHEAD ('без шатра') vs UNDER A COVERED TENT/CANOPY/SHED ROOF ('под шатра') or INSIDE A STUDIO/SHOWROOM.",
       "CRITICAL CLUES:",
-      "- UNDER TENT/SHATRA (isNoTent = false): metal/wood canopy beams or corrugated ribbed roof visible at top edge, parallel striped canopy roof reflections across the hood/windshield/roof, covered shade over cobblestone pavers.",
-      "- INDOOR STUDIO/SHOWROOM (isNoTent = false): indoor walls, studio ceiling lights, indoor showroom floor.",
+      "- UNDER TENT/SHATRA (isNoTent = false): metal or wooden canopy trusses/beams/corrugated roof visible at top edge, parallel striped canopy roof reflections across the hood/windshield/roof, covered shade over cobblestone pavers.",
+      "- INDOOR STUDIO/SHOWROOM (isNoTent = false): indoor walls, studio ceiling lights, indoor showroom floor, white studio cutout background.",
       "- NON EXTERIOR (isNoTent = false): car interior cabin, logo placeholder, extreme close-up.",
-      "- NO TENT / OPEN AIR (isNoTent = true): car photographed outdoors under open sky (e.g. outside a glass office building with IS AUTO signage, open parking lot, trees/sky/clouds, NO roof or canopy over the car).",
+      "- NO TENT / OPEN AIR (isNoTent = true): car photographed outdoors under open sky (e.g. outside a glass office building with IS AUTO / АВТО КЪЩА signage, open parking lot, trees/sky/clouds, NO roof or canopy over the car).",
       'Return strict JSON: {"isNoTent": boolean, "category": "no_tent_varna_glass"|"no_tent_open_sky"|"under_tent_shatra"|"indoor_studio"|"non_exterior", "reasonBg": "short Bulgarian explanation"}',
     ].join("\n");
 
-    const models = ["gemini-2.5-flash", "gemini-2.0-flash"];
+    const discovered = await resolveLatestGeminiModels(cleanKey, "chat");
+    // Prefer full non-lite Flash vision models (highest accuracy on roof reflections vs glass facades)
+    const preferredVision = [
+      "gemini-3.5-flash",
+      ...discovered.filter((m) => /flash/i.test(m) && !/lite|2\.0|2\.5|omni|transcribe/i.test(m)),
+      "gemini-flash-latest",
+      ...discovered.filter((m) => /flash/i.test(m) && !/2\.0|2\.5|omni|transcribe/i.test(m)),
+    ];
+    const models = Array.from(new Set(preferredVision)).slice(0, 4);
+
+    const b64 = resized.toString("base64");
     for (const model of models) {
       const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(cleanKey)}`;
-      const res = await fetch(endpoint, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        signal: AbortSignal.timeout(12_000),
-        body: JSON.stringify({
+      const makeBody = (includeThinkingBudget: boolean) =>
+        JSON.stringify({
           contents: [
             {
               parts: [
                 { text: prompt },
-                { inlineData: { mimeType: "image/jpeg", data: resized.toString("base64") } },
+                { inlineData: { mimeType: "image/jpeg", data: b64 } },
               ],
             },
           ],
           generationConfig: {
             temperature: 0,
             responseMimeType: "application/json",
+            ...(includeThinkingBudget ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
           },
-        }),
+        });
+
+      let res = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: AbortSignal.timeout(14_000),
+        body: makeBody(true),
       });
-      if (res.status === 404) continue;
-      if (!res.ok) return null;
+      if (res.status === 400) {
+        // Retry without thinkingConfig if a model variant does not support thinkingBudget
+        res = await fetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal: AbortSignal.timeout(14_000),
+          body: makeBody(false),
+        });
+      }
+      if (res.status === 404 || res.status === 400) continue;
+      if (!res.ok) continue;
+
       const json = (await res.json()) as any;
-      const text = json?.candidates?.[0]?.content?.parts?.[0]?.text || "";
-      const parsed = JSON.parse(text);
+      const rawText = String(json?.candidates?.[0]?.content?.parts?.[0]?.text || "").trim();
+      if (!rawText) continue;
+      const cleanedJson = rawText.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+      let parsed: any;
+      try {
+        parsed = JSON.parse(cleanedJson);
+      } catch {
+        continue;
+      }
       if (typeof parsed?.isNoTent === "boolean") {
         const validCategories = new Set([
           "no_tent_varna_glass",
@@ -339,22 +375,47 @@ async function askGeminiNoTentTieBreaker(
       }
     }
   } catch {
-    // Graceful fallback to CLIP Vision prototype decision
+    // Graceful fallback to CLIP Vision linear probe decision
   }
   return null;
 }
 
+function detectNonExteriorFromClipEmbedding(
+  embFull: readonly number[],
+  textEmbMap: Map<string, number[]> | null,
+): boolean {
+  if (!textEmbMap) return false;
+  const binPreds = scoreClipZeroShotFromEmbedding(
+    embFull,
+    [CLIP_BINARY_EXT, CLIP_BINARY_INT],
+    textEmbMap,
+  );
+  const binExtProb = binPreds.find((p) => p.label === CLIP_BINARY_EXT)?.score ?? 1;
+  if (binExtProb < 0.47) return true;
+
+  const logoPreds = scoreClipZeroShotFromEmbedding(
+    embFull,
+    [CLIP_REAL_VEHICLE, CLIP_PLAIN_LOGO],
+    textEmbMap,
+  );
+  const realCarProb = logoPreds.find((p) => p.label === CLIP_REAL_VEHICLE)?.score ?? 1;
+  return realCarProb < 0.035;
+}
+
 /**
  * Classifies whether a car photo is taken WITHOUT a tent/canopy ("БЕЗ ШАТРА")
- * using our calibrated CLIP ViT-B/32 Vision Multi-Prototype Embedding Classifier
- * (`0.55 * full_image + 0.45 * top_36%_crop`) with an optional Gemini Vision
- * tie-breaker strictly on narrow borderline margins (`[-0.025, +0.022]`).
+ * using our v3 calibrated CLIP ViT-B/32 Vision L2-Regularized Linear Probe
+ * over `[full_image_512, top_36%_crop_512]` + 2-way CLIP non-exterior check,
+ * with a dynamic Gemini Flash Vision tie-breaker strictly on narrow borderline margins.
  */
 export async function classifyNoTentCanopyBuffer(
   buffer: Buffer,
   options?: { geminiApiKey?: string; allowGeminiTieBreaker?: boolean },
 ): Promise<ShatraScoreBreakdown & { usedGeminiTieBreaker?: boolean }> {
-  const embedder = await getClipVisionEmbedder();
+  const [embedder, textEmbMap] = await Promise.all([
+    getClipVisionEmbedder(),
+    getClipTextEmbeddingsMap(),
+  ]);
   if (!embedder) {
     const m = await extractPhotoMetrics(buffer);
     const fb = scorePhotoOutdoorDaylight(m);
@@ -390,7 +451,8 @@ export async function classifyNoTentCanopyBuffer(
   const outTop = await visionModel(await processor(rawTop));
   const embTop = normalizeUnitVector(outTop.image_embeds.data as Float32Array);
 
-  const baseScore = scoreNoTentCanopyFromEmbeddings(embFull, embTop);
+  const nonExteriorHint = detectNonExteriorFromClipEmbedding(embFull, textEmbMap);
+  const baseScore = scoreNoTentCanopyFromEmbeddings(embFull, embTop, nonExteriorHint);
 
   if (
     baseScore.isBorderline &&
@@ -404,8 +466,8 @@ export async function classifyNoTentCanopyBuffer(
         isNoTent: geminiVerdict.isNoTent,
         isNonExterior: geminiVerdict.category === "non_exterior",
         confidence: geminiVerdict.isNoTent
-          ? Math.max(baseScore.confidence, 0.88)
-          : Math.min(baseScore.confidence, 0.14),
+          ? Math.max(baseScore.confidence, 0.9)
+          : Math.min(baseScore.confidence, 0.12),
         category: geminiVerdict.category,
         reasonBg: geminiVerdict.reasonBg,
         usedGeminiTieBreaker: true,
@@ -778,21 +840,31 @@ async function analyzePreparedEntries(
           bestDef?.shotTag ||
           (zone === "exterior" ? (extDetailScore > extFullScore ? "ext_detail" : "ext_front_hero") : "int_cockpit");
 
-        // Keep listing cover image #0 as front hero if CLIP saw exterior full body
-        if (
+        // Never let a close-up feature tag (e.g. ext_mirror on a dark SUV) hijack a full-car exterior shot
+        // when Stage-1 CLIP already sees a full exterior body (extFullScore >= extDetailScore) or on cover photo #0
+        const isCoverExteriorHero =
           zone === "exterior" &&
           entry.index === 0 &&
+          !detectNonExteriorFromClipEmbedding(embFull, textEmbMap);
+        if (
+          zone === "exterior" &&
           DETAIL_CLOSEUP_SHOT_TAGS.has(shotTag) &&
-          extFullScore >= 0.28
+          (isCoverExteriorHero || (bestDef?.isFullExterior && extFullScore >= extDetailScore))
         ) {
-          shotTag = "ext_front_hero";
+          shotTag =
+            isCoverExteriorHero
+              ? "ext_front_hero"
+              : bestDef?.isFullExterior
+                ? bestDef.shotTag
+                : "ext_front_hero";
         }
 
         isFullExterior =
-          zone === "exterior" &&
-          !DETAIL_CLOSEUP_SHOT_TAGS.has(shotTag) &&
-          binaryExtScore >= 0.62 &&
-          extDetailScore < 0.58;
+          isCoverExteriorHero ||
+          (zone === "exterior" &&
+            (!DETAIL_CLOSEUP_SHOT_TAGS.has(shotTag) || extFullScore >= extDetailScore) &&
+            binaryExtScore >= 0.62 &&
+            extDetailScore < 0.58);
 
         reason =
           bestFeatDef?.reasonBg ||
@@ -815,8 +887,16 @@ async function analyzePreparedEntries(
       shotTag = zone === "exterior" ? (isFullExterior ? "ext_front_hero" : "ext_detail") : "int_cockpit";
     }
 
-    // Evaluate multi-prototype CLIP Vision "БЕЗ ШАТРА" classifier on up to 4 full exterior shots (reusing embFull!)
-    if (zone === "exterior" && isFullExterior && !entry.excluded && shatraEvaluatedCount < 4) {
+    // Evaluate v3 CLIP Vision "БЕЗ ШАТРА" linear probe on up to 5 exterior shots (reusing embFull!).
+    // Do NOT gate exclusively on `isFullExterior` because shiny dark SUVs (e.g. Mercedes ML 250)
+    // can trigger detail subtags like `ext_mirror` on full-body hero shots #0-#4; the v3 probe
+    // already rejects non-exterior / close-up shots via `nonExteriorHint`.
+    if (
+      zone === "exterior" &&
+      (isFullExterior || entry.index < 6) &&
+      !entry.excluded &&
+      shatraEvaluatedCount < 5
+    ) {
       shatraEvaluatedCount++;
       try {
         if (embedder && embFull) {
@@ -827,7 +907,8 @@ async function analyzePreparedEntries(
           );
           const outTop = await embedder.visionModel(await embedder.processor(rawTop));
           const embTop = normalizeUnitVector(outTop.image_embeds.data as Float32Array);
-          shatraScore = scoreNoTentCanopyFromEmbeddings(embFull, embTop);
+          const nonExteriorHint = detectNonExteriorFromClipEmbedding(embFull, textEmbMap);
+          shatraScore = scoreNoTentCanopyFromEmbeddings(embFull, embTop, nonExteriorHint);
         } else {
           shatraScore = await classifyNoTentCanopyBuffer(entry.buffer, {
             allowGeminiTieBreaker: false,
@@ -917,10 +998,13 @@ async function analyzePreparedEntries(
     photos[0].shotLabelBg = PHOTO_SHOT_LABELS_BG.ext_front_hero;
   }
 
-  // Aggregate multi-photo "БЕЗ ШАТРА" decision across full exterior photos
-  const evaluatedExteriorItems = fullExteriorItems
+  // Aggregate multi-photo "БЕЗ ШАТРА" decision across evaluated exterior photos (front/early exterior shots prioritized).
+  // Uses top-2 exterior margins so genuine Varna glass-building cars whose rear shots face trees/walls
+  // are never falsely killed, while covered Sofia shatra cars stay cleanly rejected across all angles.
+  const evaluatedExteriorItems = [...fullExteriorItems, ...detailExteriorItems]
     .filter((x) => x.shatraScore && !x.shatraScore.isNonExterior)
-    .slice(0, 4);
+    .sort((a, b) => a.photo.index - b.photo.index)
+    .slice(0, 5);
 
   let isOutdoorDaylight = false;
   let finalConfidence = 0.5;
@@ -928,34 +1012,42 @@ async function analyzePreparedEntries(
 
   if (evaluatedExteriorItems.length > 0) {
     const heroItem =
-      evaluatedExteriorItems.find((x) => x.photo.index === 0) || evaluatedExteriorItems[0];
-    const otherItems = evaluatedExteriorItems.filter((x) => x !== heroItem);
-    const heroMargin = heroItem.shatraScore!.margin;
-    const avgOtherMargin =
-      otherItems.length > 0
-        ? otherItems.reduce((sum, x) => sum + x.shatraScore!.margin, 0) / otherItems.length
-        : heroMargin;
+      evaluatedExteriorItems.find((x) => x.photo.index === 0) ||
+      evaluatedExteriorItems.find((x) => x.photo.shotTag === "ext_front_hero") ||
+      evaluatedExteriorItems[0];
+    const sortedByMarginDesc = [...evaluatedExteriorItems].sort(
+      (a, b) => b.shatraScore!.margin - a.shatraScore!.margin,
+    );
+    const top2Items = sortedByMarginDesc.slice(0, Math.min(2, sortedByMarginDesc.length));
+    const top2AvgMargin =
+      top2Items.reduce((sum, x) => sum + x.shatraScore!.margin, 0) / top2Items.length;
     const avgMargin =
-      otherItems.length > 0 ? heroMargin * 0.45 + avgOtherMargin * 0.55 : heroMargin;
-    const minMargin = Math.min(...evaluatedExteriorItems.map((x) => x.shatraScore!.margin));
+      evaluatedExteriorItems.reduce((sum, x) => sum + x.shatraScore!.margin, 0) /
+      evaluatedExteriorItems.length;
+    const maxMargin = sortedByMarginDesc[0].shatraScore!.margin;
+    const top2AvgConf =
+      top2Items.reduce((sum, x) => sum + x.shatraScore!.confidence, 0) / top2Items.length;
     const avgConf =
       evaluatedExteriorItems.reduce((sum, x) => sum + x.shatraScore!.confidence, 0) /
       evaluatedExteriorItems.length;
     const noTentVotes = evaluatedExteriorItems.filter((x) => x.shatraScore!.isNoTent).length;
+    const strongUnderTentVotes = evaluatedExteriorItems.filter(
+      (x) => x.shatraScore!.margin <= -0.06,
+    ).length;
 
     isOutdoorDaylight =
-      (avgMargin >= SHATRA_VISION_PROTOTYPES.acceptMarginThreshold &&
+      (top2AvgMargin >= SHATRA_VISION_PROTOTYPES.acceptMarginThreshold &&
         noTentVotes >= Math.ceil(evaluatedExteriorItems.length * 0.5)) ||
-      (noTentVotes >= Math.ceil(evaluatedExteriorItems.length * 0.67) && avgMargin >= 0.004) ||
-      (heroMargin >= 0.026 && minMargin > -0.045 && avgMargin >= 0.005);
-    finalConfidence = Math.max(
-      avgConf,
-      isOutdoorDaylight ? heroItem.shatraScore!.confidence * 0.95 : 0,
-    );
+      (avgMargin >= SHATRA_VISION_PROTOTYPES.acceptMarginThreshold && noTentVotes >= 1) ||
+      (maxMargin >= 0.08 && strongUnderTentVotes === 0);
+
+    finalConfidence = isOutdoorDaylight
+      ? Math.max(avgConf, top2AvgConf * 0.96)
+      : Math.min(avgConf, top2AvgConf);
 
     const aggregateBorderline =
-      avgMargin >= SHATRA_VISION_PROTOTYPES.borderlineLowMargin &&
-      avgMargin <= SHATRA_VISION_PROTOTYPES.borderlineHighMargin;
+      (top2AvgMargin >= -0.08 && top2AvgMargin <= 0.05) ||
+      (noTentVotes > 0 && strongUnderTentVotes > 0);
 
     if (
       aggregateBorderline &&
@@ -966,16 +1058,16 @@ async function analyzePreparedEntries(
       if (geminiVerdict) {
         isOutdoorDaylight = geminiVerdict.isNoTent;
         finalConfidence = isOutdoorDaylight
-          ? Math.max(avgConf, 0.88)
-          : Math.min(avgConf, 0.14);
+          ? Math.max(top2AvgConf, 0.9)
+          : Math.min(avgConf, 0.12);
         topReason = geminiVerdict.reasonBg;
       }
     }
 
     if (!topReason) {
       topReason =
-        evaluatedExteriorItems.find((x) => x.shatraScore!.isNoTent === isOutdoorDaylight)
-          ?.shatraScore?.reasonBg || evaluatedExteriorItems[0].shatraScore!.reasonBg;
+        sortedByMarginDesc.find((x) => x.shatraScore!.isNoTent === isOutdoorDaylight)
+          ?.shatraScore?.reasonBg || sortedByMarginDesc[0].shatraScore!.reasonBg;
     }
   } else {
     const primaryExteriors = (

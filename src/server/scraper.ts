@@ -1070,7 +1070,8 @@ export async function scanIsAutoInventory(options?: ScanInventoryOptions): Promi
           });
           let prefetchedDetailHtml: string | undefined;
 
-          // If cover photo #0 is a non-exterior logo/interior shot, inspect up to 2 exterior photos from detail page before deciding!
+          // If cover photo #0 is a non-exterior logo/interior shot, probe across the gallery
+          // (beginning, middle, AND end — e.g. listings that upload interior photos first and exterior last!)
           if (score.isNonExterior) {
             try {
               const detRes = await fetchHtmlWithOptionalProxy(card.slugUrl);
@@ -1088,7 +1089,24 @@ export async function scanIsAutoInventory(options?: ScanInventoryOptions): Promi
                     altUrls.push(`https://isauto.net${p}`);
                   }
                 }
-                for (const altUrl of altUrls.slice(1, 3)) {
+                const nAlt = altUrls.length;
+                const probeOrder = Array.from(
+                  new Set(
+                    [
+                      nAlt - 1,
+                      1,
+                      nAlt - 2,
+                      Math.floor(nAlt / 2),
+                      2,
+                      nAlt - 3,
+                      Math.floor(nAlt * 0.75),
+                      3,
+                    ].filter((idx) => idx >= 1 && idx < nAlt),
+                  ),
+                ).slice(0, 8);
+
+                for (const altIdx of probeOrder) {
+                  const altUrl = altUrls[altIdx];
                   try {
                     const altPhoto = await fetchAndCachePhoto(altUrl, "https://isauto.net/");
                     const altScore = await classifyNoTentCanopyBuffer(altPhoto.buffer, {
