@@ -858,13 +858,14 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
 
           <div className="panel-body" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
             <div className={`video-monitor-box ${aspectRatio === "9:16" ? "vertical" : "horizontal"}`}>
-              {activeJob && activeJob.status === "completed" && activeJob.videoUrl ? (
+              {!rendering && activeJob && activeJob.status === "completed" && activeJob.videoUrl ? (
                 <video
-                  key={activeJob.videoUrl}
+                  key={activeJob.id}
                   src={activeJob.videoUrl}
                   poster={activeJob.coverUrl}
                   controls
                   playsInline
+                  preload="auto"
                   onLoadedMetadata={(e) => {
                     e.currentTarget.muted = false;
                     if (e.currentTarget.volume === 0) e.currentTarget.volume = 1;

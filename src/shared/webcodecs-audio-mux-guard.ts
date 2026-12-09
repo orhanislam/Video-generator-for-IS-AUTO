@@ -28,6 +28,48 @@ export interface SanitizedAudioChunk {
   };
 }
 
+export interface RawEncodedVideoChunkInput {
+  data: Uint8Array;
+  type?: "key" | "delta";
+  timestamp?: number | null;
+  duration?: number | null;
+  meta?: {
+    decoderConfig?: {
+      codec?: string;
+      codedWidth?: number;
+      codedHeight?: number;
+      description?: AllowSharedBufferSource;
+      colorSpace?: {
+        primaries?: string | null;
+        transfer?: string | null;
+        matrix?: string | null;
+        fullRange?: boolean | null;
+      };
+    };
+  };
+}
+
+export interface SanitizedVideoChunk {
+  data: Uint8Array;
+  type: "key" | "delta";
+  timestampUs: number;
+  durationUs: number;
+  meta?: {
+    decoderConfig?: {
+      codec?: string;
+      codedWidth?: number;
+      codedHeight?: number;
+      description?: Uint8Array;
+      colorSpace?: {
+        primaries: "bt709";
+        transfer: "bt709";
+        matrix: "bt709";
+        fullRange: false;
+      };
+    };
+  };
+}
+
 function toUint8ArrayView(src?: AllowSharedBufferSource): Uint8Array | null {
   if (!src) return null;
   if (ArrayBuffer.isView(src)) {
@@ -87,11 +129,57 @@ export function buildAacLcAudioSpecificConfig(sampleRate: number, channels: numb
 }
 
 /**
+ * Extracts a pure 2..5-byte MPEG-4 AudioSpecificConfig from WebCodecs AAC `decoderConfig.description`.
+ * Unwraps full `esds` magic cookies emitted by Apple AudioToolbox (macOS/iOS starting with tag `0x03`)
+ * so `mp4-muxer` never double-wraps an `esds` inside `TAG(5)`.
+ */
+export function extractOrBuildAacAudioSpecificConfig(
+  rawDesc: Uint8Array | null,
+  sampleRate: number,
+  channels: number,
+): Uint8Array {
+  if (!rawDesc || rawDesc.byteLength < 2) {
+    return buildAacLcAudioSpecificConfig(sampleRate, channels);
+  }
+  if (rawDesc.byteLength <= 5 && rawDesc[0] !== 0x03) {
+    return new Uint8Array(rawDesc);
+  }
+
+  for (let i = 0; i <= rawDesc.byteLength - 6; i++) {
+    if (
+      rawDesc[i] === 0x05 &&
+      rawDesc[i + 1] === 0x80 &&
+      rawDesc[i + 2] === 0x80 &&
+      rawDesc[i + 3] === 0x80
+    ) {
+      const len = rawDesc[i + 4];
+      if (len >= 2 && len <= 5 && i + 5 + len <= rawDesc.byteLength) {
+        return new Uint8Array(rawDesc.slice(i + 5, i + 5 + len));
+      }
+    }
+  }
+
+  for (let i = 0; i <= rawDesc.byteLength - 4; i++) {
+    if (rawDesc[i] === 0x05) {
+      const len = rawDesc[i + 1];
+      if (len >= 2 && len <= 5 && i + 2 + len <= rawDesc.byteLength) {
+        const aot = (rawDesc[i + 2] >> 3) & 0x1f;
+        if (aot >= 1 && aot <= 5) {
+          return new Uint8Array(rawDesc.slice(i + 2, i + 2 + len));
+        }
+      }
+    }
+  }
+
+  return buildAacLcAudioSpecificConfig(sampleRate, channels);
+}
+
+/**
  * Normalizes WebCodecs AudioEncoder outputs against cross-platform hardware encoder quirks:
  * - Negative / non-zero priming timestamps on chunk #0 (AudioToolbox / MediaFoundation)
  * - Nullable or NaN `duration` (`chunk.duration === null`)
  * - ADTS headers inside MP4 AAC payloads
- * - Missing or `undefined` `decoderConfig.description` that would wipe out MP4 `esds` or crash WebM `CodecPrivate`
+ * - Apple 39-byte `esds` magic cookies & missing/undefined `decoderConfig.description`
  */
 export function createAudioChunkSanitizer(opts: {
   container: "mp4" | "webm";
@@ -152,31 +240,263 @@ export function createAudioChunkSanitizer(opts: {
       const codecName = opts.container === "mp4" ? "mp4a.40.2" : "opus";
       let meta: SanitizedAudioChunk["meta"] = undefined;
 
-      if (rawDesc && rawDesc.byteLength >= 2) {
-        meta = {
-          decoderConfig: {
-            codec: codecName,
-            sampleRate: opts.sampleRate,
-            numberOfChannels: opts.channels,
-            description: new Uint8Array(rawDesc),
-          },
-        };
-        emittedCodecPrivate = true;
-      } else if (!emittedCodecPrivate) {
-        const fallbackDesc =
-          opts.container === "mp4"
-            ? buildAacLcAudioSpecificConfig(opts.sampleRate, opts.channels)
-            : buildOpusHeadCodecPrivate(opts.channels, opts.sampleRate);
-        meta = {
-          decoderConfig: {
-            codec: codecName,
-            sampleRate: opts.sampleRate,
-            numberOfChannels: opts.channels,
-            description: fallbackDesc,
-          },
-        };
-        emittedCodecPrivate = true;
+      if (opts.container === "mp4") {
+        if ((rawDesc && rawDesc.byteLength >= 2) || !emittedCodecPrivate) {
+          const cleanAsc = extractOrBuildAacAudioSpecificConfig(
+            rawDesc,
+            opts.sampleRate,
+            opts.channels,
+          );
+          meta = {
+            decoderConfig: {
+              codec: codecName,
+              sampleRate: opts.sampleRate,
+              numberOfChannels: opts.channels,
+              description: cleanAsc,
+            },
+          };
+          emittedCodecPrivate = true;
+        }
+      } else {
+        if (rawDesc && rawDesc.byteLength >= 2) {
+          meta = {
+            decoderConfig: {
+              codec: codecName,
+              sampleRate: opts.sampleRate,
+              numberOfChannels: opts.channels,
+              description: new Uint8Array(rawDesc),
+            },
+          };
+          emittedCodecPrivate = true;
+        } else if (!emittedCodecPrivate) {
+          meta = {
+            decoderConfig: {
+              codec: codecName,
+              sampleRate: opts.sampleRate,
+              numberOfChannels: opts.channels,
+              description: buildOpusHeadCodecPrivate(opts.channels, opts.sampleRate),
+            },
+          };
+          emittedCodecPrivate = true;
+        }
       }
+
+      return {
+        data,
+        type: chunkType,
+        timestampUs,
+        durationUs,
+        meta,
+      };
+    },
+  };
+}
+
+function isValidLengthPrefixedAvc(buf: Uint8Array): boolean {
+  if (buf.byteLength < 5) return false;
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  let off = 0;
+  let count = 0;
+  while (off + 4 <= buf.byteLength) {
+    const len = view.getUint32(off, false);
+    if (len === 0 || off + 4 + len > buf.byteLength) return false;
+    off += 4 + len;
+    count++;
+  }
+  return off === buf.byteLength && count > 0;
+}
+
+function splitAnnexBNalus(buf: Uint8Array): Uint8Array[] {
+  const startPositions: Array<{ offset: number; prefixLen: number }> = [];
+  for (let i = 0; i <= buf.byteLength - 3; i++) {
+    if (buf[i] === 0x00 && buf[i + 1] === 0x00) {
+      if (i + 3 < buf.byteLength && buf[i + 2] === 0x00 && buf[i + 3] === 0x01) {
+        startPositions.push({ offset: i, prefixLen: 4 });
+        i += 3;
+      } else if (buf[i + 2] === 0x01) {
+        startPositions.push({ offset: i, prefixLen: 3 });
+        i += 2;
+      }
+    }
+  }
+  if (startPositions.length === 0) return [];
+  const nalus: Uint8Array[] = [];
+  for (let k = 0; k < startPositions.length; k++) {
+    const nalStart = startPositions[k].offset + startPositions[k].prefixLen;
+    const nalEnd = k + 1 < startPositions.length ? startPositions[k + 1].offset : buf.byteLength;
+    if (nalEnd > nalStart) {
+      nalus.push(buf.subarray(nalStart, nalEnd));
+    }
+  }
+  return nalus;
+}
+
+function buildAvcDecoderConfigRecord(sps: Uint8Array, pps: Uint8Array): Uint8Array {
+  const out = new Uint8Array(11 + sps.byteLength + pps.byteLength);
+  out[0] = 1; // configurationVersion
+  out[1] = sps[1]; // AVCProfileIndication
+  out[2] = sps[2]; // profile_compatibility
+  out[3] = sps[3]; // AVCLevelIndication
+  out[4] = 0xff; // lengthSizeMinusOne = 3 (4-byte lengths)
+  out[5] = 0xe1; // numOfSequenceParameterSets = 1
+  out[6] = (sps.byteLength >> 8) & 0xff;
+  out[7] = sps.byteLength & 0xff;
+  out.set(sps, 8);
+  const ppsOff = 8 + sps.byteLength;
+  out[ppsOff] = 1; // numOfPictureParameterSets = 1
+  out[ppsOff + 1] = (pps.byteLength >> 8) & 0xff;
+  out[ppsOff + 2] = pps.byteLength & 0xff;
+  out.set(pps, ppsOff + 3);
+  return out;
+}
+
+function encodeNalusToAvcc(nalus: Uint8Array[]): Uint8Array {
+  let total = 0;
+  for (const n of nalus) total += 4 + n.byteLength;
+  const out = new Uint8Array(total);
+  const view = new DataView(out.buffer);
+  let off = 0;
+  for (const n of nalus) {
+    view.setUint32(off, n.byteLength, false);
+    out.set(n, off + 4);
+    off += 4 + n.byteLength;
+  }
+  return out;
+}
+
+/**
+ * Normalizes WebCodecs VideoEncoder outputs against cross-platform hardware quirks:
+ * - Non-zero / negative initial timestamps & nullable duration
+ * - Annex-B H.264 start codes emitted by hardware drivers ignoring `avc: { format: "avc" }`
+ * - Missing `avcC` description (synthesized automatically from Annex-B SPS + PPS NALUs)
+ * - Invalid `rgb`/`gbr` or `null` canvas `colorSpace` fields (rewritten to `bt709` for `yuv420p`)
+ */
+export function createVideoChunkSanitizer(opts: {
+  container: "mp4" | "webm";
+  width: number;
+  height: number;
+  fps: number;
+  codec: string;
+}) {
+  let chunkIndex = 0;
+  let firstRawPtsUs: number | null = null;
+  let lastEmittedPtsUs = -1;
+  let nextFallbackPtsUs = 0;
+  let emittedDecoderConfig = false;
+  let cachedSps: Uint8Array | null = null;
+  let cachedPps: Uint8Array | null = null;
+  let cachedAvcC: Uint8Array | null = null;
+
+  const fallbackDurUs = Math.max(1, Math.round(1_000_000 / Math.max(1, opts.fps)));
+  const cleanBt709 = {
+    primaries: "bt709" as const,
+    transfer: "bt709" as const,
+    matrix: "bt709" as const,
+    fullRange: false as const,
+  };
+
+  return {
+    sanitize(input: RawEncodedVideoChunkInput): SanitizedVideoChunk {
+      const durationUs =
+        typeof input.duration === "number" && Number.isFinite(input.duration) && input.duration > 0
+          ? Math.round(input.duration)
+          : fallbackDurUs;
+
+      const rawTs =
+        typeof input.timestamp === "number" && Number.isFinite(input.timestamp)
+          ? input.timestamp
+          : null;
+
+      if (firstRawPtsUs === null) {
+        firstRawPtsUs = rawTs ?? 0;
+      }
+
+      let timestampUs: number;
+      if (chunkIndex === 0) {
+        timestampUs = 0;
+      } else if (rawTs !== null) {
+        timestampUs = Math.max(0, Math.round(rawTs - firstRawPtsUs));
+      } else {
+        timestampUs = nextFallbackPtsUs;
+      }
+
+      if (lastEmittedPtsUs >= 0 && timestampUs < lastEmittedPtsUs) {
+        timestampUs = lastEmittedPtsUs;
+      }
+
+      const chunkType: "key" | "delta" =
+        chunkIndex === 0 ? "key" : input.type === "key" ? "key" : "delta";
+
+      let data = input.data;
+      let meta: SanitizedVideoChunk["meta"] = undefined;
+
+      if (opts.container === "mp4") {
+        if (!isValidLengthPrefixedAvc(input.data)) {
+          const nalus = splitAnnexBNalus(input.data);
+          if (nalus.length > 0) {
+            const sliceNalus: Uint8Array[] = [];
+            for (const n of nalus) {
+              const nType = n[0] & 0x1f;
+              if (nType === 7) cachedSps = new Uint8Array(n);
+              else if (nType === 8) cachedPps = new Uint8Array(n);
+              else sliceNalus.push(n);
+            }
+            const kept = sliceNalus.length > 0 ? sliceNalus : nalus;
+            data = encodeNalusToAvcc(kept);
+          }
+        }
+
+        if (data.byteLength === 0) {
+          throw new Error("Encoded MP4 video chunk is empty.");
+        }
+
+        const rawDesc = toUint8ArrayView(input.meta?.decoderConfig?.description);
+        if (rawDesc && rawDesc.byteLength >= 7 && rawDesc[0] === 1) {
+          cachedAvcC = new Uint8Array(rawDesc);
+        } else if (!cachedAvcC && cachedSps && cachedPps && cachedSps.byteLength >= 4) {
+          cachedAvcC = buildAvcDecoderConfigRecord(cachedSps, cachedPps);
+        }
+
+        if (chunkIndex === 1 && !emittedDecoderConfig && !cachedAvcC) {
+          throw new Error("Missing H.264 avcC decoderConfig after first video chunk.");
+        }
+
+        if ((!emittedDecoderConfig || Boolean(input.meta?.decoderConfig)) && cachedAvcC) {
+          meta = {
+            decoderConfig: {
+              codec: input.meta?.decoderConfig?.codec || opts.codec,
+              codedWidth: input.meta?.decoderConfig?.codedWidth ?? opts.width,
+              codedHeight: input.meta?.decoderConfig?.codedHeight ?? opts.height,
+              description: new Uint8Array(cachedAvcC),
+              colorSpace: cleanBt709,
+            },
+          };
+          emittedDecoderConfig = true;
+        }
+      } else {
+        if (data.byteLength === 0) {
+          throw new Error("Encoded WebM video chunk is empty.");
+        }
+        if (input.meta?.decoderConfig) {
+          const rawDesc = toUint8ArrayView(input.meta.decoderConfig.description);
+          meta = {
+            decoderConfig: {
+              codec: input.meta.decoderConfig.codec || opts.codec,
+              codedWidth: input.meta.decoderConfig.codedWidth ?? opts.width,
+              codedHeight: input.meta.decoderConfig.codedHeight ?? opts.height,
+              ...(rawDesc && rawDesc.byteLength > 0
+                ? { description: new Uint8Array(rawDesc) }
+                : {}),
+              colorSpace: cleanBt709,
+            },
+          };
+          emittedDecoderConfig = true;
+        }
+      }
+
+      lastEmittedPtsUs = timestampUs;
+      nextFallbackPtsUs = timestampUs + durationUs;
+      chunkIndex++;
 
       return {
         data,
@@ -207,8 +527,8 @@ function findAsciiSequence(buf: Uint8Array, ascii: string, fromIdx = 0): number 
 }
 
 /**
- * Verifies that a muxed MP4 contains an `mp4a` audio track with a populated `esds`
- * AudioSpecificConfig descriptor (rejects silent 0-byte `esds` boxes).
+ * Verifies that a muxed MP4 contains an `mp4a` audio track with a pure 2..5-byte `esds`
+ * AudioSpecificConfig descriptor (rejects silent 0-byte or double-wrapped >5-byte `esds` boxes).
  */
 export function hasMp4NonEmptyEsdsAudioConfig(mp4Bytes: Uint8Array): boolean {
   const mp4aIdx = findAsciiSequence(mp4Bytes, "mp4a");
@@ -223,7 +543,7 @@ export function hasMp4NonEmptyEsdsAudioConfig(mp4Bytes: Uint8Array): boolean {
     return false;
   }
 
-  // If mp4-muxer extended descriptor tags are used (`0x05 0x80 0x80 0x80 <len>`), confirm len >= 2
+  // If mp4-muxer extended descriptor tags are used (`0x05 0x80 0x80 0x80 <len>`), confirm 2 <= len <= 5
   const boxSlice = mp4Bytes.subarray(boxStart, boxStart + boxSize);
   for (let i = 0; i <= boxSlice.byteLength - 5; i++) {
     if (
@@ -232,9 +552,38 @@ export function hasMp4NonEmptyEsdsAudioConfig(mp4Bytes: Uint8Array): boolean {
       boxSlice[i + 2] === 0x80 &&
       boxSlice[i + 3] === 0x80
     ) {
-      return boxSlice[i + 4] >= 2;
+      const descLen = boxSlice[i + 4];
+      return descLen >= 2 && descLen <= 5;
     }
   }
 
+  return true;
+}
+
+/**
+ * Verifies both MP4 H.264 (`avc1` + `avcC` v1) and AAC (`mp4a` + valid `esds`) headers.
+ */
+export function hasMp4ValidVideoAndAudioConfigs(
+  mp4Bytes: Uint8Array,
+  opts: { hasVideo: boolean; hasAudio: boolean },
+): boolean {
+  if (opts.hasVideo) {
+    const avc1Idx = findAsciiSequence(mp4Bytes, "avc1");
+    if (avc1Idx < 0) return false;
+    const avcCIdx = findAsciiSequence(mp4Bytes, "avcC", avc1Idx);
+    if (avcCIdx < 4 || avcCIdx + 5 > mp4Bytes.byteLength) return false;
+    const boxStart = avcCIdx - 4;
+    const view = new DataView(mp4Bytes.buffer, mp4Bytes.byteOffset, mp4Bytes.byteLength);
+    const boxSize = view.getUint32(boxStart, false);
+    if (boxSize < 15 || boxStart + boxSize > mp4Bytes.byteLength) {
+      return false;
+    }
+    if (mp4Bytes[avcCIdx + 4] !== 1) {
+      return false;
+    }
+  }
+  if (opts.hasAudio && !hasMp4NonEmptyEsdsAudioConfig(mp4Bytes)) {
+    return false;
+  }
   return true;
 }

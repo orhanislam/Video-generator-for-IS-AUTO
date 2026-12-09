@@ -29,7 +29,9 @@ import {
 } from "webm-muxer";
 import {
   createAudioChunkSanitizer,
+  createVideoChunkSanitizer,
   hasMp4NonEmptyEsdsAudioConfig,
+  hasMp4ValidVideoAndAudioConfigs,
 } from "../../shared/webcodecs-audio-mux-guard.js";
 
 function median(vals: number[]): number {
@@ -456,13 +458,35 @@ async function main() {
   }
 
   console.log(
-    "5️⃣  Testing WebCodecs hardware AAC/Opus audio mux guard (ADTS strip, negative PTS, undefined description)...",
+    "5️⃣  Testing combined WebCodecs H.264 Annex-B + Apple Magic Cookie AAC MP4 mux guard...",
   );
   const muxTmp = fs.mkdtempSync(path.join(os.tmpdir(), "isauto_mux_guard_"));
   try {
+    const h264Path = path.join(muxTmp, "clip.h264");
     const adtsPath = path.join(muxTmp, "tone.aac");
-    const muxedMp4Path = path.join(muxTmp, "muxed.mp4");
+    const muxedMp4Path = path.join(muxTmp, "muxed_av.mp4");
     const muxedWebmPath = path.join(muxTmp, "muxed.webm");
+
+    execFileSync("ffmpeg", [
+      "-y",
+      "-v",
+      "error",
+      "-f",
+      "lavfi",
+      "-i",
+      "testsrc=duration=1.5:size=320x240:rate=30",
+      "-c:v",
+      "libx264",
+      "-profile:v",
+      "baseline",
+      "-x264-params",
+      "aud=1:bframes=0:keyint=30",
+      "-pix_fmt",
+      "yuv420p",
+      "-f",
+      "h264",
+      h264Path,
+    ]);
 
     execFileSync("ffmpeg", [
       "-y",
@@ -485,6 +509,28 @@ async function main() {
       adtsPath,
     ]);
 
+    // Split Annex-B H.264 stream at every AUD NALU (`00 00 00 01 09`) into frame access units
+    const h264Bytes = fs.readFileSync(h264Path);
+    const audOffsets: number[] = [];
+    for (let i = 0; i <= h264Bytes.byteLength - 5; i++) {
+      if (
+        h264Bytes[i] === 0x00 &&
+        h264Bytes[i + 1] === 0x00 &&
+        h264Bytes[i + 2] === 0x00 &&
+        h264Bytes[i + 3] === 0x01 &&
+        (h264Bytes[i + 4] & 0x1f) === 9
+      ) {
+        audOffsets.push(i);
+      }
+    }
+    const videoAccessUnits: Uint8Array[] = [];
+    for (let k = 0; k < audOffsets.length; k++) {
+      const start = audOffsets[k];
+      const end = k + 1 < audOffsets.length ? audOffsets[k + 1] : h264Bytes.byteLength;
+      videoAccessUnits.push(new Uint8Array(h264Bytes.subarray(start, end)));
+    }
+    assert.equal(videoAccessUnits.length, 45, "Expected 45 H.264 access units for 1.5s @ 30fps");
+
     const adtsBytes = fs.readFileSync(adtsPath);
     const adtsFrames: Uint8Array[] = [];
     let pos = 0;
@@ -501,18 +547,75 @@ async function main() {
     }
     assert.ok(adtsFrames.length >= 40, `Expected >= 40 ADTS frames, got ${adtsFrames.length}`);
 
+    // Apple AudioToolbox 39-byte esds Magic Cookie (for 48kHz stereo AAC-LC ASC = 0x11 0x90)
+    const appleMagicCookie = new Uint8Array([
+      0x03, 0x80, 0x80, 0x80, 0x22, 0x00, 0x00, 0x00,
+      0x04, 0x80, 0x80, 0x80, 0x14, 0x40, 0x15, 0x00,
+      0x00, 0x00, 0x00, 0x01, 0xf4, 0x00, 0x00, 0x01,
+      0xf4, 0x00, 0x05, 0x80, 0x80, 0x80, 0x02, 0x11,
+      0x90, 0x06, 0x80, 0x80, 0x80, 0x01, 0x02,
+    ]);
+
     const mp4Target = new Mp4ArrayBufferTarget();
     const mp4Muxer = new Mp4Muxer({
       target: mp4Target,
+      video: { codec: "avc", width: 320, height: 240, frameRate: 30 },
       audio: { codec: "aac", numberOfChannels: 2, sampleRate: 48000 },
       fastStart: "in-memory",
       firstTimestampBehavior: "offset",
+    });
+    const videoSanitizer = createVideoChunkSanitizer({
+      container: "mp4",
+      width: 320,
+      height: 240,
+      fps: 30,
+      codec: "avc1.42e029",
     });
     const mp4Sanitizer = createAudioChunkSanitizer({
       container: "mp4",
       sampleRate: 48000,
       channels: 2,
     });
+
+    const vDurUs = Math.round(1_000_000 / 30);
+    for (let f = 0; f < videoAccessUnits.length; f++) {
+      const vSan = videoSanitizer.sanitize({
+        data: videoAccessUnits[f],
+        type: f === 0 || f === 30 ? "key" : "delta",
+        timestamp: 500_000 + f * vDurUs,
+        duration: null,
+        meta:
+          f === 0
+            ? {
+                decoderConfig: {
+                  codec: "avc1.42e029",
+                  description: undefined,
+                  colorSpace: {
+                    primaries: "bt709",
+                    transfer: "iec61966-2-1",
+                    matrix: "rgb",
+                    fullRange: true,
+                  },
+                },
+              }
+            : undefined,
+      });
+      if (f === 0) {
+        assert.equal(vSan.timestampUs, 0);
+        assert.equal(vSan.meta?.decoderConfig?.colorSpace?.matrix, "bt709");
+        assert.ok(
+          vSan.meta?.decoderConfig?.description && vSan.meta.decoderConfig.description.byteLength >= 15,
+          "Must synthesize avcC from Annex-B SPS+PPS",
+        );
+      }
+      mp4Muxer.addVideoChunkRaw(
+        vSan.data,
+        vSan.type,
+        vSan.timestampUs,
+        vSan.durationUs,
+        vSan.meta as any,
+      );
+    }
 
     const frameDurUs = Math.round((1024 / 48000) * 1_000_000);
     for (let i = 0; i < adtsFrames.length; i++) {
@@ -528,14 +631,18 @@ async function main() {
                   codec: "mp4a.40.2",
                   sampleRate: 48000,
                   numberOfChannels: 2,
-                  description: undefined,
+                  description: appleMagicCookie,
                 },
               }
             : undefined,
       });
       if (i === 0) {
         assert.equal(sanitized.timestampUs, 0);
-        assert.equal(sanitized.meta?.decoderConfig.description.byteLength, 2);
+        assert.deepEqual(
+          Array.from(sanitized.meta!.decoderConfig.description),
+          [0x11, 0x90],
+          "Must unwrap Apple 39-byte magic cookie down to pure 2-byte ASC",
+        );
       }
       mp4Muxer.addAudioChunkRaw(
         sanitized.data,
@@ -550,9 +657,22 @@ async function main() {
     assert.equal(
       hasMp4NonEmptyEsdsAudioConfig(mp4Buf),
       true,
-      "Muxed MP4 must have valid non-empty esds AudioSpecificConfig",
+      "Muxed MP4 must have valid 2-byte esds AudioSpecificConfig",
+    );
+    assert.equal(
+      hasMp4ValidVideoAndAudioConfigs(mp4Buf, { hasVideo: true, hasAudio: true }),
+      true,
+      "Muxed MP4 must have valid avcC and esds headers",
     );
     fs.writeFileSync(muxedMp4Path, mp4Buf);
+
+    // Full container decode with zero FFmpeg errors
+    const decodeErrOut = execFileSync(
+      "ffmpeg",
+      ["-v", "error", "-i", muxedMp4Path, "-f", "null", "-"],
+      { encoding: "utf-8" },
+    );
+    assert.equal(decodeErrOut.trim(), "", `Unexpected FFmpeg decode error: ${decodeErrOut}`);
 
     const mp4Probe = JSON.parse(
       execFileSync(
@@ -563,7 +683,7 @@ async function main() {
           "-show_entries",
           "format=duration",
           "-show_entries",
-          "stream=codec_type,codec_name,channels,duration",
+          "stream=codec_type,codec_name,color_space,channels,duration",
           "-of",
           "json",
           muxedMp4Path,
@@ -572,14 +692,23 @@ async function main() {
       ),
     ) as {
       format: { duration: string };
-      streams: Array<{ codec_type: string; codec_name: string; channels: number; duration: string }>;
+      streams: Array<{
+        codec_type: string;
+        codec_name: string;
+        color_space?: string;
+        channels?: number;
+        duration: string;
+      }>;
     };
+    const mp4VideoStream = mp4Probe.streams.find((s) => s.codec_type === "video");
     const mp4AudioStream = mp4Probe.streams.find((s) => s.codec_type === "audio");
-    assert.ok(mp4AudioStream, "Muxed MP4 must contain an audio stream");
+    assert.ok(mp4VideoStream && mp4AudioStream, "Muxed MP4 must contain both video and audio streams");
+    assert.equal(mp4VideoStream.codec_name, "h264");
+    assert.equal(mp4VideoStream.color_space, "bt709");
     assert.equal(mp4AudioStream.codec_name, "aac");
     assert.equal(mp4AudioStream.channels, 2);
     const mp4Dur = Number(mp4Probe.format.duration);
-    assert.ok(mp4Dur >= 1.3 && mp4Dur <= 1.7, `Expected ~1.5s AAC duration, got ${mp4Dur}`);
+    assert.ok(mp4Dur >= 1.3 && mp4Dur <= 1.7, `Expected ~1.5s combined MP4 duration, got ${mp4Dur}`);
 
     const decodedToneBuf = execFileSync(
       "ffmpeg",
@@ -647,7 +776,7 @@ async function main() {
     const webmAudio = webmProbe.streams.find((s) => s.codec_type === "audio");
     assert.equal(webmAudio?.codec_name, "opus");
     console.log(
-      `   ✔ WebCodecs audio mux guard verified (AAC ADTS+negPTS->MP4 peak=${tonePeak.toFixed(3)}, dur=${mp4Dur.toFixed(2)}s; OpusHead->WebM valid).`,
+      `   ✔ Combined WebCodecs MP4/WebM guard verified (H.264 Annex-B+bt709 + Apple Cookie AAC->MP4 peak=${tonePeak.toFixed(3)}, dur=${mp4Dur.toFixed(2)}s, 0 decode errs).`,
     );
   } finally {
     fs.rmSync(muxTmp, { recursive: true, force: true });

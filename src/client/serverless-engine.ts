@@ -197,7 +197,16 @@ export const serverlessStudioApi = {
     const autopilot = readLs<AutopilotConfig>(LS_AUTOPILOT, seed.autopilot);
     const ledger = readLs<PublishedCarRecord[]>(LS_LEDGER, seed.ledger || []);
     const rawInv = readLs<ClientCarListing[]>(LS_INVENTORY, seed.inventory);
-    const jobs = readLs<RenderedVideoJob[]>(LS_JOBS, seed.jobs);
+    const rawJobs = readLs<RenderedVideoJob[]>(LS_JOBS, seed.jobs);
+    const jobs = rawJobs.map((j) =>
+      j.videoUrl?.startsWith("blob:") && !inMemoryBlobs.has(j.id)
+        ? {
+            ...j,
+            videoUrl: undefined,
+            coverUrl: j.coverUrl?.startsWith("blob:") ? undefined : j.coverUrl,
+          }
+        : j,
+    );
 
     return {
       ok: true,

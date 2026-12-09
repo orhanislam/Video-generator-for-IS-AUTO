@@ -94,6 +94,7 @@ export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
                         poster={job.coverUrl}
                         controls
                         playsInline
+                        preload="metadata"
                         onLoadedMetadata={(e) => {
                           e.currentTarget.muted = false;
                           if (e.currentTarget.volume === 0) e.currentTarget.volume = 1;
