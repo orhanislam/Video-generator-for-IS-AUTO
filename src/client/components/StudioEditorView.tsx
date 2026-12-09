@@ -865,6 +865,10 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                   poster={activeJob.coverUrl}
                   controls
                   playsInline
+                  onLoadedMetadata={(e) => {
+                    e.currentTarget.muted = false;
+                    if (e.currentTarget.volume === 0) e.currentTarget.volume = 1;
+                  }}
                 />
               ) : (
                 <div style={{ padding: 24, textAlign: "center", color: "var(--text-muted)" }}>

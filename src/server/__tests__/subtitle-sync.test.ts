@@ -19,6 +19,18 @@ import { buildDeterministicBulgarianScript } from "../../shared/script-sync.js";
 import type { CarListing, ScriptSegment } from "../../shared/types.js";
 import { DEFAULT_SETTINGS, readJobs } from "../storage.js";
 import { renderCarCommercialVideo } from "../video-renderer.js";
+import {
+  Muxer as Mp4Muxer,
+  ArrayBufferTarget as Mp4ArrayBufferTarget,
+} from "mp4-muxer";
+import {
+  Muxer as WebmMuxer,
+  ArrayBufferTarget as WebmArrayBufferTarget,
+} from "webm-muxer";
+import {
+  createAudioChunkSanitizer,
+  hasMp4NonEmptyEsdsAudioConfig,
+} from "../../shared/webcodecs-audio-mux-guard.js";
 
 function median(vals: number[]): number {
   const s = [...vals].sort((a, b) => a - b);
@@ -441,6 +453,204 @@ async function main() {
     } else {
       await readJobs().catch(() => {});
     }
+  }
+
+  console.log(
+    "5️⃣  Testing WebCodecs hardware AAC/Opus audio mux guard (ADTS strip, negative PTS, undefined description)...",
+  );
+  const muxTmp = fs.mkdtempSync(path.join(os.tmpdir(), "isauto_mux_guard_"));
+  try {
+    const adtsPath = path.join(muxTmp, "tone.aac");
+    const muxedMp4Path = path.join(muxTmp, "muxed.mp4");
+    const muxedWebmPath = path.join(muxTmp, "muxed.webm");
+
+    execFileSync("ffmpeg", [
+      "-y",
+      "-v",
+      "error",
+      "-f",
+      "lavfi",
+      "-i",
+      "sine=frequency=440:sample_rate=48000:duration=1.5",
+      "-ac",
+      "2",
+      "-ar",
+      "48000",
+      "-c:a",
+      "aac",
+      "-b:a",
+      "128k",
+      "-f",
+      "adts",
+      adtsPath,
+    ]);
+
+    const adtsBytes = fs.readFileSync(adtsPath);
+    const adtsFrames: Uint8Array[] = [];
+    let pos = 0;
+    while (pos + 7 <= adtsBytes.byteLength) {
+      assert.equal(adtsBytes[pos], 0xff, "Expected ADTS syncword 0xff");
+      assert.equal(adtsBytes[pos + 1] & 0xf0, 0xf0, "Expected ADTS syncword 0xf0 nibble");
+      const frameLen =
+        ((adtsBytes[pos + 3] & 0x03) << 11) |
+        (adtsBytes[pos + 4] << 3) |
+        ((adtsBytes[pos + 5] & 0xe0) >> 5);
+      assert.ok(frameLen > 7 && pos + frameLen <= adtsBytes.byteLength, "Valid ADTS frame length");
+      adtsFrames.push(new Uint8Array(adtsBytes.subarray(pos, pos + frameLen)));
+      pos += frameLen;
+    }
+    assert.ok(adtsFrames.length >= 40, `Expected >= 40 ADTS frames, got ${adtsFrames.length}`);
+
+    const mp4Target = new Mp4ArrayBufferTarget();
+    const mp4Muxer = new Mp4Muxer({
+      target: mp4Target,
+      audio: { codec: "aac", numberOfChannels: 2, sampleRate: 48000 },
+      fastStart: "in-memory",
+      firstTimestampBehavior: "offset",
+    });
+    const mp4Sanitizer = createAudioChunkSanitizer({
+      container: "mp4",
+      sampleRate: 48000,
+      channels: 2,
+    });
+
+    const frameDurUs = Math.round((1024 / 48000) * 1_000_000);
+    for (let i = 0; i < adtsFrames.length; i++) {
+      const sanitized = mp4Sanitizer.sanitize({
+        data: adtsFrames[i],
+        type: "key",
+        timestamp: -46439 + i * frameDurUs,
+        duration: null,
+        meta:
+          i === 0
+            ? {
+                decoderConfig: {
+                  codec: "mp4a.40.2",
+                  sampleRate: 48000,
+                  numberOfChannels: 2,
+                  description: undefined,
+                },
+              }
+            : undefined,
+      });
+      if (i === 0) {
+        assert.equal(sanitized.timestampUs, 0);
+        assert.equal(sanitized.meta?.decoderConfig.description.byteLength, 2);
+      }
+      mp4Muxer.addAudioChunkRaw(
+        sanitized.data,
+        sanitized.type,
+        sanitized.timestampUs,
+        sanitized.durationUs,
+        sanitized.meta,
+      );
+    }
+    mp4Muxer.finalize();
+    const mp4Buf = new Uint8Array(mp4Target.buffer);
+    assert.equal(
+      hasMp4NonEmptyEsdsAudioConfig(mp4Buf),
+      true,
+      "Muxed MP4 must have valid non-empty esds AudioSpecificConfig",
+    );
+    fs.writeFileSync(muxedMp4Path, mp4Buf);
+
+    const mp4Probe = JSON.parse(
+      execFileSync(
+        "ffprobe",
+        [
+          "-v",
+          "error",
+          "-show_entries",
+          "format=duration",
+          "-show_entries",
+          "stream=codec_type,codec_name,channels,duration",
+          "-of",
+          "json",
+          muxedMp4Path,
+        ],
+        { encoding: "utf-8" },
+      ),
+    ) as {
+      format: { duration: string };
+      streams: Array<{ codec_type: string; codec_name: string; channels: number; duration: string }>;
+    };
+    const mp4AudioStream = mp4Probe.streams.find((s) => s.codec_type === "audio");
+    assert.ok(mp4AudioStream, "Muxed MP4 must contain an audio stream");
+    assert.equal(mp4AudioStream.codec_name, "aac");
+    assert.equal(mp4AudioStream.channels, 2);
+    const mp4Dur = Number(mp4Probe.format.duration);
+    assert.ok(mp4Dur >= 1.3 && mp4Dur <= 1.7, `Expected ~1.5s AAC duration, got ${mp4Dur}`);
+
+    const decodedToneBuf = execFileSync(
+      "ffmpeg",
+      ["-v", "error", "-i", muxedMp4Path, "-f", "f32le", "-ac", "1", "-ar", "16000", "pipe:1"],
+      { maxBuffer: 8 * 1024 * 1024 },
+    );
+    const decodedTone = new Float32Array(
+      decodedToneBuf.buffer.slice(
+        decodedToneBuf.byteOffset,
+        decodedToneBuf.byteOffset + decodedToneBuf.byteLength,
+      ),
+    );
+    let tonePeak = 0;
+    for (let i = 0; i < decodedTone.length; i++) {
+      const a = Math.abs(decodedTone[i]);
+      if (a > tonePeak) tonePeak = a;
+    }
+    assert.ok(tonePeak > 0.1, `Expected audible decoded AAC waveform peak > 0.1, got ${tonePeak}`);
+
+    const webmTarget = new WebmArrayBufferTarget();
+    const webmMuxer = new WebmMuxer({
+      target: webmTarget,
+      audio: { codec: "A_OPUS", numberOfChannels: 1, sampleRate: 48000 },
+      firstTimestampBehavior: "offset",
+    });
+    const webmSanitizer = createAudioChunkSanitizer({
+      container: "webm",
+      sampleRate: 48000,
+      channels: 1,
+    });
+    const opusPacket = new Uint8Array([0xf8, 0xff, 0xfe]);
+    for (let i = 0; i < 25; i++) {
+      const s = webmSanitizer.sanitize({
+        data: opusPacket,
+        type: "key",
+        timestamp: 20_000 + i * 20_000,
+        duration: null,
+        meta:
+          i === 0
+            ? {
+                decoderConfig: {
+                  codec: "opus",
+                  sampleRate: 48000,
+                  numberOfChannels: 1,
+                  description: undefined,
+                },
+              }
+            : undefined,
+      });
+      if (i === 0) {
+        assert.equal(s.timestampUs, 0);
+        assert.equal(s.meta?.decoderConfig.description.byteLength, 19);
+      }
+      webmMuxer.addAudioChunkRaw(s.data, s.type, s.timestampUs, s.meta);
+    }
+    webmMuxer.finalize();
+    fs.writeFileSync(muxedWebmPath, new Uint8Array(webmTarget.buffer));
+    const webmProbe = JSON.parse(
+      execFileSync(
+        "ffprobe",
+        ["-v", "error", "-show_entries", "stream=codec_type,codec_name", "-of", "json", muxedWebmPath],
+        { encoding: "utf-8" },
+      ),
+    ) as { streams: Array<{ codec_type: string; codec_name: string }> };
+    const webmAudio = webmProbe.streams.find((s) => s.codec_type === "audio");
+    assert.equal(webmAudio?.codec_name, "opus");
+    console.log(
+      `   ✔ WebCodecs audio mux guard verified (AAC ADTS+negPTS->MP4 peak=${tonePeak.toFixed(3)}, dur=${mp4Dur.toFixed(2)}s; OpusHead->WebM valid).`,
+    );
+  } finally {
+    fs.rmSync(muxTmp, { recursive: true, force: true });
   }
 
   console.log("\n✅ ALL REAL-TIME SUBTITLE SYNC TESTS PASSED!");

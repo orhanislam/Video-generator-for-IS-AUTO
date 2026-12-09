@@ -94,6 +94,10 @@ export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
                         poster={job.coverUrl}
                         controls
                         playsInline
+                        onLoadedMetadata={(e) => {
+                          e.currentTarget.muted = false;
+                          if (e.currentTarget.volume === 0) e.currentTarget.volume = 1;
+                        }}
                         style={{ width: "100%", height: "100%", objectFit: "contain" }}
                       />
                     ) : (
@@ -118,10 +122,11 @@ export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
                       {job.videoUrl && (
                         <a
                           href={job.videoUrl}
-                          download={`${job.id}.mp4`}
+                          download={`${job.id}.${job.videoMimeType?.includes("webm") ? "webm" : "mp4"}`}
                           className="btn btn-secondary btn-sm"
                         >
-                          <Download size={13} /> MP4
+                          <Download size={13} />{" "}
+                          {job.videoMimeType?.includes("webm") ? "WEBM" : "MP4"}
                         </a>
                       )}
                       {job.coverUrl && (

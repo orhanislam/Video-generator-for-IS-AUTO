@@ -410,6 +410,10 @@ async function fetchSingleGeminiTtsChunkWav(params: {
 
         if (audioParts.length === 0) {
           lastErrorDetail = `${model} не върна аудио поток.`;
+          if (attempt < 2) {
+            await new Promise((r) => setTimeout(r, 900));
+            continue;
+          }
           break;
         }
 
@@ -420,6 +424,10 @@ async function fetchSingleGeminiTtsChunkWav(params: {
         const totalByteLen = decodedArrays.reduce((s: number, d: any) => s + d.bytes.byteLength, 0);
         if (totalByteLen < 800) {
           lastErrorDetail = `${model} върна твърде кратък аудио буфер.`;
+          if (attempt < 2) {
+            await new Promise((r) => setTimeout(r, 900));
+            continue;
+          }
           break;
         }
 
@@ -834,6 +842,42 @@ async function callElevenLabsStudioTts(params: {
   };
 }
 
+function normalizePcmBroadcastLinear(pcm: Float32Array): { pcm: Float32Array; peak: number } {
+  let sq = 0;
+  let activeCount = 0;
+  let peak = 0.001;
+  for (let i = 0; i < pcm.length; i++) {
+    const a = Math.abs(pcm[i]);
+    if (a > peak) peak = a;
+    if (a >= 0.008) {
+      sq += pcm[i] * pcm[i];
+      activeCount++;
+    }
+  }
+  if (peak <= 0.003) {
+    return { pcm, peak };
+  }
+  const activeRms = activeCount > 0 ? Math.sqrt(sq / activeCount) : 0.1;
+  const targetRms = 0.165;
+  const rmsGain = Math.min(2.6, Math.max(0.7, targetRms / Math.max(0.02, activeRms)));
+  const maxLinearGain = 0.891 / peak;
+  const gain = Math.min(rmsGain, maxLinearGain * 1.15);
+
+  const out = new Float32Array(pcm.length);
+  let outPeak = 0;
+  for (let i = 0; i < pcm.length; i++) {
+    let s = pcm[i] * gain;
+    if (Math.abs(s) > 0.891) {
+      s = Math.sign(s) * (0.891 + 0.05 * Math.tanh((Math.abs(s) - 0.891) / 0.15));
+    }
+    const clamped = Math.max(-0.98, Math.min(0.98, s));
+    out[i] = clamped;
+    const absVal = Math.abs(clamped);
+    if (absVal > outPeak) outPeak = absVal;
+  }
+  return { pcm: out, peak: outPeak };
+}
+
 /**
  * Sample-Locked Browser Narration Synthesizer & Aligner across ALL engines:
  * - Uses canonical single-source `DisplayToSpokenMap` so TTS and subtitles never diverge.
@@ -1064,6 +1108,14 @@ export async function synthesizeSampleLockedBrowserTimeline(params: {
         : intraGapSamples;
     cursorSample += piece.pcm.length + gapSamples;
   }
+
+  const norm = normalizePcmBroadcastLinear(masterChannel);
+  if (norm.peak <= 0.003) {
+    throw new Error(
+      "Синтезираното TTS аудио се оказа без звук. Проверете гласовия модул или интернет връзката и опитайте отново.",
+    );
+  }
+  masterChannel.set(norm.pcm);
 
   const projected = projectSpokenTimingsToDisplaySegments({
     segments: params.segments,

@@ -77,6 +77,9 @@ function normalizePcmBroadcastLinear(pcm: Float32Array): Float32Array {
       activeCount++;
     }
   }
+  if (peak <= 0.003) {
+    throw new Error("Синтезираното сървърно TTS аудио е без звук.");
+  }
   const activeRms = activeCount > 0 ? Math.sqrt(sq / activeCount) : 0.1;
   const targetRms = 0.165; // ~ -15.6 dBFS crisp broadcast presence
   const rmsGain = Math.min(2.6, Math.max(0.7, targetRms / Math.max(0.02, activeRms)));
@@ -479,6 +482,10 @@ async function synthesizeGeminiServerChunk(
         );
         if (audioParts.length === 0) {
           lastErr = `${model} не върна аудио данни`;
+          if (attempt < 2) {
+            await new Promise((r) => setTimeout(r, 900));
+            continue;
+          }
           break;
         }
 
@@ -486,6 +493,10 @@ async function synthesizeGeminiServerChunk(
         const rawBuf = Buffer.concat(bufs);
         if (rawBuf.length < 800) {
           lastErr = `${model} върна твърде кратък аудио буфер`;
+          if (attempt < 2) {
+            await new Promise((r) => setTimeout(r, 900));
+            continue;
+          }
           break;
         }
 

@@ -512,7 +512,11 @@ export const serverlessStudioApi = {
       form.append("tiktok_privacy_level", "PUBLIC_TO_EVERYONE");
     }
 
-    form.append("video", videoBlob, "is-auto-varna-ad.mp4");
+    form.append(
+      "video",
+      videoBlob,
+      videoBlob.type?.includes("webm") ? "is-auto-varna-ad.webm" : "is-auto-varna-ad.mp4",
+    );
     if (coverBlob) {
       form.append("cover", coverBlob, "is-auto-varna-cover.jpg");
       form.append("tiktok_cover", coverBlob, "is-auto-varna-cover.jpg");
