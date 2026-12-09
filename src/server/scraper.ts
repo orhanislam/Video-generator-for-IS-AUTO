@@ -2,10 +2,15 @@ import * as cheerio from "cheerio";
 import { HttpsProxyAgent } from "https-proxy-agent";
 import http from "http";
 import https from "https";
-import type { CarListing, CarTechnicalSpecs, ScanDiagnostics } from "../shared/types.js";
+import type {
+  CarListing,
+  CarTechnicalSpecs,
+  ScanDiagnostics,
+  ScreenedListingRecord,
+} from "../shared/types.js";
 import {
   classifyCarGalleryPhotos,
-  extractPhotoMetrics,
+  classifyNoTentCanopyBuffer,
   fetchAndCachePhoto,
 } from "./photo-classifier.js";
 import {
@@ -19,6 +24,131 @@ import {
 
 import { categorizeExtras } from "../shared/script-sync.js";
 export { categorizeExtras };
+
+export interface IsAutoCatalogCard {
+  index: number;
+  pageNumber: number;
+  externalId: string;
+  slugUrl: string;
+  heroImgUrl: string;
+  title: string;
+}
+
+export function extractIsAutoExternalId(url: string): string {
+  const clean = String(url || "").split("?")[0].replace(/\/+$/, "");
+  const m = clean.match(/-(\d+)$/) || clean.match(/\/(\d+)$/);
+  if (m) return `isauto_${m[1]}`;
+  const slug = clean.split("/").pop() || String(Date.now());
+  return `isauto_${slug.slice(-24).replace(/[^a-z0-9_-]/gi, "_")}`;
+}
+
+export function extractMobileBgCanonicalId(url: string): string {
+  const m = String(url || "").match(/obiava-(\d{14,18})/i) || String(url || "").match(/adv=(\d{14,18})/i);
+  return m ? `mobilebg_${m[1]}` : `mobilebg_${Date.now()}`;
+}
+
+/**
+ * Extracts all car listing URLs and detects the highest pagination page number (`/p-N`)
+ * from a `mobile.bg` dealer listing page.
+ */
+export function extractMobileBgListingUrlsAndMaxPage(html: string): {
+  listingUrls: string[];
+  maxPageDetected: number;
+} {
+  const $ = cheerio.load(html);
+  const listingUrls: string[] = [];
+  const seen = new Set<string>();
+  let maxPageDetected = 1;
+
+  $("a[href*='obiava-'], a[href*='act=3&adv=']").each((_, a) => {
+    let href = $(a).attr("href") || "";
+    if (!href) return;
+    if (href.startsWith("//")) href = "https:" + href;
+    else if (href.startsWith("/")) href = "https://www.mobile.bg" + href;
+    const cleanKey = href.split("#")[0];
+    if (!seen.has(cleanKey)) {
+      seen.add(cleanKey);
+      listingUrls.push(cleanKey);
+    }
+  });
+
+  $("a[href*='/p-'], a[href*='page=']").each((_, a) => {
+    const href = $(a).attr("href") || "";
+    const m = href.match(/\/p-(\d+)/i) || href.match(/[?&]page=(\d+)/i);
+    if (m) {
+      const p = Number(m[1]);
+      if (Number.isFinite(p) && p > maxPageDetected && p <= 200) {
+        maxPageDetected = p;
+      }
+    }
+  });
+
+  return { listingUrls, maxPageDetected };
+}
+
+/**
+ * Extracts ALL car cards from `isauto.net/avtomobili-i-djipove` and slices them into
+ * explicit catalog pages matching the site's `data-items-per-page` pagination structure (12 cars/page).
+ */
+export function extractIsAutoCatalogPages(
+  html: string,
+  defaultPerPage = 12,
+): {
+  cards: IsAutoCatalogCard[];
+  itemsPerPage: number;
+  totalPages: number;
+  pages: IsAutoCatalogCard[][];
+} {
+  const $ = cheerio.load(html);
+  const perPageAttr = Number(
+    $("[data-items-per-page]").first().attr("data-items-per-page") || defaultPerPage,
+  );
+  const itemsPerPage = Number.isFinite(perPageAttr) && perPageAttr >= 4 && perPageAttr <= 60
+    ? perPageAttr
+    : defaultPerPage;
+
+  const cards: IsAutoCatalogCard[] = [];
+  const seenIds = new Set<string>();
+
+  $("div.vehicle__container--single").each((_, card) => {
+    const link = $(card).find("a[href*='/avtomobili-i-djipove/']").first().attr("href") || "";
+    if (!link) return;
+    const fullLink = link.startsWith("http") ? link : `https://isauto.net${link}`;
+    const externalId = extractIsAutoExternalId(fullLink);
+    if (seenIds.has(externalId)) return;
+    seenIds.add(externalId);
+
+    const img =
+      $(card).find("img[data-image-source]").attr("data-image-source") ||
+      $(card).find("img").attr("src") ||
+      "";
+    const fullImg = img.startsWith("http") ? img : img ? `https://isauto.net${img}` : "";
+    const title = $(card).find("h3").text().replace(/\s+/g, " ").trim();
+    const index = cards.length;
+    const pageNumber = Math.floor(index / itemsPerPage) + 1;
+
+    cards.push({
+      index,
+      pageNumber,
+      externalId,
+      slugUrl: fullLink,
+      heroImgUrl: fullImg,
+      title,
+    });
+  });
+
+  const pages: IsAutoCatalogCard[][] = [];
+  for (let i = 0; i < cards.length; i += itemsPerPage) {
+    pages.push(cards.slice(i, i + itemsPerPage));
+  }
+
+  return {
+    cards,
+    itemsPerPage,
+    totalPages: pages.length,
+    pages,
+  };
+}
 
 function decodeHtmlBuffer(buf: Buffer, contentType = ""): string {
   const ctLow = contentType.toLowerCase();
@@ -185,6 +315,7 @@ function extractHighResMobileBgGallery(
 export async function parseMobileBgDetailHtml(
   html: string,
   url: string,
+  options?: { geminiApiKey?: string; allowGeminiTieBreaker?: boolean },
 ): Promise<CarListing | null> {
   const $ = cheerio.load(html);
 
@@ -318,6 +449,8 @@ export async function parseMobileBgDetailHtml(
 
   const galleryAnalysis = await classifyCarGalleryPhotos(photoUrls, {
     referer: "https://isautovarna.mobile.bg/",
+    geminiApiKey: options?.geminiApiKey,
+    allowGeminiTieBreaker: options?.allowGeminiTieBreaker,
   });
 
   const specs: CarTechnicalSpecs = {
@@ -378,12 +511,12 @@ export async function parseMobileBgDetailHtml(
 async function parseIsAutoOfficialDetailHtml(
   html: string,
   url: string,
+  options?: { geminiApiKey?: string; allowGeminiTieBreaker?: boolean },
 ): Promise<CarListing | null> {
   const mainHtml = html.split("Подобни")[0];
   const $ = cheerio.load(mainHtml);
 
-  const idMatch = url.match(/-(\d+)$/);
-  const externalId = idMatch ? `isauto_${idMatch[1]}` : `isauto_${Date.now()}`;
+  const externalId = extractIsAutoExternalId(url);
 
   const title =
     $("h1").first().text().replace(/\s+/g, " ").trim() ||
@@ -504,6 +637,8 @@ async function parseIsAutoOfficialDetailHtml(
 
   const galleryAnalysis = await classifyCarGalleryPhotos(fullResUrls, {
     referer: "https://isauto.net/",
+    geminiApiKey: options?.geminiApiKey,
+    allowGeminiTieBreaker: options?.allowGeminiTieBreaker,
   });
 
   const specs: CarTechnicalSpecs = {
@@ -557,204 +692,591 @@ async function parseIsAutoOfficialDetailHtml(
   };
 }
 
-/**
- * Primary Scanner:
- * 1. Connects to `https://isautovarna.mobile.bg` (crawling paginated `/obiavi/avtomobili-dzhipove` pages).
- * 2. If `mobile.bg` returns Cloudflare HTTP 403 geo-block ("В момента изпитваме технически затруднения")
- *    on a non-Bulgarian cloud server IP, transparently syncs from IS AUTO's official inventory (`https://isauto.net/avtomobili-i-djipove`),
- *    rapidly pre-screening hero thumbnails to capture both Outdoor Daylight IS AUTO Varna cars and sample Indoor/Shed cars for filter diagnostics.
- */
-export async function scanIsAutoInventory(options?: {
+export interface ScanProgressMeta {
+  currentPage?: number;
+  totalPages?: number;
+  newlyImported?: number;
+  skippedTent?: number;
+}
+
+export interface ScanInventoryOptions {
   dealerUrl?: string;
   proxyUrl?: string;
-  maxCars?: number;
-  onProgress?: (msg: string, pct: number) => void;
-}): Promise<{ cars: CarListing[]; diagnostics: ScanDiagnostics }> {
+  maxCars?: number; // 0 or omitted = unlimited (import ALL БЕЗ ШАТРА cars across all pages)
+  mode?: "watch_new" | "full_all_pages";
+  strictNoTentOnly?: boolean; // default true: import ONLY cars photographed WITHOUT tent/shatra
+  maxPages?: number;
+  geminiApiKey?: string;
+  useGeminiTieBreaker?: boolean;
+  screenedCache?: Record<string, ScreenedListingRecord>;
+  onProgress?: (msg: string, pct: number, meta?: ScanProgressMeta) => void;
+  onCarImported?: (car: CarListing, pageNumber: number) => void;
+  onCarSkippedTent?: (record: ScreenedListingRecord) => void;
+  onPageCheckpoint?: (checkpoint: {
+    pageNumber: number;
+    totalPages: number;
+    updatedScreenedCache: Record<string, ScreenedListingRecord>;
+    newlyImportedCount: number;
+    skippedUnderTentCount: number;
+  }) => Promise<void> | void;
+}
+
+function mergeManualPhotoOverrides(fresh: CarListing, existing?: CarListing): CarListing {
+  if (!existing) return fresh;
+  const overridesByUrl = new Map(
+    existing.photos
+      .filter((p) => p.manualOverride || p.excluded)
+      .map((p) => [p.url, p]),
+  );
+  if (overridesByUrl.size === 0) return fresh;
+  return {
+    ...fresh,
+    photos: fresh.photos.map((p) => {
+      const ov = overridesByUrl.get(p.url);
+      if (!ov) return p;
+      return {
+        ...p,
+        ...(ov.manualOverride
+          ? { zone: ov.zone, manualOverride: true, zoneConfidence: 1, zoneReason: "Ръчен избор" }
+          : {}),
+        ...(ov.excluded ? { excluded: true } : {}),
+      };
+    }),
+  };
+}
+
+function extractNumericListingId(id: string): number {
+  const m = String(id || "").match(/(\d+)$/);
+  return m ? Number(m[1]) || 0 : 0;
+}
+
+/**
+ * Primary Multi-Page Scanner & Incremental "БЕЗ ШАТРА" Watcher:
+ * 1. Connects to `https://isautovarna.mobile.bg` and flips dynamically through ALL paginated `/obiavi/avtomobili-dzhipove/p-N` pages.
+ * 2. If `mobile.bg` returns Cloudflare HTTP 403 geo-block on a non-Bulgarian cloud server IP, transparently flips through
+ *    ALL pages (`1..31+`, 12 cars/page) of IS AUTO's live catalog (`https://isauto.net/avtomobili-i-djipove`).
+ * 3. Uses our calibrated CLIP ViT-B/32 Vision Multi-Prototype classifier (+ optional Gemini Vision borderline tie-breaker)
+ *    to recognize ONLY cars photographed WITHOUT the tent/canopy ("БЕЗ ШАТРА") and automatically imports them.
+ * 4. In `watch_new` mode, remembers already-screened listing IDs (and their hero image URLs) so checking ALL pages
+ *    takes ~1-2 seconds when no new listings appeared and immediately imports new БЕЗ ШАТРА cars as soon as they go live!
+ */
+export async function scanIsAutoInventory(options?: ScanInventoryOptions): Promise<{
+  cars: CarListing[];
+  newlyImportedCars: CarListing[];
+  diagnostics: ScanDiagnostics;
+  updatedScreenedCache: Record<string, ScreenedListingRecord>;
+}> {
   const startedAt = Date.now();
   const dealerUrl = (options?.dealerUrl || "https://isautovarna.mobile.bg").replace(/\/+$/, "");
-  const maxCars = Math.min(40, Math.max(4, options?.maxCars || 16));
-  const report = (msg: string, pct: number) => options?.onProgress?.(msg, pct);
+  const mode: "watch_new" | "full_all_pages" = options?.mode || "watch_new";
+  const strictNoTentOnly = options?.strictNoTentOnly !== false;
+  const maxCarsCap = options?.maxCars && options.maxCars > 0 ? Math.min(250, options.maxCars) : 0;
+  const maxPages = Math.min(80, Math.max(1, options?.maxPages || 60));
+  const geminiApiKey = (options?.geminiApiKey || process.env.GEMINI_API_KEY || "").trim();
+  const allowGeminiTieBreaker = options?.useGeminiTieBreaker !== false && geminiApiKey.length > 0;
 
-  report(`Свързване към ${dealerUrl}...`, 5);
+  const updatedScreenedCache: Record<string, ScreenedListingRecord> = {
+    ...(options?.screenedCache || {}),
+  };
+
+  const prevInventory = await readInventory();
+  const prevById = new Map<string, CarListing>(prevInventory.map((c) => [c.id, c]));
+
+  let newlyImportedCount = 0;
+  let alreadyKnownCount = 0;
+  let skippedUnderTentCount = 0;
+  let pagesCrawled = 0;
+  let totalPages = 1;
+  let totalCandidatesFound = 0;
+  let totalAnalyzed = 0;
+
+  const report = (msg: string, pct: number, meta?: ScanProgressMeta) =>
+    options?.onProgress?.(msg, pct, {
+      currentPage: meta?.currentPage ?? pagesCrawled,
+      totalPages: meta?.totalPages ?? totalPages,
+      newlyImported: meta?.newlyImported ?? newlyImportedCount,
+      skippedTent: meta?.skippedTent ?? skippedUnderTentCount,
+    });
+
+  report(`Свързване към ${dealerUrl}...`, 4);
 
   let mobileBgDirectStatus: ScanDiagnostics["mobileBgDirectStatus"] = "not_tried";
   let mobileBgStatusDetail = "";
-  const mobileBgListingUrls: string[] = [];
+  const mobileBgDiscovered: Array<{ url: string; externalId: string; pageNumber: number }> = [];
+  const seenMobileIds = new Set<string>();
 
-  // Step 1: Attempt direct (or user-proxied) scan of isautovarna.mobile.bg
+  // Step 1: Attempt direct (or BG-proxied) dynamic multi-page crawl of isautovarna.mobile.bg
   try {
-    const pagesToCheck = [
-      `${dealerUrl}/obiavi/avtomobili-dzhipove`,
-      dealerUrl,
-      `${dealerUrl}/obiavi/avtomobili-dzhipove/p-2`,
-      `${dealerUrl}/obiavi/avtomobili-dzhipove/p-3`,
-    ];
+    let detectedMaxMobilePages = 1;
+    for (let pageNum = 1; pageNum <= maxPages; pageNum++) {
+      const pageUrl =
+        pageNum === 1
+          ? `${dealerUrl}/obiavi/avtomobili-dzhipove`
+          : `${dealerUrl}/obiavi/avtomobili-dzhipove/p-${pageNum}`;
 
-    for (const pageUrl of pagesToCheck) {
       const { status, html } = await fetchHtmlWithOptionalProxy(pageUrl, options?.proxyUrl);
       if (status === 403 || html.includes("технически затруднения")) {
         mobileBgDirectStatus = "geo_blocked_403";
         mobileBgStatusDetail =
-          "isautovarna.mobile.bg върна Cloudflare HTTP 403 за не-български сървърен IP адрес. Автоматично активирана синхронизация от официалния каталог на Автокъща IS AUTO (isauto.net) + поддръжка на BG прокси / директен HTML импорт.";
+          "isautovarna.mobile.bg върна Cloudflare HTTP 403 за не-български сървърен IP адрес. Автоматично прелистване през официалния каталог на IS AUTO (isauto.net — всички страници) + поддръжка на BG прокси.";
         break;
       }
 
       if (status >= 200 && status < 400 && html.length > 2500) {
         mobileBgDirectStatus = "ok";
-        mobileBgStatusDetail = "Директна връзка с isautovarna.mobile.bg е активна.";
-        const $ = cheerio.load(html);
-        $("a[href*='obiava-'], a[href*='act=3&adv=']").each((_, a) => {
-          let href = $(a).attr("href") || "";
-          if (!href) return;
-          if (href.startsWith("//")) href = "https:" + href;
-          else if (href.startsWith("/")) href = "https://www.mobile.bg" + href;
-          if (!mobileBgListingUrls.includes(href)) {
-            mobileBgListingUrls.push(href);
+        mobileBgStatusDetail = "Директно многостранично прелистване на isautovarna.mobile.bg е активно.";
+        const extracted = extractMobileBgListingUrlsAndMaxPage(html);
+        if (extracted.maxPageDetected > detectedMaxMobilePages) {
+          detectedMaxMobilePages = Math.min(maxPages, extracted.maxPageDetected);
+        }
+        pagesCrawled = pageNum;
+        totalPages = detectedMaxMobilePages;
+
+        let newOnPage = 0;
+        for (const u of extracted.listingUrls) {
+          const cid = extractMobileBgCanonicalId(u);
+          if (!seenMobileIds.has(cid)) {
+            seenMobileIds.add(cid);
+            mobileBgDiscovered.push({ url: u, externalId: cid, pageNumber: pageNum });
+            newOnPage++;
           }
-        });
+        }
+
+        // Fallback check root dealerUrl on page 1 if /obiavi/ returned 0 links
+        if (pageNum === 1 && newOnPage === 0) {
+          const rootRes = await fetchHtmlWithOptionalProxy(dealerUrl, options?.proxyUrl);
+          if (rootRes.status >= 200 && rootRes.status < 400 && !rootRes.html.includes("технически затруднения")) {
+            const rootExt = extractMobileBgListingUrlsAndMaxPage(rootRes.html);
+            for (const u of rootExt.listingUrls) {
+              const cid = extractMobileBgCanonicalId(u);
+              if (!seenMobileIds.has(cid)) {
+                seenMobileIds.add(cid);
+                mobileBgDiscovered.push({ url: u, externalId: cid, pageNumber: 1 });
+                newOnPage++;
+              }
+            }
+          }
+        }
+
+        report(
+          `mobile.bg: прелистена страница ${pageNum}/${totalPages} (${mobileBgDiscovered.length} обяви)...`,
+          Math.min(25, 6 + Math.round((pageNum / Math.max(1, totalPages)) * 18)),
+          { currentPage: pageNum, totalPages },
+        );
+
+        if (newOnPage === 0 && pageNum > 1) break;
+        if (pageNum >= detectedMaxMobilePages && detectedMaxMobilePages > 1) break;
+        if (pageNum === 1 && detectedMaxMobilePages === 1 && newOnPage < 15) break;
+        await new Promise((r) => setTimeout(r, 180));
+      } else {
+        break;
       }
-      if (mobileBgListingUrls.length >= maxCars) break;
     }
   } catch (err: any) {
     mobileBgDirectStatus = "network_error";
     mobileBgStatusDetail = `Грешка при достъп до mobile.bg: ${err?.message || err}`;
   }
 
-  const scannedCars: CarListing[] = [];
-  let totalCandidatesFound = 0;
+  const newlyImportedCars: CarListing[] = [];
+  const keptExistingCars: CarListing[] = [];
   let activeSourceUsed: ScanDiagnostics["activeSourceUsed"] = "mobile_bg";
 
-  if (mobileBgDirectStatus === "ok" && mobileBgListingUrls.length > 0) {
-    totalCandidatesFound = mobileBgListingUrls.length;
-    const targets = mobileBgListingUrls.slice(0, maxCars);
-    for (let i = 0; i < targets.length; i++) {
+  if (mobileBgDirectStatus === "ok" && mobileBgDiscovered.length > 0) {
+    totalCandidatesFound = mobileBgDiscovered.length;
+    for (let i = 0; i < mobileBgDiscovered.length; i++) {
+      if (maxCarsCap > 0 && newlyImportedCars.length + keptExistingCars.length >= maxCarsCap) {
+        break;
+      }
+      const item = mobileBgDiscovered[i];
+      const existingCar = prevById.get(item.externalId);
+      const cached = updatedScreenedCache[item.externalId];
+
+      if (mode === "watch_new" && (existingCar || (cached && !cached.isNoTent && strictNoTentOnly))) {
+        alreadyKnownCount++;
+        if (existingCar) keptExistingCars.push(existingCar);
+        continue;
+      }
+      if (mode === "full_all_pages" && existingCar && cached?.imported && existingCar.isOutdoorDaylight) {
+        alreadyKnownCount++;
+        keptExistingCars.push(existingCar);
+        continue;
+      }
+
+      totalAnalyzed++;
       report(
-        `Сканиране на обява ${i + 1}/${targets.length} от isautovarna.mobile.bg...`,
-        15 + Math.round(((i + 1) / targets.length) * 80),
+        `Анализ на обява ${i + 1}/${mobileBgDiscovered.length} (стр. ${item.pageNumber}/${totalPages})...`,
+        25 + Math.round(((i + 1) / Math.max(1, mobileBgDiscovered.length)) * 70),
+        { currentPage: item.pageNumber, totalPages },
       );
+
       try {
-        const { status, html } = await fetchHtmlWithOptionalProxy(targets[i], options?.proxyUrl);
+        const { status, html } = await fetchHtmlWithOptionalProxy(item.url, options?.proxyUrl);
         if (status >= 200 && status < 400 && !html.includes("технически затруднения")) {
-          const car = await parseMobileBgDetailHtml(html, targets[i]);
-          if (car && car.photos.length > 0) {
-            scannedCars.push(car);
+          const parsed = await parseMobileBgDetailHtml(html, item.url, {
+            geminiApiKey,
+            allowGeminiTieBreaker,
+          });
+          if (parsed && parsed.photos.length > 0) {
+            const car = mergeManualPhotoOverrides(parsed, existingCar);
+            const rec: ScreenedListingRecord = {
+              externalId: car.id,
+              sourceUrl: item.url,
+              title: car.title,
+              isNoTent: car.isOutdoorDaylight,
+              category: car.isOutdoorDaylight ? "no_tent_open_sky" : "under_tent_shatra",
+              margin: Number(((car.outdoorConfidence - 0.5) * 0.1).toFixed(4)),
+              confidence: car.outdoorConfidence,
+              reasonBg: car.outdoorSummary,
+              imported: !strictNoTentOnly || car.isOutdoorDaylight,
+              pageNumber: item.pageNumber,
+              screenedAt: Date.now(),
+            };
+            updatedScreenedCache[car.id] = rec;
+
+            if (!strictNoTentOnly || car.isOutdoorDaylight) {
+              newlyImportedCars.push(car);
+              newlyImportedCount++;
+              options?.onCarImported?.(car, item.pageNumber);
+            } else {
+              skippedUnderTentCount++;
+              options?.onCarSkippedTent?.(rec);
+            }
           }
         }
-        await new Promise((r) => setTimeout(r, 220));
+        await new Promise((r) => setTimeout(r, 200));
       } catch {
-        // Continue with next listing
+        // Continue politely with next listing
       }
     }
   } else {
-    // Official IS AUTO live catalog sync (https://isauto.net/avtomobili-i-djipove)
+    // Path B: Official IS AUTO live catalog — paginate through ALL pages (12 cars/page, 31+ pages)
     activeSourceUsed = "isauto_official_sync";
-    report("Извличане на актуалните налични автомобили от официалния каталог на IS AUTO...", 14);
-    const { html: indexHtml } = await fetchHtmlWithOptionalProxy(
+    report("Зареждане на официалния каталог на IS AUTO (всички страници)...", 10);
+
+    const { status: catalogStatus, html: indexHtml } = await fetchHtmlWithOptionalProxy(
       "https://isauto.net/avtomobili-i-djipove",
+      undefined,
+      25_000,
     );
-    const $ = cheerio.load(indexHtml);
-
-    const candidates: Array<{ slugUrl: string; heroImgUrl: string; title: string }> = [];
-    const seenUrls = new Set<string>();
-
-    $("div.vehicle__container--single").each((_, card) => {
-      const link = $(card).find("a[href*='/avtomobili-i-djipove/']").first().attr("href") || "";
-      const img =
-        $(card).find("img[data-image-source]").attr("data-image-source") ||
-        $(card).find("img").attr("src") ||
-        "";
-      const title = $(card).find("h3").text().replace(/\s+/g, " ").trim();
-      if (!link || seenUrls.has(link)) return;
-      seenUrls.add(link);
-      const fullLink = link.startsWith("http") ? link : `https://isauto.net${link}`;
-      const fullImg = img.startsWith("http") ? img : img ? `https://isauto.net${img}` : "";
-      candidates.push({ slugUrl: fullLink, heroImgUrl: fullImg, title });
-    });
-
-    totalCandidatesFound = candidates.length;
-
-    // Sample across the inventory (including recent Varna outdoor arrivals + diverse models) and fast-screen hero photos
-    const probePool = candidates.slice(0, Math.min(candidates.length, 65));
-    const outdoorCandidates: string[] = [];
-    const indoorSampleCandidates: string[] = [];
-
-    report(`Бърз визуален анализ на главните снимки (Outdoor Daylight филтър)...`, 24);
-
-    const probeBatch = 5;
-    for (let i = 0; i < probePool.length; i += probeBatch) {
-      if (outdoorCandidates.length >= Math.max(10, maxCars - 4) && indoorSampleCandidates.length >= 4) {
-        break;
-      }
-      const slice = probePool.slice(i, i + probeBatch);
-      const results = await Promise.all(
-        slice.map(async (c) => {
-          if (!c.heroImgUrl) return { url: c.slugUrl, isOutdoor: false };
-          try {
-            const { buffer } = await fetchAndCachePhoto(c.heroImgUrl, "https://isauto.net/");
-            const m = await extractPhotoMetrics(buffer);
-            const likelyOutdoor =
-              m.topBrightGlarePct < 7.5 &&
-              m.botLuma >= 96 &&
-              m.topYellowLedPct < 3.5 &&
-              (m.topBlueMinusRed >= 8.0 || m.topGreenFoliagePct >= 6.0 || m.plateWhitePx >= 10);
-            return { url: c.slugUrl, isOutdoor: likelyOutdoor };
-          } catch {
-            return { url: c.slugUrl, isOutdoor: false };
-          }
-        }),
-      );
-      for (const r of results) {
-        if (r.isOutdoor) {
-          outdoorCandidates.push(r.url);
-        } else if (indoorSampleCandidates.length < 4) {
-          indoorSampleCandidates.push(r.url);
-        }
-      }
+    if (catalogStatus < 200 || catalogStatus >= 400 || indexHtml.length < 2000) {
+      throw new Error(`Неуспешно зареждане на каталога на IS AUTO (HTTP ${catalogStatus}).`);
     }
 
-    const finalTargets = [
-      ...outdoorCandidates.slice(0, Math.max(8, maxCars - 3)),
-      ...indoorSampleCandidates.slice(0, 3),
-    ].slice(0, maxCars);
+    const catalog = extractIsAutoCatalogPages(indexHtml, 12);
+    totalCandidatesFound = catalog.cards.length;
+    totalPages = Math.max(1, catalog.totalPages);
+    const pagesLimit = Math.min(catalog.pages.length, maxPages);
 
-    for (let i = 0; i < finalTargets.length; i++) {
+    const isFreshCachedSkip = (card: IsAutoCatalogCard, existingCar?: CarListing): "keep_existing" | "skip_rejected" | "screen" => {
+      const cached = updatedScreenedCache[card.externalId];
+      const sameHero = Boolean(cached && (!card.heroImgUrl || cached.heroImgUrl === card.heroImgUrl));
+
+      if (mode === "watch_new") {
+        if (existingCar) return "keep_existing";
+        if (cached && sameHero && !cached.isNoTent && strictNoTentOnly) {
+          return "skip_rejected";
+        }
+        return "screen";
+      }
+
+      // full_all_pages: reuse already-verified БЕЗ ШАТРА cars with unchanged hero image to save time
+      if (existingCar && cached && sameHero && cached.imported && existingCar.isOutdoorDaylight) {
+        return "keep_existing";
+      }
+      return "screen";
+    };
+
+    for (let pageIdx = 0; pageIdx < pagesLimit; pageIdx++) {
+      if (maxCarsCap > 0 && newlyImportedCars.length + keptExistingCars.length >= maxCarsCap) {
+        break;
+      }
+
+      const pageNum = pageIdx + 1;
+      pagesCrawled = pageNum;
+      const pageCards = catalog.pages[pageIdx] || [];
+      const pagePct = 12 + Math.round(((pageIdx + 0.2) / Math.max(1, pagesLimit)) * 84);
+
       report(
-        `Извличане на детайли и класифициране на снимки (${i + 1}/${finalTargets.length})...`,
-        32 + Math.round(((i + 1) / Math.max(1, finalTargets.length)) * 64),
+        `Прелистване на страница ${pageNum}/${totalPages} (${pageCards.length} обяви) • Нови БЕЗ шатра: ${newlyImportedCount}`,
+        pagePct,
+        { currentPage: pageNum, totalPages },
       );
-      try {
-        const { status, html } = await fetchHtmlWithOptionalProxy(finalTargets[i]);
-        if (status >= 200 && status < 400) {
-          const car = await parseIsAutoOfficialDetailHtml(html, finalTargets[i]);
-          if (car && car.photos.length >= 3) {
-            scannedCars.push(car);
+
+      const cardsToScreen: IsAutoCatalogCard[] = [];
+      for (const card of pageCards) {
+        const existingCar = prevById.get(card.externalId);
+        const action = isFreshCachedSkip(card, existingCar);
+        if (action === "keep_existing" && existingCar) {
+          alreadyKnownCount++;
+          keptExistingCars.push(existingCar);
+        } else if (action === "skip_rejected") {
+          alreadyKnownCount++;
+        } else {
+          cardsToScreen.push(card);
+        }
+      }
+
+      if (cardsToScreen.length === 0) {
+        continue;
+      }
+
+      // Stage 1: Fast parallel thumbnail fetch + CLIP ViT-B/32 БЕЗ ШАТРА cover screening
+      const batchSize = 6;
+      const acceptedOnPage: Array<{
+        card: IsAutoCatalogCard;
+        prefetchedDetailHtml?: string;
+      }> = [];
+
+      for (let b = 0; b < cardsToScreen.length; b += batchSize) {
+        const slice = cardsToScreen.slice(b, b + batchSize);
+        const fetchedCovers = await Promise.all(
+          slice.map(async (card) => {
+            if (!card.heroImgUrl) return { card, buffer: null as Buffer | null };
+            try {
+              const { buffer } = await fetchAndCachePhoto(card.heroImgUrl, "https://isauto.net/");
+              return { card, buffer };
+            } catch {
+              return { card, buffer: null as Buffer | null };
+            }
+          }),
+        );
+
+        for (const item of fetchedCovers) {
+          const { card, buffer } = item;
+          totalAnalyzed++;
+          if (!buffer) {
+            const rec: ScreenedListingRecord = {
+              externalId: card.externalId,
+              sourceUrl: card.slugUrl,
+              title: card.title,
+              heroImgUrl: card.heroImgUrl,
+              isNoTent: false,
+              category: "non_exterior",
+              margin: -0.5,
+              confidence: 0,
+              reasonBg: "Липсваща главна снимка",
+              imported: false,
+              pageNumber: pageNum,
+              screenedAt: Date.now(),
+            };
+            updatedScreenedCache[card.externalId] = rec;
+            skippedUnderTentCount++;
+            continue;
+          }
+
+          let score = await classifyNoTentCanopyBuffer(buffer, {
+            geminiApiKey,
+            allowGeminiTieBreaker,
+          });
+          let prefetchedDetailHtml: string | undefined;
+
+          // If cover photo #0 is a non-exterior logo/interior shot, inspect up to 2 exterior photos from detail page before deciding!
+          if (score.isNonExterior) {
+            try {
+              const detRes = await fetchHtmlWithOptionalProxy(card.slugUrl);
+              if (detRes.status >= 200 && detRes.status < 400) {
+                prefetchedDetailHtml = detRes.html;
+                const mainPart = detRes.html.split("Подобни")[0];
+                const rawMatches = mainPart.match(/\/uploads\/itemphoto\/[^"'\s>]+/g) || [];
+                const altUrls: string[] = [];
+                const seenDir = new Set<string>();
+                for (const p of rawMatches) {
+                  if (p.includes("/v800x800-") || p.includes("/v1080x1080-")) continue;
+                  const dirKey = p.split("/image/")[0];
+                  if (!seenDir.has(dirKey)) {
+                    seenDir.add(dirKey);
+                    altUrls.push(`https://isauto.net${p}`);
+                  }
+                }
+                for (const altUrl of altUrls.slice(1, 3)) {
+                  try {
+                    const altPhoto = await fetchAndCachePhoto(altUrl, "https://isauto.net/");
+                    const altScore = await classifyNoTentCanopyBuffer(altPhoto.buffer, {
+                      geminiApiKey,
+                      allowGeminiTieBreaker,
+                    });
+                    if (!altScore.isNonExterior) {
+                      score = altScore;
+                      break;
+                    }
+                  } catch {
+                    // Try next photo
+                  }
+                }
+              }
+            } catch {
+              // Keep non_exterior verdict
+            }
+          }
+
+          if (score.isNoTent || !strictNoTentOnly) {
+            acceptedOnPage.push({ card, prefetchedDetailHtml });
+          } else {
+            const rec: ScreenedListingRecord = {
+              externalId: card.externalId,
+              sourceUrl: card.slugUrl,
+              title: card.title,
+              heroImgUrl: card.heroImgUrl,
+              isNoTent: false,
+              category: score.category,
+              margin: score.margin,
+              confidence: score.confidence,
+              reasonBg: score.reasonBg,
+              imported: false,
+              pageNumber: pageNum,
+              screenedAt: Date.now(),
+            };
+            updatedScreenedCache[card.externalId] = rec;
+            skippedUnderTentCount++;
+            options?.onCarSkippedTent?.(rec);
           }
         }
-        await new Promise((r) => setTimeout(r, 240));
-      } catch {
-        // Continue politely
+      }
+
+      // Stage 2: Fetch full detail page & classify complete photo gallery ONLY for verified БЕЗ ШАТРА candidates!
+      for (const hit of acceptedOnPage) {
+        if (maxCarsCap > 0 && newlyImportedCars.length + keptExistingCars.length >= maxCarsCap) {
+          break;
+        }
+        const { card } = hit;
+        report(
+          `Стр. ${pageNum}/${totalPages}: импортиране БЕЗ шатра — ${card.title.slice(0, 40)}...`,
+          12 + Math.round(((pageIdx + 0.75) / Math.max(1, pagesLimit)) * 84),
+          { currentPage: pageNum, totalPages },
+        );
+
+        try {
+          let detailHtml = hit.prefetchedDetailHtml;
+          if (!detailHtml) {
+            const detRes = await fetchHtmlWithOptionalProxy(card.slugUrl);
+            if (detRes.status >= 200 && detRes.status < 400) {
+              detailHtml = detRes.html;
+            }
+          }
+          if (!detailHtml) continue;
+
+          const parsed = await parseIsAutoOfficialDetailHtml(detailHtml, card.slugUrl, {
+            geminiApiKey,
+            allowGeminiTieBreaker,
+          });
+          if (!parsed || parsed.photos.length < 2) continue;
+
+          const existingCar = prevById.get(parsed.id);
+          const car = mergeManualPhotoOverrides(parsed, existingCar);
+
+          // Multi-photo gallery verification guard: reject if multi-photo analysis detects covered tent/studio!
+          if (strictNoTentOnly && !car.isOutdoorDaylight) {
+            const rec: ScreenedListingRecord = {
+              externalId: card.externalId,
+              sourceUrl: card.slugUrl,
+              title: car.title,
+              heroImgUrl: card.heroImgUrl,
+              isNoTent: false,
+              category: "under_tent_shatra",
+              margin: Number(((car.outdoorConfidence - 0.5) * 0.1).toFixed(4)),
+              confidence: car.outdoorConfidence,
+              reasonBg: car.outdoorSummary,
+              imported: false,
+              pageNumber: pageNum,
+              screenedAt: Date.now(),
+            };
+            updatedScreenedCache[card.externalId] = rec;
+            skippedUnderTentCount++;
+            options?.onCarSkippedTent?.(rec);
+            continue;
+          }
+
+          const rec: ScreenedListingRecord = {
+            externalId: card.externalId,
+            sourceUrl: card.slugUrl,
+            title: car.title,
+            heroImgUrl: card.heroImgUrl,
+            isNoTent: car.isOutdoorDaylight,
+            category: car.isOutdoorDaylight ? "no_tent_varna_glass" : "under_tent_shatra",
+            margin: Number(((car.outdoorConfidence - 0.5) * 0.12).toFixed(4)),
+            confidence: car.outdoorConfidence,
+            reasonBg: car.outdoorSummary,
+            imported: true,
+            pageNumber: pageNum,
+            screenedAt: Date.now(),
+          };
+          updatedScreenedCache[card.externalId] = rec;
+
+          newlyImportedCars.push(car);
+          newlyImportedCount++;
+          options?.onCarImported?.(car, pageNum);
+          await new Promise((r) => setTimeout(r, 90));
+        } catch {
+          // Continue politely with next car
+        }
+      }
+
+      // Per-page durable checkpoint: persist newly imported БЕЗ ШАТРА cars & screenedCache immediately!
+      if (cardsToScreen.length > 0) {
+        if (newlyImportedCars.length > 0) {
+          const snapById = new Map<string, CarListing>();
+          for (const c of newlyImportedCars) snapById.set(c.id, c);
+          for (const c of prevInventory) {
+            if (!snapById.has(c.id)) snapById.set(c.id, c);
+          }
+          const snapList = Array.from(snapById.values()).sort((a, b) => {
+            if (a.isOutdoorDaylight !== b.isOutdoorDaylight) return a.isOutdoorDaylight ? -1 : 1;
+            const numDiff = extractNumericListingId(b.id) - extractNumericListingId(a.id);
+            return numDiff !== 0 ? numDiff : b.scannedAt - a.scannedAt;
+          });
+          await saveInventory(snapList);
+        }
+        await options?.onPageCheckpoint?.({
+          pageNumber: pageNum,
+          totalPages,
+          updatedScreenedCache,
+          newlyImportedCount,
+          skippedUnderTentCount,
+        });
       }
     }
   }
 
-  // Sort outdoor daylight cars first by confidence, then indoor cars
-  scannedCars.sort((a, b) => {
+  // Merge inventory cleanly preserving manual imports & existing cars
+  const byId = new Map<string, CarListing>();
+
+  if (mode === "watch_new") {
+    for (const c of newlyImportedCars) byId.set(c.id, c);
+    for (const c of prevInventory) {
+      if (!byId.has(c.id)) byId.set(c.id, c);
+    }
+  } else {
+    // full_all_pages: keep manual imports, kept live cars, and newly imported cars
+    for (const c of prevInventory) {
+      if (c.source === "manual_import") {
+        byId.set(c.id, c);
+      }
+    }
+    for (const c of keptExistingCars) {
+      if (!strictNoTentOnly || c.isOutdoorDaylight) {
+        byId.set(c.id, c);
+      }
+    }
+    for (const c of newlyImportedCars) {
+      if (!strictNoTentOnly || c.isOutdoorDaylight) {
+        byId.set(c.id, c);
+      }
+    }
+  }
+
+  const merged = Array.from(byId.values()).sort((a, b) => {
     if (a.isOutdoorDaylight !== b.isOutdoorDaylight) {
       return a.isOutdoorDaylight ? -1 : 1;
     }
-    return b.outdoorConfidence - a.outdoorConfidence;
+    const numDiff = extractNumericListingId(b.id) - extractNumericListingId(a.id);
+    if (numDiff !== 0) return numDiff;
+    return b.scannedAt - a.scannedAt;
   });
 
-  // Preserve any manually imported listings from previous state
-  const prevInventory = await readInventory();
-  const manualCars = prevInventory.filter(
-    (c) => c.source === "manual_import" && !scannedCars.some((s) => s.id === c.id),
-  );
-  const merged = [...manualCars, ...scannedCars];
   await saveInventory(merged);
 
-  const outdoorSelectedCount = scannedCars.filter((c) => c.isOutdoorDaylight).length;
-  const indoorRejectedCount = scannedCars.length - outdoorSelectedCount;
+  const outdoorSelectedCount = merged.filter((c) => c.isOutdoorDaylight).length;
+  const indoorRejectedCount = skippedUnderTentCount;
 
   const diagnostics: ScanDiagnostics = {
     startedAt,
@@ -764,9 +1286,15 @@ export async function scanIsAutoInventory(options?: {
     mobileBgStatusDetail,
     activeSourceUsed,
     totalCandidatesFound,
-    totalAnalyzed: scannedCars.length,
+    totalAnalyzed,
     outdoorSelectedCount,
     indoorRejectedCount,
+    pagesCrawled,
+    totalPages,
+    newlyImportedCount,
+    alreadyKnownCount,
+    skippedUnderTentCount,
+    mode,
   };
   await saveScanDiagnostics(diagnostics);
 
@@ -776,8 +1304,15 @@ export async function scanIsAutoInventory(options?: {
     publishedInfo: findPublishedRecordForCar(c, ledger),
   }));
 
-  report("Сканирането завърши успешно!", 100);
-  return { cars: hydrated, diagnostics };
+  report(
+    newlyImportedCount > 0
+      ? `Готово! Прелистени ${pagesCrawled}/${totalPages} страници — импортирани ${newlyImportedCount} нови коли БЕЗ шатра.`
+      : `Готово! Прелистени ${pagesCrawled}/${totalPages} страници — няма нови обяви БЕЗ шатра (общо ${outdoorSelectedCount} в автопарка).`,
+    100,
+    { currentPage: pagesCrawled, totalPages },
+  );
+
+  return { cars: hydrated, newlyImportedCars, diagnostics, updatedScreenedCache };
 }
 
 /**

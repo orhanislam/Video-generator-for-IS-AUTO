@@ -133,7 +133,7 @@ export const AutopilotView: React.FC<AutopilotViewProps> = ({
               </div>
               <div style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
                 Следващ автоматичен слот: <strong>{autopilot.nextScheduledSlotText}</strong> • Налични
-                непубликувани Outdoor коли: <strong>{outdoorReadyCount}</strong>
+                непубликувани коли БЕЗ шатра: <strong>{outdoorReadyCount}</strong>
               </div>
             </div>
           </div>
@@ -162,7 +162,7 @@ export const AutopilotView: React.FC<AutopilotViewProps> = ({
                 <CalendarClock size={17} style={{ verticalAlign: "text-bottom", marginRight: 7 }} />
                 График по часови слотове (Europe/Sofia)
               </h2>
-              <p>Автоматично избира следваща непубликувана кола снимана навън, рендира и публикува</p>
+              <p>Автоматично избира следваща непубликувана кола снимана БЕЗ шатра, рендира и публикува</p>
             </div>
           </div>
           <div className="panel-body" style={{ display: "flex", flexDirection: "column", gap: 15 }}>

@@ -1296,6 +1296,60 @@ export async function synthesizeBrowserBulgarianAudio(params: {
     };
   }
 
+  // 4a-ii. If full script preview joins multiple prebundled segment clips, compose them locally in 0ms
+  if (params.prebundledTtsMap && Object.keys(params.prebundledTtsMap).length > 0) {
+    const keysByLen = Object.keys(params.prebundledTtsMap)
+      .filter((k) => k.length >= 12 && normKey.includes(k))
+      .sort((a, b) => b.length - a.length);
+    if (keysByLen.length >= 2) {
+      let remaining = normKey;
+      const matchedEntries: PrebundledTtsEntry[] = [];
+      let safety = 0;
+      while (remaining.length > 0 && safety++ < 24) {
+        const hit = keysByLen.find((k) => remaining.startsWith(k));
+        if (!hit) break;
+        matchedEntries.push(params.prebundledTtsMap[hit]);
+        remaining = remaining.slice(hit.length).trim();
+      }
+      if (remaining.length === 0 && matchedEntries.length >= 2) {
+        const ctx = new AudioContext();
+        try {
+          const sr = 24000;
+          const pauseSamples = Math.round(sr * 0.13);
+          const chunks: Float32Array[] = [];
+          let totalLen = 0;
+          for (let i = 0; i < matchedEntries.length; i++) {
+            const rawEntry = matchedEntries[i];
+            const dataUrl = typeof rawEntry === "string" ? rawEntry : rawEntry.audio;
+            const ab = dataUrlToArrayBuffer(dataUrl);
+            const decoded = await ctx.decodeAudioData(ab.slice(0));
+            const mono = await resampleAudioBufferMono(decoded, sr);
+            chunks.push(mono);
+            totalLen += mono.length + (i < matchedEntries.length - 1 ? pauseSamples : 0);
+          }
+          const joined = new Float32Array(totalLen);
+          let cursor = 0;
+          for (let i = 0; i < chunks.length; i++) {
+            joined.set(chunks[i], cursor);
+            cursor += chunks[i].length + (i < chunks.length - 1 ? pauseSamples : 0);
+          }
+          const wavAb = floatMonoToWavArrayBuffer(joined, sr);
+          const dur = Number((totalLen / sr).toFixed(2));
+          return {
+            arrayBuffer: wavAb,
+            audioDataUrl: `data:audio/wav;base64,${arrayBufferToBase64(wavAb)}`,
+            engineLabel: "Вграден БГ Глас — Борислав Neural (Без ключ)",
+            durationSec: dur,
+          };
+        } catch {
+          // Fall through to live synthesis
+        } finally {
+          await ctx.close().catch(() => {});
+        }
+      }
+    }
+  }
+
   // 4b. Live Dynamic Cloud `bg-BG-BorislavNeural` + Shure SM7B EQ for edited text (Zero API Key)
   const liveBorislav = await callLiveCloudBorislavNeuralInBrowser(spoken, false);
   if (liveBorislav) {

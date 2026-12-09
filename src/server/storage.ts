@@ -4,9 +4,12 @@ import crypto from "crypto";
 import type {
   AutopilotConfig,
   CarListing,
+  CatalogWatcherConfig,
+  CatalogWatcherEvent,
   PublishedCarRecord,
   RenderedVideoJob,
   ScanDiagnostics,
+  ScreenedListingRecord,
   StudioSettings,
 } from "../shared/types.js";
 import { getNextSofiaSlotInfo, getSofiaTime, normalizeScheduleSlots } from "./sofia-time.js";
@@ -21,6 +24,7 @@ const INVENTORY_FILE = path.join(DATA_DIR, "inventory.json");
 const DIAGNOSTICS_FILE = path.join(DATA_DIR, "scan-diagnostics.json");
 const JOBS_FILE = path.join(DATA_DIR, "jobs.json");
 const LEDGER_FILE = path.join(DATA_DIR, "published-ledger.json");
+const WATCHER_STATE_FILE = path.join(DATA_DIR, "watcher-state.json");
 
 export const MASKED_SECRET = "••••••••••••••••";
 
@@ -403,3 +407,67 @@ export async function computeFileSha256(filePath: string): Promise<string> {
   const buf = await fs.readFile(filePath);
   return crypto.createHash("sha256").update(buf).digest("hex");
 }
+
+export interface PersistedWatcherData {
+  config: CatalogWatcherConfig;
+  lastCheckedAt?: number;
+  lastCheckedSofia?: string;
+  nextCheckAt?: number;
+  lastRunNewImported: number;
+  lastRunSkippedTent: number;
+  lastRunPagesCrawled: number;
+  totalPages: number;
+  message: string;
+  screenedListings: Record<string, ScreenedListingRecord>;
+  recentEvents: CatalogWatcherEvent[];
+}
+
+export const DEFAULT_WATCHER_CONFIG: CatalogWatcherConfig = {
+  enabled: true,
+  intervalMinutes: 15,
+  strictNoTentOnly: true,
+  scanAllPages: true,
+  useGeminiTieBreaker: true,
+};
+
+export const DEFAULT_PERSISTED_WATCHER: PersistedWatcherData = {
+  config: { ...DEFAULT_WATCHER_CONFIG },
+  lastRunNewImported: 0,
+  lastRunSkippedTent: 0,
+  lastRunPagesCrawled: 0,
+  totalPages: 0,
+  message: "Готов за автоматично прелистване и импорт на коли БЕЗ шатра.",
+  screenedListings: {},
+  recentEvents: [],
+};
+
+export async function readPersistedWatcherState(): Promise<PersistedWatcherData> {
+  const raw = await readJsonSafe<Partial<PersistedWatcherData>>(WATCHER_STATE_FILE, {});
+  const cfg = {
+    ...DEFAULT_WATCHER_CONFIG,
+    ...(raw.config || {}),
+  };
+  cfg.intervalMinutes = Math.max(2, Math.min(240, Number(cfg.intervalMinutes) || 15));
+  return {
+    ...DEFAULT_PERSISTED_WATCHER,
+    ...raw,
+    config: cfg,
+    screenedListings:
+      raw.screenedListings && typeof raw.screenedListings === "object"
+        ? raw.screenedListings
+        : {},
+    recentEvents: Array.isArray(raw.recentEvents) ? raw.recentEvents.slice(0, 60) : [],
+  };
+}
+
+export async function savePersistedWatcherState(
+  next: PersistedWatcherData,
+): Promise<PersistedWatcherData> {
+  const normalized: PersistedWatcherData = {
+    ...next,
+    recentEvents: (next.recentEvents || []).slice(0, 60),
+  };
+  await writeJsonAtomic(WATCHER_STATE_FILE, normalized);
+  return normalized;
+}
+

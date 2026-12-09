@@ -264,4 +264,64 @@ export interface ScanDiagnostics {
   totalAnalyzed: number;
   outdoorSelectedCount: number;
   indoorRejectedCount: number;
+  pagesCrawled?: number;
+  totalPages?: number;
+  newlyImportedCount?: number;
+  alreadyKnownCount?: number;
+  skippedUnderTentCount?: number;
+  mode?: "watch_new" | "full_all_pages";
 }
+
+export interface ScreenedListingRecord {
+  externalId: string;
+  sourceUrl: string;
+  title: string;
+  heroImgUrl?: string;
+  isNoTent: boolean;
+  category: string;
+  margin: number;
+  confidence: number;
+  reasonBg: string;
+  imported: boolean;
+  pageNumber?: number;
+  screenedAt: number;
+}
+
+export interface CatalogWatcherEvent {
+  id: string;
+  timestamp: number;
+  sofiaTime: string;
+  type: "cycle_start" | "imported" | "skipped_tent" | "cycle_done" | "error";
+  message: string;
+  carId?: string;
+  carTitle?: string;
+  pageNumber?: number;
+}
+
+export interface CatalogWatcherConfig {
+  enabled: boolean;
+  intervalMinutes: number;
+  strictNoTentOnly: boolean;
+  scanAllPages: boolean;
+  useGeminiTieBreaker: boolean;
+}
+
+export interface CatalogWatcherState extends CatalogWatcherConfig {
+  running: boolean;
+  currentPage: number;
+  totalPages: number;
+  progress: number;
+  message: string;
+  lastCheckedAt?: number;
+  lastCheckedSofia?: string;
+  nextCheckAt?: number;
+  nextCheckSofia?: string;
+  totalScreenedCached: number;
+  totalNoTentKnown: number;
+  totalUnderTentSkipped: number;
+  lastRunNewImported: number;
+  lastRunSkippedTent: number;
+  lastRunPagesCrawled: number;
+  recentEvents: CatalogWatcherEvent[];
+}
+

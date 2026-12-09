@@ -1,57 +1,103 @@
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
 import {
   Camera,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   ExternalLink,
   FileCode2,
   Film,
+  Layers,
+  Radar,
   RefreshCw,
+  Search,
   ShieldCheck,
   Sun,
   Warehouse,
 } from "lucide-react";
-import type { ScanDiagnostics } from "../../shared/types";
+import type {
+  CatalogWatcherConfig,
+  CatalogWatcherState,
+  ScanDiagnostics,
+} from "../../shared/types";
 import { calculateCarLeasingQuote } from "../../shared/leasing-calculator";
 import type { ClientCarListing } from "../api";
 
 interface InventoryViewProps {
   inventory: ClientCarListing[];
   diagnostics: ScanDiagnostics | null;
-  scanState: { running: boolean; message: string; progress: number };
-  onScan: (maxCars: number) => void;
+  watcher: CatalogWatcherState | null;
+  runtimeMode: "node_server" | "static_cloud";
+  scanState: {
+    running: boolean;
+    message: string;
+    progress: number;
+    currentPage?: number;
+    totalPages?: number;
+  };
+  onRunWatcherScan: (mode: "watch_new" | "full_all_pages") => void;
+  onSaveWatcherConfig: (patch: Partial<CatalogWatcherConfig>) => Promise<void>;
   onSelectCarForStudio: (car: ClientCarListing) => void;
   onQuickRenderCar: (car: ClientCarListing) => void;
   onImportListing: (params: { url?: string; html?: string }) => Promise<void>;
   onToggleOutdoorManual: (carId: string, isOutdoor: boolean) => void;
 }
 
+const CARS_PER_UI_PAGE = 24;
+
 export const InventoryView: React.FC<InventoryViewProps> = ({
   inventory,
   diagnostics,
+  watcher,
+  runtimeMode,
   scanState,
-  onScan,
+  onRunWatcherScan,
+  onSaveWatcherConfig,
   onSelectCarForStudio,
   onQuickRenderCar,
   onImportListing,
   onToggleOutdoorManual,
 }) => {
   const [filterMode, setFilterMode] = useState<"outdoor" | "all" | "indoor">("outdoor");
-  const [scanLimit, setScanLimit] = useState<number>(16);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [uiPage, setUiPage] = useState(1);
+  const [showAllOnOnePage, setShowAllOnOnePage] = useState(false);
+  const [savingWatcher, setSavingWatcher] = useState(false);
+
   const [showImportModal, setShowImportModal] = useState(false);
   const [importUrl, setImportUrl] = useState("");
   const [importHtml, setImportHtml] = useState("");
   const [importing, setImporting] = useState(false);
   const [importError, setImportError] = useState("");
 
-  const outdoorCars = inventory.filter((c) => c.isOutdoorDaylight);
-  const indoorCars = inventory.filter((c) => !c.isOutdoorDaylight);
+  const outdoorCars = useMemo(() => inventory.filter((c) => c.isOutdoorDaylight), [inventory]);
+  const indoorCars = useMemo(() => inventory.filter((c) => !c.isOutdoorDaylight), [inventory]);
 
-  const visibleCars =
-    filterMode === "outdoor"
-      ? outdoorCars
-      : filterMode === "indoor"
-        ? indoorCars
-        : inventory;
+  const filteredCars = useMemo(() => {
+    const base =
+      filterMode === "outdoor" ? outdoorCars : filterMode === "indoor" ? indoorCars : inventory;
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return base;
+    return base.filter((c) => {
+      const hay = `${c.title} ${c.specs.make} ${c.specs.model} ${c.specs.fuel} ${c.specs.year} ${c.extras.join(" ")}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [filterMode, outdoorCars, indoorCars, inventory, searchQuery]);
+
+  const totalUiPages = Math.max(1, Math.ceil(filteredCars.length / CARS_PER_UI_PAGE));
+  const safeUiPage = Math.min(uiPage, totalUiPages);
+  const visibleCars = showAllOnOnePage
+    ? filteredCars
+    : filteredCars.slice((safeUiPage - 1) * CARS_PER_UI_PAGE, safeUiPage * CARS_PER_UI_PAGE);
+
+  const handleWatcherPatch = async (patch: Partial<CatalogWatcherConfig>) => {
+    setSavingWatcher(true);
+    try {
+      await onSaveWatcherConfig(patch);
+    } finally {
+      setSavingWatcher(false);
+    }
+  };
 
   const handleImportSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -69,8 +115,142 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     }
   };
 
+  const totalPagesCrawled = watcher?.totalPages || diagnostics?.totalPages || 0;
+  const skippedUnderTent =
+    watcher?.totalUnderTentSkipped || diagnostics?.skippedUnderTentCount || 0;
+  const recentImportedEvents = (watcher?.recentEvents || [])
+    .filter((ev) => ev.type === "imported" || ev.type === "cycle_done")
+    .slice(0, 4);
+
   return (
-    <section aria-label="Автопарк и сканиране на обяви">
+    <section aria-label="Автопарк и постоянен скенер БЕЗ шатра">
+      {/* Continuous Paginated БЕЗ ШАТРА Watcher Panel */}
+      <div className="panel watcher-panel" style={{ marginBottom: 14 }}>
+        <div className="watcher-panel-top">
+          <div className="watcher-title-block">
+            <div className="watcher-status-row">
+              <span
+                className={`watcher-live-pill ${
+                  scanState.running ? "scanning" : watcher?.enabled ? "active" : "paused"
+                }`}
+              >
+                <span className="status-dot" />
+                {scanState.running
+                  ? `ПРЕЛИСТВА СТР. ${scanState.currentPage || 1}/${scanState.totalPages || "?"}`
+                  : watcher?.enabled
+                    ? "АКТИВЕН ПОСТОЯНЕН СКАНЕР"
+                    : "СКЕНЕРЪТ Е СПРЯН"}
+              </span>
+              <span className="watcher-mode-chip">
+                {runtimeMode === "node_server"
+                  ? "Сървърен режим • Живо прелистване"
+                  : "Облачен 24/7 синхрон • GitHub Actions → HF Space"}
+              </span>
+            </div>
+            <h2 className="watcher-heading">
+              <Radar size={18} style={{ color: "var(--brand-crimson)" }} />
+              Постоянен скенер за нови обяви — Автоматичен филтър „БЕЗ шатра“
+            </h2>
+            <p className="watcher-subtitle">
+              Автоматично прелиства всички страници на каталога, визуално разпознава чрез CLIP AI
+              автомобилите, снимани на открито <strong>БЕЗ шатра / навес</strong>, и импортира само
+              тях.
+            </p>
+          </div>
+
+          <div className="watcher-controls">
+            <button
+              id="btn-toggle-watcher"
+              type="button"
+              className={`btn btn-sm ${watcher?.enabled ? "btn-emerald" : "btn-secondary"}`}
+              disabled={savingWatcher}
+              onClick={() => handleWatcherPatch({ enabled: !(watcher?.enabled ?? true) })}
+            >
+              {watcher?.enabled ? "Следене: ВКЛ." : "Следене: ИЗКЛ."}
+            </button>
+
+            <select
+              id="select-watcher-interval"
+              className="form-select"
+              style={{ width: 148 }}
+              disabled={savingWatcher}
+              value={watcher?.intervalMinutes || 15}
+              onChange={(e) => handleWatcherPatch({ intervalMinutes: Number(e.target.value) })}
+              title="Интервал за автоматично прелистване на страниците"
+            >
+              <option value={5}>Проверка на 5 мин.</option>
+              <option value={15}>Проверка на 15 мин.</option>
+              <option value={30}>Проверка на 30 мин.</option>
+              <option value={60}>Проверка на 60 мин.</option>
+            </select>
+
+            <button
+              id="btn-watch-check-new"
+              type="button"
+              className="btn btn-primary"
+              disabled={scanState.running}
+              onClick={() => onRunWatcherScan("watch_new")}
+            >
+              <RefreshCw size={15} className={scanState.running ? "spin-icon" : ""} />
+              {scanState.running
+                ? "Прелистване..."
+                : runtimeMode === "node_server"
+                  ? "Провери за нови (всички стр.)"
+                  : "Обнови новите БЕЗ шатра"}
+            </button>
+
+            {runtimeMode === "node_server" && (
+              <button
+                id="btn-watch-full-pages"
+                type="button"
+                className="btn btn-secondary"
+                disabled={scanState.running}
+                onClick={() => onRunWatcherScan("full_all_pages")}
+                title="Прелиства отново всички страници и импортира всички коли БЕЗ шатра"
+              >
+                <Layers size={15} />
+                Прелисти всички страници
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="watcher-metrics-row">
+          <div className="watcher-stat">
+            <span className="watcher-stat-label">Прелистени страници</span>
+            <strong className="watcher-stat-val">
+              {totalPagesCrawled > 0 ? `${totalPagesCrawled} стр.` : "Всички"}
+            </strong>
+          </div>
+          <div className="watcher-stat highlight">
+            <span className="watcher-stat-label">Импортирани БЕЗ шатра</span>
+            <strong className="watcher-stat-val">{outdoorCars.length} коли</strong>
+          </div>
+          <div className="watcher-stat">
+            <span className="watcher-stat-label">Разпознати и пропуснати под шатра</span>
+            <strong className="watcher-stat-val">{skippedUnderTent} обяви</strong>
+          </div>
+          <div className="watcher-stat">
+            <span className="watcher-stat-label">Последна проверка (София)</span>
+            <strong className="watcher-stat-val">
+              {watcher?.lastCheckedSofia || "Актуална"}
+            </strong>
+          </div>
+        </div>
+
+        {recentImportedEvents.length > 0 && (
+          <div className="watcher-events-strip">
+            {recentImportedEvents.map((ev) => (
+              <div key={ev.id} className={`watcher-event-item ${ev.type}`}>
+                <span className="watcher-event-time">{ev.sofiaTime}</span>
+                <span>{ev.message}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Filter & Search Toolbar */}
       <div className="panel inventory-toolbar">
         <div className="toolbar-left">
           <div className="filter-segmented" role="tablist" aria-label="Филтър по тип снимки">
@@ -78,41 +258,53 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
               id="filter-outdoor-only"
               type="button"
               className={filterMode === "outdoor" ? "active" : ""}
-              onClick={() => setFilterMode("outdoor")}
+              onClick={() => {
+                setFilterMode("outdoor");
+                setUiPage(1);
+              }}
             >
-              Снимани навън ({outdoorCars.length})
+              Снимани БЕЗ шатра ({outdoorCars.length})
             </button>
             <button
               id="filter-all-cars"
               type="button"
               className={filterMode === "all" ? "active" : ""}
-              onClick={() => setFilterMode("all")}
+              onClick={() => {
+                setFilterMode("all");
+                setUiPage(1);
+              }}
             >
-              Всички сканирани ({inventory.length})
+              Всички импортирани ({inventory.length})
             </button>
             <button
               id="filter-indoor-rejected"
               type="button"
               className={filterMode === "indoor" ? "active" : ""}
-              onClick={() => setFilterMode("indoor")}
+              onClick={() => {
+                setFilterMode("indoor");
+                setUiPage(1);
+              }}
             >
-              Закрити / Филтрирани ({indoorCars.length})
+              Под шатра / Закрити ({indoorCars.length})
             </button>
           </div>
         </div>
 
         <div className="toolbar-right">
-          <select
-            id="select-scan-limit"
-            className="form-select"
-            style={{ width: 155 }}
-            value={scanLimit}
-            onChange={(e) => setScanLimit(Number(e.target.value))}
-          >
-            <option value={10}>Сканирай 10 обяви</option>
-            <option value={16}>Сканирай 16 обяви</option>
-            <option value={24}>Сканирай 24 обяви</option>
-          </select>
+          <div className="search-input-wrap">
+            <Search size={14} className="search-input-icon" />
+            <input
+              id="inventory-search-input"
+              type="search"
+              className="form-input search-input-field"
+              placeholder="Търси марка, модел, година..."
+              value={searchQuery}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                setUiPage(1);
+              }}
+            />
+          </div>
 
           <button
             id="btn-open-import-modal"
@@ -123,17 +315,6 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
             <FileCode2 size={16} />
             Импорт URL / HTML
           </button>
-
-          <button
-            id="btn-scan-inventory"
-            type="button"
-            className="btn btn-primary"
-            disabled={scanState.running}
-            onClick={() => onScan(scanLimit)}
-          >
-            <RefreshCw size={16} />
-            {scanState.running ? "Сканиране..." : "Сканирай isautovarna.mobile.bg"}
-          </button>
         </div>
       </div>
 
@@ -141,7 +322,12 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         <div className="progress-strip">
           <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13 }}>
             <strong>{scanState.message}</strong>
-            <span style={{ fontFamily: "var(--font-mono)" }}>{scanState.progress}%</span>
+            <span style={{ fontFamily: "var(--font-mono)" }}>
+              {scanState.currentPage && scanState.totalPages
+                ? `Стр. ${scanState.currentPage}/${scanState.totalPages} • `
+                : ""}
+              {scanState.progress}%
+            </span>
           </div>
           <div className="progress-bar-track">
             <div className="progress-bar-fill" style={{ width: `${scanState.progress}%` }} />
@@ -154,22 +340,25 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
           <div>
             <strong>Източник на автопарка: </strong>
             {diagnostics.activeSourceUsed === "mobile_bg"
-              ? "Директно сканиране от isautovarna.mobile.bg"
-              : "Официална синхронизация с каталога на Автокъща IS AUTO (isauto.net) + поддръжка на BG прокси за mobile.bg"}
+              ? "Директно многостранично прелистване от isautovarna.mobile.bg"
+              : "Официален каталог на Автокъща IS AUTO (isauto.net — всички страници) + CLIP Vision „БЕЗ шатра“"}
             {" — "}
             <span>
-              Анализирани <strong>{diagnostics.totalAnalyzed}</strong> обяви:{" "}
-              <strong>{diagnostics.outdoorSelectedCount}</strong> снимани навън (дневна светлина),{" "}
-              <strong>{diagnostics.indoorRejectedCount}</strong> филтрирани (закрито хале/навес).
+              Проверени <strong>{diagnostics.totalCandidatesFound}</strong> обяви (
+              <strong>{diagnostics.pagesCrawled || 1}</strong>/
+              <strong>{diagnostics.totalPages || 1}</strong> стр.):{" "}
+              <strong>{diagnostics.outdoorSelectedCount}</strong> импортирани БЕЗ шатра,{" "}
+              <strong>{diagnostics.skippedUnderTentCount ?? diagnostics.indoorRejectedCount}</strong>{" "}
+              пропуснати под шатра / закрито.
             </span>
           </div>
           <a
-            href="https://isautovarna.mobile.bg"
+            href="https://isauto.net/avtomobili-i-djipove"
             target="_blank"
             rel="noreferrer"
             className="btn btn-ghost btn-sm"
           >
-            isautovarna.mobile.bg <ExternalLink size={13} />
+            isauto.net <ExternalLink size={13} />
           </a>
         </div>
       )}
@@ -179,147 +368,228 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
           <Camera size={36} style={{ color: "var(--text-muted)", marginBottom: 10 }} />
           <h2 style={{ margin: "0 0 8px", fontSize: 18 }}>
             {scanState.running
-              ? "Зареждане и класифициране на снимките от IS AUTO Варна..."
-              : "Няма автомобили в избрания филтър"}
+              ? "Прелистване на страниците и разпознаване на коли БЕЗ шатра..."
+              : searchQuery.trim()
+                ? `Няма намерени коли за „${searchQuery.trim()}“`
+                : "Няма автомобили в избрания филтър"}
           </h2>
-          <p style={{ color: "var(--text-secondary)", maxWidth: 520, margin: "0 auto 18px" }}>
-            Натиснете „Сканирай isautovarna.mobile.bg“, за да извлечете автоматично автомобилите с
-            дневни външни снимки, техните цени, екстри и пълно описание.
+          <p style={{ color: "var(--text-secondary)", maxWidth: 540, margin: "0 auto 18px" }}>
+            Натиснете „Провери за нови (всички стр.)“, за да прелисти автоматично целия каталог и да
+            импортира само колите, снимани БЕЗ шатра.
           </p>
-          {!scanState.running && (
+          {!scanState.running && !searchQuery.trim() && (
             <button
               type="button"
               className="btn btn-primary"
-              onClick={() => onScan(scanLimit)}
+              onClick={() => onRunWatcherScan("watch_new")}
             >
-              <RefreshCw size={16} /> Сканирай сега
+              <RefreshCw size={16} /> Провери всички страници сега
             </button>
           )}
         </div>
       ) : (
-        <div className="car-grid">
-          {visibleCars.map((car) => {
-            const heroPhoto =
-              car.photos.find((p) => p.zone === "exterior" && !p.excluded) || car.photos[0];
-            const extCount = car.photos.filter((p) => p.zone === "exterior" && !p.excluded).length;
-            const intCount = car.photos.filter((p) => p.zone === "interior" && !p.excluded).length;
-            const quote = calculateCarLeasingQuote(car);
+        <>
+          <div className="car-grid">
+            {visibleCars.map((car) => {
+              const heroPhoto =
+                car.photos.find((p) => p.zone === "exterior" && !p.excluded) || car.photos[0];
+              const extCount = car.photos.filter(
+                (p) => p.zone === "exterior" && !p.excluded,
+              ).length;
+              const intCount = car.photos.filter(
+                (p) => p.zone === "interior" && !p.excluded,
+              ).length;
+              const quote = calculateCarLeasingQuote(car);
 
-            return (
-              <article key={car.id} className="car-card">
-                <div className="car-card-media">
-                  {heroPhoto && (
-                    <img
-                      src={heroPhoto.localPreviewUrl || heroPhoto.url}
-                      alt={car.title}
-                      loading="lazy"
-                    />
-                  )}
-                  <div className="car-badges-top">
-                    {car.isOutdoorDaylight ? (
-                      <span className="badge badge-outdoor">
-                        <Sun size={13} /> Outdoor Дневна • {Math.round(car.outdoorConfidence * 100)}%
-                      </span>
-                    ) : (
-                      <span className="badge badge-indoor">
-                        <Warehouse size={13} /> Закрито хале
-                      </span>
+              return (
+                <article key={car.id} className="car-card">
+                  <div className="car-card-media">
+                    {heroPhoto && (
+                      <img
+                        src={heroPhoto.localPreviewUrl || heroPhoto.url}
+                        alt={car.title}
+                        loading="lazy"
+                      />
                     )}
+                    <div className="car-badges-top">
+                      {car.isOutdoorDaylight ? (
+                        <span className="badge badge-outdoor">
+                          <Sun size={13} /> БЕЗ шатра • {Math.round(car.outdoorConfidence * 100)}%
+                        </span>
+                      ) : (
+                        <span className="badge badge-indoor">
+                          <Warehouse size={13} /> Под шатра / Закрито
+                        </span>
+                      )}
 
-                    {car.publishedInfo && (
-                      <span className="badge badge-published" title={car.publishedInfo.publishedAtSofia}>
-                        <ShieldCheck size={13} /> Публикувана
-                      </span>
-                    )}
-                  </div>
-
-                  <div className="car-badges-bottom">
-                    <span className="price-tag">{quote.priceBadgeText}</span>
-                    <span className="photo-split-tag">
-                      {extCount} Външни • {intCount} Вътрешни
-                    </span>
-                  </div>
-                </div>
-
-                <div className="car-card-body">
-                  <h3 className="car-card-title" title={car.title}>
-                    {car.title}
-                  </h3>
-
-                  <div className="specs-row">
-                    {car.specs.year > 0 && <span className="spec-chip">{car.specs.year} г.</span>}
-                    {car.specs.powerHp > 0 && (
-                      <span className="spec-chip">{car.specs.powerHp} к.с.</span>
-                    )}
-                    {car.specs.fuel && <span className="spec-chip">{car.specs.fuel}</span>}
-                    {car.specs.transmission && (
-                      <span className="spec-chip">{car.specs.transmission}</span>
-                    )}
-                    {car.specs.mileageKm > 0 && (
-                      <span className="spec-chip">
-                        {car.specs.mileageKm.toLocaleString("bg-BG").replace(/,/g, " ")} км
-                      </span>
-                    )}
-                  </div>
-
-                  {quote.hasPrice && (
-                    <div className="leasing-offer-strip">
-                      <div className="leasing-col">
-                        <span className="leasing-label">20% първоначална</span>
-                        <strong className="leasing-val">{quote.downPaymentValueText}</strong>
-                      </div>
-                      <div className="leasing-col highlight">
-                        <span className="leasing-label">Месечна вноска ({quote.termMonths} мес.)</span>
-                        <strong className="leasing-val">{quote.monthlyValueText}</strong>
-                      </div>
+                      {car.publishedInfo && (
+                        <span
+                          className="badge badge-published"
+                          title={car.publishedInfo.publishedAtSofia}
+                        >
+                          <ShieldCheck size={13} /> Публикувана
+                        </span>
+                      )}
                     </div>
-                  )}
 
-                  <p className="car-outdoor-note">{car.outdoorSummary}</p>
-
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                    <a
-                      href={car.sourceUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      style={{ fontSize: 12, color: "var(--text-secondary)", display: "inline-flex", alignItems: "center", gap: 4 }}
-                    >
-                      Оригинална обява <ExternalLink size={12} />
-                    </a>
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-sm"
-                      onClick={() => onToggleOutdoorManual(car.id, !car.isOutdoorDaylight)}
-                      title="Ръчна промяна на Outdoor статуса"
-                    >
-                      {car.isOutdoorDaylight ? "Маркирай закрита" : "Одобри като Outdoor"}
-                    </button>
+                    <div className="car-badges-bottom">
+                      <span className="price-tag">{quote.priceBadgeText}</span>
+                      <span className="photo-split-tag">
+                        {extCount} Външни • {intCount} Вътрешни
+                      </span>
+                    </div>
                   </div>
 
-                  <div className="car-card-actions">
-                    <button
-                      id={`btn-open-studio-${car.id}`}
-                      type="button"
-                      className="btn btn-primary"
-                      onClick={() => onSelectCarForStudio(car)}
+                  <div className="car-card-body">
+                    <h3 className="car-card-title" title={car.title}>
+                      {car.title}
+                    </h3>
+
+                    <div className="specs-row">
+                      {car.specs.year > 0 && <span className="spec-chip">{car.specs.year} г.</span>}
+                      {car.specs.powerHp > 0 && (
+                        <span className="spec-chip">{car.specs.powerHp} к.с.</span>
+                      )}
+                      {car.specs.fuel && <span className="spec-chip">{car.specs.fuel}</span>}
+                      {car.specs.transmission && (
+                        <span className="spec-chip">{car.specs.transmission}</span>
+                      )}
+                      {car.specs.mileageKm > 0 && (
+                        <span className="spec-chip">
+                          {car.specs.mileageKm.toLocaleString("bg-BG").replace(/,/g, " ")} км
+                        </span>
+                      )}
+                    </div>
+
+                    {quote.hasPrice && (
+                      <div className="leasing-offer-strip">
+                        <div className="leasing-col">
+                          <span className="leasing-label">20% първоначална</span>
+                          <strong className="leasing-val">{quote.downPaymentValueText}</strong>
+                        </div>
+                        <div className="leasing-col highlight">
+                          <span className="leasing-label">
+                            Месечна вноска ({quote.termMonths} мес.)
+                          </span>
+                          <strong className="leasing-val">{quote.monthlyValueText}</strong>
+                        </div>
+                      </div>
+                    )}
+
+                    <p className="car-outdoor-note">{car.outdoorSummary}</p>
+
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                      }}
                     >
-                      <Film size={15} /> Студио & Сценарий
-                    </button>
-                    <button
-                      id={`btn-quick-render-${car.id}`}
-                      type="button"
-                      className="btn btn-secondary"
-                      onClick={() => onQuickRenderCar(car)}
-                      title="Директно генериране на синхронизирано 9:16 видео"
-                    >
-                      <CheckCircle2 size={15} /> Бързо Видео
-                    </button>
+                      <a
+                        href={car.sourceUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        style={{
+                          fontSize: 12,
+                          color: "var(--text-secondary)",
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 4,
+                        }}
+                      >
+                        Оригинална обява <ExternalLink size={12} />
+                      </a>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={() => onToggleOutdoorManual(car.id, !car.isOutdoorDaylight)}
+                        title="Ръчна промяна на БЕЗ шатра статуса"
+                      >
+                        {car.isOutdoorDaylight ? "Маркирай под шатра" : "Одобри БЕЗ шатра"}
+                      </button>
+                    </div>
+
+                    <div className="car-card-actions">
+                      <button
+                        id={`btn-open-studio-${car.id}`}
+                        type="button"
+                        className="btn btn-primary"
+                        onClick={() => onSelectCarForStudio(car)}
+                      >
+                        <Film size={15} /> Студио & Сценарий
+                      </button>
+                      <button
+                        id={`btn-quick-render-${car.id}`}
+                        type="button"
+                        className="btn btn-secondary"
+                        onClick={() => onQuickRenderCar(car)}
+                        title="Директно генериране на синхронизирано 9:16 видео"
+                      >
+                        <CheckCircle2 size={15} /> Бързо Видео
+                      </button>
+                    </div>
                   </div>
-                </div>
-              </article>
-            );
-          })}
-        </div>
+                </article>
+              );
+            })}
+          </div>
+
+          {filteredCars.length > CARS_PER_UI_PAGE && (
+            <div className="panel pagination-bar">
+              <div style={{ fontSize: 13, color: "var(--text-secondary)" }}>
+                Показани{" "}
+                <strong>
+                  {showAllOnOnePage
+                    ? `1–${filteredCars.length}`
+                    : `${(safeUiPage - 1) * CARS_PER_UI_PAGE + 1}–${Math.min(
+                        filteredCars.length,
+                        safeUiPage * CARS_PER_UI_PAGE,
+                      )}`}
+                </strong>{" "}
+                от <strong>{filteredCars.length}</strong> автомобила
+              </div>
+
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                {!showAllOnOnePage && (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      disabled={safeUiPage <= 1}
+                      onClick={() => {
+                        setUiPage((p) => Math.max(1, p - 1));
+                        window.scrollTo({ top: 0, behavior: "smooth" });
+                      }}
+                    >
+                      <ChevronLeft size={14} /> Предишна
+                    </button>
+                    <span style={{ fontFamily: "var(--font-mono)", fontSize: 13, padding: "0 6px" }}>
+                      Стр. {safeUiPage} / {totalUiPages}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      disabled={safeUiPage >= totalUiPages}
+                      onClick={() => {
+                        setUiPage((p) => Math.min(totalUiPages, p + 1));
+                        window.scrollTo({ top: 0, behavior: "smooth" });
+                      }}
+                    >
+                      Следваща <ChevronRight size={14} />
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => setShowAllOnOnePage((v) => !v)}
+                >
+                  {showAllOnOnePage ? "По страници (24)" : `Покажи всички (${filteredCars.length})`}
+                </button>
+              </div>
+            </div>
+          )}
+        </>
       )}
 
       {showImportModal && (
@@ -327,8 +597,8 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
             <div className="panel-header">
               <div>
-                <h2>Директен импорт на обява от mobile.bg</h2>
-                <p>Поставете линк към обява от isautovarna.mobile.bg или HTML кода (Ctrl+U)</p>
+                <h2>Директен импорт на обява от mobile.bg / isauto.net</h2>
+                <p>Поставете линк към обява или HTML кода (Ctrl+U)</p>
               </div>
               <button
                 type="button"
@@ -338,17 +608,21 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                 Затвори
               </button>
             </div>
-            <form className="panel-body" onSubmit={handleImportSubmit} style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <form
+              className="panel-body"
+              onSubmit={handleImportSubmit}
+              style={{ display: "flex", flexDirection: "column", gap: 14 }}
+            >
               {importError && <div className="alert-banner error">{importError}</div>}
 
               <div className="form-group">
                 <label className="form-label" htmlFor="import-url-input">
-                  URL адрес на обявата в mobile.bg
+                  URL адрес на обявата
                 </label>
                 <input
                   id="import-url-input"
                   className="form-input"
-                  placeholder="https://www.mobile.bg/obiava-11793115798774775-audi-a6-..."
+                  placeholder="https://isauto.net/avtomobili-i-djipove/... или mobile.bg/obiava-..."
                   value={importUrl}
                   onChange={(e) => setImportUrl(e.target.value)}
                 />
@@ -362,7 +636,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                   id="import-html-input"
                   className="segment-textarea"
                   style={{ minHeight: 130, fontFamily: "var(--font-mono)", fontSize: 12 }}
-                  placeholder="Поставете HTML изходния код от View Page Source (Ctrl+U) на обявата в mobile.bg..."
+                  placeholder="Поставете HTML изходния код от View Page Source (Ctrl+U)..."
                   value={importHtml}
                   onChange={(e) => setImportHtml(e.target.value)}
                 />

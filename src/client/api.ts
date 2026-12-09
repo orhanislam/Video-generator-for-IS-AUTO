@@ -1,6 +1,8 @@
 import type {
   AutopilotConfig,
   CarListing,
+  CatalogWatcherConfig,
+  CatalogWatcherState,
   PhotoZone,
   PublishedCarRecord,
   RenderedVideoJob,
@@ -23,6 +25,7 @@ export type ClientCarListing = Omit<CarListing, "photos"> & {
 
 export interface BootstrapResponse {
   ok: boolean;
+  runtimeMode?: "node_server" | "static_cloud";
   sofiaClock: {
     dateYmd: string;
     timeHm: string;
@@ -33,8 +36,11 @@ export interface BootstrapResponse {
     running: boolean;
     message: string;
     progress: number;
+    currentPage?: number;
+    totalPages?: number;
   };
   autopilotBusy: boolean;
+  watcher?: CatalogWatcherState;
   settings: StudioSettings;
   autopilot: AutopilotConfig;
   inventory: ClientCarListing[];
@@ -61,6 +67,10 @@ async function detectMode(): Promise<"node_server" | "static_cloud"> {
   return runtimeMode;
 }
 
+export async function getStudioRuntimeMode(): Promise<"node_server" | "static_cloud"> {
+  return detectMode();
+}
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...init,
@@ -77,26 +87,73 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const studioApi = {
-  bootstrap: async () =>
-    (await detectMode()) === "static_cloud"
-      ? serverlessStudioApi.bootstrap()
-      : requestJson<BootstrapResponse>("/api/bootstrap"),
+  bootstrap: async () => {
+    const mode = await detectMode();
+    if (mode === "static_cloud") {
+      return serverlessStudioApi.bootstrap();
+    }
+    const res = await requestJson<BootstrapResponse>("/api/bootstrap");
+    return { ...res, runtimeMode: "node_server" as const };
+  },
 
-  scanInventory: async (params?: { dealerUrl?: string; maxCars?: number; proxyUrl?: string }) =>
+  scanInventory: async (params?: {
+    dealerUrl?: string;
+    maxCars?: number;
+    proxyUrl?: string;
+    mode?: "watch_new" | "full_all_pages";
+    strictNoTentOnly?: boolean;
+  }) =>
     (await detectMode()) === "static_cloud"
       ? serverlessStudioApi.scanInventory()
-      : requestJson<{ ok: boolean; cars: ClientCarListing[]; diagnostics: ScanDiagnostics }>(
-          "/api/scan",
-          {
-            method: "POST",
-            body: JSON.stringify(params || {}),
-          },
-        ),
+      : requestJson<{
+          ok: boolean;
+          cars: ClientCarListing[];
+          newlyImportedCount?: number;
+          diagnostics: ScanDiagnostics;
+          watcher?: CatalogWatcherState;
+        }>("/api/scan", {
+          method: "POST",
+          body: JSON.stringify(params || {}),
+        }),
 
   getScanStatus: async () =>
     (await detectMode()) === "static_cloud"
       ? serverlessStudioApi.getScanStatus()
-      : requestJson<{ ok: boolean; scanState: BootstrapResponse["scanState"] }>("/api/scan/status"),
+      : requestJson<{
+          ok: boolean;
+          scanState: BootstrapResponse["scanState"];
+          watcher?: CatalogWatcherState;
+        }>("/api/scan/status"),
+
+  getWatcherStatus: async () =>
+    (await detectMode()) === "static_cloud"
+      ? serverlessStudioApi.getWatcherStatus()
+      : requestJson<{ ok: boolean; watcher: CatalogWatcherState }>("/api/watcher/status"),
+
+  saveWatcherConfig: async (patch: Partial<CatalogWatcherConfig>) =>
+    (await detectMode()) === "static_cloud"
+      ? serverlessStudioApi.saveWatcherConfig(patch)
+      : requestJson<{ ok: boolean; watcher: CatalogWatcherState }>("/api/watcher/config", {
+          method: "POST",
+          body: JSON.stringify(patch),
+        }),
+
+  runWatcherNow: async (params?: {
+    mode?: "watch_new" | "full_all_pages";
+    strictNoTentOnly?: boolean;
+  }) =>
+    (await detectMode()) === "static_cloud"
+      ? serverlessStudioApi.runWatcherNow()
+      : requestJson<{
+          ok: boolean;
+          cars: ClientCarListing[];
+          newlyImportedCount: number;
+          diagnostics: ScanDiagnostics;
+          watcher: CatalogWatcherState;
+        }>("/api/watcher/run-now", {
+          method: "POST",
+          body: JSON.stringify(params || {}),
+        }),
 
   importListing: async (params: { url?: string; html?: string }) =>
     (await detectMode()) === "static_cloud"

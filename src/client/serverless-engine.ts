@@ -1,5 +1,7 @@
 import type {
   AutopilotConfig,
+  CatalogWatcherConfig,
+  CatalogWatcherState,
   PhotoZone,
   PublishedCarRecord,
   RenderedVideoJob,
@@ -25,12 +27,13 @@ import { parseMobileBgHtmlInBrowser, renderCarVideoInBrowser } from "./browser-v
 
 const BUILD_TAG =
   (typeof import.meta !== "undefined" && import.meta.url
-    ? import.meta.url.split("/").pop()?.split("?")[0] || "v4"
-    : "v4"
-  ).replace(/[^a-zA-Z0-9_-]/g, "") || "v4";
+    ? import.meta.url.split("/").pop()?.split("?")[0] || "v5"
+    : "v5"
+  ).replace(/[^a-zA-Z0-9_-]/g, "") || "v5";
 
 const LS_SETTINGS = "isauto_studio_settings_v1";
 const LS_AUTOPILOT = "isauto_studio_autopilot_v1";
+const LS_WATCHER_CFG = "isauto_studio_watcher_cfg_v1";
 const LS_INVENTORY = `isauto_studio_inventory_${BUILD_TAG}`;
 const LS_JOBS = "isauto_studio_jobs_v1";
 const LS_LEDGER = "isauto_studio_ledger_v1";
@@ -85,14 +88,86 @@ function writeLs(key: string, val: unknown): void {
 
 let cachedSeed: BootstrapResponse | null = null;
 
-async function getSeed(): Promise<BootstrapResponse> {
-  if (cachedSeed) return cachedSeed;
-  const res = await fetch(`./static-data/bootstrap.json?v=${encodeURIComponent(BUILD_TAG)}`, {
-    cache: "no-cache",
+async function getSeed(forceFresh = false): Promise<BootstrapResponse> {
+  if (cachedSeed && !forceFresh) return cachedSeed;
+  const cacheBust = forceFresh ? `t=${Date.now()}` : `v=${encodeURIComponent(BUILD_TAG)}`;
+  const res = await fetch(`./static-data/bootstrap.json?${cacheBust}`, {
+    cache: forceFresh ? "no-store" : "no-cache",
   });
   if (!res.ok) throw new Error("Неуспешно зареждане на статичния каталог.");
   cachedSeed = (await res.json()) as BootstrapResponse;
   return cachedSeed;
+}
+
+function buildStaticWatcherState(seed: BootstrapResponse): CatalogWatcherState {
+  const savedCfg = readLs<Partial<CatalogWatcherConfig>>(LS_WATCHER_CFG, {});
+  const base = seed.watcher;
+  return {
+    enabled: savedCfg.enabled ?? base?.enabled ?? true,
+    intervalMinutes: savedCfg.intervalMinutes ?? base?.intervalMinutes ?? 30,
+    strictNoTentOnly: savedCfg.strictNoTentOnly ?? base?.strictNoTentOnly ?? true,
+    scanAllPages: savedCfg.scanAllPages ?? base?.scanAllPages ?? true,
+    useGeminiTieBreaker: savedCfg.useGeminiTieBreaker ?? base?.useGeminiTieBreaker ?? true,
+    running: false,
+    currentPage: base?.currentPage || seed.diagnostics?.pagesCrawled || 0,
+    totalPages: base?.totalPages || seed.diagnostics?.totalPages || 0,
+    progress: 100,
+    message:
+      base?.message ||
+      `Облачен 24/7 скенер БЕЗ шатра (${seed.inventory.filter((c) => c.isOutdoorDaylight).length} активни коли).`,
+    lastCheckedAt: base?.lastCheckedAt || seed.diagnostics?.finishedAt,
+    lastCheckedSofia: base?.lastCheckedSofia,
+    nextCheckAt: base?.nextCheckAt,
+    nextCheckSofia: base?.nextCheckSofia,
+    totalScreenedCached: base?.totalScreenedCached || seed.diagnostics?.totalCandidatesFound || 0,
+    totalNoTentKnown:
+      base?.totalNoTentKnown || seed.inventory.filter((c) => c.isOutdoorDaylight).length,
+    totalUnderTentSkipped:
+      base?.totalUnderTentSkipped || seed.diagnostics?.skippedUnderTentCount || 0,
+    lastRunNewImported: base?.lastRunNewImported ?? seed.diagnostics?.newlyImportedCount ?? 0,
+    lastRunSkippedTent: base?.lastRunSkippedTent ?? seed.diagnostics?.skippedUnderTentCount ?? 0,
+    lastRunPagesCrawled: base?.lastRunPagesCrawled ?? seed.diagnostics?.pagesCrawled ?? 0,
+    recentEvents: base?.recentEvents || [],
+  };
+}
+
+function mergeCloudInventoryWithLocalOverrides(
+  seedCars: ClientCarListing[],
+  localCars: ClientCarListing[],
+): { merged: ClientCarListing[]; newlyAddedCount: number } {
+  const localById = new Map(localCars.map((c) => [c.id, c]));
+  const manual = localCars.filter((c) => c.source === "manual_import");
+  let newlyAddedCount = 0;
+
+  const mergedCloud = seedCars
+    .filter((sc) => !manual.some((m) => m.id === sc.id))
+    .map((sc) => {
+      const prev = localById.get(sc.id);
+      if (!prev) {
+        newlyAddedCount++;
+        return sc;
+      }
+      // Preserve any local manual photo zone/exclusion edits
+      const overridesByPhotoId = new Map(
+        prev.photos.filter((p) => p.manualOverride || p.excluded).map((p) => [p.id, p]),
+      );
+      if (overridesByPhotoId.size === 0) return sc;
+      return {
+        ...sc,
+        photos: sc.photos.map((p) => {
+          const ov = overridesByPhotoId.get(p.id);
+          return ov
+            ? {
+                ...p,
+                ...(ov.manualOverride ? { zone: ov.zone, manualOverride: true } : {}),
+                ...(ov.excluded ? { excluded: true } : {}),
+              }
+            : p;
+        }),
+      };
+    });
+
+  return { merged: [...manual, ...mergedCloud], newlyAddedCount };
 }
 
 function buildCaption(car: ClientCarListing): string {
@@ -172,7 +247,7 @@ async function loadStaticCarBundle(carId: string): Promise<StaticCarBundle> {
 
 export const serverlessStudioApi = {
   async bootstrap(): Promise<BootstrapResponse> {
-    const seed = await getSeed();
+    const seed = await getSeed(false);
     const sofiaClock = getSofiaClockNow();
     const rawSettings = readLs<StudioSettings & { _islamicReelsStudioPriorityV1?: boolean }>(
       LS_SETTINGS,
@@ -196,7 +271,13 @@ export const serverlessStudioApi = {
     }
     const autopilot = readLs<AutopilotConfig>(LS_AUTOPILOT, seed.autopilot);
     const ledger = readLs<PublishedCarRecord[]>(LS_LEDGER, seed.ledger || []);
-    const rawInv = readLs<ClientCarListing[]>(LS_INVENTORY, seed.inventory);
+    const storedInv = readLs<ClientCarListing[]>(LS_INVENTORY, []);
+    const mergedInv =
+      storedInv.length > 0
+        ? mergeCloudInventoryWithLocalOverrides(seed.inventory, storedInv).merged
+        : seed.inventory;
+    writeLs(LS_INVENTORY, mergedInv);
+
     const rawJobs = readLs<RenderedVideoJob[]>(LS_JOBS, seed.jobs);
     const jobs = rawJobs.map((j) =>
       j.videoUrl?.startsWith("blob:") && !inMemoryBlobs.has(j.id)
@@ -208,11 +289,15 @@ export const serverlessStudioApi = {
         : j,
     );
 
+    const watcher = buildStaticWatcherState(seed);
+
     return {
       ok: true,
+      runtimeMode: "static_cloud",
       sofiaClock,
-      scanState: { running: false, message: "Готов", progress: 100 },
+      scanState: { running: false, message: watcher.message, progress: 100 },
       autopilotBusy: false,
+      watcher,
       settings: {
         ...seed.settings,
         ...settings,
@@ -228,7 +313,7 @@ export const serverlessStudioApi = {
         serverSofiaTime: sofiaClock.timeHms,
         serverSofiaDate: sofiaClock.fullBulgarianText,
       },
-      inventory: hydratePublishedFlag(rawInv, ledger),
+      inventory: hydratePublishedFlag(mergedInv, ledger),
       diagnostics: seed.diagnostics,
       jobs,
       ledger,
@@ -238,29 +323,67 @@ export const serverlessStudioApi = {
   async scanInventory(): Promise<{
     ok: boolean;
     cars: ClientCarListing[];
+    newlyImportedCount?: number;
     diagnostics: ScanDiagnostics;
+    watcher: CatalogWatcherState;
   }> {
-    const seed = await getSeed();
+    return this.runWatcherNow();
+  },
+
+  async getScanStatus() {
+    const seed = await getSeed(false);
+    const watcher = buildStaticWatcherState(seed);
+    return {
+      ok: true,
+      scanState: { running: false, message: watcher.message, progress: 100 },
+      watcher,
+    };
+  },
+
+  async getWatcherStatus() {
+    const seed = await getSeed(true);
+    return {
+      ok: true,
+      watcher: buildStaticWatcherState(seed),
+    };
+  },
+
+  async saveWatcherConfig(patch: Partial<CatalogWatcherConfig>) {
+    const prev = readLs<Partial<CatalogWatcherConfig>>(LS_WATCHER_CFG, {});
+    writeLs(LS_WATCHER_CFG, { ...prev, ...patch });
+    const seed = await getSeed(false);
+    return {
+      ok: true,
+      watcher: buildStaticWatcherState(seed),
+    };
+  },
+
+  async runWatcherNow(): Promise<{
+    ok: boolean;
+    cars: ClientCarListing[];
+    newlyImportedCount: number;
+    diagnostics: ScanDiagnostics;
+    watcher: CatalogWatcherState;
+  }> {
+    const seed = await getSeed(true);
     const ledger = readLs<PublishedCarRecord[]>(LS_LEDGER, seed.ledger || []);
-    const existing = readLs<ClientCarListing[]>(LS_INVENTORY, seed.inventory);
-    const manual = existing.filter((c) => c.source === "manual_import");
-    const merged = [
-      ...manual,
-      ...seed.inventory.filter((s) => !manual.some((m) => m.id === s.id)),
-    ];
+    const existing = readLs<ClientCarListing[]>(LS_INVENTORY, []);
+    const { merged, newlyAddedCount } = mergeCloudInventoryWithLocalOverrides(
+      seed.inventory,
+      existing,
+    );
     writeLs(LS_INVENTORY, merged);
+    const watcher = buildStaticWatcherState(seed);
     return {
       ok: true,
       cars: hydratePublishedFlag(merged, ledger),
+      newlyImportedCount: newlyAddedCount,
       diagnostics: {
         ...(seed.diagnostics as ScanDiagnostics),
         finishedAt: Date.now(),
       },
+      watcher,
     };
-  },
-
-  async getScanStatus() {
-    return { ok: true, scanState: { running: false, message: "Готов", progress: 100 } };
   },
 
   async importListing(params: { url?: string; html?: string }) {
@@ -325,8 +448,8 @@ export const serverlessStudioApi = {
         ...c,
         isOutdoorDaylight,
         outdoorSummary: isOutdoorDaylight
-          ? "Снимана навън (Одобрена ръчно)"
-          : "Маркирана като закрита снимка",
+          ? "Снимана БЕЗ шатра (Одобрена ръчно)"
+          : "Под шатра / Закрито (Маркирана ръчно)",
       };
       return updatedCar;
     });

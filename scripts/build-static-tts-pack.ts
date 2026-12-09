@@ -173,8 +173,23 @@ async function main() {
   const outManifestPath = path.join(dataDir, "cache", "car-tts-packs.json");
   await fs.mkdir(cacheDir, { recursive: true });
 
-  const cars: CarListing[] = JSON.parse(
+  const onlyIdsArg = process.argv.find((a) => a.startsWith("--only-car-ids="));
+  const onlyIdsSet = onlyIdsArg
+    ? new Set(
+        onlyIdsArg
+          .slice("--only-car-ids=".length)
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean),
+      )
+    : null;
+
+  const allInventory: CarListing[] = JSON.parse(
     await fs.readFile(path.join(dataDir, "inventory.json"), "utf-8"),
+  );
+  // Only pre-master studio TTS packs for БЕЗ ШАТРА (outdoor daylight) cars (or explicitly requested IDs)
+  const cars = allInventory.filter((car) =>
+    onlyIdsSet ? onlyIdsSet.has(car.id) : car.isOutdoorDaylight !== false,
   );
 
   const presets: ScriptStylePreset[] = ["dynamic_reel", "luxury_review", "leasing_offer"];
@@ -189,22 +204,28 @@ async function main() {
     commonPack[key] = await synthesizeStudioBorislavPackClip(key, cacheDir);
   }
 
-  const allCarPacks: Record<string, Record<string, PrebundledTtsClip>> = {};
+  let allCarPacks: Record<string, Record<string, PrebundledTtsClip>> = {};
+  if (onlyIdsSet) {
+    try {
+      allCarPacks = JSON.parse(await fs.readFile(outManifestPath, "utf-8"));
+    } catch {
+      allCarPacks = {};
+    }
+  }
 
-  for (const car of cars) {
+  const concurrency = 4;
+  for (let cIdx = 0; cIdx < cars.length; cIdx++) {
+    const car = cars[cIdx];
     const texts = Array.from(
       new Set(
         presets.flatMap((preset) => {
           const segs = buildDeterministicBulgarianScript(car, preset);
-          const list = segs.map((s) => normalizeKey(s.text)).filter(Boolean);
-          const full = normalizeKey(segs.map((s) => s.text.trim()).filter(Boolean).join(" "));
-          return full ? [...list, full] : list;
+          return segs.map((s) => normalizeKey(s.text)).filter(Boolean);
         }),
       ),
     );
 
     const carPack: Record<string, PrebundledTtsClip> = { ...commonPack };
-    const concurrency = 2;
     for (let i = 0; i < texts.length; i += concurrency) {
       const slice = texts.slice(i, i + concurrency);
       await Promise.all(
@@ -216,8 +237,14 @@ async function main() {
 
     allCarPacks[car.id] = carPack;
     console.log(
-      `[tts-pack] ✔ ${car.id}: pre-mastered ${Object.keys(carPack).length} BorislavNeural studio clips + WordBoundary JSON`,
+      `[tts-pack] ✔ (${cIdx + 1}/${cars.length}) ${car.id}: pre-mastered ${Object.keys(carPack).length} BorislavNeural studio clips + WordBoundary JSON`,
     );
+  }
+
+  // Prune any cars no longer in inventory
+  const activeIds = new Set(allInventory.map((c) => c.id));
+  for (const id of Object.keys(allCarPacks)) {
+    if (!activeIds.has(id)) delete allCarPacks[id];
   }
 
   await fs.writeFile(outManifestPath, JSON.stringify(allCarPacks), "utf-8");

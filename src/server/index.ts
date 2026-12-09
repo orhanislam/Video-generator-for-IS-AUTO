@@ -11,7 +11,14 @@ import type {
   ScriptSegment,
 } from "../shared/types.js";
 import { isAutopilotBusy, runAutopilotCycle, startAutopilotScheduler } from "./autopilot.js";
-import { importSingleListing, scanIsAutoInventory } from "./scraper.js";
+import { importSingleListing } from "./scraper.js";
+import {
+  getCatalogWatcherSnapshot,
+  isCatalogWatcherRunning,
+  runCatalogWatchCycle,
+  startCatalogWatcher,
+  updateCatalogWatcherConfig,
+} from "./watcher.js";
 import {
   assignSynchronizedPhotosToSegments,
   detectZoneFromBulgarianText,
@@ -50,7 +57,13 @@ app.use(express.json({ limit: "12mb" }));
 app.use("/media/photos", express.static(PHOTO_CACHE_DIR, { maxAge: "7d" }));
 app.use("/media/renders", express.static(RENDERS_DIR, { maxAge: "1h" }));
 
-let activeScanState: { running: boolean; message: string; progress: number } = {
+let activeScanState: {
+  running: boolean;
+  message: string;
+  progress: number;
+  currentPage?: number;
+  totalPages?: number;
+} = {
   running: false,
   message: "Готов за сканиране",
   progress: 0,
@@ -84,20 +97,32 @@ app.get("/api/health", (_req, res) => {
 app.get("/api/bootstrap", async (_req, res) => {
   try {
     await ensureDataDirs();
-    const [settings, autopilot, inventory, diagnostics, jobs, ledger] = await Promise.all([
+    const [settings, autopilot, inventory, diagnostics, jobs, ledger, watcher] = await Promise.all([
       readSettings(),
       readAutopilotConfig(),
       readInventory(),
       readScanDiagnostics(),
       readJobs(),
       readPublishedLedger(),
+      getCatalogWatcherSnapshot(),
     ]);
+
+    const mergedScanState = watcher.running
+      ? {
+          running: true,
+          message: watcher.message,
+          progress: watcher.progress,
+          currentPage: watcher.currentPage,
+          totalPages: watcher.totalPages,
+        }
+      : activeScanState;
 
     res.json({
       ok: true,
       sofiaClock: getSofiaTime(),
-      scanState: activeScanState,
+      scanState: mergedScanState,
       autopilotBusy: isAutopilotBusy(),
+      watcher,
       settings: toClientSafeSettings(settings),
       autopilot: toClientSafeAutopilotConfig(autopilot),
       inventory: decorateCarsWithLocalPhotoUrls(inventory),
@@ -110,36 +135,56 @@ app.get("/api/bootstrap", async (_req, res) => {
   }
 });
 
-// 2. Scan IS AUTO Varna Inventory (isautovarna.mobile.bg)
+// 2. Scan IS AUTO Varna Inventory (all pages, visual БЕЗ ШАТРА filter)
 app.post("/api/scan", async (req, res) => {
-  if (activeScanState.running) {
-    res.status(409).json({ ok: false, error: "В момента вече тече сканиране на обявите." });
+  if (activeScanState.running || isCatalogWatcherRunning()) {
+    res.status(409).json({ ok: false, error: "В момента вече тече прелистване и сканиране на обявите." });
     return;
   }
 
-  activeScanState = { running: true, message: "Стартиране на скенера...", progress: 3 };
+  activeScanState = { running: true, message: "Стартиране на многостраничния скенер БЕЗ шатра...", progress: 3 };
   try {
     const settings = await readSettings();
-    const maxCars = Number(req.body?.maxCars || settings.maxScanCars || 16);
+    const maxCars = req.body?.maxCars !== undefined ? Number(req.body.maxCars) : 0;
+    const mode = req.body?.mode === "full_all_pages" ? "full_all_pages" : "watch_new";
+    const strictNoTentOnly =
+      req.body?.strictNoTentOnly !== undefined ? Boolean(req.body.strictNoTentOnly) : true;
     const dealerUrl = String(req.body?.dealerUrl || settings.dealerUrl || "https://isautovarna.mobile.bg");
     const proxyUrl = String(
       req.body?.proxyUrl !== undefined ? req.body.proxyUrl : settings.mobileBgProxyUrl || "",
     );
 
-    const result = await scanIsAutoInventory({
+    const result = await runCatalogWatchCycle({
       dealerUrl,
       proxyUrl,
       maxCars,
-      onProgress: (msg, pct) => {
-        activeScanState = { running: true, message: msg, progress: pct };
+      mode,
+      strictNoTentOnly,
+      trigger: "manual",
+      onProgress: (msg, pct, meta) => {
+        activeScanState = {
+          running: true,
+          message: msg,
+          progress: pct,
+          currentPage: meta?.currentPage,
+          totalPages: meta?.totalPages,
+        };
       },
     });
 
-    activeScanState = { running: false, message: "Сканирането завърши!", progress: 100 };
+    if (!result.ok) {
+      activeScanState = { running: false, message: result.error || "Грешка", progress: 0 };
+      res.status(500).json({ ok: false, error: result.error || "Грешка при сканиране" });
+      return;
+    }
+
+    activeScanState = { running: false, message: result.watcher.message, progress: 100 };
     res.json({
       ok: true,
       cars: decorateCarsWithLocalPhotoUrls(result.cars),
+      newlyImportedCount: result.newlyImportedCars.length,
       diagnostics: result.diagnostics,
+      watcher: result.watcher,
     });
   } catch (err: any) {
     activeScanState = {
@@ -151,8 +196,83 @@ app.post("/api/scan", async (req, res) => {
   }
 });
 
-app.get("/api/scan/status", (_req, res) => {
-  res.json({ ok: true, scanState: activeScanState });
+app.get("/api/scan/status", async (_req, res) => {
+  const watcher = await getCatalogWatcherSnapshot();
+  const scanState = watcher.running
+    ? {
+        running: true,
+        message: watcher.message,
+        progress: watcher.progress,
+        currentPage: watcher.currentPage,
+        totalPages: watcher.totalPages,
+      }
+    : activeScanState;
+  res.json({ ok: true, scanState, watcher });
+});
+
+// 2b. Continuous Paginated "БЕЗ ШАТРА" Catalog Watcher Endpoints
+app.get("/api/watcher/status", async (_req, res) => {
+  try {
+    const watcher = await getCatalogWatcherSnapshot();
+    res.json({ ok: true, watcher });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err?.message || String(err) });
+  }
+});
+
+app.post("/api/watcher/config", async (req, res) => {
+  try {
+    const watcher = await updateCatalogWatcherConfig(req.body || {});
+    res.json({ ok: true, watcher });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err?.message || String(err) });
+  }
+});
+
+app.post("/api/watcher/run-now", async (req, res) => {
+  if (activeScanState.running || isCatalogWatcherRunning()) {
+    res.status(409).json({ ok: false, error: "Вече тече проверка за нови обяви БЕЗ шатра." });
+    return;
+  }
+
+  const mode = req.body?.mode === "full_all_pages" ? "full_all_pages" : "watch_new";
+  activeScanState = { running: true, message: "Проверка за нови обяви БЕЗ шатра...", progress: 3 };
+  try {
+    const result = await runCatalogWatchCycle({
+      mode,
+      trigger: "manual",
+      strictNoTentOnly:
+        req.body?.strictNoTentOnly !== undefined ? Boolean(req.body.strictNoTentOnly) : undefined,
+      onProgress: (msg, pct, meta) => {
+        activeScanState = {
+          running: true,
+          message: msg,
+          progress: pct,
+          currentPage: meta?.currentPage,
+          totalPages: meta?.totalPages,
+        };
+      },
+    });
+    activeScanState = {
+      running: false,
+      message: result.watcher.message,
+      progress: result.ok ? 100 : 0,
+    };
+    if (!result.ok) {
+      res.status(500).json({ ok: false, error: result.error, watcher: result.watcher });
+      return;
+    }
+    res.json({
+      ok: true,
+      cars: decorateCarsWithLocalPhotoUrls(result.cars),
+      newlyImportedCount: result.newlyImportedCars.length,
+      diagnostics: result.diagnostics,
+      watcher: result.watcher,
+    });
+  } catch (err: any) {
+    activeScanState = { running: false, message: `Грешка: ${err?.message || err}`, progress: 0 };
+    res.status(500).json({ ok: false, error: err?.message || String(err) });
+  }
 });
 
 // 3. Direct URL / Pasted HTML Import from mobile.bg
@@ -259,8 +379,8 @@ app.patch("/api/cars/:carId/outdoor", async (req, res) => {
       ...car,
       isOutdoorDaylight,
       outdoorSummary: isOutdoorDaylight
-        ? "Снимана навън (Одобрена ръчно)"
-        : "Маркирана като закрита снимка (Филтрирана)",
+        ? "Снимана БЕЗ шатра (Одобрена ръчно)"
+        : "Под шатра / Закрито (Маркирана ръчно)",
     }));
     if (!updated) {
       res.status(404).json({ ok: false, error: "Автомобилът не е намерен." });
@@ -527,6 +647,7 @@ app.get("*", async (req, res, next) => {
 async function boot(): Promise<void> {
   await ensureDataDirs();
   startAutopilotScheduler();
+  startCatalogWatcher();
 
   app.listen(PORT, "0.0.0.0", () => {
     console.log(
@@ -534,25 +655,33 @@ async function boot(): Promise<void> {
     );
   });
 
-  // Auto-populate initial real IS AUTO Varna outdoor inventory on first boot if empty
+  // Auto-populate initial real IS AUTO Varna БЕЗ ШАТРА inventory on first boot if empty
   const existing = await readInventory();
   if (existing.length === 0) {
-    console.log("[is-auto-studio] First boot: scanning initial IS AUTO Varna outdoor inventory...");
+    console.log("[is-auto-studio] First boot: scanning all pages for БЕЗ ШАТРА cars...");
     activeScanState = {
       running: true,
-      message: "Първоначално зареждане на наличните коли от IS AUTO Варна...",
-      progress: 10,
+      message: "Първоначално прелистване на всички страници за коли БЕЗ шатра...",
+      progress: 5,
     };
-    scanIsAutoInventory({
-      maxCars: 12,
-      onProgress: (msg, pct) => {
-        activeScanState = { running: true, message: msg, progress: pct };
+    runCatalogWatchCycle({
+      mode: "full_all_pages",
+      strictNoTentOnly: true,
+      trigger: "boot",
+      onProgress: (msg, pct, meta) => {
+        activeScanState = {
+          running: true,
+          message: msg,
+          progress: pct,
+          currentPage: meta?.currentPage,
+          totalPages: meta?.totalPages,
+        };
       },
     })
       .then((r) => {
-        activeScanState = { running: false, message: "Готов", progress: 100 };
+        activeScanState = { running: false, message: r.watcher.message, progress: 100 };
         console.log(
-          `[is-auto-studio] Initial scan ready: ${r.diagnostics.outdoorSelectedCount} outdoor daylight cars loaded.`,
+          `[is-auto-studio] Initial scan ready: ${r.cars.filter((c) => c.isOutdoorDaylight).length} БЕЗ ШАТРА cars loaded.`,
         );
       })
       .catch((err) => {

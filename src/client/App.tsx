@@ -1,7 +1,9 @@
-import React, { useEffect, useState } from "react";
-import { Bot, Car, Clapperboard, Clock, FolderKanban } from "lucide-react";
+import React, { useEffect, useRef, useState } from "react";
+import { Bot, Car, Clapperboard, Clock, FolderKanban, Radar } from "lucide-react";
 import type {
   AutopilotConfig,
+  CatalogWatcherConfig,
+  CatalogWatcherState,
   PublishedCarRecord,
   RenderedVideoJob,
   ScanDiagnostics,
@@ -19,25 +21,40 @@ export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<StudioTab>("inventory");
   const [loading, setLoading] = useState(true);
   const [globalError, setGlobalError] = useState("");
+  const [runtimeMode, setRuntimeMode] = useState<"node_server" | "static_cloud">("static_cloud");
 
   const [sofiaTimeText, setSofiaTimeText] = useState("--:--:--");
-  const [scanState, setScanState] = useState({ running: false, message: "Готов", progress: 0 });
+  const [scanState, setScanState] = useState<{
+    running: boolean;
+    message: string;
+    progress: number;
+    currentPage?: number;
+    totalPages?: number;
+  }>({ running: false, message: "Готов", progress: 0 });
   const [autopilotBusy, setAutopilotBusy] = useState(false);
 
   const [settings, setSettings] = useState<StudioSettings | null>(null);
   const [autopilot, setAutopilot] = useState<AutopilotConfig | null>(null);
+  const [watcher, setWatcher] = useState<CatalogWatcherState | null>(null);
   const [inventory, setInventory] = useState<ClientCarListing[]>([]);
   const [diagnostics, setDiagnostics] = useState<ScanDiagnostics | null>(null);
   const [jobs, setJobs] = useState<RenderedVideoJob[]>([]);
   const [ledger, setLedger] = useState<PublishedCarRecord[]>([]);
   const [selectedCarId, setSelectedCarId] = useState<string | null>(null);
 
+  const lastWatcherCheckedRef = useRef<number | undefined>(undefined);
+
   const loadBootstrap = async () => {
     try {
       const data = await studioApi.bootstrap();
+      if (data.runtimeMode) setRuntimeMode(data.runtimeMode);
       setSofiaTimeText(data.sofiaClock.timeHms);
       setScanState(data.scanState);
       setAutopilotBusy(data.autopilotBusy);
+      setWatcher(data.watcher || null);
+      if (data.watcher?.lastCheckedAt) {
+        lastWatcherCheckedRef.current = data.watcher.lastCheckedAt;
+      }
       setSettings(data.settings);
       setAutopilot(data.autopilot);
       setInventory(data.inventory);
@@ -60,7 +77,7 @@ export const App: React.FC = () => {
     void loadBootstrap();
   }, []);
 
-  // Live Europe/Sofia clock ticker + background scan status sync
+  // Live Europe/Sofia clock ticker
   useEffect(() => {
     const timer = window.setInterval(() => {
       const nowSofia = new Intl.DateTimeFormat("en-GB", {
@@ -75,12 +92,14 @@ export const App: React.FC = () => {
     return () => window.clearInterval(timer);
   }, []);
 
+  // Fast 1.2s progress poll while active multi-page scan / watcher cycle is running
   useEffect(() => {
     if (!scanState.running) return;
     const poll = window.setInterval(async () => {
       try {
         const st = await studioApi.getScanStatus();
         setScanState(st.scanState);
+        if (st.watcher) setWatcher(st.watcher);
         if (!st.scanState.running) {
           await loadBootstrap();
         }
@@ -89,21 +108,91 @@ export const App: React.FC = () => {
     return () => window.clearInterval(poll);
   }, [scanState.running]);
 
-  const handleScanInventory = async (maxCars: number) => {
+  // Continuous background watcher live-refresh:
+  // - Node server mode: polls /api/watcher/status every 20s and auto-loads newly imported БЕЗ ШАТРА cars
+  // - Static HF Cloud mode: checks fresh static-data/bootstrap.json every 60s to pull newly auto-synced cars
+  useEffect(() => {
+    if (loading || !watcher?.enabled) return;
+    const intervalMs = runtimeMode === "node_server" ? 20_000 : 60_000;
+    const timer = window.setInterval(async () => {
+      if (scanState.running) return;
+      try {
+        if (runtimeMode === "node_server") {
+          const st = await studioApi.getWatcherStatus();
+          setWatcher(st.watcher);
+          if (st.watcher.running) {
+            setScanState({
+              running: true,
+              message: st.watcher.message,
+              progress: st.watcher.progress,
+              currentPage: st.watcher.currentPage,
+              totalPages: st.watcher.totalPages,
+            });
+          } else if (
+            st.watcher.lastCheckedAt &&
+            st.watcher.lastCheckedAt !== lastWatcherCheckedRef.current
+          ) {
+            lastWatcherCheckedRef.current = st.watcher.lastCheckedAt;
+            await loadBootstrap();
+          }
+        } else {
+          const fresh = await studioApi.runWatcherNow({ mode: "watch_new" });
+          setWatcher(fresh.watcher);
+          if (fresh.newlyImportedCount > 0 || fresh.cars.length !== inventory.length) {
+            setInventory(fresh.cars);
+            setDiagnostics(fresh.diagnostics);
+          }
+        }
+      } catch {}
+    }, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [loading, runtimeMode, watcher?.enabled, scanState.running, inventory.length]);
+
+  const handleRunWatcherScan = async (mode: "watch_new" | "full_all_pages") => {
     setGlobalError("");
-    setScanState({ running: true, message: "Свързване с isautovarna.mobile.bg...", progress: 5 });
+    setScanState({
+      running: true,
+      message:
+        mode === "full_all_pages"
+          ? "Прелистване на всички страници и разпознаване БЕЗ шатра..."
+          : "Проверка на всички страници за нови обяви БЕЗ шатра...",
+      progress: 5,
+    });
     try {
-      const res = await studioApi.scanInventory({ maxCars });
+      const res = await studioApi.runWatcherNow({
+        mode,
+        strictNoTentOnly: watcher?.strictNoTentOnly ?? true,
+      });
       setInventory(res.cars);
-      setDiagnostics(res.diagnostics);
-      setScanState({ running: false, message: "Готов", progress: 100 });
+      if (res.diagnostics) setDiagnostics(res.diagnostics);
+      if (res.watcher) {
+        setWatcher(res.watcher);
+        if (res.watcher.lastCheckedAt) {
+          lastWatcherCheckedRef.current = res.watcher.lastCheckedAt;
+        }
+      }
+      setScanState({
+        running: false,
+        message: res.watcher?.message || "Готов",
+        progress: 100,
+      });
       if (!selectedCarId && res.cars.length > 0) {
         const firstOutdoor = res.cars.find((c) => c.isOutdoorDaylight) || res.cars[0];
         setSelectedCarId(firstOutdoor.id);
       }
     } catch (err: any) {
       setScanState({ running: false, message: "Грешка", progress: 0 });
-      setGlobalError(err?.message || "Грешка при сканиране");
+      setGlobalError(err?.message || "Грешка при прелистване и сканиране");
+    }
+  };
+
+  const handleSaveWatcherConfig = async (patch: Partial<CatalogWatcherConfig>) => {
+    setGlobalError("");
+    try {
+      const res = await studioApi.saveWatcherConfig(patch);
+      setWatcher(res.watcher);
+    } catch (err: any) {
+      setGlobalError(err?.message || "Грешка при запазване на настройките на скенера");
     }
   };
 
@@ -159,7 +248,7 @@ export const App: React.FC = () => {
           </div>
           <div className="brand-heading">
             <h1>Автокъща IS AUTO — Видео Студио & Автопилот</h1>
-            <p>isautovarna.mobile.bg • Екстериор ↔ Интериор Синхрон • Google BG TTS</p>
+            <p>Автоматично следене БЕЗ шатра • Екстериор ↔ Интериор Синхрон • Google BG TTS</p>
           </div>
         </div>
 
@@ -208,6 +297,20 @@ export const App: React.FC = () => {
         </nav>
 
         <div className="topbar-telemetry">
+          <button
+            type="button"
+            className={`autopilot-pill ${watcher?.enabled ? "on" : "off"}`}
+            onClick={() => setActiveTab("inventory")}
+            title={watcher?.message || "Постоянен скенер за нови обяви БЕЗ шатра"}
+          >
+            <Radar size={13} />
+            {scanState.running
+              ? `Стр. ${scanState.currentPage || 1}/${scanState.totalPages || "?"}`
+              : watcher?.enabled
+                ? "БЕЗ шатра ON"
+                : "Скенер OFF"}
+          </button>
+
           <div className="sofia-clock-chip" title="Часова зона Europe/Sofia">
             <Clock size={14} />
             <span>София:</span>
@@ -237,8 +340,11 @@ export const App: React.FC = () => {
           <InventoryView
             inventory={inventory}
             diagnostics={diagnostics}
+            watcher={watcher}
+            runtimeMode={runtimeMode}
             scanState={scanState}
-            onScan={handleScanInventory}
+            onRunWatcherScan={handleRunWatcherScan}
+            onSaveWatcherConfig={handleSaveWatcherConfig}
             onSelectCarForStudio={handleSelectCarForStudio}
             onQuickRenderCar={handleQuickRenderCar}
             onImportListing={handleImportListing}

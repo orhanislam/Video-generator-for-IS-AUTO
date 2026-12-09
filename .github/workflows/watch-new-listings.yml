@@ -1,0 +1,66 @@
+name: IS AUTO Varna — 24/7 Watch New БЕЗ ШАТРА Listings
+
+on:
+  workflow_dispatch:
+    inputs:
+      full_rescan:
+        description: "Прелисти и пресканирай отново всички страници (БЕЗ шатра)"
+        required: false
+        type: boolean
+        default: false
+  schedule:
+    # Runs every 30 minutes 24/7 to flip through ALL pages and auto-import newly posted БЕЗ ШАТРА cars
+    - cron: "*/30 * * * *"
+
+concurrency:
+  group: is-auto-watch-new-listings
+  cancel-in-progress: false
+
+jobs:
+  watch-and-import:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TZ: Europe/Sofia
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      MOBILE_BG_PROXY_URL: ${{ secrets.MOBILE_BG_PROXY_URL }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install FFmpeg and Edge-TTS for instant BorislavNeural voice packs
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg python3-pip
+          pip3 install --quiet --break-system-packages edge-tts
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Restore CLIP model & watcher screened-listing cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            data/watcher-state.json
+            data/inventory.json
+            data/cache/tts-packs-borislav-v5
+            data/cache/car-tts-packs.json
+            ~/.cache/huggingface
+          key: isauto-watcher-v2-${{ github.run_id }}
+          restore-keys: |
+            isauto-watcher-v2-
+
+      - name: Flip through ALL pages & auto-import new БЕЗ ШАТРА cars
+        run: |
+          if [ "${{ inputs.full_rescan }}" = "true" ]; then
+            npx tsx scripts/watch-and-sync-catalog.ts --hydrate-from-hf --full --deploy
+          else
+            npx tsx scripts/watch-and-sync-catalog.ts --hydrate-from-hf --deploy
+          fi

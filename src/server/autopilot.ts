@@ -1,6 +1,6 @@
 import cron from "node-cron";
 import type { AutopilotHistoryEntry, CarListing, RenderedVideoJob } from "../shared/types.js";
-import { scanIsAutoInventory } from "./scraper.js";
+import { runCatalogWatchCycle } from "./watcher.js";
 import { generateSynchronizedBulgarianScript } from "./script-generator.js";
 import { getSofiaTime, normalizeScheduleSlots } from "./sofia-time.js";
 import {
@@ -37,7 +37,7 @@ async function appendAutopilotHistory(
 }
 
 /**
- * Selects the next eligible Outdoor Daylight car from IS AUTO Varna that has NEVER been published
+ * Selects the next eligible Outdoor Daylight (БЕЗ ШАТРА) car from IS AUTO Varna that has NEVER been published
  * (and, for non-upload test runs, prioritizes cars without an existing completed autopilot render).
  */
 export async function pickNextUnpublishedOutdoorCars(count = 1): Promise<CarListing[]> {
@@ -128,18 +128,22 @@ export async function runAutopilotCycle(options?: {
 
     let currentInventory = await readInventory();
     if (cfg.autoScanBeforeRun || currentInventory.filter((c) => c.isOutdoorDaylight).length === 0) {
-      options?.onEvent?.("Сканиране на актуалните обяви на Автокъща IS AUTO Варна...");
-      const scanRes = await scanIsAutoInventory({
+      options?.onEvent?.("Прелистване на всички страници за нови обяви БЕЗ шатра...");
+      const scanRes = await runCatalogWatchCycle({
         dealerUrl: settings.dealerUrl,
         proxyUrl: settings.mobileBgProxyUrl,
-        maxCars: settings.maxScanCars,
+        mode: "watch_new",
+        strictNoTentOnly: true,
+        trigger: "cron",
       });
-      currentInventory = scanRes.cars;
+      if (scanRes.ok && scanRes.cars.length > 0) {
+        currentInventory = scanRes.cars;
+      }
       await appendAutopilotHistory({
         slotKey,
         action: "scan",
-        status: "success",
-        message: `Сканирани ${scanRes.diagnostics.totalAnalyzed} обяви (${scanRes.diagnostics.outdoorSelectedCount} outdoor дневни избрани).`,
+        status: scanRes.ok ? "success" : "warning",
+        message: scanRes.watcher.message,
       });
     }
 
