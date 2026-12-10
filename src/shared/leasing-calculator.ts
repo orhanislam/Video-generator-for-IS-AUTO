@@ -70,7 +70,7 @@ export function detectCarVatMode(
     return "excl_vat";
   }
   if (
-    /(?:^|[\s(])с\s*ддс|вкл\.?\s*ддс/i.test(combined) &&
+    /(?:^|[\s(])с\s*ддс|вкл(?:ючен|\.?)\s*ддс|с\s+вкл(?:ючен|\.?)\s*ддс/i.test(combined) &&
     !/без\s*ддс|освободен|не\s+се\s+начислява/i.test(combined)
   ) {
     return "incl_vat";
@@ -96,6 +96,9 @@ export function calculateCarLeasingQuote(
   };
 
   const vatMode = detectCarVatMode(car);
+  const combinedVatText = `${car.vatNote || ""} ${car.priceText || ""}`.toLowerCase();
+  const hasExplicitVatExempt =
+    vatMode === "vat_exempt" && /не\s+се\s+начислява|освободен/i.test(combinedVatText);
   const rawPriceEur = Math.max(0, Number(car.priceEur) || 0);
   const grossPriceEur = vatMode === "excl_vat" ? rawPriceEur * 1.2 : rawPriceEur;
   const basePriceEur = grossPriceEur;
@@ -109,8 +112,8 @@ export function calculateCarLeasingQuote(
           ? "Без ДДС"
           : vatMode === "incl_vat"
             ? "С ДДС"
-            : "Не се начислява ДДС",
-      vatSuffix: vatMode === "excl_vat" || vatMode === "incl_vat" ? "с ДДС" : "",
+            : "Освободен от ДДС",
+      vatSuffix: "",
       rawPriceEur,
       grossPriceEur: 0,
       basePriceEur: 0,
@@ -147,8 +150,8 @@ export function calculateCarLeasingQuote(
     pmt + r * params.residualOptionPct * basePriceEur;
   const monthlyInstallmentRoundedEur = Math.round(monthlyInstallmentExactEur);
 
-  const hasVatInDeal = vatMode === "excl_vat" || vatMode === "incl_vat";
-  const vatSuffix = hasVatInDeal ? "с ДДС" : "";
+  // Never append "с ДДС" next to down payment or monthly installment display values
+  const vatSuffix = "";
   const rawPriceStr = formatBgInt(rawPriceEur);
   const grossPriceStr = formatBgInt(grossPriceEur);
   const downStr = formatBgInt(downPaymentRoundedEur);
@@ -160,25 +163,20 @@ export function calculateCarLeasingQuote(
       ? `${rawPriceStr} € без ДДС → ${grossPriceStr} € с 20% ДДС`
       : vatMode === "incl_vat"
         ? "С ДДС"
-        : car.vatNote?.trim() || "Не се начислява ДДС";
+        : "Освободен от ДДС";
 
   const priceBadgeText =
     vatMode === "excl_vat"
       ? `${rawPriceStr} € БЕЗ ДДС`
       : vatMode === "incl_vat"
         ? `${rawPriceStr} € С ДДС`
-        : `${rawPriceStr} €`;
+        : hasExplicitVatExempt
+          ? `${rawPriceStr} € ОСВОБОДЕН ОТ ДДС`
+          : `${rawPriceStr} €`;
 
-  const downPaymentShortLabel =
-    vatMode === "excl_vat"
-      ? `${pctInt}% ПЪРВОНАЧАЛНА (ОТ ${grossPriceStr} € С ДДС)`
-      : `${pctInt}% ПЪРВОНАЧАЛНА ВНОСКА`;
-  const downPaymentValueText = vatSuffix
-    ? `${downStr} € ${vatSuffix}`
-    : `${downStr} €`;
-  const monthlyValueText = vatSuffix
-    ? `${monthlyStr} € / мес. ${vatSuffix}`
-    : `${monthlyStr} € / мес.`;
+  const downPaymentShortLabel = `${pctInt}% ПЪРВОНАЧАЛНА ВНОСКА`;
+  const downPaymentValueText = `${downStr} €`;
+  const monthlyValueText = `${monthlyStr} € / мес.`;
 
   let spokenOfferSentence: string;
   if (vatMode === "excl_vat") {

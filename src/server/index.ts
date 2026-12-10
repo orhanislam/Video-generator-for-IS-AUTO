@@ -5,11 +5,18 @@ import os from "os";
 import path from "path";
 import sharp from "sharp";
 import type {
+  PhotoShotTag,
   PhotoZone,
   RenderedVideoJob,
   RenderRequest,
   ScriptSegment,
 } from "../shared/types.js";
+import {
+  formatShortZoneBadge,
+  PHOTO_SHOT_LABELS_BG,
+  VALID_PHOTO_SHOT_TAGS,
+} from "../shared/photo-shot-tags.js";
+import { reclassifyCachedCarGalleryPhotos } from "./photo-classifier.js";
 import { isAutopilotBusy, runAutopilotCycle, startAutopilotScheduler } from "./autopilot.js";
 import { importSingleListing, syncOutdoorCarPricesAndDates } from "./scraper.js";
 import {
@@ -359,25 +366,44 @@ app.get("/api/cars/:carId/thumbnails", async (req, res) => {
   }
 });
 
-// 4. Toggle Car Photo Zone (Exterior <-> Interior), Exclude, or Outdoor Override
+// 4. Toggle Car Photo Zone (Exterior <-> Interior), Exact Label, Exclude, or Outdoor Override
 app.patch("/api/cars/:carId/photos/:photoId", async (req, res) => {
   try {
     const { carId, photoId } = req.params;
-    const { zone, excluded } = req.body as { zone?: PhotoZone; excluded?: boolean };
+    const { zone, excluded, shotTag, exactBadgeBg } = req.body as {
+      zone?: PhotoZone;
+      excluded?: boolean;
+      shotTag?: PhotoShotTag;
+      exactBadgeBg?: string;
+    };
 
     const updated = await updateCarInInventory(carId, (car) => ({
       ...car,
-      photos: car.photos.map((p) =>
-        p.id === photoId
-          ? {
-              ...p,
-              ...(zone === "exterior" || zone === "interior"
-                ? { zone, manualOverride: true, zoneConfidence: 1, zoneReason: "Ръчен избор" }
-                : {}),
-              ...(typeof excluded === "boolean" ? { excluded } : {}),
-            }
-          : p,
-      ),
+      photos: car.photos.map((p) => {
+        if (p.id !== photoId) return p;
+        const nextZone = zone === "exterior" || zone === "interior" ? zone : p.zone;
+        const nextShotTag =
+          shotTag && VALID_PHOTO_SHOT_TAGS.has(shotTag) ? shotTag : p.shotTag;
+        const nextExact =
+          typeof exactBadgeBg === "string"
+            ? exactBadgeBg.trim()
+              ? formatShortZoneBadge(nextZone, nextShotTag, exactBadgeBg.trim())
+              : formatShortZoneBadge(nextZone, nextShotTag)
+            : zone === "exterior" || zone === "interior"
+              ? formatShortZoneBadge(nextZone, nextShotTag)
+              : p.exactBadgeBg;
+        return {
+          ...p,
+          ...(zone === "exterior" || zone === "interior"
+            ? { zone: nextZone, manualOverride: true, zoneConfidence: 1, zoneReason: "Ръчен избор" }
+            : {}),
+          ...(nextShotTag
+            ? { shotTag: nextShotTag, shotLabelBg: PHOTO_SHOT_LABELS_BG[nextShotTag] }
+            : {}),
+          ...(nextExact !== undefined ? { exactBadgeBg: nextExact, visionVerified: true } : {}),
+          ...(typeof excluded === "boolean" ? { excluded } : {}),
+        };
+      }),
     }));
 
     if (!updated) {
@@ -386,6 +412,36 @@ app.patch("/api/cars/:carId/photos/:photoId", async (req, res) => {
     }
 
     res.json({ ok: true, car: decorateCarsWithLocalPhotoUrls([updated])[0] });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err?.message || String(err) });
+  }
+});
+
+app.post("/api/cars/:carId/reanalyze-photos", async (req, res) => {
+  try {
+    const { carId } = req.params;
+    const inventory = await readInventory();
+    const car = inventory.find((c) => c.id === carId);
+    if (!car) {
+      res.status(404).json({ ok: false, error: "Автомобилът не е намерен." });
+      return;
+    }
+    const settings = await readSettings();
+    const geminiApiKey = settings.geminiApiKey || process.env.GEMINI_API_KEY || "";
+    const analyzed = await reclassifyCachedCarGalleryPhotos(car.photos || [], {
+      geminiApiKey,
+      allowGeminiTieBreaker: false,
+      useGeminiExactShotTags: true,
+    });
+    const updated = await updateCarInInventory(carId, (existing) => ({
+      ...existing,
+      photos: analyzed.photos,
+    }));
+    res.json({
+      ok: true,
+      car: decorateCarsWithLocalPhotoUrls([updated || { ...car, photos: analyzed.photos }])[0],
+      visionVerifiedCount: analyzed.photos.filter((p) => p.visionVerified).length,
+    });
   } catch (err: any) {
     res.status(500).json({ ok: false, error: err?.message || String(err) });
   }

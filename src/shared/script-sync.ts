@@ -269,7 +269,7 @@ export function detectVisualFeatureFromText(
     return {
       featureKey: "wheels",
       zone: "exterior",
-      preferredTags: ["ext_wheel", "ext_side_profile", "ext_front_hero", "ext_detail"],
+      preferredTags: ["ext_wheel", "ext_side_profile", "ext_front_34", "ext_front_hero"],
     };
   }
   if (
@@ -280,7 +280,7 @@ export function detectVisualFeatureFromText(
     return {
       featureKey: "headlights",
       zone: "exterior",
-      preferredTags: ["ext_headlight", "ext_front_hero", "ext_side_profile", "ext_detail"],
+      preferredTags: ["ext_headlight", "ext_grille", "ext_front_hero", "ext_front_34"],
     };
   }
   if (
@@ -292,32 +292,32 @@ export function detectVisualFeatureFromText(
     return {
       featureKey: "mirrors",
       zone: "exterior",
-      preferredTags: ["ext_mirror", "ext_front_hero", "ext_side_profile", "ext_detail"],
+      preferredTags: ["ext_mirror", "ext_front_34", "ext_side_profile", "ext_front_hero"],
     };
   }
   if (/панорам|шибедах|стъклен\s+покрив/i.test(low)) {
     return {
       featureKey: "roof",
       zone: "exterior",
-      preferredTags: ["ext_roof", "ext_side_profile", "ext_front_hero", "int_detail"],
+      preferredTags: ["ext_roof", "int_sunroof", "ext_front_34", "ext_side_profile"],
     };
   }
   if (/под\s+капака|двигател|конски\s+сили|турбо|кубика/i.test(low)) {
     return {
       featureKey: "engine",
       zone: "exterior",
-      preferredTags: ["ext_engine", "ext_front_hero", "ext_side_profile", "ext_rear"],
+      preferredTags: ["ext_engine", "ext_front_34", "ext_front_hero", "ext_side_profile"],
     };
   }
   if (
-    /отзад|стопов|спойлер|теглич|ремарке|ауспух|дифузьор|тониран|задно\s+стъкло|сензори\s+за\s+паркиран|парктроник|\bpdc\b/i.test(
+    /отзад|стопов|спойлер|теглич|ремарке|ауспух|ауспуси|дифузьор|тониран|задно\s+стъкло|сензори\s+за\s+паркиран|парктроник|\bpdc\b/i.test(
       low,
     )
   ) {
     return {
       featureKey: "rear_ext",
       zone: "exterior",
-      preferredTags: ["ext_rear", "ext_side_profile", "ext_front_hero", "ext_detail"],
+      preferredTags: ["ext_rear_34", "ext_rear", "ext_taillight", "ext_exhaust"],
     };
   }
   if (
@@ -328,49 +328,66 @@ export function detectVisualFeatureFromText(
     return {
       featureKey: "side_profile",
       zone: "exterior",
-      preferredTags: ["ext_side_profile", "ext_front_hero", "ext_rear", "ext_wheel"],
+      preferredTags: ["ext_side_profile", "ext_front_34", "ext_rear_34", "ext_front_hero"],
     };
   }
 
   // Interior specific visual features
-  if (
-    /волан|мултиволан|табло|арматур|километраж|уреди|бордови|тахометър|virtual|head[\-\s]?up|хед[\-\s]?ъп|педали|дистроник/i.test(
-      low,
-    )
-  ) {
+  if (/километраж|уреди|бордови|тахометър|virtual|head[\-\s]?up|хед[\-\s]?ъп/i.test(low)) {
+    return {
+      featureKey: "gauges",
+      zone: "interior",
+      preferredTags: ["int_gauges", "int_cockpit", "int_screen_console", "int_front_seats"],
+    };
+  }
+  if (/волан|мултиволан|табло|арматур|педали|дистроник/i.test(low)) {
     return {
       featureKey: "cockpit",
       zone: "interior",
-      preferredTags: ["int_cockpit", "int_screen_console", "int_gear_climate", "int_front_seats"],
+      preferredTags: ["int_cockpit", "int_gauges", "int_screen_console", "int_gear_climate"],
+    };
+  }
+  if (/камера|surround\s+view|360/i.test(low)) {
+    return {
+      featureKey: "camera_screen",
+      zone: "interior",
+      preferredTags: ["int_camera_screen", "int_screen_console", "int_cockpit", "int_gear_climate"],
     };
   }
   if (
-    /навигац|\bnavi\b|мултимеди|екран|дисплей|камера|surround\s+view|360|carplay|android|app[\-\s]?connect|bluetooth|радио|\bdab\b/i.test(
+    /навигац|\bnavi\b|мултимеди|екран|дисплей|carplay|android|app[\-\s]?connect|bluetooth|радио|\bdab\b/i.test(
       low,
     )
   ) {
     return {
       featureKey: "screen_media",
       zone: "interior",
-      preferredTags: ["int_screen_console", "int_cockpit", "int_gear_climate", "int_detail"],
+      preferredTags: ["int_screen_console", "int_camera_screen", "int_cockpit", "int_gear_climate"],
+    };
+  }
+  if (/климатроник|климатик|зонов|йонизатор/i.test(low)) {
+    return {
+      featureKey: "climate",
+      zone: "interior",
+      preferredTags: ["int_climate", "int_gear_climate", "int_screen_console", "int_cockpit"],
     };
   }
   if (
-    /скоростна\s+кутия|скоростен\s+лост|автоматична\s+кутия|\bdsg\b|tiptronic|климатроник|климатик|зонов|йонизатор|старт[\s\/\-]*стоп|безключов|keyless/i.test(
+    /скоростна\s+кутия|скоростен\s+лост|автоматична\s+кутия|\bdsg\b|tiptronic|старт[\s\/\-]*стоп|безключов|keyless/i.test(
       low,
     )
   ) {
     return {
       featureKey: "gear_climate",
       zone: "interior",
-      preferredTags: ["int_gear_climate", "int_screen_console", "int_cockpit", "int_detail"],
+      preferredTags: ["int_gear_climate", "int_climate", "int_screen_console", "int_cockpit"],
     };
   }
   if (/задн[иа]\s+седалк|втори\s+ред|isofix|изофикс|задна.*щора/i.test(low)) {
     return {
       featureKey: "rear_seats",
       zone: "interior",
-      preferredTags: ["int_rear_seats", "int_front_seats", "int_detail", "int_cockpit"],
+      preferredTags: ["int_rear_seats", "int_front_seats", "int_door_panel", "int_cockpit"],
     };
   }
   if (
@@ -381,7 +398,7 @@ export function detectVisualFeatureFromText(
     return {
       featureKey: "front_seats",
       zone: "interior",
-      preferredTags: ["int_front_seats", "int_rear_seats", "int_detail", "int_cockpit"],
+      preferredTags: ["int_front_seats", "int_door_panel", "int_rear_seats", "int_cockpit"],
     };
   }
   if (
@@ -392,14 +409,14 @@ export function detectVisualFeatureFromText(
     return {
       featureKey: "door_audio_memory",
       zone: "interior",
-      preferredTags: ["int_detail", "int_front_seats", "int_screen_console", "int_cockpit"],
+      preferredTags: ["int_audio", "int_door_panel", "int_detail", "int_front_seats"],
     };
   }
   if (/багажник|багажно/i.test(low)) {
     return {
       featureKey: "trunk",
       zone: "interior",
-      preferredTags: ["int_trunk", "ext_rear", "int_detail", "int_rear_seats"],
+      preferredTags: ["int_trunk", "ext_rear", "ext_rear_34", "int_rear_seats"],
     };
   }
 
@@ -410,7 +427,7 @@ export function detectVisualFeatureFromText(
     preferredTags:
       inferredZone === "interior"
         ? ["int_cockpit", "int_front_seats", "int_screen_console", "int_rear_seats"]
-        : ["ext_front_hero", "ext_side_profile", "ext_rear"],
+        : ["ext_front_34", "ext_front_hero", "ext_side_profile", "ext_rear_34", "ext_rear"],
   };
 }
 
@@ -421,7 +438,7 @@ function resolvePreferredShotTagsForClause(
 ): PhotoShotTag[] {
   const feat = detectVisualFeatureFromText(clauseText, zone);
   if (isFirstSlot && feat.zone === "exterior" && !feat.featureKey) {
-    return ["ext_front_hero", "ext_side_profile", "ext_rear"];
+    return ["ext_front_34", "ext_front_hero", "ext_side_profile", "ext_rear_34"];
   }
   return feat.preferredTags;
 }

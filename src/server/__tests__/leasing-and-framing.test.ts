@@ -45,12 +45,14 @@ async function runTests() {
   assert.equal(cleQuote.financedPrincipalEur, 47904);
   assert.ok(Math.abs(cleQuote.monthlyInstallmentExactEur - 1139.63) < 0.01);
   assert.equal(cleQuote.monthlyInstallmentRoundedEur, 1140);
-  assert.equal(cleQuote.downPaymentValueText, "11 976 € с ДДС");
-  assert.equal(cleQuote.monthlyValueText, "1 140 € / мес. с ДДС");
+  assert.equal(cleQuote.downPaymentValueText, "11 976 €");
+  assert.equal(cleQuote.monthlyValueText, "1 140 € / мес.");
   assert.equal(cleQuote.priceBadgeText, "49 900 € БЕЗ ДДС");
-  console.log("✔ Test 2 passed: Без ДДС (+20% ДДС = 59 880 € -> 20% down = 11 976 € с ДДС, 1 140 €/mo с ДДС)");
+  assert.ok(!cleQuote.downPaymentValueText.includes("ДДС"));
+  assert.ok(!cleQuote.monthlyValueText.includes("ДДС"));
+  console.log("✔ Test 2 passed: Без ДДС (+20% ДДС = 59 880 € -> 20% down = 11 976 €, 1 140 €/mo, zero 'с ДДС' on installments)");
 
-  // 3. VAT exempt listing (Toyota Tacoma: 29 900 € Освободен от ДДС -> 20% from true price = 5 980 €)
+  // 3. VAT exempt listings ("Освободен от ДДС" and "Не се начислява ДДС" -> "ОСВОБОДЕН ОТ ДДС" next to price)
   const tacomaQuote = calculateCarLeasingQuote({
     priceEur: 29900,
     priceText: "29 900 €",
@@ -62,9 +64,22 @@ async function runTests() {
   assert.equal(tacomaQuote.financedPrincipalEur, 23920);
   assert.equal(tacomaQuote.monthlyInstallmentRoundedEur, 569);
   assert.equal(tacomaQuote.downPaymentValueText, "5 980 €");
-  console.log("✔ Test 3 passed: Освободен от ДДС (Toyota Tacoma -> 20% = 5 980 €, 569 €/mo)");
+  assert.equal(tacomaQuote.monthlyValueText, "569 € / мес.");
+  assert.equal(tacomaQuote.priceBadgeText, "29 900 € ОСВОБОДЕН ОТ ДДС");
 
-  // 4. Incl VAT listing (59 880 € С ДДС -> matches 49 900 € Без ДДС + 20% VAT!)
+  const g63Exempt = calculateCarLeasingQuote({
+    priceEur: 139900,
+    priceText: "139 900 €",
+    vatNote: "Не се начислява ДДС",
+  });
+  assert.equal(g63Exempt.vatMode, "vat_exempt");
+  assert.equal(g63Exempt.priceBadgeText, "139 900 € ОСВОБОДЕН ОТ ДДС");
+  assert.equal(g63Exempt.vatStatusLabel, "Освободен от ДДС");
+  assert.equal(g63Exempt.downPaymentValueText, "27 980 €");
+  assert.ok(!g63Exempt.monthlyValueText.includes("ДДС"));
+  console.log("✔ Test 3 passed: Не се начислява ДДС / Освободен от ДДС -> price badge shows ОСВОБОДЕН ОТ ДДС");
+
+  // 4. Incl VAT listings ("С ДДС" & "Цената е с включен ДДС")
   const inclVatQuote = calculateCarLeasingQuote({
     priceEur: 59880,
     priceText: "59 880 €",
@@ -74,7 +89,18 @@ async function runTests() {
   assert.equal(inclVatQuote.grossPriceEur, 59880);
   assert.equal(inclVatQuote.downPaymentExactEur, 11976);
   assert.equal(inclVatQuote.monthlyInstallmentRoundedEur, 1140);
-  console.log("✔ Test 4 passed: С ДДС parity (59 880 € С ДДС -> 11 976 € down, 1 140 €/mo)");
+  assert.equal(inclVatQuote.priceBadgeText, "59 880 € С ДДС");
+  assert.equal(inclVatQuote.downPaymentValueText, "11 976 €");
+  assert.equal(inclVatQuote.monthlyValueText, "1 140 € / мес.");
+
+  const inclFullPhrase = calculateCarLeasingQuote({
+    priceEur: 59880,
+    priceText: "59 880 €",
+    vatNote: "Цената е с включен ДДС",
+  });
+  assert.equal(inclFullPhrase.vatMode, "incl_vat");
+  assert.equal(inclFullPhrase.priceBadgeText, "59 880 € С ДДС");
+  console.log("✔ Test 4 passed: С ДДС & 'Цената е с включен ДДС' parity verified (zero 'с ДДС' on installments)");
 
   // 5. Phonetic & Subtitle Aligner parity for "20%" and "ДДС"
   const spokenSample = cleQuote.spokenOfferSentence;

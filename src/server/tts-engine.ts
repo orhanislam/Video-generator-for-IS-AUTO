@@ -97,7 +97,7 @@ function normalizePcmBroadcastLinear(pcm: Float32Array): Float32Array {
   return out;
 }
 
-async function writeWavAndMp3Master(params: {
+export async function writeWavAndMp3Master(params: {
   pcm: Float32Array;
   sampleRate: number;
   outWavPath: string;
@@ -1036,6 +1036,8 @@ export async function synthesizeSegmentedNarration(params: {
   totalDurationSec: number;
   engineUsedLabel: string;
   masterWavPath: string;
+  masterPcm: Float32Array;
+  sampleRate: number;
 }> {
   const validSegments = params.segments.filter((s) => s.text && s.text.trim().length > 0);
   if (validSegments.length === 0) {
@@ -1269,6 +1271,8 @@ export async function synthesizeSegmentedNarration(params: {
       totalDurationSec,
       engineUsedLabel,
       masterWavPath,
+      masterPcm: normalizedMaster,
+      sampleRate,
     };
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});

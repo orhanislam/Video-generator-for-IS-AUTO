@@ -1,6 +1,11 @@
 import React, { useState } from "react";
 import { Copy, Download, Film, Image as ImageIcon, Save, Send, Settings } from "lucide-react";
-import type { RenderedVideoJob, StudioSettings } from "../../shared/types";
+import type {
+  HalalAmbienceMode,
+  HalalAudioLevel,
+  RenderedVideoJob,
+  StudioSettings,
+} from "../../shared/types";
 
 interface ArchiveAndSettingsViewProps {
   jobs: RenderedVideoJob[];
@@ -231,6 +236,66 @@ export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
                   })
                 }
               />
+            </div>
+
+            <div className="form-group">
+              <label className="form-label">
+                Халал Натурално Аудио — Природен фонов шум (0% музика)
+              </label>
+              <select
+                className="form-select"
+                value={form.branding.halalAmbienceMode || "outdoor_breeze"}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    branding: {
+                      ...form.branding,
+                      halalAmbienceMode: e.target.value as HalalAmbienceMode,
+                    },
+                  })
+                }
+              >
+                <option value="outdoor_breeze">Лек външен вятър / открит въздух</option>
+                <option value="gentle_rain">Тих природен дъжд</option>
+                <option value="cabin_air">Естествен тих въздух</option>
+                <option value="none">Без фонов шум</option>
+              </select>
+            </div>
+
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                checked={form.branding.halalSfxEnabled !== false}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    branding: { ...form.branding, halalSfxEnabled: e.target.checked },
+                  })
+                }
+              />
+              <span>Натурални Халал SFX ефекти (затвор на камера, затваряне на врата, въздух)</span>
+            </label>
+
+            <div className="form-group">
+              <label className="form-label">Интензивност на натуралните SFX и фон</label>
+              <select
+                className="form-select"
+                value={form.branding.halalAmbienceLevel || "subtle"}
+                onChange={(e) => {
+                  const lvl = e.target.value as HalalAudioLevel;
+                  setForm({
+                    ...form,
+                    branding: {
+                      ...form.branding,
+                      halalAmbienceLevel: lvl,
+                      halalSfxLevel: lvl,
+                    },
+                  });
+                }}
+              >
+                <option value="subtle">Деликатно (препоръчано)</option>
+                <option value="medium">Умерено</option>
+              </select>
             </div>
           </div>
 

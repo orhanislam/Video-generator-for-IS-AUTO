@@ -2,6 +2,7 @@ import type {
   AutopilotConfig,
   CatalogWatcherConfig,
   CatalogWatcherState,
+  PhotoShotTag,
   PhotoZone,
   PublishedCarRecord,
   RenderedVideoJob,
@@ -17,6 +18,12 @@ import type { PrebundledTtsEntry } from "../shared/acoustic-subtitle-aligner";
 import { resolveLatestGeminiModels } from "../shared/gemini-model-resolver";
 import { calculateCarLeasingQuote } from "../shared/leasing-calculator";
 import {
+  formatBulgarianVideoAddress,
+  formatShortZoneBadge,
+  PHOTO_SHOT_LABELS_BG,
+  VALID_PHOTO_SHOT_TAGS,
+} from "../shared/photo-shot-tags";
+import {
   assignSynchronizedPhotosToSegments,
   buildBulgarianScriptWithMeta,
   buildDeterministicBulgarianScript,
@@ -28,7 +35,11 @@ import {
 } from "../shared/script-sync";
 import type { BootstrapResponse, ClientCarListing } from "./api";
 import { synthesizeBrowserBulgarianAudio } from "./browser-tts";
-import { parseMobileBgHtmlInBrowser, renderCarVideoInBrowser } from "./browser-video-renderer";
+import {
+  parseMobileBgHtmlInBrowser,
+  reclassifyCarPhotosWithGeminiInBrowser,
+  renderCarVideoInBrowser,
+} from "./browser-video-renderer";
 
 const BUILD_TAG =
   (typeof import.meta !== "undefined" && import.meta.url
@@ -165,7 +176,15 @@ function mergeCloudInventoryWithLocalOverrides(
           return ov
             ? {
                 ...p,
-                ...(ov.manualOverride ? { zone: ov.zone, manualOverride: true } : {}),
+                ...(ov.manualOverride
+                  ? {
+                      zone: ov.zone,
+                      manualOverride: true,
+                      ...(ov.shotTag ? { shotTag: ov.shotTag } : {}),
+                      ...(ov.shotLabelBg ? { shotLabelBg: ov.shotLabelBg } : {}),
+                      ...(ov.exactBadgeBg ? { exactBadgeBg: ov.exactBadgeBg } : {}),
+                    }
+                  : {}),
                 ...(ov.excluded ? { excluded: true } : {}),
               }
             : p;
@@ -194,7 +213,7 @@ function buildCaption(car: ClientCarListing): string {
       ? `💳 Лизинг (60 мес.): 20% първоначална вноска ${quote.downPaymentValueText} • Месечна вноска ${quote.monthlyValueText}`
       : `💳 Възможен лизинг и бартер!`,
     specBullets,
-    `📍 Автокъща IS AUTO Варна — Бизнес Парк Варна, сграда B6`,
+    `📍 Автокъща IS AUTO Варна — Варна, Бизнес парк сграда Б6`,
     `📞 За оглед и тест драйв: ${car.dealerPhone || "0899 266 666"}`,
     `#isauto #isautovarna #варна #автокъща #автомобили #лизинг #mobilebg`,
   ]
@@ -307,6 +326,13 @@ export const serverlessStudioApi = {
       settings: {
         ...seed.settings,
         ...settings,
+        branding: {
+          ...seed.settings.branding,
+          ...(settings.branding || {}),
+          cityAndAddress: formatBulgarianVideoAddress(
+            settings.branding?.cityAndAddress || seed.settings.branding.cityAndAddress,
+          ),
+        },
         elevenLabsApiKey: settings.elevenLabsApiKey || "",
         elevenLabsVoiceId: settings.elevenLabsVoiceId || "pNInz6obpgDQGcFmaJgB",
         hasGeminiApiKey: Boolean(settings.geminiApiKey),
@@ -441,7 +467,7 @@ export const serverlessStudioApi = {
   async updatePhoto(
     carId: string,
     photoId: string,
-    patch: { zone?: PhotoZone; excluded?: boolean },
+    patch: { zone?: PhotoZone; excluded?: boolean; shotTag?: PhotoShotTag; exactBadgeBg?: string },
   ) {
     const boot = await this.bootstrap();
     let updatedCar: ClientCarListing | null = null;
@@ -449,21 +475,64 @@ export const serverlessStudioApi = {
       if (c.id !== carId) return c;
       updatedCar = {
         ...c,
-        photos: c.photos.map((p) =>
-          p.id === photoId
-            ? {
-                ...p,
-                ...(patch.zone ? { zone: patch.zone } : {}),
-                ...(typeof patch.excluded === "boolean" ? { excluded: patch.excluded } : {}),
-              }
-            : p,
-        ),
+        photos: c.photos.map((p) => {
+          if (p.id !== photoId) return p;
+          const nextZone = patch.zone || p.zone;
+          const nextShotTag =
+            patch.shotTag && VALID_PHOTO_SHOT_TAGS.has(patch.shotTag) ? patch.shotTag : p.shotTag;
+          const nextExact =
+            typeof patch.exactBadgeBg === "string"
+              ? patch.exactBadgeBg.trim()
+                ? formatShortZoneBadge(nextZone, nextShotTag, patch.exactBadgeBg.trim())
+                : formatShortZoneBadge(nextZone, nextShotTag)
+              : patch.zone
+                ? formatShortZoneBadge(nextZone, nextShotTag)
+                : p.exactBadgeBg;
+          return {
+            ...p,
+            ...(patch.zone ? { zone: nextZone, manualOverride: true } : {}),
+            ...(nextShotTag
+              ? { shotTag: nextShotTag, shotLabelBg: PHOTO_SHOT_LABELS_BG[nextShotTag] }
+              : {}),
+            ...(nextExact !== undefined
+              ? { exactBadgeBg: nextExact, manualOverride: true, visionVerified: true }
+              : {}),
+            ...(typeof patch.excluded === "boolean" ? { excluded: patch.excluded } : {}),
+          };
+        }),
       };
       return updatedCar;
     });
     if (!updatedCar) throw new Error("Колата не е намерена");
     writeLs(LS_INVENTORY, nextInv);
     return { ok: true, car: updatedCar };
+  },
+
+  async reanalyzeCarPhotos(carId: string) {
+    const [boot, bundle] = await Promise.all([this.bootstrap(), loadStaticCarBundle(carId)]);
+    const rawCar = boot.inventory.find((c) => c.id === carId);
+    if (!rawCar) throw new Error("Колата не е намерена.");
+
+    const hydratedPhotos = rawCar.photos.map((p) => ({
+      ...p,
+      localPreviewUrl: bundle.photos[p.id] || p.localPreviewUrl || p.url,
+    }));
+    const analyzedPhotos = await reclassifyCarPhotosWithGeminiInBrowser(
+      hydratedPhotos,
+      boot.settings.geminiApiKey || "",
+    );
+
+    const updatedCar: ClientCarListing = {
+      ...rawCar,
+      photos: analyzedPhotos.map((p) => ({ ...p, manualOverride: true })),
+    };
+    const nextInv = boot.inventory.map((c) => (c.id === carId ? updatedCar : c));
+    writeLs(LS_INVENTORY, nextInv);
+    return {
+      ok: true,
+      car: updatedCar,
+      visionVerifiedCount: analyzedPhotos.filter((p) => p.visionVerified).length,
+    };
   },
 
   async updateCarOutdoor(carId: string, isOutdoorDaylight: boolean) {

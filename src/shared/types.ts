@@ -2,20 +2,32 @@ export type PhotoZone = "exterior" | "interior";
 
 export type PhotoShotTag =
   | "ext_front_hero"
+  | "ext_front_34"
   | "ext_side_profile"
   | "ext_rear"
+  | "ext_rear_34"
   | "ext_wheel"
   | "ext_headlight"
+  | "ext_taillight"
+  | "ext_grille"
   | "ext_mirror"
   | "ext_roof"
   | "ext_engine"
+  | "ext_exhaust"
   | "ext_detail"
   | "int_cockpit"
+  | "int_gauges"
   | "int_screen_console"
+  | "int_camera_screen"
   | "int_gear_climate"
+  | "int_climate"
   | "int_front_seats"
   | "int_rear_seats"
+  | "int_door_panel"
+  | "int_audio"
+  | "int_sunroof"
   | "int_trunk"
+  | "int_key_fob"
   | "int_detail";
 
 export type OutdoorEnvironment = "outdoor_daylight" | "indoor_showroom" | "unknown";
@@ -30,6 +42,8 @@ export interface ClassifiedPhoto {
   zoneReason: string;
   shotTag?: PhotoShotTag;
   shotLabelBg?: string;
+  exactBadgeBg?: string; // High-precision top HUD label describing exactly what is shown
+  visionVerified?: boolean; // True when verified by Gemini Vision or explicit manual edit
   featureScores?: Partial<Record<PhotoShotTag, number>>;
   environment: OutdoorEnvironment;
   outdoorScore: number; // 0..1 (higher = outdoor daylight)
@@ -131,6 +145,10 @@ export type VideoAspectRatio = "9:16" | "16:9";
 
 export type VideoFramingMode = "cinema_stage" | "full_bleed_pan";
 
+export type HalalAmbienceMode = "outdoor_breeze" | "gentle_rain" | "cabin_air" | "none";
+
+export type HalalAudioLevel = "subtle" | "medium";
+
 export interface BrandingConfig {
   dealerTitle: string;
   dealerSubtitle: string;
@@ -142,6 +160,10 @@ export interface BrandingConfig {
   showZoneIndicator: boolean;
   showSubtitles: boolean;
   accentColor: string;
+  halalSfxEnabled?: boolean;
+  halalSfxLevel?: HalalAudioLevel;
+  halalAmbienceMode?: HalalAmbienceMode;
+  halalAmbienceLevel?: HalalAudioLevel;
 }
 
 export interface RenderRequest {

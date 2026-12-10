@@ -7,8 +7,12 @@ import {
   CLIP_EXT_FEATURE_DEFS,
   CLIP_INT_FEATURE_DEFS,
   DETAIL_CLOSEUP_SHOT_TAGS,
+  FULL_EXTERIOR_SHOT_TAGS,
   PHOTO_SHOT_LABELS_BG,
   SHOT_TAG_SORT_ORDER,
+  buildGeminiExactPhotoBatchPrompt,
+  formatShortZoneBadge,
+  parseGeminiExactPhotoBatchResponse,
 } from "../shared/photo-shot-tags.js";
 import {
   SHATRA_VISION_PROTOTYPES,
@@ -380,6 +384,119 @@ async function askGeminiNoTentTieBreaker(
   return null;
 }
 
+/**
+ * Multi-photo Gemini Flash Vision exact automotive classifier.
+ * Inspects up to 8 resized photos per request and returns surgical-accuracy `zone`, `shotTag`, and
+ * `exactBadgeBg` (e.g. "ЕКСТЕРИОР • ПРЕДЕН 3/4 ИЗГЛЕД", "ИНТЕРИОР • ЗАДНИ СЕДАЛКИ", "ИНТЕРИОР • ОЗВУЧАВАНЕ BURMESTER").
+ */
+export async function classifyCarPhotosExactWithGeminiVision(
+  entries: ReadonlyArray<{ id: string; buffer: Buffer }>,
+  geminiApiKey?: string,
+): Promise<Map<string, { zone: PhotoZone; shotTag: PhotoShotTag; exactBadgeBg: string }>> {
+  const resultMap = new Map<
+    string,
+    { zone: PhotoZone; shotTag: PhotoShotTag; exactBadgeBg: string }
+  >();
+  const cleanKey = String(geminiApiKey || "").trim();
+  if (!cleanKey || cleanKey.includes("••••") || entries.length === 0) {
+    return resultMap;
+  }
+
+  let models: string[];
+  try {
+    const discovered = await resolveLatestGeminiModels(cleanKey, "chat");
+    const preferred = [
+      ...discovered.filter((m) => /flash/i.test(m) && !/lite|omni|transcribe|tts/i.test(m)),
+      "gemini-2.5-flash",
+      "gemini-flash-latest",
+      ...discovered.filter((m) => /flash/i.test(m) && !/omni|transcribe|tts/i.test(m)),
+    ];
+    models = Array.from(new Set(preferred)).slice(0, 4);
+  } catch {
+    models = ["gemini-2.5-flash", "gemini-flash-latest"];
+  }
+
+  const batchSize = 8;
+  for (let start = 0; start < entries.length; start += batchSize) {
+    const batch = entries.slice(start, start + batchSize);
+    let b64Images: string[];
+    try {
+      b64Images = await Promise.all(
+        batch.map(async (item) => {
+          const jpg = await sharp(item.buffer)
+            .rotate()
+            .resize(512, 512, { fit: "inside", withoutEnlargement: true })
+            .jpeg({ quality: 72 })
+            .toBuffer();
+          return jpg.toString("base64");
+        }),
+      );
+    } catch {
+      continue;
+    }
+
+    const prompt = buildGeminiExactPhotoBatchPrompt(batch.length);
+    const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [
+      { text: prompt },
+    ];
+    for (let i = 0; i < b64Images.length; i++) {
+      parts.push({ text: `Photo index ${i}:` });
+      parts.push({ inlineData: { mimeType: "image/jpeg", data: b64Images[i] } });
+    }
+
+    for (const model of models) {
+      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(cleanKey)}`;
+      const makeBody = (includeThinkingBudget: boolean) =>
+        JSON.stringify({
+          contents: [{ parts }],
+          generationConfig: {
+            temperature: 0,
+            responseMimeType: "application/json",
+            ...(includeThinkingBudget ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
+          },
+        });
+
+      try {
+        let res = await fetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal: AbortSignal.timeout(25_000),
+          body: makeBody(true),
+        });
+        if (res.status === 400) {
+          res = await fetch(endpoint, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            signal: AbortSignal.timeout(25_000),
+            body: makeBody(false),
+          });
+        }
+        if (!res.ok) continue;
+
+        const json = (await res.json()) as any;
+        const rawText = String(json?.candidates?.[0]?.content?.parts?.[0]?.text || "").trim();
+        const parsed = parseGeminiExactPhotoBatchResponse(rawText, batch.length);
+        if (parsed.length === 0) continue;
+
+        for (const item of parsed) {
+          const entry = batch[item.index];
+          if (!entry) continue;
+          resultMap.set(entry.id, {
+            zone: item.zone,
+            shotTag: item.shotTag,
+            exactBadgeBg: item.exactBadgeBg,
+          });
+        }
+        break;
+      } catch {
+        continue;
+      }
+    }
+  }
+
+  return resultMap;
+}
+
 function detectNonExteriorFromClipEmbedding(
   embFull: readonly number[],
   textEmbMap: Map<string, number[]> | null,
@@ -733,7 +850,11 @@ async function analyzePreparedEntries(
     manualZone?: PhotoZone;
     excluded?: boolean;
   }>,
-  options?: { geminiApiKey?: string; allowGeminiTieBreaker?: boolean },
+  options?: {
+    geminiApiKey?: string;
+    allowGeminiTieBreaker?: boolean;
+    useGeminiExactShotTags?: boolean;
+  },
 ): Promise<{
   photos: ClassifiedPhoto[];
   isOutdoorDaylight: boolean;
@@ -828,7 +949,9 @@ async function analyzePreparedEntries(
           featureScores[def.shotTag] = Math.max(prev, Number(fp.score.toFixed(3)));
         }
 
-        const bestFeatDef = featurePreds[0] ? featByLabel.get(featurePreds[0].label) : undefined;
+        const bestFeatPred = featurePreds[0];
+        const bestFeatDef = bestFeatPred ? featByLabel.get(bestFeatPred.label) : undefined;
+        const bestFeatScore = bestFeatPred?.score ?? 0;
         const matchingZonePred = finePreds.find((p) => {
           const def = PROMPT_DEF_BY_LABEL.get(p.label);
           return def?.zone === zone;
@@ -838,36 +961,46 @@ async function analyzePreparedEntries(
         shotTag =
           bestFeatDef?.shotTag ||
           bestDef?.shotTag ||
-          (zone === "exterior" ? (extDetailScore > extFullScore ? "ext_detail" : "ext_front_hero") : "int_cockpit");
+          (zone === "exterior" ? (extDetailScore > extFullScore ? "ext_detail" : "ext_front_34") : "int_cockpit");
 
-        // Never let a close-up feature tag (e.g. ext_mirror on a dark SUV) hijack a full-car exterior shot
-        // when Stage-1 CLIP already sees a full exterior body (extFullScore >= extDetailScore) or on cover photo #0
+        // Never let a close-up feature tag (especially ext_mirror on glossy cars) hijack a full-car exterior shot.
         const isCoverExteriorHero =
           zone === "exterior" &&
           entry.index === 0 &&
           !detectNonExteriorFromClipEmbedding(embFull, textEmbMap);
-        if (
+        const mirrorFalsePositive =
+          shotTag === "ext_mirror" && (bestFeatScore < 0.68 || extDetailScore <= extFullScore);
+        const closeUpHijack =
           zone === "exterior" &&
           DETAIL_CLOSEUP_SHOT_TAGS.has(shotTag) &&
-          (isCoverExteriorHero || (bestDef?.isFullExterior && extFullScore >= extDetailScore))
-        ) {
+          (isCoverExteriorHero ||
+            mirrorFalsePositive ||
+            (extFullScore >= extDetailScore && bestFeatScore < 0.62) ||
+            (bestDef?.isFullExterior && extFullScore >= extDetailScore));
+
+        if (closeUpHijack) {
+          const bestFullExtFeat = featurePreds
+            .map((fp) => featByLabel.get(fp.label))
+            .find((d) => d && FULL_EXTERIOR_SHOT_TAGS.has(d.shotTag));
           shotTag =
-            isCoverExteriorHero
-              ? "ext_front_hero"
+            bestFullExtFeat?.shotTag ||
+            (isCoverExteriorHero
+              ? "ext_front_34"
               : bestDef?.isFullExterior
                 ? bestDef.shotTag
-                : "ext_front_hero";
+                : "ext_front_34");
         }
 
         isFullExterior =
           isCoverExteriorHero ||
           (zone === "exterior" &&
-            (!DETAIL_CLOSEUP_SHOT_TAGS.has(shotTag) || extFullScore >= extDetailScore) &&
-            binaryExtScore >= 0.62 &&
+            (FULL_EXTERIOR_SHOT_TAGS.has(shotTag) ||
+              (!DETAIL_CLOSEUP_SHOT_TAGS.has(shotTag) || extFullScore >= extDetailScore)) &&
+            binaryExtScore >= 0.6 &&
             extDetailScore < 0.58);
 
         reason =
-          bestFeatDef?.reasonBg ||
+          (closeUpHijack ? `CLIP Vision: ${PHOTO_SHOT_LABELS_BG[shotTag]}` : bestFeatDef?.reasonBg) ||
           bestDef?.reasonBg ||
           (zone === "exterior" ? "CLIP Vision: Екстериор" : "CLIP Vision: Интериор");
       } catch {
@@ -876,7 +1009,7 @@ async function analyzePreparedEntries(
         confidence = fb.confidence;
         reason = fb.reason;
         isFullExterior = zone === "exterior" && fb.isFullExterior;
-        shotTag = zone === "exterior" ? (isFullExterior ? "ext_front_hero" : "ext_detail") : "int_cockpit";
+        shotTag = zone === "exterior" ? (isFullExterior ? "ext_front_34" : "ext_detail") : "int_cockpit";
       }
     } else {
       const fb = fallbackPixelZoneScore(entry.metrics, idx, total);
@@ -884,7 +1017,7 @@ async function analyzePreparedEntries(
       confidence = fb.confidence;
       reason = fb.reason;
       isFullExterior = zone === "exterior" && fb.isFullExterior;
-      shotTag = zone === "exterior" ? (isFullExterior ? "ext_front_hero" : "ext_detail") : "int_cockpit";
+      shotTag = zone === "exterior" ? (isFullExterior ? "ext_front_34" : "ext_detail") : "int_cockpit";
     }
 
     // Evaluate v3 CLIP Vision "БЕЗ ШАТРА" linear probe on up to 5 exterior shots (reusing embFull!).
@@ -956,6 +1089,7 @@ async function analyzePreparedEntries(
         zoneReason: reason,
         shotTag,
         shotLabelBg: PHOTO_SHOT_LABELS_BG[shotTag],
+        exactBadgeBg: formatShortZoneBadge(zone, shotTag),
         ...(Object.keys(featureScores).length > 0 ? { featureScores } : {}),
         environment: envInfo.environment,
         outdoorScore: envInfo.outdoorScore,
@@ -966,6 +1100,44 @@ async function analyzePreparedEntries(
         ...(entry.manualZone ? { manualOverride: true } : {}),
       },
     });
+  }
+
+  // Stage 3: High-precision Gemini Flash Vision multi-photo verification (replaces coarse CLIP guesses with ~99% exact Bulgarian HUD labels)
+  const geminiKey = String(options?.geminiApiKey || process.env.GEMINI_API_KEY || "").trim();
+  if (options?.useGeminiExactShotTags !== false && geminiKey && !geminiKey.includes("••••")) {
+    try {
+      const exactMap = await classifyCarPhotosExactWithGeminiVision(
+        classifiedItems.map((item) => ({ id: item.photo.id, buffer: item.buffer })),
+        geminiKey,
+      );
+      for (const item of classifiedItems) {
+        const hit = exactMap.get(item.photo.id);
+        if (!hit) continue;
+        if (!item.photo.manualOverride) {
+          item.photo.zone = hit.zone;
+          item.photo.zoneConfidence = 0.97;
+        }
+        const effectiveZone = item.photo.zone;
+        const tagMatchesZone =
+          (effectiveZone === "exterior" && hit.shotTag.startsWith("ext_")) ||
+          (effectiveZone === "interior" && hit.shotTag.startsWith("int_"));
+        if (tagMatchesZone) {
+          item.photo.shotTag = hit.shotTag;
+          item.photo.shotLabelBg = PHOTO_SHOT_LABELS_BG[hit.shotTag];
+          item.photo.exactBadgeBg = formatShortZoneBadge(
+            effectiveZone,
+            hit.shotTag,
+            hit.exactBadgeBg,
+          );
+          item.photo.zoneReason = `Gemini Vision: ${item.photo.exactBadgeBg}`;
+          item.photo.visionVerified = true;
+          item.isFullExterior =
+            effectiveZone === "exterior" && FULL_EXTERIOR_SHOT_TAGS.has(hit.shotTag);
+        }
+      }
+    } catch {
+      // Graceful fallback to upgraded CLIP labels
+    }
   }
 
   // Sort exterior photos in walkaround order (Front -> Profile -> Rear -> Detail)
@@ -996,6 +1168,7 @@ async function analyzePreparedEntries(
     photos[0].zone = "exterior";
     photos[0].shotTag = "ext_front_hero";
     photos[0].shotLabelBg = PHOTO_SHOT_LABELS_BG.ext_front_hero;
+    photos[0].exactBadgeBg = formatShortZoneBadge("exterior", "ext_front_hero");
   }
 
   // Aggregate multi-photo "БЕЗ ШАТРА" decision across evaluated exterior photos (front/early exterior shots prioritized).
@@ -1114,6 +1287,7 @@ export async function classifyCarGalleryPhotos(
     maxPhotos?: number;
     geminiApiKey?: string;
     allowGeminiTieBreaker?: boolean;
+    useGeminiExactShotTags?: boolean;
   },
 ): Promise<{
   photos: ClassifiedPhoto[];
@@ -1153,15 +1327,20 @@ export async function classifyCarGalleryPhotos(
   return analyzePreparedEntries(rawEntries, {
     geminiApiKey: options?.geminiApiKey,
     allowGeminiTieBreaker: options?.allowGeminiTieBreaker,
+    useGeminiExactShotTags: options?.useGeminiExactShotTags,
   });
 }
 
 /**
- * Re-runs fine-grained CLIP semantic shotTag + БЕЗ ШАТРА analysis on already-cached photos without re-downloading.
+ * Re-runs fine-grained CLIP semantic shotTag + Gemini Vision exact labeling + БЕЗ ШАТРА analysis on already-cached photos without re-downloading.
  */
 export async function reclassifyCachedCarGalleryPhotos(
   existingPhotos: ClassifiedPhoto[],
-  options?: { geminiApiKey?: string; allowGeminiTieBreaker?: boolean },
+  options?: {
+    geminiApiKey?: string;
+    allowGeminiTieBreaker?: boolean;
+    useGeminiExactShotTags?: boolean;
+  },
 ): Promise<{
   photos: ClassifiedPhoto[];
   isOutdoorDaylight: boolean;

@@ -3,6 +3,7 @@ import type {
   CarListing,
   CatalogWatcherConfig,
   CatalogWatcherState,
+  PhotoShotTag,
   PhotoZone,
   PublishedCarRecord,
   RenderedVideoJob,
@@ -190,7 +191,7 @@ export const studioApi = {
   updatePhoto: async (
     carId: string,
     photoId: string,
-    patch: { zone?: PhotoZone; excluded?: boolean },
+    patch: { zone?: PhotoZone; excluded?: boolean; shotTag?: PhotoShotTag; exactBadgeBg?: string },
   ) =>
     (await detectMode()) === "static_cloud"
       ? serverlessStudioApi.updatePhoto(carId, photoId, patch)
@@ -200,6 +201,14 @@ export const studioApi = {
             method: "PATCH",
             body: JSON.stringify(patch),
           },
+        ),
+
+  reanalyzeCarPhotos: async (carId: string) =>
+    (await detectMode()) === "static_cloud"
+      ? serverlessStudioApi.reanalyzeCarPhotos(carId)
+      : requestJson<{ ok: boolean; car: ClientCarListing; visionVerifiedCount?: number }>(
+          `/api/cars/${encodeURIComponent(carId)}/reanalyze-photos`,
+          { method: "POST" },
         ),
 
   updateCarOutdoor: async (carId: string, isOutdoorDaylight: boolean) =>

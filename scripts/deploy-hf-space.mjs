@@ -240,13 +240,17 @@ async function main() {
       branding: {
         dealerTitle: "IS AUTO ВАРНА",
         dealerSubtitle: "ВНОС • ПРОДАЖБА • ЛИЗИНГ • БАРТЕР",
-        cityAndAddress: "гр. Варна, Бизнес Парк Варна, сграда B6",
+        cityAndAddress: "Варна, Бизнес парк сграда Б6",
         phone: "0899 266 666",
         showPriceBadge: true,
         showSpecsBar: true,
         showZoneIndicator: true,
         showSubtitles: true,
         accentColor: "#e62e3d",
+        halalSfxEnabled: true,
+        halalSfxLevel: "subtle",
+        halalAmbienceMode: "outdoor_breeze",
+        halalAmbienceLevel: "subtle",
       },
     },
     autopilot: {

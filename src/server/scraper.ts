@@ -506,6 +506,15 @@ export async function parseMobileBgDetailHtml(
     priceText = `${priceBgn.toLocaleString("bg-BG").replace(/,/g, " ")} лв.`;
   }
 
+  const vatContext = `${priceRaw} ${$(".price-vat-type-content, .priceInfo, .cena, [class*='vat'], [class*='dds']").text()} ${fullText.slice(0, 1200)}`;
+  const vatNote = /без\s*ддс|\+\s*ддс/i.test(vatContext)
+    ? "Без ДДС"
+    : /не\s+се\s+начислява\s*ддс|освободен\s+от\s*ддс/i.test(vatContext)
+      ? "Не се начислява ДДС"
+      : /цената\s+е\s+с\s+включен\s+ддс|включен\s*ддс|с\s*ддс|вкл\.?\s*ддс/i.test(vatContext)
+        ? "С ДДС"
+        : "";
+
   // Spec dictionary from modern `div.item` label-value pairs or `.dilarData`
   const specMap: Record<string, string> = {};
   $("div.item").each((_, el) => {
@@ -615,6 +624,7 @@ export async function parseMobileBgDetailHtml(
     priceText,
     priceEur,
     priceBgn,
+    vatNote: vatNote || undefined,
     specs,
     extras,
     exteriorExtras,
@@ -622,7 +632,7 @@ export async function parseMobileBgDetailHtml(
     description: description || `${title} — наличен в Автокъща IS AUTO Варна.`,
     dealerName: "Автокъща IS AUTO Варна",
     dealerCity: "Варна",
-    dealerAddress: "гр. Варна, Бизнес Парк Варна, сграда B6",
+    dealerAddress: "Варна, Бизнес парк сграда Б6",
     dealerPhone: "0899 266 666",
     photos: galleryAnalysis.photos,
     isOutdoorDaylight: galleryAnalysis.isOutdoorDaylight,
@@ -810,7 +820,7 @@ async function parseIsAutoOfficialDetailHtml(
     description: description || `${title} — Автокъща IS AUTO Варна.`,
     dealerName: "Автокъща IS AUTO Варна",
     dealerCity: "Варна",
-    dealerAddress: "гр. Варна, Бизнес Парк Варна, сграда B6",
+    dealerAddress: "Варна, Бизнес парк сграда Б6",
     dealerPhone: "0899 266 666",
     photos: galleryAnalysis.photos,
     isOutdoorDaylight: galleryAnalysis.isOutdoorDaylight,
@@ -1104,7 +1114,7 @@ export async function parseBazarBgDetailHtml(
     description: description || `${title} — Автокъща IS AUTO Варна.`,
     dealerName: "Автокъща IS AUTO Варна",
     dealerCity: "Варна",
-    dealerAddress: "гр. Варна, Бизнес Парк Варна, сграда B6",
+    dealerAddress: "Варна, Бизнес парк сграда Б6",
     dealerPhone: "0899 266 666",
     photos: galleryAnalysis.photos,
     isOutdoorDaylight: galleryAnalysis.isOutdoorDaylight,

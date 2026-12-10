@@ -807,7 +807,7 @@ export const PriceChangesView: React.FC<PriceChangesViewProps> = ({
                   )}
 
                   <div className="ws-footer">
-                    <div>гр. Варна, Бизнес Парк Варна, сграда B6 • Тел: 0899 266 666</div>
+                    <div>Варна, Бизнес парк сграда Б6 • Тел: 0899 266 666</div>
                     <div>
                       Актуална цена към {formatSofiaDateTime(nowMs, false)} • isautovarna.mobile.bg
                     </div>

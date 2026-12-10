@@ -9,6 +9,7 @@ import {
   EyeOff,
   Film,
   Image as ImageIcon,
+  Pencil,
   Plus,
   Send,
   Shuffle,
@@ -16,9 +17,12 @@ import {
   Tag,
   Trash2,
   Volume2,
+  Wind,
 } from "lucide-react";
 import type {
   BrandingConfig,
+  HalalAmbienceMode,
+  HalalAudioLevel,
   PhotoZone,
   RenderedVideoJob,
   ScriptSegment,
@@ -36,6 +40,11 @@ import {
   type ScriptStylePreset,
 } from "../../shared/script-sync";
 import { calculateCarLeasingQuote, formatBgDec2 } from "../../shared/leasing-calculator";
+import {
+  buildHalalAudioPreviewWav,
+  resolveHalalAudioConfig,
+} from "../../shared/halal-natural-audio";
+import { formatShortZoneBadge } from "../../shared/photo-shot-tags";
 import {
   evaluateCarPriceFreshness,
   formatPriceDeltaEurBg,
@@ -112,9 +121,12 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
   const [apiKeyDraft, setApiKeyDraft] = useState("");
   const [editingApiKey, setEditingApiKey] = useState(false);
   const [loadingScript, setLoadingScript] = useState(false);
+  const [reanalyzingPhotos, setReanalyzingPhotos] = useState(false);
   const [previewingAudioId, setPreviewingAudioId] = useState<string | null>(null);
   const [audioPreviewUrl, setAudioPreviewUrl] = useState<string | null>(null);
   const [audioEngineLabel, setAudioEngineLabel] = useState<string>("");
+  const halalPreviewAudioRef = useRef<HTMLAudioElement | null>(null);
+  const halalPreviewUrlRef = useRef<string | null>(null);
 
   const [rendering, setRendering] = useState(false);
   const [renderStatusMsg, setRenderStatusMsg] = useState("");
@@ -129,6 +141,16 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
   useEffect(() => {
     setActiveJob(latestJobForCar);
   }, [latestJobForCar]);
+
+  useEffect(() => {
+    setBranding(settings.branding);
+  }, [settings.branding]);
+
+  useEffect(() => {
+    return () => {
+      if (halalPreviewUrlRef.current) URL.revokeObjectURL(halalPreviewUrlRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     setTtsEngine(settings.ttsEngine);
@@ -214,6 +236,79 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
       onCarUpdated(res.car);
       setSegments((prev) => assignSynchronizedPhotosToSegments(res.car, prev));
     } catch {}
+  };
+
+  const handleEditPhotoBadge = async (photo: ClientCarPhoto) => {
+    const current = formatShortZoneBadge(photo.zone, photo.shotTag, photo.exactBadgeBg);
+    const shortCurrent = current.replace(/^(?:ЕКСТЕРИОР|ИНТЕРИОР)\s*•\s*/i, "");
+    const edited = window.prompt(
+      `Какво точно се вижда на тази снимка? (показва се горе вдясно до ${photo.zone === "interior" ? "ИНТЕРИОР" : "ЕКСТЕРИОР"}):`,
+      shortCurrent,
+    );
+    if (edited === null) return;
+    const formatted = formatShortZoneBadge(photo.zone, photo.shotTag, edited.trim());
+    const optimisticCar: ClientCarListing = {
+      ...car,
+      photos: car.photos.map((p) =>
+        p.id === photo.id ? { ...p, exactBadgeBg: formatted, visionVerified: true } : p,
+      ),
+    };
+    onCarUpdated(optimisticCar);
+    try {
+      const res = await studioApi.updatePhoto(car.id, photo.id, { exactBadgeBg: edited.trim() });
+      onCarUpdated(res.car);
+    } catch {}
+  };
+
+  const handleReanalyzePhotosExact = async () => {
+    setReanalyzingPhotos(true);
+    setFeedback(null);
+    try {
+      const res = await studioApi.reanalyzeCarPhotos(car.id);
+      onCarUpdated(res.car);
+      setSegments((prev) => assignSynchronizedPhotosToSegments(res.car, prev));
+      setFeedback({
+        type: "success",
+        text: `Готово! AI разпозна с висока точност ${res.visionVerifiedCount ?? res.car.photos.length} снимки за горния индикатор.`,
+      });
+    } catch (err: any) {
+      setFeedback({ type: "error", text: err?.message || "Грешка при AI анализ на снимките." });
+    } finally {
+      setReanalyzingPhotos(false);
+    }
+  };
+
+  const handlePreviewHalalAudio = () => {
+    try {
+      const cfg = resolveHalalAudioConfig(branding);
+      if (!cfg.sfxEnabled && cfg.ambienceMode === "none") {
+        setFeedback({
+          type: "info",
+          text: "Включете Натурални SFX или Природен фонов шум, за да чуете пример.",
+        });
+        return;
+      }
+      const wavAb = buildHalalAudioPreviewWav(cfg);
+      const blob = new Blob([wavAb], { type: "audio/wav" });
+      if (halalPreviewUrlRef.current) URL.revokeObjectURL(halalPreviewUrlRef.current);
+      const url = URL.createObjectURL(blob);
+      halalPreviewUrlRef.current = url;
+      if (halalPreviewAudioRef.current) {
+        halalPreviewAudioRef.current.pause();
+      }
+      const el = new Audio(url);
+      halalPreviewAudioRef.current = el;
+      void el.play().catch(() => {});
+    } catch {}
+  };
+
+  const updateBrandingAndPersist = (patch: Partial<BrandingConfig>) => {
+    const nextBranding: BrandingConfig = { ...branding, ...patch };
+    setBranding(nextBranding);
+    void studioApi
+      .saveSettings({ branding: nextBranding })
+      .then((res) => onSettingsSaved(res.settings))
+      .catch(() => {});
   };
 
   const handleRegenerateScript = async (preset: ScriptStylePreset) => {
@@ -668,14 +763,25 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
 
         {/* 2. Classified Exterior vs Interior Photo Trays */}
         <div className="panel">
-          <div className="panel-header">
+          <div className="panel-header" style={{ flexWrap: "wrap", gap: 10 }}>
             <div>
               <h2>2. Класификация на снимки: Външни (Екстериор) ↔ Вътрешни (Интериор)</h2>
               <p>
-                Автоматично разпознати снимки (Отпред, Профил, Отзад, Волан/Табло, Мултимедия, Седалки).
-                Натиснете стрелката върху снимка за ръчно прехвърляне.
+                Точен етикет за горния индикатор на всеки кадър (Преден 3/4, Профил, Задна част, Волан,
+                Километраж, Мултимедия, Предни/Задни седалки, Багажник). Натиснете моливчето за ръчна корекция.
               </p>
             </div>
+            <button
+              id="btn-reanalyze-photos-exact"
+              type="button"
+              className="btn btn-secondary btn-sm"
+              disabled={reanalyzingPhotos}
+              onClick={handleReanalyzePhotosExact}
+              title="Използва Gemini Vision за максимално точно разпознаване какво се показва на всяка снимка"
+            >
+              <Sparkles size={14} />
+              {reanalyzingPhotos ? "AI анализ на снимките..." : "AI Точен анализ на снимките"}
+            </button>
           </div>
           <div className="panel-body">
             <div className="photo-zones-grid">
@@ -692,16 +798,17 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                 <div className="thumbs-grid">
                   {exteriorPhotos.map((p) => {
                     const src = getThumbSrc(p);
+                    const badgeDisplay = formatShortZoneBadge(p.zone, p.shotTag, p.exactBadgeBg);
                     return (
                       <div
                         key={p.id}
                         className={`photo-thumb-card ${p.excluded ? "excluded" : ""}`}
-                        title={p.zoneReason}
+                        title={`${badgeDisplay}${p.zoneReason ? ` — ${p.zoneReason}` : ""}`}
                       >
                         <span className="photo-zone-tag exterior">
-                          {p.shotLabelBg || "ЕКСТЕРИОР"}
+                          {badgeDisplay}
                         </span>
-                        {src && <img src={src} alt={p.shotLabelBg || "Екстериор"} />}
+                        {src && <img src={src} alt={badgeDisplay} />}
                         <div className="photo-thumb-overlay">
                           <button
                             type="button"
@@ -709,7 +816,15 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                             onClick={() => handlePhotoZoneSwap(p)}
                             title="Премести тази снимка във Вътрешни (Интериор)"
                           >
-                            <ArrowLeftRight size={11} /> Премести →
+                            <ArrowLeftRight size={11} /> Интериор
+                          </button>
+                          <button
+                            type="button"
+                            className="thumb-mini-btn"
+                            onClick={() => handleEditPhotoBadge(p)}
+                            title="Редактирай точния надпис за горния индикатор"
+                          >
+                            <Pencil size={11} />
                           </button>
                           <button
                             type="button"
@@ -739,16 +854,17 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                 <div className="thumbs-grid">
                   {interiorPhotos.map((p) => {
                     const src = getThumbSrc(p);
+                    const badgeDisplay = formatShortZoneBadge(p.zone, p.shotTag, p.exactBadgeBg);
                     return (
                       <div
                         key={p.id}
                         className={`photo-thumb-card ${p.excluded ? "excluded" : ""}`}
-                        title={p.zoneReason}
+                        title={`${badgeDisplay}${p.zoneReason ? ` — ${p.zoneReason}` : ""}`}
                       >
                         <span className="photo-zone-tag interior">
-                          {p.shotLabelBg || "ИНТЕРИОР"}
+                          {badgeDisplay}
                         </span>
-                        {src && <img src={src} alt={p.shotLabelBg || "Интериор"} />}
+                        {src && <img src={src} alt={badgeDisplay} />}
                         <div className="photo-thumb-overlay">
                           <button
                             type="button"
@@ -756,7 +872,15 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                             onClick={() => handlePhotoZoneSwap(p)}
                             title="Премести тази снимка във Външни (Екстериор)"
                           >
-                            <ArrowLeftRight size={11} /> ← Премести
+                            <ArrowLeftRight size={11} /> Екстериор
+                          </button>
+                          <button
+                            type="button"
+                            className="thumb-mini-btn"
+                            onClick={() => handleEditPhotoBadge(p)}
+                            title="Редактирай точния надпис за горния индикатор"
+                          >
+                            <Pencil size={11} />
                           </button>
                           <button
                             type="button"
@@ -1337,7 +1461,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                   checked={branding.showPriceBadge}
                   onChange={(e) => setBranding({ ...branding, showPriceBadge: e.target.checked })}
                 />
-                <span>Показвай цена и без ДДС бадж</span>
+                <span>Показвай цена и ДДС статус (Освободен / Без / С ДДС)</span>
               </label>
               <label className="checkbox-row">
                 <input
@@ -1357,8 +1481,87 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                     setBranding({ ...branding, showZoneIndicator: e.target.checked })
                   }
                 />
-                <span>Индикатор ЕКСТЕРИОР / ИНТЕРИОР горе вдясно</span>
+                <span>Точен индикатор ЕКСТЕРИОР / ИНТЕРИОР горе вдясно</span>
               </label>
+            </div>
+
+            {/* Salafi Halal Natural SFX & Natural Ambience Controls (100% Zero Music) */}
+            <div
+              style={{
+                padding: 11,
+                borderRadius: 10,
+                background: "var(--bg-input)",
+                border: "1px solid hsla(154, 64%, 44%, 0.32)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 9,
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                <strong style={{ fontSize: 12.5, display: "inline-flex", alignItems: "center", gap: 6, color: "var(--status-emerald)" }}>
+                  <Wind size={14} /> Халал Натурално Аудио (0% музика)
+                </strong>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  style={{ padding: "3px 8px", fontSize: 11.5 }}
+                  onClick={handlePreviewHalalAudio}
+                  title="Чуй 3-секунден пример: природен фон + затвор на камера + затваряне на врата + лек въздух"
+                >
+                  <Volume2 size={12} /> Чуй пример
+                </button>
+              </div>
+
+              <label className="checkbox-row" style={{ fontSize: 12.2 }}>
+                <input
+                  type="checkbox"
+                  checked={branding.halalSfxEnabled !== false}
+                  onChange={(e) => updateBrandingAndPersist({ halalSfxEnabled: e.target.checked })}
+                />
+                <span>Натурални SFX (затвор, врата на кола, лек въздух)</span>
+              </label>
+
+              <div className="form-group" style={{ marginBottom: 0 }}>
+                <label className="form-label" htmlFor="select-halal-ambience" style={{ fontSize: 11.5 }}>
+                  Природен фонов шум (без инструменти/тонове)
+                </label>
+                <select
+                  id="select-halal-ambience"
+                  className="form-select"
+                  value={branding.halalAmbienceMode || "outdoor_breeze"}
+                  onChange={(e) =>
+                    updateBrandingAndPersist({
+                      halalAmbienceMode: e.target.value as HalalAmbienceMode,
+                    })
+                  }
+                >
+                  <option value="outdoor_breeze">Лек външен вятър / открит въздух (Препоръчано)</option>
+                  <option value="gentle_rain">Тих природен дъжд</option>
+                  <option value="cabin_air">Естествен тих въздух</option>
+                  <option value="none">Без фонов шум (само глас / SFX)</option>
+                </select>
+              </div>
+
+              <div className="form-group" style={{ marginBottom: 0 }}>
+                <label className="form-label" htmlFor="select-halal-level" style={{ fontSize: 11.5 }}>
+                  Интензивност на натуралното аудио
+                </label>
+                <select
+                  id="select-halal-level"
+                  className="form-select"
+                  value={branding.halalAmbienceLevel || "subtle"}
+                  onChange={(e) => {
+                    const lvl = e.target.value as HalalAudioLevel;
+                    updateBrandingAndPersist({
+                      halalAmbienceLevel: lvl,
+                      halalSfxLevel: lvl,
+                    });
+                  }}
+                >
+                  <option value="subtle">Деликатно (гласът е 100% на преден план)</option>
+                  <option value="medium">Умерено (по-осезаеми натурални ефекти)</option>
+                </select>
+              </div>
             </div>
 
             <button
