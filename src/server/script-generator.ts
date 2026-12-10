@@ -203,7 +203,7 @@ export function buildSocialCaptionForCar(car: CarListing): string {
       : `💳 Възможен лизинг и бартер!`,
     specBullets,
     extrasLine,
-    `📍 Автокъща IS AUTO Варна — Бизнес Парк Варна, сграда B6`,
+    `📍 Автокъща IS AUTO Варна — Варна, Бизнес парк сграда Б6`,
     `📞 За оглед и тест драйв: ${car.dealerPhone || "0899 266 666"}`,
     `#${makeTag} #isauto #isautovarna #варна #автокъща #автомобили #лизинг #коливарна #mobilebg #продава`,
   ]

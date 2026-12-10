@@ -636,7 +636,7 @@ export const PriceChangesView: React.FC<PriceChangesViewProps> = ({
                   <span style={{ color: "#d61f2c" }}>IS</span> AUTO ВАРНА — АКТУАЛНИ ЦЕНИ (БЕЗ ШАТРА)
                 </div>
                 <div className="print-sub">
-                  гр. Варна, Бизнес Парк Варна, сграда B6 • Тел: 0899 266 666 • isautovarna.mobile.bg
+                  Варна, Бизнес парк сграда Б6 • Тел: 0899 266 666 • isautovarna.mobile.bg
                 </div>
               </div>
               <div className="print-date">
