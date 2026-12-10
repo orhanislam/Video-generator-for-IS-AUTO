@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
   ArrowLeftRight,
+  CalendarClock,
   ChevronDown,
   ChevronUp,
   Download,
@@ -12,6 +13,7 @@ import {
   Send,
   Shuffle,
   Sparkles,
+  Tag,
   Trash2,
   Volume2,
 } from "lucide-react";
@@ -34,6 +36,11 @@ import {
   type ScriptStylePreset,
 } from "../../shared/script-sync";
 import { calculateCarLeasingQuote, formatBgDec2 } from "../../shared/leasing-calculator";
+import {
+  evaluateCarPriceFreshness,
+  formatPriceDeltaEurBg,
+  formatPriceEurBg,
+} from "../../shared/price-tracker";
 import { studioApi, type ClientCarListing, type ClientCarPhoto } from "../api";
 
 const LS_STUDIO_RECENT_HOOKS = "isauto_studio_recent_hooks_v1";
@@ -62,6 +69,7 @@ interface StudioEditorViewProps {
   settings: StudioSettings;
   latestJobForCar: RenderedVideoJob | null;
   onSelectCar: (car: ClientCarListing) => void;
+  onOpenPricesTab?: () => void;
   onCarUpdated: (car: ClientCarListing) => void;
   onJobCompleted: (job: RenderedVideoJob) => void;
   onSettingsSaved: (settings: StudioSettings) => void;
@@ -74,6 +82,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
   settings,
   latestJobForCar,
   onSelectCar,
+  onOpenPricesTab,
   onCarUpdated,
   onJobCompleted,
   onSettingsSaved,
@@ -478,6 +487,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                 <h3 style={{ margin: "0 0 6px", fontSize: 18 }}>{car.title}</h3>
                 {(() => {
                   const quote = calculateCarLeasingQuote(car);
+                  const priceFresh = evaluateCarPriceFreshness(car);
                   return (
                     <>
                       <div className="specs-row">
@@ -487,6 +497,48 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                         >
                           {quote.priceBadgeText}
                         </span>
+                        {priceFresh.hasConfirmedPriceChange && car.previousPriceEur && car.priceDeltaEur ? (
+                          <span
+                            className="spec-chip"
+                            style={{
+                              background:
+                                car.priceDeltaEur < 0
+                                  ? "var(--status-emerald-soft)"
+                                  : "var(--status-amber-soft)",
+                              color:
+                                car.priceDeltaEur < 0
+                                  ? "var(--status-emerald)"
+                                  : "var(--status-amber)",
+                              borderColor:
+                                car.priceDeltaEur < 0
+                                  ? "hsla(154, 64%, 44%, 0.45)"
+                                  : "hsla(37, 90%, 55%, 0.45)",
+                              fontWeight: 700,
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 5,
+                            }}
+                          >
+                            <Tag size={12} />
+                            Нова цена ({formatPriceDeltaEurBg(car.priceDeltaEur)} от{" "}
+                            {formatPriceEurBg(car.previousPriceEur)}) •{" "}
+                            {car.priceChangedAtSofia || priceFresh.relativeTimeBg}
+                          </span>
+                        ) : car.listingUpdatedLabel ? (
+                          <span
+                            className="spec-chip"
+                            style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 5,
+                              color: "var(--status-sky)",
+                            }}
+                            title="Последно обновяване на обявата в isautovarna.mobile.bg"
+                          >
+                            <CalendarClock size={12} />
+                            mobile.bg: {car.listingUpdatedLabel}
+                          </span>
+                        ) : null}
                         {car.specs.year > 0 && <span className="spec-chip">{car.specs.year} г.</span>}
                         {car.specs.powerHp > 0 && <span className="spec-chip">{car.specs.powerHp} к.с.</span>}
                         {car.specs.displacementCc > 0 && (
@@ -533,14 +585,26 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                 })()}
               </div>
 
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm"
-                onClick={() => setShowFullDetails((v) => !v)}
-              >
-                {showFullDetails ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
-                {showFullDetails ? "Скрий описание и екстри" : "Пълно описание и екстри"}
-              </button>
+              <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                {onOpenPricesTab && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={onOpenPricesTab}
+                    title="Отвори филтъра за сменени цени и печат на A4 табели"
+                  >
+                    <Tag size={14} /> Цени & Печат
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => setShowFullDetails((v) => !v)}
+                >
+                  {showFullDetails ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
+                  {showFullDetails ? "Скрий описание и екстри" : "Пълно описание и екстри"}
+                </button>
+              </div>
             </div>
 
             {showFullDetails && (() => {

@@ -155,6 +155,20 @@ export const studioApi = {
           body: JSON.stringify(params || {}),
         }),
 
+  checkPricesNow: async () =>
+    (await detectMode()) === "static_cloud"
+      ? serverlessStudioApi.checkPricesNow()
+      : requestJson<{
+          ok: boolean;
+          cars: ClientCarListing[];
+          priceChangesCount: number;
+          matchedOutdoorCount: number;
+          checkedAt: number;
+        }>("/api/prices/check", {
+          method: "POST",
+          body: JSON.stringify({}),
+        }),
+
   importListing: async (params: { url?: string; html?: string }) =>
     (await detectMode()) === "static_cloud"
       ? serverlessStudioApi.importListing(params)

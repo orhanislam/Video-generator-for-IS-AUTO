@@ -11,7 +11,7 @@ import type {
   ScriptSegment,
 } from "../shared/types.js";
 import { isAutopilotBusy, runAutopilotCycle, startAutopilotScheduler } from "./autopilot.js";
-import { importSingleListing } from "./scraper.js";
+import { importSingleListing, syncOutdoorCarPricesAndDates } from "./scraper.js";
 import {
   getCatalogWatcherSnapshot,
   isCatalogWatcherRunning,
@@ -272,6 +272,25 @@ app.post("/api/watcher/run-now", async (req, res) => {
     });
   } catch (err: any) {
     activeScanState = { running: false, message: `Грешка: ${err?.message || err}`, progress: 0 };
+    res.status(500).json({ ok: false, error: err?.message || String(err) });
+  }
+});
+
+// 2c. Fast live price-change & mobile.bg update-date check for all БЕЗ ШАТРА cars
+app.post("/api/prices/check", async (_req, res) => {
+  try {
+    const result = await syncOutdoorCarPricesAndDates({
+      includeCrossSiteBootstrap: false,
+      fetchExactTimeForRecent: true,
+    });
+    res.json({
+      ok: true,
+      cars: decorateCarsWithLocalPhotoUrls(result.cars),
+      priceChangesCount: result.priceChangedCars.length,
+      matchedOutdoorCount: result.matchedOutdoorCount,
+      checkedAt: result.checkedAt,
+    });
+  } catch (err: any) {
     res.status(500).json({ ok: false, error: err?.message || String(err) });
   }
 });

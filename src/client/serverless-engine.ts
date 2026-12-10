@@ -392,6 +392,27 @@ export const serverlessStudioApi = {
     };
   },
 
+  async checkPricesNow(): Promise<{
+    ok: boolean;
+    cars: ClientCarListing[];
+    priceChangesCount: number;
+    matchedOutdoorCount: number;
+    checkedAt: number;
+  }> {
+    const res = await this.runWatcherNow();
+    const outdoor = res.cars.filter((c) => c.isOutdoorDaylight);
+    const priceChangesCount = outdoor.filter(
+      (c) => Boolean(c.priceChangedAt && c.previousPriceEur && c.previousPriceEur !== c.priceEur),
+    ).length;
+    return {
+      ok: true,
+      cars: res.cars,
+      priceChangesCount,
+      matchedOutdoorCount: outdoor.length,
+      checkedAt: Date.now(),
+    };
+  },
+
   async importListing(params: { url?: string; html?: string }) {
     if (!params.html || params.html.trim().length < 80) {
       throw new Error(

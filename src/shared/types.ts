@@ -55,6 +55,16 @@ export interface CarTechnicalSpecs {
   city: string;
 }
 
+export interface PriceChangeEntry {
+  priceEur: number;
+  previousPriceEur?: number;
+  deltaEur?: number;
+  detectedAt: number;
+  detectedAtSofia: string;
+  source: "mobile_bg_live" | "bazar_bg_mirror" | "cross_site_diff" | "initial_snapshot";
+  note?: string;
+}
+
 export interface CarListing {
   id: string; // deterministic canonical ID (e.g. mobilebg_11793115798774775 or isauto_1006)
   externalId: string; // raw ad number
@@ -66,6 +76,16 @@ export interface CarListing {
   priceEur: number;
   priceBgn?: number;
   vatNote?: string;
+  // Price-change & mobile.bg listing freshness tracking (for showroom price-sheet printing)
+  previousPriceEur?: number;
+  priceDeltaEur?: number;
+  priceChangedAt?: number;
+  priceChangedAtSofia?: string;
+  priceChangeSource?: "detected_live_diff" | "mobile_vs_isauto_diff";
+  listingUpdatedAt?: number;
+  listingUpdatedLabel?: string;
+  priceLastCheckedAt?: number;
+  priceHistory?: PriceChangeEntry[];
   specs: CarTechnicalSpecs;
   extras: string[];
   exteriorExtras: string[];
@@ -269,6 +289,7 @@ export interface ScanDiagnostics {
   newlyImportedCount?: number;
   alreadyKnownCount?: number;
   skippedUnderTentCount?: number;
+  priceChangesCount?: number;
   mode?: "watch_new" | "full_all_pages";
 }
 
@@ -291,7 +312,7 @@ export interface CatalogWatcherEvent {
   id: string;
   timestamp: number;
   sofiaTime: string;
-  type: "cycle_start" | "imported" | "skipped_tent" | "cycle_done" | "error";
+  type: "cycle_start" | "imported" | "price_changed" | "skipped_tent" | "cycle_done" | "error";
   message: string;
   carId?: string;
   carTitle?: string;

@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from "react";
 import {
+  CalendarClock,
   Camera,
   CheckCircle2,
   ChevronLeft,
@@ -13,6 +14,7 @@ import {
   Search,
   ShieldCheck,
   Sun,
+  Tag,
   Warehouse,
 } from "lucide-react";
 import type {
@@ -21,6 +23,12 @@ import type {
   ScanDiagnostics,
 } from "../../shared/types";
 import { calculateCarLeasingQuote } from "../../shared/leasing-calculator";
+import {
+  evaluateCarPriceFreshness,
+  formatPriceDeltaEurBg,
+  formatPriceEurBg,
+  type PrintedPriceMarker,
+} from "../../shared/price-tracker";
 import type { ClientCarListing } from "../api";
 
 interface InventoryViewProps {
@@ -35,6 +43,8 @@ interface InventoryViewProps {
     currentPage?: number;
     totalPages?: number;
   };
+  printedMap?: Record<string, PrintedPriceMarker>;
+  onOpenPricesTab?: () => void;
   onRunWatcherScan: (mode: "watch_new" | "full_all_pages") => void;
   onSaveWatcherConfig: (patch: Partial<CatalogWatcherConfig>) => Promise<void>;
   onSelectCarForStudio: (car: ClientCarListing) => void;
@@ -51,6 +61,8 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   watcher,
   runtimeMode,
   scanState,
+  printedMap = {},
+  onOpenPricesTab,
   onRunWatcherScan,
   onSaveWatcherConfig,
   onSelectCarForStudio,
@@ -59,6 +71,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   onToggleOutdoorManual,
 }) => {
   const [filterMode, setFilterMode] = useState<"outdoor" | "all" | "indoor">("outdoor");
+  const [priceFilter, setPriceFilter] = useState<"all" | "changed" | "24h" | "7d" | "30d">("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [uiPage, setUiPage] = useState(1);
   const [showAllOnOnePage, setShowAllOnOnePage] = useState(false);
@@ -76,13 +89,25 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   const filteredCars = useMemo(() => {
     const base =
       filterMode === "outdoor" ? outdoorCars : filterMode === "indoor" ? indoorCars : inventory;
+    const now = Date.now();
+    const afterPrice =
+      priceFilter === "all"
+        ? base
+        : base.filter((c) => {
+            const f = evaluateCarPriceFreshness(c, printedMap, now);
+            if (priceFilter === "changed") return f.hasConfirmedPriceChange;
+            if (priceFilter === "24h") return f.effectiveDaysAgo !== null && f.effectiveDaysAgo <= 1;
+            if (priceFilter === "7d") return f.effectiveDaysAgo !== null && f.effectiveDaysAgo <= 7;
+            if (priceFilter === "30d") return f.effectiveDaysAgo !== null && f.effectiveDaysAgo <= 30;
+            return true;
+          });
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return base;
-    return base.filter((c) => {
+    if (!q) return afterPrice;
+    return afterPrice.filter((c) => {
       const hay = `${c.title} ${c.specs.make} ${c.specs.model} ${c.specs.fuel} ${c.specs.year} ${c.extras.join(" ")}`.toLowerCase();
       return hay.includes(q);
     });
-  }, [filterMode, outdoorCars, indoorCars, inventory, searchQuery]);
+  }, [filterMode, priceFilter, outdoorCars, indoorCars, inventory, printedMap, searchQuery]);
 
   const totalUiPages = Math.max(1, Math.ceil(filteredCars.length / CARS_PER_UI_PAGE));
   const safeUiPage = Math.min(uiPage, totalUiPages);
@@ -291,6 +316,37 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         </div>
 
         <div className="toolbar-right">
+          <select
+            id="inventory-price-filter"
+            className="form-select"
+            style={{ width: 205 }}
+            value={priceFilter}
+            onChange={(e) => {
+              setPriceFilter(e.target.value as any);
+              setUiPage(1);
+            }}
+            title="Филтър по последна промяна на цената / обновяване в isautovarna.mobile.bg"
+          >
+            <option value="all">Цени: Всички</option>
+            <option value="changed">Сменена цена (потвърдено)</option>
+            <option value="24h">Обновени днес / вчера</option>
+            <option value="7d">Обновени последните 7 дни</option>
+            <option value="30d">Обновени последните 30 дни</option>
+          </select>
+
+          {onOpenPricesTab && (
+            <button
+              id="btn-inventory-open-prices"
+              type="button"
+              className="btn btn-secondary"
+              onClick={onOpenPricesTab}
+              title="Отвори отделния екран за сменени цени и печат на A4 табели"
+            >
+              <Tag size={15} />
+              Цени & Печат
+            </button>
+          )}
+
           <div className="search-input-wrap">
             <Search size={14} className="search-input-icon" />
             <input
@@ -341,7 +397,9 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
             <strong>Източник на автопарка: </strong>
             {diagnostics.activeSourceUsed === "mobile_bg"
               ? "Директно многостранично прелистване от isautovarna.mobile.bg"
-              : "Официален каталог на Автокъща IS AUTO (isauto.net — всички страници) + CLIP Vision „БЕЗ шатра“"}
+              : diagnostics.activeSourceUsed === "bazar_bg_mirror"
+                ? "Официално 1:1 огледало на isautovarna.mobile.bg (isautovarna.bazar.bg — всички страници) + CLIP Vision „БЕЗ шатра“"
+                : "Официален каталог на Автокъща IS AUTO (isauto.net — всички страници) + CLIP Vision „БЕЗ шатра“"}
             {" — "}
             <span>
               Проверени <strong>{diagnostics.totalCandidatesFound}</strong> обяви (
@@ -353,12 +411,17 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
             </span>
           </div>
           <a
-            href="https://isauto.net/avtomobili-i-djipove"
+            href={
+              diagnostics.activeSourceUsed === "bazar_bg_mirror"
+                ? "https://isautovarna.bazar.bg"
+                : "https://isauto.net/avtomobili-i-djipove"
+            }
             target="_blank"
             rel="noreferrer"
             className="btn btn-ghost btn-sm"
           >
-            isauto.net <ExternalLink size={13} />
+            {diagnostics.activeSourceUsed === "bazar_bg_mirror" ? "isautovarna.bazar.bg" : "isauto.net"}{" "}
+            <ExternalLink size={13} />
           </a>
         </div>
       )}
@@ -400,6 +463,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                 (p) => p.zone === "interior" && !p.excluded,
               ).length;
               const quote = calculateCarLeasingQuote(car);
+              const priceFresh = evaluateCarPriceFreshness(car, printedMap);
 
               return (
                 <article key={car.id} className="car-card">
@@ -422,14 +486,21 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                         </span>
                       )}
 
-                      {car.publishedInfo && (
+                      {priceFresh.hasConfirmedPriceChange && car.priceDeltaEur ? (
+                        <span
+                          className={`badge ${car.priceDeltaEur < 0 ? "badge-price-drop" : "badge-price-rise"}`}
+                          title={`Стара цена: ${formatPriceEurBg(car.previousPriceEur || 0)} • ${car.priceChangedAtSofia || ""}`}
+                        >
+                          <Tag size={12} /> {formatPriceDeltaEurBg(car.priceDeltaEur)}
+                        </span>
+                      ) : car.publishedInfo ? (
                         <span
                           className="badge badge-published"
                           title={car.publishedInfo.publishedAtSofia}
                         >
                           <ShieldCheck size={13} /> Публикувана
                         </span>
-                      )}
+                      ) : null}
                     </div>
 
                     <div className="car-badges-bottom">
@@ -473,6 +544,23 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                           </span>
                           <strong className="leasing-val">{quote.monthlyValueText}</strong>
                         </div>
+                      </div>
+                    )}
+
+                    {(priceFresh.hasConfirmedPriceChange || car.listingUpdatedLabel) && (
+                      <div className="car-price-freshness-strip">
+                        <CalendarClock size={12} />
+                        {priceFresh.hasConfirmedPriceChange && car.previousPriceEur ? (
+                          <span>
+                            <strong>Нова цена</strong> (от{" "}
+                            <del>{formatPriceEurBg(car.previousPriceEur)}</del>) •{" "}
+                            {car.priceChangedAtSofia || priceFresh.relativeTimeBg}
+                          </span>
+                        ) : (
+                          <span>
+                            mobile.bg: <strong>{car.listingUpdatedLabel}</strong>
+                          </span>
+                        )}
                       </div>
                     )}
 

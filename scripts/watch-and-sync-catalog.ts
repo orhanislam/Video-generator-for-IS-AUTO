@@ -112,12 +112,20 @@ async function main() {
   console.log(
     `[watch-sync] ✔ Done! Pages crawled: ${result.diagnostics?.pagesCrawled || 0}/${result.diagnostics?.totalPages || 0}`,
   );
+  const priceChangedList = result.priceChangedCars || [];
   console.log(
-    `[watch-sync] ✔ Newly imported БЕЗ ШАТРА: ${result.newlyImportedCars.length} | Skipped под шатра: ${result.diagnostics?.skippedUnderTentCount || 0} | Total БЕЗ ШАТРА in inventory: ${noTentTotal}`,
+    `[watch-sync] ✔ Newly imported БЕЗ ШАТРА: ${result.newlyImportedCars.length} | Price changes: ${priceChangedList.length} | Skipped под шатра: ${result.diagnostics?.skippedUnderTentCount || 0} | Total БЕЗ ШАТРА in inventory: ${noTentTotal}`,
   );
   if (result.newlyImportedCars.length > 0) {
     for (const c of result.newlyImportedCars) {
       console.log(`  + [${c.id}] ${c.title} (${c.priceText}) — ${c.outdoorSummary}`);
+    }
+  }
+  if (priceChangedList.length > 0) {
+    for (const pc of priceChangedList) {
+      console.log(
+        `  💰 [${pc.car.id}] ${pc.car.title}: ${pc.previousPriceEur} € → ${pc.newPriceEur} € (${pc.deltaEur > 0 ? "+" : ""}${pc.deltaEur} €)`,
+      );
     }
   }
   console.log("----------------------------------------------------------");
@@ -129,9 +137,16 @@ async function main() {
       return;
     }
 
-    if (result.newlyImportedCars.length === 0 && !forceDeploy && !isFull) {
+    const changedCarIds = Array.from(
+      new Set([
+        ...result.newlyImportedCars.map((c) => c.id),
+        ...priceChangedList.map((pc) => pc.car.id),
+      ]),
+    );
+
+    if (changedCarIds.length === 0 && !forceDeploy && !isFull) {
       console.log(
-        "[watch-sync] No newly imported БЕЗ ШАТРА cars; updating watcher timestamp on HF Space...",
+        "[watch-sync] No newly imported cars or price changes; updating watcher & listing dates on HF Space...",
       );
       await execFileAsync(
         "node",
@@ -142,13 +157,11 @@ async function main() {
     }
 
     const deployArgs = ["scripts/deploy-hf-space.mjs", "--incremental", "--only-data"];
-    if (!isFull && result.newlyImportedCars.length > 0) {
-      deployArgs.push(
-        `--changed-car-ids=${result.newlyImportedCars.map((c) => c.id).join(",")}`,
-      );
+    if (!isFull && changedCarIds.length > 0) {
+      deployArgs.push(`--changed-car-ids=${changedCarIds.join(",")}`);
     }
 
-    console.log(`[watch-sync] Syncing updated БЕЗ ШАТРА catalog to Hugging Face Space...`);
+    console.log(`[watch-sync] Syncing updated БЕЗ ШАТРА catalog & prices to Hugging Face Space...`);
     const { stdout, stderr } = await execFileAsync("node", deployArgs, {
       maxBuffer: 25 * 1024 * 1024,
     });

@@ -1,5 +1,5 @@
-import React, { useEffect, useRef, useState } from "react";
-import { Bot, Car, Clapperboard, Clock, FolderKanban, Radar } from "lucide-react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { Bot, Car, Clapperboard, Clock, FolderKanban, Radar, Tag } from "lucide-react";
 import type {
   AutopilotConfig,
   CatalogWatcherConfig,
@@ -9,13 +9,31 @@ import type {
   ScanDiagnostics,
   StudioSettings,
 } from "../shared/types";
+import {
+  evaluateCarPriceFreshness,
+  type PrintedPriceMarker,
+} from "../shared/price-tracker";
 import { studioApi, type ClientCarListing } from "./api";
 import { ArchiveAndSettingsView } from "./components/ArchiveAndSettingsView";
 import { AutopilotView } from "./components/AutopilotView";
 import { InventoryView } from "./components/InventoryView";
+import { PriceChangesView } from "./components/PriceChangesView";
 import { StudioEditorView } from "./components/StudioEditorView";
 
-type StudioTab = "inventory" | "studio" | "autopilot" | "archive";
+type StudioTab = "inventory" | "prices" | "studio" | "autopilot" | "archive";
+
+const LS_PRINTED_PRICES = "isauto_price_printed_v1";
+
+function loadPrintedPriceMap(): Record<string, PrintedPriceMarker> {
+  try {
+    const raw = localStorage.getItem(LS_PRINTED_PRICES);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
 
 export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<StudioTab>("inventory");
@@ -41,6 +59,9 @@ export const App: React.FC = () => {
   const [jobs, setJobs] = useState<RenderedVideoJob[]>([]);
   const [ledger, setLedger] = useState<PublishedCarRecord[]>([]);
   const [selectedCarId, setSelectedCarId] = useState<string | null>(null);
+  const [printedMap, setPrintedMap] = useState<Record<string, PrintedPriceMarker>>(() =>
+    loadPrintedPriceMap(),
+  );
 
   const lastWatcherCheckedRef = useRef<number | undefined>(undefined);
 
@@ -225,6 +246,46 @@ export const App: React.FC = () => {
     setInventory(res.inventory);
   };
 
+  const persistPrintedMap = (next: Record<string, PrintedPriceMarker>) => {
+    setPrintedMap(next);
+    try {
+      localStorage.setItem(LS_PRINTED_PRICES, JSON.stringify(next));
+    } catch {}
+  };
+
+  const handleTogglePrinted = (car: ClientCarListing) => {
+    const cur = printedMap[car.id];
+    const next = { ...printedMap };
+    if (cur && cur.printedPriceEur === car.priceEur) {
+      delete next[car.id];
+    } else {
+      next[car.id] = { printedAt: Date.now(), printedPriceEur: car.priceEur };
+    }
+    persistPrintedMap(next);
+  };
+
+  const handleMarkManyPrinted = (cars: ClientCarListing[]) => {
+    const next = { ...printedMap };
+    const now = Date.now();
+    for (const c of cars) {
+      if (c.priceEur > 0) {
+        next[c.id] = { printedAt: now, printedPriceEur: c.priceEur };
+      }
+    }
+    persistPrintedMap(next);
+  };
+
+  const handleCheckPricesNow = async () => {
+    setGlobalError("");
+    const res = await studioApi.checkPricesNow();
+    setInventory(res.cars);
+    return {
+      priceChangesCount: res.priceChangesCount,
+      matchedOutdoorCount: res.matchedOutdoorCount,
+      checkedAt: res.checkedAt,
+    };
+  };
+
   const selectedCar =
     inventory.find((c) => c.id === selectedCarId) ||
     inventory.find((c) => c.isOutdoorDaylight) ||
@@ -237,9 +298,15 @@ export const App: React.FC = () => {
 
   const outdoorReadyCount = inventory.filter((c) => c.isOutdoorDaylight && !c.publishedInfo).length;
 
+  const priceChangesToPrintCount = useMemo(() => {
+    return inventory.filter(
+      (c) => c.isOutdoorDaylight && evaluateCarPriceFreshness(c, printedMap).needsNewPrint,
+    ).length;
+  }, [inventory, printedMap]);
+
   return (
     <div className="studio-shell">
-      <header className="studio-topbar">
+      <header className="studio-topbar no-print">
         <div className="brand-identity">
           <div className="isauto-emblem" aria-hidden="true">
             <span className="is-red">IS</span>
@@ -262,6 +329,20 @@ export const App: React.FC = () => {
             <Car size={16} />
             Автопарк
             <span className="nav-badge">{inventory.filter((c) => c.isOutdoorDaylight).length}</span>
+          </button>
+
+          <button
+            id="nav-prices"
+            type="button"
+            className={`nav-tab ${activeTab === "prices" ? "active" : ""}`}
+            onClick={() => setActiveTab("prices")}
+            title="Филтър за сменени цени в isautovarna.mobile.bg (БЕЗ шатра) и печат на нови ценови табели"
+          >
+            <Tag size={16} />
+            Цени & Печат
+            {priceChangesToPrintCount > 0 && (
+              <span className="nav-badge nav-badge-amber">{priceChangesToPrintCount}</span>
+            )}
           </button>
 
           <button
@@ -330,7 +411,7 @@ export const App: React.FC = () => {
       </header>
 
       <main className="studio-main">
-        {globalError && <div className="alert-banner error">{globalError}</div>}
+        {globalError && <div className="alert-banner error no-print">{globalError}</div>}
 
         {loading || !settings || !autopilot ? (
           <div className="panel" style={{ padding: 48, textAlign: "center", color: "var(--text-secondary)" }}>
@@ -343,12 +424,24 @@ export const App: React.FC = () => {
             watcher={watcher}
             runtimeMode={runtimeMode}
             scanState={scanState}
+            printedMap={printedMap}
+            onOpenPricesTab={() => setActiveTab("prices")}
             onRunWatcherScan={handleRunWatcherScan}
             onSaveWatcherConfig={handleSaveWatcherConfig}
             onSelectCarForStudio={handleSelectCarForStudio}
             onQuickRenderCar={handleQuickRenderCar}
             onImportListing={handleImportListing}
             onToggleOutdoorManual={handleToggleOutdoorManual}
+          />
+        ) : activeTab === "prices" ? (
+          <PriceChangesView
+            inventory={inventory}
+            runtimeMode={runtimeMode}
+            printedMap={printedMap}
+            onTogglePrinted={handleTogglePrinted}
+            onMarkManyPrinted={handleMarkManyPrinted}
+            onCheckPricesNow={handleCheckPricesNow}
+            onSelectCarForStudio={handleSelectCarForStudio}
           />
         ) : activeTab === "studio" ? (
           <StudioEditorView
@@ -357,6 +450,7 @@ export const App: React.FC = () => {
             settings={settings}
             latestJobForCar={latestJobForSelectedCar}
             onSelectCar={(c) => setSelectedCarId(c.id)}
+            onOpenPricesTab={() => setActiveTab("prices")}
             onCarUpdated={(updated) =>
               setInventory((prev) => prev.map((c) => (c.id === updated.id ? updated : c)))
             }

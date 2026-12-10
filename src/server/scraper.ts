@@ -23,6 +23,14 @@ import {
 } from "./storage.js";
 
 import { categorizeExtras } from "../shared/script-sync.js";
+import {
+  buildUpdatedPriceHistory,
+  formatPriceEurBg,
+  formatSofiaDateTime,
+  getCalendarDaysAgoSofia,
+  parseBulgarianListingDate,
+  parseListingPriceEur,
+} from "../shared/price-tracker.js";
 export { categorizeExtras };
 
 export interface IsAutoCatalogCard {
@@ -32,6 +40,10 @@ export interface IsAutoCatalogCard {
   slugUrl: string;
   heroImgUrl: string;
   title: string;
+  priceEur?: number;
+  listingDateText?: string;
+  listingUpdatedAt?: number;
+  listingUpdatedLabel?: string;
 }
 
 export function extractIsAutoExternalId(url: string): string {
@@ -124,6 +136,8 @@ export function extractIsAutoCatalogPages(
       "";
     const fullImg = img.startsWith("http") ? img : img ? `https://isauto.net${img}` : "";
     const title = $(card).find("h3").text().replace(/\s+/g, " ").trim();
+    const cardPriceMatch = $(card).text().replace(/\s+/g, " ").match(/(\d[\d\s.,]{2,11})\s*(?:€|EUR)/i);
+    const priceEur = cardPriceMatch ? parseListingPriceEur(cardPriceMatch[0]) : 0;
     const index = cards.length;
     const pageNumber = Math.floor(index / itemsPerPage) + 1;
 
@@ -134,6 +148,7 @@ export function extractIsAutoCatalogPages(
       slugUrl: fullLink,
       heroImgUrl: fullImg,
       title,
+      priceEur: priceEur || undefined,
     });
   });
 
@@ -172,8 +187,8 @@ export function extractBazarBgExternalId(url: string): string {
 }
 
 /**
- * Extracts all passenger car / SUV listing cards and detects max pagination page (`?page=N`)
- * from IS AUTO Varna's official mobile.bg mirror (`https://isautovarna.bazar.bg`).
+ * Extracts all passenger car / SUV listing cards (including live EUR price and update date)
+ * and detects max pagination page (`?page=N`) from IS AUTO Varna's official mobile.bg mirror (`https://isautovarna.bazar.bg`).
  */
 export function extractBazarBgPageCards(
   html: string,
@@ -186,6 +201,7 @@ export function extractBazarBgPageCards(
   const cards: IsAutoCatalogCard[] = [];
   const byId = new Map<string, IsAutoCatalogCard>();
   let maxPageDetected = pageNumber;
+  const nowMs = Date.now();
 
   $("a[href*='page=']").each((_, el) => {
     const href = $(el).attr("href") || "";
@@ -196,6 +212,30 @@ export function extractBazarBgPageCards(
         maxPageDetected = p;
       }
     }
+  });
+
+  // First extract structured price + date metadata from each .listItemContainer wrapper
+  const metaById = new Map<
+    string,
+    { priceEur?: number; listingDateText?: string; listingUpdatedAt?: number; listingUpdatedLabel?: string }
+  >();
+  $(".listItemContainer").each((_, container) => {
+    const href = $(container).find("a[href*='/obiava-']").first().attr("href") || "";
+    if (!href) return;
+    const externalId = extractBazarBgExternalId(href);
+    if (!/^bazar_\d+$/.test(externalId) || metaById.has(externalId)) return;
+
+    const priceRaw = $(container).find(".price").first().text().replace(/\s+/g, " ").trim();
+    const priceEur = parseListingPriceEur(priceRaw);
+    const dateRaw = $(container).find(".date").first().text().replace(/\s+/g, " ").trim();
+    const parsedDate = parseBulgarianListingDate(dateRaw, nowMs);
+
+    metaById.set(externalId, {
+      priceEur: priceEur > 0 ? priceEur : undefined,
+      listingDateText: dateRaw || undefined,
+      listingUpdatedAt: parsedDate?.timestampMs,
+      listingUpdatedLabel: parsedDate?.label || dateRaw || undefined,
+    });
   });
 
   $("a[href*='/obiava-']").each((_, el) => {
@@ -227,6 +267,7 @@ export function extractBazarBgPageCards(
     if (rawTitle.length < 5) return;
     if (isNonCarListingTitle(rawTitle)) return;
 
+    const meta = metaById.get(externalId);
     const card: IsAutoCatalogCard = {
       index: cards.length,
       pageNumber,
@@ -234,6 +275,10 @@ export function extractBazarBgPageCards(
       slugUrl: cleanUrl,
       heroImgUrl,
       title: rawTitle,
+      priceEur: meta?.priceEur,
+      listingDateText: meta?.listingDateText,
+      listingUpdatedAt: meta?.listingUpdatedAt,
+      listingUpdatedLabel: meta?.listingUpdatedLabel,
     };
     byId.set(externalId, card);
     cards.push(card);
@@ -1007,6 +1052,10 @@ export async function parseBazarBgDetailHtml(
     allowGeminiTieBreaker: options?.allowGeminiTieBreaker,
   });
 
+  const adDateRaw = $(".adDate").first().text().replace(/\s+/g, " ").trim();
+  const parsedAdDate = parseBulgarianListingDate(adDateRaw, Date.now());
+  const nowMs = Date.now();
+
   const specs: CarTechnicalSpecs = {
     make,
     model,
@@ -1033,6 +1082,21 @@ export async function parseBazarBgDetailHtml(
     priceEur,
     priceBgn,
     vatNote: vatNote || undefined,
+    listingUpdatedAt: parsedAdDate?.timestampMs,
+    listingUpdatedLabel: parsedAdDate?.label,
+    priceLastCheckedAt: nowMs,
+    priceHistory:
+      priceEur > 0
+        ? [
+            {
+              priceEur,
+              detectedAt: parsedAdDate?.timestampMs || nowMs,
+              detectedAtSofia: formatSofiaDateTime(parsedAdDate?.timestampMs || nowMs, Boolean(parsedAdDate?.hasExplicitTime)),
+              source: "initial_snapshot",
+              note: "Първоначална цена при импорт",
+            },
+          ]
+        : [],
     specs,
     extras,
     exteriorExtras,
@@ -1055,7 +1119,7 @@ export async function parseBazarBgDetailHtml(
       mileageKm,
       priceEur,
     }),
-    scannedAt: Date.now(),
+    scannedAt: nowMs,
   };
 }
 
@@ -1064,6 +1128,14 @@ export interface ScanProgressMeta {
   totalPages?: number;
   newlyImported?: number;
   skippedTent?: number;
+}
+
+export interface DetectedPriceChangeInfo {
+  car: CarListing;
+  previousPriceEur: number;
+  newPriceEur: number;
+  deltaEur: number;
+  pageNumber?: number;
 }
 
 export interface ScanInventoryOptions {
@@ -1078,6 +1150,7 @@ export interface ScanInventoryOptions {
   screenedCache?: Record<string, ScreenedListingRecord>;
   onProgress?: (msg: string, pct: number, meta?: ScanProgressMeta) => void;
   onCarImported?: (car: CarListing, pageNumber: number) => void;
+  onPriceChanged?: (info: DetectedPriceChangeInfo) => void;
   onCarSkippedTent?: (record: ScreenedListingRecord) => void;
   onPageCheckpoint?: (checkpoint: {
     pageNumber: number;
@@ -1118,18 +1191,123 @@ function extractNumericListingId(id: string): number {
 }
 
 /**
+ * Fetches exact `Публикувана/обновена ...` timestamp (with hour:minute precision) from a bazar.bg detail page.
+ */
+async function fetchExactBazarAdDate(
+  url: string,
+  nowMs = Date.now(),
+): Promise<{ timestampMs: number; label: string; hasExplicitTime: boolean } | null> {
+  if (!url || !url.includes("bazar.bg")) return null;
+  try {
+    const { status, html } = await fetchHtmlWithOptionalProxy(url, undefined, 12_000);
+    if (status < 200 || status >= 400) return null;
+    const $ = cheerio.load(html);
+    const raw = $(".adDate").first().text().replace(/\s+/g, " ").trim();
+    return parseBulgarianListingDate(raw, nowMs);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Applies live price and `mobile.bg`/`bazar.bg` update-date metadata from a catalog card onto an existing
+ * `CarListing`, preserving explicit HH:mm timestamps on the same calendar day and recording confirmed price changes.
+ */
+function applyLiveCardPriceAndDate(
+  existingCar: CarListing,
+  liveCard: IsAutoCatalogCard,
+  nowMs = Date.now(),
+): { updatedCar: CarListing; priceChange?: DetectedPriceChangeInfo } {
+  let nextListingUpdatedAt = existingCar.listingUpdatedAt;
+  let nextListingUpdatedLabel = existingCar.listingUpdatedLabel;
+
+  if (liveCard.listingUpdatedAt && liveCard.listingUpdatedAt > 0) {
+    const existingHasExplicitTime = Boolean(
+      existingCar.listingUpdatedLabel && /\d{1,2}:\d{2}/.test(existingCar.listingUpdatedLabel),
+    );
+    const sameSofiaDay = Boolean(
+      existingCar.listingUpdatedAt &&
+        getCalendarDaysAgoSofia(existingCar.listingUpdatedAt, nowMs) ===
+          getCalendarDaysAgoSofia(liveCard.listingUpdatedAt, nowMs),
+    );
+    // Preserve exact HH:mm if it's the same Sofia calendar day; otherwise take the fresher live card date
+    if (!(existingHasExplicitTime && sameSofiaDay)) {
+      nextListingUpdatedAt = liveCard.listingUpdatedAt;
+      nextListingUpdatedLabel =
+        liveCard.listingUpdatedLabel || formatSofiaDateTime(liveCard.listingUpdatedAt, false);
+    }
+  }
+
+  let updatedCar: CarListing = {
+    ...existingCar,
+    listingUpdatedAt: nextListingUpdatedAt,
+    listingUpdatedLabel: nextListingUpdatedLabel,
+    priceLastCheckedAt: nowMs,
+  };
+
+  let priceChange: DetectedPriceChangeInfo | undefined;
+  const livePrice = liveCard.priceEur || 0;
+  const prevPrice = existingCar.priceEur || 0;
+
+  if (livePrice > 0 && prevPrice > 0 && Math.abs(livePrice - prevPrice) >= 10) {
+    const deltaEur = livePrice - prevPrice;
+    const changeTs =
+      nextListingUpdatedAt && getCalendarDaysAgoSofia(nextListingUpdatedAt, nowMs) <= 2
+        ? nextListingUpdatedAt
+        : nowMs;
+    const hasTime = Boolean(
+      nextListingUpdatedLabel &&
+        /\d{1,2}:\d{2}/.test(nextListingUpdatedLabel) &&
+        changeTs === nextListingUpdatedAt,
+    );
+    const changeSofia = formatSofiaDateTime(changeTs, hasTime || changeTs === nowMs);
+    const nextHistory = buildUpdatedPriceHistory(existingCar.priceHistory, {
+      priceEur: livePrice,
+      previousPriceEur: prevPrice,
+      deltaEur,
+      detectedAt: changeTs,
+      detectedAtSofia: changeSofia,
+      source: "bazar_bg_mirror",
+      note: `Засечена промяна в isautovarna.mobile.bg: ${formatPriceEurBg(prevPrice)} → ${formatPriceEurBg(livePrice)}`,
+    });
+
+    updatedCar = {
+      ...updatedCar,
+      previousPriceEur: prevPrice,
+      priceEur: livePrice,
+      priceText: formatPriceEurBg(livePrice),
+      priceDeltaEur: deltaEur,
+      priceChangedAt: changeTs,
+      priceChangedAtSofia: changeSofia,
+      priceChangeSource: "detected_live_diff",
+      priceHistory: nextHistory,
+    };
+
+    priceChange = {
+      car: updatedCar,
+      previousPriceEur: prevPrice,
+      newPriceEur: livePrice,
+      deltaEur,
+      pageNumber: liveCard.pageNumber,
+    };
+  }
+
+  return { updatedCar, priceChange };
+}
+
+/**
  * Primary Multi-Page Scanner & Incremental "БЕЗ ШАТРА" Watcher:
  * 1. Connects to `https://isautovarna.mobile.bg` and flips dynamically through ALL paginated `/obiavi/avtomobili-dzhipove/p-N` pages.
  * 2. If `mobile.bg` returns Cloudflare HTTP 403 geo-block on a non-Bulgarian cloud server IP, transparently flips through
- *    ALL pages (`1..31+`, 12 cars/page) of IS AUTO's live catalog (`https://isauto.net/avtomobili-i-djipove`).
+ *    ALL pages (`1..14+`) of IS AUTO Varna's official 1:1 mirror (`https://isautovarna.bazar.bg`), falling back to `isauto.net`.
  * 3. Uses our calibrated CLIP ViT-B/32 Vision Multi-Prototype classifier (+ optional Gemini Vision borderline tie-breaker)
  *    to recognize ONLY cars photographed WITHOUT the tent/canopy ("БЕЗ ШАТРА") and automatically imports them.
- * 4. In `watch_new` mode, remembers already-screened listing IDs (and their hero image URLs) so checking ALL pages
- *    takes ~1-2 seconds when no new listings appeared and immediately imports new БЕЗ ШАТРА cars as soon as they go live!
+ * 4. On every watch cycle, also tracks live price changes & `mobile.bg` update timestamps for all existing БЕЗ ШАТРА cars!
  */
 export async function scanIsAutoInventory(options?: ScanInventoryOptions): Promise<{
   cars: CarListing[];
   newlyImportedCars: CarListing[];
+  priceChangedCars: DetectedPriceChangeInfo[];
   diagnostics: ScanDiagnostics;
   updatedScreenedCache: Record<string, ScreenedListingRecord>;
 }> {
@@ -1246,6 +1424,7 @@ export async function scanIsAutoInventory(options?: ScanInventoryOptions): Promi
 
   const newlyImportedCars: CarListing[] = [];
   const keptExistingCars: CarListing[] = [];
+  const priceChangedCars: DetectedPriceChangeInfo[] = [];
   let activeSourceUsed: ScanDiagnostics["activeSourceUsed"] = "mobile_bg";
 
   if (mobileBgDirectStatus === "ok" && mobileBgDiscovered.length > 0) {
@@ -1457,18 +1636,48 @@ export async function scanIsAutoInventory(options?: ScanInventoryOptions): Promi
         const action = isFreshCachedSkip(card, existingCar);
         if (action === "keep_existing" && existingCar) {
           alreadyKnownCount++;
-          keptExistingCars.push(existingCar);
+          let refreshedCar = existingCar;
+          if (mirrorProvider === "bazar_bg_mirror") {
+            const applied = applyLiveCardPriceAndDate(existingCar, card);
+            refreshedCar = applied.updatedCar;
+            if (applied.priceChange) {
+              // Fetch exact HH:mm adDate for confirmed price changes!
+              const exactDate = await fetchExactBazarAdDate(card.slugUrl);
+              if (exactDate) {
+                const exactSofia = formatSofiaDateTime(exactDate.timestampMs, exactDate.hasExplicitTime);
+                refreshedCar = {
+                  ...refreshedCar,
+                  listingUpdatedAt: exactDate.timestampMs,
+                  listingUpdatedLabel: exactDate.label,
+                  priceChangedAt: exactDate.timestampMs,
+                  priceChangedAtSofia: exactSofia,
+                  priceHistory: (refreshedCar.priceHistory || []).map((h, idx) =>
+                    idx === 0
+                      ? { ...h, detectedAt: exactDate.timestampMs, detectedAtSofia: exactSofia }
+                      : h,
+                  ),
+                };
+              }
+              const pcInfo: DetectedPriceChangeInfo = {
+                ...applied.priceChange,
+                car: refreshedCar,
+              };
+              priceChangedCars.push(pcInfo);
+              options?.onPriceChanged?.(pcInfo);
+            }
+          }
+          keptExistingCars.push(refreshedCar);
           if (!updatedScreenedCache[card.externalId]) {
             updatedScreenedCache[card.externalId] = {
               externalId: card.externalId,
               sourceUrl: card.slugUrl,
-              title: existingCar.title,
+              title: refreshedCar.title,
               heroImgUrl: card.heroImgUrl,
-              isNoTent: existingCar.isOutdoorDaylight,
+              isNoTent: refreshedCar.isOutdoorDaylight,
               category: "no_tent_varna_glass",
-              margin: Number(((existingCar.outdoorConfidence - 0.5) * 0.12).toFixed(4)),
-              confidence: existingCar.outdoorConfidence,
-              reasonBg: existingCar.outdoorSummary,
+              margin: Number(((refreshedCar.outdoorConfidence - 0.5) * 0.12).toFixed(4)),
+              confidence: refreshedCar.outdoorConfidence,
+              reasonBg: refreshedCar.outdoorSummary,
               imported: true,
               pageNumber: pageNum,
               screenedAt: Date.now(),
@@ -1775,6 +1984,7 @@ export async function scanIsAutoInventory(options?: ScanInventoryOptions): Promi
 
   if (mode === "watch_new") {
     for (const c of newlyImportedCars) registerCar(c);
+    for (const c of keptExistingCars) registerCar(c);
     for (const c of prevInventory) registerCar(c);
   } else {
     // full_all_pages: keep manual imports, kept live cars, newly imported cars, and unique verified outdoor cars from complementary source
@@ -1825,6 +2035,7 @@ export async function scanIsAutoInventory(options?: ScanInventoryOptions): Promi
     newlyImportedCount,
     alreadyKnownCount,
     skippedUnderTentCount,
+    priceChangesCount: priceChangedCars.length,
     mode,
   };
   await saveScanDiagnostics(diagnostics);
@@ -1835,15 +2046,242 @@ export async function scanIsAutoInventory(options?: ScanInventoryOptions): Promi
     publishedInfo: findPublishedRecordForCar(c, ledger),
   }));
 
+  const priceSuffix =
+    priceChangedCars.length > 0 ? ` • Променени цени: ${priceChangedCars.length}` : "";
   report(
     newlyImportedCount > 0
-      ? `Готово! Прелистени ${pagesCrawled}/${totalPages} страници — импортирани ${newlyImportedCount} нови коли БЕЗ шатра.`
-      : `Готово! Прелистени ${pagesCrawled}/${totalPages} страници — няма нови обяви БЕЗ шатра (общо ${outdoorSelectedCount} в автопарка).`,
+      ? `Готово! Прелистени ${pagesCrawled}/${totalPages} страници — импортирани ${newlyImportedCount} нови коли БЕЗ шатра${priceSuffix}.`
+      : `Готово! Прелистени ${pagesCrawled}/${totalPages} страници — няма нови обяви БЕЗ шатра (общо ${outdoorSelectedCount} в автопарка${priceSuffix}).`,
     100,
     { currentPage: pagesCrawled, totalPages },
   );
 
-  return { cars: hydrated, newlyImportedCars, diagnostics, updatedScreenedCache };
+  return { cars: hydrated, newlyImportedCars, priceChangedCars, diagnostics, updatedScreenedCache };
+}
+
+/**
+ * Fast live price-change & `isautovarna.mobile.bg` update-date synchronizer for ALL БЕЗ ШАТРА cars (~5–8s).
+ * Crawls all live pages of IS AUTO Varna's 1:1 `mobile.bg` mirror (`isautovarna.bazar.bg`), compares every
+ * outdoor car's live EUR price against its stored price (plus optional Day-1 cross-site check vs `isauto.net`),
+ * fetches exact `HH:mm` update timestamps for changed/recent listings, and saves updated inventory.
+ */
+export async function syncOutdoorCarPricesAndDates(options?: {
+  includeCrossSiteBootstrap?: boolean;
+  fetchExactTimeForRecent?: boolean;
+}): Promise<{
+  cars: CarListing[];
+  priceChangedCars: DetectedPriceChangeInfo[];
+  matchedOutdoorCount: number;
+  checkedAt: number;
+}> {
+  const nowMs = Date.now();
+  const prevInventory = await readInventory();
+  const bazarById = new Map<string, IsAutoCatalogCard>();
+  const bazarByTitle = new Map<string, IsAutoCatalogCard[]>();
+
+  // 1. Crawl all live pages of isautovarna.bazar.bg (1:1 mirror of isautovarna.mobile.bg)
+  for (let pNum = 1; pNum <= 35; pNum++) {
+    const pageUrl =
+      pNum === 1 ? "https://isautovarna.bazar.bg/" : `https://isautovarna.bazar.bg/?page=${pNum}`;
+    try {
+      const { status, html } = await fetchHtmlWithOptionalProxy(pageUrl, undefined, 20_000);
+      if (status < 200 || status >= 400 || html.length < 2000) break;
+      const { cards } = extractBazarBgPageCards(html, pNum);
+      let added = 0;
+      for (const card of cards) {
+        if (!bazarById.has(card.externalId)) {
+          bazarById.set(card.externalId, card);
+          const tk = normalizeCarTitleDedupKey(card.title);
+          if (tk.length >= 16) {
+            const arr = bazarByTitle.get(tk) || [];
+            arr.push(card);
+            bazarByTitle.set(tk, arr);
+          }
+          added++;
+        }
+      }
+      if (added === 0) break;
+      await new Promise((r) => setTimeout(r, 80));
+    } catch {
+      break;
+    }
+  }
+
+  // 2. Optional Day-1 cross-site check against isauto.net to surface real recent mobile.bg vs isauto.net price updates
+  const isAutoPricesByTitle = new Map<string, number[]>();
+  if (options?.includeCrossSiteBootstrap !== false) {
+    try {
+      const { status, html } = await fetchHtmlWithOptionalProxy(
+        "https://isauto.net/avtomobili-i-djipove",
+        undefined,
+        20_000,
+      );
+      if (status >= 200 && status < 400 && html.length > 2000) {
+        const cat = extractIsAutoCatalogPages(html, 12);
+        for (const c of cat.cards) {
+          const tk = normalizeCarTitleDedupKey(c.title);
+          if (tk.length >= 16 && c.priceEur && c.priceEur > 0) {
+            const arr = isAutoPricesByTitle.get(tk) || [];
+            arr.push(c.priceEur);
+            isAutoPricesByTitle.set(tk, arr);
+          }
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  const priceChangedCars: DetectedPriceChangeInfo[] = [];
+  const exactDateTasks: Array<{ idx: number; url: string; isPriceChanged: boolean }> = [];
+  let matchedOutdoorCount = 0;
+
+  const updatedList: CarListing[] = prevInventory.map((car, idx) => {
+    if (!car.isOutdoorDaylight) return car;
+    const tk = normalizeCarTitleDedupKey(car.title);
+    const exactCard = bazarById.get(car.id);
+    let liveCard = exactCard;
+    let isTitleOnlyMatch = false;
+
+    if (!liveCard && tk.length >= 16) {
+      const candidates = bazarByTitle.get(tk) || [];
+      if (candidates.length > 0) {
+        // Pick the candidate with price closest to stored car.priceEur to avoid colliding two different model years
+        const sorted = [...candidates].sort(
+          (a, b) =>
+            Math.abs((a.priceEur || 0) - (car.priceEur || 0)) -
+            Math.abs((b.priceEur || 0) - (car.priceEur || 0)),
+        );
+        const best = sorted[0];
+        const ratio =
+          car.priceEur > 0 && best.priceEur
+            ? Math.abs(best.priceEur - car.priceEur) / car.priceEur
+            : 0;
+        if (ratio <= 0.3) {
+          liveCard = best;
+          isTitleOnlyMatch = true;
+        }
+      }
+    }
+
+    if (!liveCard) {
+      return { ...car, priceLastCheckedAt: nowMs };
+    }
+    matchedOutdoorCount++;
+
+    const applied = applyLiveCardPriceAndDate(car, liveCard, nowMs);
+    let nextCar = applied.updatedCar;
+    let changedInfo = applied.priceChange;
+
+    // Cross-site Day-1 bootstrap: if no live price change recorded yet, check if live mobile.bg/bazar.bg price differs from stale isauto.net price
+    if (!changedInfo && !nextCar.priceChangedAt && liveCard.priceEur && liveCard.priceEur > 0) {
+      const isAutoPrices = tk.length >= 16 ? isAutoPricesByTitle.get(tk) || [] : [];
+      if (isAutoPrices.length > 0) {
+        const closestStale = [...isAutoPrices].sort(
+          (a, b) => Math.abs(a - liveCard!.priceEur!) - Math.abs(b - liveCard!.priceEur!),
+        )[0];
+        const diffAbs = Math.abs(liveCard.priceEur - closestStale);
+        const diffRatio = closestStale > 0 ? diffAbs / closestStale : 1;
+        if (diffAbs >= 100 && diffRatio <= 0.3 && !isTitleOnlyMatch) {
+          const deltaEur = liveCard.priceEur - closestStale;
+          const changeTs = nextCar.listingUpdatedAt || nowMs;
+          const changeSofia = formatSofiaDateTime(changeTs, false);
+          const nextHistory = buildUpdatedPriceHistory(nextCar.priceHistory, {
+            priceEur: liveCard.priceEur,
+            previousPriceEur: closestStale,
+            deltaEur,
+            detectedAt: changeTs,
+            detectedAtSofia: changeSofia,
+            source: "cross_site_diff",
+            note: `Нова цена в isautovarna.mobile.bg (${formatPriceEurBg(closestStale)} → ${formatPriceEurBg(liveCard.priceEur)})`,
+          });
+          nextCar = {
+            ...nextCar,
+            previousPriceEur: closestStale,
+            priceEur: liveCard.priceEur,
+            priceText: formatPriceEurBg(liveCard.priceEur),
+            priceDeltaEur: deltaEur,
+            priceChangedAt: changeTs,
+            priceChangedAtSofia: changeSofia,
+            priceChangeSource: "mobile_vs_isauto_diff",
+            priceHistory: nextHistory,
+          };
+          changedInfo = {
+            car: nextCar,
+            previousPriceEur: closestStale,
+            newPriceEur: liveCard.priceEur,
+            deltaEur,
+            pageNumber: liveCard.pageNumber,
+          };
+        }
+      }
+    }
+
+    if (changedInfo) {
+      priceChangedCars.push(changedInfo);
+      exactDateTasks.push({ idx, url: liveCard.slugUrl, isPriceChanged: true });
+    } else if (
+      nextCar.priceChangedAt &&
+      (!nextCar.priceChangedAtSofia || !/\d{1,2}:\d{2}/.test(nextCar.priceChangedAtSofia))
+    ) {
+      exactDateTasks.push({ idx, url: liveCard.slugUrl, isPriceChanged: true });
+    } else if (
+      options?.fetchExactTimeForRecent !== false &&
+      nextCar.listingUpdatedAt &&
+      getCalendarDaysAgoSofia(nextCar.listingUpdatedAt, nowMs) <= 2 &&
+      (!nextCar.listingUpdatedLabel || !/\d{1,2}:\d{2}/.test(nextCar.listingUpdatedLabel))
+    ) {
+      exactDateTasks.push({ idx, url: liveCard.slugUrl, isPriceChanged: false });
+    }
+
+    return nextCar;
+  });
+
+  // 3. Fetch exact HH:mm `Публикувана/обновена` timestamps in polite parallel batches of 6
+  const tasksToRun = exactDateTasks.slice(0, 85);
+  for (let i = 0; i < tasksToRun.length; i += 6) {
+    const batch = tasksToRun.slice(i, i + 6);
+    await Promise.all(
+      batch.map(async (t) => {
+        const exact = await fetchExactBazarAdDate(t.url, nowMs);
+        if (!exact) return;
+        const cur = updatedList[t.idx];
+        const exactSofia = formatSofiaDateTime(exact.timestampMs, exact.hasExplicitTime);
+        const patched: CarListing = {
+          ...cur,
+          listingUpdatedAt: exact.timestampMs,
+          listingUpdatedLabel: exact.label,
+          ...(t.isPriceChanged
+            ? {
+                priceChangedAt: exact.timestampMs,
+                priceChangedAtSofia: exactSofia,
+                priceHistory: (cur.priceHistory || []).map((h, hIdx) =>
+                  hIdx === 0 ? { ...h, detectedAt: exact.timestampMs, detectedAtSofia: exactSofia } : h,
+                ),
+              }
+            : {}),
+        };
+        updatedList[t.idx] = patched;
+        const pcIdx = priceChangedCars.findIndex((p) => p.car.id === cur.id);
+        if (pcIdx >= 0) priceChangedCars[pcIdx] = { ...priceChangedCars[pcIdx], car: patched };
+      }),
+    );
+  }
+
+  await saveInventory(updatedList);
+
+  const ledger = await readPublishedLedger();
+  const hydrated = updatedList.map((c) => ({
+    ...c,
+    publishedInfo: findPublishedRecordForCar(c, ledger),
+  }));
+
+  return {
+    cars: hydrated,
+    priceChangedCars,
+    matchedOutdoorCount,
+    checkedAt: nowMs,
+  };
 }
 
 /**

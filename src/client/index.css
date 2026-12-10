@@ -1231,3 +1231,596 @@ a {
     flex-wrap: wrap;
   }
 }
+
+/* =====================================================================
+   Price Changes & Print Sheet Workspace (Цени & Печат — БЕЗ шатра)
+   ===================================================================== */
+.nav-badge-amber {
+  background: var(--status-amber);
+  color: #111318;
+  font-weight: 800;
+}
+
+.btn-amber {
+  background: var(--status-amber-soft);
+  color: var(--status-amber);
+  border: 1px solid hsla(37, 90%, 55%, 0.4);
+  font-weight: 700;
+}
+
+.btn-amber:hover {
+  background: hsla(37, 90%, 55%, 0.24);
+}
+
+.badge-price-drop {
+  background: hsla(154, 64%, 44%, 0.92);
+  color: #062116;
+  font-weight: 800;
+}
+
+.badge-price-rise {
+  background: hsla(37, 90%, 55%, 0.94);
+  color: #1a1204;
+  font-weight: 800;
+}
+
+.car-price-freshness-strip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: 7px;
+  padding: 5px 9px;
+  line-height: 1.3;
+}
+
+.car-price-freshness-strip svg {
+  color: var(--status-sky);
+  flex-shrink: 0;
+}
+
+.car-price-freshness-strip del {
+  color: var(--text-muted);
+}
+
+.price-kpi-grid {
+  gap: 10px;
+}
+
+.price-kpi-btn {
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  transition: border-color 0.16s ease, background 0.16s ease, transform 0.12s ease;
+}
+
+.price-kpi-btn:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-elevated-hover);
+}
+
+.price-kpi-btn.active-kpi {
+  border-color: var(--brand-crimson);
+  box-shadow: 0 0 0 1px var(--brand-crimson-soft);
+}
+
+.price-kpi-sub {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.price-filter-bar {
+  padding: 14px 16px;
+  margin-bottom: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.price-filter-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.price-chip-btn {
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 600;
+  transition: all 0.15s ease;
+}
+
+.price-chip-btn:hover {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+
+.price-chip-btn.active {
+  background: var(--brand-crimson);
+  border-color: var(--brand-crimson);
+  color: #fff;
+}
+
+.price-chip-btn.chip-accent:not(.active) {
+  border-color: hsla(154, 64%, 44%, 0.4);
+  color: var(--status-emerald);
+}
+
+.price-chip-btn.chip-warn:not(.active) {
+  border-color: hsla(37, 90%, 55%, 0.45);
+  color: var(--status-amber);
+}
+
+.price-filter-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.price-table-panel {
+  overflow: hidden;
+}
+
+.price-table-head {
+  display: grid;
+  grid-template-columns: minmax(260px, 2.2fr) minmax(200px, 1.35fr) minmax(195px, 1.2fr) minmax(245px, 1.3fr);
+  gap: 14px;
+  padding: 11px 16px;
+  font-size: 11.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  background: var(--bg-elevated);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.price-rows-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.price-row-item {
+  display: grid;
+  grid-template-columns: minmax(260px, 2.2fr) minmax(200px, 1.35fr) minmax(195px, 1.2fr) minmax(245px, 1.3fr);
+  gap: 14px;
+  align-items: center;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border-subtle);
+  transition: background 0.14s ease;
+}
+
+.price-row-item:last-child {
+  border-bottom: none;
+}
+
+.price-row-item:hover {
+  background: hsla(220, 20%, 90%, 0.025);
+}
+
+.price-row-item.row-needs-print {
+  background: hsla(37, 90%, 55%, 0.06);
+  border-left: 3px solid var(--status-amber);
+  padding-left: 13px;
+}
+
+.price-row-item.row-confirmed:not(.row-needs-print) {
+  border-left: 3px solid var(--status-emerald);
+  padding-left: 13px;
+}
+
+.price-row-car {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.price-check-btn {
+  background: transparent;
+  border: none;
+  padding: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.price-row-thumb {
+  width: 72px;
+  height: 50px;
+  object-fit: cover;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
+
+.price-row-meta {
+  min-width: 0;
+}
+
+.price-row-title {
+  font-weight: 700;
+  font-size: 13.5px;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.price-row-specs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+.price-row-pricing {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.price-current-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.price-current-val {
+  font-size: 15px;
+  font-weight: 800;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+}
+
+.price-delta-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 800;
+  font-family: var(--font-mono);
+}
+
+.price-delta-badge.drop {
+  background: var(--status-emerald-soft);
+  color: var(--status-emerald);
+  border: 1px solid hsla(154, 64%, 44%, 0.4);
+}
+
+.price-delta-badge.rise {
+  background: var(--status-amber-soft);
+  color: var(--status-amber);
+  border: 1px solid hsla(37, 90%, 55%, 0.4);
+}
+
+.price-old-line {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.price-old-line del {
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+}
+
+.price-leasing-mini {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.price-row-timing {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+
+.timing-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.timing-pill.confirmed {
+  background: var(--status-amber-soft);
+  color: var(--status-amber);
+  border: 1px solid hsla(37, 90%, 55%, 0.4);
+}
+
+.timing-pill.fresh-24h {
+  background: var(--status-sky-soft);
+  color: var(--status-sky);
+  border: 1px solid hsla(204, 82%, 57%, 0.35);
+}
+
+.timing-pill.fresh-7d {
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+}
+
+.timing-pill.stale {
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+  border: 1px solid var(--border-subtle);
+}
+
+.timing-sub {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.price-row-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 1080px) {
+  .price-table-head {
+    display: none;
+  }
+  .price-row-item {
+    grid-template-columns: 1fr;
+    gap: 10px;
+  }
+  .price-row-actions {
+    justify-content: flex-start;
+  }
+}
+
+/* White-paper A4 Print View (hidden on screen, shown only when printing) */
+.print-only-sheet {
+  display: none;
+}
+
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 12mm;
+  }
+
+  html,
+  body {
+    background: #fff !important;
+    color: #111 !important;
+  }
+
+  .no-print,
+  .studio-topbar {
+    display: none !important;
+  }
+
+  .studio-main {
+    padding: 0 !important;
+    max-width: none !important;
+  }
+
+  .print-only-sheet {
+    display: block !important;
+    color: #111;
+    background: #fff;
+  }
+
+  .print-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    border-bottom: 2px solid #111;
+    padding-bottom: 8px;
+    margin-bottom: 12px;
+  }
+
+  .print-brand {
+    font-size: 18px;
+    font-weight: 900;
+    letter-spacing: -0.02em;
+  }
+
+  .print-sub {
+    font-size: 11px;
+    color: #444;
+    margin-top: 2px;
+  }
+
+  .print-date {
+    text-align: right;
+    font-size: 11px;
+    color: #222;
+  }
+
+  .print-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 11.5px;
+  }
+
+  .print-table th,
+  .print-table td {
+    border: 1px solid #cbd5e1;
+    padding: 6px 8px;
+    text-align: left;
+    vertical-align: top;
+  }
+
+  .print-table th {
+    background: #f1f5f9 !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+    font-weight: 800;
+  }
+
+  .windshield-card-page {
+    page-break-after: always;
+    border: 3px solid #111;
+    border-radius: 12px;
+    padding: 22px 26px;
+    min-height: 255mm;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }
+
+  .windshield-card-page:last-child {
+    page-break-after: auto;
+  }
+
+  .ws-top-brand {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    border-bottom: 3px solid #d61f2c;
+    padding-bottom: 10px;
+  }
+
+  .ws-logo {
+    font-size: 32px;
+    font-weight: 900;
+    letter-spacing: -0.03em;
+  }
+
+  .ws-tagline {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    color: #333;
+  }
+
+  .ws-car-title {
+    font-size: 26px;
+    font-weight: 900;
+    margin: 18px 0 12px;
+    line-height: 1.2;
+    color: #111;
+  }
+
+  .ws-price-box {
+    background: #111 !important;
+    color: #fff !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+    border-radius: 12px;
+    padding: 20px 24px;
+    text-align: center;
+    margin: 10px 0 18px;
+  }
+
+  .ws-old-price {
+    font-size: 16px;
+    color: #fca5a5;
+    margin-bottom: 4px;
+  }
+
+  .ws-new-price {
+    font-size: 46px;
+    font-weight: 900;
+    letter-spacing: -0.02em;
+  }
+
+  .ws-vat-note {
+    font-size: 13px;
+    color: #e2e8f0;
+    margin-top: 4px;
+  }
+
+  .ws-specs-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 10px;
+    margin-bottom: 16px;
+  }
+
+  .ws-spec-cell {
+    border: 1.5px solid #cbd5e1;
+    border-radius: 8px;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .ws-spec-cell span {
+    font-size: 11px;
+    text-transform: uppercase;
+    color: #555;
+    font-weight: 700;
+  }
+
+  .ws-spec-cell strong {
+    font-size: 17px;
+    color: #111;
+  }
+
+  .ws-leasing-box {
+    border: 2px solid #d61f2c;
+    border-radius: 10px;
+    padding: 14px 18px;
+    margin-bottom: 14px;
+  }
+
+  .ws-leasing-title {
+    font-size: 12px;
+    font-weight: 800;
+    color: #d61f2c;
+    margin-bottom: 10px;
+    text-align: center;
+  }
+
+  .ws-leasing-cols {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+    text-align: center;
+  }
+
+  .ws-leasing-cols span {
+    display: block;
+    font-size: 12px;
+    color: #444;
+  }
+
+  .ws-leasing-cols strong {
+    font-size: 22px;
+    color: #111;
+  }
+
+  .ws-extras {
+    font-size: 12.5px;
+    line-height: 1.55;
+    color: #222;
+    margin-bottom: 16px;
+  }
+
+  .ws-footer {
+    border-top: 1.5px solid #94a3b8;
+    padding-top: 10px;
+    display: flex;
+    justify-content: space-between;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: #333;
+  }
+}
+

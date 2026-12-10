@@ -138,6 +138,7 @@ export async function runCatalogWatchCycle(options?: {
   ok: boolean;
   cars: CarListing[];
   newlyImportedCars: CarListing[];
+  priceChangedCars: Array<{ car: CarListing; previousPriceEur: number; newPriceEur: number; deltaEur: number }>;
   diagnostics?: ScanDiagnostics;
   watcher: CatalogWatcherState;
   error?: string;
@@ -147,6 +148,7 @@ export async function runCatalogWatchCycle(options?: {
       ok: false,
       cars: [],
       newlyImportedCars: [],
+      priceChangedCars: [],
       watcher: await getCatalogWatcherSnapshot(),
       error: "В момента вече тече прелистване и проверка за нови обяви БЕЗ шатра.",
     };
@@ -211,6 +213,21 @@ export async function runCatalogWatchCycle(options?: {
           }),
         );
       },
+      onPriceChanged: (info) => {
+        const sign = info.deltaEur > 0 ? "+" : "-";
+        const deltaStr = `${sign}${Math.abs(info.deltaEur).toLocaleString("bg-BG").replace(/,/g, " ")} €`;
+        const oldStr = `${info.previousPriceEur.toLocaleString("bg-BG").replace(/,/g, " ")} €`;
+        const newStr = `${info.newPriceEur.toLocaleString("bg-BG").replace(/,/g, " ")} €`;
+        newEvents.unshift(
+          makeWatcherEvent({
+            type: "price_changed",
+            carId: info.car.id,
+            carTitle: info.car.title,
+            pageNumber: info.pageNumber,
+            message: `Сменена цена: ${info.car.title} (${oldStr} → ${newStr}, ${deltaStr})`,
+          }),
+        );
+      },
       onPageCheckpoint: async (cp) => {
         const latest = await readPersistedWatcherState();
         await savePersistedWatcherState({
@@ -227,10 +244,14 @@ export async function runCatalogWatchCycle(options?: {
 
     const finishedAt = Date.now();
     const sofia = getSofiaTime();
+    const priceSuffix =
+      result.priceChangedCars.length > 0
+        ? ` • Сменени цени: ${result.priceChangedCars.length}`
+        : "";
     const summaryMsg =
       result.newlyImportedCars.length > 0
-        ? `Прелистени ${result.diagnostics.pagesCrawled || 1}/${result.diagnostics.totalPages || 1} стр. — импортирани ${result.newlyImportedCars.length} нови коли БЕЗ шатра (пропуснати под шатра: ${result.diagnostics.skippedUnderTentCount || 0}).`
-        : `Прелистени ${result.diagnostics.pagesCrawled || 1}/${result.diagnostics.totalPages || 1} стр. — няма нови обяви БЕЗ шатра (общо ${result.diagnostics.outdoorSelectedCount} в автопарка).`;
+        ? `Прелистени ${result.diagnostics.pagesCrawled || 1}/${result.diagnostics.totalPages || 1} стр. — импортирани ${result.newlyImportedCars.length} нови коли БЕЗ шатра${priceSuffix} (пропуснати под шатра: ${result.diagnostics.skippedUnderTentCount || 0}).`
+        : `Прелистени ${result.diagnostics.pagesCrawled || 1}/${result.diagnostics.totalPages || 1} стр. — няма нови обяви БЕЗ шатра (общо ${result.diagnostics.outdoorSelectedCount} в автопарка${priceSuffix}).`;
 
     newEvents.unshift(
       makeWatcherEvent({
@@ -268,6 +289,7 @@ export async function runCatalogWatchCycle(options?: {
       ok: true,
       cars: result.cars,
       newlyImportedCars: result.newlyImportedCars,
+      priceChangedCars: result.priceChangedCars,
       diagnostics: result.diagnostics,
       watcher: await getCatalogWatcherSnapshot(),
     };
@@ -300,6 +322,7 @@ export async function runCatalogWatchCycle(options?: {
       ok: false,
       cars: [],
       newlyImportedCars: [],
+      priceChangedCars: [],
       watcher: await getCatalogWatcherSnapshot(),
       error: errMsg,
     };
