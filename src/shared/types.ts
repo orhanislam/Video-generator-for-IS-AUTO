@@ -91,6 +91,8 @@ export interface CarListing {
   priceBgn?: number;
   vatNote?: string;
   // Price-change & mobile.bg listing freshness tracking (for showroom price-sheet printing)
+  linkedBazarId?: string; // canonical `bazar_<id>` mirror ID for legacy `isauto_*` cars (strict 1:1 ID matching)
+  priceBaselineSource?: "mobile_bg_live" | "bazar_bg_mirror" | "isauto_net";
   previousPriceEur?: number;
   priceDeltaEur?: number;
   priceChangedAt?: number;
@@ -98,6 +100,7 @@ export interface CarListing {
   priceChangeSource?: "detected_live_diff" | "mobile_vs_isauto_diff";
   listingUpdatedAt?: number;
   listingUpdatedLabel?: string;
+  listingUpdateKind?: "dealer_edit" | "auto_renew";
   priceLastCheckedAt?: number;
   priceHistory?: PriceChangeEntry[];
   specs: CarTechnicalSpecs;

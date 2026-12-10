@@ -287,7 +287,6 @@ app.post("/api/watcher/run-now", async (req, res) => {
 app.post("/api/prices/check", async (_req, res) => {
   try {
     const result = await syncOutdoorCarPricesAndDates({
-      includeCrossSiteBootstrap: false,
       fetchExactTimeForRecent: true,
     });
     res.json({

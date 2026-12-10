@@ -619,7 +619,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                             {formatPriceEurBg(car.previousPriceEur)}) •{" "}
                             {car.priceChangedAtSofia || priceFresh.relativeTimeBg}
                           </span>
-                        ) : car.listingUpdatedLabel ? (
+                        ) : !priceFresh.isAutoRenewed && car.listingUpdatedLabel ? (
                           <span
                             className="spec-chip"
                             style={{
@@ -628,7 +628,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                               gap: 5,
                               color: "var(--status-sky)",
                             }}
-                            title="Последно обновяване на обявата в isautovarna.mobile.bg"
+                            title="Последна реална редакция на обявата в isautovarna.mobile.bg"
                           >
                             <CalendarClock size={12} />
                             mobile.bg: {car.listingUpdatedLabel}

@@ -12,6 +12,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { runCatalogWatchCycle } from "../src/server/watcher.js";
+import { syncOutdoorCarPricesAndDates } from "../src/server/scraper.js";
 import {
   DATA_DIR,
   ensureDataDirs,
@@ -19,6 +20,7 @@ import {
   readPersistedWatcherState,
   saveInventory,
   savePersistedWatcherState,
+  saveScanDiagnostics,
 } from "../src/server/storage.js";
 
 const execFileAsync = promisify(execFile);
@@ -40,6 +42,9 @@ async function hydrateFromHfIfMissing(): Promise<void> {
         const boot = (await bootRes.json()) as any;
         if (Array.isArray(boot?.inventory) && boot.inventory.length > 0) {
           await saveInventory(boot.inventory);
+          if (boot.diagnostics) {
+            await saveScanDiagnostics(boot.diagnostics);
+          }
           console.log(
             `[watch-sync] Hydrated ${boot.inventory.length} existing cars from live HF Space.`,
           );
@@ -76,12 +81,41 @@ async function hydrateFromHfIfMissing(): Promise<void> {
 
 async function main() {
   const isFull = process.argv.includes("--full");
+  const isPricesOnly = process.argv.includes("--sync-prices-only");
+  const resetUnverified = process.argv.includes("--reset-unverified-prices");
   const shouldDeploy = process.argv.includes("--deploy");
   const forceDeploy = process.argv.includes("--force-deploy");
   const shouldHydrate = process.argv.includes("--hydrate-from-hf");
 
   if (shouldHydrate) {
     await hydrateFromHfIfMissing();
+  }
+
+  if (isPricesOnly) {
+    console.log(
+      `[watch-sync] Running fast price & mobile.bg date sync (resetUnverified=${resetUnverified})...`,
+    );
+    const res = await syncOutdoorCarPricesAndDates({
+      fetchExactTimeForRecent: true,
+      resetUnverifiedPriceChanges: resetUnverified,
+    });
+    console.log(
+      `[watch-sync] ✔ Matched ${res.matchedOutdoorCount} БЕЗ ШАТРА cars on isautovarna.bazar.bg | Confirmed price changes: ${res.priceChangedCars.length}`,
+    );
+    for (const pc of res.priceChangedCars) {
+      console.log(
+        `  💰 [${pc.car.id}] ${pc.car.title}: ${pc.previousPriceEur} € → ${pc.newPriceEur} € (${pc.deltaEur > 0 ? "+" : ""}${pc.deltaEur} €)`,
+      );
+    }
+    if (shouldDeploy) {
+      const deployArgs = ["scripts/deploy-hf-space.mjs", "--incremental", "--only-data", "--skip-tts"];
+      const { stdout, stderr } = await execFileAsync("node", deployArgs, {
+        maxBuffer: 25 * 1024 * 1024,
+      });
+      if (stdout) console.log(stdout);
+      if (stderr) console.error(stderr);
+    }
+    return;
   }
 
   console.log(

@@ -1,5 +1,7 @@
 import type { CarListing, PriceChangeEntry } from "./types.js";
 
+export const MIN_CONFIRMED_PRICE_CHANGE_EUR = 50;
+
 export type PriceChangeFilterMode =
   | "all"
   | "confirmed_changed"
@@ -8,6 +10,7 @@ export type PriceChangeFilterMode =
   | "last_3d"
   | "last_7d"
   | "last_30d"
+  | "auto_renew"
   | "older_30d";
 
 export type PriceChangeSortMode =
@@ -26,6 +29,8 @@ export interface CarPriceFreshness {
   hasConfirmedPriceChange: boolean;
   needsNewPrint: boolean;
   isPrintedAtCurrentPrice: boolean;
+  isAutoRenewed: boolean;
+  hasLiveMirrorBaseline: boolean;
   priceChangedAt: number | null;
   listingUpdatedAt: number | null;
   effectiveDateAt: number;
@@ -39,6 +44,7 @@ export interface CarPriceFreshness {
     | "updated_3d"
     | "updated_7d"
     | "updated_30d"
+    | "auto_renew"
     | "older";
   primaryStatusLabel: string;
   relativeTimeBg: string;
@@ -204,8 +210,18 @@ export function parseListingPriceEur(rawText: string): number {
 }
 
 /**
+ * Detects `bazar.bg`'s automated nightly dealer-sync / VIP renewal batch (01:00–01:59 Europe/Sofia),
+ * which bumps ~45% of IS AUTO Varna listings every night without any real dealer price or content edit.
+ */
+export function isBazarNightlyAutoRenew(tsMs: number, hasExplicitTime: boolean): boolean {
+  if (!hasExplicitTime || !Number.isFinite(tsMs) || tsMs <= 0) return false;
+  const p = getSofiaParts(tsMs);
+  return p.hour === 1;
+}
+
+/**
  * Parses real Bulgarian update timestamps from `isautovarna.mobile.bg` & `isautovarna.bazar.bg`:
- * - "днес" / "Публикувана/обновена днес в 01:29 ч."
+ * - "днес" / "Публикувана/обновена днес в 09:36 ч."
  * - "вчера" / "Публикувана/обновена вчера в 10:29 ч."
  * - "08 декември" / "Публикувана/обновена на 08 декември в 14:47 ч."
  * - "17 октомври 2024г. в 10:12 ч." / "22 декември 2025г."
@@ -214,7 +230,12 @@ export function parseListingPriceEur(rawText: string): number {
 export function parseBulgarianListingDate(
   rawText: string,
   nowMs = Date.now(),
-): { timestampMs: number; label: string; hasExplicitTime: boolean } | null {
+): {
+  timestampMs: number;
+  label: string;
+  hasExplicitTime: boolean;
+  isNightlyAutoRenew: boolean;
+} | null {
   const raw = String(rawText || "").replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
   if (!raw) return null;
 
@@ -233,12 +254,14 @@ export function parseBulgarianListingDate(
       hasExplicitTime ? hour : Math.min(nowSofia.hour, 12),
       hasExplicitTime ? minute : 0,
     );
+    const clampedTs = Math.min(ts, nowMs);
     return {
-      timestampMs: Math.min(ts, nowMs),
+      timestampMs: clampedTs,
       label: hasExplicitTime
         ? `Днес в ${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")} ч.`
-        : `Днес (${formatSofiaDateTime(ts, false)})`,
+        : `Днес (${formatSofiaDateTime(clampedTs, false)})`,
       hasExplicitTime,
+      isNightlyAutoRenew: hasExplicitTime && hour === 1,
     };
   }
 
@@ -252,6 +275,7 @@ export function parseBulgarianListingDate(
         ? `Вчера в ${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")} ч.`
         : `Вчера (${formatSofiaDateTime(ts, false)})`,
       hasExplicitTime,
+      isNightlyAutoRenew: hasExplicitTime && hour === 1,
     };
   }
 
@@ -263,6 +287,7 @@ export function parseBulgarianListingDate(
       timestampMs: ts,
       label: formatSofiaDateTime(ts, false),
       hasExplicitTime: false,
+      isNightlyAutoRenew: false,
     };
   }
 
@@ -286,6 +311,7 @@ export function parseBulgarianListingDate(
         timestampMs: ts,
         label: formatSofiaDateTime(ts, hasExplicitTime),
         hasExplicitTime,
+        isNightlyAutoRenew: hasExplicitTime && hour === 1,
       };
     }
   }
@@ -302,6 +328,7 @@ export function parseBulgarianListingDate(
         timestampMs: ts,
         label: formatSofiaDateTime(ts, hasExplicitTime),
         hasExplicitTime,
+        isNightlyAutoRenew: hasExplicitTime && hour === 1,
       };
     }
   }
@@ -334,7 +361,8 @@ export function formatRelativeDaysBg(tsMs: number, nowMs = Date.now()): string {
 }
 
 /**
- * Evaluates a car's price-change status, mobile.bg update recency, and whether a new price sheet should be printed.
+ * Evaluates a car's price-change status, genuine mobile.bg dealer update recency (excluding nightly 01:xx
+ * automated bazar.bg renewals), and whether a new price sheet should be printed.
  */
 export function evaluateCarPriceFreshness(
   car: Pick<
@@ -346,16 +374,39 @@ export function evaluateCarPriceFreshness(
     | "priceChangedAt"
     | "listingUpdatedAt"
     | "listingUpdatedLabel"
-  >,
+  > &
+    Partial<
+      Pick<
+        CarListing,
+        "source" | "linkedBazarId" | "priceBaselineSource" | "priceChangeSource" | "listingUpdateKind"
+      >
+    >,
   printedMap: Record<string, PrintedPriceMarker> = {},
   nowMs = Date.now(),
 ): CarPriceFreshness {
   const hasConfirmedPriceChange = Boolean(
-    car.priceChangedAt &&
+    car.priceChangeSource !== "mobile_vs_isauto_diff" &&
+      car.priceChangedAt &&
       car.previousPriceEur &&
       car.previousPriceEur > 0 &&
       car.priceEur > 0 &&
-      car.previousPriceEur !== car.priceEur,
+      Math.abs(car.priceEur - car.previousPriceEur) >= MIN_CONFIRMED_PRICE_CHANGE_EUR,
+  );
+
+  const hasLiveMirrorBaseline = Boolean(
+    car.priceBaselineSource === "bazar_bg_mirror" ||
+      car.priceBaselineSource === "mobile_bg_live" ||
+      car.source === "bazar_bg_mirror" ||
+      car.source === "mobile_bg" ||
+      Boolean(car.linkedBazarId),
+  );
+
+  const isAutoRenewed = Boolean(
+    !hasConfirmedPriceChange &&
+      (car.listingUpdateKind === "auto_renew" ||
+        (!car.listingUpdateKind &&
+          car.listingUpdatedLabel &&
+          /\b01:\d{2}\b/.test(car.listingUpdatedLabel))),
   );
 
   const marker = printedMap[car.id];
@@ -366,7 +417,8 @@ export function evaluateCarPriceFreshness(
 
   const priceChangedAt = hasConfirmedPriceChange && car.priceChangedAt ? car.priceChangedAt : null;
   const listingUpdatedAt = car.listingUpdatedAt && car.listingUpdatedAt > 0 ? car.listingUpdatedAt : null;
-  const effectiveDateAt = Math.max(priceChangedAt || 0, listingUpdatedAt || 0);
+  const genuineDealerUpdatedAt = !isAutoRenewed ? listingUpdatedAt : null;
+  const effectiveDateAt = Math.max(priceChangedAt || 0, genuineDealerUpdatedAt || 0);
 
   const priceChangedDaysAgo = priceChangedAt ? getCalendarDaysAgoSofia(priceChangedAt, nowMs) : null;
   const listingUpdatedDaysAgo = listingUpdatedAt ? getCalendarDaysAgoSofia(listingUpdatedAt, nowMs) : null;
@@ -375,6 +427,8 @@ export function evaluateCarPriceFreshness(
   let urgency: CarPriceFreshness["urgency"] = "older";
   if (hasConfirmedPriceChange) {
     urgency = (priceChangedDaysAgo ?? 999) <= 14 ? "price_changed_recent" : "price_changed_older";
+  } else if (isAutoRenewed) {
+    urgency = "auto_renew";
   } else if (effectiveDaysAgo !== null) {
     if (effectiveDaysAgo <= 1) urgency = "updated_24h";
     else if (effectiveDaysAgo <= 3) urgency = "updated_3d";
@@ -382,18 +436,23 @@ export function evaluateCarPriceFreshness(
     else if (effectiveDaysAgo <= 30) urgency = "updated_30d";
   }
 
-  let primaryStatusLabel = "Без скорошна дата";
+  let primaryStatusLabel = hasLiveMirrorBaseline ? "Без скорошна дата" : "Само в isauto.net";
   if (hasConfirmedPriceChange && priceChangedAt) {
     primaryStatusLabel = `Нова цена (${formatRelativeDaysBg(priceChangedAt, nowMs)})`;
-  } else if (listingUpdatedAt) {
-    const rel = formatRelativeDaysBg(listingUpdatedAt, nowMs);
-    primaryStatusLabel = rel === "днес" ? "Обновена днес" : rel === "вчера" ? "Обновена вчера" : `Обновена ${rel}`;
+  } else if (isAutoRenewed) {
+    primaryStatusLabel = "Авто-обновена (без промяна)";
+  } else if (genuineDealerUpdatedAt) {
+    const rel = formatRelativeDaysBg(genuineDealerUpdatedAt, nowMs);
+    primaryStatusLabel =
+      rel === "днес" ? "Редакция днес" : rel === "вчера" ? "Редакция вчера" : `Обновена ${rel}`;
   }
 
   return {
     hasConfirmedPriceChange,
     needsNewPrint,
     isPrintedAtCurrentPrice,
+    isAutoRenewed,
+    hasLiveMirrorBaseline,
     priceChangedAt,
     listingUpdatedAt,
     effectiveDateAt,
@@ -422,7 +481,13 @@ export function filterAndSortOutdoorCarsForPrices<
     | "listingUpdatedAt"
     | "listingUpdatedLabel"
     | "specs"
-  >,
+  > &
+    Partial<
+      Pick<
+        CarListing,
+        "source" | "linkedBazarId" | "priceBaselineSource" | "priceChangeSource" | "listingUpdateKind"
+      >
+    >,
 >(
   cars: T[],
   filter: PriceChangeFilterMode,
@@ -458,8 +523,13 @@ export function filterAndSortOutdoorCarsForPrices<
           return freshness.effectiveDaysAgo !== null && freshness.effectiveDaysAgo <= 7;
         case "last_30d":
           return freshness.effectiveDaysAgo !== null && freshness.effectiveDaysAgo <= 30;
+        case "auto_renew":
+          return freshness.isAutoRenewed;
         case "older_30d":
-          return freshness.effectiveDaysAgo === null || freshness.effectiveDaysAgo > 30;
+          return (
+            !freshness.isAutoRenewed &&
+            (freshness.effectiveDaysAgo === null || freshness.effectiveDaysAgo > 30)
+          );
         case "all":
         default:
           return true;
@@ -485,7 +555,7 @@ export function filterAndSortOutdoorCarsForPrices<
     if (sort === "price_asc") {
       return (a.car.priceEur || 0) - (b.car.priceEur || 0);
     }
-    // Default `recent_activity`: unprinted confirmed price changes first -> confirmed price changes -> newest mobile.bg update date
+    // Default `recent_activity`: unprinted confirmed price changes -> confirmed price changes -> newest genuine dealer edit -> auto-renewed/older
     if (a.freshness.needsNewPrint !== b.freshness.needsNewPrint) {
       return a.freshness.needsNewPrint ? -1 : 1;
     }

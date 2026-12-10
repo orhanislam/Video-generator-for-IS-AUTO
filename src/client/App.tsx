@@ -159,7 +159,18 @@ export const App: React.FC = () => {
         } else {
           const fresh = await studioApi.runWatcherNow({ mode: "watch_new" });
           setWatcher(fresh.watcher);
-          if (fresh.newlyImportedCount > 0 || fresh.cars.length !== inventory.length) {
+          const checkedChanged = Boolean(
+            fresh.watcher?.lastCheckedAt &&
+              fresh.watcher.lastCheckedAt !== lastWatcherCheckedRef.current,
+          );
+          if (checkedChanged) {
+            lastWatcherCheckedRef.current = fresh.watcher.lastCheckedAt;
+          }
+          if (
+            checkedChanged ||
+            fresh.newlyImportedCount > 0 ||
+            fresh.cars.length !== inventory.length
+          ) {
             setInventory(fresh.cars);
             setDiagnostics(fresh.diagnostics);
           }

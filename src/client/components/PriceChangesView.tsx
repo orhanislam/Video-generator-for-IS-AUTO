@@ -72,6 +72,7 @@ export const PriceChangesView: React.FC<PriceChangesViewProps> = ({
     let last3d = 0;
     let last7d = 0;
     let last30d = 0;
+    let autoRenew = 0;
     let older30d = 0;
     let lastCheckedAt = 0;
 
@@ -82,11 +83,12 @@ export const PriceChangesView: React.FC<PriceChangesViewProps> = ({
       const f = evaluateCarPriceFreshness(c, printedMap, nowMs);
       if (f.hasConfirmedPriceChange) confirmed++;
       if (f.needsNewPrint) needsPrint++;
+      if (f.isAutoRenewed) autoRenew++;
       if (f.effectiveDaysAgo !== null && f.effectiveDaysAgo <= 1) last24h++;
       if (f.effectiveDaysAgo !== null && f.effectiveDaysAgo <= 3) last3d++;
       if (f.effectiveDaysAgo !== null && f.effectiveDaysAgo <= 7) last7d++;
       if (f.effectiveDaysAgo !== null && f.effectiveDaysAgo <= 30) last30d++;
-      if (f.effectiveDaysAgo === null || f.effectiveDaysAgo > 30) older30d++;
+      if (!f.isAutoRenewed && (f.effectiveDaysAgo === null || f.effectiveDaysAgo > 30)) older30d++;
     }
     return {
       total: outdoorCars.length,
@@ -96,6 +98,7 @@ export const PriceChangesView: React.FC<PriceChangesViewProps> = ({
       last3d,
       last7d,
       last30d,
+      autoRenew,
       older30d,
       lastCheckedAt,
     };
@@ -274,9 +277,9 @@ export const PriceChangesView: React.FC<PriceChangesViewProps> = ({
               className={`watcher-stat price-kpi-btn ${filterMode === "last_24h" ? "active-kpi" : ""}`}
               onClick={() => setFilterMode("last_24h")}
             >
-              <span className="watcher-stat-label">Обновени днес / вчера</span>
+              <span className="watcher-stat-label">Реални редакции днес / вчера</span>
               <strong className="watcher-stat-val">{counts.last24h} коли</strong>
-              <span className="price-kpi-sub">в isautovarna.mobile.bg</span>
+              <span className="price-kpi-sub">без нощните 01:xx авто-обновявания</span>
             </button>
 
             <button
@@ -284,7 +287,7 @@ export const PriceChangesView: React.FC<PriceChangesViewProps> = ({
               className={`watcher-stat price-kpi-btn ${filterMode === "last_7d" ? "active-kpi" : ""}`}
               onClick={() => setFilterMode("last_7d")}
             >
-              <span className="watcher-stat-label">Обновени последните 7 дни</span>
+              <span className="watcher-stat-label">Редактирани последните 7 дни</span>
               <strong className="watcher-stat-val">{counts.last7d} коли</strong>
               <span className="price-kpi-sub">
                 {counts.lastCheckedAt
@@ -314,6 +317,7 @@ export const PriceChangesView: React.FC<PriceChangesViewProps> = ({
                 { id: "last_7d", label: `Последни 7 дни (${counts.last7d})` },
                 { id: "last_30d", label: `Последни 30 дни (${counts.last30d})` },
                 { id: "older_30d", label: `Над 30 дни (${counts.older30d})` },
+                { id: "auto_renew", label: `Авто-обновени (${counts.autoRenew})` },
               ] as Array<{
                 id: PriceChangeFilterMode;
                 label: string;
@@ -396,16 +400,15 @@ export const PriceChangesView: React.FC<PriceChangesViewProps> = ({
           </div>
         </div>
 
-        {/* Explanatory note about confirmed price diff vs mobile.bg listing update date */}
+        {/* Explanatory note about confirmed price diff vs genuine dealer edits vs nightly auto-renewals */}
         <div className="alert-banner info" style={{ marginBottom: 14, fontSize: 12.5 }}>
           <div>
-            <strong>Как работи проследяването:</strong> При потвърдена разлика в цената се показват{" "}
-            <strong style={{ color: "var(--status-emerald)" }}>Стара цена → Нова цена</strong> и
-            точният час. За всички останали обяви виждате реалната дата{" "}
-            <strong>„Публикувана/обновена“</strong> от <code>isautovarna.mobile.bg</code>. Скенерът
-            проверява цените автоматично на всеки 30 мин., а маркерът{" "}
-            <strong>„Отпечатана“</strong> автоматично светва отново <strong>„За печат“</strong>,
-            ако цената на колата се промени повторно.
+            <strong>100% точни цени от isautovarna.mobile.bg:</strong> Маркерът{" "}
+            <strong style={{ color: "var(--status-emerald)" }}>„Сменена цена“</strong> се появява{" "}
+            <strong>само</strong> при реално засечена разлика (≥ 50 €) по точно същата обява в{" "}
+            <code>isautovarna.mobile.bg</code> (никога от стари цени в <code>isauto.net</code> или
+            съвпадения на сходни модели). Нощните автоматични презареждания в 01:xx ч. са отделени в{" "}
+            <strong>„Авто-обновени“</strong>, за да виждате в „Днес / Вчера“ само реални редакции.
           </div>
         </div>
 
@@ -541,6 +544,16 @@ export const PriceChangesView: React.FC<PriceChangesViewProps> = ({
                                 : "")}
                           </div>
                         </>
+                      ) : freshness.isAutoRenewed ? (
+                        <>
+                          <span className="timing-pill stale">
+                            <CalendarClock size={12} />
+                            {freshness.primaryStatusLabel}
+                          </span>
+                          <div className="timing-sub">
+                            Нощно авто-презареждане ({car.listingUpdatedLabel || "01:xx ч."})
+                          </div>
+                        </>
                       ) : (
                         <>
                           <span
@@ -556,9 +569,11 @@ export const PriceChangesView: React.FC<PriceChangesViewProps> = ({
                             {freshness.primaryStatusLabel}
                           </span>
                           <div className="timing-sub">
-                            {car.listingUpdatedLabel
-                              ? `mobile.bg: ${car.listingUpdatedLabel}`
-                              : "Чака следващо обновяване"}
+                            {!freshness.hasLiveMirrorBaseline
+                              ? "Няма активна обява в isautovarna.mobile.bg"
+                              : car.listingUpdatedLabel
+                                ? `mobile.bg: ${car.listingUpdatedLabel}`
+                                : "Без дата за промяна"}
                           </div>
                         </>
                       )}
@@ -703,7 +718,13 @@ export const PriceChangesView: React.FC<PriceChangesViewProps> = ({
                         )}
                       </td>
                       <td style={{ fontSize: 11 }}>
-                        {car.priceChangedAtSofia || car.listingUpdatedLabel || "—"}
+                        {f.hasConfirmedPriceChange
+                          ? car.priceChangedAtSofia || "—"
+                          : f.isAutoRenewed
+                            ? "Авто-обновена (без промяна)"
+                            : !f.hasLiveMirrorBaseline
+                              ? "Само в isauto.net"
+                              : car.listingUpdatedLabel || "—"}
                       </td>
                       <td style={{ textAlign: "center", fontSize: 15 }}>☐</td>
                     </tr>

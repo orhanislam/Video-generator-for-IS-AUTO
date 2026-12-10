@@ -17,6 +17,7 @@ import type {
 import type { PrebundledTtsEntry } from "../shared/acoustic-subtitle-aligner";
 import { resolveLatestGeminiModels } from "../shared/gemini-model-resolver";
 import { calculateCarLeasingQuote } from "../shared/leasing-calculator";
+import { evaluateCarPriceFreshness } from "../shared/price-tracker";
 import {
   formatBulgarianVideoAddress,
   formatShortZoneBadge,
@@ -428,7 +429,7 @@ export const serverlessStudioApi = {
     const res = await this.runWatcherNow();
     const outdoor = res.cars.filter((c) => c.isOutdoorDaylight);
     const priceChangesCount = outdoor.filter(
-      (c) => Boolean(c.priceChangedAt && c.previousPriceEur && c.previousPriceEur !== c.priceEur),
+      (c) => evaluateCarPriceFreshness(c).hasConfirmedPriceChange,
     ).length;
     return {
       ok: true,

@@ -53,9 +53,9 @@ jobs:
             data/cache/tts-packs-borislav-v5
             data/cache/car-tts-packs.json
             ~/.cache/huggingface
-          key: isauto-watcher-v2-${{ github.run_id }}
+          key: isauto-watcher-v3-${{ github.run_id }}
           restore-keys: |
-            isauto-watcher-v2-
+            isauto-watcher-v3-
 
       - name: Flip through ALL pages & auto-import new БЕЗ ШАТРА cars
         run: |

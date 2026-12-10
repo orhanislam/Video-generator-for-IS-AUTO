@@ -547,7 +547,8 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                       </div>
                     )}
 
-                    {(priceFresh.hasConfirmedPriceChange || car.listingUpdatedLabel) && (
+                    {(priceFresh.hasConfirmedPriceChange ||
+                      (!priceFresh.isAutoRenewed && car.listingUpdatedLabel)) && (
                       <div className="car-price-freshness-strip">
                         <CalendarClock size={12} />
                         {priceFresh.hasConfirmedPriceChange && car.previousPriceEur ? (
