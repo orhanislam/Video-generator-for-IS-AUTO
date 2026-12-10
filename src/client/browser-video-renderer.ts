@@ -242,6 +242,77 @@ function fitFontSize(
   return minPx;
 }
 
+/**
+ * Draws a centered `LABEL: VALUE` pair strictly within `maxWidth` around `centerX`
+ * so down-payment and monthly amounts never drift into TikTok/Reels right-edge action icons.
+ */
+function drawCenteredLeasingRow(params: {
+  ctx: CanvasRenderingContext2D;
+  centerX: number;
+  y: number;
+  maxWidth: number;
+  label: string;
+  value: string;
+  labelColor: string;
+  valueColor: string;
+  labelMaxPx: number;
+  valueMaxPx: number;
+  minScale?: number;
+  gap?: number;
+}): { left: number; right: number; totalWidth: number } {
+  const {
+    ctx,
+    centerX,
+    y,
+    maxWidth,
+    label,
+    value,
+    labelColor,
+    valueColor,
+    labelMaxPx,
+    valueMaxPx,
+    minScale = 0.72,
+    gap = 16,
+  } = params;
+
+  let scale = 1;
+  while (scale >= minScale - 0.001) {
+    const clampedScale = Math.max(minScale, scale);
+    const lPx = Math.max(14, Math.round(labelMaxPx * clampedScale));
+    const vPx = Math.max(18, Math.round(valueMaxPx * clampedScale));
+    const gapPx = Math.max(10, Math.round(gap * clampedScale));
+
+    ctx.font = `800 ${lPx}px ${FONT_STACK}`;
+    const labelW = ctx.measureText(label).width;
+    ctx.font = `800 ${vPx}px ${FONT_STACK}`;
+    const valueW = ctx.measureText(value).width;
+    const totalW = labelW + gapPx + valueW;
+
+    if (totalW <= maxWidth || clampedScale <= minScale + 0.001) {
+      const clampedTotalW = Math.min(maxWidth, totalW);
+      const startX = centerX - clampedTotalW / 2;
+      const maxLabelW = totalW > maxWidth ? Math.max(80, clampedTotalW - valueW - gapPx) : labelW;
+      const drawnLabelW = Math.min(labelW, maxLabelW);
+
+      ctx.textBaseline = "middle";
+      ctx.textAlign = "left";
+
+      ctx.font = `800 ${lPx}px ${FONT_STACK}`;
+      ctx.fillStyle = labelColor;
+      ctx.fillText(label, startX, y, maxLabelW);
+
+      ctx.font = `800 ${vPx}px ${FONT_STACK}`;
+      ctx.fillStyle = valueColor;
+      ctx.fillText(value, startX + drawnLabelW + gapPx, y, Math.max(60, clampedTotalW - drawnLabelW - gapPx));
+
+      return { left: startX, right: startX + clampedTotalW, totalWidth: clampedTotalW };
+    }
+    scale -= 0.04;
+  }
+
+  return { left: centerX, right: centerX, totalWidth: 0 };
+}
+
 function wrapLines(
   ctx: CanvasRenderingContext2D,
   text: string,
@@ -563,10 +634,14 @@ function renderBrowserFrame(params: {
       ctx.fillText(contactText, curX + contactW / 2, row1Y + row1H / 2, contactW - 18);
     }
 
-    // Row 2: Centered Two-Row Leasing Calculator Box (y = 1094..1240) — NEVER displays "с ДДС" next to installments
+    // Row 2: Centered Two-Row Leasing Calculator Box (y = 1094..1240) — NEVER displays "с ДДС" next to installments.
+    // Both label+value pairs are symmetrically centered inside the TikTok-safe horizontal corridor (x <= 856)
+    // so the Heart/Like/Comment sidebar icons (x >= 900) can never cover the down payment or monthly € amounts.
     if (branding.showLeasingBar !== false && quote.hasPrice) {
       const barY = 1094;
       const barH = 146;
+      const leasingSafeRightX = Math.min(colRight - 140, 856);
+      const leasingCenteredMaxW = Math.max(480, (leasingSafeRightX - colCenterX) * 2);
 
       drawRoundedRect(ctx, colLeft, barY, colW, barH, 17);
       ctx.fillStyle = "rgba(10, 13, 21, 0.94)";
@@ -575,19 +650,21 @@ function renderBrowserFrame(params: {
       ctx.lineWidth = 1.8;
       ctx.stroke();
 
-      // Sub-Row A: 20% Down Payment (clean, no VAT suffix)
-      ctx.font = `800 21px ${FONT_STACK}`;
-      ctx.fillStyle = "#e5e7eb";
-      ctx.textAlign = "left";
-      ctx.textBaseline = "middle";
-      ctx.fillText("20% ПЪРВОНАЧАЛНА:", colLeft + 20, barY + 37, 430);
+      // Sub-Row A: 20% Down Payment (centered, clear of TikTok Like/Heart icon on the right)
+      drawCenteredLeasingRow({
+        ctx,
+        centerX: colCenterX,
+        y: barY + 37,
+        maxWidth: leasingCenteredMaxW,
+        label: "20% ПЪРВОНАЧАЛНА:",
+        value: quote.downPaymentValueText,
+        labelColor: "#e5e7eb",
+        valueColor: "#ffffff",
+        labelMaxPx: 21,
+        valueMaxPx: 31,
+      });
 
-      ctx.font = `800 31px ${FONT_STACK}`;
-      ctx.fillStyle = "#ffffff";
-      ctx.textAlign = "right";
-      ctx.fillText(quote.downPaymentValueText, colRight - 20, barY + 37, 410);
-
-      // Sub-Row B: Highlighted Monthly Installment (clean, no VAT suffix)
+      // Sub-Row B: Highlighted Monthly Installment (centered, clear of TikTok Like/Comment icons on the right)
       drawRoundedRect(ctx, colLeft + 10, barY + 73, colW - 20, 61, 12);
       ctx.fillStyle = "rgba(16, 185, 129, 0.17)";
       ctx.fill();
@@ -595,18 +672,21 @@ function renderBrowserFrame(params: {
       ctx.lineWidth = 1.6;
       ctx.stroke();
 
-      ctx.font = `800 21px ${FONT_STACK}`;
-      ctx.fillStyle = "#bbf7d0";
-      ctx.textAlign = "left";
-      ctx.fillText(`МЕСЕЧНА ВНОСКА (${quote.termMonths} М.):`, colLeft + 24, barY + 104, 430);
-
-      ctx.font = `800 33px ${FONT_STACK}`;
-      ctx.fillStyle = "#4ade80";
-      ctx.textAlign = "right";
-      ctx.fillText(quote.monthlyValueText, colRight - 24, barY + 104, 410);
+      drawCenteredLeasingRow({
+        ctx,
+        centerX: colCenterX,
+        y: barY + 104,
+        maxWidth: leasingCenteredMaxW,
+        label: `МЕСЕЧНА ВНОСКА (${quote.termMonths} М.):`,
+        value: quote.monthlyValueText,
+        labelColor: "#bbf7d0",
+        valueColor: "#4ade80",
+        labelMaxPx: 21,
+        valueMaxPx: 33,
+      });
     }
 
-    // Row 3: Centered Synchronized Karaoke Subtitles (y = 1252..1396, centerX = 540)
+    // Row 3: Centered Synchronized Karaoke Subtitles (y = 1252..1396, centerX = 540, clear of right-side Comment icon)
     if (branding.showSubtitles) {
       const sel = selectActiveSubtitlePhraseAndWord(phrases, t);
       if (sel) {
@@ -616,7 +696,7 @@ function renderBrowserFrame(params: {
           sel.activeWordIndex,
           colCenterX,
           1252,
-          colW - 60,
+          colW - 220,
           44,
           accent,
         );
@@ -795,6 +875,8 @@ function renderBrowserCoverFrame(params: {
 
     if (branding.showLeasingBar !== false && quote.hasPrice) {
       const barY = 1108;
+      const coverLeasingSafeRightX = Math.min(colLeft + colW - 140, 856);
+      const coverLeasingMaxW = Math.max(480, (coverLeasingSafeRightX - colCenterX) * 2);
       drawRoundedRect(ctx, colLeft, barY, colW, 124, 17);
       ctx.fillStyle = "rgba(10, 13, 21, 0.94)";
       ctx.fill();
@@ -802,25 +884,17 @@ function renderBrowserCoverFrame(params: {
       ctx.lineWidth = 2;
       ctx.stroke();
 
-      ctx.font = `800 24px ${FONT_STACK}`;
+      const coverDownText = `${quote.downPaymentShortLabel}: ${quote.downPaymentValueText}`;
+      fitFontSize(ctx, coverDownText, coverLeasingMaxW, 24, 17, 800);
       ctx.fillStyle = "#e5e7eb";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(
-        `${quote.downPaymentShortLabel}: ${quote.downPaymentValueText}`,
-        colCenterX,
-        barY + 36,
-        colW - 36,
-      );
+      ctx.fillText(coverDownText, colCenterX, barY + 36, coverLeasingMaxW);
 
-      ctx.font = `800 34px ${FONT_STACK}`;
+      const coverMonthlyText = `МЕСЕЧНА ВНОСКА: ${quote.monthlyValueText}`;
+      fitFontSize(ctx, coverMonthlyText, coverLeasingMaxW, 34, 22, 800);
       ctx.fillStyle = "#4ade80";
-      ctx.fillText(
-        `МЕСЕЧНА ВНОСКА: ${quote.monthlyValueText}`,
-        colCenterX,
-        barY + 86,
-        colW - 36,
-      );
+      ctx.fillText(coverMonthlyText, colCenterX, barY + 86, coverLeasingMaxW);
     }
 
     const specsSummary = [

@@ -9,7 +9,6 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import sharp from "sharp";
 
 const execFileAsync = promisify(execFile);
 const SPACE_SLUG = process.env.HF_SPACE_NAME || "is-auto-varna-studio";
@@ -52,6 +51,10 @@ async function main() {
 
   const isIncremental = process.argv.includes("--incremental");
   const isOnlyData = process.argv.includes("--only-data");
+  const isOnlyUi = process.argv.includes("--only-ui");
+  if (isOnlyData && isOnlyUi) {
+    throw new Error("Cannot pass both --only-data and --only-ui together.");
+  }
   const changedArg = process.argv.find((a) => a.startsWith("--changed-car-ids="));
   const changedCarIds = changedArg
     ? new Set(
@@ -76,6 +79,10 @@ async function main() {
   const staticDataDir = path.join(distDir, "static-data");
   const staticCarsDir = path.join(staticDataDir, "cars");
   await fs.rm(staticDataDir, { recursive: true, force: true }).catch(() => {});
+
+  let exportedCars = [];
+  if (!isOnlyUi) {
+  const { default: sharp } = await import("sharp");
   await fs.mkdir(staticCarsDir, { recursive: true });
 
   // 3. Pre-synthesize real Bulgarian BorislavNeural TTS MP3 packs for БЕЗ ШАТРА cars
@@ -122,7 +129,7 @@ async function main() {
     } catch {}
   }
 
-  const exportedCars = [];
+  exportedCars = [];
   for (const car of rawInv) {
     const relCarPath = `static-data/cars/${car.id}.json`;
     const shouldWriteCarBundle =
@@ -295,6 +302,7 @@ async function main() {
       "utf-8",
     );
   }
+  } // end if (!isOnlyUi)
 
   // Write Hugging Face Static Space README.md inside distDir
   if (!isOnlyData) {
@@ -336,9 +344,11 @@ async function main() {
   console.log(`[hf-deploy] ✔ Free Static Space ready: https://huggingface.co/spaces/${repoId}`);
 
   // 5. Upload strictly text/JSON files in clean <= 3.5 MB NDJSON commit batches
-  const allTextFiles = (await collectTextFilesRecursive(distDir)).filter((f) =>
-    isOnlyData ? f.relPath.startsWith("static-data/") : true,
-  );
+  const allTextFiles = (await collectTextFilesRecursive(distDir)).filter((f) => {
+    if (isOnlyData) return f.relPath.startsWith("static-data/");
+    if (isOnlyUi) return !f.relPath.startsWith("static-data/");
+    return true;
+  });
   console.log(`[hf-deploy] Uploading ${allTextFiles.length} UTF-8 text/JSON files...`);
 
   let batch = [];
@@ -354,7 +364,9 @@ async function main() {
         value: {
           summary: isOnlyData
             ? `Auto-watch sync IS AUTO БЕЗ шатра (${exportedCars.length} cars, batch ${batchNum})`
-            : `Deploy IS AUTO Varna Studio (${exportedCars.length} БЕЗ шатра cars, batch ${batchNum})`,
+            : isOnlyUi
+              ? `Deploy IS AUTO Varna Studio UI update (batch ${batchNum})`
+              : `Deploy IS AUTO Varna Studio (${exportedCars.length} БЕЗ шатра cars, batch ${batchNum})`,
         },
       }),
       ...batch,

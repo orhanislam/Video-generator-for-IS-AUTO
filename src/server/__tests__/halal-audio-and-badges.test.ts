@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createCanvas, loadImage } from "@napi-rs/canvas";
 import {
   DEFAULT_IS_AUTO_ADDRESS_BG,
   formatBulgarianVideoAddress,
@@ -12,6 +13,7 @@ import {
   resolveHalalAudioConfig,
 } from "../../shared/halal-natural-audio.js";
 import { calculateCarLeasingQuote } from "../../shared/leasing-calculator.js";
+import { renderVideoFrame } from "../video-renderer.js";
 
 function computeRms(buf: Float32Array): number {
   let s = 0;
@@ -186,6 +188,137 @@ async function runTests() {
   const hdr = new TextDecoder().decode(new Uint8Array(previewWav, 0, 4));
   assert.equal(hdr, "RIFF");
   console.log("✔ Test 5 passed: Salafi Halal natural SFX & ambience DSP verified (aperiodic, non-musical, sample-exact, zero clipping)");
+
+  // 6. 9:16 TikTok right-sidebar safe zone: down payment ("20% ПЪРВОНАЧАЛНА") and monthly installment
+  // must stay strictly centered and clear of TikTok's Heart/Like/Comment buttons (x >= 900).
+  const dummyPhotoCanvas = createCanvas(800, 600);
+  const dctx = dummyPhotoCanvas.getContext("2d");
+  dctx.fillStyle = "#222732";
+  dctx.fillRect(0, 0, 800, 600);
+  const dummyImg = await loadImage(dummyPhotoCanvas.toBuffer("image/png"));
+
+  for (const testCase of [
+    { priceEur: 64900, priceText: "64 900 €", vatNote: "Без ДДС", label: "BMW 740 d (15 576 € / 1 482 €)" },
+    { priceEur: 299900, priceText: "299 900 €", vatNote: "Без ДДС", label: "High-price stress (71 976 € / 6 849 €)" },
+  ]) {
+    const frameCanvas = createCanvas(1080, 1920);
+    const fctx = frameCanvas.getContext("2d");
+    renderVideoFrame({
+      ctx: fctx,
+      W: 1080,
+      H: 1920,
+      t: 1.0,
+      shots: [
+        {
+          slide: {
+            photo: {
+              id: "p1",
+              url: "",
+              index: 0,
+              zone: "exterior",
+              zoneConfidence: 0.99,
+              zoneReason: "test",
+              shotTag: "ext_front_34",
+              environment: "outdoor_daylight",
+              outdoorScore: 0.99,
+              environmentReason: "test",
+              excluded: false,
+            },
+            sharpImg: dummyImg,
+            blurredBgImg: dummyImg,
+          },
+          zone: "exterior",
+          startSec: 0,
+          endSec: 5,
+          motionPreset: 0,
+          segmentLabel: "Екстериор",
+        },
+      ],
+      phrases: [],
+      car: {
+        id: "test_car",
+        externalId: "test_car",
+        source: "mobile_bg",
+        sourceUrl: "",
+        title: "BMW 740 d/xDrive",
+        priceEur: testCase.priceEur,
+        priceText: testCase.priceText,
+        vatNote: testCase.vatNote,
+        specs: {
+          make: "BMW",
+          model: "740 d",
+          year: 2023,
+          powerHp: 300,
+          displacementCc: 2993,
+          fuel: "Дизелов",
+          transmission: "Автоматична",
+          bodyType: "Седан",
+          mileageKm: 45000,
+          color: "Черен",
+          euroStandard: "Евро 6",
+          city: "Варна",
+        },
+        extras: [],
+        exteriorExtras: [],
+        interiorExtras: [],
+        description: "",
+        dealerName: "IS AUTO Варна",
+        dealerCity: "Варна",
+        dealerAddress: "Варна, Бизнес парк сграда Б6",
+        dealerPhone: "0899 266 666",
+        isOutdoorDaylight: true,
+        outdoorConfidence: 0.99,
+        outdoorSummary: "outdoor",
+        carSignature: "bmw-740d-test",
+        photos: [],
+        scannedAt: Date.now(),
+      },
+      branding: {
+        dealerTitle: "IS AUTO ВАРНА",
+        dealerSubtitle: "",
+        cityAndAddress: "Варна, Бизнес парк сграда Б6",
+        phone: "0899 266 666",
+        showPriceBadge: true,
+        showSpecsBar: true,
+        showZoneIndicator: false,
+        showSubtitles: false,
+        showLeasingBar: true,
+        accentColor: "#e62e3d",
+      },
+      aspectRatio: "9:16",
+      framingMode: "cinema_stage",
+    });
+
+    const data = fctx.getImageData(0, 0, 1080, 1920).data;
+    let maxRowAX = 0;
+    let maxRowBX = 0;
+    for (let y = 1110; y <= 1158; y++) {
+      for (let x = 100; x <= 975; x++) {
+        const idx = (y * 1080 + x) * 4;
+        const lum = (data[idx] + data[idx + 1] + data[idx + 2]) / 3;
+        if (lum > 110 && x > maxRowAX) maxRowAX = x;
+      }
+    }
+    for (let y = 1180; y <= 1222; y++) {
+      for (let x = 100; x <= 975; x++) {
+        const idx = (y * 1080 + x) * 4;
+        const r = data[idx];
+        const g = data[idx + 1];
+        if (g > 150 && g > r + 40 && x > maxRowBX) maxRowBX = x;
+      }
+    }
+    assert.ok(maxRowAX > 540, `${testCase.label}: expected down payment text to render past center`);
+    assert.ok(
+      maxRowAX <= 864,
+      `${testCase.label}: down payment text reached x=${maxRowAX}, overlapping TikTok Heart zone (x>=900)`,
+    );
+    assert.ok(maxRowBX > 540, `${testCase.label}: expected monthly installment text to render past center`);
+    assert.ok(
+      maxRowBX <= 864,
+      `${testCase.label}: monthly installment text reached x=${maxRowBX}, overlapping TikTok Like/Comment zone (x>=900)`,
+    );
+  }
+  console.log("✔ Test 6 passed: 9:16 down payment & monthly installment HUD stays strictly clear of TikTok right-side buttons (x <= 864)");
 }
 
 runTests().catch((err) => {
