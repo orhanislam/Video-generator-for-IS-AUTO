@@ -1,0 +1,436 @@
+<!DOCTYPE html>
+<html lang="bg">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>IS AUTO Варна — AI Видео Режисьор & Монтажно Студио</title>
+  <meta
+    name="description"
+    content="Изпрати сурово видео — AI анализира осветлението и решава дали е нужен филтър, изрязва най-добрите моменти, пише български рекламен текст, озвучава и монтира готово 9:16 видео за TikTok и Reels."
+  />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <div>
+          <div class="brand-name">IS AUTO <span>ВАРНА</span></div>
+          <div class="brand-sub">AI Видео Режисьор &amp; Студио</div>
+        </div>
+      </div>
+      <div class="topbar-meta">
+        <span id="healthBadge" class="status-chip">Проверка на двигателя...</span>
+        <button id="newProjectBtn" class="btn btn-ghost btn-sm hidden" type="button">Нов проект</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container main-wrap">
+    <!-- STAGE 1: UPLOAD & BRIEF -->
+    <section id="uploadSection" class="stage-section">
+      <div class="hero-intro">
+        <h1>Изпрати сурово видео — AI го анализира, изрязва, коригира и монтира</h1>
+        <p>
+          Качи 1 или повече клипа от телефона. Системата проверява реалната яркост, контраст, цветове и
+          трептене, преценява дали е нужен филтър, изрязва най-силните кадри и създава готово 9:16 видео с
+          български диктор и субтитри.
+        </p>
+      </div>
+
+      <div class="upload-layout">
+        <!-- Dropzone -->
+        <div class="panel panel-upload">
+          <label for="videoInput" id="dropzone" class="dropzone" tabindex="0">
+            <input
+              id="videoInput"
+              type="file"
+              accept="video/*,.mp4,.mov,.m4v,.webm,.mkv"
+              multiple
+              hidden
+            />
+            <div class="dropzone-icon" aria-hidden="true">
+              <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                <polyline points="17 8 12 3 7 8"/>
+                <line x1="12" y1="3" x2="12" y2="15"/>
+              </svg>
+            </div>
+            <div class="dropzone-title">Пусни видеата тук или натисни за избор</div>
+            <div class="dropzone-hint">MP4, MOV (iPhone/Android), WebM, MKV • Вертикални или хоризонтални • До 350 MB на клип</div>
+          </label>
+
+          <div id="fileList" class="file-list hidden"></div>
+
+          <div class="launch-actions">
+            <button id="btnAutoProcess" class="btn btn-primary btn-lg" type="button" disabled>
+              Анализирай и Направи Видеото
+            </button>
+            <button id="btnAnalyzeOnly" class="btn btn-secondary btn-lg" type="button" disabled>
+              Първо само Анализирай
+            </button>
+          </div>
+          <div id="uploadError" class="alert-error hidden"></div>
+        </div>
+
+        <!-- Optional Settings -->
+        <div class="panel panel-options">
+          <div class="panel-header">
+            <h2>Настройки на продукцията</h2>
+            <span class="meta-note">Всички полета долу са по избор</span>
+          </div>
+
+          <div class="form-grid">
+            <div class="field">
+              <label for="modeSelect">Стил на видеото</label>
+              <select id="modeSelect">
+                <option value="is_auto" selected>IS AUTO Варна (Автомобилна реклама)</option>
+                <option value="universal">Универсален стил (Всяко видео)</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <label for="voiceSelect">Български диктор</label>
+              <select id="voiceSelect">
+                <option value="borislav" selected>Борислав Neural (Мъжки БГ)</option>
+                <option value="kalina">Калина Neural (Женски БГ)</option>
+                <option value="gemini_male">Gemini Студио (Мъжки БГ)</option>
+                <option value="gemini_female">Gemini Студио (Женски БГ)</option>
+                <option value="none">Без диктор (само оригинален звук)</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <label for="carTitleInput">Модел / Заглавие (по избор)</label>
+              <input id="carTitleInput" type="text" placeholder="Празно = AI ще разпознае от видеото" />
+            </div>
+
+            <div class="field">
+              <label for="priceInput">Цена в евро (по избор)</label>
+              <div class="price-row">
+                <input id="priceInput" type="number" min="0" step="100" placeholder="напр. 38900" />
+                <select id="vatModeSelect" aria-label="ДДС статус">
+                  <option value="standard" selected>Крайна</option>
+                  <option value="incl_vat">С ДДС</option>
+                  <option value="excl_vat">Без ДДС</option>
+                </select>
+              </div>
+              <div id="leasingHint" class="leasing-hint hidden"></div>
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="userPromptInput">Указания към AI режисьора (по избор)</label>
+            <textarea
+              id="userPromptInput"
+              rows="2"
+              placeholder="Напр.: Наблегни на кожения салон и звука на двигателя, направи по-бързи смени за TikTok..."
+            ></textarea>
+          </div>
+
+          <div class="toggles-row">
+            <label class="toggle-item">
+              <input id="chkSubtitles" type="checkbox" checked />
+              <span>БГ Субтитри</span>
+            </label>
+            <label class="toggle-item">
+              <input id="chkBranding" type="checkbox" checked />
+              <span>IS AUTO Брандинг</span>
+            </label>
+            <label class="toggle-item">
+              <input id="chkOutro" type="checkbox" checked />
+              <span>Финална визитка</span>
+            </label>
+            <label class="toggle-item">
+              <input id="chkKeepAudio" type="checkbox" checked />
+              <span>Оригинален звук под гласа</span>
+            </label>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- STAGE 2: LIVE PROGRESS -->
+    <section id="progressSection" class="stage-section hidden">
+      <div class="panel progress-panel">
+        <div class="progress-head">
+          <div>
+            <div class="progress-kicker">РАБОТИ В РЕАЛНО ВРЕМЕ</div>
+            <h2 id="progressTitle">Обработка на видеото...</h2>
+          </div>
+          <div id="progressPercent" class="progress-pct">0%</div>
+        </div>
+        <div class="progress-bar-track">
+          <div id="progressBarFill" class="progress-bar-fill" style="width: 4%"></div>
+        </div>
+        <div class="milestones" id="milestones">
+          <span data-stage="analyzing_telemetry">1. Оптичен анализ</span>
+          <span data-stage="analyzing_ai">2. AI Филтри &amp; Текст</span>
+          <span data-stage="generating_voice">3. БГ Диктор</span>
+          <span data-stage="rendering_clips">4. Изрязване &amp; Корекции</span>
+          <span data-stage="compositing">5. Финален монтаж</span>
+        </div>
+        <div id="progressLogs" class="progress-logs"></div>
+      </div>
+    </section>
+
+    <!-- STAGE 3: STUDIO WORKSPACE (RESULTS + LIVE EDITOR) -->
+    <section id="workspaceSection" class="stage-section hidden">
+      <div class="workspace-grid">
+        <!-- LEFT COLUMN: VIDEO PLAYER + AI CHAT + SOCIAL CAPTION -->
+        <div class="workspace-left">
+          <div class="panel player-panel">
+            <div class="panel-header">
+              <h2>Резултат (9:16 • 1080×1920)</h2>
+              <span id="renderStatsBadge" class="mono-tag">Готов за рендер</span>
+            </div>
+
+            <div id="videoPlaceholder" class="video-placeholder">
+              <p>Анализът е готов. Прегледай настройките вдясно или натисни бутона долу, за да сглобя видеото.</p>
+              <button id="btnRenderFromPlaceholder" class="btn btn-primary" type="button">
+                Рендирай готовото видео сега
+              </button>
+            </div>
+
+            <div id="videoPlayerWrap" class="video-player-wrap hidden">
+              <video id="outputVideo" controls playsinline preload="metadata"></video>
+              <div class="player-actions">
+                <a id="downloadVideoLink" class="btn btn-primary" download>Изтегли MP4 (1080×1920)</a>
+                <button id="btnReRenderQuick" class="btn btn-secondary" type="button">Рендирай отново</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- AI Chat Director -->
+          <div class="panel chat-panel">
+            <div class="panel-header">
+              <h2>AI Асистент за корекции</h2>
+              <span class="meta-note">Напиши какво да променя</span>
+            </div>
+            <div class="quick-chips" id="quickChips">
+              <button type="button" data-prompt="Увеличи яркостта и контраста, за да изпъкне колата още повече">По-ярко и живо</button>
+              <button type="button" data-prompt="Махни всички цветови филтри и остави натуралната картина">Без филтър</button>
+              <button type="button" data-prompt="Направи текста по-кратък, по-агресивен и грабващ за TikTok">По-агресивен текст</button>
+              <button type="button" data-prompt="Изрежи кадрите по-динамично и забързай леко темпото">По-бързо темпо</button>
+            </div>
+            <div id="chatHistory" class="chat-history"></div>
+            <form id="chatForm" class="chat-form">
+              <input
+                id="chatInput"
+                type="text"
+                placeholder="Напр.: Добави цена 42 500 евро, махни първите 2 сек и направи по-топли цветове..."
+                autocomplete="off"
+              />
+              <button id="chatSendBtn" class="btn btn-primary" type="submit">Приложи</button>
+            </form>
+          </div>
+
+          <!-- Social Media Copy -->
+          <div class="panel social-panel">
+            <div class="panel-header">
+              <h2>Готово описание за TikTok / Reels</h2>
+              <button id="copyCaptionBtn" class="btn btn-ghost btn-sm" type="button">Копирай</button>
+            </div>
+            <pre id="socialCaptionBox" class="social-box"></pre>
+          </div>
+        </div>
+
+        <!-- RIGHT COLUMN: 3-TAB INSPECTOR -->
+        <div class="workspace-right">
+          <div class="panel editor-panel">
+            <div class="ai-summary-bar">
+              <div class="ai-summary-head">
+                <strong id="detectedSubjectTitle">AI Анализ</strong>
+                <span id="modelUsedBadge" class="mono-tag"></span>
+              </div>
+              <p id="aiSummaryText"></p>
+            </div>
+
+            <div class="tabs-nav" role="tablist">
+              <button class="tab-btn active" data-tab="tabFilters" role="tab" type="button">
+                1. Филтри &amp; Осветление
+              </button>
+              <button class="tab-btn" data-tab="tabScript" role="tab" type="button">
+                2. Текст &amp; Глас
+              </button>
+              <button class="tab-btn" data-tab="tabCuts" role="tab" type="button">
+                3. Изрязване &amp; Монтаж
+              </button>
+            </div>
+
+            <!-- TAB 1: FILTERS & EXPOSURE -->
+            <div id="tabFilters" class="tab-pane active">
+              <div id="filterVerdictBox" class="verdict-box">
+                <div class="verdict-head">
+                  <span id="filterVerdictBadge" class="verdict-pill">Анализ...</span>
+                  <label class="toggle-item">
+                    <input id="chkFilterEnabled" type="checkbox" />
+                    <span>Приложи филтър</span>
+                  </label>
+                </div>
+                <p id="filterReasonText"></p>
+                <div id="filterTagsRow" class="tags-row"></div>
+              </div>
+
+              <div id="telemetryGrid" class="telemetry-grid"></div>
+
+              <div id="beforeAfterWrap" class="before-after-wrap hidden">
+                <div class="ba-header">
+                  <span>Визуално сравнение (реален FFmpeg рендер)</span>
+                  <button id="btnRefreshPreview" class="btn btn-ghost btn-sm" type="button">
+                    Обнови Преди / След
+                  </button>
+                </div>
+                <img id="beforeAfterImg" alt="Сравнение Преди и След филтър" />
+              </div>
+
+              <div class="sliders-grid">
+                <div class="slider-item">
+                  <div class="slider-label">
+                    <span>Яркост (Brightness)</span>
+                    <output id="valBrightness">0.00</output>
+                  </div>
+                  <input id="rngBrightness" type="range" min="-0.16" max="0.16" step="0.01" value="0" />
+                </div>
+
+                <div class="slider-item">
+                  <div class="slider-label">
+                    <span>Гама / Сенки (Gamma)</span>
+                    <output id="valGamma">1.00</output>
+                  </div>
+                  <input id="rngGamma" type="range" min="0.80" max="1.32" step="0.02" value="1" />
+                </div>
+
+                <div class="slider-item">
+                  <div class="slider-label">
+                    <span>Контраст (Contrast)</span>
+                    <output id="valContrast">1.00</output>
+                  </div>
+                  <input id="rngContrast" type="range" min="0.86" max="1.30" step="0.02" value="1" />
+                </div>
+
+                <div class="slider-item">
+                  <div class="slider-label">
+                    <span>Наситеност (Saturation)</span>
+                    <output id="valSaturation">1.00</output>
+                  </div>
+                  <input id="rngSaturation" type="range" min="0.82" max="1.32" step="0.02" value="1" />
+                </div>
+
+                <div class="slider-item">
+                  <div class="slider-label">
+                    <span>Баланс на бялото (K)</span>
+                    <output id="valColorTemp">6500K</output>
+                  </div>
+                  <input id="rngColorTemp" type="range" min="4800" max="8600" step="100" value="6500" />
+                </div>
+
+                <div class="slider-item">
+                  <div class="slider-label">
+                    <span>Изостряне (Sharpen)</span>
+                    <output id="valSharpen">0.00</output>
+                  </div>
+                  <input id="rngSharpen" type="range" min="0" max="0.75" step="0.05" value="0" />
+                </div>
+              </div>
+
+              <div class="toggles-row">
+                <label class="toggle-item">
+                  <input id="chkDenoise" type="checkbox" />
+                  <span>Шумопотискане (тъмни кадри)</span>
+                </label>
+                <label class="toggle-item">
+                  <input id="chkStabilize" type="checkbox" />
+                  <span>2-Pass Стабилизация (при трептене)</span>
+                </label>
+              </div>
+            </div>
+
+            <!-- TAB 2: SCRIPT & VOICE -->
+            <div id="tabScript" class="tab-pane">
+              <div class="form-grid">
+                <div class="field">
+                  <label for="edTitle">Заглавие на екрана</label>
+                  <input id="edTitle" type="text" maxlength="44" />
+                </div>
+                <div class="field">
+                  <label for="edSubtitle">Подзаглавие / Цена бадж</label>
+                  <input id="edSubtitle" type="text" maxlength="52" />
+                </div>
+              </div>
+
+              <div class="field">
+                <div class="label-row">
+                  <label for="edVoiceover">Дикторски текст (Български сценарий)</label>
+                  <span id="wordCountBadge" class="mono-tag">0 думи</span>
+                </div>
+                <textarea id="edVoiceover" rows="5"></textarea>
+              </div>
+
+              <div class="form-grid">
+                <div class="field">
+                  <label for="edVoice">Глас за озвучаване</label>
+                  <select id="edVoice">
+                    <option value="borislav">Борислав Neural (Мъжки БГ)</option>
+                    <option value="kalina">Калина Neural (Женски БГ)</option>
+                    <option value="gemini_male">Gemini Студио (Мъжки БГ)</option>
+                    <option value="gemini_female">Gemini Студио (Женски БГ)</option>
+                    <option value="none">Без диктор (оригинален звук)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="edOrigVolume">Сила на оригиналния звук (<span id="valOrigVol">22%</span>)</label>
+                  <input id="edOrigVolume" type="range" min="0" max="0.80" step="0.02" value="0.22" />
+                </div>
+              </div>
+
+              <div class="toggles-row">
+                <label class="toggle-item">
+                  <input id="edSubtitles" type="checkbox" />
+                  <span>Вградени БГ субтитри</span>
+                </label>
+                <label class="toggle-item">
+                  <input id="edBranding" type="checkbox" />
+                  <span>IS AUTO Брандинг лента</span>
+                </label>
+                <label class="toggle-item">
+                  <input id="edOutro" type="checkbox" />
+                  <span>Финална визитка</span>
+                </label>
+                <label class="toggle-item">
+                  <input id="edKeepAudio" type="checkbox" />
+                  <span>Запази оригинален звук</span>
+                </label>
+              </div>
+            </div>
+
+            <!-- TAB 3: TIMELINE & CUTS -->
+            <div id="tabCuts" class="tab-pane">
+              <div class="cuts-toolbar">
+                <span id="cutsTotalSummary" class="meta-note">0 сцени</span>
+                <button id="btnAddCut" class="btn btn-ghost btn-sm" type="button">+ Добави сцена</button>
+              </div>
+              <div id="cutsList" class="cuts-list"></div>
+            </div>
+
+            <div class="editor-footer">
+              <button id="btnRenderEdited" class="btn btn-primary btn-lg" type="button">
+                Рендирай видеото с текущите настройки
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
