@@ -129,6 +129,30 @@ dropzone.addEventListener("drop", (e) => {
   if (e.dataTransfer?.files?.length) addFiles(e.dataTransfer.files);
 });
 
+$("btnLoadDemo").addEventListener("click", async () => {
+  const btn = $("btnLoadDemo");
+  btn.disabled = true;
+  btn.textContent = "Зареждам примерния клип...";
+  try {
+    const res = await fetch("./demo_sample.mp4");
+    if (!res.ok) throw new Error("Не успях да заредя примерния клип.");
+    const blob = await res.blob();
+    const demoFile = new File([blob], "IS_AUTO_Demo_Audi_S8_Dark.mp4", { type: "video/mp4" });
+    addFiles([demoFile]);
+    if (!$("carTitleInput").value.trim()) $("carTitleInput").value = "Audi S8 Quattro";
+    if (!$("priceInput").value.trim()) {
+      $("priceInput").value = "42900";
+      updateLeasingHint();
+    }
+  } catch (err) {
+    $("uploadError").textContent = err.message;
+    $("uploadError").classList.remove("hidden");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Зареди примерен клип за тест (Audi S8 • тъмен кадър)";
+  }
+});
+
 function showStage(which) {
   $("uploadSection").classList.toggle("hidden", which !== "upload");
   $("progressSection").classList.toggle("hidden", which !== "progress");

@@ -766,6 +766,9 @@ async function renderFallbackMediaRecorder(plan, timeline, bodyDur, totalDur, vo
 }
 
 export async function renderPlanInBrowser(plan, voiceResult, onProgress) {
+  if (document.fonts && document.fonts.ready) {
+    await document.fonts.ready.catch(() => {});
+  }
   const cues = buildSubtitleCues(voiceResult.timings);
   const targetBody = voiceResult.durationSec > 0 ? voiceResult.durationSec + 0.55 : null;
   const aligned = alignCuts(plan.cuts, plan.clips, targetBody);

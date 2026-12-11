@@ -407,7 +407,7 @@ export async function analyzeVideoFileInBrowser(file, clipIndex, onLog) {
   const { video, url } = await loadVideoElement(file);
   const w = video.videoWidth || 1080;
   const h = video.videoHeight || 1920;
-  const duration = Math.max(0.5, Number(video.duration) || 5.0);
+  const duration = Number.isFinite(video.duration) && video.duration > 0.2 ? video.duration : 5.0;
   const ratio = w / Math.max(1, h);
   const orientation = ratio < 0.85 ? "vertical" : ratio > 1.15 ? "horizontal" : "square";
 

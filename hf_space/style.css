@@ -1025,3 +1025,5 @@ input[type="range"] {
 .status-chip {
   cursor: pointer;
 }
+
+.demo-row { margin-top: 12px; display: flex; justify-content: center; }
