@@ -18,12 +18,19 @@ import type {
   UnifiedRenderTimeline,
   VoiceMixConfig,
 } from "../shared/clip-director-engine";
+import { mixHalalNaturalAudioIntoNarration } from "../shared/halal-natural-audio";
 import {
   extractAdtsAacFromMp4Buffer,
   isLikelyMp4Container,
 } from "../shared/mp4-aac-extractor";
 
 export const MASTER_SAMPLE_RATE = 48000;
+
+export interface NarratorAudioPlacement {
+  srcStartSec: number;
+  srcEndSec: number;
+  outStartSec: number;
+}
 
 export interface DecodedMediaAudio {
   buffer: AudioBuffer;
@@ -930,6 +937,8 @@ export async function mixMasterTimelineAudio(params: {
   carSoundRawBuffer: AudioBuffer | null;
   carSoundConfig: CarSoundConfig;
   ttsAudioBuffer: AudioBuffer | null;
+  narratorPlacements?: NarratorAudioPlacement[];
+  halalSfxEnabled?: boolean;
   onProgress?: (msg: string) => void;
 }): Promise<AudioBuffer | null> {
   const { timeline, clipAudioMap, voiceConfig, carSoundRawBuffer, carSoundConfig, ttsAudioBuffer } = params;
@@ -939,8 +948,14 @@ export async function mixMasterTimelineAudio(params: {
   const master = new OfflineAudioContext(2, totalSamples, MASTER_SAMPLE_RATE);
 
   let hasAnyAudio = false;
+  const hasActiveNarrator = Boolean(
+    ttsAudioBuffer &&
+      timeline.narratorStartSec !== null &&
+      voiceConfig.mode !== "human_only" &&
+      voiceConfig.aiVoiceChoice !== "none",
+  );
 
-  // 1. Place EVERY clip's audio (human voice cleaned at 100%, B-roll cleanly leveled)
+  // 1. Place EVERY clip's audio (human voice cleaned at 100%, B-roll wind-filtered & whisper-quiet under studio narrator)
   for (const seg of timeline.segments) {
     // If processed car sound replaces this clip's raw noisy audio, skip the raw track here
     if (
@@ -970,20 +985,30 @@ export async function mixMasterTimelineAudio(params: {
       node.start(seg.outStart, 0, Math.min(cleanVoice.duration, seg.outEnd - seg.outStart));
       hasAnyAudio = true;
     } else if (seg.audioRole === "broll") {
-      // Subtle natural room/outdoor sound bed from B-roll clips (low enough not to fight voiceover)
+      // Strip low-frequency phone-mic wind buffeting (<190Hz) & high tire hiss (>6.4kHz) so studio voice stays crystal-clear!
       const slicedBroll = await sliceAudioBuffer(rawClipBuf, seg.startSec, seg.endSec, MASTER_SAMPLE_RATE);
-      normalizeAndDeclick(slicedBroll, -24, 0.45, 0.04, 0.06);
+      normalizeAndDeclick(slicedBroll, -25, 0.38, 0.04, 0.06);
       const node = master.createBufferSource();
       node.buffer = slicedBroll;
       if (seg.speed && Math.abs(seg.speed - 1) > 0.02) {
         node.playbackRate.value = seg.speed;
       }
+
+      const brollHpf = master.createBiquadFilter();
+      brollHpf.type = "highpass";
+      brollHpf.frequency.value = 190;
+      brollHpf.Q.value = 0.707;
+
+      const brollLpf = master.createBiquadFilter();
+      brollLpf.type = "lowpass";
+      brollLpf.frequency.value = 6400;
+      brollLpf.Q.value = 0.707;
+
       const gain = master.createGain();
-      const baseBrollGain =
-        voiceConfig.mode === "human_only" || !ttsAudioBuffer ? 0.38 : 0.14;
+      const baseBrollGain = !hasActiveNarrator ? 0.3 : 0.032;
       gain.gain.setValueAtTime(baseBrollGain, seg.outStart);
 
-      // Duck noisy raw B-roll mic wind while the studio-cleaned Car Engine Startup & Gas Rev plays!
+      // Duck raw B-roll mic wind while the studio-cleaned Car Engine Startup & Gas Rev plays!
       if (
         timeline.carSoundSchedule &&
         carSoundConfig.enabled &&
@@ -992,13 +1017,15 @@ export async function mixMasterTimelineAudio(params: {
       ) {
         const dStart = Math.max(seg.outStart, timeline.carSoundSchedule.outStart);
         const dEnd = Math.min(seg.outEnd, timeline.carSoundSchedule.outEnd);
-        gain.gain.setTargetAtTime(0.03, dStart, 0.03);
+        gain.gain.setTargetAtTime(0.015, dStart, 0.03);
         if (dEnd < seg.outEnd - 0.05) {
           gain.gain.setTargetAtTime(baseBrollGain, dEnd, 0.12);
         }
       }
 
-      node.connect(gain);
+      node.connect(brollHpf);
+      brollHpf.connect(brollLpf);
+      brollLpf.connect(gain);
       gain.connect(master.destination);
       node.start(seg.outStart, 0, Math.max(0.1, seg.outEnd - seg.outStart));
       hasAnyAudio = true;
@@ -1045,31 +1072,84 @@ export async function mixMasterTimelineAudio(params: {
     hasAnyAudio = true;
   }
 
-  // 3. Mix Optional AI Narrator TTS with automatic sidechain ducking around Human Speech & Car Engine!
-  if (
-    ttsAudioBuffer &&
-    timeline.narratorStartSec !== null &&
-    voiceConfig.mode !== "human_only" &&
-    voiceConfig.aiVoiceChoice !== "none"
-  ) {
-    const ttsNode = master.createBufferSource();
-    ttsNode.buffer = ttsAudioBuffer;
-    const ttsGain = master.createGain();
-    ttsGain.gain.setValueAtTime(0.95, 0);
+  // 3. Mix Studio Shure-SM7B Mastered AI Narrator (sentence-scheduled so voice NEVER collides or gets muffled!)
+  if (hasActiveNarrator && ttsAudioBuffer && timeline.narratorStartSec !== null) {
+    if (params.narratorPlacements && params.narratorPlacements.length > 0) {
+      for (const pl of params.narratorPlacements) {
+        const dur = Math.max(0.05, Math.min(ttsAudioBuffer.duration - pl.srcStartSec, pl.srcEndSec - pl.srcStartSec));
+        if (dur <= 0.04) continue;
+        const ttsNode = master.createBufferSource();
+        ttsNode.buffer = ttsAudioBuffer;
+        const ttsGain = master.createGain();
+        ttsGain.gain.setValueAtTime(1.0, Math.max(0, pl.outStartSec));
+        ttsNode.connect(ttsGain);
+        ttsGain.connect(master.destination);
+        ttsNode.start(Math.max(0, pl.outStartSec), Math.max(0, pl.srcStartSec), dur);
+        hasAnyAudio = true;
+      }
+    } else {
+      const ttsNode = master.createBufferSource();
+      ttsNode.buffer = ttsAudioBuffer;
+      const ttsGain = master.createGain();
+      ttsGain.gain.setValueAtTime(1.0, 0);
 
-    // Apply smooth sidechain ducking automation whenever the human is talking or the engine revs
-    const sortedDucks = [...timeline.narratorDuckWindows].sort((a, b) => a.startSec - b.startSec);
-    for (const dw of sortedDucks) {
-      const s = Math.max(0, dw.startSec);
-      const e = Math.max(s + 0.08, dw.endSec);
-      ttsGain.gain.setTargetAtTime(dw.gainLinear, s, 0.045);
-      ttsGain.gain.setTargetAtTime(0.95, e, 0.11);
+      const sortedDucks = [...timeline.narratorDuckWindows].sort((a, b) => a.startSec - b.startSec);
+      for (const dw of sortedDucks) {
+        const s = Math.max(0, dw.startSec);
+        const e = Math.max(s + 0.08, dw.endSec);
+        ttsGain.gain.setTargetAtTime(dw.gainLinear, s, 0.045);
+        ttsGain.gain.setTargetAtTime(1.0, e, 0.11);
+      }
+
+      ttsNode.connect(ttsGain);
+      ttsGain.connect(master.destination);
+      ttsNode.start(timeline.narratorStartSec);
+      hasAnyAudio = true;
     }
+  }
 
-    ttsNode.connect(ttsGain);
-    ttsGain.connect(master.destination);
-    ttsNode.start(timeline.narratorStartSec);
-    hasAnyAudio = true;
+  // 4. Subtle 100% Salafi Halal Natural Transition Foley (air whoosh on speed-ramp whip cuts + car door close on Exterior -> Interior)
+  if (params.halalSfxEnabled !== false && timeline.segments.length >= 2) {
+    try {
+      const foleyBase = new Float32Array(totalSamples);
+      const foleyTrack = mixHalalNaturalAudioIntoNarration({
+        voicePcm: foleyBase,
+        sampleRate: MASTER_SAMPLE_RATE,
+        shots: timeline.segments.map((s) => ({
+          zone: s.zone || "exterior",
+          startSec: s.outStart,
+          endSec: s.outEnd,
+          shotTag: s.shotTag,
+        })),
+        config: {
+          sfxEnabled: true,
+          sfxLevel: "subtle",
+          ambienceMode: "none",
+          ambienceLevel: "subtle",
+        },
+      });
+
+      // Attenuate transition foley during solo Engine Startup/Rev intro so real exhaust roar stays 100% pure
+      if (timeline.carSoundSchedule && carSoundConfig.enabled) {
+        const engS = Math.max(0, Math.floor(timeline.carSoundSchedule.outStart * MASTER_SAMPLE_RATE));
+        const engE = Math.min(totalSamples, Math.ceil(timeline.carSoundSchedule.outEnd * MASTER_SAMPLE_RATE));
+        for (let i = engS; i < engE; i++) {
+          foleyTrack[i] *= 0.2;
+        }
+      }
+
+      const foleyBuf = master.createBuffer(2, totalSamples, MASTER_SAMPLE_RATE);
+      foleyBuf.getChannelData(0).set(foleyTrack);
+      foleyBuf.getChannelData(1).set(foleyTrack);
+      const fNode = master.createBufferSource();
+      fNode.buffer = foleyBuf;
+      const fGain = master.createGain();
+      fGain.gain.value = 0.85;
+      fNode.connect(fGain);
+      fGain.connect(master.destination);
+      fNode.start(0);
+      hasAnyAudio = true;
+    } catch {}
   }
 
   if (!hasAnyAudio) return null;

@@ -296,7 +296,13 @@ export interface ClipOpticalSummary {
 }
 
 export type VoiceMixMode = "smart_human_first" | "human_only" | "ai_narrator_lead";
-export type AiVoiceChoice = "borislav" | "kalina" | "gemini_male" | "gemini_female" | "none";
+export type AiVoiceChoice =
+  | "borislav"
+  | "kalina"
+  | "gemini_male"
+  | "gemini_female"
+  | "elevenlabs_adam"
+  | "none";
 
 export interface VoiceMixConfig {
   mode: VoiceMixMode;
@@ -399,6 +405,8 @@ export const DEFAULT_CAR_SOUND_CONFIG: CarSoundConfig = {
   duckCompetingAudio: true,
 };
 
+export type SpeedRampStyle = "none" | "hero_reveal" | "cinema_velocity" | "gentle_settle";
+
 export interface DirectorCutSegment {
   idx: number;
   clipIndex: number;
@@ -406,6 +414,9 @@ export interface DirectorCutSegment {
   startSec: number;
   endSec: number;
   speed: number;
+  speedRamp?: SpeedRampStyle;
+  zone?: PhotoZone;
+  shotTag?: PhotoShotTag;
   framing: "smart_crop" | "blur_bg";
   cropXRatio: number;
   shotLabelBg: string;
@@ -415,7 +426,7 @@ export interface DirectorCutSegment {
   keepOriginalAudio: boolean;
   outStart: number;
   outEnd: number;
-  transitionIn: "none" | "fade" | "dissolve";
+  transitionIn: "none" | "fade" | "dissolve" | "whip_zoom";
   isContinuationCut?: boolean;
 }
 
@@ -1384,13 +1395,103 @@ export function matchCarListingsFromHints(
 }
 
 /**
+ * Closed-form C1-smooth Cinema Speed Ramp Evaluator (`Fast Entry Whip -> Silky Hero Slow-Mo -> Fast Exit Whip`).
+ *
+ * Mathematical guarantees:
+ * 1. Exact analytical antiderivative `R(u) = \int_0^u r(\tau) d\tau` normalized by `R(1)`:
+ *    - `u = 0` -> `srcT === seg.startSec` (exact start, zero offset)
+ *    - `u = 1` -> `srcT === seg.endSec` (exact end, zero drift or overshoot)
+ * 2. Strictly positive velocity `r(u) >= 0.74 > 0` everywhere -> 100% monotonically increasing `srcT`
+ *    (forward-only GOP hardware decoding on iOS VideoToolbox, zero backward seeks!).
+ * 3. Velocity-matched cut boundaries (`~1.88x` exit velocity matching `~1.88x` next-clip entry velocity)
+ *    coupled with `0.74x` buttery showcase slow-motion across the middle 56% of every B-roll shot.
+ */
+export function evaluateCinemaSpeedRamp(
+  seg: Pick<
+    DirectorCutSegment,
+    "startSec" | "endSec" | "outStart" | "outEnd" | "speed" | "speedRamp" | "hasHumanSpeech" | "audioRole"
+  >,
+  localT: number,
+): {
+  srcT: number;
+  normalizedProgress: number;
+  instantaneousVelocity: number;
+  whipIntensity: number;
+} {
+  const outDur = Math.max(0.12, seg.outEnd - seg.outStart);
+  const srcSpan = Math.max(0.04, seg.endSec - seg.startSec);
+  const u = clamp(localT / outDur, 0, 1);
+
+  const style = seg.speedRamp || "none";
+  if (
+    style === "none" ||
+    seg.hasHumanSpeech ||
+    seg.audioRole === "car_sound" ||
+    outDur < 1.1 ||
+    srcSpan < 0.85
+  ) {
+    const linearSrc = clamp(seg.startSec + localT * seg.speed, seg.startSec, seg.endSec);
+    return {
+      srcT: linearSrc,
+      normalizedProgress: u,
+      instantaneousVelocity: seg.speed,
+      whipIntensity: 0,
+    };
+  }
+
+  const alpha = 0.22; // 22% entry whip, 56% slow-mo hero plateau, 22% exit whip
+  const vIn = style === "hero_reveal" ? 1.06 : 1.88;
+  const vMid = 0.74;
+  const vOut = style === "gentle_settle" ? 0.94 : 1.88;
+
+  const rAlpha = 0.5 * (vIn + vMid) * alpha;
+  const rOneMinusAlpha = rAlpha + vMid * (1 - 2 * alpha);
+  const rTotal = rOneMinusAlpha + 0.5 * (vOut + vMid) * alpha;
+
+  let rCur: number;
+  let integralCur: number;
+
+  if (u <= alpha) {
+    const theta = (Math.PI * u) / alpha;
+    rCur = vMid + (vIn - vMid) * 0.5 * (1 + Math.cos(theta));
+    integralCur =
+      vMid * u + 0.5 * (vIn - vMid) * (u + (alpha / Math.PI) * Math.sin(theta));
+  } else if (u <= 1 - alpha) {
+    rCur = vMid;
+    integralCur = rAlpha + vMid * (u - alpha);
+  } else {
+    const xi = u - (1 - alpha);
+    const theta = (Math.PI * xi) / alpha;
+    rCur = vMid + (vOut - vMid) * 0.5 * (1 - Math.cos(theta));
+    integralCur =
+      rOneMinusAlpha +
+      vMid * xi +
+      0.5 * (vOut - vMid) * (xi - (alpha / Math.PI) * Math.sin(theta));
+  }
+
+  const p = clamp(integralCur / Math.max(1e-6, rTotal), 0, 1);
+  const srcT = clamp(seg.startSec + srcSpan * p, seg.startSec, seg.endSec);
+  const normVel = rCur / Math.max(1e-6, rTotal);
+  const whipIntensity = clamp((normVel - 1.04) / 0.85, 0, 1);
+
+  return {
+    srcT,
+    normalizedProgress: p,
+    instantaneousVelocity: round2(normVel * seg.speed),
+    whipIntensity: round2(whipIntensity),
+  };
+}
+
+/**
  * Builds the guaranteed ALL-CLIPS render timeline.
  *
  * Key invariants enforced by construction:
  * 1. EVERY included clip (`0 .. N-1`) is GUARANTEED to appear in `segments` — ZERO dropped clips!
  * 2. Any clip with human speech (`audioRole === "speech"` or `hasHumanSpeech`) keeps its full
  *    spoken range at `speed = 1.0` so the person is NEVER cut off or pitch-shifted!
- * 3. If a car engine sound is enabled, it is cleanly scheduled (intro hook, synced to its source clip,
+ * 3. Non-speech B-roll clips receive automatic head/tail camera-shake trimming, rhythmic manual-edit
+ *    pacing, and analytical Cinema Speed Ramps (`hero_reveal` -> `cinema_velocity` -> `gentle_settle`).
+ * 4. If a car engine sound is enabled, it is cleanly scheduled (intro hook, synced to its source clip,
  *    custom time, or smartest non-speech window) with automatic ducking windows for competing audio.
  */
 export function buildAllClipsTimeline(params: {
@@ -1399,6 +1500,7 @@ export function buildAllClipsTimeline(params: {
   carSoundConfig: CarSoundConfig;
   ttsDurationSec: number;
   outroEnabled: boolean;
+  speedRampsEnabled?: boolean;
   aiSuggestions?: ReadonlyArray<{
     clipIndex: number;
     startSec: number;
@@ -1425,6 +1527,7 @@ export function buildAllClipsTimeline(params: {
     };
   }
 
+  const useSpeedRamps = params.speedRampsEnabled !== false;
   const aiByClip = new Map<number, NonNullable<typeof params.aiSuggestions>[number]>();
   for (const s of params.aiSuggestions || []) {
     if (!aiByClip.has(s.clipIndex)) {
@@ -1434,6 +1537,16 @@ export function buildAllClipsTimeline(params: {
 
   // Build ordered segments guaranteeing 100% of enabled clips are present!
   const rawSegments: Array<Omit<DirectorCutSegment, "idx" | "outStart" | "outEnd">> = [];
+
+  // Target rhythmic B-roll window length based on clip count (like a manual human car Reels editor)
+  const idealBrollSpanSec =
+    enabledClips.length >= 10
+      ? 2.4
+      : enabledClips.length >= 6
+        ? 3.2
+        : enabledClips.length >= 4
+          ? 3.8
+          : 4.8;
 
   for (const clip of enabledClips) {
     const ai = aiByClip.get(clip.clipIndex);
@@ -1452,6 +1565,8 @@ export function buildAllClipsTimeline(params: {
       userMinStart + 0.3,
       clip.duration,
     );
+    const userUntouchedTrim =
+      clip.trimStartSec <= 0.03 && Math.abs(userMaxEnd - clip.duration) <= 0.06;
 
     let startSec = userMinStart;
     let endSec = userMaxEnd;
@@ -1487,12 +1602,16 @@ export function buildAllClipsTimeline(params: {
       endSec = clamp(ai.endSec, startSec + 0.6, userMaxEnd);
       speed = clamp(ai.speed ?? 1.0, 0.85, 1.25);
     } else {
-      // Smart default B-roll trim: keep clip lively while preserving the core footage
+      // Manual-editor B-roll cut: trim initial/final phone button-press camera shake and keep the steadiest sweet spot!
       const span = userMaxEnd - userMinStart;
-      if (enabledClips.length >= 4 && span > 6.5) {
-        // Trim only gentle 0.25s camera shake at start if clip is very long, keeping up to 6.5s
-        startSec = Math.min(userMinStart + 0.2, Math.max(userMinStart, userMaxEnd - 6.5));
-        endSec = Math.min(userMaxEnd, startSec + 6.5);
+      if (userUntouchedTrim && span > idealBrollSpanSec + 0.75) {
+        const headShakeTrim = Math.min(0.32, (span - idealBrollSpanSec) * 0.25);
+        startSec = userMinStart + headShakeTrim;
+        endSec = Math.min(userMaxEnd - 0.15, startSec + idealBrollSpanSec);
+      } else if (userUntouchedTrim && span > 2.6) {
+        // Gentle micro-trim of 0.16s start / 0.12s end shake on medium raw phone clips
+        startSec = userMinStart + 0.16;
+        endSec = Math.max(startSec + 1.4, userMaxEnd - 0.12);
       }
       speed = 1.0;
     }
@@ -1515,6 +1634,8 @@ export function buildAllClipsTimeline(params: {
       startSec: round2(startSec),
       endSec: round2(endSec),
       speed: round2(speed),
+      zone: clip.zone || "exterior",
+      shotTag: clip.shotTag,
       framing: ai?.framing || clip.recommendedFraming,
       cropXRatio: clamp(ai?.cropXRatio ?? clip.subjectCenterX, 0.12, 0.88),
       shotLabelBg:
@@ -1528,7 +1649,14 @@ export function buildAllClipsTimeline(params: {
       audioRole: clipIsCarSound ? "car_sound" : clipIsSpeech ? "speech" : "broll",
       hasHumanSpeech: clipIsSpeech,
       keepOriginalAudio,
-      transitionIn: rawSegments.length === 0 ? "none" : clipIsSpeech ? "fade" : "dissolve",
+      transitionIn:
+        rawSegments.length === 0
+          ? "none"
+          : clipIsSpeech
+            ? "fade"
+            : useSpeedRamps
+              ? "whip_zoom"
+              : "dissolve",
     });
   }
 
@@ -1656,6 +1784,8 @@ export function buildAllClipsTimeline(params: {
           startSec: 0,
           endSec: Math.max(0.5, takeSpanSrc),
           speed,
+          zone: srcClip.zone || "exterior",
+          shotTag: srcClip.shotTag,
           framing: srcClip.recommendedFraming,
           cropXRatio: altCrop,
           shotLabelBg: `Клип ${srcClip.clipIndex + 1} • Детайл`,
@@ -1663,7 +1793,7 @@ export function buildAllClipsTimeline(params: {
           audioRole: "broll",
           hasHumanSpeech: false,
           keepOriginalAudio: false,
-          transitionIn: "dissolve",
+          transitionIn: useSpeedRamps ? "whip_zoom" : "dissolve",
           isContinuationCut: true,
         });
         passIdx++;
@@ -1672,14 +1802,33 @@ export function buildAllClipsTimeline(params: {
     }
   }
 
-  // Compute exact sequential timeline positions
+  // Assign velocity-matched Cinema Speed Ramp curves across B-roll segments & finalize output timestamps
   let cursor = 0;
+  const totalSegCount = rawSegments.length;
   const segments: DirectorCutSegment[] = rawSegments.map((seg, idx) => {
     const dur = Math.max(0.4, (seg.endSec - seg.startSec) / seg.speed);
     const outStart = round2(cursor);
     const outEnd = round2(cursor + dur);
     cursor = outEnd;
-    return { ...seg, idx, outStart, outEnd };
+
+    let speedRamp: SpeedRampStyle = "none";
+    if (
+      useSpeedRamps &&
+      !seg.hasHumanSpeech &&
+      seg.audioRole !== "car_sound" &&
+      dur >= 1.15 &&
+      seg.endSec - seg.startSec >= 0.9
+    ) {
+      if (idx === 0) {
+        speedRamp = totalSegCount === 1 ? "gentle_settle" : "hero_reveal";
+      } else if (idx === totalSegCount - 1) {
+        speedRamp = "gentle_settle";
+      } else {
+        speedRamp = "cinema_velocity";
+      }
+    }
+
+    return { ...seg, speedRamp, idx, outStart, outEnd };
   });
 
   const bodyDurationSec = round2(cursor);

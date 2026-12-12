@@ -299,7 +299,7 @@ async function callLiveCloudBorislavNeuralInBrowser(
       headers: { "Content-Type": "application/json" },
       signal: controller.signal,
       body: JSON.stringify({
-        data: [spokenText, voiceOption, -5, -2],
+        data: [spokenText, voiceOption, femaleVoice ? -2 : -5, femaleVoice ? 0 : -2],
       }),
     });
     if (!postRes.ok) return null;
@@ -892,6 +892,7 @@ export async function synthesizeSampleLockedBrowserTimeline(params: {
   segments: ScriptSegment[];
   engine: TtsEngineType;
   voiceName?: string;
+  femaleVoice?: boolean;
   prebundledTtsMap?: Record<string, PrebundledTtsEntry>;
   googleCloudKey?: string;
   geminiKey?: string;
@@ -1022,7 +1023,8 @@ export async function synthesizeSampleLockedBrowserTimeline(params: {
       const ttsRes = await synthesizeBrowserBulgarianAudio({
         text: seg.text,
         engine: params.engine,
-        prebundledTtsMap: params.prebundledTtsMap,
+        femaleVoice: params.femaleVoice,
+        prebundledTtsMap: params.femaleVoice ? undefined : params.prebundledTtsMap,
         googleCloudKey: params.googleCloudKey,
         geminiKey: params.geminiKey,
         geminiVoiceName: params.voiceName || params.geminiVoiceName,
@@ -1177,6 +1179,7 @@ export interface BrowserTtsAudioResult {
 export async function synthesizeBrowserBulgarianAudio(params: {
   text: string;
   engine: TtsEngineType;
+  femaleVoice?: boolean;
   prebundledTtsMap?: Record<string, PrebundledTtsEntry>;
   googleCloudKey?: string;
   geminiKey?: string;
@@ -1280,7 +1283,7 @@ export async function synthesizeBrowserBulgarianAudio(params: {
   }
 
   // 4a. Built-in Keyless Voice (`bg-BG-BorislavNeural`, 0ms pre-mastered + exact WordBoundary timestamps)
-  if (params.prebundledTtsMap?.[normKey]) {
+  if (!params.femaleVoice && params.prebundledTtsMap?.[normKey]) {
     const rawEntry = params.prebundledTtsMap[normKey];
     const dataUrl = typeof rawEntry === "string" ? rawEntry : rawEntry.audio;
     const words =
@@ -1297,7 +1300,11 @@ export async function synthesizeBrowserBulgarianAudio(params: {
   }
 
   // 4a-ii. If full script preview joins multiple prebundled segment clips, compose them locally in 0ms
-  if (params.prebundledTtsMap && Object.keys(params.prebundledTtsMap).length > 0) {
+  if (
+    !params.femaleVoice &&
+    params.prebundledTtsMap &&
+    Object.keys(params.prebundledTtsMap).length > 0
+  ) {
     const keysByLen = Object.keys(params.prebundledTtsMap)
       .filter((k) => k.length >= 12 && normKey.includes(k))
       .sort((a, b) => b.length - a.length);
@@ -1350,19 +1357,22 @@ export async function synthesizeBrowserBulgarianAudio(params: {
     }
   }
 
-  // 4b. Live Dynamic Cloud `bg-BG-BorislavNeural` + Shure SM7B EQ for edited text (Zero API Key)
-  const liveBorislav = await callLiveCloudBorislavNeuralInBrowser(spoken, false);
-  if (liveBorislav) {
+  // 4b. Live Dynamic Cloud `bg-BG-BorislavNeural` / `bg-BG-KalinaNeural` + Shure SM7B Broadcast EQ (Zero API Key)
+  const liveNeural = await callLiveCloudBorislavNeuralInBrowser(
+    spoken,
+    Boolean(params.femaleVoice),
+  );
+  if (liveNeural) {
     return {
-      arrayBuffer: liveBorislav.wavBuffer,
-      audioDataUrl: `data:audio/wav;base64,${arrayBufferToBase64(liveBorislav.wavBuffer)}`,
-      engineLabel: liveBorislav.label,
-      durationSec: liveBorislav.durationSec,
+      arrayBuffer: liveNeural.wavBuffer,
+      audioDataUrl: `data:audio/wav;base64,${arrayBufferToBase64(liveNeural.wavBuffer)}`,
+      engineLabel: liveNeural.label,
+      durationSec: liveNeural.durationSec,
     };
   }
 
-  // 5. Offline In-Browser WebAssembly Bulgarian Neural Backup (`bg_BG-dimitar-medium`)
-  const cacheKey = `piper_bg::${spoken}`;
+  // 5. Offline In-Browser WebAssembly Bulgarian Neural Backup (`bg_BG-dimitar-medium`) — also SM7B mastered!
+  const cacheKey = `piper_bg_sm7b::${spoken}`;
   const mem = memorySynthesisCache.get(cacheKey);
   if (mem) {
     return {
@@ -1375,21 +1385,21 @@ export async function synthesizeBrowserBulgarianAudio(params: {
 
   const session = await getBulgarianPiperSession();
   const wavBlob = await session.predict(spoken);
-  const wavAb = await wavBlob.arrayBuffer();
-  const label = "Български Невронен TTS (Офлайн резервен — Dimitar)";
-  const dur = readWavDurationFast(wavAb) || (await measureAudioArrayBufferDuration(wavAb));
+  const rawPiperAb = await wavBlob.arrayBuffer();
+  const masteredPiper = await masterAudioArrayBufferWithShureSm7b(rawPiperAb);
+  const label = "Български Невронен TTS (Офлайн резервен — Dimitar • SM7B)";
   memorySynthesisCache.set(cacheKey, {
-    arrayBuffer: wavAb,
+    arrayBuffer: masteredPiper.wavBuffer,
     mime: "audio/wav",
     label,
-    durationSec: dur,
+    durationSec: masteredPiper.durationSec,
   });
 
   return {
-    arrayBuffer: wavAb,
-    audioDataUrl: `data:audio/wav;base64,${arrayBufferToBase64(wavAb)}`,
+    arrayBuffer: masteredPiper.wavBuffer,
+    audioDataUrl: `data:audio/wav;base64,${arrayBufferToBase64(masteredPiper.wavBuffer)}`,
     engineLabel: label,
-    durationSec: dur,
+    durationSec: masteredPiper.durationSec,
   };
 }
 
@@ -1406,3 +1416,181 @@ async function measureAudioArrayBufferDuration(ab: ArrayBuffer): Promise<number>
     await ctx.close().catch(() => {});
   }
 }
+
+/**
+ * Splits a single Clip Director voiceover paragraph into clean sentence-level `ScriptSegment`s
+ * without breaking Bulgarian automotive abbreviations (`г.`, `к.с.`, `см.`, `мес.`, `тел.`, `лв.`, `4.0`).
+ * Sentence-by-sentence synthesis guarantees natural studio breath pacing AND prevents cumulative subtitle drift!
+ */
+export function splitVoiceoverTextIntoStudioSegments(rawText: string): ScriptSegment[] {
+  const clean = String(rawText || "").replace(/\s+/g, " ").trim();
+  if (!clean) return [];
+
+  // Protect Bulgarian Cyrillic abbreviations using Unicode lookbehinds (/gu without /i so \p{Lu} stays strictly uppercase!)
+  const DOT_GUARD = "\uE000";
+  const guarded = clean
+    .replace(/(\d)\.(\d)/g, `$1${DOT_GUARD}$2`)
+    // Prefix abbreviations (followed by capitalized street/city names like "гр. Варна", "бул. Цар Освободител")
+    .replace(/(?<![\p{L}\p{N}])(гр|Гр|ГР|бул|Бул|БУЛ|ул|Ул|УЛ|кв|Кв|сгр|Сгр|тел|Тел|ТЕЛ|обл|Обл)\./gu, `$1${DOT_GUARD}`)
+    .replace(/(?<![\p{L}\p{N}])([Жж])\.(\s*)([Кк])\./gu, `$1${DOT_GUARD}$2$3${DOT_GUARD}`)
+    // Multi-dot unit abbreviations: always guard internal dot, guard trailing dot unless followed by new sentence uppercase
+    .replace(/(?<![\p{L}\p{N}])([Кк])\.(\s*)([Сс])\.(?!\s+\p{Lu})/gu, `$1${DOT_GUARD}$2$3${DOT_GUARD}`)
+    .replace(/(?<![\p{L}\p{N}])([Кк])\.(\s*)([Сс])\./gu, `$1${DOT_GUARD}$2$3.`)
+    .replace(/(?<![\p{L}\p{N}])(куб|Куб)\.(\s*)(см|См)\.(?!\s+\p{Lu})/gu, `$1${DOT_GUARD}$2$3${DOT_GUARD}`)
+    .replace(/(?<![\p{L}\p{N}])(куб|Куб)\.(\s*)(см|См)\./gu, `$1${DOT_GUARD}$2$3.`)
+    // Single-dot unit abbreviations ("2023 г.", "4.0 л.", "850 лв."): guard unless followed by new sentence uppercase
+    .replace(/(?<![\p{L}\p{N}])(г|Г|л|Л|мес|Мес|лв|Лв|ЛВ|ч|бр|Бр|км|Км|см|См|мм|хил|млн)\.(?!\s+\p{Lu})/gu, `$1${DOT_GUARD}`);
+
+  const rawSentences = guarded
+    .split(/(?<=[.!?…])\s+/)
+    .map((s) => s.replaceAll(DOT_GUARD, ".").trim())
+    .filter((s) => s.length > 0);
+
+  const sentences = rawSentences.length > 0 ? rawSentences : [clean];
+  return sentences.map((sentence, idx) => ({
+    id: `cd_seg_${idx}`,
+    order: idx,
+    label: `Фраза ${idx + 1}`,
+    zone: /интериор|салон|волан|седалк|табло|екран|навигац|панорам/iu.test(sentence)
+      ? "interior"
+      : "exterior",
+    text: sentence,
+    assignedPhotoIds: [],
+  }));
+}
+
+/**
+ * Unified Photo-Studio-Grade Narration & Sample-Locked Subtitle Synthesizer for Clip Director:
+ * - Delivers the EXACT same rich Shure SM7B broadcast-mastered voice quality as Photo Studio (`във снимките`)
+ *   (`bg-BG-BorislavNeural` at -5% authoritative rate / -2Hz baritone + 65Hz HPF + 125Hz chest warmth + 3.2kHz presence + compressor,
+ *   or ElevenLabs Adam / Gemini Studio Charon / Aoede with automatic fallback).
+ * - Returns sample-locked DSP Acoustic Viterbi `wordTimings` & `timedSegments` so subtitles highlight
+ *   every word on the exact syllable spoken!
+ */
+export async function synthesizeClipDirectorStudioNarration(params: {
+  text: string;
+  voiceChoice: "borislav" | "kalina" | "gemini_male" | "gemini_female" | "elevenlabs_adam" | "none";
+  prebundledTtsMap?: Record<string, PrebundledTtsEntry>;
+  geminiKey?: string;
+  elevenLabsKey?: string;
+  elevenLabsVoiceId?: string;
+}): Promise<{
+  audioBuffer: AudioBuffer | null;
+  durationSec: number;
+  label: string;
+  wordTimings: WordTiming[];
+  timedSegments: ScriptSegment[];
+}> {
+  const segments = splitVoiceoverTextIntoStudioSegments(params.text);
+  if (segments.length === 0 || params.voiceChoice === "none") {
+    return {
+      audioBuffer: null,
+      durationSec: 0,
+      label: "Без AI диктор (оригинален глас)",
+      wordTimings: [],
+      timedSegments: [],
+    };
+  }
+
+  const Ctx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!Ctx) {
+    return {
+      audioBuffer: null,
+      durationSec: 0,
+      label: "Оригинален звук",
+      wordTimings: [],
+      timedSegments: [],
+    };
+  }
+
+  const audioCtx = new Ctx();
+  const cleanGemKey = (params.geminiKey || "").trim();
+  const cleanElKey = (params.elevenLabsKey || "").trim();
+  const hasGemKey = cleanGemKey.length >= 12 && !cleanGemKey.includes("••••");
+  const hasElKey = cleanElKey.length >= 12 && !cleanElKey.includes("••••");
+  const isFemale = params.voiceChoice === "kalina" || params.voiceChoice === "gemini_female";
+
+  interface CandidatePlan {
+    engine: TtsEngineType;
+    voiceName?: string;
+    femaleVoice?: boolean;
+  }
+
+  const plans: CandidatePlan[] = [];
+  if (params.voiceChoice === "elevenlabs_adam" && hasElKey) {
+    plans.push({
+      engine: "elevenlabs",
+      voiceName: params.elevenLabsVoiceId || DEFAULT_ELEVENLABS_VOICE_ID,
+    });
+  } else if (
+    (params.voiceChoice === "gemini_male" || params.voiceChoice === "gemini_female") &&
+    hasGemKey
+  ) {
+    plans.push({
+      engine: "gemini_studio",
+      voiceName: isFemale ? "Aoede" : "Charon",
+      femaleVoice: isFemale,
+    });
+  }
+
+  // Always include Photo Studio's signature Shure-SM7B-mastered BorislavNeural / KalinaNeural
+  plans.push({
+    engine: "google_free",
+    femaleVoice: isFemale,
+  });
+
+  // If Borislav cloud happens to be unreachable and user has Gemini or ElevenLabs key, fall back to them too
+  if (hasGemKey && !plans.some((p) => p.engine === "gemini_studio")) {
+    plans.push({
+      engine: "gemini_studio",
+      voiceName: isFemale ? "Aoede" : "Charon",
+      femaleVoice: isFemale,
+    });
+  }
+  if (hasElKey && !plans.some((p) => p.engine === "elevenlabs")) {
+    plans.push({
+      engine: "elevenlabs",
+      voiceName: params.elevenLabsVoiceId || DEFAULT_ELEVENLABS_VOICE_ID,
+    });
+  }
+
+  try {
+    for (const plan of plans) {
+      try {
+        const res = await synthesizeSampleLockedBrowserTimeline({
+          segments,
+          engine: plan.engine,
+          voiceName: plan.voiceName,
+          femaleVoice: plan.femaleVoice,
+          prebundledTtsMap: plan.femaleVoice ? undefined : params.prebundledTtsMap,
+          geminiKey: cleanGemKey,
+          geminiVoiceName: plan.voiceName,
+          elevenLabsKey: cleanElKey,
+          elevenLabsVoiceId: params.elevenLabsVoiceId,
+          audioCtx,
+        });
+        return {
+          audioBuffer: res.masterBuffer,
+          durationSec: res.masterBuffer.duration,
+          label: res.engineLabel,
+          wordTimings: res.wordTimings,
+          timedSegments: res.timedSegments,
+        };
+      } catch {
+        continue;
+      }
+    }
+    return {
+      audioBuffer: null,
+      durationSec: 0,
+      label: "Оригинален звук",
+      wordTimings: [],
+      timedSegments: [],
+    };
+  } finally {
+    await audioCtx.close().catch(() => {});
+  }
+}
+

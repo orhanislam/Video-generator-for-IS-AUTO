@@ -139,7 +139,7 @@ export function createCleanDecoderVideoElement(): HTMLVideoElement {
   video.preload = "auto";
   video.setAttribute("playsinline", "true");
   video.setAttribute("webkit-playsinline", "true");
-  video.style.cssText = "width:2px;height:2px;object-fit:contain;";
+  video.style.cssText = "width:360px;height:640px;object-fit:contain;";
   // Do NOT set video.crossOrigin on local blob: URLs — triggers iOS WebKit hardware video surface bugs!
   const host = ensureOffscreenVideoHost();
   if (host) host.appendChild(video);
@@ -549,8 +549,8 @@ export async function analyzeUploadedClip(
   sctx.fillStyle = "#0b0d12";
   sctx.fillRect(0, 0, sheet.width, sheet.height);
 
-  // Hero frame for real-time WebGL Before/After Color Grading preview (480p on mobile saves >55% canvas RAM)
-  const heroMax = isMobile ? 480 : 720;
+  // Hero frame for real-time WebGL Before/After Color Grading preview & crisp HD safety fallback
+  const heroMax = isMobile ? 960 : 1080;
   const hScale = Math.min(1, heroMax / Math.max(w, h));
   const heroCanvas = document.createElement("canvas");
   heroCanvas.width = Math.max(180, Math.round(w * hScale));
@@ -676,8 +676,8 @@ export async function analyzeUploadedClip(
   const th = heroCanvas.height * tScale;
   tctx.drawImage(heroCanvas, (240 - tw) / 2, (150 - th) / 2, tw, th);
 
-  const recommendedFraming: "smart_crop" | "blur_bg" =
-    orientation === "horizontal" && subjectWidthRatio > 0.56 ? "blur_bg" : "smart_crop";
+  // Always default to full-screen 9:16 cinema vertical framing (smooth gimbal pan on horizontal clips, ZERO blurry letterbox bars!)
+  const recommendedFraming: "smart_crop" | "blur_bg" = "smart_crop";
 
   const detectedFeat =
     visionSummary.zone === "interior" ? mapInteriorTagToFeatureBg(visionSummary.shotTag) : null;

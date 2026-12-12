@@ -28,6 +28,7 @@ export interface PersistedClipItem extends ClipOpticalSummary {
 }
 
 export interface PersistedClipStudioSession {
+  schemaVersion?: number;
   savedAt: number;
   selectedCarId: string | null;
   customTitle: string;
@@ -61,7 +62,7 @@ function openSessionDb(): Promise<IDBDatabase | null> {
 function canvasToCompactJpeg(canvas: HTMLCanvasElement, fallbackUrl: string): string {
   try {
     if (canvas && canvas.width > 0 && canvas.height > 0) {
-      return canvas.toDataURL("image/jpeg", 0.72);
+      return canvas.toDataURL("image/jpeg", 0.86);
     }
   } catch {}
   return fallbackUrl;
@@ -139,6 +140,7 @@ export async function saveClipStudioSessionToIdb(params: {
     });
 
     const record: PersistedClipStudioSession = {
+      schemaVersion: 2,
       savedAt: Date.now(),
       selectedCarId: params.selectedCarId,
       customTitle: params.customTitle,
@@ -192,13 +194,14 @@ export async function restoreClipStudioSessionFromIdb(): Promise<{
     }
 
     const hydratedClips: LoadedDirectorClip[] = [];
+    const isLegacyV1 = (raw.schemaVersion ?? 1) < 2;
     for (let i = 0; i < (raw.clips || []).length; i++) {
       const item = raw.clips[i];
       if (!item?.file) continue;
       const heroCanvas = await loadCanvasFromDataUrl(
         item.heroDataUrl || item.thumbDataUrl,
-        item.orientation === "horizontal" ? 480 : 270,
-        item.orientation === "horizontal" ? 270 : 480,
+        item.orientation === "horizontal" ? 960 : 540,
+        item.orientation === "horizontal" ? 540 : 960,
       );
       const dummyVideo = document.createElement("video");
       dummyVideo.muted = true;
@@ -211,6 +214,7 @@ export async function restoreClipStudioSessionFromIdb(): Promise<{
       const { heroDataUrl: _hd, ...rest } = item;
       hydratedClips.push({
         ...rest,
+        recommendedFraming: isLegacyV1 ? "smart_crop" : rest.recommendedFraming || "smart_crop",
         clipIndex: i,
         objectUrl: "",
         videoEl: dummyVideo,

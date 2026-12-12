@@ -96,6 +96,7 @@ import {
   updatePendingRenderCheckpointProgress,
   type PendingClipRenderCheckpoint,
 } from "../rendered-videos-store";
+import { loadStaticCarBundle } from "../serverless-engine";
 import { downloadMediaSafely } from "../video-download";
 
 export interface LiveClipRenderProgress {
@@ -320,11 +321,12 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   const [auditionState, setAuditionState] = useState<"idle" | "raw" | "fx" | "processing">("idle");
   const waveformCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  // Branding & Output toggles
+  // Branding, Speed Ramps & Output toggles
   const [brandingEnabled, setBrandingEnabled] = useState(true);
   const [zoneIndicatorEnabled, setZoneIndicatorEnabled] = useState(true);
   const [subtitlesEnabled, setSubtitlesEnabled] = useState(true);
   const [outroEnabled, setOutroEnabled] = useState(true);
+  const [speedRampsEnabled, setSpeedRampsEnabled] = useState(true);
 
   // Render progress, auto-resume & output state
   const [rendering, setRendering] = useState(false);
@@ -421,6 +423,9 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
           setZoneIndicatorEnabled(pendingCp.zoneIndicatorEnabled);
           setSubtitlesEnabled(pendingCp.subtitlesEnabled);
           setOutroEnabled(pendingCp.outroEnabled);
+          if (typeof pendingCp.speedRampsEnabled === "boolean") {
+            setSpeedRampsEnabled(pendingCp.speedRampsEnabled);
+          }
         } else {
           if (saved.colorGrade) setColorGrade(saved.colorGrade);
           if (saved.voiceConfig) setVoiceConfig(saved.voiceConfig);
@@ -594,8 +599,9 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         carSoundConfig,
         ttsDurationSec: estTtsDur,
         outroEnabled,
+        speedRampsEnabled,
       }),
-    [clips, voiceConfig, carSoundConfig, estTtsDur, outroEnabled],
+    [clips, voiceConfig, carSoundConfig, estTtsDur, outroEnabled, speedRampsEnabled],
   );
 
   // Instant listing search results over ALL 155+ IS AUTO Varna cars
@@ -1099,6 +1105,8 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     const effZoneInd = cp ? cp.zoneIndicatorEnabled : zoneIndicatorEnabled;
     const effSubtitles = cp ? cp.subtitlesEnabled : subtitlesEnabled;
     const effOutro = cp ? cp.outroEnabled : outroEnabled;
+    const effSpeedRamps =
+      typeof cp?.speedRampsEnabled === "boolean" ? cp.speedRampsEnabled : speedRampsEnabled;
 
     const effWords = effVoiceover.trim().split(/\s+/).filter(Boolean).length;
     const effEstTtsDur =
@@ -1113,6 +1121,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
       carSoundConfig: effCarSoundCfg,
       ttsDurationSec: effEstTtsDur,
       outroEnabled: effOutro,
+      speedRampsEnabled: effSpeedRamps,
     });
 
     stopAudioAudition();
@@ -1123,7 +1132,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     const autoResumed = Boolean(override?.isAutoResume);
     const initStage = autoResumed
       ? "Автоматично довършвам прекъснатото рендиране след повторно отваряне на браузъра..."
-      : "Подготвям всички клипове, екстериор/интериор, аудио тракове и WebGL Color Grading...";
+      : "Подготвям 1080×1920 Cinema Pro кадрите, SM7B гласа, Speed Ramps и WebGL Color Grading...";
 
     setIsAutoResumedRender(autoResumed);
     setRendering(true);
@@ -1172,12 +1181,16 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
           zoneIndicatorEnabled: effZoneInd,
           subtitlesEnabled: effSubtitles,
           outroEnabled: effOutro,
+          speedRampsEnabled: effSpeedRamps,
         }),
       ]);
     }
 
     let lastCpUpdateAt = 0;
     try {
+      const staticBundle = targetCar
+        ? await loadStaticCarBundle(targetCar.id).catch(() => null)
+        : null;
       const res = await renderUnifiedClipVideo({
         clips: activeClips,
         timeline: effTimeline,
@@ -1193,9 +1206,14 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         zoneIndicatorEnabled: effZoneInd,
         subtitlesEnabled: effSubtitles,
         outroEnabled: effOutro,
+        speedRampsEnabled: effSpeedRamps,
+        halalSfxEnabled: settings.branding.halalSfxEnabled,
         dealerPhone: settings.branding.phone,
         dealerAddress: settings.branding.cityAndAddress,
         geminiApiKey: settings.geminiApiKey,
+        elevenLabsApiKey: settings.elevenLabsApiKey,
+        elevenLabsVoiceId: settings.elevenLabsVoiceId,
+        prebundledTtsMap: staticBundle?.tts,
         abortSignal: abortCtrl.signal,
         onBeforeVideoEncode: () => {
           sharedGraderRef.current?.dispose();
@@ -2269,10 +2287,11 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                           }))
                         }
                       >
-                        <option value="borislav">Борислав Neural (Безплатен БГ мъжки)</option>
-                        <option value="kalina">Калина Neural (Безплатен БГ женски)</option>
-                        <option value="gemini_male">Gemini Студио (Charon — с ключ)</option>
-                        <option value="gemini_female">Gemini Студио (Aoede — с ключ)</option>
+                        <option value="borislav">Борислав Neural (SM7B Studio Master • БГ мъжки)</option>
+                        <option value="kalina">Калина Neural (SM7B Studio Master • БГ женски)</option>
+                        <option value="gemini_male">Gemini Студио (Charon • с ключ)</option>
+                        <option value="gemini_female">Gemini Студио (Aoede • с ключ)</option>
+                        <option value="elevenlabs_adam">ElevenLabs Студио (Adam • с ключ)</option>
                         <option value="none">Без AI диктор</option>
                       </select>
                     </label>
@@ -2818,13 +2837,21 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
               )}
 
               <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                <label className="toggle-pill" style={{ borderColor: "rgba(230, 46, 61, 0.45)" }}>
+                  <input
+                    type="checkbox"
+                    checked={speedRampsEnabled}
+                    onChange={(e) => setSpeedRampsEnabled(e.target.checked)}
+                  />
+                  <span>⚡ Cinema Speed Ramps & Whip преходи (Ръчен Pro монтаж)</span>
+                </label>
                 <label className="toggle-pill">
                   <input
                     type="checkbox"
                     checked={brandingEnabled}
                     onChange={(e) => setBrandingEnabled(e.target.checked)}
                   />
-                  <span>IS AUTO Варна брандинг + Цена & Лизинг</span>
+                  <span>TikTok Safe-Zone Брандинг + Цена & Лизинг</span>
                 </label>
                 <label className="toggle-pill">
                   <input
@@ -2832,7 +2859,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                     checked={zoneIndicatorEnabled}
                     onChange={(e) => setZoneIndicatorEnabled(e.target.checked)}
                   />
-                  <span>Индикатор ЕКСТЕРИОР / ИНТЕРИОР горе вдясно</span>
+                  <span>Индикатор ЕКСТЕРИОР / ИНТЕРИОР (под Search бара)</span>
                 </label>
                 <label className="toggle-pill">
                   <input
@@ -2840,7 +2867,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                     checked={subtitlesEnabled}
                     onChange={(e) => setSubtitlesEnabled(e.target.checked)}
                   />
-                  <span>Караоке БГ субтитри (при AI диктор)</span>
+                  <span>Синхронизирани Kinetic БГ субтитри (Acoustic Sync)</span>
                 </label>
                 <label className="toggle-pill">
                   <input

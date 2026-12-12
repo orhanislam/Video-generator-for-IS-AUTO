@@ -77,16 +77,24 @@ const FRAGMENT_SHADER_SRC = `
 
     vec3 col = orig;
 
-    // 1. Clarity / Micro-Contrast Unsharp Mask (5-tap luminance sharpening before tone curve)
+    // 1. 9-Tap Isotropic Optical Unsharp Mask Clarity (razor-sharp headlights, RS honeycomb grille, rims & stitching)
     if (u_clarity > 0.01) {
-      vec3 cL = texture2D(u_tex, v_uv - vec2(u_texelSize.x, 0.0)).rgb;
-      vec3 cR = texture2D(u_tex, v_uv + vec2(u_texelSize.x, 0.0)).rgb;
-      vec3 cU = texture2D(u_tex, v_uv - vec2(0.0, u_texelSize.y)).rgb;
-      vec3 cD = texture2D(u_tex, v_uv + vec2(0.0, u_texelSize.y)).rgb;
-      vec3 blur = (cL + cR + cU + cD) * 0.25;
-      float detail = getLuma(col) - getLuma(blur);
-      // Halo-safe clamped sharpening
-      float sharpDelta = clamp(detail * (u_clarity * 1.45), -0.14, 0.14);
+      vec2 tx = vec2(u_texelSize.x, 0.0);
+      vec2 ty = vec2(0.0, u_texelSize.y);
+      vec3 cL = texture2D(u_tex, v_uv - tx).rgb;
+      vec3 cR = texture2D(u_tex, v_uv + tx).rgb;
+      vec3 cU = texture2D(u_tex, v_uv - ty).rgb;
+      vec3 cD = texture2D(u_tex, v_uv + ty).rgb;
+      vec3 cUL = texture2D(u_tex, v_uv - tx - ty).rgb;
+      vec3 cUR = texture2D(u_tex, v_uv + tx - ty).rgb;
+      vec3 cDL = texture2D(u_tex, v_uv - tx + ty).rgb;
+      vec3 cDR = texture2D(u_tex, v_uv + tx + ty).rgb;
+      vec3 blur = (cL + cR + cU + cD) * 0.16 + (cUL + cUR + cDL + cDR) * 0.09;
+      float curL = getLuma(col);
+      float detail = curL - getLuma(blur);
+      // Protect ultra-bright LED/chrome specular edges from white haloing while boosting midtone automotive micro-detail
+      float haloGuard = 1.0 - smoothstep(0.86, 0.985, curL) * 0.65;
+      float sharpDelta = clamp(detail * (u_clarity * 1.72) * haloGuard, -0.16, 0.16);
       col = clamp(col + vec3(sharpDelta), 0.0, 1.0);
     }
 

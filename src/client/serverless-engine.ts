@@ -257,14 +257,14 @@ function hydratePublishedFlag(
   }));
 }
 
-interface StaticCarBundle {
+export interface StaticCarBundle {
   photos: Record<string, string>;
   tts: Record<string, PrebundledTtsEntry>;
 }
 
 const staticCarBundleCache = new Map<string, StaticCarBundle>();
 
-async function loadStaticCarBundle(carId: string): Promise<StaticCarBundle> {
+export async function loadStaticCarBundle(carId: string): Promise<StaticCarBundle> {
   const cached = staticCarBundleCache.get(carId);
   if (cached) return cached;
   try {

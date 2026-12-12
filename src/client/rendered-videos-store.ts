@@ -81,6 +81,7 @@ export interface PendingClipRenderCheckpoint {
   zoneIndicatorEnabled: boolean;
   subtitlesEnabled: boolean;
   outroEnabled: boolean;
+  speedRampsEnabled?: boolean;
 }
 
 export interface PendingPhotoRenderCheckpoint {
