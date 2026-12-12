@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Bot, Car, Clapperboard, Clock, FolderKanban, Radar, Tag } from "lucide-react";
+import { Bot, Car, Clapperboard, Clock, Film, FolderKanban, Radar, Tag } from "lucide-react";
 import type {
   AutopilotConfig,
   CatalogWatcherConfig,
@@ -16,11 +16,12 @@ import {
 import { studioApi, type ClientCarListing } from "./api";
 import { ArchiveAndSettingsView } from "./components/ArchiveAndSettingsView";
 import { AutopilotView } from "./components/AutopilotView";
+import { ClipDirectorView } from "./components/ClipDirectorView";
 import { InventoryView } from "./components/InventoryView";
 import { PriceChangesView } from "./components/PriceChangesView";
 import { StudioEditorView } from "./components/StudioEditorView";
 
-type StudioTab = "inventory" | "prices" | "studio" | "autopilot" | "archive";
+type StudioTab = "inventory" | "clips" | "prices" | "studio" | "autopilot" | "archive";
 
 const LS_PRINTED_PRICES = "isauto_price_printed_v1";
 
@@ -228,6 +229,12 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleSelectCarForClips = (car: ClientCarListing) => {
+    setSelectedCarId(car.id);
+    setActiveTab("clips");
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
+
   const handleSelectCarForStudio = (car: ClientCarListing) => {
     setSelectedCarId(car.id);
     setActiveTab("studio");
@@ -343,6 +350,18 @@ export const App: React.FC = () => {
           </button>
 
           <button
+            id="nav-clips"
+            type="button"
+            className={`nav-tab ${activeTab === "clips" ? "active" : ""}`}
+            onClick={() => setActiveTab("clips")}
+            title="Рендер с реални видео клипове — Всички клипове, човешки глас, звук на колата и Pro Color Grading"
+          >
+            <Film size={16} />
+            Клип Рендер
+            <span className="nav-badge nav-badge-crimson">PRO</span>
+          </button>
+
+          <button
             id="nav-prices"
             type="button"
             className={`nav-tab ${activeTab === "prices" ? "active" : ""}`}
@@ -363,7 +382,7 @@ export const App: React.FC = () => {
             onClick={() => setActiveTab("studio")}
           >
             <Clapperboard size={16} />
-            Видео Студио
+            Фото Студио
           </button>
 
           <button
@@ -428,23 +447,37 @@ export const App: React.FC = () => {
           <div className="panel" style={{ padding: 48, textAlign: "center", color: "var(--text-secondary)" }}>
             Зареждане на IS AUTO Варна Видео Студио...
           </div>
-        ) : activeTab === "inventory" ? (
-          <InventoryView
-            inventory={inventory}
-            diagnostics={diagnostics}
-            watcher={watcher}
-            runtimeMode={runtimeMode}
-            scanState={scanState}
-            printedMap={printedMap}
-            onOpenPricesTab={() => setActiveTab("prices")}
-            onRunWatcherScan={handleRunWatcherScan}
-            onSaveWatcherConfig={handleSaveWatcherConfig}
-            onSelectCarForStudio={handleSelectCarForStudio}
-            onQuickRenderCar={handleQuickRenderCar}
-            onImportListing={handleImportListing}
-            onToggleOutdoorManual={handleToggleOutdoorManual}
-          />
-        ) : activeTab === "prices" ? (
+        ) : (
+          <>
+            {/* Keep ClipDirectorView mounted when switching to Обявите so uploaded clips & car sound are never lost */}
+            <div style={{ display: activeTab === "clips" ? "block" : "none" }}>
+              <ClipDirectorView
+                selectedCar={selectedCar}
+                inventory={inventory}
+                settings={settings}
+                onSelectCar={(c) => setSelectedCarId(c ? c.id : null)}
+                onBackToInventory={() => setActiveTab("inventory")}
+              />
+            </div>
+
+            {activeTab === "inventory" ? (
+              <InventoryView
+                inventory={inventory}
+                diagnostics={diagnostics}
+                watcher={watcher}
+                runtimeMode={runtimeMode}
+                scanState={scanState}
+                printedMap={printedMap}
+                onOpenPricesTab={() => setActiveTab("prices")}
+                onRunWatcherScan={handleRunWatcherScan}
+                onSaveWatcherConfig={handleSaveWatcherConfig}
+                onSelectCarForClips={handleSelectCarForClips}
+                onSelectCarForStudio={handleSelectCarForStudio}
+                onQuickRenderCar={handleQuickRenderCar}
+                onImportListing={handleImportListing}
+                onToggleOutdoorManual={handleToggleOutdoorManual}
+              />
+            ) : activeTab === "clips" ? null : activeTab === "prices" ? (
           <PriceChangesView
             inventory={inventory}
             runtimeMode={runtimeMode}
@@ -496,16 +529,18 @@ export const App: React.FC = () => {
               setInventory(res.inventory);
             }}
           />
-        ) : (
-          <ArchiveAndSettingsView
-            jobs={jobs}
-            settings={settings}
-            onSaveSettings={async (patch) => {
-              const res = await studioApi.saveSettings(patch);
-              setSettings(res.settings);
-            }}
-            onPublishJob={handlePublishJob}
-          />
+            ) : (
+              <ArchiveAndSettingsView
+                jobs={jobs}
+                settings={settings}
+                onSaveSettings={async (patch) => {
+                  const res = await studioApi.saveSettings(patch);
+                  setSettings(res.settings);
+                }}
+                onPublishJob={handlePublishJob}
+              />
+            )}
+          </>
         )}
       </main>
     </div>

@@ -1,0 +1,762 @@
+/**
+ * IS AUTO Varna — Studio Audio DSP Engine (Human Voice Mastering + Automotive Exhaust/Engine FX + Multi-Track Mixer)
+ *
+ * 100% browser-native WebAudio OfflineAudioContext DSP:
+ * - Decodes original audio directly from uploaded MP4 / MOV / WebM / MP3 / WAV / M4A files
+ * - Human Voice Mastering: 90Hz de-wind HPF, adaptive smooth noise-floor expander, de-mud 260Hz cut,
+ *   vocal clarity +3.5dB @ 2.8kHz, compressor, loudness normalization & micro de-click ramps
+ * - Automotive Engine / Exhaust FX Studio: 24dB/oct sub-rumble wind cut, de-wind noise gate,
+ *   deep exhaust body EQ, boxy mud cut, crackle/bark presence, warm analog tanh harmonic saturation,
+ *   subtle studio room impulse, punch compressor & brickwall -1dBFS limiter
+ * - Multi-Track Master Timeline Mixer with automatic smooth ducking so human voice & car engine sound
+ *   are ALWAYS heard crystal clear without clashing with AI narrator TTS!
+ */
+
+import type {
+  CarSoundConfig,
+  CarSoundPresetId,
+  UnifiedRenderTimeline,
+  VoiceMixConfig,
+} from "../shared/clip-director-engine";
+
+export const MASTER_SAMPLE_RATE = 48000;
+
+export interface DecodedMediaAudio {
+  buffer: AudioBuffer;
+  monoSamples: Float32Array;
+  sampleRate: number;
+  durationSec: number;
+}
+
+/**
+ * Decodes the audio track from any uploaded video (.mp4, .mov, .webm) or audio (.mp3, .wav, .m4a, .ogg) file.
+ * Returns null gracefully if the clip has no audio track or unsupported audio codec.
+ */
+export async function decodeMediaAudioFromFile(file: File): Promise<DecodedMediaAudio | null> {
+  const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+  if (!Ctx) return null;
+
+  let arrayBuf: ArrayBuffer;
+  try {
+    arrayBuf = await file.arrayBuffer();
+  } catch {
+    return null;
+  }
+
+  const audioCtx = new Ctx({ sampleRate: MASTER_SAMPLE_RATE });
+  try {
+    // Pass a copy so Safari/Chrome never detaches caller buffers
+    const decoded = await audioCtx.decodeAudioData(arrayBuf.slice(0));
+    const len = decoded.length;
+    const mono = new Float32Array(len);
+    const chCount = decoded.numberOfChannels;
+    for (let ch = 0; ch < chCount; ch++) {
+      const data = decoded.getChannelData(ch);
+      const scale = 1 / chCount;
+      for (let i = 0; i < len; i++) {
+        mono[i] += data[i] * scale;
+      }
+    }
+    return {
+      buffer: decoded,
+      monoSamples: mono,
+      sampleRate: decoded.sampleRate,
+      durationSec: decoded.duration,
+    };
+  } catch {
+    return null;
+  } finally {
+    audioCtx.close().catch(() => {});
+  }
+}
+
+/**
+ * Extracts a clean mono/stereo slice [startSec, endSec] from an AudioBuffer resampled to 48kHz.
+ */
+async function sliceAudioBuffer(
+  src: AudioBuffer,
+  startSec: number,
+  endSec: number,
+  targetRate = MASTER_SAMPLE_RATE,
+): Promise<AudioBuffer> {
+  const safeStart = Math.max(0, Math.min(startSec, Math.max(0, src.duration - 0.05)));
+  const safeEnd = Math.max(safeStart + 0.05, Math.min(endSec, src.duration));
+  const dur = safeEnd - safeStart;
+  const totalSamples = Math.max(128, Math.ceil(dur * targetRate));
+  const channels = Math.min(2, Math.max(1, src.numberOfChannels));
+
+  const off = new OfflineAudioContext(channels, totalSamples, targetRate);
+  const node = off.createBufferSource();
+  node.buffer = src;
+  node.connect(off.destination);
+  node.start(0, safeStart, dur);
+  return off.startRendering();
+}
+
+/**
+ * Smooth downward noise-floor expander (in-place) to attenuate steady outdoor wind/street hum
+ * between spoken words or engine revs without choppy hard gating artifacts.
+ */
+function applySmoothNoiseExpander(
+  buffer: AudioBuffer,
+  amount: number, // 0..1
+  floorPercentile = 0.22,
+  ratio = 2.8,
+): void {
+  if (amount <= 0.02 || buffer.length < 512) return;
+  const sr = buffer.sampleRate;
+  const win = Math.max(128, Math.round(sr * 0.025)); // 25ms RMS frame
+  const numFrames = Math.ceil(buffer.length / win);
+  const ch0 = buffer.getChannelData(0);
+  const ch1 = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : null;
+
+  const rmsArr = new Float32Array(numFrames);
+  for (let f = 0; f < numFrames; f++) {
+    const base = f * win;
+    const end = Math.min(buffer.length, base + win);
+    let sum = 0;
+    for (let i = base; i < end; i++) {
+      const v = ch1 ? 0.5 * (ch0[i] + ch1[i]) : ch0[i];
+      sum += v * v;
+    }
+    rmsArr[f] = Math.sqrt(sum / Math.max(1, end - base));
+  }
+
+  const sorted = Array.from(rmsArr).sort((a, b) => a - b);
+  const noiseEst = Math.max(0.0018, sorted[Math.floor(sorted.length * floorPercentile)] || 0.002);
+  const threshold = noiseEst * (1.75 + amount * 0.9);
+  const maxAttenGain = Math.pow(10, (-14 * amount) / 20); // up to -14 dB reduction in silence
+
+  // Smooth per-frame gain envelope (fast 15ms attack, silky 140ms release)
+  const attackCoeff = Math.exp(-0.025 / 0.015);
+  const releaseCoeff = Math.exp(-0.025 / 0.14);
+  const envGain = new Float32Array(numFrames);
+  let curGain = 1.0;
+
+  for (let f = 0; f < numFrames; f++) {
+    const r = rmsArr[f];
+    let target = 1.0;
+    if (r < threshold) {
+      const below = Math.max(1e-6, r / threshold);
+      target = Math.max(maxAttenGain, Math.pow(below, (ratio - 1) * amount));
+    }
+    if (target > curGain) {
+      curGain = attackCoeff * curGain + (1 - attackCoeff) * target;
+    } else {
+      curGain = releaseCoeff * curGain + (1 - releaseCoeff) * target;
+    }
+    envGain[f] = curGain;
+  }
+
+  // Linearly interpolate gain per sample (zero zipper noise!)
+  for (let f = 0; f < numFrames; f++) {
+    const base = f * win;
+    const end = Math.min(buffer.length, base + win);
+    const g0 = envGain[f];
+    const g1 = f + 1 < numFrames ? envGain[f + 1] : g0;
+    const span = Math.max(1, end - base);
+    for (let i = 0; i < span; i++) {
+      const g = g0 + ((g1 - g0) * i) / span;
+      ch0[base + i] *= g;
+      if (ch1) ch1[base + i] *= g;
+    }
+  }
+}
+
+/**
+ * Normalizes buffer loudness smoothly to target RMS & true-peak ceiling (-1.2 dBFS)
+ * and applies micro fade-in/out de-click ramps.
+ */
+function normalizeAndDeclick(
+  buffer: AudioBuffer,
+  targetRmsDb: number,
+  maxPeakLinear = 0.89,
+  fadeInSec = 0.025,
+  fadeOutSec = 0.035,
+): void {
+  const len = buffer.length;
+  const chCount = buffer.numberOfChannels;
+  let sumSq = 0;
+  let peak = 1e-6;
+
+  for (let c = 0; c < chCount; c++) {
+    const d = buffer.getChannelData(c);
+    for (let i = 0; i < len; i++) {
+      const v = d[i];
+      sumSq += v * v;
+      const av = Math.abs(v);
+      if (av > peak) peak = av;
+    }
+  }
+
+  const rms = Math.sqrt(sumSq / Math.max(1, len * chCount));
+  if (rms < 1e-5) return;
+
+  const targetRms = Math.pow(10, targetRmsDb / 20);
+  // Cap upward gain to +16 dB so quiet background noise doesn't get over-amplified
+  let gain = Math.min(6.3, targetRms / rms);
+  if (peak * gain > maxPeakLinear) {
+    gain = maxPeakLinear / peak;
+  }
+
+  const fadeInSamples = Math.min(Math.floor(len * 0.2), Math.round(fadeInSec * buffer.sampleRate));
+  const fadeOutSamples = Math.min(Math.floor(len * 0.2), Math.round(fadeOutSec * buffer.sampleRate));
+
+  for (let c = 0; c < chCount; c++) {
+    const d = buffer.getChannelData(c);
+    for (let i = 0; i < len; i++) {
+      let s = d[i] * gain;
+      // Gentle soft-knee safety limiter above 0.92
+      if (Math.abs(s) > 0.92) {
+        s = Math.sign(s) * (0.92 + 0.07 * Math.tanh((Math.abs(s) - 0.92) / 0.14));
+      }
+      if (i < fadeInSamples) {
+        s *= i / Math.max(1, fadeInSamples);
+      } else if (i > len - fadeOutSamples) {
+        s *= (len - i) / Math.max(1, fadeOutSamples);
+      }
+      d[i] = s;
+    }
+  }
+}
+
+/**
+ * Generates a warm analog soft-clipping WaveShaper curve for rich automotive engine saturation.
+ */
+function buildWarmSaturationCurve(drive: number): Float32Array<ArrayBuffer> {
+  const n = 2048;
+  const curve = new Float32Array(new ArrayBuffer(n * 4));
+  const k = 1 + drive * 6.5;
+  const norm = Math.tanh(k);
+  for (let i = 0; i < n; i++) {
+    const x = (i * 2) / (n - 1) - 1;
+    // Slight even-harmonic asymmetry for authentic exhaust warmth
+    curve[i] = Math.tanh(k * (x + 0.04 * drive * x * x)) / norm;
+  }
+  return curve;
+}
+
+/**
+ * Synthesizes a short, clean automotive showroom/garage early-reflection impulse response
+ * (high-passed so reverb tail NEVER muddies the low exhaust rumble).
+ */
+function buildStudioEngineReverbIR(sampleRate: number, durationSec = 0.24): AudioBuffer {
+  const len = Math.max(256, Math.round(sampleRate * durationSec));
+  const ctx = new OfflineAudioContext(2, len, sampleRate);
+  const ir = ctx.createBuffer(2, len, sampleRate);
+
+  // Deterministic pseudo-random for reproducible studio reflections
+  let seed = 133742;
+  const rand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return (seed / 0xffffffff) * 2 - 1;
+  };
+
+  for (let ch = 0; ch < 2; ch++) {
+    const data = ir.getChannelData(ch);
+    let lp = 0;
+    for (let i = 0; i < len; i++) {
+      const t = i / len;
+      const decay = Math.pow(1 - t, 3.4);
+      const white = rand();
+      // Gently band-limit tail so it sounds like smooth studio ambience
+      lp = lp * 0.65 + white * 0.35;
+      data[i] = lp * decay * 0.55;
+    }
+  }
+  return ir;
+}
+
+/**
+ * Processes a human-speech video clip slice through a broadcast vocal mastering chain
+ * so the person's voice is loud, clean, crisp, and completely free of wind/traffic mud.
+ */
+export async function processHumanVoiceSegment(
+  rawBuffer: AudioBuffer,
+  trimStartSec: number,
+  trimEndSec: number,
+  config: VoiceMixConfig,
+): Promise<AudioBuffer> {
+  const sliced = await sliceAudioBuffer(rawBuffer, trimStartSec, trimEndSec, MASTER_SAMPLE_RATE);
+
+  // Step 1: Smooth downward noise expander to clean street/wind noise between words
+  if (config.noiseReduction > 0.05) {
+    applySmoothNoiseExpander(sliced, config.noiseReduction, 0.24, 2.7);
+  }
+
+  // Step 2: Broadcast Vocal EQ + DynamicsCompressor via OfflineAudioContext
+  const off = new OfflineAudioContext(2, sliced.length, MASTER_SAMPLE_RATE);
+  const src = off.createBufferSource();
+  src.buffer = sliced;
+
+  // 90 Hz High-Pass kills phone wind gusts & handling thumps
+  const hpf = off.createBiquadFilter();
+  hpf.type = "highpass";
+  hpf.frequency.value = 92;
+  hpf.Q.value = 0.8;
+
+  // 11.5 kHz Low-Pass removes cheap mic hiss
+  const lpf = off.createBiquadFilter();
+  lpf.type = "lowpass";
+  lpf.frequency.value = 11500;
+  lpf.Q.value = 0.7;
+
+  // De-mud 260 Hz cut
+  const deMud = off.createBiquadFilter();
+  deMud.type = "peaking";
+  deMud.frequency.value = 260;
+  deMud.Q.value = 1.25;
+  deMud.gain.value = config.clarityEq ? -2.6 : 0;
+
+  // Bulgarian speech intelligibility boost @ 2.8 kHz
+  const presence = off.createBiquadFilter();
+  presence.type = "peaking";
+  presence.frequency.value = 2800;
+  presence.Q.value = 1.05;
+  presence.gain.value = config.clarityEq ? 3.8 : 0;
+
+  // Crisp studio air @ 7.2 kHz
+  const air = off.createBiquadFilter();
+  air.type = "highshelf";
+  air.frequency.value = 7200;
+  air.gain.value = config.clarityEq ? 1.8 : 0;
+
+  // Broadcast vocal compressor so walking near/far from phone stays evenly loud
+  const comp = off.createDynamicsCompressor();
+  comp.threshold.value = -20;
+  comp.knee.value = 12;
+  comp.ratio.value = 3.6;
+  comp.attack.value = 0.008;
+  comp.release.value = 0.14;
+
+  const makeup = off.createGain();
+  makeup.gain.value = Math.max(0.6, Math.min(1.65, config.voiceBoost));
+
+  src.connect(hpf);
+  hpf.connect(lpf);
+  lpf.connect(deMud);
+  deMud.connect(presence);
+  presence.connect(air);
+  air.connect(comp);
+  comp.connect(makeup);
+  makeup.connect(off.destination);
+
+  src.start(0);
+  const rendered = await off.startRendering();
+
+  if (config.autoNormalize) {
+    normalizeAndDeclick(rendered, -14.5, 0.91, 0.025, 0.035);
+  }
+  return rendered;
+}
+
+const CAR_SOUND_PRESET_TUNING: Record<
+  CarSoundPresetId,
+  {
+    hpfHz: number;
+    lpfHz: number;
+    bassFreq: number;
+    bassGain: number;
+    mudFreq: number;
+    mudGain: number;
+    barkFreq: number;
+    barkGain: number;
+    crispFreq: number;
+    crispGain: number;
+    satDrive: number;
+    reverbWet: number;
+    compRatio: number;
+    compAttack: number;
+  }
+> = {
+  clean_studio: {
+    hpfHz: 48,
+    lpfHz: 9600,
+    bassFreq: 92,
+    bassGain: 4.2,
+    mudFreq: 340,
+    mudGain: -3.2,
+    barkFreq: 2250,
+    barkGain: 3.4,
+    crispFreq: 5400,
+    crispGain: 2.0,
+    satDrive: 0.2,
+    reverbWet: 0.08,
+    compRatio: 4.5,
+    compAttack: 0.006,
+  },
+  amg_deep_bass: {
+    hpfHz: 42,
+    lpfHz: 8800,
+    bassFreq: 78,
+    bassGain: 6.2,
+    mudFreq: 380,
+    mudGain: -3.8,
+    barkFreq: 1950,
+    barkGain: 2.8,
+    crispFreq: 4800,
+    crispGain: 1.5,
+    satDrive: 0.3,
+    reverbWet: 0.12,
+    compRatio: 5.0,
+    compAttack: 0.008,
+  },
+  sport_crackle: {
+    hpfHz: 54,
+    lpfHz: 11200,
+    bassFreq: 105,
+    bassGain: 3.2,
+    mudFreq: 320,
+    mudGain: -2.8,
+    barkFreq: 2750,
+    barkGain: 4.8,
+    crispFreq: 6200,
+    crispGain: 3.2,
+    satDrive: 0.24,
+    reverbWet: 0.09,
+    compRatio: 4.0,
+    compAttack: 0.004,
+  },
+  raw_denoised: {
+    hpfHz: 56,
+    lpfHz: 10500,
+    bassFreq: 95,
+    bassGain: 1.2,
+    mudFreq: 350,
+    mudGain: -1.4,
+    barkFreq: 2300,
+    barkGain: 1.0,
+    crispFreq: 5500,
+    crispGain: 0.6,
+    satDrive: 0.04,
+    reverbWet: 0.0,
+    compRatio: 2.8,
+    compAttack: 0.01,
+  },
+};
+
+/**
+ * Processes an uploaded or extracted car engine/exhaust sound through a studio automotive DSP chain:
+ * - Kills phone wind clipping & street hiss
+ * - Sculpts rich deep exhaust growl + clean crackle clarity
+ * - Adds gentle analog harmonic weight + subtle studio depth
+ * - Normalizes & limits cleanly for punchy playback on phones and social feeds
+ */
+export async function processCarEngineSoundBuffer(
+  rawBuffer: AudioBuffer,
+  config: CarSoundConfig,
+): Promise<AudioBuffer> {
+  const sliced = await sliceAudioBuffer(
+    rawBuffer,
+    config.trimStartSec,
+    config.trimEndSec > config.trimStartSec + 0.2 ? config.trimEndSec : rawBuffer.duration,
+    MASTER_SAMPLE_RATE,
+  );
+
+  // Step 1: De-wind & broadband noise floor cleaner before compression/saturation
+  if (config.noiseCleanup > 0.04) {
+    applySmoothNoiseExpander(sliced, config.noiseCleanup, 0.2, 3.1);
+  }
+
+  const tune = CAR_SOUND_PRESET_TUNING[config.preset] || CAR_SOUND_PRESET_TUNING.clean_studio;
+  const bassScale = 0.4 + config.bassGrowl * 1.1;
+  const clarityScale = 0.4 + config.clarityBoost * 1.1;
+
+  const off = new OfflineAudioContext(2, sliced.length, MASTER_SAMPLE_RATE);
+  const src = off.createBufferSource();
+  src.buffer = sliced;
+
+  // Cascaded 24dB/oct sub-rumble wind filter (removes mic wind overload without losing 60-95Hz exhaust growl)
+  const hpf1 = off.createBiquadFilter();
+  hpf1.type = "highpass";
+  hpf1.frequency.value = tune.hpfHz;
+  hpf1.Q.value = 0.707;
+
+  const hpf2 = off.createBiquadFilter();
+  hpf2.type = "highpass";
+  hpf2.frequency.value = tune.hpfHz;
+  hpf2.Q.value = 0.707;
+
+  const lpf = off.createBiquadFilter();
+  lpf.type = "lowpass";
+  lpf.frequency.value = tune.lpfHz;
+  lpf.Q.value = 0.72;
+
+  const bassEq = off.createBiquadFilter();
+  bassEq.type = "peaking";
+  bassEq.frequency.value = tune.bassFreq;
+  bassEq.Q.value = 1.05;
+  bassEq.gain.value = tune.bassGain * bassScale;
+
+  const mudEq = off.createBiquadFilter();
+  mudEq.type = "peaking";
+  mudEq.frequency.value = tune.mudFreq;
+  mudEq.Q.value = 1.3;
+  mudEq.gain.value = tune.mudGain;
+
+  const barkEq = off.createBiquadFilter();
+  barkEq.type = "peaking";
+  barkEq.frequency.value = tune.barkFreq;
+  barkEq.Q.value = 1.15;
+  barkEq.gain.value = tune.barkGain * clarityScale;
+
+  const crispEq = off.createBiquadFilter();
+  crispEq.type = "highshelf";
+  crispEq.frequency.value = tune.crispFreq;
+  crispEq.gain.value = tune.crispGain * clarityScale;
+
+  // Warm analog saturation shaper
+  const shaper = off.createWaveShaper();
+  shaper.curve = buildWarmSaturationCurve(tune.satDrive * (0.5 + config.bassGrowl * 0.7));
+  shaper.oversample = "2x";
+
+  // Tight punch compressor
+  const comp = off.createDynamicsCompressor();
+  comp.threshold.value = -18;
+  comp.knee.value = 8;
+  comp.ratio.value = tune.compRatio;
+  comp.attack.value = tune.compAttack;
+  comp.release.value = 0.11;
+
+  src.connect(hpf1);
+  hpf1.connect(hpf2);
+  hpf2.connect(lpf);
+  lpf.connect(bassEq);
+  bassEq.connect(mudEq);
+  mudEq.connect(barkEq);
+  barkEq.connect(crispEq);
+  crispEq.connect(shaper);
+  shaper.connect(comp);
+
+  // Parallel dry + subtle studio room reverb (high-passed at 350Hz so low-end stays razor tight!)
+  const dryGain = off.createGain();
+  dryGain.gain.value = 1.0 - tune.reverbWet * 0.25;
+  comp.connect(dryGain);
+  dryGain.connect(off.destination);
+
+  if (tune.reverbWet > 0.01) {
+    const revHp = off.createBiquadFilter();
+    revHp.type = "highpass";
+    revHp.frequency.value = 360;
+    const conv = off.createConvolver();
+    conv.buffer = buildStudioEngineReverbIR(MASTER_SAMPLE_RATE, 0.24);
+    const wetGain = off.createGain();
+    wetGain.gain.value = tune.reverbWet;
+    comp.connect(revHp);
+    revHp.connect(conv);
+    conv.connect(wetGain);
+    wetGain.connect(off.destination);
+  }
+
+  src.start(0);
+  const rendered = await off.startRendering();
+
+  // Final punch normalization + smooth 60ms fade-in & 180ms fade-out
+  normalizeAndDeclick(rendered, -12.5, 0.92, 0.06, 0.18);
+  return rendered;
+}
+
+/**
+ * Live audio audition player for instant Before (Raw) vs After (Processed FX) comparison in the UI.
+ */
+let activeAuditionCtx: AudioContext | null = null;
+let activeAuditionSrc: AudioBufferSourceNode | null = null;
+
+export function stopAudioAudition(): void {
+  try {
+    activeAuditionSrc?.stop();
+  } catch {}
+  activeAuditionSrc = null;
+  if (activeAuditionCtx) {
+    activeAuditionCtx.close().catch(() => {});
+    activeAuditionCtx = null;
+  }
+}
+
+export async function playAudioBufferAudition(
+  buffer: AudioBuffer,
+  trimStartSec = 0,
+  trimEndSec?: number,
+  onEnded?: () => void,
+): Promise<void> {
+  stopAudioAudition();
+  const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+  if (!Ctx) return;
+
+  const ctx = new Ctx();
+  activeAuditionCtx = ctx;
+  if (ctx.state === "suspended") await ctx.resume().catch(() => {});
+
+  const src = ctx.createBufferSource();
+  src.buffer = buffer;
+  src.connect(ctx.destination);
+  activeAuditionSrc = src;
+
+  const safeStart = Math.max(0, Math.min(trimStartSec, Math.max(0, buffer.duration - 0.05)));
+  const dur = trimEndSec
+    ? Math.max(0.1, Math.min(trimEndSec, buffer.duration) - safeStart)
+    : Math.max(0.1, buffer.duration - safeStart);
+
+  src.onended = () => {
+    if (activeAuditionSrc === src) {
+      stopAudioAudition();
+      onEnded?.();
+    }
+  };
+  src.start(0, safeStart, dur);
+}
+
+/**
+ * Mixes ALL audio tracks into a broadcast-mastered stereo 48kHz AudioBuffer for MP4 export:
+ * 1. Cleaned original human voice from every speaking clip (at 100% clarity, never muted!)
+ * 2. Subtle natural ambient audio from non-speech clips (smoothly ducked under narrator/engine)
+ * 3. Studio-processed Car Engine/Exhaust Sound embedded at its scheduled timeline window
+ * 4. Optional Bulgarian AI Narrator (Borislav/Kalina/Gemini) with automatic sidechain ducking
+ *    whenever the human speaker or car engine rev plays!
+ */
+export async function mixMasterTimelineAudio(params: {
+  timeline: UnifiedRenderTimeline;
+  clipAudioMap: Map<number, AudioBuffer>;
+  voiceConfig: VoiceMixConfig;
+  carSoundRawBuffer: AudioBuffer | null;
+  carSoundConfig: CarSoundConfig;
+  ttsAudioBuffer: AudioBuffer | null;
+  onProgress?: (msg: string) => void;
+}): Promise<AudioBuffer | null> {
+  const { timeline, clipAudioMap, voiceConfig, carSoundRawBuffer, carSoundConfig, ttsAudioBuffer } = params;
+  if (timeline.totalDurationSec <= 0.1) return null;
+
+  const totalSamples = Math.max(1024, Math.ceil(timeline.totalDurationSec * MASTER_SAMPLE_RATE));
+  const master = new OfflineAudioContext(2, totalSamples, MASTER_SAMPLE_RATE);
+
+  let hasAnyAudio = false;
+
+  // 1. Place EVERY clip's audio (human voice cleaned at 100%, B-roll cleanly leveled)
+  for (const seg of timeline.segments) {
+    // If processed car sound replaces this clip's raw noisy audio, skip the raw track here
+    if (
+      timeline.carSoundSchedule &&
+      timeline.carSoundSchedule.replacesClipIndex === seg.clipIndex
+    ) {
+      continue;
+    }
+
+    const rawClipBuf = clipAudioMap.get(seg.clipIndex);
+    if (!rawClipBuf || !seg.keepOriginalAudio) continue;
+
+    if (seg.hasHumanSpeech) {
+      params.onProgress?.(`Изчиствам и усилвам гласа в Клип ${seg.clipIndex + 1}...`);
+      const cleanVoice = await processHumanVoiceSegment(
+        rawClipBuf,
+        seg.startSec,
+        seg.endSec,
+        voiceConfig,
+      );
+      const node = master.createBufferSource();
+      node.buffer = cleanVoice;
+      const gain = master.createGain();
+      gain.gain.value = voiceConfig.mode === "ai_narrator_lead" ? 0.55 : 1.0;
+      node.connect(gain);
+      gain.connect(master.destination);
+      node.start(seg.outStart, 0, Math.min(cleanVoice.duration, seg.outEnd - seg.outStart));
+      hasAnyAudio = true;
+    } else if (seg.audioRole === "broll") {
+      // Subtle natural room/outdoor sound bed from B-roll clips (low enough not to fight voiceover)
+      const slicedBroll = await sliceAudioBuffer(rawClipBuf, seg.startSec, seg.endSec, MASTER_SAMPLE_RATE);
+      normalizeAndDeclick(slicedBroll, -24, 0.45, 0.04, 0.06);
+      const node = master.createBufferSource();
+      node.buffer = slicedBroll;
+      if (seg.speed && Math.abs(seg.speed - 1) > 0.02) {
+        node.playbackRate.value = seg.speed;
+      }
+      const gain = master.createGain();
+      // Keep natural B-roll ambience clean when human_only, gently ducked when AI narrator speaks
+      gain.gain.value =
+        voiceConfig.mode === "human_only" || !ttsAudioBuffer ? 0.42 : 0.16;
+      node.connect(gain);
+      gain.connect(master.destination);
+      node.start(seg.outStart, 0, Math.max(0.1, seg.outEnd - seg.outStart));
+      hasAnyAudio = true;
+    }
+  }
+
+  // 2. Embed Studio-Processed Car Engine / Exhaust Sound!
+  if (timeline.carSoundSchedule && carSoundRawBuffer && carSoundConfig.enabled) {
+    params.onProgress?.("Обработвам и вграждам чистия звук на двигателя с ефекти...");
+    const cleanEngine = await processCarEngineSoundBuffer(carSoundRawBuffer, {
+      ...carSoundConfig,
+      trimStartSec: timeline.carSoundSchedule.srcTrimStart,
+      trimEndSec: timeline.carSoundSchedule.srcTrimEnd,
+    });
+
+    const engNode = master.createBufferSource();
+    engNode.buffer = cleanEngine;
+    const engGain = master.createGain();
+    const baseVol = Math.max(0.25, Math.min(1.4, carSoundConfig.volume));
+    engGain.gain.setValueAtTime(baseVol, timeline.carSoundSchedule.outStart);
+
+    // If human speech starts while engine rev is still tailing out, duck engine smoothly so voice stays 100% clear!
+    for (const sw of timeline.speechWindows) {
+      if (
+        sw.outStart < timeline.carSoundSchedule.outEnd &&
+        sw.outEnd > timeline.carSoundSchedule.outStart
+      ) {
+        const duckStart = Math.max(timeline.carSoundSchedule.outStart, sw.outStart - 0.1);
+        const duckEnd = Math.min(timeline.carSoundSchedule.outEnd, sw.outEnd + 0.1);
+        engGain.gain.setTargetAtTime(baseVol * 0.22, duckStart, 0.06);
+        engGain.gain.setTargetAtTime(baseVol, duckEnd, 0.12);
+      }
+    }
+
+    engNode.connect(engGain);
+    engGain.connect(master.destination);
+    engNode.start(
+      timeline.carSoundSchedule.outStart,
+      0,
+      Math.min(cleanEngine.duration, timeline.carSoundSchedule.outEnd - timeline.carSoundSchedule.outStart),
+    );
+    hasAnyAudio = true;
+  }
+
+  // 3. Mix Optional AI Narrator TTS with automatic sidechain ducking around Human Speech & Car Engine!
+  if (
+    ttsAudioBuffer &&
+    timeline.narratorStartSec !== null &&
+    voiceConfig.mode !== "human_only" &&
+    voiceConfig.aiVoiceChoice !== "none"
+  ) {
+    const ttsNode = master.createBufferSource();
+    ttsNode.buffer = ttsAudioBuffer;
+    const ttsGain = master.createGain();
+    ttsGain.gain.setValueAtTime(0.95, 0);
+
+    // Apply smooth sidechain ducking automation whenever the human is talking or the engine revs
+    const sortedDucks = [...timeline.narratorDuckWindows].sort((a, b) => a.startSec - b.startSec);
+    for (const dw of sortedDucks) {
+      const s = Math.max(0, dw.startSec);
+      const e = Math.max(s + 0.08, dw.endSec);
+      ttsGain.gain.setTargetAtTime(dw.gainLinear, s, 0.045);
+      ttsGain.gain.setTargetAtTime(0.95, e, 0.11);
+    }
+
+    ttsNode.connect(ttsGain);
+    ttsGain.connect(master.destination);
+    ttsNode.start(timeline.narratorStartSec);
+    hasAnyAudio = true;
+  }
+
+  if (!hasAnyAudio) return null;
+
+  const mixed = await master.startRendering();
+  // Final studio true-peak brickwall safety limiter (-0.8 dBFS) so zero clipping on any speaker
+  for (let c = 0; c < mixed.numberOfChannels; c++) {
+    const data = mixed.getChannelData(c);
+    for (let i = 0; i < data.length; i++) {
+      const s = data[i];
+      if (Math.abs(s) > 0.91) {
+        data[i] = Math.sign(s) * (0.91 + 0.08 * Math.tanh((Math.abs(s) - 0.91) / 0.16));
+      }
+    }
+  }
+  return mixed;
+}

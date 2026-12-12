@@ -47,6 +47,7 @@ interface InventoryViewProps {
   onOpenPricesTab?: () => void;
   onRunWatcherScan: (mode: "watch_new" | "full_all_pages") => void;
   onSaveWatcherConfig: (patch: Partial<CatalogWatcherConfig>) => Promise<void>;
+  onSelectCarForClips: (car: ClientCarListing) => void;
   onSelectCarForStudio: (car: ClientCarListing) => void;
   onQuickRenderCar: (car: ClientCarListing) => void;
   onImportListing: (params: { url?: string; html?: string }) => Promise<void>;
@@ -65,6 +66,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   onOpenPricesTab,
   onRunWatcherScan,
   onSaveWatcherConfig,
+  onSelectCarForClips,
   onSelectCarForStudio,
   onQuickRenderCar,
   onImportListing,
@@ -600,21 +602,22 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
 
                     <div className="car-card-actions">
                       <button
-                        id={`btn-open-studio-${car.id}`}
+                        id={`btn-render-clips-${car.id}`}
                         type="button"
                         className="btn btn-primary"
-                        onClick={() => onSelectCarForStudio(car)}
+                        onClick={() => onSelectCarForClips(car)}
+                        title="Влез директно в Клип Рендер с тази обява (всички клипове + глас + звук на колата + Color Grading)"
                       >
-                        <Film size={15} /> Студио & Сценарий
+                        <Film size={15} /> Рендер с клипове
                       </button>
                       <button
-                        id={`btn-quick-render-${car.id}`}
+                        id={`btn-open-studio-${car.id}`}
                         type="button"
                         className="btn btn-secondary"
-                        onClick={() => onQuickRenderCar(car)}
-                        title="Директно генериране на синхронизирано 9:16 видео"
+                        onClick={() => onSelectCarForStudio(car)}
+                        title="Отвори фото-видео студио със снимките от обявата"
                       >
-                        <CheckCircle2 size={15} /> Бързо Видео
+                        <CheckCircle2 size={15} /> Фото Студио
                       </button>
                     </div>
                   </div>
