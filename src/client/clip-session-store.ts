@@ -40,9 +40,24 @@ export interface PersistedClipStudioSession {
   voiceConfig: VoiceMixConfig;
 }
 
-function openSessionDb(): Promise<IDBDatabase | null> {
+function openSessionDb(timeoutMs = 3500): Promise<IDBDatabase | null> {
   if (typeof indexedDB === "undefined") return Promise.resolve(null);
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = (db: IDBDatabase | null) => {
+      if (settled) {
+        if (db) {
+          try {
+            db.close();
+          } catch {}
+        }
+        return;
+      }
+      settled = true;
+      globalThis.clearTimeout(tid);
+      resolve(db);
+    };
+    const tid = globalThis.setTimeout(() => finish(null), timeoutMs);
     try {
       const req = indexedDB.open(DB_NAME, 1);
       req.onupgradeneeded = () => {
@@ -51,10 +66,21 @@ function openSessionDb(): Promise<IDBDatabase | null> {
           db.createObjectStore(STORE_NAME);
         }
       };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => resolve(null);
+      req.onsuccess = () => {
+        const db = req.result;
+        try {
+          db.onversionchange = () => {
+            try {
+              db.close();
+            } catch {}
+          };
+        } catch {}
+        finish(db);
+      };
+      req.onerror = () => finish(null);
+      req.onblocked = () => finish(null);
     } catch {
-      resolve(null);
+      finish(null);
     }
   });
 }
@@ -111,10 +137,24 @@ export async function saveClipStudioSessionToIdb(params: {
     // If workspace is completely empty, clear stored session so old clips never resurrect unwanted
     if (params.clips.length === 0 && !params.carSoundFile && !params.carSoundConfig.enabled) {
       await new Promise<void>((res) => {
-        const tx = db.transaction(STORE_NAME, "readwrite");
-        tx.objectStore(STORE_NAME).delete(ACTIVE_KEY);
-        tx.oncomplete = () => res();
-        tx.onerror = () => res();
+        let done = false;
+        const finish = () => {
+          if (!done) {
+            done = true;
+            globalThis.clearTimeout(tid);
+            res();
+          }
+        };
+        const tid = globalThis.setTimeout(finish, 3500);
+        try {
+          const tx = db.transaction(STORE_NAME, "readwrite");
+          tx.objectStore(STORE_NAME).delete(ACTIVE_KEY);
+          tx.oncomplete = finish;
+          tx.onerror = finish;
+          tx.onabort = finish;
+        } catch {
+          finish();
+        }
       });
       return;
     }
@@ -153,10 +193,24 @@ export async function saveClipStudioSessionToIdb(params: {
     };
 
     await new Promise<void>((res) => {
-      const tx = db.transaction(STORE_NAME, "readwrite");
-      tx.objectStore(STORE_NAME).put(record, ACTIVE_KEY);
-      tx.oncomplete = () => res();
-      tx.onerror = () => res();
+      let done = false;
+      const finish = () => {
+        if (!done) {
+          done = true;
+          globalThis.clearTimeout(tid);
+          res();
+        }
+      };
+      const tid = globalThis.setTimeout(finish, 6000);
+      try {
+        const tx = db.transaction(STORE_NAME, "readwrite");
+        tx.objectStore(STORE_NAME).put(record, ACTIVE_KEY);
+        tx.oncomplete = finish;
+        tx.onerror = finish;
+        tx.onabort = finish;
+      } catch {
+        finish();
+      }
     });
   } catch {
     // Ignore quota/private-mode IndexedDB errors gracefully
@@ -180,10 +234,25 @@ export async function restoreClipStudioSessionFromIdb(): Promise<{
 
   try {
     const raw = await new Promise<PersistedClipStudioSession | undefined>((res) => {
-      const tx = db.transaction(STORE_NAME, "readonly");
-      const req = tx.objectStore(STORE_NAME).get(ACTIVE_KEY);
-      req.onsuccess = () => res(req.result as PersistedClipStudioSession | undefined);
-      req.onerror = () => res(undefined);
+      let done = false;
+      const finish = (val: PersistedClipStudioSession | undefined) => {
+        if (!done) {
+          done = true;
+          globalThis.clearTimeout(tid);
+          res(val);
+        }
+      };
+      const tid = globalThis.setTimeout(() => finish(undefined), 5000);
+      try {
+        const tx = db.transaction(STORE_NAME, "readonly");
+        tx.onabort = () => finish(undefined);
+        tx.onerror = () => finish(undefined);
+        const req = tx.objectStore(STORE_NAME).get(ACTIVE_KEY);
+        req.onsuccess = () => finish(req.result as PersistedClipStudioSession | undefined);
+        req.onerror = () => finish(undefined);
+      } catch {
+        finish(undefined);
+      }
     });
 
     if (!raw || !raw.savedAt || Date.now() - raw.savedAt > MAX_SESSION_AGE_MS) {
@@ -251,10 +320,24 @@ export async function clearClipStudioSessionInIdb(): Promise<void> {
   if (!db) return;
   try {
     await new Promise<void>((res) => {
-      const tx = db.transaction(STORE_NAME, "readwrite");
-      tx.objectStore(STORE_NAME).delete(ACTIVE_KEY);
-      tx.oncomplete = () => res();
-      tx.onerror = () => res();
+      let done = false;
+      const finish = () => {
+        if (!done) {
+          done = true;
+          globalThis.clearTimeout(tid);
+          res();
+        }
+      };
+      const tid = globalThis.setTimeout(finish, 3500);
+      try {
+        const tx = db.transaction(STORE_NAME, "readwrite");
+        tx.objectStore(STORE_NAME).delete(ACTIVE_KEY);
+        tx.oncomplete = finish;
+        tx.onerror = finish;
+        tx.onabort = finish;
+      } catch {
+        finish();
+      }
     });
   } catch {
     // ignore

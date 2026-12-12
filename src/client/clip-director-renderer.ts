@@ -26,6 +26,10 @@ import {
   type UnifiedRenderTimeline,
   type VoiceMixConfig,
 } from "../shared/clip-director-engine";
+import {
+  extractRawAacFramesFromMp4Buffer,
+  type ExtractedRawAacTrack,
+} from "../shared/mp4-aac-extractor";
 import { calculateCarLeasingQuote } from "../shared/leasing-calculator";
 import type { PhotoZone, ScriptSegment, WordTiming } from "../shared/types";
 import {
@@ -55,6 +59,7 @@ import {
   awaitWithTimeout,
   resumeAudioContextWithTimeout,
   startIosBackgroundRenderKeepAlive,
+  stopMediaRecorderSafely,
   yieldUnthrottledRenderTick,
   type BackgroundKeepAliveSession,
 } from "./ios-background-keepalive";
@@ -1591,14 +1596,15 @@ export interface EncoderQueueLike {
 /**
  * Drains a WebCodecs `VideoEncoder` / `AudioEncoder` backpressure queue WITHOUT risking an infinite spin-lock.
  * Aborts immediately on `abortSignal`, surfaces asynchronous `encError`, exits if the encoder closes,
- * and triggers a stall error if `encodeQueueSize` makes zero progress for `stallTimeoutMs` (e.g. iOS VideoToolbox stall).
+ * and triggers a stall error if `encodeQueueSize` makes zero progress for `stallTimeoutMs`
+ * (automatically extended when backgrounded or under iOS Low Power Mode notifications so brief 3–10s OS pauses never abort WebCodecs).
  */
 export async function waitForEncoderQueueDrain(
   encoder: EncoderQueueLike,
   maxQueueSize: number,
   getError: () => Error | null,
   abortSignal?: AbortSignal,
-  stallTimeoutMs = 2800,
+  stallTimeoutMs = 12_000,
 ): Promise<void> {
   if (encoder.encodeQueueSize <= maxQueueSize) return;
 
@@ -1616,14 +1622,17 @@ export async function waitForEncoderQueueDrain(
     if (encoder.state !== "configured") {
       break;
     }
+    const isHidden =
+      typeof document !== "undefined" && document.visibilityState !== "visible";
+    const effectiveStallLimit = isHidden ? Math.max(stallTimeoutMs, 25_000) : stallTimeoutMs;
     const cur = encoder.encodeQueueSize;
     if (cur < lowestQueueSeen) {
       lowestQueueSeen = cur;
       lastProgressAt = Date.now();
-    } else if (Date.now() - lastProgressAt >= stallTimeoutMs) {
+    } else if (Date.now() - lastProgressAt >= effectiveStallLimit) {
       throw new Error("WEBCODECS_ENCODER_QUEUE_STALLED");
     }
-    if (typeof document !== "undefined" && document.visibilityState !== "visible") {
+    if (isHidden) {
       await yieldUnthrottledRenderTick(abortSignal);
     } else {
       await new Promise<void>((r) => globalThis.setTimeout(r, 4));
@@ -1717,9 +1726,11 @@ function canvasToBlobWithTimeout(
 
 /**
  * Selects an iOS VideoToolbox & desktop Chrome/Edge safe H.264 `VideoEncoderConfig`.
- * Prioritizes Constrained Baseline / Main with `latencyMode: "realtime"` FIRST so Apple `VTCompressionSession`
- * disables B-frame lookahead reordering (`AllowFrameReordering = false`), eliminating both hardware pool
- * contention with 4K HEVC `<video>` decoders and out-of-order B-frame PTS jitter.
+ * - Prioritizes Constrained Baseline / Main with `latencyMode: "realtime"` FIRST so Apple `VTCompressionSession`
+ *   disables B-frame lookahead reordering (`AllowFrameReordering = false`), eliminating both hardware pool
+ *   contention with 4K HEVC `<video>` decoders and out-of-order B-frame PTS jitter.
+ * - Includes H.264 Level 5.0 (`0x32`) & Level 5.1 (`0x33`) alongside Level 4.2/4.1/4.0 so iOS Safari WebKit
+ *   validators that enforce `height <= 1088` on Level 4.x accept vertical `1080×1920` (`height = 1920`) cleanly!
  */
 export async function selectOptimalH264EncoderConfig(
   width: number,
@@ -1731,7 +1742,7 @@ export async function selectOptimalH264EncoderConfig(
 
   // High-definition 14.5 Mbps (0.233 bpp) for 15-38s Reels eliminates H.264 macroblock mosquito blur on speed ramps,
   // while scaling down cleanly to 4.5 Mbps on 95s+ 17-clip marathon renders to preserve iOS Jetsam RAM safety.
-  const bitrate =
+  const primaryBitrate =
     totalDurationSec > 95
       ? 4_500_000
       : totalDurationSec > 60
@@ -1740,12 +1751,27 @@ export async function selectOptimalH264EncoderConfig(
           ? 11_800_000
           : 14_500_000;
 
+  const candidateBitrates = Array.from(
+    new Set([primaryBitrate, Math.min(primaryBitrate, 8_000_000), 4_500_000]),
+  );
+
   const candidateCodecs = [
     "avc1.42e02a",
     "avc1.42002a",
     "avc1.4d402a",
     "avc1.4d002a",
     "avc1.64002a",
+    // Level 5.0 (0x32) & Level 5.1 (0x33) for iOS WebKit portrait 1080x1920 (height 1920 > 1088 Level 4.x check!)
+    "avc1.42e032",
+    "avc1.420032",
+    "avc1.4d4032",
+    "avc1.4d0032",
+    "avc1.640032",
+    "avc1.42e033",
+    "avc1.420033",
+    "avc1.4d4033",
+    "avc1.4d0033",
+    "avc1.640033",
     "avc1.42e029",
     "avc1.420029",
     "avc1.4d4029",
@@ -1755,39 +1781,239 @@ export async function selectOptimalH264EncoderConfig(
   ];
 
   // Pass 1: strictly prefer `latencyMode: "realtime"` (zero B-frame reorder queue stall on iOS Safari!)
-  for (const codec of candidateCodecs) {
-    const cfg: VideoEncoderConfig = {
-      codec,
-      width,
-      height,
-      bitrate,
-      framerate: fps,
-      latencyMode: "realtime",
-      avc: { format: "avc" },
-    };
-    const sup = await VideoEncoder.isConfigSupported(cfg).catch(() => ({ supported: false }));
-    if (sup.supported) {
-      return cfg;
+  for (const bitrate of candidateBitrates) {
+    for (const withAvcFormat of [true, false]) {
+      for (const codec of candidateCodecs) {
+        const cfg: VideoEncoderConfig = {
+          codec,
+          width,
+          height,
+          bitrate,
+          framerate: fps,
+          latencyMode: "realtime",
+          ...(withAvcFormat ? { avc: { format: "avc" } } : {}),
+        };
+        const sup = await VideoEncoder.isConfigSupported(cfg).catch(() => ({ supported: false }));
+        if (sup.supported) {
+          return cfg;
+        }
+      }
     }
   }
 
   // Pass 2: fallback without explicit latencyMode if an older WebCodecs implementation rejects it
-  for (const codec of candidateCodecs) {
-    const cfg: VideoEncoderConfig = {
-      codec,
-      width,
-      height,
-      bitrate,
-      framerate: fps,
-      avc: { format: "avc" },
-    };
-    const sup = await VideoEncoder.isConfigSupported(cfg).catch(() => ({ supported: false }));
-    if (sup.supported) {
-      return cfg;
+  for (const bitrate of candidateBitrates) {
+    for (const withAvcFormat of [true, false]) {
+      for (const codec of candidateCodecs) {
+        const cfg: VideoEncoderConfig = {
+          codec,
+          width,
+          height,
+          bitrate,
+          framerate: fps,
+          ...(withAvcFormat ? { avc: { format: "avc" } } : {}),
+        };
+        const sup = await VideoEncoder.isConfigSupported(cfg).catch(() => ({ supported: false }));
+        if (sup.supported) {
+          return cfg;
+        }
+      }
     }
   }
 
   return null;
+}
+
+export async function selectOptimalAacEncoderConfig(): Promise<AudioEncoderConfig | null> {
+  if (typeof AudioEncoder === "undefined" || typeof AudioData === "undefined") {
+    return null;
+  }
+  const bitrates = [192_000, 128_000, 96_000];
+  const sampleRates = [MASTER_SAMPLE_RATE, 44100];
+  const channelCounts = [2, 1];
+
+  for (const sampleRate of sampleRates) {
+    for (const numberOfChannels of channelCounts) {
+      for (const bitrate of bitrates) {
+        if (numberOfChannels === 1 && bitrate > 128_000) continue;
+        const baseAac: AudioEncoderConfig = {
+          codec: "mp4a.40.2",
+          sampleRate,
+          numberOfChannels,
+          bitrate,
+        };
+        const withAacFormat = { ...baseAac, aac: { format: "aac" } } as AudioEncoderConfig;
+        for (const cand of [withAacFormat, baseAac]) {
+          const aSup = await AudioEncoder.isConfigSupported(cand).catch(() => ({
+            supported: false,
+          }));
+          if (aSup.supported) {
+            return cand;
+          }
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function resampleChannelLinear(
+  src: Float32Array,
+  srcRate: number,
+  dstRate: number,
+): Float32Array {
+  if (srcRate === dstRate || src.length === 0) return src;
+  const outLen = Math.max(1, Math.round((src.length * dstRate) / srcRate));
+  const out = new Float32Array(outLen);
+  const ratio = srcRate / dstRate;
+  const maxIdx = src.length - 1;
+  for (let i = 0; i < outLen; i++) {
+    const pos = i * ratio;
+    const i0 = Math.min(maxIdx, Math.floor(pos));
+    const i1 = Math.min(maxIdx, i0 + 1);
+    const frac = pos - i0;
+    out[i] = src[i0] + (src[i1] - src[i0]) * frac;
+  }
+  return out;
+}
+
+function preparePcmChannelsForAacConfig(
+  masterAudio: AudioBuffer,
+  targetSampleRate: number,
+  targetChannels: number,
+): { ch0: Float32Array; ch1: Float32Array | null; length: number } {
+  const raw0 = masterAudio.getChannelData(0);
+  const raw1 = masterAudio.numberOfChannels > 1 ? masterAudio.getChannelData(1) : raw0;
+
+  if (targetChannels === 1) {
+    let mono: Float32Array;
+    if (masterAudio.numberOfChannels > 1) {
+      mono = new Float32Array(raw0.length);
+      for (let i = 0; i < raw0.length; i++) {
+        mono[i] = (raw0[i] + raw1[i]) * 0.5;
+      }
+    } else {
+      mono = raw0;
+    }
+    const resampledMono = resampleChannelLinear(mono, masterAudio.sampleRate, targetSampleRate);
+    return { ch0: resampledMono, ch1: null, length: resampledMono.length };
+  }
+
+  const ch0 = resampleChannelLinear(raw0, masterAudio.sampleRate, targetSampleRate);
+  const ch1 =
+    raw1 === raw0
+      ? ch0
+      : resampleChannelLinear(raw1, masterAudio.sampleRate, targetSampleRate);
+  return { ch0, ch1, length: ch0.length };
+}
+
+interface ParallelHardwareAacCaptureHandle {
+  finishAndExtract: () => Promise<ExtractedRawAacTrack | null>;
+  cancel: () => void;
+}
+
+/**
+ * On older iOS 16.4 / 17 Safari builds where `VideoEncoder` is available without WebCodecs `AudioEncoder`,
+ * captures `masterAudio` into hardware AAC in parallel using the tap-unlocked `keepAliveSession` `AudioContext`
+ * + `MediaRecorder("audio/mp4")`, then extracts raw ISO-BMFF AAC access units for `Mp4Muxer`.
+ */
+async function startParallelHardwareAacCapture(
+  masterAudio: AudioBuffer,
+  keepAliveSession: BackgroundKeepAliveSession | null | undefined,
+  abortSignal?: AbortSignal,
+): Promise<ParallelHardwareAacCaptureHandle | null> {
+  if (typeof MediaRecorder === "undefined") return null;
+  const audioMime = [
+    "audio/mp4;codecs=mp4a.40.2",
+    "audio/mp4",
+    "video/mp4",
+  ].find((m) => {
+    try {
+      return MediaRecorder.isTypeSupported(m);
+    } catch {
+      return false;
+    }
+  });
+  if (!audioMime) return null;
+
+  const ctx = keepAliveSession?.getUnlockedAudioContext() || null;
+  if (!ctx) return null;
+  if (ctx.state === "suspended") {
+    await resumeAudioContextWithTimeout(ctx, 140);
+  }
+  if (ctx.state !== "running") return null;
+
+  try {
+    const dest = ctx.createMediaStreamDestination();
+    const src = ctx.createBufferSource();
+    src.buffer = masterAudio;
+    src.connect(dest);
+
+    const recorder = new MediaRecorder(dest.stream, {
+      mimeType: audioMime,
+      audioBitsPerSecond: 192_000,
+    });
+    const chunks: Blob[] = [];
+    recorder.ondataavailable = (e) => {
+      if (e.data && e.data.size > 0) chunks.push(e.data);
+    };
+
+    let sourceEnded = false;
+    const endedPromise = new Promise<void>((resolve) => {
+      src.onended = () => {
+        sourceEnded = true;
+        resolve();
+      };
+    });
+
+    const startedAtMs = Date.now();
+    recorder.start(250);
+    src.start(0);
+
+    const cleanupSource = () => {
+      try {
+        src.stop();
+      } catch {}
+      try {
+        src.disconnect();
+      } catch {}
+      try {
+        dest.disconnect();
+      } catch {}
+    };
+
+    return {
+      async finishAndExtract(): Promise<ExtractedRawAacTrack | null> {
+        const expectedMs = Math.ceil(masterAudio.duration * 1000) + 120;
+        const elapsedMs = Date.now() - startedAtMs;
+        const remainingMs = Math.max(0, expectedMs - elapsedMs);
+        if (!sourceEnded && remainingMs > 0 && !abortSignal?.aborted) {
+          await awaitWithTimeout(endedPromise, remainingMs + 450, undefined);
+        }
+        cleanupSource();
+        await stopMediaRecorderSafely(recorder, {
+          streamsToStop: [dest.stream],
+          abortSignal,
+          timeoutMs: 1800,
+        });
+        if (chunks.length === 0) return null;
+        const blob = new Blob(chunks, { type: audioMime });
+        const ab = await blob.arrayBuffer().catch(() => null);
+        if (!ab || ab.byteLength < 32) return null;
+        return extractRawAacFramesFromMp4Buffer(ab);
+      },
+      cancel() {
+        cleanupSource();
+        void stopMediaRecorderSafely(recorder, {
+          streamsToStop: [dest.stream],
+          abortSignal,
+          timeoutMs: 250,
+        });
+      },
+    };
+  } catch {
+    return null;
+  }
 }
 
 export async function tryRenderWebCodecsMp4(
@@ -1810,24 +2036,8 @@ export async function tryRenderWebCodecsMp4(
   if (!chosenVideoConfig) return null;
   const chosenCodec = chosenVideoConfig.codec;
 
-  let chosenAudioConfig: AudioEncoderConfig | null = null;
-  if (masterAudio && typeof AudioEncoder !== "undefined" && typeof AudioData !== "undefined") {
-    const baseAac: AudioEncoderConfig = {
-      codec: "mp4a.40.2",
-      sampleRate: MASTER_SAMPLE_RATE,
-      numberOfChannels: 2,
-      bitrate: 192_000,
-    };
-    const withAacFormat = { ...baseAac, aac: { format: "aac" } } as AudioEncoderConfig;
-    for (const cand of [withAacFormat, baseAac]) {
-      const aSup = await AudioEncoder.isConfigSupported(cand).catch(() => ({ supported: false }));
-      if (aSup.supported) {
-        chosenAudioConfig = cand;
-        break;
-      }
-    }
-  }
-  const useAudio = Boolean(chosenAudioConfig);
+  const chosenAudioConfig = masterAudio ? await selectOptimalAacEncoderConfig() : null;
+  const useWebCodecsAudio = Boolean(chosenAudioConfig && masterAudio);
 
   const { timeline, clips } = input;
   const totalFrames = Math.max(FPS, Math.ceil(timeline.totalDurationSec * FPS));
@@ -1853,25 +2063,66 @@ export async function tryRenderWebCodecsMp4(
   );
   const startFrame = hasValidPartialResume ? resumedProgress!.nextStartFrame : 0;
 
-  const target = new ArrayBufferTarget();
-  const muxer = new Mp4Muxer({
-    target,
-    video: { codec: "avc", width: W, height: H },
-    ...(useAudio ? { audio: { codec: "aac", numberOfChannels: 2, sampleRate: MASTER_SAMPLE_RATE } } : {}),
-    fastStart: "in-memory",
-    firstTimestampBehavior: "offset",
-  });
+  // If masterAudio exists but WebCodecs AudioEncoder is unavailable (e.g. iOS 16.4/17 Safari),
+  // NEVER silently strip the car engine sound & narrator! Capture hardware AAC in parallel via unlocked keep-alive AudioContext,
+  // or yield cleanly to our deadlock-proof MediaRecorder fallback when a live unlocked AudioContext is active.
+  let parallelAacCapture: ParallelHardwareAacCaptureHandle | null = null;
+  if (masterAudio && !useWebCodecsAudio && !hasValidPartialResume) {
+    parallelAacCapture = await startParallelHardwareAacCapture(
+      masterAudio,
+      input.keepAliveSession,
+      input.abortSignal,
+    );
+    if (!parallelAacCapture) {
+      const unlockedCtx = input.keepAliveSession?.getUnlockedAudioContext();
+      if (
+        unlockedCtx &&
+        unlockedCtx.state === "running" &&
+        typeof MediaRecorder !== "undefined"
+      ) {
+        return null;
+      }
+    }
+  }
 
+  const deferMuxUntilAudioExtracted = Boolean(parallelAacCapture);
+  const audioSampleRate = chosenAudioConfig?.sampleRate || MASTER_SAMPLE_RATE;
+  const audioChannels = chosenAudioConfig?.numberOfChannels || 2;
+
+  const target = new ArrayBufferTarget();
+  const muxer = deferMuxUntilAudioExtracted
+    ? null
+    : new Mp4Muxer({
+        target,
+        video: { codec: "avc", width: W, height: H },
+        ...(useWebCodecsAudio
+          ? {
+              audio: {
+                codec: "aac",
+                numberOfChannels: audioChannels,
+                sampleRate: audioSampleRate,
+              },
+            }
+          : {}),
+        fastStart: "in-memory",
+        firstTimestampBehavior: "offset",
+      });
+
+  const deferredVideoChunks: SanitizedVideoChunk[] = [];
   let encodedVideoChunks = 0;
   if (hasValidPartialResume && resumedProgress) {
     for (const savedChunk of resumedProgress.chunks) {
-      muxer.addVideoChunkRaw(
-        savedChunk.data,
-        savedChunk.type,
-        savedChunk.timestampUs,
-        savedChunk.durationUs,
-        savedChunk.meta as any,
-      );
+      if (muxer) {
+        muxer.addVideoChunkRaw(
+          savedChunk.data,
+          savedChunk.type,
+          savedChunk.timestampUs,
+          savedChunk.durationUs,
+          savedChunk.meta as any,
+        );
+      } else {
+        deferredVideoChunks.push(savedChunk);
+      }
       encodedVideoChunks++;
     }
   }
@@ -1897,8 +2148,8 @@ export async function tryRenderWebCodecsMp4(
 
   const audioSanitizer = createAudioChunkSanitizer({
     container: "mp4",
-    sampleRate: MASTER_SAMPLE_RATE,
-    channels: 2,
+    sampleRate: audioSampleRate,
+    channels: audioChannels,
   });
 
   let encError: Error | null = null;
@@ -1925,13 +2176,23 @@ export async function tryRenderWebCodecsMp4(
           }
           verifiedResumedAvcC = true;
         }
-        muxer.addVideoChunkRaw(
-          clean.data,
-          clean.type,
-          clean.timestampUs,
-          clean.durationUs,
-          clean.meta as any,
-        );
+        if (muxer) {
+          muxer.addVideoChunkRaw(
+            clean.data,
+            clean.type,
+            clean.timestampUs,
+            clean.durationUs,
+            clean.meta as any,
+          );
+        } else {
+          deferredVideoChunks.push({
+            data: new Uint8Array(clean.data),
+            type: clean.type,
+            timestampUs: clean.timestampUs,
+            durationUs: clean.durationUs,
+            meta: clean.meta,
+          });
+        }
         if (input.checkpointId) {
           pendingSegmentChunks.push({
             data: new Uint8Array(clean.data),
@@ -1953,7 +2214,7 @@ export async function tryRenderWebCodecsMp4(
   vEnc.configure(chosenVideoConfig);
 
   let aEnc: AudioEncoder | null = null;
-  if (useAudio && chosenAudioConfig) {
+  if (useWebCodecsAudio && chosenAudioConfig && muxer) {
     aEnc = new AudioEncoder({
       output: (chunk, meta) => {
         try {
@@ -2022,17 +2283,40 @@ export async function tryRenderWebCodecsMp4(
     return found ? found.idx : 0;
   };
 
-  // Interleaved audio cursor so 100+ second AAC audio encodes smoothly alongside video frames
-  const audioCh0 = aEnc && masterAudio ? masterAudio.getChannelData(0) : null;
-  const audioCh1 =
+  // Interleaved audio cursor matching exact selected AudioEncoder sampleRate & channel layout
+  const preparedPcm =
     aEnc && masterAudio
-      ? masterAudio.numberOfChannels > 1
-        ? masterAudio.getChannelData(1)
-        : audioCh0
+      ? preparePcmChannelsForAacConfig(masterAudio, audioSampleRate, audioChannels)
       : null;
-  const totalAudioSamples = aEnc && masterAudio ? masterAudio.length : 0;
+  const audioCh0 = preparedPcm ? preparedPcm.ch0 : null;
+  const audioCh1 = preparedPcm ? preparedPcm.ch1 : null;
+  const totalAudioSamples = preparedPcm ? preparedPcm.length : 0;
   const audioChunkFrames = 1024;
   let audioCursor = 0;
+
+  const encodeNextPcmSlice = (n: number) => {
+    if (!aEnc || !audioCh0 || n <= 0) return;
+    let planar: Float32Array<ArrayBuffer>;
+    if (audioChannels === 1 || !audioCh1) {
+      planar = new Float32Array(n);
+      planar.set(audioCh0.subarray(audioCursor, audioCursor + n), 0);
+    } else {
+      planar = new Float32Array(n * 2);
+      planar.set(audioCh0.subarray(audioCursor, audioCursor + n), 0);
+      planar.set(audioCh1.subarray(audioCursor, audioCursor + n), n);
+    }
+    const ad = new AudioData({
+      format: "f32-planar",
+      sampleRate: audioSampleRate,
+      numberOfFrames: n,
+      numberOfChannels: audioChannels,
+      timestamp: Math.round((audioCursor / audioSampleRate) * 1_000_000),
+      data: planar,
+    });
+    aEnc.encode(ad);
+    ad.close();
+    audioCursor += n;
+  };
 
   let lastProgressUiAt = 0;
 
@@ -2047,30 +2331,16 @@ export async function tryRenderWebCodecsMp4(
 
   try {
     // Fast-forward AAC audio stream up to `startFrame` when resuming mid-video from IndexedDB segments
-    if (hasValidPartialResume && aEnc && audioCh0 && audioCh1 && totalAudioSamples > 0) {
+    if (hasValidPartialResume && aEnc && audioCh0 && totalAudioSamples > 0) {
       const preTargetSample = Math.min(
         totalAudioSamples,
-        Math.round((startFrame / FPS) * MASTER_SAMPLE_RATE),
+        Math.round((startFrame / FPS) * audioSampleRate),
       );
       while (audioCursor + audioChunkFrames <= preTargetSample) {
         if (input.abortSignal?.aborted) throw new Error("RENDER_ABORTED");
-        const n = audioChunkFrames;
-        const planar = new Float32Array(n * 2);
-        planar.set(audioCh0.subarray(audioCursor, audioCursor + n), 0);
-        planar.set(audioCh1.subarray(audioCursor, audioCursor + n), n);
-        const ad = new AudioData({
-          format: "f32-planar",
-          sampleRate: MASTER_SAMPLE_RATE,
-          numberOfFrames: n,
-          numberOfChannels: 2,
-          timestamp: Math.round((audioCursor / MASTER_SAMPLE_RATE) * 1_000_000),
-          data: planar,
-        });
-        aEnc.encode(ad);
-        ad.close();
-        audioCursor += n;
+        encodeNextPcmSlice(audioChunkFrames);
         if (aEnc.encodeQueueSize > 24) {
-          await waitForEncoderQueueDrain(aEnc, 12, () => encError, input.abortSignal, 2800);
+          await waitForEncoderQueueDrain(aEnc, 12, () => encError, input.abortSignal);
         }
       }
       const resumedClipNo = Math.min(
@@ -2241,12 +2511,12 @@ export async function tryRenderWebCodecsMp4(
       });
       frame.close();
 
-      // Interleave stereo 48kHz AAC mastered soundtrack alongside video frames
-      if (aEnc && audioCh0 && audioCh1 && totalAudioSamples > 0) {
+      // Interleave AAC mastered soundtrack alongside video frames
+      if (aEnc && audioCh0 && totalAudioSamples > 0) {
         const targetSample =
           f === totalFrames - 1
             ? totalAudioSamples
-            : Math.min(totalAudioSamples, Math.round(((f + 1) / FPS) * MASTER_SAMPLE_RATE));
+            : Math.min(totalAudioSamples, Math.round(((f + 1) / FPS) * audioSampleRate));
 
         while (audioCursor < targetSample) {
           const remaining = targetSample - audioCursor;
@@ -2255,49 +2525,41 @@ export async function tryRenderWebCodecsMp4(
           }
           const n = Math.min(audioChunkFrames, totalAudioSamples - audioCursor);
           if (n <= 0) break;
-          const planar = new Float32Array(n * 2);
-          planar.set(audioCh0.subarray(audioCursor, audioCursor + n), 0);
-          planar.set(audioCh1.subarray(audioCursor, audioCursor + n), n);
-          const ad = new AudioData({
-            format: "f32-planar",
-            sampleRate: MASTER_SAMPLE_RATE,
-            numberOfFrames: n,
-            numberOfChannels: 2,
-            timestamp: Math.round((audioCursor / MASTER_SAMPLE_RATE) * 1_000_000),
-            data: planar,
-          });
-          aEnc.encode(ad);
-          ad.close();
-          audioCursor += n;
+          encodeNextPcmSlice(n);
         }
       }
 
-      await waitForEncoderQueueDrain(vEnc, 8, () => encError, input.abortSignal, 2800);
+      await waitForEncoderQueueDrain(vEnc, 8, () => encError, input.abortSignal);
       if (aEnc) {
-        await waitForEncoderQueueDrain(aEnc, 16, () => encError, input.abortSignal, 2800);
+        await waitForEncoderQueueDrain(aEnc, 16, () => encError, input.abortSignal);
       }
 
-      // Persist completed clip segment straight to IndexedDB disk so closing Safari NEVER loses encoded clips!
+      // Persist completed clip segment to IndexedDB WITHOUT calling vEnc.flush() mid-stream!
+      // Draining encodeQueueSize -> 0 in realtime mode delivers all segment chunks cleanly without resetting iOS VTCompressionSession.
       if (isSegmentLastFrame && input.checkpointId && f < totalFrames - 1) {
-        await flushEncoderWithTimeout(vEnc, input.abortSignal, 4500);
+        await waitForEncoderQueueDrain(vEnc, 0, () => encError, input.abortSignal);
         if (encError) throw encError;
         if (pendingSegmentChunks.length > 0) {
-          await saveEncodedRenderSegment({
+          const snapshotChunks = pendingSegmentChunks;
+          pendingSegmentChunks = [];
+          const segStart = currentSegStartFrame;
+          const segEnd = f + 1;
+          currentSegStartFrame = segEnd;
+
+          void saveEncodedRenderSegment({
             checkpointId: input.checkpointId,
             segmentOrder: logicalSegOrder,
-            startFrame: currentSegStartFrame,
-            endFrameExclusive: f + 1,
+            startFrame: segStart,
+            endFrameExclusive: segEnd,
             totalFrames,
             codec: chosenCodec,
             avcCDescription: videoSanitizer.getCachedAvcC(),
             coverBlob: logicalSegOrder === 0 ? coverBlob : undefined,
-            chunks: pendingSegmentChunks,
+            chunks: snapshotChunks,
           }).catch(() => {});
-          pendingSegmentChunks = [];
-          currentSegStartFrame = f + 1;
 
-          const cpPct = 28 + Math.round(((f + 1) / totalFrames) * 66);
-          const cpStage = `Запазен клип ${Math.min(totalSegs, logicalSegOrder + 1)}/${totalSegs} • кадър ${f + 1}/${totalFrames}...`;
+          const cpPct = 28 + Math.round((segEnd / totalFrames) * 66);
+          const cpStage = `Запазен клип ${Math.min(totalSegs, logicalSegOrder + 1)}/${totalSegs} • кадър ${segEnd}/${totalFrames}...`;
           input.onSegmentCheckpointed?.(cpPct, cpStage);
         }
       }
@@ -2324,36 +2586,96 @@ export async function tryRenderWebCodecsMp4(
       activeHydratedClip = null;
     }
 
-    input.onProgress?.(96, "Финализирам H.264 видео + 192kbps AAC аудио в MP4...");
+    input.onProgress?.(96, "Финализирам H.264 видео + AAC аудио в MP4...");
     if (aEnc) {
       await flushEncoderWithTimeout(aEnc, input.abortSignal, 5000);
       aEnc.close();
     }
-    await flushEncoderWithTimeout(vEnc, input.abortSignal, 6000);
+    await flushEncoderWithTimeout(vEnc, input.abortSignal, 7000);
     vEnc.close();
 
     if (encError) throw encError;
     if (encodedVideoChunks < Math.max(1, Math.floor(totalFrames * 0.85))) {
+      parallelAacCapture?.cancel();
       return null;
     }
 
-    muxer.finalize();
+    let finalMp4Bytes: Uint8Array;
+    let expectAudioInMp4 = useWebCodecsAudio;
 
-    const outBytes = new Uint8Array(target.buffer);
-    if (!hasMp4ValidVideoAndAudioConfigs(outBytes, { hasVideo: true, hasAudio: useAudio })) {
+    if (deferMuxUntilAudioExtracted && parallelAacCapture) {
+      const extractedAac = await parallelAacCapture.finishAndExtract();
+      parallelAacCapture = null;
+      if (!extractedAac || extractedAac.frames.length === 0) {
+        return null;
+      }
+      expectAudioInMp4 = true;
+      const deferredTarget = new ArrayBufferTarget();
+      const deferredMuxer = new Mp4Muxer({
+        target: deferredTarget,
+        video: { codec: "avc", width: W, height: H },
+        audio: {
+          codec: "aac",
+          numberOfChannels: extractedAac.numberOfChannels,
+          sampleRate: extractedAac.sampleRate,
+        },
+        fastStart: "in-memory",
+        firstTimestampBehavior: "offset",
+      });
+      for (const vc of deferredVideoChunks) {
+        deferredMuxer.addVideoChunkRaw(
+          vc.data,
+          vc.type,
+          vc.timestampUs,
+          vc.durationUs,
+          vc.meta as any,
+        );
+      }
+      const frameDurUs = Math.max(1, Math.round((1024 / extractedAac.sampleRate) * 1_000_000));
+      const maxAudioPtsUs = Math.ceil((timeline.totalDurationSec + 0.1) * 1_000_000);
+      for (let i = 0; i < extractedAac.frames.length; i++) {
+        const tsUs = Math.round(((i * 1024) / extractedAac.sampleRate) * 1_000_000);
+        if (tsUs > maxAudioPtsUs) break;
+        deferredMuxer.addAudioChunkRaw(
+          extractedAac.frames[i],
+          "key",
+          tsUs,
+          frameDurUs,
+          i === 0
+            ? ({
+                decoderConfig: {
+                  codec: "mp4a.40.2",
+                  sampleRate: extractedAac.sampleRate,
+                  numberOfChannels: extractedAac.numberOfChannels,
+                  description: extractedAac.audioSpecificConfig,
+                },
+              } as any)
+            : undefined,
+        );
+      }
+      deferredMuxer.finalize();
+      finalMp4Bytes = new Uint8Array(deferredTarget.buffer);
+    } else {
+      muxer!.finalize();
+      finalMp4Bytes = new Uint8Array(target.buffer);
+    }
+
+    if (!hasMp4ValidVideoAndAudioConfigs(finalMp4Bytes, { hasVideo: true, hasAudio: expectAudioInMp4 })) {
       return null;
     }
 
     if (input.checkpointId) {
-      await clearEncodedRenderSegments(input.checkpointId).catch(() => {});
+      void clearEncodedRenderSegments(input.checkpointId).catch(() => {});
     }
 
     return {
-      blob: new Blob([outBytes], { type: "video/mp4" }),
+      blob: new Blob([finalMp4Bytes as Uint8Array<ArrayBuffer>], { type: "video/mp4" }),
       coverBlob,
       ext: "mp4",
     };
   } catch (err: any) {
+    parallelAacCapture?.cancel();
+    parallelAacCapture = null;
     if (err?.message === "RESUMED_AVCC_MISMATCH" && allowResumeFromSegments && input.checkpointId) {
       safeCloseEncoders();
       if (activeHydratedClip) {
@@ -2366,6 +2688,7 @@ export async function tryRenderWebCodecsMp4(
     }
     throw err;
   } finally {
+    parallelAacCapture?.cancel();
     safeCloseEncoders();
     if (activeHydratedClip) {
       releaseVideoElementDecoder(activeHydratedClip.videoEl, activeHydratedClip.objectUrl);
@@ -2374,7 +2697,14 @@ export async function tryRenderWebCodecsMp4(
   }
 }
 
-async function renderFallbackMediaRecorder(
+/**
+ * Deadlock-proof MediaRecorder fallback for iOS Safari / Low Power Mode:
+ * 1. Reuses the tap-unlocked `keepAliveSession.getUnlockedAudioContext()` instead of creating a suspended `AudioContext`
+ *    30+ seconds after user gesture expiry.
+ * 2. NEVER attaches a `"suspended"` 0-sample WebAudio track to `MediaRecorder` (which deadlocks WebKit `AVAssetWriter.finishWriting` at 95%!).
+ * 3. Paints the closing frame, emits `97%` progress, and terminates via bounded `stopMediaRecorderSafely` (never hangs on `recorder.onstop`).
+ */
+export async function renderFallbackMediaRecorder(
   input: ClipDirectorRenderInput,
   masterAudio: AudioBuffer | null,
   cues: SubtitleCueGroup[],
@@ -2384,6 +2714,8 @@ async function renderFallbackMediaRecorder(
   canvas.width = W;
   canvas.height = H;
   const ctx = canvas.getContext("2d")!;
+  ctx.fillStyle = "#07090e";
+  ctx.fillRect(0, 0, W, H);
 
   const stageCanvas = document.createElement("canvas");
   stageCanvas.width = W;
@@ -2392,31 +2724,77 @@ async function renderFallbackMediaRecorder(
 
   const stream = canvas.captureStream(FPS);
   let audioCtx: AudioContext | null = null;
+  let ownsAudioCtx = false;
+  let audioSrc: AudioBufferSourceNode | null = null;
+  let audioDest: MediaStreamAudioDestinationNode | null = null;
+  let hasLiveAudioTrack = false;
+
   if (masterAudio) {
-    const Ctx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    if (Ctx) {
-      audioCtx = new Ctx({ sampleRate: MASTER_SAMPLE_RATE });
-      const dest = audioCtx.createMediaStreamDestination();
-      const src = audioCtx.createBufferSource();
-      src.buffer = masterAudio;
-      src.connect(dest);
-      dest.stream.getAudioTracks().forEach((tr) => stream.addTrack(tr));
+    const unlockedCtx = input.keepAliveSession?.getUnlockedAudioContext() || null;
+    if (unlockedCtx) {
+      audioCtx = unlockedCtx;
+      ownsAudioCtx = false;
+    } else {
+      const Ctx =
+        (typeof window !== "undefined" &&
+          (window.AudioContext ||
+            (window as unknown as { webkitAudioContext?: typeof AudioContext })
+              .webkitAudioContext)) ||
+        (globalThis as unknown as { AudioContext?: typeof AudioContext }).AudioContext;
+      if (Ctx) {
+        try {
+          audioCtx = new Ctx({ sampleRate: MASTER_SAMPLE_RATE });
+        } catch {
+          audioCtx = new Ctx();
+        }
+        ownsAudioCtx = true;
+      }
+    }
+
+    if (audioCtx) {
       if (audioCtx.state === "suspended") {
         await resumeAudioContextWithTimeout(audioCtx, 180);
       }
-      src.start(0);
+      // CRITICAL WebKit / iOS Safari guard: ONLY attach audio track if AudioContext is actually "running"!
+      // Attaching a suspended AudioContext destination (0 PCM frames) wedges Apple AVAssetWriter on recorder.stop() at 95%!
+      if (audioCtx.state === "running") {
+        try {
+          audioDest = audioCtx.createMediaStreamDestination();
+          audioSrc = audioCtx.createBufferSource();
+          audioSrc.buffer = masterAudio;
+          audioSrc.connect(audioDest);
+          const tracks = audioDest.stream.getAudioTracks();
+          if (tracks.length > 0) {
+            tracks.forEach((tr) => stream.addTrack(tr));
+            hasLiveAudioTrack = true;
+          }
+        } catch {
+          audioSrc = null;
+          audioDest = null;
+          hasLiveAudioTrack = false;
+        }
+      }
     }
   }
 
+  const mimeCandidates = hasLiveAudioTrack
+    ? [
+        "video/mp4;codecs=avc1.42E01E,mp4a.40.2",
+        "video/mp4",
+        "video/webm;codecs=vp9,opus",
+        "video/webm",
+      ]
+    : [
+        "video/mp4;codecs=avc1.42E01E",
+        "video/mp4",
+        "video/webm;codecs=vp9",
+        "video/webm",
+      ];
+
   const mime =
-    [
-      "video/mp4;codecs=avc1.42E01E,mp4a.40.2",
-      "video/mp4",
-      "video/webm;codecs=vp9,opus",
-      "video/webm",
-    ].find((m) => typeof MediaRecorder !== "undefined" && MediaRecorder.isTypeSupported(m)) || "";
+    mimeCandidates.find(
+      (m) => typeof MediaRecorder !== "undefined" && MediaRecorder.isTypeSupported(m),
+    ) || "";
 
   const bitrate =
     input.timeline.totalDurationSec > 95
@@ -2430,16 +2808,19 @@ async function renderFallbackMediaRecorder(
   const recorder = new MediaRecorder(stream, {
     ...(mime ? { mimeType: mime } : {}),
     videoBitsPerSecond: bitrate,
-    audioBitsPerSecond: 192_000,
+    ...(hasLiveAudioTrack ? { audioBitsPerSecond: 192_000 } : {}),
   });
   const chunks: Blob[] = [];
   recorder.ondataavailable = (e) => {
     if (e.data?.size) chunks.push(e.data);
   };
-  const stopped = new Promise<void>((res) => {
-    recorder.onstop = () => res();
-  });
+
   recorder.start(250);
+  if (audioSrc && hasLiveAudioTrack) {
+    try {
+      audioSrc.start(0);
+    } catch {}
+  }
 
   const { timeline, clips } = input;
   const phone = input.dealerPhone || IS_AUTO_DEALER.phone;
@@ -2451,13 +2832,30 @@ async function renderFallbackMediaRecorder(
   let coverBlob: Blob | undefined;
   const startWall = performance.now();
 
+  const cleanupAudioNodes = () => {
+    try {
+      audioSrc?.stop();
+    } catch {}
+    try {
+      audioSrc?.disconnect();
+    } catch {}
+    try {
+      audioDest?.disconnect();
+    } catch {}
+    if (ownsAudioCtx && audioCtx) {
+      void audioCtx.close().catch(() => {});
+    }
+  };
+
   try {
     while (true) {
       if (input.abortSignal?.aborted) {
-        try {
-          recorder.stop();
-        } catch {}
-        if (audioCtx) audioCtx.close().catch(() => {});
+        cleanupAudioNodes();
+        await stopMediaRecorderSafely(recorder, {
+          streamsToStop: [stream, audioDest?.stream],
+          abortSignal: input.abortSignal,
+          timeoutMs: 300,
+        });
         throw new Error("RENDER_ABORTED");
       }
       const t = (performance.now() - startWall) / 1000;
@@ -2570,19 +2968,57 @@ async function renderFallbackMediaRecorder(
         stageMsg,
         input.customTitle || input.selectedCar?.title,
       );
-      await new Promise((r) => globalThis.setTimeout(r, Math.round(1000 / FPS)));
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") {
+        await yieldUnthrottledRenderTick(input.abortSignal);
+      } else {
+        await new Promise((r) => globalThis.setTimeout(r, Math.round(1000 / FPS)));
+      }
     }
 
-    recorder.stop();
-    await stopped;
-    if (audioCtx) audioCtx.close().catch(() => {});
+    if (!coverBlob) {
+      coverBlob = await canvasToBlobWithTimeout(canvas, "image/jpeg", 0.9, 500);
+    }
 
+    // Paint final closing frame to push last sample into canvas.captureStream & advance UI past 95% immediately!
+    if (input.outroEnabled && timeline.outroDurationSec > 0) {
+      drawOutroCard(
+        ctx,
+        input.selectedCar,
+        input.customTitle,
+        input.customPriceEur,
+        phone,
+        address,
+        Math.max(0, timeline.outroDurationSec - 0.05),
+        timeline.outroDurationSec,
+      );
+    }
+    const finalizeMsg = `Финализирам записаното видео (${timeline.totalDurationSec.toFixed(1)}s / ${timeline.totalDurationSec.toFixed(1)}s)...`;
+    input.onProgress?.(97, finalizeMsg);
+    input.keepAliveSession?.updateProgress(
+      97,
+      finalizeMsg,
+      input.customTitle || input.selectedCar?.title,
+    );
+
+    cleanupAudioNodes();
+    await stopMediaRecorderSafely(recorder, {
+      streamsToStop: [stream, audioDest?.stream],
+      abortSignal: input.abortSignal,
+      timeoutMs: 2200,
+    });
+
+    if (input.abortSignal?.aborted) {
+      throw new Error("RENDER_ABORTED");
+    }
+
+    const cleanOutMime = mime.includes("mp4") ? "video/mp4" : mime ? "video/webm" : "video/mp4";
     return {
-      blob: new Blob(chunks, { type: mime || "video/webm" }),
+      blob: new Blob(chunks, { type: cleanOutMime }),
       coverBlob,
-      ext: mime.includes("mp4") ? "mp4" : "webm",
+      ext: cleanOutMime.includes("mp4") ? "mp4" : "webm",
     };
   } finally {
+    cleanupAudioNodes();
     if (activeHydratedClip) {
       releaseVideoElementDecoder(activeHydratedClip.videoEl, activeHydratedClip.objectUrl);
       activeHydratedClip.objectUrl = "";

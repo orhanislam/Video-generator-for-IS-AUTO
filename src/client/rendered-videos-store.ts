@@ -165,23 +165,61 @@ export function cleanMediaMimeType(
   return "video/mp4";
 }
 
-async function blobToArrayBufferSafe(blob?: Blob | null): Promise<ArrayBuffer | null> {
+async function blobToArrayBufferSafe(
+  blob?: Blob | null,
+  timeoutMs = 8000,
+): Promise<ArrayBuffer | null> {
   if (!blob || blob.size <= 0) return null;
   try {
     if (typeof blob.arrayBuffer === "function") {
-      return await blob.arrayBuffer();
+      const ab = await new Promise<ArrayBuffer | null>((resolve) => {
+        let settled = false;
+        const tid = globalThis.setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            resolve(null);
+          }
+        }, timeoutMs);
+        blob.arrayBuffer().then(
+          (res) => {
+            if (!settled) {
+              settled = true;
+              globalThis.clearTimeout(tid);
+              resolve(res);
+            }
+          },
+          () => {
+            if (!settled) {
+              settled = true;
+              globalThis.clearTimeout(tid);
+              resolve(null);
+            }
+          },
+        );
+      });
+      if (ab) return ab;
     }
   } catch {}
   if (typeof FileReader !== "undefined") {
     return new Promise((resolve) => {
+      let settled = false;
+      const done = (val: ArrayBuffer | null) => {
+        if (!settled) {
+          settled = true;
+          globalThis.clearTimeout(tid);
+          resolve(val);
+        }
+      };
+      const tid = globalThis.setTimeout(() => done(null), timeoutMs);
       try {
         const reader = new FileReader();
         reader.onload = () =>
-          resolve(reader.result instanceof ArrayBuffer ? reader.result : null);
-        reader.onerror = () => resolve(null);
+          done(reader.result instanceof ArrayBuffer ? reader.result : null);
+        reader.onerror = () => done(null);
+        reader.onabort = () => done(null);
         reader.readAsArrayBuffer(blob);
       } catch {
-        resolve(null);
+        done(null);
       }
     });
   }
@@ -364,9 +402,24 @@ function stripTransientBlobUrlsFromJob(job: RenderedVideoJob): RenderedVideoJob 
   };
 }
 
-function openVaultDb(): Promise<IDBDatabase | null> {
+function openVaultDb(timeoutMs = 3500): Promise<IDBDatabase | null> {
   if (typeof indexedDB === "undefined") return Promise.resolve(null);
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = (db: IDBDatabase | null) => {
+      if (settled) {
+        if (db) {
+          try {
+            db.close();
+          } catch {}
+        }
+        return;
+      }
+      settled = true;
+      globalThis.clearTimeout(tid);
+      resolve(db);
+    };
+    const tid = globalThis.setTimeout(() => finish(null), timeoutMs);
     try {
       const req = indexedDB.open(DB_NAME, DB_VERSION);
       req.onupgradeneeded = () => {
@@ -381,42 +434,75 @@ function openVaultDb(): Promise<IDBDatabase | null> {
           db.createObjectStore(STORE_ENCODED_SEGMENTS, { keyPath: "id" });
         }
       };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => resolve(null);
+      req.onsuccess = () => {
+        const db = req.result;
+        try {
+          db.onversionchange = () => {
+            try {
+              db.close();
+            } catch {}
+          };
+        } catch {}
+        finish(db);
+      };
+      req.onerror = () => finish(null);
+      req.onblocked = () => finish(null);
     } catch {
-      resolve(null);
+      finish(null);
     }
   });
 }
 
-function readAllRawRecordsFromDb(db: IDBDatabase): Promise<PersistedRenderedVideoRecord[]> {
+function readAllRawRecordsFromDb(
+  db: IDBDatabase,
+  timeoutMs = 5000,
+): Promise<PersistedRenderedVideoRecord[]> {
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = (list: PersistedRenderedVideoRecord[]) => {
+      if (settled) return;
+      settled = true;
+      globalThis.clearTimeout(tid);
+      resolve(list);
+    };
+    const tid = globalThis.setTimeout(() => finish([]), timeoutMs);
     try {
       const tx = db.transaction(STORE_VIDEOS, "readonly");
+      tx.onabort = () => finish([]);
+      tx.onerror = () => finish([]);
       const req = tx.objectStore(STORE_VIDEOS).getAll();
       req.onsuccess = () => {
         const list = Array.isArray(req.result)
           ? (req.result as PersistedRenderedVideoRecord[])
           : [];
         list.sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0));
-        resolve(list);
+        finish(list);
       };
-      req.onerror = () => resolve([]);
+      req.onerror = () => finish([]);
     } catch {
-      resolve([]);
+      finish([]);
     }
   });
 }
 
-function deleteRecordInDb(db: IDBDatabase, id: string): Promise<void> {
+function deleteRecordInDb(db: IDBDatabase, id: string, timeoutMs = 4000): Promise<void> {
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      globalThis.clearTimeout(tid);
+      resolve();
+    };
+    const tid = globalThis.setTimeout(finish, timeoutMs);
     try {
       const tx = db.transaction(STORE_VIDEOS, "readwrite");
       tx.objectStore(STORE_VIDEOS).delete(id);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
+      tx.oncomplete = finish;
+      tx.onerror = finish;
+      tx.onabort = finish;
     } catch {
-      resolve();
+      finish();
     }
   });
 }
@@ -424,15 +510,26 @@ function deleteRecordInDb(db: IDBDatabase, id: string): Promise<void> {
 function putRecordInDb(
   db: IDBDatabase,
   record: Omit<PersistedRenderedVideoRecord, "videoBlob"> & { videoBlob?: Blob },
+  timeoutMs = 8000,
 ): Promise<boolean> {
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      globalThis.clearTimeout(tid);
+      resolve(ok);
+    };
+    const tid = globalThis.setTimeout(() => finish(false), timeoutMs);
     try {
       const tx = db.transaction(STORE_VIDEOS, "readwrite");
-      tx.objectStore(STORE_VIDEOS).put(record);
-      tx.oncomplete = () => resolve(true);
-      tx.onerror = () => resolve(false);
+      const req = tx.objectStore(STORE_VIDEOS).put(record);
+      req.onerror = () => finish(false);
+      tx.oncomplete = () => finish(true);
+      tx.onerror = () => finish(false);
+      tx.onabort = () => finish(false);
     } catch {
-      resolve(false);
+      finish(false);
     }
   });
 }
@@ -704,10 +801,24 @@ export async function savePendingRenderCheckpoint(
   if (!db) return;
   try {
     await new Promise<void>((resolve) => {
-      const tx = db.transaction(STORE_CHECKPOINTS, "readwrite");
-      tx.objectStore(STORE_CHECKPOINTS).put(checkpoint, checkpoint.kind);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
+      let done = false;
+      const finish = () => {
+        if (!done) {
+          done = true;
+          globalThis.clearTimeout(tid);
+          resolve();
+        }
+      };
+      const tid = globalThis.setTimeout(finish, 3000);
+      try {
+        const tx = db.transaction(STORE_CHECKPOINTS, "readwrite");
+        tx.objectStore(STORE_CHECKPOINTS).put(checkpoint, checkpoint.kind);
+        tx.oncomplete = finish;
+        tx.onerror = finish;
+        tx.onabort = finish;
+      } catch {
+        finish();
+      }
     });
   } catch {
     // ignore
@@ -751,29 +862,50 @@ export async function clearEncodedRenderSegments(checkpointId?: string): Promise
   try {
     if (!db.objectStoreNames.contains(STORE_ENCODED_SEGMENTS)) return;
     const all = await new Promise<PersistedEncodedSegmentRecord[]>((resolve) => {
+      let done = false;
+      const finish = (val: PersistedEncodedSegmentRecord[]) => {
+        if (!done) {
+          done = true;
+          globalThis.clearTimeout(tid);
+          resolve(val);
+        }
+      };
+      const tid = globalThis.setTimeout(() => finish([]), 4000);
       try {
         const tx = db.transaction(STORE_ENCODED_SEGMENTS, "readonly");
+        tx.onabort = () => finish([]);
+        tx.onerror = () => finish([]);
         const req = tx.objectStore(STORE_ENCODED_SEGMENTS).getAll();
         req.onsuccess = () =>
-          resolve(Array.isArray(req.result) ? (req.result as PersistedEncodedSegmentRecord[]) : []);
-        req.onerror = () => resolve([]);
+          finish(Array.isArray(req.result) ? (req.result as PersistedEncodedSegmentRecord[]) : []);
+        req.onerror = () => finish([]);
       } catch {
-        resolve([]);
+        finish([]);
       }
     });
     const toDelete = all.filter((r) => !checkpointId || r.checkpointId === checkpointId);
     if (toDelete.length === 0) return;
     await new Promise<void>((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (!done) {
+          done = true;
+          globalThis.clearTimeout(tid);
+          resolve();
+        }
+      };
+      const tid = globalThis.setTimeout(finish, 4000);
       try {
         const tx = db.transaction(STORE_ENCODED_SEGMENTS, "readwrite");
         const store = tx.objectStore(STORE_ENCODED_SEGMENTS);
         for (const r of toDelete) {
           store.delete(r.id);
         }
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => resolve();
+        tx.oncomplete = finish;
+        tx.onerror = finish;
+        tx.onabort = finish;
       } catch {
-        resolve();
+        finish();
       }
     });
   } finally {
@@ -831,13 +963,23 @@ export async function saveEncodedRenderSegment(params: {
   try {
     if (!db.objectStoreNames.contains(STORE_ENCODED_SEGMENTS)) return;
     await new Promise<void>((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (!done) {
+          done = true;
+          globalThis.clearTimeout(tid);
+          resolve();
+        }
+      };
+      const tid = globalThis.setTimeout(finish, 5000);
       try {
         const tx = db.transaction(STORE_ENCODED_SEGMENTS, "readwrite");
         tx.objectStore(STORE_ENCODED_SEGMENTS).put(record);
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => resolve();
+        tx.oncomplete = finish;
+        tx.onerror = finish;
+        tx.onabort = finish;
       } catch {
-        resolve();
+        finish();
       }
     });
   } finally {
@@ -859,16 +1001,27 @@ export async function loadEncodedRenderSegments(params: {
     try {
       if (db.objectStoreNames.contains(STORE_ENCODED_SEGMENTS)) {
         records = await new Promise<PersistedEncodedSegmentRecord[]>((resolve) => {
+          let done = false;
+          const finish = (val: PersistedEncodedSegmentRecord[]) => {
+            if (!done) {
+              done = true;
+              globalThis.clearTimeout(tid);
+              resolve(val);
+            }
+          };
+          const tid = globalThis.setTimeout(() => finish([]), 5000);
           try {
             const tx = db.transaction(STORE_ENCODED_SEGMENTS, "readonly");
+            tx.onabort = () => finish([]);
+            tx.onerror = () => finish([]);
             const req = tx.objectStore(STORE_ENCODED_SEGMENTS).getAll();
             req.onsuccess = () =>
-              resolve(
+              finish(
                 Array.isArray(req.result) ? (req.result as PersistedEncodedSegmentRecord[]) : [],
               );
-            req.onerror = () => resolve([]);
+            req.onerror = () => finish([]);
           } catch {
-            resolve([]);
+            finish([]);
           }
         });
       }
@@ -982,10 +1135,24 @@ export async function clearPendingRenderCheckpoint(kind: RenderSourceKind): Prom
   if (!db) return;
   try {
     await new Promise<void>((resolve) => {
-      const tx = db.transaction(STORE_CHECKPOINTS, "readwrite");
-      tx.objectStore(STORE_CHECKPOINTS).delete(kind);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
+      let done = false;
+      const finish = () => {
+        if (!done) {
+          done = true;
+          globalThis.clearTimeout(tid);
+          resolve();
+        }
+      };
+      const tid = globalThis.setTimeout(finish, 3000);
+      try {
+        const tx = db.transaction(STORE_CHECKPOINTS, "readwrite");
+        tx.objectStore(STORE_CHECKPOINTS).delete(kind);
+        tx.oncomplete = finish;
+        tx.onerror = finish;
+        tx.onabort = finish;
+      } catch {
+        finish();
+      }
     });
   } catch {
     // ignore
@@ -1006,10 +1173,25 @@ export async function loadPendingRenderCheckpoint<K extends RenderSourceKind>(
   if (db) {
     try {
       raw = await new Promise<PendingRenderCheckpoint | undefined>((resolve) => {
-        const tx = db.transaction(STORE_CHECKPOINTS, "readonly");
-        const req = tx.objectStore(STORE_CHECKPOINTS).get(kind);
-        req.onsuccess = () => resolve(req.result as PendingRenderCheckpoint | undefined);
-        req.onerror = () => resolve(undefined);
+        let done = false;
+        const finish = (val: PendingRenderCheckpoint | undefined) => {
+          if (!done) {
+            done = true;
+            globalThis.clearTimeout(tid);
+            resolve(val);
+          }
+        };
+        const tid = globalThis.setTimeout(() => finish(undefined), 3000);
+        try {
+          const tx = db.transaction(STORE_CHECKPOINTS, "readonly");
+          tx.onabort = () => finish(undefined);
+          tx.onerror = () => finish(undefined);
+          const req = tx.objectStore(STORE_CHECKPOINTS).get(kind);
+          req.onsuccess = () => finish(req.result as PendingRenderCheckpoint | undefined);
+          req.onerror = () => finish(undefined);
+        } catch {
+          finish(undefined);
+        }
       });
     } finally {
       db.close();

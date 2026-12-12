@@ -317,12 +317,133 @@ export function getOrCreateSubAudibleKeepAliveWavUrl(): string {
   return "";
 }
 
+export interface MediaRecorderStopLike {
+  readonly state?: string;
+  requestData?: () => void;
+  stop: () => void;
+  addEventListener?: (
+    type: string,
+    listener: () => void,
+    options?: { once?: boolean },
+  ) => void;
+  removeEventListener?: (type: string, listener: () => void) => void;
+  onstop?: ((ev: any) => any) | null;
+  onerror?: ((ev: any) => any) | null;
+}
+
+/**
+ * Stops a `MediaRecorder` without risking the notorious iOS Safari WebKit `95%` deadlock
+ * inside `MediaRecorderPrivateAVAssetWriter::stopRecording` / `finishWritingWithCompletionHandler:`.
+ *
+ * Safeguards:
+ * 1. Flushes any buffered media via `requestData()` before `stop()`.
+ * 2. Resolves immediately if `recorder.state === "inactive"` or `stop()` throws `InvalidStateError`.
+ * 3. Listens to `stop`, `error`, AND `abortSignal` (so tapping "× Спри" unblocks in 0ms).
+ * 4. Nudges `MediaStreamTrack.stop()` after 650ms if WebKit `AVAssetWriter` is waiting on live track EOS,
+ *    and enforces a hard upper timeout (`timeoutMs`, default 2200ms) so rendering can NEVER hang at 95–98%.
+ */
+export async function stopMediaRecorderSafely(
+  recorder: MediaRecorderStopLike | null | undefined,
+  opts?: {
+    streamsToStop?: Array<
+      { getTracks?: () => Array<{ stop?: () => void }> } | null | undefined
+    >;
+    abortSignal?: AbortSignal;
+    timeoutMs?: number;
+  },
+): Promise<void> {
+  const stopAllTracks = () => {
+    for (const s of opts?.streamsToStop || []) {
+      try {
+        s?.getTracks?.().forEach((tr) => {
+          try {
+            tr.stop?.();
+          } catch {}
+        });
+      } catch {}
+    }
+  };
+
+  if (!recorder || recorder.state === "inactive") {
+    stopAllTracks();
+    return;
+  }
+
+  const maxWaitMs = Math.max(120, opts?.timeoutMs ?? 2200);
+  const trackNudgeMs = Math.min(650, Math.max(60, Math.floor(maxWaitMs * 0.4)));
+
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    const prevOnStop = recorder.onstop;
+    const prevOnError = recorder.onerror;
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      globalThis.clearTimeout(hardTid);
+      globalThis.clearTimeout(nudgeTid);
+      try {
+        recorder.removeEventListener?.("stop", finish);
+        recorder.removeEventListener?.("error", finish);
+      } catch {}
+      opts?.abortSignal?.removeEventListener("abort", finish);
+      recorder.onstop = prevOnStop ?? null;
+      recorder.onerror = prevOnError ?? null;
+      stopAllTracks();
+      resolve();
+    };
+
+    const nudgeTid = globalThis.setTimeout(() => {
+      if (!settled) {
+        stopAllTracks();
+      }
+    }, trackNudgeMs);
+
+    const hardTid = globalThis.setTimeout(finish, maxWaitMs);
+
+    if (typeof recorder.addEventListener === "function") {
+      recorder.addEventListener("stop", finish, { once: true });
+      recorder.addEventListener("error", finish, { once: true });
+    }
+    recorder.onstop = (ev: unknown) => {
+      try {
+        prevOnStop?.(ev);
+      } catch {}
+      finish();
+    };
+    recorder.onerror = (ev: unknown) => {
+      try {
+        prevOnError?.(ev);
+      } catch {}
+      finish();
+    };
+    opts?.abortSignal?.addEventListener("abort", finish, { once: true });
+
+    try {
+      if (recorder.state === "recording" || recorder.state === "paused") {
+        recorder.requestData?.();
+      }
+    } catch {}
+
+    try {
+      if (recorder.state !== "inactive") {
+        recorder.stop();
+      } else {
+        finish();
+      }
+    } catch {
+      finish();
+    }
+  });
+}
+
 export interface BackgroundKeepAliveSession {
   updateProgress: (pct: number, stage: string, title?: string) => void;
   markCompleted: (title?: string) => void;
   canRequestPip: () => boolean;
   isPipActive: () => boolean;
   togglePictureInPicture: () => Promise<boolean>;
+  getUnlockedAudioContext: () => AudioContext | null;
   release: () => void;
 }
 
@@ -345,6 +466,7 @@ export function startIosBackgroundRenderKeepAlive(initialTitle: string): Backgro
       canRequestPip: () => false,
       isPipActive: () => false,
       togglePictureInPicture: async () => false,
+      getUnlockedAudioContext: () => null,
       release: () => {},
     };
   }
@@ -373,7 +495,7 @@ export function startIosBackgroundRenderKeepAlive(initialTitle: string): Backgro
     }
   } catch {}
 
-  // 2. WebAudio Oscillator backup (fire-and-forget resume, NEVER awaited!)
+  // 2. WebAudio Oscillator backup unlocked synchronously inside user tap (48kHz studio clock, fire-and-forget resume)
   let keepAliveCtx: AudioContext | null = null;
   let keepAliveOsc: OscillatorNode | null = null;
   try {
@@ -381,7 +503,11 @@ export function startIosBackgroundRenderKeepAlive(initialTitle: string): Backgro
       window.AudioContext ||
       (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
     if (Ctx) {
-      keepAliveCtx = new Ctx();
+      try {
+        keepAliveCtx = new Ctx({ sampleRate: 48000 });
+      } catch {
+        keepAliveCtx = new Ctx();
+      }
       void resumeAudioContextWithTimeout(keepAliveCtx, 150);
       const gain = keepAliveCtx.createGain();
       gain.gain.value = 0.00002;
@@ -596,6 +722,10 @@ export function startIosBackgroundRenderKeepAlive(initialTitle: string): Backgro
     canRequestPip,
     isPipActive,
     togglePictureInPicture,
+    getUnlockedAudioContext() {
+      if (released || !keepAliveCtx || keepAliveCtx.state === "closed") return null;
+      return keepAliveCtx;
+    },
     release() {
       if (released) return;
       released = true;

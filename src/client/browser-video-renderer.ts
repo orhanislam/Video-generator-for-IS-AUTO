@@ -56,6 +56,7 @@ import type { ClientCarListing, ClientCarPhoto } from "./api";
 import {
   awaitWithTimeout,
   resumeAudioContextWithTimeout,
+  stopMediaRecorderSafely,
   yieldUnthrottledRenderTick,
 } from "./ios-background-keepalive";
 
@@ -1570,6 +1571,13 @@ async function encodeBrowserVideoWithWebCodecs(params: {
       "avc1.42e029",
       "avc1.420029",
       "avc1.42e02a",
+      "avc1.42002a",
+      "avc1.42e032",
+      "avc1.420032",
+      "avc1.4d4032",
+      "avc1.640032",
+      "avc1.42e033",
+      "avc1.640033",
       "avc1.4d4029",
       "avc1.4d402a",
       "avc1.640029",
@@ -1874,136 +1882,147 @@ export async function renderCarVideoInBrowser(params: {
         audioCtx = new AudioContext();
       }
       const liveAudioCtx = audioCtx;
-      // Fallback: Mux 30fps Canvas stream + single sample-locked Real Bulgarian TTS Audio stream
+      if (liveAudioCtx.state !== "running") {
+        await resumeAudioContextWithTimeout(liveAudioCtx, 160);
+      }
+      const hasRunningAudio = liveAudioCtx.state === "running";
+
+      // Fallback: Mux 30fps Canvas stream + single sample-locked Real Bulgarian TTS Audio stream (only if AudioContext is running!)
       const videoStream = canvas.captureStream(30);
-      const dest = liveAudioCtx.createMediaStreamDestination();
-      const src = liveAudioCtx.createBufferSource();
-      src.buffer = unifiedMasterBuffer;
-      src.connect(dest);
+      let dest: MediaStreamAudioDestinationNode | null = null;
+      let src: AudioBufferSourceNode | null = null;
+      if (hasRunningAudio) {
+        dest = liveAudioCtx.createMediaStreamDestination();
+        src = liveAudioCtx.createBufferSource();
+        src.buffer = unifiedMasterBuffer;
+        src.connect(dest);
+      }
 
       const combined = new MediaStream([
         ...videoStream.getVideoTracks(),
-        ...dest.stream.getAudioTracks(),
+        ...(dest ? dest.stream.getAudioTracks() : []),
       ]);
 
-    const mimeCandidates = [
-      "video/mp4;codecs=avc1.42E01E,mp4a.40.2",
-      "video/mp4",
-      "video/webm;codecs=vp9,opus",
-      "video/webm",
-    ];
-    const chosenMime = mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || "";
+      const mimeCandidates = hasRunningAudio
+        ? [
+            "video/mp4;codecs=avc1.42E01E,mp4a.40.2",
+            "video/mp4",
+            "video/webm;codecs=vp9,opus",
+            "video/webm",
+          ]
+        : [
+            "video/mp4;codecs=avc1.42E01E",
+            "video/mp4",
+            "video/webm;codecs=vp9",
+            "video/webm",
+          ];
+      const chosenMime = mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || "";
 
-    const recorder = new MediaRecorder(combined, {
-      ...(chosenMime ? { mimeType: chosenMime } : {}),
-      videoBitsPerSecond: 8_000_000,
-    });
+      const recorder = new MediaRecorder(combined, {
+        ...(chosenMime ? { mimeType: chosenMime } : {}),
+        videoBitsPerSecond: 8_000_000,
+      });
 
-    const chunks: BlobPart[] = [];
-    recorder.ondataavailable = (ev) => {
-      if (ev.data && ev.data.size > 0) chunks.push(ev.data);
-    };
-
-    const donePromise = new Promise<Blob>((resolve) => {
-      recorder.onstop = () => {
-        resolve(new Blob(chunks, { type: chosenMime || "video/webm" }));
+      const chunks: BlobPart[] = [];
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) chunks.push(ev.data);
       };
-    });
 
-    // Start MediaRecorder & schedule audio simultaneously against the WebAudio hardware sample clock
-    if (liveAudioCtx.state !== "running") {
-      await resumeAudioContextWithTimeout(liveAudioCtx, 160);
-    }
-    const audioStartCtxTime = liveAudioCtx.currentTime + 0.025;
-    const startPerf = performance.now() + 25;
-    let audioEnded = false;
-    src.onended = () => {
-      audioEnded = true;
-    };
-    src.start(audioStartCtxTime);
-    recorder.start(250);
+      const audioStartCtxTime = liveAudioCtx.currentTime + 0.025;
+      const startPerf = performance.now() + 25;
+      let audioEnded = false;
+      if (src) {
+        src.onended = () => {
+          audioEnded = true;
+        };
+        src.start(audioStartCtxTime);
+      }
+      recorder.start(250);
 
-    let lastCtxTime = liveAudioCtx.currentTime;
-    let lastCtxAdvancePerf = performance.now();
-    let syncedAudioSec = Math.max(0, lastCtxTime - audioStartCtxTime);
-    let syncedPerfSec = (lastCtxAdvancePerf - startPerf) / 1000;
+      let lastCtxTime = liveAudioCtx.currentTime;
+      let lastCtxAdvancePerf = performance.now();
+      let syncedAudioSec = Math.max(0, lastCtxTime - audioStartCtxTime);
+      let syncedPerfSec = (lastCtxAdvancePerf - startPerf) / 1000;
 
-    await new Promise<void>((resolve) => {
-      const timer = window.setInterval(() => {
-        if (liveAudioCtx.state === "suspended") {
-          void liveAudioCtx.resume().catch(() => {});
-        }
-        const nowPerf = performance.now();
-        const ctxNow = liveAudioCtx.currentTime;
-        if (ctxNow > lastCtxTime + 0.0005) {
-          lastCtxTime = ctxNow;
-          lastCtxAdvancePerf = nowPerf;
-          syncedAudioSec = ctxNow - audioStartCtxTime;
-          syncedPerfSec = (nowPerf - startPerf) / 1000;
-        }
+      await new Promise<void>((resolve) => {
+        const timer = window.setInterval(() => {
+          if (liveAudioCtx.state === "suspended") {
+            void liveAudioCtx.resume().catch(() => {});
+          }
+          const nowPerf = performance.now();
+          const ctxNow = liveAudioCtx.currentTime;
+          if (ctxNow > lastCtxTime + 0.0005) {
+            lastCtxTime = ctxNow;
+            lastCtxAdvancePerf = nowPerf;
+            syncedAudioSec = ctxNow - audioStartCtxTime;
+            syncedPerfSec = (nowPerf - startPerf) / 1000;
+          }
 
-        const perfElapsedSec = (nowPerf - startPerf) / 1000;
-        const elapsedSec = Math.max(
-          0,
-          nowPerf - lastCtxAdvancePerf < 150
-            ? ctxNow - audioStartCtxTime
-            : syncedAudioSec + (perfElapsedSec - syncedPerfSec),
-        );
+          const perfElapsedSec = (nowPerf - startPerf) / 1000;
+          const elapsedSec = Math.max(
+            0,
+            hasRunningAudio && nowPerf - lastCtxAdvancePerf < 150
+              ? ctxNow - audioStartCtxTime
+              : syncedAudioSec + (perfElapsedSec - syncedPerfSec),
+          );
 
-        const doneByTime =
-          elapsedSec >= exactDurationSec ||
-          (audioEnded && elapsedSec >= exactDurationSec - 0.03);
-        const emergencyTimeout = perfElapsedSec >= exactDurationSec + 1.5;
-        if (doneByTime || emergencyTimeout) {
-          window.clearInterval(timer);
-          resolve();
-          return;
-        }
+          const doneByTime =
+            elapsedSec >= exactDurationSec ||
+            (audioEnded && elapsedSec >= exactDurationSec - 0.03);
+          const emergencyTimeout = perfElapsedSec >= exactDurationSec + 1.5;
+          if (doneByTime || emergencyTimeout) {
+            window.clearInterval(timer);
+            resolve();
+            return;
+          }
 
-        const renderT = Math.min(exactDurationSec, elapsedSec);
-        renderBrowserFrame({
-          ctx,
-          W,
-          H,
-          t: renderT,
-          shots,
-          phrases,
-          car,
-          branding: req.branding,
-          aspectRatio: req.aspectRatio,
-          framingMode: req.framingMode,
-        });
-        params.onProgress?.(
-          Math.min(98, 30 + Math.round((renderT / exactDurationSec) * 68)),
-          `Запис на 1080p видео + български глас (${Math.round((renderT / exactDurationSec) * 100)}%)...`,
-        );
-      }, 16);
-    });
+          const renderT = Math.min(exactDurationSec, elapsedSec);
+          renderBrowserFrame({
+            ctx,
+            W,
+            H,
+            t: renderT,
+            shots,
+            phrases,
+            car,
+            branding: req.branding,
+            aspectRatio: req.aspectRatio,
+            framingMode: req.framingMode,
+          });
+          params.onProgress?.(
+            Math.min(98, 30 + Math.round((renderT / exactDurationSec) * 68)),
+            `Запис на 1080p видео + български глас (${Math.round((renderT / exactDurationSec) * 100)}%)...`,
+          );
+        }, 16);
+      });
 
-    // Render clean closing frame & stop MediaRecorder immediately without post-speech tail padding
-    renderBrowserFrame({
-      ctx,
-      W,
-      H,
-      t: exactDurationSec,
-      shots,
-      phrases,
-      car,
-      branding: req.branding,
-      aspectRatio: req.aspectRatio,
-      framingMode: req.framingMode,
-    });
-    params.onProgress?.(98, "Финализиране и запис на последните кадри...");
-    try {
-      recorder.requestData();
-    } catch {}
-
-    recorder.stop();
-    videoBlob = await donePromise;
-    try {
-      videoStream.getTracks().forEach((tr) => tr.stop());
-      dest.stream.getTracks().forEach((tr) => tr.stop());
-    } catch {}
+      // Render clean closing frame & stop MediaRecorder safely without WebKit AVAssetWriter hang
+      renderBrowserFrame({
+        ctx,
+        W,
+        H,
+        t: exactDurationSec,
+        shots,
+        phrases,
+        car,
+        branding: req.branding,
+        aspectRatio: req.aspectRatio,
+        framingMode: req.framingMode,
+      });
+      params.onProgress?.(98, "Финализиране и запис на последните кадри...");
+      try {
+        src?.stop();
+      } catch {}
+      await stopMediaRecorderSafely(recorder, {
+        streamsToStop: [combined, videoStream, dest?.stream],
+        timeoutMs: 2200,
+      });
+      const cleanMime = chosenMime.includes("mp4")
+        ? "video/mp4"
+        : chosenMime
+          ? "video/webm"
+          : "video/mp4";
+      videoBlob = new Blob(chunks, { type: cleanMime });
     }
 
     const videoUrl = URL.createObjectURL(videoBlob);

@@ -248,12 +248,17 @@ export function isLikelyMp4Container(input: ArrayBuffer | Uint8Array): boolean {
   );
 }
 
-/**
- * Extracts raw AAC frames from a standard OR fragmented MP4 / M4A / MOV buffer and returns
- * a universal ADTS `.aac` stream ready for `AudioContext.decodeAudioData()`.
- */
-export function extractAdtsAacFromMp4Buffer(input: ArrayBuffer | Uint8Array): Uint8Array | null {
-  const u8 = input instanceof Uint8Array ? input : new Uint8Array(input);
+export interface ExtractedRawAacTrack {
+  sampleRate: number;
+  numberOfChannels: number;
+  audioSpecificConfig: Uint8Array;
+  frames: Uint8Array[];
+}
+
+function locateMp4AacTrackFrames(u8: Uint8Array): {
+  codec: AacCodecInfo;
+  frames: Array<{ offset: number; size: number }>;
+} | null {
   if (!isLikelyMp4Container(u8)) return null;
 
   const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
@@ -391,7 +396,7 @@ export function extractAdtsAacFromMp4Buffer(input: ArrayBuffer | Uint8Array): Ui
     }
   }
 
-  // 2. Also extract samples from fragmented `moof` + `mdat` boxes (fMP4 / iOS Voice Memos / DASH M4A!)
+  // 2. Also extract samples from fragmented `moof` + `mdat` boxes (fMP4 / iOS MediaRecorder / Voice Memos!)
   for (let bIdx = 0; bIdx < topBoxes.length; bIdx++) {
     const box = topBoxes[bIdx];
     if (box.type !== "moof") continue;
@@ -421,8 +426,8 @@ export function extractAdtsAacFromMp4Buffer(input: ArrayBuffer | Uint8Array): Ui
         }
         p += 8;
       }
-      if (tfhdFlags & 0x000002) p += 4; // sample_description_index
-      if (tfhdFlags & 0x000008) p += 4; // default_sample_duration
+      if (tfhdFlags & 0x000002) p += 4;
+      if (tfhdFlags & 0x000008) p += 4;
 
       let defaultSampleSize = trexDefaultSizeByTrack.get(trackId) || 0;
       if (tfhdFlags & 0x000010) {
@@ -450,17 +455,17 @@ export function extractAdtsAacFromMp4Buffer(input: ArrayBuffer | Uint8Array): Ui
           }
           tp += 4;
         }
-        if (trunFlags & 0x000004) tp += 4; // first_sample_flags
+        if (trunFlags & 0x000004) tp += 4;
 
         for (let i = 0; i < sampleCount; i++) {
-          if (trunFlags & 0x000100) tp += 4; // sample_duration
+          if (trunFlags & 0x000100) tp += 4;
           let sz = defaultSampleSize;
           if (trunFlags & 0x000200) {
             if (tp + 4 <= trun.end) sz = readU32(dv, tp);
             tp += 4;
           }
-          if (trunFlags & 0x000400) tp += 4; // sample_flags
-          if (trunFlags & 0x000800) tp += 4; // sample_composition_time_offset
+          if (trunFlags & 0x000400) tp += 4;
+          if (trunFlags & 0x000800) tp += 4;
 
           if (sz > 0 && curOffset >= 0 && curOffset + sz <= u8.length) {
             frames.push({ offset: curOffset, size: sz });
@@ -473,6 +478,62 @@ export function extractAdtsAacFromMp4Buffer(input: ArrayBuffer | Uint8Array): Ui
   }
 
   if (frames.length === 0) return null;
+  return { codec: selectedCodec, frames };
+}
+
+/**
+ * Extracts raw ISO-BMFF AAC access units (without ADTS headers) + 2-byte `AudioSpecificConfig`
+ * directly from a standard or fragmented MP4 / M4A container so they can be muxed straight into `mp4-muxer`.
+ */
+export function extractRawAacFramesFromMp4Buffer(
+  input: ArrayBuffer | Uint8Array,
+): ExtractedRawAacTrack | null {
+  const u8 = input instanceof Uint8Array ? input : new Uint8Array(input);
+  const located = locateMp4AacTrackFrames(u8);
+  if (!located) return null;
+
+  const { codec, frames } = located;
+  const srIdx = Math.max(0, Math.min(MPEG4_SAMPLE_RATES.length - 1, codec.sampleRateIndex));
+  const sampleRate = MPEG4_SAMPLE_RATES[srIdx] || 48000;
+  const numberOfChannels = Math.max(1, Math.min(2, codec.channelConfig || 2));
+  const aot = (codec.adtsProfileMinus1 & 0x03) + 1;
+  const b0 = ((aot & 0x1f) << 3) | ((srIdx >> 1) & 0x07);
+  const b1 = ((srIdx & 0x01) << 7) | ((numberOfChannels & 0x0f) << 3);
+  const audioSpecificConfig = new Uint8Array([b0, b1]);
+
+  const rawFrames: Uint8Array[] = [];
+  for (const f of frames) {
+    const alreadyAdts =
+      f.size > 9 && u8[f.offset] === 0xff && (u8[f.offset + 1] & 0xf6) === 0xf0;
+    if (alreadyAdts) {
+      const hdrLen = (u8[f.offset + 1] & 0x01) === 0 ? 9 : 7;
+      if (f.size > hdrLen) {
+        rawFrames.push(u8.slice(f.offset + hdrLen, f.offset + f.size));
+      }
+    } else {
+      rawFrames.push(u8.slice(f.offset, f.offset + f.size));
+    }
+  }
+
+  if (rawFrames.length === 0) return null;
+  return {
+    sampleRate,
+    numberOfChannels,
+    audioSpecificConfig,
+    frames: rawFrames,
+  };
+}
+
+/**
+ * Extracts raw AAC frames from a standard OR fragmented MP4 / M4A / MOV buffer and returns
+ * a universal ADTS `.aac` stream ready for `AudioContext.decodeAudioData()`.
+ */
+export function extractAdtsAacFromMp4Buffer(input: ArrayBuffer | Uint8Array): Uint8Array | null {
+  const u8 = input instanceof Uint8Array ? input : new Uint8Array(input);
+  const located = locateMp4AacTrackFrames(u8);
+  if (!located) return null;
+
+  const { codec: selectedCodec, frames } = located;
 
   // Assemble ADTS AAC stream
   let totalBytes = 0;
