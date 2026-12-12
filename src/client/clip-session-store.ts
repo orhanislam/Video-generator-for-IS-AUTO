@@ -202,7 +202,11 @@ export async function restoreClipStudioSessionFromIdb(): Promise<{
       );
       const dummyVideo = document.createElement("video");
       dummyVideo.muted = true;
+      dummyVideo.defaultMuted = true;
       dummyVideo.playsInline = true;
+      dummyVideo.preload = "auto";
+      dummyVideo.setAttribute("playsinline", "true");
+      dummyVideo.setAttribute("webkit-playsinline", "true");
 
       const { heroDataUrl: _hd, ...rest } = item;
       hydratedClips.push({

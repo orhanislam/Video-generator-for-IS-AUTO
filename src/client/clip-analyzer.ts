@@ -109,15 +109,73 @@ async function getBrowserVideoClipClassifier(): Promise<any | null> {
 export function ensureOffscreenVideoHost(): HTMLElement | null {
   if (typeof document === "undefined" || !document.body) return null;
   let host = document.getElementById("is-auto-video-decode-host");
+  // CRITICAL FOR iOS SAFARI & LOW POWER MODE:
+  // Keep the 2x2px decode container INSIDE the viewport (left:0; bottom:0) rather than left:-9999px!
+  // WebKit's viewport intersection observer suspends hardware VideoToolbox CVPixelBuffer decoding
+  // and leaves programmatic `video.play()` promises pending forever on offscreen (-9999px) videos.
+  const inViewportCss =
+    "position:fixed;left:0;bottom:0;width:2px;height:2px;opacity:0.01;pointer-events:none;overflow:hidden;z-index:0;";
   if (!host) {
     host = document.createElement("div");
     host.id = "is-auto-video-decode-host";
-    // Important: NEVER use display:none or visibility:hidden — iOS WebKit suspends CVPixelBuffer video decoding!
-    host.style.cssText =
-      "position:fixed;left:-9999px;top:0;width:2px;height:2px;opacity:0.001;pointer-events:none;overflow:hidden;z-index:-1;";
+    host.style.cssText = inViewportCss;
     document.body.appendChild(host);
+  } else if (host.style.left === "-9999px") {
+    host.style.cssText = inViewportCss;
   }
   return host;
+}
+
+/**
+ * Creates a pristine `<video>` element attached to the in-viewport decode host.
+ * Always use a fresh element after `releaseVideoElementDecoder()` so WebKit never wedges
+ * a previously-emptied `MediaPlayerPrivateAVFoundationObjC` pipeline when switching clips.
+ */
+export function createCleanDecoderVideoElement(): HTMLVideoElement {
+  const video = document.createElement("video");
+  video.muted = true;
+  video.defaultMuted = true;
+  video.playsInline = true;
+  video.preload = "auto";
+  video.setAttribute("playsinline", "true");
+  video.setAttribute("webkit-playsinline", "true");
+  video.style.cssText = "width:2px;height:2px;object-fit:contain;";
+  // Do NOT set video.crossOrigin on local blob: URLs — triggers iOS WebKit hardware video surface bugs!
+  const host = ensureOffscreenVideoHost();
+  if (host) host.appendChild(video);
+  return video;
+}
+
+/**
+ * Calls `video.play()` bounded by a strict timeout so an unfulfilled iOS Safari / Low Power Mode
+ * media play promise (after transient user gesture expiry) can NEVER freeze the render pipeline.
+ */
+export async function playVideoWithTimeout(
+  video: HTMLVideoElement,
+  timeoutMs = 320,
+): Promise<boolean> {
+  try {
+    const playPromise = video.play();
+    if (!playPromise || typeof playPromise.then !== "function") {
+      return true;
+    }
+    let won = false;
+    await Promise.race([
+      playPromise
+        .then(() => {
+          won = true;
+        })
+        .catch(() => {
+          won = false;
+        }),
+      new Promise<void>((resolve) => {
+        globalThis.setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+    return won;
+  } catch {
+    return false;
+  }
 }
 
 export function loadVideoElementFromFile(
@@ -125,25 +183,15 @@ export function loadVideoElementFromFile(
 ): Promise<{ video: HTMLVideoElement; url: string }> {
   return new Promise((resolve, reject) => {
     const url = URL.createObjectURL(file);
-    const video = document.createElement("video");
-    video.muted = true;
-    video.defaultMuted = true;
-    video.playsInline = true;
-    video.setAttribute("playsinline", "true");
-    video.setAttribute("webkit-playsinline", "true");
-    video.preload = "auto";
-    video.style.cssText = "width:2px;height:2px;object-fit:contain;";
-    // Do NOT set video.crossOrigin on local blob: URLs — triggers iOS WebKit hardware video surface bugs!
-    const host = ensureOffscreenVideoHost();
-    if (host) host.appendChild(video);
+    const video = createCleanDecoderVideoElement();
     video.src = url;
 
     let settled = false;
-    let primeTimer = 0;
-    const timer = window.setTimeout(() => {
+    let primeTimer: ReturnType<typeof globalThis.setTimeout> | number = 0;
+    const timer = globalThis.setTimeout(() => {
       if (settled) return;
       settled = true;
-      window.clearTimeout(primeTimer);
+      globalThis.clearTimeout(primeTimer);
       video.remove();
       URL.revokeObjectURL(url);
       reject(new Error(`Таймаут при зареждане на видео клипа ${file.name}.`));
@@ -152,8 +200,8 @@ export function loadVideoElementFromFile(
     const finishOk = () => {
       if (settled) return;
       settled = true;
-      window.clearTimeout(timer);
-      window.clearTimeout(primeTimer);
+      globalThis.clearTimeout(timer);
+      globalThis.clearTimeout(primeTimer);
       resolve({ video, url });
     };
 
@@ -172,26 +220,35 @@ export function loadVideoElementFromFile(
         return;
       }
       // On iOS Safari (especially Low Power Mode / HEVC), loadedmetadata fires at readyState=1
-      // and waits for play() or currentTime nudge before decoding the first CVPixelBuffer frame.
-      primeTimer = window.setTimeout(async () => {
+      // and waits for a currentTime > 0 nudge or bounded play() before decoding the first CVPixelBuffer frame.
+      try {
+        if (video.currentTime === 0) {
+          video.currentTime = 0.001;
+        }
+      } catch {}
+      primeTimer = globalThis.setTimeout(async () => {
         if (settled) return;
-        try {
-          await video.play();
-          video.pause();
-        } catch {
-          try {
-            video.currentTime = 0.001;
-          } catch {}
+        if (video.readyState < 2) {
+          const played = await playVideoWithTimeout(video, 300);
+          if (played) {
+            try {
+              video.pause();
+            } catch {}
+          } else {
+            try {
+              video.currentTime = 0.002;
+            } catch {}
+          }
         }
         finishOk();
-      }, 380);
+      }, 280);
     };
 
     video.onerror = () => {
       if (settled) return;
       settled = true;
-      window.clearTimeout(timer);
-      window.clearTimeout(primeTimer);
+      globalThis.clearTimeout(timer);
+      globalThis.clearTimeout(primeTimer);
       video.remove();
       URL.revokeObjectURL(url);
       reject(
