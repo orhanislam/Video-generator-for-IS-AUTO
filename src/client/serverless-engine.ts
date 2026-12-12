@@ -123,6 +123,9 @@ async function getSeed(forceFresh = false): Promise<BootstrapResponse> {
     : `v=${encodeURIComponent(BUILD_TAG)}_${minuteBucket}`;
   const res = await fetch(`./static-data/bootstrap.json?${cacheBust}`, {
     cache: "no-store",
+    ...(typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+      ? { signal: AbortSignal.timeout(8000) }
+      : {}),
   });
   if (!res.ok) throw new Error("Неуспешно зареждане на статичния каталог.");
   cachedSeed = (await res.json()) as BootstrapResponse;
@@ -272,7 +275,12 @@ export async function loadStaticCarBundle(carId: string): Promise<StaticCarBundl
     const versionTag = seedCar?.scannedAt ? `${BUILD_TAG}_${seedCar.scannedAt}` : BUILD_TAG;
     const res = await fetch(
       `./static-data/cars/${encodeURIComponent(carId)}.json?v=${encodeURIComponent(versionTag)}`,
-      { cache: "no-cache" },
+      {
+        cache: "no-cache",
+        ...(typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+          ? { signal: AbortSignal.timeout(4500) }
+          : {}),
+      },
     );
     if (res.ok) {
       const raw = (await res.json()) as any;

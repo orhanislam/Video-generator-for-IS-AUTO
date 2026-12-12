@@ -53,6 +53,11 @@ import {
 } from "../shared/halal-natural-audio";
 import { resolveLatestGeminiModels } from "../shared/gemini-model-resolver";
 import type { ClientCarListing, ClientCarPhoto } from "./api";
+import {
+  awaitWithTimeout,
+  resumeAudioContextWithTimeout,
+  yieldUnthrottledRenderTick,
+} from "./ios-background-keepalive";
 
 const FONT_STACK = '"Manrope", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
 
@@ -1465,14 +1470,16 @@ async function encodeBrowserVideoWithWebCodecs(params: {
             Math.min(97, 30 + Math.round(((f + 1) / totalFrames) * 67)),
             `Offline 1080p HD кодиране (${Math.round(((f + 1) / totalFrames) * 100)}%)...`,
           );
+          let drainWaitStart = Date.now();
           while (
             (videoEncoder.encodeQueueSize > 8 || audioEncoder.encodeQueueSize > 12) &&
-            !encoderError
+            !encoderError &&
+            Date.now() - drainWaitStart < 3200
           ) {
-            await new Promise((r) => setTimeout(r, 4));
+            await yieldUnthrottledRenderTick();
           }
           if (f % 15 === 0) {
-            await new Promise((r) => setTimeout(r, 0));
+            await yieldUnthrottledRenderTick();
           }
         }
       }
@@ -1679,26 +1686,32 @@ export async function renderCarVideoInBrowser(params: {
   const H = req.aspectRatio === "9:16" ? 1920 : 1080;
   const syncedSegments = assignSynchronizedPhotosToSegments(car, req.segments);
 
-  // Unlock AudioContext immediately inside the click gesture and keep it alive during async TTS network calls
-  const audioCtx = new AudioContext();
+  // Unlock AudioContext with strict 180ms timeout (never hangs on auto-resume without user gesture!)
+  let audioCtx: AudioContext | null = null;
   let keepAliveOsc: OscillatorNode | null = null;
   let wakeLockSentinel: { release?: () => Promise<void> } | null = null;
   try {
-    await audioCtx.resume().catch(() => {});
-    const zeroGain = audioCtx.createGain();
-    zeroGain.gain.value = 0.00001;
-    keepAliveOsc = audioCtx.createOscillator();
-    keepAliveOsc.frequency.value = 20;
-    keepAliveOsc.connect(zeroGain);
-    zeroGain.connect(audioCtx.destination);
-    keepAliveOsc.start();
+    const Ctx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (Ctx) {
+      audioCtx = new Ctx();
+      await resumeAudioContextWithTimeout(audioCtx, 180);
+      const zeroGain = audioCtx.createGain();
+      zeroGain.gain.value = 0.00001;
+      keepAliveOsc = audioCtx.createOscillator();
+      keepAliveOsc.frequency.value = 20;
+      keepAliveOsc.connect(zeroGain);
+      zeroGain.connect(audioCtx.destination);
+      keepAliveOsc.start();
+    }
   } catch {}
   try {
     const navAny = navigator as unknown as {
       wakeLock?: { request?: (kind: "screen") => Promise<{ release?: () => Promise<void> }> };
     };
-    if (navAny?.wakeLock?.request) {
-      wakeLockSentinel = await navAny.wakeLock.request("screen");
+    if (navAny?.wakeLock?.request && document.visibilityState === "visible") {
+      wakeLockSentinel = await awaitWithTimeout(navAny.wakeLock.request("screen"), 350, null);
     }
   } catch {}
 
@@ -1727,7 +1740,7 @@ export async function renderCarVideoInBrowser(params: {
       geminiVoiceName: req.voiceName || params.geminiVoiceName,
       elevenLabsKey: params.elevenLabsKey,
       elevenLabsVoiceId: req.voiceName || params.elevenLabsVoiceId,
-      audioCtx,
+      audioCtx: audioCtx || undefined,
     });
 
     const FPS = 30;
@@ -1819,8 +1832,8 @@ export async function renderCarVideoInBrowser(params: {
       canvas.toBlob((b) => resolve(b || new Blob()), "image/jpeg", 0.92),
     );
 
-    if (audioCtx.state !== "running") {
-      await audioCtx.resume().catch(() => {});
+    if (audioCtx && audioCtx.state !== "running") {
+      await resumeAudioContextWithTimeout(audioCtx, 160);
     }
 
     // Prime canvas with t = 0 frame BEFORE capturing stream & starting MediaRecorder
@@ -1841,7 +1854,7 @@ export async function renderCarVideoInBrowser(params: {
     let videoBlob: Blob | null = await encodeBrowserVideoWithWebCodecs({
       canvas,
       ctx,
-      audioCtx,
+      audioCtx: (audioCtx || ({} as AudioContext)),
       W,
       H,
       fps: FPS,
@@ -1857,10 +1870,14 @@ export async function renderCarVideoInBrowser(params: {
     });
 
     if (!videoBlob) {
+      if (!audioCtx) {
+        audioCtx = new AudioContext();
+      }
+      const liveAudioCtx = audioCtx;
       // Fallback: Mux 30fps Canvas stream + single sample-locked Real Bulgarian TTS Audio stream
       const videoStream = canvas.captureStream(30);
-      const dest = audioCtx.createMediaStreamDestination();
-      const src = audioCtx.createBufferSource();
+      const dest = liveAudioCtx.createMediaStreamDestination();
+      const src = liveAudioCtx.createBufferSource();
       src.buffer = unifiedMasterBuffer;
       src.connect(dest);
 
@@ -1894,10 +1911,10 @@ export async function renderCarVideoInBrowser(params: {
     });
 
     // Start MediaRecorder & schedule audio simultaneously against the WebAudio hardware sample clock
-    if (audioCtx.state !== "running") {
-      await audioCtx.resume().catch(() => {});
+    if (liveAudioCtx.state !== "running") {
+      await resumeAudioContextWithTimeout(liveAudioCtx, 160);
     }
-    const audioStartCtxTime = audioCtx.currentTime + 0.025;
+    const audioStartCtxTime = liveAudioCtx.currentTime + 0.025;
     const startPerf = performance.now() + 25;
     let audioEnded = false;
     src.onended = () => {
@@ -1906,18 +1923,18 @@ export async function renderCarVideoInBrowser(params: {
     src.start(audioStartCtxTime);
     recorder.start(250);
 
-    let lastCtxTime = audioCtx.currentTime;
+    let lastCtxTime = liveAudioCtx.currentTime;
     let lastCtxAdvancePerf = performance.now();
     let syncedAudioSec = Math.max(0, lastCtxTime - audioStartCtxTime);
     let syncedPerfSec = (lastCtxAdvancePerf - startPerf) / 1000;
 
     await new Promise<void>((resolve) => {
       const timer = window.setInterval(() => {
-        if (audioCtx.state === "suspended") {
-          void audioCtx.resume().catch(() => {});
+        if (liveAudioCtx.state === "suspended") {
+          void liveAudioCtx.resume().catch(() => {});
         }
         const nowPerf = performance.now();
-        const ctxNow = audioCtx.currentTime;
+        const ctxNow = liveAudioCtx.currentTime;
         if (ctxNow > lastCtxTime + 0.0005) {
           lastCtxTime = ctxNow;
           lastCtxAdvancePerf = nowPerf;
@@ -2024,7 +2041,7 @@ export async function renderCarVideoInBrowser(params: {
       keepAliveOsc?.stop();
     } catch {}
     await wakeLockSentinel?.release?.().catch(() => {});
-    await audioCtx.close().catch(() => {});
+    await audioCtx?.close?.().catch(() => {});
   }
 }
 

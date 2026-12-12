@@ -1,0 +1,640 @@
+/**
+ * IS AUTO Varna — iOS Safari & Mobile Background Rendering Keep-Alive + WebKit Deadlock Guards
+ *
+ * Solves two root iOS WebKit problems:
+ * 1. THE 4% / 5% AUTO-RESUME DEADLOCK:
+ *    On iOS Safari (WebKit), calling `await audioCtx.resume()` outside a synchronous user-tap gesture
+ *    (such as inside `useEffect` when reopening Safari to auto-resume an interrupted render, OR after
+ *    async IndexedDB / network `await`s expire WebKit's ~1s transient user activation) returns a Promise
+ *    that NEVER resolves and NEVER rejects — freezing progress permanently at 4%.
+ *    - `resumeAudioContextWithTimeout` bounds `ctx.resume()` strictly to 180ms.
+ *    - `decodeAudioBufferGestureFree` decodes MP3/WAV/AAC/M4A via `OfflineAudioContext` (zero hardware
+ *      CoreAudio output session, zero user-gesture requirement, zero 4-AudioContext WebKit limit, and
+ *      strict timeout guard even in iOS Low Power Mode at <=20% battery).
+ *    - `yieldUnthrottledRenderTick` uses `MessageChannel` when `document.visibilityState !== "visible"`
+ *      so backgrounded WebCodecs frame loops NEVER hit WebKit/Chromium's 1,000ms `setTimeout` clamp!
+ *
+ * 2. CONTINUOUS BACKGROUND RENDERING WHEN SAFARI IS MINIMIZED / LOCKED / SWITCHED AWAY:
+ *    - `IosBackgroundRenderKeepAlive` unlocks an in-DOM `<audio loop playsinline>` playing a non-zero
+ *      `-74 dBFS` 19 Hz sub-audible WAV stream synchronously inside the user's "Рендирай" tap gesture
+ *      (defeating CoreAudio's zero-PCM silence suppressor while remaining 100% physically inaudible),
+ *      publishes live percentage updates (`"Рендиране: 48% • Audi RS6..."`) to iOS Lock Screen / Dynamic
+ *      Island via `navigator.mediaSession`, and provides a live 384×216 floating Picture-in-Picture (PiP)
+ *      progress monitor so iOS keeps WebKit + VideoToolbox H.264 hardware encoding running unthrottled
+ *      even when the user switches away from Safari!
+ */
+
+export function awaitWithTimeout<T>(
+  promise: PromiseLike<T>,
+  timeoutMs: number,
+  fallbackValue: T,
+): Promise<T> {
+  return new Promise<T>((resolve) => {
+    let settled = false;
+    const tid = globalThis.setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve(fallbackValue);
+      }
+    }, Math.max(10, timeoutMs));
+
+    Promise.resolve(promise).then(
+      (val) => {
+        if (!settled) {
+          settled = true;
+          globalThis.clearTimeout(tid);
+          resolve(val);
+        }
+      },
+      () => {
+        if (!settled) {
+          settled = true;
+          globalThis.clearTimeout(tid);
+          resolve(fallbackValue);
+        }
+      },
+    );
+  });
+}
+
+/**
+ * Deadlock-proof wrapper around `AudioContext.resume()`.
+ * Never blocks longer than `timeoutMs` (default 180ms) if iOS WebKit refuses to resume without a tap gesture.
+ */
+export async function resumeAudioContextWithTimeout(
+  ctx: { readonly state?: string; resume?: () => Promise<void> } | null | undefined,
+  timeoutMs = 180,
+): Promise<boolean> {
+  if (!ctx || typeof ctx.resume !== "function") return false;
+  if (ctx.state === "running") return true;
+  try {
+    const ok = await awaitWithTimeout(
+      ctx.resume().then(
+        () => true,
+        () => false,
+      ),
+      timeoutMs,
+      false,
+    );
+    return ok && ctx.state === "running";
+  } catch {
+    return false;
+  }
+}
+
+function createOfflineDecoderContext(sampleRate = 44100): OfflineAudioContext | null {
+  const OffCtx =
+    (globalThis as unknown as { OfflineAudioContext?: typeof OfflineAudioContext })
+      .OfflineAudioContext ||
+    (globalThis as unknown as { webkitOfflineAudioContext?: typeof OfflineAudioContext })
+      .webkitOfflineAudioContext;
+  if (!OffCtx) return null;
+  try {
+    return new OffCtx(1, 1, sampleRate);
+  } catch {
+    try {
+      return new OffCtx(1, 128, 44100);
+    } catch {
+      return null;
+    }
+  }
+}
+
+export function createGestureFreeAudioBuffer(
+  numberOfChannels: number,
+  length: number,
+  sampleRate: number,
+): AudioBuffer {
+  const safeCh = Math.max(1, numberOfChannels);
+  const safeLen = Math.max(1, length);
+  if (typeof AudioBuffer === "function") {
+    try {
+      return new AudioBuffer({
+        numberOfChannels: safeCh,
+        length: safeLen,
+        sampleRate,
+      });
+    } catch {}
+  }
+  const off = createOfflineDecoderContext(sampleRate);
+  if (off) {
+    return off.createBuffer(safeCh, safeLen, sampleRate);
+  }
+  const Ctx =
+    (globalThis as unknown as { AudioContext?: typeof AudioContext }).AudioContext ||
+    (globalThis as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!Ctx) {
+    throw new Error("WebAudio API is unavailable in this environment.");
+  }
+  const ctx = new Ctx();
+  try {
+    return ctx.createBuffer(safeCh, safeLen, sampleRate);
+  } finally {
+    void ctx.close().catch(() => {});
+  }
+}
+
+/**
+ * Decodes compressed audio (MP3, WAV, AAC, M4A) WITHOUT creating a hardware output `AudioContext`
+ * and WITHOUT requiring a user gesture on iOS Safari / Low Power Mode.
+ */
+export async function decodeAudioBufferGestureFree(
+  rawBuffer: ArrayBuffer,
+  timeoutMs = 9000,
+  preferredSampleRate = 44100,
+): Promise<AudioBuffer> {
+  if (!rawBuffer || rawBuffer.byteLength < 8) {
+    throw new Error("Empty audio buffer passed to decodeAudioBufferGestureFree.");
+  }
+
+  const runDecodeOn = (ctx: BaseAudioContext, buf: ArrayBuffer): Promise<AudioBuffer> =>
+    new Promise<AudioBuffer>((resolve, reject) => {
+      let settled = false;
+      const tid = globalThis.setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          reject(new Error("AUDIO_DECODE_TIMEOUT"));
+        }
+      }, Math.max(250, timeoutMs));
+
+      const onOk = (decoded: AudioBuffer) => {
+        if (!settled) {
+          settled = true;
+          globalThis.clearTimeout(tid);
+          resolve(decoded);
+        }
+      };
+      const onErr = (err: unknown) => {
+        if (!settled) {
+          settled = true;
+          globalThis.clearTimeout(tid);
+          reject(err instanceof Error ? err : new Error(String(err || "decodeAudioData failed")));
+        }
+      };
+
+      try {
+        const p = ctx.decodeAudioData(buf, onOk, onErr);
+        if (p && typeof p.then === "function") {
+          p.then(onOk, onErr);
+        }
+      } catch (err) {
+        onErr(err);
+      }
+    });
+
+  // Tier 1: Pure in-memory OfflineAudioContext (zero hardware output unit, zero gesture requirement!)
+  const off = createOfflineDecoderContext(preferredSampleRate);
+  if (off) {
+    try {
+      // Keep a copy only if fallback might be needed
+      const slice = rawBuffer.slice(0);
+      return await runDecodeOn(off, slice);
+    } catch (offErr: any) {
+      if (offErr?.message === "AUDIO_DECODE_TIMEOUT") {
+        throw offErr;
+      }
+      // Fall through to AudioContext fallback only for exotic CoreAudio containers
+    }
+  }
+
+  // Tier 2: Bounded hardware AudioContext fallback (strictly closed immediately in finally)
+  const Ctx =
+    (globalThis as unknown as { AudioContext?: typeof AudioContext }).AudioContext ||
+    (globalThis as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!Ctx) {
+    throw new Error("No WebAudio decoder available.");
+  }
+  const liveCtx = new Ctx();
+  try {
+    return await runDecodeOn(liveCtx, rawBuffer.slice(0));
+  } finally {
+    void liveCtx.close().catch(() => {});
+  }
+}
+
+let sharedYieldChannel: MessageChannel | null = null;
+const pendingChannelWaiters: Array<() => void> = [];
+
+function ensureYieldChannel(): MessageChannel | null {
+  if (sharedYieldChannel) return sharedYieldChannel;
+  if (typeof MessageChannel === "undefined") return null;
+  try {
+    const mc = new MessageChannel();
+    mc.port1.onmessage = () => {
+      const next = pendingChannelWaiters.shift();
+      next?.();
+    };
+    (mc.port1 as unknown as { unref?: () => void }).unref?.();
+    (mc.port2 as unknown as { unref?: () => void }).unref?.();
+    sharedYieldChannel = mc;
+    return mc;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Yields to the browser event loop WITHOUT triggering Safari/Chrome's 1,000ms background-tab `setTimeout` clamp.
+ * - When tab is visible: uses `setTimeout(r, 0)` so React UI & touch gestures stay silky smooth.
+ * - When tab is hidden/minimized: uses `MessageChannel` (`< 0.1ms` macrotask, unthrottled while media keep-alive runs!).
+ */
+export function yieldUnthrottledRenderTick(abortSignal?: AbortSignal): Promise<void> {
+  if (abortSignal?.aborted) return Promise.resolve();
+  const isHidden =
+    typeof document !== "undefined" && document.visibilityState !== "visible";
+  if (isHidden) {
+    const mc = ensureYieldChannel();
+    if (mc) {
+      return new Promise<void>((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (!done) {
+            done = true;
+            resolve();
+          }
+        };
+        const safetyTid = globalThis.setTimeout(finish, 60);
+        pendingChannelWaiters.push(() => {
+          globalThis.clearTimeout(safetyTid);
+          finish();
+        });
+        try {
+          mc.port2.postMessage(0);
+        } catch {
+          globalThis.clearTimeout(safetyTid);
+          finish();
+        }
+      });
+    }
+  }
+  return new Promise<void>((resolve) => globalThis.setTimeout(resolve, 0));
+}
+
+let cachedSubAudibleWavUrl: string | null = null;
+
+/**
+ * Generates a 1.0-second 22050 Hz mono 16-bit PCM WAV containing a `-74 dBFS` (`±7 / 32767`)
+ * 19 Hz sub-audible sine wave with zero DC offset.
+ * - 100% physically inaudible to human ears on speakers & AirPods
+ * - Non-zero PCM energy prevents iOS 17/18 CoreAudio's zero-PCM silence detector from suspending the tab!
+ */
+export function getOrCreateSubAudibleKeepAliveWavUrl(): string {
+  if (cachedSubAudibleWavUrl) return cachedSubAudibleWavUrl;
+  const sampleRate = 22050;
+  const numSamples = sampleRate; // 1.0s seamless integer cycle for 19.0 Hz
+  const dataBytes = numSamples * 2;
+  const buf = new ArrayBuffer(44 + dataBytes);
+  const view = new DataView(buf);
+  const writeAscii = (offset: number, s: string) => {
+    for (let i = 0; i < s.length; i++) view.setUint8(offset + i, s.charCodeAt(i));
+  };
+  writeAscii(0, "RIFF");
+  view.setUint32(4, 36 + dataBytes, true);
+  writeAscii(8, "WAVE");
+  writeAscii(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // Mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeAscii(36, "data");
+  view.setUint32(40, dataBytes, true);
+
+  const twoPiF = (2 * Math.PI * 19) / sampleRate;
+  for (let i = 0; i < numSamples; i++) {
+    // Amplitude 7 out of 32767 (~ -73.4 dBFS) + tiny alternating ±1 LSB dither
+    const dither = (i & 1) === 0 ? 1 : -1;
+    const sample = Math.round(Math.sin(i * twoPiF) * 7) + dither;
+    view.setInt16(44 + i * 2, sample, true);
+  }
+
+  if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+    cachedSubAudibleWavUrl = URL.createObjectURL(new Blob([buf], { type: "audio/wav" }));
+    return cachedSubAudibleWavUrl;
+  }
+  return "";
+}
+
+export interface BackgroundKeepAliveSession {
+  updateProgress: (pct: number, stage: string, title?: string) => void;
+  markCompleted: (title?: string) => void;
+  canRequestPip: () => boolean;
+  isPipActive: () => boolean;
+  togglePictureInPicture: () => Promise<boolean>;
+  release: () => void;
+}
+
+type WebKitPipVideoElement = HTMLVideoElement & {
+  webkitSupportsPresentationMode?: (mode: "picture-in-picture" | "inline") => boolean;
+  webkitPresentationMode?: string;
+  webkitSetPresentationMode?: (mode: "picture-in-picture" | "inline") => void;
+};
+
+/**
+ * Starts an iOS-compatible Background Render Keep-Alive session.
+ * IMPORTANT: Call `startIosBackgroundRenderKeepAlive(...)` SYNCHRONOUSLY inside the button `onClick` handler
+ * BEFORE any `await` so iOS Safari grants `AVAudioSession` background playback + PiP capability!
+ */
+export function startIosBackgroundRenderKeepAlive(initialTitle: string): BackgroundKeepAliveSession {
+  if (typeof document === "undefined" || typeof window === "undefined") {
+    return {
+      updateProgress: () => {},
+      markCompleted: () => {},
+      canRequestPip: () => false,
+      isPipActive: () => false,
+      togglePictureInPicture: async () => false,
+      release: () => {},
+    };
+  }
+
+  let released = false;
+  let currentTitle = initialTitle || "IS AUTO Варна";
+  let currentPct = 4;
+  let currentStage = "Подготовка за фоново рендиране...";
+
+  // 1. Sub-audible <audio loop> element unlocked synchronously inside user tap!
+  let audioEl: HTMLAudioElement | null = null;
+  try {
+    const wavUrl = getOrCreateSubAudibleKeepAliveWavUrl();
+    if (wavUrl) {
+      audioEl = document.createElement("audio");
+      audioEl.src = wavUrl;
+      audioEl.loop = true;
+      audioEl.preload = "auto";
+      audioEl.volume = 0.05;
+      audioEl.setAttribute("playsinline", "true");
+      audioEl.setAttribute("webkit-playsinline", "true");
+      audioEl.style.cssText = "position:fixed;left:0;bottom:0;width:1px;height:1px;opacity:0.01;pointer-events:none;";
+      document.body?.appendChild(audioEl);
+      // Fire synchronously without awaiting so transient user activation is captured immediately
+      void audioEl.play().catch(() => {});
+    }
+  } catch {}
+
+  // 2. WebAudio Oscillator backup (fire-and-forget resume, NEVER awaited!)
+  let keepAliveCtx: AudioContext | null = null;
+  let keepAliveOsc: OscillatorNode | null = null;
+  try {
+    const Ctx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (Ctx) {
+      keepAliveCtx = new Ctx();
+      void resumeAudioContextWithTimeout(keepAliveCtx, 150);
+      const gain = keepAliveCtx.createGain();
+      gain.gain.value = 0.00002;
+      keepAliveOsc = keepAliveCtx.createOscillator();
+      keepAliveOsc.frequency.value = 19;
+      keepAliveOsc.connect(gain);
+      gain.connect(keepAliveCtx.destination);
+      keepAliveOsc.start();
+    }
+  } catch {}
+
+  // 3. Screen Wake Lock while tab is visible
+  let wakeSentinel: { release?: () => Promise<void> } | null = null;
+  const acquireWake = () => {
+    try {
+      const navAny = navigator as unknown as {
+        wakeLock?: { request?: (kind: "screen") => Promise<{ release?: () => Promise<void> }> };
+      };
+      if (!released && navAny?.wakeLock?.request && document.visibilityState === "visible") {
+        void awaitWithTimeout(navAny.wakeLock.request("screen"), 400, null).then((s) => {
+          if (s && !released) wakeSentinel = s;
+        });
+      }
+    } catch {}
+  };
+  acquireWake();
+
+  // 4. Live 384x216 Picture-in-Picture (PiP) Progress Monitor Canvas + <video>
+  let pipCanvas: HTMLCanvasElement | null = null;
+  let pipCtx: CanvasRenderingContext2D | null = null;
+  let pipVideo: WebKitPipVideoElement | null = null;
+  let pipStream: MediaStream | null = null;
+
+  const paintPipMonitor = (pct: number, stage: string, title: string, completed = false) => {
+    if (!pipCanvas || !pipCtx) return;
+    const w = pipCanvas.width;
+    const h = pipCanvas.height;
+    pipCtx.fillStyle = "#080b12";
+    pipCtx.fillRect(0, 0, w, h);
+
+    // Top crimson/emerald accent bar
+    pipCtx.fillStyle = completed ? "#10b981" : "#e62e3d";
+    pipCtx.fillRect(0, 0, w, 6);
+
+    pipCtx.fillStyle = "#f8fafc";
+    pipCtx.font = "800 16px -apple-system, BlinkMacSystemFont, sans-serif";
+    pipCtx.fillText("IS AUTO ВАРНА • ФОНОВ РЕНДЕР", 20, 34);
+
+    const shortTitle = (title || "IS AUTO").slice(0, 32);
+    pipCtx.fillStyle = "#cbd5e1";
+    pipCtx.font = "600 14px -apple-system, BlinkMacSystemFont, sans-serif";
+    pipCtx.fillText(shortTitle, 20, 60);
+
+    // Big percentage readout
+    pipCtx.fillStyle = completed ? "#34d399" : "#ffffff";
+    pipCtx.font = "900 44px -apple-system, BlinkMacSystemFont, sans-serif";
+    pipCtx.fillText(completed ? "100% ГОТОВО" : `${Math.round(pct)}%`, 20, 114);
+
+    // Progress bar track + fill
+    const barX = 20;
+    const barY = 134;
+    const barW = w - 40;
+    const barH = 14;
+    pipCtx.fillStyle = "rgba(255, 255, 255, 0.14)";
+    pipCtx.fillRect(barX, barY, barW, barH);
+    pipCtx.fillStyle = completed ? "#10b981" : "#e62e3d";
+    pipCtx.fillRect(barX, barY, Math.round((barW * Math.max(4, Math.min(100, pct))) / 100), barH);
+
+    pipCtx.fillStyle = "#94a3b8";
+    pipCtx.font = "500 12px -apple-system, BlinkMacSystemFont, sans-serif";
+    const statusLine = completed
+      ? "Видеото е запазено! Върнете се в Safari за изтегляне."
+      : (stage || "Рендиране във фонов режим...").slice(0, 46);
+    pipCtx.fillText(statusLine, 20, 176);
+  };
+
+  try {
+    const c = document.createElement("canvas");
+    c.width = 384;
+    c.height = 216;
+    const cCtx = c.getContext("2d");
+    if (cCtx && typeof c.captureStream === "function") {
+      pipCanvas = c;
+      pipCtx = cCtx;
+      paintPipMonitor(currentPct, currentStage, currentTitle, false);
+      pipStream = c.captureStream(4);
+      const v = document.createElement("video") as WebKitPipVideoElement;
+      v.muted = true;
+      v.defaultMuted = true;
+      v.playsInline = true;
+      v.autoplay = true;
+      v.setAttribute("playsinline", "true");
+      v.setAttribute("webkit-playsinline", "true");
+      v.style.cssText =
+        "position:fixed;left:0;bottom:0;width:2px;height:2px;opacity:0.01;pointer-events:none;z-index:-1;";
+      v.srcObject = pipStream;
+      document.body?.appendChild(v);
+      pipVideo = v;
+      void v.play().catch(() => {});
+    }
+  } catch {}
+
+  const updateMediaSession = (pct: number, title: string, completed = false) => {
+    try {
+      const ms = (navigator as unknown as { mediaSession?: MediaSession }).mediaSession;
+      if (!ms) return;
+      if (typeof MediaMetadata !== "undefined") {
+        ms.metadata = new MediaMetadata({
+          title: completed
+            ? `✅ ГОТОВО (100%) • ${title}`
+            : `Рендиране: ${Math.round(pct)}% • ${title}`,
+          artist: "IS AUTO Варна • Видео Студио",
+          album: completed ? "Готово за изтегляне" : "Работи във фонов режим",
+        });
+      }
+      ms.playbackState = "playing";
+    } catch {}
+  };
+  updateMediaSession(currentPct, currentTitle, false);
+
+  const onVisibilityChange = () => {
+    if (released) return;
+    if (document.visibilityState === "visible") {
+      acquireWake();
+    } else {
+      // Ensure audio keep-alive keeps playing when user minimizes Safari or locks screen
+      if (audioEl && audioEl.paused) {
+        void audioEl.play().catch(() => {});
+      }
+      paintPipMonitor(currentPct, currentStage, currentTitle, false);
+    }
+  };
+  document.addEventListener("visibilitychange", onVisibilityChange);
+
+  let lastPipPaintAt = 0;
+
+  const canRequestPip = (): boolean => {
+    if (released || !pipVideo) return false;
+    if (
+      typeof pipVideo.webkitSupportsPresentationMode === "function" &&
+      pipVideo.webkitSupportsPresentationMode("picture-in-picture")
+    ) {
+      return true;
+    }
+    const docAny = document as Document & { pictureInPictureEnabled?: boolean };
+    return Boolean(
+      docAny.pictureInPictureEnabled && typeof pipVideo.requestPictureInPicture === "function",
+    );
+  };
+
+  const isPipActive = (): boolean => {
+    if (!pipVideo) return false;
+    if (pipVideo.webkitPresentationMode === "picture-in-picture") return true;
+    return typeof document !== "undefined" && document.pictureInPictureElement === pipVideo;
+  };
+
+  const togglePictureInPicture = async (): Promise<boolean> => {
+    if (released || !pipVideo) return false;
+    try {
+      if (audioEl && audioEl.paused) {
+        void audioEl.play().catch(() => {});
+      }
+      if (pipVideo.paused) {
+        await awaitWithTimeout(pipVideo.play(), 300, undefined);
+      }
+      if (isPipActive()) {
+        if (typeof pipVideo.webkitSetPresentationMode === "function") {
+          pipVideo.webkitSetPresentationMode("inline");
+        } else if (typeof document.exitPictureInPicture === "function") {
+          await awaitWithTimeout(document.exitPictureInPicture(), 500, undefined);
+        }
+        return false;
+      }
+      paintPipMonitor(currentPct, currentStage, currentTitle, false);
+      if (
+        typeof pipVideo.webkitSupportsPresentationMode === "function" &&
+        pipVideo.webkitSupportsPresentationMode("picture-in-picture") &&
+        typeof pipVideo.webkitSetPresentationMode === "function"
+      ) {
+        pipVideo.webkitSetPresentationMode("picture-in-picture");
+        return true;
+      }
+      if (typeof pipVideo.requestPictureInPicture === "function") {
+        await awaitWithTimeout(pipVideo.requestPictureInPicture(), 800, null);
+        return isPipActive();
+      }
+    } catch {}
+    return false;
+  };
+
+  return {
+    updateProgress(pct: number, stage: string, title?: string) {
+      if (released) return;
+      currentPct = pct;
+      currentStage = stage;
+      if (title) currentTitle = title;
+      const now = Date.now();
+      if (now - lastPipPaintAt >= 350 || pct >= 99) {
+        lastPipPaintAt = now;
+        paintPipMonitor(currentPct, currentStage, currentTitle, pct >= 100);
+        updateMediaSession(currentPct, currentTitle, pct >= 100);
+      }
+    },
+    markCompleted(title?: string) {
+      if (released) return;
+      if (title) currentTitle = title;
+      currentPct = 100;
+      currentStage = "Готово! Видеото е запазено.";
+      paintPipMonitor(100, currentStage, currentTitle, true);
+      updateMediaSession(100, currentTitle, true);
+    },
+    canRequestPip,
+    isPipActive,
+    togglePictureInPicture,
+    release() {
+      if (released) return;
+      released = true;
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      try {
+        if (isPipActive() && pipVideo) {
+          if (typeof pipVideo.webkitSetPresentationMode === "function") {
+            pipVideo.webkitSetPresentationMode("inline");
+          } else if (typeof document.exitPictureInPicture === "function") {
+            void document.exitPictureInPicture().catch(() => {});
+          }
+        }
+      } catch {}
+      try {
+        pipStream?.getTracks().forEach((t) => t.stop());
+      } catch {}
+      try {
+        if (pipVideo) {
+          pipVideo.pause();
+          pipVideo.srcObject = null;
+          pipVideo.remove();
+        }
+      } catch {}
+      try {
+        if (audioEl) {
+          audioEl.pause();
+          audioEl.removeAttribute("src");
+          audioEl.remove();
+        }
+      } catch {}
+      try {
+        keepAliveOsc?.stop();
+      } catch {}
+      void wakeSentinel?.release?.().catch(() => {});
+      void keepAliveCtx?.close?.().catch(() => {});
+      try {
+        const ms = (navigator as unknown as { mediaSession?: MediaSession }).mediaSession;
+        if (ms) ms.playbackState = "none";
+      } catch {}
+    },
+  };
+}

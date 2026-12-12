@@ -17,6 +17,10 @@ import {
 } from "../shared/bulgarian-tts-normalizer";
 import { resolveLatestGeminiModels } from "../shared/gemini-model-resolver";
 import type { ScriptSegment, TtsEngineType, WordTiming } from "../shared/types";
+import {
+  createGestureFreeAudioBuffer,
+  decodeAudioBufferGestureFree,
+} from "./ios-background-keepalive";
 
 // Register offline WASM backup Bulgarian neural voice (Dimitar) from huggingface.co/rhasspy/piper-voices
 const BG_PIPER_VOICE_ID = "bg_BG-dimitar-medium";
@@ -144,18 +148,12 @@ async function masterAudioArrayBufferWithShureSm7b(
   durationSec: number;
   trimStartSec: number;
 }> {
-  if (typeof OfflineAudioContext === "undefined" || typeof AudioContext === "undefined") {
+  if (typeof OfflineAudioContext === "undefined") {
     const dur = readWavDurationFast(rawArrayBuffer) || 3.5;
     return { wavBuffer: rawArrayBuffer, durationSec: dur, trimStartSec: 0 };
   }
 
-  const decodeCtx = new AudioContext();
-  let decoded: AudioBuffer;
-  try {
-    decoded = await decodeCtx.decodeAudioData(rawArrayBuffer.slice(0));
-  } finally {
-    await decodeCtx.close().catch(() => {});
-  }
+  const decoded = await decodeAudioBufferGestureFree(rawArrayBuffer);
 
   const targetRate = Math.max(24000, Math.min(44100, decoded.sampleRate || 24000));
   const lengthSamples = Math.max(1, Math.ceil(decoded.duration * targetRate));
@@ -462,30 +460,25 @@ async function fetchSingleGeminiTtsChunkWav(params: {
             ) as ArrayBuffer;
           }
         } else {
-          // Multiple encapsulated parts: decode and join cleanly via AudioContext
-          const ctx = new AudioContext();
-          try {
-            const pcmList: Float32Array[] = [];
-            let rate = 24000;
-            for (const d of decodedArrays) {
-              const ab = d.bytes.buffer.slice(
-                d.bytes.byteOffset,
-                d.bytes.byteOffset + d.bytes.byteLength,
-              ) as ArrayBuffer;
-              const buf = await ctx.decodeAudioData(ab);
-              rate = buf.sampleRate;
-              pcmList.push(buf.getChannelData(0).slice());
-            }
-            const joined = new Float32Array(pcmList.reduce((s, a) => s + a.length, 0));
-            let o = 0;
-            for (const a of pcmList) {
-              joined.set(a, o);
-              o += a.length;
-            }
-            wavBuffer = floatMonoToWavArrayBuffer(joined, rate);
-          } finally {
-            await ctx.close().catch(() => {});
+          // Multiple encapsulated parts: decode and join cleanly via gesture-free OfflineAudioContext
+          const pcmList: Float32Array[] = [];
+          let rate = 24000;
+          for (const d of decodedArrays) {
+            const ab = d.bytes.buffer.slice(
+              d.bytes.byteOffset,
+              d.bytes.byteOffset + d.bytes.byteLength,
+            ) as ArrayBuffer;
+            const buf = await decodeAudioBufferGestureFree(ab);
+            rate = buf.sampleRate;
+            pcmList.push(buf.getChannelData(0).slice());
           }
+          const joined = new Float32Array(pcmList.reduce((s, a) => s + a.length, 0));
+          let o = 0;
+          for (const a of pcmList) {
+            joined.set(a, o);
+            o += a.length;
+          }
+          wavBuffer = floatMonoToWavArrayBuffer(joined, rate);
         }
 
         memorySynthesisCache.set(chunkCacheKey, {
@@ -561,38 +554,33 @@ async function callGoogleAiStudioGeminiTts(params: {
     combinedUnmasteredWav = single.wavBuffer;
     modelUsed = single.modelUsed;
   } else {
-    const decodeCtx = new AudioContext();
     const pcmChunks: Float32Array[] = [];
     let targetRate = 24000;
-    try {
-      for (let i = 0; i < chunks.length; i++) {
-        const res = await fetchSingleGeminiTtsChunkWav({
-          chunkText: chunks[i],
-          apiKey,
-          voice,
-          ttsModels,
-        });
-        modelUsed = res.modelUsed;
-        const decoded = await decodeCtx.decodeAudioData(res.wavBuffer.slice(0));
-        if (i === 0) targetRate = decoded.sampleRate || 24000;
-        if (decoded.sampleRate === targetRate) {
-          pcmChunks.push(decoded.getChannelData(0).slice());
-        } else {
-          const off = new OfflineAudioContext(
-            1,
-            Math.max(1, Math.ceil(decoded.duration * targetRate)),
-            targetRate,
-          );
-          const s = off.createBufferSource();
-          s.buffer = decoded;
-          s.connect(off.destination);
-          s.start(0);
-          const resampled = await off.startRendering();
-          pcmChunks.push(resampled.getChannelData(0).slice());
-        }
+    for (let i = 0; i < chunks.length; i++) {
+      const res = await fetchSingleGeminiTtsChunkWav({
+        chunkText: chunks[i],
+        apiKey,
+        voice,
+        ttsModels,
+      });
+      modelUsed = res.modelUsed;
+      const decoded = await decodeAudioBufferGestureFree(res.wavBuffer);
+      if (i === 0) targetRate = decoded.sampleRate || 24000;
+      if (decoded.sampleRate === targetRate) {
+        pcmChunks.push(decoded.getChannelData(0).slice());
+      } else {
+        const off = new OfflineAudioContext(
+          1,
+          Math.max(1, Math.ceil(decoded.duration * targetRate)),
+          targetRate,
+        );
+        const s = off.createBufferSource();
+        s.buffer = decoded;
+        s.connect(off.destination);
+        s.start(0);
+        const resampled = await off.startRendering();
+        pcmChunks.push(resampled.getChannelData(0).slice());
       }
-    } finally {
-      await decodeCtx.close().catch(() => {});
     }
 
     const gapSamples = Math.floor(targetRate * 0.14);
@@ -768,22 +756,17 @@ async function callElevenLabsStudioTts(params: {
 
   const chunks = splitForElevenLabs(params.spokenText, 360);
   const chunkEntries: Array<{ buf: AudioBuffer; rawWords: RawSpokenWordTiming[] }> = [];
-  const decodeCtx = new AudioContext();
   let hadAllNativeWords = true;
 
-  try {
-    for (const chunkTxt of chunks) {
-      const { mp3Ab, rawWords } = await fetchSingleElevenLabsChunkAudio({
-        chunkText: chunkTxt,
-        apiKey,
-        voiceId,
-      });
-      if (rawWords.length === 0) hadAllNativeWords = false;
-      const dec = await decodeCtx.decodeAudioData(mp3Ab.slice(0));
-      chunkEntries.push({ buf: dec, rawWords });
-    }
-  } finally {
-    await decodeCtx.close().catch(() => {});
+  for (const chunkTxt of chunks) {
+    const { mp3Ab, rawWords } = await fetchSingleElevenLabsChunkAudio({
+      chunkText: chunkTxt,
+      apiKey,
+      voiceId,
+    });
+    if (rawWords.length === 0) hadAllNativeWords = false;
+    const dec = await decodeAudioBufferGestureFree(mp3Ab);
+    chunkEntries.push({ buf: dec, rawWords });
   }
 
   const sampleRate = chunkEntries[0]?.buf.sampleRate || 44100;
@@ -899,7 +882,7 @@ export async function synthesizeSampleLockedBrowserTimeline(params: {
   geminiVoiceName?: string;
   elevenLabsKey?: string;
   elevenLabsVoiceId?: string;
-  audioCtx: AudioContext;
+  audioCtx?: AudioContext;
 }): Promise<{
   masterBuffer: AudioBuffer;
   timedSegments: ScriptSegment[];
@@ -946,7 +929,7 @@ export async function synthesizeSampleLockedBrowserTimeline(params: {
           voiceId,
         });
         const eqd = await masterAudioArrayBufferWithShureSm7b(mp3Ab, { skipTrim: true });
-        const decoded = await params.audioCtx.decodeAudioData(eqd.wavBuffer.slice(0));
+        const decoded = await decodeAudioBufferGestureFree(eqd.wavBuffer);
         const mono = await resampleAudioBufferMono(decoded, targetRate);
 
         const expectedSlice = displayMap.flatSpokenTokens.slice(ch.firstSpokenIdx, ch.lastSpokenIdx + 1);
@@ -988,7 +971,7 @@ export async function synthesizeSampleLockedBrowserTimeline(params: {
         });
         modelUsed = single.modelUsed;
         const eqd = await masterAudioArrayBufferWithShureSm7b(single.wavBuffer, { skipTrim: true });
-        const decoded = await params.audioCtx.decodeAudioData(eqd.wavBuffer.slice(0));
+        const decoded = await decodeAudioBufferGestureFree(eqd.wavBuffer);
         const mono = await resampleAudioBufferMono(decoded, targetRate);
 
         const trimmed = trimAndCalibrateSpeechPcm({
@@ -1033,7 +1016,7 @@ export async function synthesizeSampleLockedBrowserTimeline(params: {
       });
       engineLabel = ttsRes.engineLabel;
 
-      const decoded = await params.audioCtx.decodeAudioData(ttsRes.arrayBuffer.slice(0));
+      const decoded = await decodeAudioBufferGestureFree(ttsRes.arrayBuffer);
       const mono = await resampleAudioBufferMono(decoded, targetRate);
 
       const expectedSlice = displayMap.flatSpokenTokens.slice(firstSpokenIdx, lastSpokenIdx + 1);
@@ -1075,7 +1058,9 @@ export async function synthesizeSampleLockedBrowserTimeline(params: {
         : intraGapSamples;
   }
 
-  const masterBuffer = params.audioCtx.createBuffer(1, Math.max(1, totalSamples), targetRate);
+  const masterBuffer = params.audioCtx
+    ? params.audioCtx.createBuffer(1, Math.max(1, totalSamples), targetRate)
+    : createGestureFreeAudioBuffer(1, Math.max(1, totalSamples), targetRate);
   const masterChannel = masterBuffer.getChannelData(0);
   const stitchedSpokenTimings: RawSpokenWordTiming[] = [];
 
@@ -1319,7 +1304,6 @@ export async function synthesizeBrowserBulgarianAudio(params: {
         remaining = remaining.slice(hit.length).trim();
       }
       if (remaining.length === 0 && matchedEntries.length >= 2) {
-        const ctx = new AudioContext();
         try {
           const sr = 24000;
           const pauseSamples = Math.round(sr * 0.13);
@@ -1329,7 +1313,7 @@ export async function synthesizeBrowserBulgarianAudio(params: {
             const rawEntry = matchedEntries[i];
             const dataUrl = typeof rawEntry === "string" ? rawEntry : rawEntry.audio;
             const ab = dataUrlToArrayBuffer(dataUrl);
-            const decoded = await ctx.decodeAudioData(ab.slice(0));
+            const decoded = await decodeAudioBufferGestureFree(ab);
             const mono = await resampleAudioBufferMono(decoded, sr);
             chunks.push(mono);
             totalLen += mono.length + (i < matchedEntries.length - 1 ? pauseSamples : 0);
@@ -1350,8 +1334,6 @@ export async function synthesizeBrowserBulgarianAudio(params: {
           };
         } catch {
           // Fall through to live synthesis
-        } finally {
-          await ctx.close().catch(() => {});
         }
       }
     }
@@ -1406,14 +1388,11 @@ export async function synthesizeBrowserBulgarianAudio(params: {
 async function measureAudioArrayBufferDuration(ab: ArrayBuffer): Promise<number> {
   const fastWav = readWavDurationFast(ab);
   if (fastWav !== null) return fastWav;
-  const ctx = new AudioContext();
   try {
-    const decoded = await ctx.decodeAudioData(ab.slice(0));
+    const decoded = await decodeAudioBufferGestureFree(ab);
     return Number(decoded.duration.toFixed(2));
   } catch {
     return 3.5;
-  } finally {
-    await ctx.close().catch(() => {});
   }
 }
 
@@ -1466,6 +1445,7 @@ export function splitVoiceoverTextIntoStudioSegments(rawText: string): ScriptSeg
  *   or ElevenLabs Adam / Gemini Studio Charon / Aoede with automatic fallback).
  * - Returns sample-locked DSP Acoustic Viterbi `wordTimings` & `timedSegments` so subtitles highlight
  *   every word on the exact syllable spoken!
+ * - 100% gesture-free (`OfflineAudioContext` only) so iOS Safari auto-resume & Low Power Mode NEVER stall!
  */
 export async function synthesizeClipDirectorStudioNarration(params: {
   text: string;
@@ -1492,10 +1472,12 @@ export async function synthesizeClipDirectorStudioNarration(params: {
     };
   }
 
-  const Ctx =
-    window.AudioContext ||
-    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-  if (!Ctx) {
+  const hasOfflineAudio =
+    typeof OfflineAudioContext !== "undefined" ||
+    typeof (globalThis as unknown as { webkitOfflineAudioContext?: unknown })
+      .webkitOfflineAudioContext !== "undefined" ||
+    typeof AudioContext !== "undefined";
+  if (!hasOfflineAudio) {
     return {
       audioBuffer: null,
       durationSec: 0,
@@ -1505,7 +1487,6 @@ export async function synthesizeClipDirectorStudioNarration(params: {
     };
   }
 
-  const audioCtx = new Ctx();
   const cleanGemKey = (params.geminiKey || "").trim();
   const cleanElKey = (params.elevenLabsKey || "").trim();
   const hasGemKey = cleanGemKey.length >= 12 && !cleanGemKey.includes("••••");
@@ -1556,41 +1537,37 @@ export async function synthesizeClipDirectorStudioNarration(params: {
     });
   }
 
-  try {
-    for (const plan of plans) {
-      try {
-        const res = await synthesizeSampleLockedBrowserTimeline({
-          segments,
-          engine: plan.engine,
-          voiceName: plan.voiceName,
-          femaleVoice: plan.femaleVoice,
-          prebundledTtsMap: plan.femaleVoice ? undefined : params.prebundledTtsMap,
-          geminiKey: cleanGemKey,
-          geminiVoiceName: plan.voiceName,
-          elevenLabsKey: cleanElKey,
-          elevenLabsVoiceId: params.elevenLabsVoiceId,
-          audioCtx,
-        });
-        return {
-          audioBuffer: res.masterBuffer,
-          durationSec: res.masterBuffer.duration,
-          label: res.engineLabel,
-          wordTimings: res.wordTimings,
-          timedSegments: res.timedSegments,
-        };
-      } catch {
-        continue;
-      }
+  for (const plan of plans) {
+    try {
+      const res = await synthesizeSampleLockedBrowserTimeline({
+        segments,
+        engine: plan.engine,
+        voiceName: plan.voiceName,
+        femaleVoice: plan.femaleVoice,
+        prebundledTtsMap: plan.femaleVoice ? undefined : params.prebundledTtsMap,
+        geminiKey: cleanGemKey,
+        geminiVoiceName: plan.voiceName,
+        elevenLabsKey: cleanElKey,
+        elevenLabsVoiceId: params.elevenLabsVoiceId,
+      });
+      return {
+        audioBuffer: res.masterBuffer,
+        durationSec: res.masterBuffer.duration,
+        label: res.engineLabel,
+        wordTimings: res.wordTimings,
+        timedSegments: res.timedSegments,
+      };
+    } catch {
+      continue;
     }
-    return {
-      audioBuffer: null,
-      durationSec: 0,
-      label: "Оригинален звук",
-      wordTimings: [],
-      timedSegments: [],
-    };
-  } finally {
-    await audioCtx.close().catch(() => {});
   }
+  return {
+    audioBuffer: null,
+    durationSec: 0,
+    label: "Оригинален звук",
+    wordTimings: [],
+    timedSegments: [],
+  };
 }
+
 

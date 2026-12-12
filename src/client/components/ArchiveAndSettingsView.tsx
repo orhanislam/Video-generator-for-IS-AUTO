@@ -302,6 +302,18 @@ export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
             </div>
 
             <div className="form-group">
+              <label className="form-label">
+                Облачен FFmpeg Рендер Сървър URL (по избор — рендира на сървъра дори при напълно затворен Safari)
+              </label>
+              <input
+                className="form-input"
+                placeholder="https://your-is-auto-server.onrender.com (празно = вграден фонов iOS PiP + IndexedDB рендер)"
+                value={form.cloudRenderServerUrl || ""}
+                onChange={(e) => setForm({ ...form, cloudRenderServerUrl: e.target.value })}
+              />
+            </div>
+
+            <div className="form-group">
               <label className="form-label">Адрес за брандинг лентата във видеото</label>
               <input
                 className="form-input"

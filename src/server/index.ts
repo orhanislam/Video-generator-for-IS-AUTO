@@ -52,6 +52,13 @@ import {
   toClientSafeSettings,
   updateCarInInventory,
 } from "./storage.js";
+import {
+  createDetachedServerClipRenderJob,
+  getServerClipRenderJobById,
+  startDetachedServerClipRenderJob,
+  storeServerClipRenderMediaSlot,
+  type ServerClipRenderManifest,
+} from "./clip-director-server-renderer.js";
 import { synthesizeSingleBulgarianClip } from "./tts-engine.js";
 import { publishJobToUploadPost } from "./upload-post.js";
 import { renderCarCommercialVideo } from "./video-renderer.js";
@@ -632,6 +639,82 @@ app.post("/api/render", async (req, res) => {
     if (!res.headersSent && !res.writableEnded) {
       res.status(500).json({ ok: false, error: err?.message || String(err) });
     }
+  }
+});
+
+// 7b. Detached Server-Side Multi-Clip Cinema Renderer (runs 100% autonomously even when Safari is closed!)
+app.post("/api/clip-director/jobs", async (req, res) => {
+  try {
+    const manifest = req.body as ServerClipRenderManifest;
+    const created = await createDetachedServerClipRenderJob(manifest, (live) => {
+      inFlightRenders.set(live.id, { ...live });
+    });
+    res.json({ ok: true, jobId: created.jobId, job: created.job });
+  } catch (err: any) {
+    res.status(400).json({ ok: false, error: err?.message || String(err) });
+  }
+});
+
+app.put(
+  "/api/clip-director/jobs/:jobId/media/:slot",
+  express.raw({ type: "*/*", limit: "260mb" }),
+  async (req, res) => {
+    try {
+      const bodyBuf = Buffer.isBuffer(req.body)
+        ? req.body
+        : req.body instanceof ArrayBuffer
+          ? Buffer.from(new Uint8Array(req.body))
+          : ArrayBuffer.isView(req.body)
+            ? Buffer.from(req.body.buffer, req.body.byteOffset, req.body.byteLength)
+            : Buffer.alloc(0);
+      const filenameHint = String(req.query.filename || req.headers["x-file-name"] || "");
+      const updatedJob = await storeServerClipRenderMediaSlot({
+        jobId: req.params.jobId,
+        slot: req.params.slot,
+        bytes: bodyBuf,
+        filenameHint,
+        onJobTrack: (live) => {
+          inFlightRenders.set(live.id, { ...live });
+        },
+      });
+      res.json({ ok: true, job: updatedJob });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || String(err) });
+    }
+  },
+);
+
+app.post("/api/clip-director/jobs/:jobId/start", async (req, res) => {
+  try {
+    const startedJob = startDetachedServerClipRenderJob({
+      jobId: req.params.jobId,
+      onJobTrack: (live) => {
+        if (live.status === "completed" || live.status === "failed") {
+          inFlightRenders.delete(live.id);
+        } else {
+          inFlightRenders.set(live.id, { ...live });
+        }
+      },
+      onJobSettled: (id) => {
+        inFlightRenders.delete(id);
+      },
+    });
+    res.status(202).json({ ok: true, job: startedJob });
+  } catch (err: any) {
+    res.status(400).json({ ok: false, error: err?.message || String(err) });
+  }
+});
+
+app.get("/api/clip-director/jobs/:jobId", async (req, res) => {
+  try {
+    const job = await getServerClipRenderJobById(req.params.jobId);
+    if (!job) {
+      res.status(404).json({ ok: false, error: "Задачата за рендиране не е намерена." });
+      return;
+    }
+    res.json({ ok: true, job });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err?.message || String(err) });
   }
 });
 

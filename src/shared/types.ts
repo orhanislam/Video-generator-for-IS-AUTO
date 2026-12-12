@@ -265,6 +265,7 @@ export interface StudioSettings {
   elevenLabsApiKey: string;
   hasElevenLabsApiKey?: boolean;
   elevenLabsVoiceId: string;
+  cloudRenderServerUrl?: string;
   defaultAspectRatio: VideoAspectRatio;
   defaultFramingMode: VideoFramingMode;
   branding: BrandingConfig;

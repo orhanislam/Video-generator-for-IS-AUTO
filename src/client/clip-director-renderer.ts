@@ -29,9 +29,11 @@ import {
 import { calculateCarLeasingQuote } from "../shared/leasing-calculator";
 import type { PhotoZone, ScriptSegment, WordTiming } from "../shared/types";
 import {
+  areByteArraysEqual,
   createAudioChunkSanitizer,
   createVideoChunkSanitizer,
   hasMp4ValidVideoAndAudioConfigs,
+  type SanitizedVideoChunk,
 } from "../shared/webcodecs-audio-mux-guard";
 import type { ClientCarListing } from "./api";
 import {
@@ -49,6 +51,18 @@ import {
   type LoadedDirectorClip,
 } from "./clip-analyzer";
 import { applyColorGradeCpuFallback, WebGlColorGrader } from "./color-grading-gpu";
+import {
+  awaitWithTimeout,
+  resumeAudioContextWithTimeout,
+  startIosBackgroundRenderKeepAlive,
+  yieldUnthrottledRenderTick,
+  type BackgroundKeepAliveSession,
+} from "./ios-background-keepalive";
+import {
+  clearEncodedRenderSegments,
+  loadEncodedRenderSegments,
+  saveEncodedRenderSegment,
+} from "./rendered-videos-store";
 
 const W = 1080;
 const H = 1920;
@@ -105,8 +119,11 @@ export interface ClipDirectorRenderInput {
   elevenLabsApiKey?: string;
   elevenLabsVoiceId?: string;
   prebundledTtsMap?: Record<string, PrebundledTtsEntry>;
+  checkpointId?: string;
+  keepAliveSession?: BackgroundKeepAliveSession | null;
   abortSignal?: AbortSignal;
   onBeforeVideoEncode?: () => void;
+  onSegmentCheckpointed?: (pct: number, stage: string) => void;
   onProgress?: (pct: number, stage: string) => void;
 }
 
@@ -1606,7 +1623,11 @@ export async function waitForEncoderQueueDrain(
     } else if (Date.now() - lastProgressAt >= stallTimeoutMs) {
       throw new Error("WEBCODECS_ENCODER_QUEUE_STALLED");
     }
-    await new Promise<void>((r) => globalThis.setTimeout(r, 4));
+    if (typeof document !== "undefined" && document.visibilityState !== "visible") {
+      await yieldUnthrottledRenderTick(abortSignal);
+    } else {
+      await new Promise<void>((r) => globalThis.setTimeout(r, 4));
+    }
   }
 }
 
@@ -1769,11 +1790,12 @@ export async function selectOptimalH264EncoderConfig(
   return null;
 }
 
-async function tryRenderWebCodecsMp4(
+export async function tryRenderWebCodecsMp4(
   input: ClipDirectorRenderInput,
   masterAudio: AudioBuffer | null,
   cues: SubtitleCueGroup[],
   gpuGrader: WebGlColorGrader | null,
+  allowResumeFromSegments = true,
 ): Promise<{ blob: Blob; coverBlob?: Blob; ext: "mp4" } | null> {
   if (typeof VideoEncoder === "undefined" || typeof VideoFrame === "undefined") {
     return null;
@@ -1807,6 +1829,30 @@ async function tryRenderWebCodecsMp4(
   }
   const useAudio = Boolean(chosenAudioConfig);
 
+  const { timeline, clips } = input;
+  const totalFrames = Math.max(FPS, Math.ceil(timeline.totalDurationSec * FPS));
+  const totalSegs = Math.max(1, timeline.segments.length);
+
+  // Check IndexedDB for already-encoded clip segments from this checkpoint (if Safari was closed mid-render!)
+  const resumedProgress =
+    allowResumeFromSegments && input.checkpointId
+      ? await loadEncodedRenderSegments({
+          checkpointId: input.checkpointId,
+          expectedTotalFrames: totalFrames,
+          expectedCodec: chosenCodec,
+          width: W,
+          height: H,
+        }).catch(() => null)
+      : null;
+
+  const hasValidPartialResume = Boolean(
+    resumedProgress &&
+      resumedProgress.nextStartFrame > 0 &&
+      resumedProgress.nextStartFrame < totalFrames &&
+      resumedProgress.chunks.length > 0,
+  );
+  const startFrame = hasValidPartialResume ? resumedProgress!.nextStartFrame : 0;
+
   const target = new ArrayBufferTarget();
   const muxer = new Mp4Muxer({
     target,
@@ -1816,12 +1862,37 @@ async function tryRenderWebCodecsMp4(
     firstTimestampBehavior: "offset",
   });
 
+  let encodedVideoChunks = 0;
+  if (hasValidPartialResume && resumedProgress) {
+    for (const savedChunk of resumedProgress.chunks) {
+      muxer.addVideoChunkRaw(
+        savedChunk.data,
+        savedChunk.type,
+        savedChunk.timestampUs,
+        savedChunk.durationUs,
+        savedChunk.meta as any,
+      );
+      encodedVideoChunks++;
+    }
+  }
+
   const videoSanitizer = createVideoChunkSanitizer({
     container: "mp4",
     width: W,
     height: H,
     fps: FPS,
     codec: chosenCodec,
+    ...(hasValidPartialResume && resumedProgress
+      ? {
+          resumeState: {
+            chunkIndex: resumedProgress.chunks.length,
+            firstRawPtsUs: 0,
+            lastEmittedPtsUs:
+              resumedProgress.chunks[resumedProgress.chunks.length - 1].timestampUs,
+            cachedAvcC: resumedProgress.avcCDescription,
+          },
+        }
+      : {}),
   });
 
   const audioSanitizer = createAudioChunkSanitizer({
@@ -1831,7 +1902,8 @@ async function tryRenderWebCodecsMp4(
   });
 
   let encError: Error | null = null;
-  let encodedVideoChunks = 0;
+  let pendingSegmentChunks: SanitizedVideoChunk[] = [];
+  let verifiedResumedAvcC = !hasValidPartialResume;
 
   const vEnc = new VideoEncoder({
     output: (chunk, meta) => {
@@ -1845,6 +1917,14 @@ async function tryRenderWebCodecsMp4(
           duration: chunk.duration,
           meta,
         });
+        if (!verifiedResumedAvcC && resumedProgress) {
+          const observed = videoSanitizer.getLatestObservedAvcC();
+          if (observed && !areByteArraysEqual(observed, resumedProgress.avcCDescription)) {
+            encError = new Error("RESUMED_AVCC_MISMATCH");
+            return;
+          }
+          verifiedResumedAvcC = true;
+        }
         muxer.addVideoChunkRaw(
           clean.data,
           clean.type,
@@ -1852,6 +1932,14 @@ async function tryRenderWebCodecsMp4(
           clean.durationUs,
           clean.meta as any,
         );
+        if (input.checkpointId) {
+          pendingSegmentChunks.push({
+            data: new Uint8Array(clean.data),
+            type: clean.type,
+            timestampUs: clean.timestampUs,
+            durationUs: clean.durationUs,
+          });
+        }
         encodedVideoChunks++;
       } catch (e: any) {
         encError = e instanceof Error ? e : new Error(String(e));
@@ -1906,16 +1994,33 @@ async function tryRenderWebCodecsMp4(
   stageCanvas.height = H;
   const stageCtx = stageCanvas.getContext("2d")!;
 
-  const { timeline, clips } = input;
-  const totalFrames = Math.max(FPS, Math.ceil(timeline.totalDurationSec * FPS));
-  const totalSegs = Math.max(1, timeline.segments.length);
   const phone = input.dealerPhone || IS_AUTO_DEALER.phone;
   const address = input.dealerAddress || IS_AUTO_DEALER.address;
   const safetyState = createClipFrameSafetyState(clips);
   let prevSegIdx = -1;
+  let prevLogicalSegOrder = -1;
+  let currentSegStartFrame = startFrame;
   let activeHydratedClip: LoadedDirectorClip | null = null;
-  let coverBlob: Blob | undefined;
-  const coverTargetFrame = Math.min(10, Math.max(0, totalFrames - 1));
+  let coverBlob: Blob | undefined = hasValidPartialResume ? resumedProgress?.coverBlob : undefined;
+  const coverTargetFrame = Math.min(
+    startFrame + 10,
+    Math.max(startFrame, totalFrames - 1),
+  );
+
+  const resolveLogicalSegmentOrder = (frameIdx: number): number => {
+    const frameSec = frameIdx / FPS;
+    if (
+      input.outroEnabled &&
+      timeline.outroDurationSec > 0 &&
+      frameSec >= timeline.bodyDurationSec
+    ) {
+      return timeline.segments.length;
+    }
+    const found =
+      timeline.segments.find((s) => frameSec >= s.outStart && frameSec < s.outEnd) ||
+      timeline.segments[timeline.segments.length - 1];
+    return found ? found.idx : 0;
+  };
 
   // Interleaved audio cursor so 100+ second AAC audio encodes smoothly alongside video frames
   const audioCh0 = aEnc && masterAudio ? masterAudio.getChannelData(0) : null;
@@ -1941,7 +2046,45 @@ async function tryRenderWebCodecsMp4(
   };
 
   try {
-    for (let f = 0; f < totalFrames; f++) {
+    // Fast-forward AAC audio stream up to `startFrame` when resuming mid-video from IndexedDB segments
+    if (hasValidPartialResume && aEnc && audioCh0 && audioCh1 && totalAudioSamples > 0) {
+      const preTargetSample = Math.min(
+        totalAudioSamples,
+        Math.round((startFrame / FPS) * MASTER_SAMPLE_RATE),
+      );
+      while (audioCursor + audioChunkFrames <= preTargetSample) {
+        if (input.abortSignal?.aborted) throw new Error("RENDER_ABORTED");
+        const n = audioChunkFrames;
+        const planar = new Float32Array(n * 2);
+        planar.set(audioCh0.subarray(audioCursor, audioCursor + n), 0);
+        planar.set(audioCh1.subarray(audioCursor, audioCursor + n), n);
+        const ad = new AudioData({
+          format: "f32-planar",
+          sampleRate: MASTER_SAMPLE_RATE,
+          numberOfFrames: n,
+          numberOfChannels: 2,
+          timestamp: Math.round((audioCursor / MASTER_SAMPLE_RATE) * 1_000_000),
+          data: planar,
+        });
+        aEnc.encode(ad);
+        ad.close();
+        audioCursor += n;
+        if (aEnc.encodeQueueSize > 24) {
+          await waitForEncoderQueueDrain(aEnc, 12, () => encError, input.abortSignal, 2800);
+        }
+      }
+      const resumedClipNo = Math.min(
+        totalSegs,
+        (resumedProgress?.completedSegmentsCount || 0) + 1,
+      );
+      const resumedPct = 28 + Math.round((startFrame / totalFrames) * 66);
+      input.onProgress?.(
+        resumedPct,
+        `Продължавам от запазен клип ${resumedClipNo}/${totalSegs} • кадър ${startFrame + 1}/${totalFrames}...`,
+      );
+    }
+
+    for (let f = startFrame; f < totalFrames; f++) {
       if (input.abortSignal?.aborted) {
         throw new Error("RENDER_ABORTED");
       }
@@ -1949,6 +2092,15 @@ async function tryRenderWebCodecsMp4(
         throw encError;
       }
       const t = f / FPS;
+      const logicalSegOrder = resolveLogicalSegmentOrder(f);
+      const nextLogicalSegOrder =
+        f + 1 < totalFrames ? resolveLogicalSegmentOrder(f + 1) : -1;
+      const isSegmentFirstFrame =
+        f === startFrame || logicalSegOrder !== prevLogicalSegOrder;
+      const isSegmentLastFrame =
+        f === totalFrames - 1 || nextLogicalSegOrder !== logicalSegOrder;
+      prevLogicalSegOrder = logicalSegOrder;
+
       let activeClipNumber = totalSegs;
 
       if (input.outroEnabled && timeline.outroDurationSec > 0 && t >= timeline.bodyDurationSec) {
@@ -1973,7 +2125,7 @@ async function tryRenderWebCodecsMp4(
           timeline.segments[timeline.segments.length - 1];
         activeClipNumber = seg.idx + 1;
         const clip = clips.find((c) => c.clipIndex === seg.clipIndex) || clips[0];
-        const isCutBoundary = f === 0 || seg.idx !== prevSegIdx;
+        const isCutBoundary = f === startFrame || seg.idx !== prevSegIdx;
         prevSegIdx = seg.idx;
 
         const localT = Math.max(0, t - seg.outStart);
@@ -2034,8 +2186,8 @@ async function tryRenderWebCodecsMp4(
           stageCanvas,
           stageCtx,
           safetyState,
-          verifyGpuOutput: f === 0 || isCutBoundary || f % 45 === 0,
-          isNewSegmentBoundary: isCutBoundary && seg.idx > 0,
+          verifyGpuOutput: f === startFrame || isCutBoundary || f % 45 === 0,
+          isNewSegmentBoundary: isCutBoundary && seg.idx > 0 && f > startFrame,
           alreadyWokenThisFrame: wokeNewDecoderThisFrame,
           abortSignal: input.abortSignal,
         });
@@ -2083,7 +2235,10 @@ async function tryRenderWebCodecsMp4(
         timestamp: Math.round((f * 1_000_000) / FPS),
         duration: Math.round(1_000_000 / FPS),
       });
-      vEnc.encode(frame, { keyFrame: f === 0 || f % (FPS * 2) === 0 });
+      // Force IDR keyframe at every segment start so each persisted clip segment is a clean closed GOP!
+      vEnc.encode(frame, {
+        keyFrame: isSegmentFirstFrame || f === 0 || f % (FPS * 2) === 0,
+      });
       frame.close();
 
       // Interleave stereo 48kHz AAC mastered soundtrack alongside video frames
@@ -2122,16 +2277,44 @@ async function tryRenderWebCodecsMp4(
         await waitForEncoderQueueDrain(aEnc, 16, () => encError, input.abortSignal, 2800);
       }
 
+      // Persist completed clip segment straight to IndexedDB disk so closing Safari NEVER loses encoded clips!
+      if (isSegmentLastFrame && input.checkpointId && f < totalFrames - 1) {
+        await flushEncoderWithTimeout(vEnc, input.abortSignal, 4500);
+        if (encError) throw encError;
+        if (pendingSegmentChunks.length > 0) {
+          await saveEncodedRenderSegment({
+            checkpointId: input.checkpointId,
+            segmentOrder: logicalSegOrder,
+            startFrame: currentSegStartFrame,
+            endFrameExclusive: f + 1,
+            totalFrames,
+            codec: chosenCodec,
+            avcCDescription: videoSanitizer.getCachedAvcC(),
+            coverBlob: logicalSegOrder === 0 ? coverBlob : undefined,
+            chunks: pendingSegmentChunks,
+          }).catch(() => {});
+          pendingSegmentChunks = [];
+          currentSegStartFrame = f + 1;
+
+          const cpPct = 28 + Math.round(((f + 1) / totalFrames) * 66);
+          const cpStage = `Запазен клип ${Math.min(totalSegs, logicalSegOrder + 1)}/${totalSegs} • кадър ${f + 1}/${totalFrames}...`;
+          input.onSegmentCheckpointed?.(cpPct, cpStage);
+        }
+      }
+
       const nowMs = Date.now();
       if (f % 5 === 0 || f === totalFrames - 1 || nowMs - lastProgressUiAt >= 220) {
         lastProgressUiAt = nowMs;
         const pct = 28 + Math.round(((f + 1) / totalFrames) * 66);
-        input.onProgress?.(
+        const stageMsg = `Рендирам клип ${activeClipNumber}/${totalSegs} • кадър ${f + 1}/${totalFrames} (1080×1920 Cinema Pro)...`;
+        input.onProgress?.(pct, stageMsg);
+        input.keepAliveSession?.updateProgress(
           pct,
-          `Рендирам клип ${activeClipNumber}/${totalSegs} • кадър ${f + 1}/${totalFrames} (1080×1920 Cinema Pro)...`,
+          stageMsg,
+          input.customTitle || input.selectedCar?.title,
         );
-        // Yield macrotask so iOS Safari React UI thread always repaints percentage & responds to Cancel
-        await new Promise<void>((r) => globalThis.setTimeout(r, 0));
+        // Unthrottled tick (MessageChannel when backgrounded, setTimeout when visible)
+        await yieldUnthrottledRenderTick(input.abortSignal);
       }
     }
 
@@ -2161,11 +2344,27 @@ async function tryRenderWebCodecsMp4(
       return null;
     }
 
+    if (input.checkpointId) {
+      await clearEncodedRenderSegments(input.checkpointId).catch(() => {});
+    }
+
     return {
       blob: new Blob([outBytes], { type: "video/mp4" }),
       coverBlob,
       ext: "mp4",
     };
+  } catch (err: any) {
+    if (err?.message === "RESUMED_AVCC_MISMATCH" && allowResumeFromSegments && input.checkpointId) {
+      safeCloseEncoders();
+      if (activeHydratedClip) {
+        releaseVideoElementDecoder(activeHydratedClip.videoEl, activeHydratedClip.objectUrl);
+        activeHydratedClip.objectUrl = "";
+        activeHydratedClip = null;
+      }
+      await clearEncodedRenderSegments(input.checkpointId).catch(() => {});
+      return tryRenderWebCodecsMp4(input, masterAudio, cues, gpuGrader, false);
+    }
+    throw err;
   } finally {
     safeCloseEncoders();
     if (activeHydratedClip) {
@@ -2197,14 +2396,18 @@ async function renderFallbackMediaRecorder(
     const Ctx =
       window.AudioContext ||
       (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    audioCtx = new Ctx({ sampleRate: MASTER_SAMPLE_RATE });
-    const dest = audioCtx.createMediaStreamDestination();
-    const src = audioCtx.createBufferSource();
-    src.buffer = masterAudio;
-    src.connect(dest);
-    dest.stream.getAudioTracks().forEach((tr) => stream.addTrack(tr));
-    if (audioCtx.state === "suspended") await audioCtx.resume().catch(() => {});
-    src.start(0);
+    if (Ctx) {
+      audioCtx = new Ctx({ sampleRate: MASTER_SAMPLE_RATE });
+      const dest = audioCtx.createMediaStreamDestination();
+      const src = audioCtx.createBufferSource();
+      src.buffer = masterAudio;
+      src.connect(dest);
+      dest.stream.getAudioTracks().forEach((tr) => stream.addTrack(tr));
+      if (audioCtx.state === "suspended") {
+        await resumeAudioContextWithTimeout(audioCtx, 180);
+      }
+      src.start(0);
+    }
   }
 
   const mime =
@@ -2360,9 +2563,12 @@ async function renderFallbackMediaRecorder(
 
       frameCounter++;
       const pct = 30 + Math.min(66, Math.round((t / timeline.totalDurationSec) * 66));
-      input.onProgress?.(
+      const stageMsg = `Записвам видео (${t.toFixed(1)}s / ${timeline.totalDurationSec.toFixed(1)}s)...`;
+      input.onProgress?.(pct, stageMsg);
+      input.keepAliveSession?.updateProgress(
         pct,
-        `Записвам видео (${t.toFixed(1)}s / ${timeline.totalDurationSec.toFixed(1)}s)...`,
+        stageMsg,
+        input.customTitle || input.selectedCar?.title,
       );
       await new Promise((r) => globalThis.setTimeout(r, Math.round(1000 / FPS)));
     }
@@ -2389,57 +2595,26 @@ async function renderFallbackMediaRecorder(
  * 1. Photo-Studio Shure SM7B Bulgarian Neural TTS + DSP Acoustic Viterbi word alignment
  * 2. Sample-locked sentence placement + Car Engine Startup & Rev FIRST + Halal Natural Transition Foley
  * 3. Native 1:1 1080x1920 4K Optical Crop + 9-Tap GPU Unsharp Mask + Speed Ramps -> 14.5 Mbps H.264 + 192 kbps AAC MP4!
+ * 4. Deadlock-proof on iOS Safari auto-resume (zero unbounded AudioContext.resume) + per-clip H.264 IndexedDB checkpointing!
  */
 export async function renderUnifiedClipVideo(
   input: ClipDirectorRenderInput,
 ): Promise<ClipDirectorRenderResult> {
-  // Keep screen awake & prevent aggressive background tab timer throttling during active render
-  let keepAliveCtx: AudioContext | null = null;
-  let keepAliveOsc: OscillatorNode | null = null;
-  const wakeLockRef: { current: { release?: () => Promise<void> } | null } = { current: null };
+  const ownsKeepAlive = !input.keepAliveSession;
+  const keepAlive =
+    input.keepAliveSession ||
+    startIosBackgroundRenderKeepAlive(
+      input.customTitle || input.selectedCar?.title || "IS AUTO Варна",
+    );
 
-  const acquireWakeLock = async () => {
-    try {
-      const navAny = navigator as unknown as {
-        wakeLock?: { request?: (kind: "screen") => Promise<{ release?: () => Promise<void> }> };
-      };
-      if (navAny?.wakeLock?.request && document.visibilityState === "visible") {
-        wakeLockRef.current = await navAny.wakeLock.request("screen");
-      }
-    } catch {}
-  };
-
-  const onVisibilityChange = () => {
-    if (document.visibilityState === "visible" && !wakeLockRef.current) {
-      void acquireWakeLock();
-    }
+  const reportProgress = (pct: number, stage: string) => {
+    input.onProgress?.(pct, stage);
+    keepAlive.updateProgress(pct, stage, input.customTitle || input.selectedCar?.title);
   };
 
   try {
-    const Ctx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (Ctx) {
-      keepAliveCtx = new Ctx();
-      await keepAliveCtx.resume().catch(() => {});
-      const zeroGain = keepAliveCtx.createGain();
-      zeroGain.gain.value = 0.00001;
-      keepAliveOsc = keepAliveCtx.createOscillator();
-      keepAliveOsc.frequency.value = 20;
-      keepAliveOsc.connect(zeroGain);
-      zeroGain.connect(keepAliveCtx.destination);
-      keepAliveOsc.start();
-    }
-  } catch {}
-
-  await acquireWakeLock();
-  if (typeof document !== "undefined") {
-    document.addEventListener("visibilitychange", onVisibilityChange);
-  }
-
-  try {
-    if (document.fonts && document.fonts.ready) {
-      await document.fonts.ready.catch(() => {});
+    if (typeof document !== "undefined" && document.fonts && document.fonts.ready) {
+      await awaitWithTimeout(document.fonts.ready, 400, undefined);
     }
     if (input.abortSignal?.aborted) throw new Error("RENDER_ABORTED");
 
@@ -2457,7 +2632,7 @@ export async function renderUnifiedClipVideo(
       input.voiceConfig.aiVoiceChoice !== "none" &&
       input.voiceoverText.trim().length > 0
     ) {
-      input.onProgress?.(8, "Синтезирам студиен български диктор (SM7B Master)...");
+      reportProgress(8, "Синтезирам студиен български диктор (SM7B Master)...");
       ttsResult = await synthesizeOptionalNarratorTts(
         input.voiceoverText,
         input.voiceConfig.aiVoiceChoice,
@@ -2526,10 +2701,12 @@ export async function renderUnifiedClipVideo(
     const effectiveInput: ClipDirectorRenderInput = {
       ...input,
       timeline: effectiveTimeline,
+      keepAliveSession: keepAlive,
+      onProgress: reportProgress,
     };
 
     // Step 2: Master multi-track audio (Engine Startup/Gas FIRST + Human Speech + SM7B Narrator + Halal Foley)
-    input.onProgress?.(16, "Мастерирам старта на двигателя, SM7B гласа и аудио микса...");
+    reportProgress(16, "Мастерирам старта на двигателя, SM7B гласа и аудио микса...");
     const neededAudioClipIndices = new Set(
       effectiveTimeline.segments.filter((s) => s.keepOriginalAudio).map((s) => s.clipIndex),
     );
@@ -2549,7 +2726,7 @@ export async function renderUnifiedClipVideo(
       ttsAudioBuffer: ttsResult.audioBuffer,
       narratorPlacements: narratorPlan.placements,
       halalSfxEnabled: input.halalSfxEnabled,
-      onProgress: (m) => input.onProgress?.(22, m),
+      onProgress: (m) => reportProgress(22, m),
     });
     // Free per-clip raw PCM buffers immediately before 1080x1920 video encoding begins!
     clipAudioMap.clear();
@@ -2565,7 +2742,7 @@ export async function renderUnifiedClipVideo(
 
     // Step 3: Initialize single WebGL GPU Color Grader (WebCodecs wakes 1 active <video> decoder at a time!)
     const gpuGrader = new WebGlColorGrader(W, H);
-    input.onProgress?.(
+    reportProgress(
       27,
       gpuGrader.ready
         ? "Стартирам 1080×1920 Cinema Pro рендер (14.5 Mbps + Speed Ramps)..."
@@ -2603,10 +2780,11 @@ export async function renderUnifiedClipVideo(
     }
 
     const sizeMb = Math.round((rendered.blob.size / (1024 * 1024)) * 100) / 100;
-    input.onProgress?.(
+    reportProgress(
       100,
       `Готово! ${effectiveTimeline.includedClipIndices.length} клипа • ${effectiveTimeline.totalDurationSec.toFixed(1)}s (${sizeMb} MB) 1080×1920 Cinema Pro.`,
     );
+    keepAlive.markCompleted(input.customTitle || input.selectedCar?.title);
 
     return {
       blob: rendered.blob,
@@ -2622,13 +2800,8 @@ export async function renderUnifiedClipVideo(
       ttsLabel: ttsResult.label,
     };
   } finally {
-    if (typeof document !== "undefined") {
-      document.removeEventListener("visibilitychange", onVisibilityChange);
+    if (ownsKeepAlive) {
+      keepAlive.release();
     }
-    try {
-      keepAliveOsc?.stop();
-    } catch {}
-    await wakeLockRef.current?.release?.().catch(() => {});
-    await keepAliveCtx?.close?.().catch(() => {});
   }
 }

@@ -23,6 +23,10 @@ import {
   extractAdtsAacFromMp4Buffer,
   isLikelyMp4Container,
 } from "../shared/mp4-aac-extractor";
+import {
+  decodeAudioBufferGestureFree,
+  resumeAudioContextWithTimeout,
+} from "./ios-background-keepalive";
 
 export const MASTER_SAMPLE_RATE = 48000;
 
@@ -53,32 +57,6 @@ function createCompatibleAudioContext(): AudioContext | null {
       return null;
     }
   }
-}
-
-function decodeBufferCompat(ctx: AudioContext, buf: ArrayBuffer): Promise<AudioBuffer> {
-  return new Promise<AudioBuffer>((resolve, reject) => {
-    let settled = false;
-    const onOk = (ab: AudioBuffer) => {
-      if (!settled) {
-        settled = true;
-        resolve(ab);
-      }
-    };
-    const onErr = (err: unknown) => {
-      if (!settled) {
-        settled = true;
-        reject(err || new Error("decodeAudioData failed"));
-      }
-    };
-    try {
-      const p = ctx.decodeAudioData(buf, onOk, onErr);
-      if (p && typeof p.then === "function") {
-        p.then(onOk, onErr);
-      }
-    } catch (err) {
-      onErr(err);
-    }
-  });
 }
 
 function toDecodedMediaAudio(decoded: AudioBuffer): DecodedMediaAudio {
@@ -145,7 +123,10 @@ async function decodeViaHtmlMediaElementCapture(
     const dur = Number.isFinite(media.duration) && media.duration > 0 ? Math.min(45, media.duration) : 0;
     if (dur <= 0.05) return null;
 
-    if (ctx.state === "suspended") await ctx.resume().catch(() => {});
+    if (ctx.state === "suspended") {
+      const resumed = await resumeAudioContextWithTimeout(ctx, 220);
+      if (!resumed) return null;
+    }
 
     const srcNode = ctx.createMediaElementSource(media);
     const proc = ctx.createScriptProcessor(4096, 2, 2);
@@ -218,33 +199,32 @@ async function decodeViaHtmlMediaElementCapture(
 
 /**
  * Decodes the audio track from any uploaded MPEG-4 (.m4a, .mp4, .mov, fMP4, Voice Memos, extensionless MPEG-4),
- * video (.webm, .mkv, .3gp), or audio (.mp3, .wav, .aac, .ogg, .flac) file with ultra-low iOS RAM usage:
+ * video (.webm, .mkv, .3gp), or audio (.mp3, .wav, .aac, .ogg, .flac) file with ultra-low iOS RAM usage
+ * and ZERO hardware `AudioContext` allocation (uses gesture-free `OfflineAudioContext` decoding!):
  *   - For large MP4/MOV video files (> 4 MB, e.g. 100 MB iPhone 4K .MOV), extracts ONLY the ~300 KB AAC ADTS
  *     audio track FIRST and immediately releases the 100 MB video ArrayBuffer BEFORE calling `decodeAudioData`
  *     (eliminating 200-350 MB peak RAM spikes that trigger iOS Safari Jetsam tab reloads!).
- *   - Tier 1: Native WebAudio `decodeAudioData`
+ *   - Tier 1: Gesture-free `OfflineAudioContext.decodeAudioData`
  *   - Tier 2: Pure TypeScript ISO-BMFF (`moov/stbl` + fragmented `moof/trun`) -> Raw ADTS AAC extractor
- *   - Tier 3: Offscreen HTMLMediaElement + CoreAudio/WebAudio stream capture directly from File Blob
+ *   - Tier 3: Offscreen HTMLMediaElement capture ONLY for explicit audio files when user gesture is active
  */
-export async function decodeMediaAudioFromFile(file: File): Promise<DecodedMediaAudio | null> {
+export async function decodeMediaAudioFromFile(
+  file: File,
+  opts?: { allowRealtimeElementFallback?: boolean },
+): Promise<DecodedMediaAudio | null> {
   // Guard against multi-hundred-MB raw ProRes video files exhausting mobile Safari JS heap
   if (file.size > 240 * 1024 * 1024) {
     return null;
   }
 
-  const audioCtx = createCompatibleAudioContext();
-  if (!audioCtx) return null;
-
   let arrayBuf: ArrayBuffer | null = null;
   try {
     arrayBuf = await file.arrayBuffer();
   } catch {
-    audioCtx.close().catch(() => {});
     return null;
   }
 
   if (!arrayBuf || arrayBuf.byteLength < 16) {
-    audioCtx.close().catch(() => {});
     return null;
   }
 
@@ -270,19 +250,19 @@ export async function decodeMediaAudioFromFile(file: File): Promise<DecodedMedia
         // Release the huge 4K video ArrayBuffer immediately before WebKit C++ AudioFileReader runs!
         arrayBuf = null;
         try {
-          const decodedAac = await decodeBufferCompat(audioCtx, adtsCopy);
+          const decodedAac = await decodeAudioBufferGestureFree(adtsCopy, 9000, MASTER_SAMPLE_RATE);
           if (decodedAac && decodedAac.length > 0) {
             return toDecodedMediaAudio(decodedAac);
           }
         } catch {}
       }
 
-      // If MP4/MOV had non-AAC audio (e.g. PCM/ALAC), decode without .slice(0) duplication
+      // If MP4/MOV had non-AAC audio (e.g. PCM/ALAC), decode via OfflineAudioContext
       if (arrayBuf) {
         const directBuf = arrayBuf;
         arrayBuf = null;
         try {
-          const decoded = await decodeBufferCompat(audioCtx, directBuf);
+          const decoded = await decodeAudioBufferGestureFree(directBuf, 9000, MASTER_SAMPLE_RATE);
           if (decoded && decoded.length > 0) {
             return toDecodedMediaAudio(decoded);
           }
@@ -290,11 +270,10 @@ export async function decodeMediaAudioFromFile(file: File): Promise<DecodedMedia
       }
     } else {
       // Standard small/medium file path (<= 4 MB audio/clip):
-      // Only clone arrayBuf if it's an MP4 container that might need Tier-2 ADTS fallback
       try {
         const tier1Input = mp4Container ? arrayBuf.slice(0) : arrayBuf;
         if (!mp4Container) arrayBuf = null;
-        const decoded = await decodeBufferCompat(audioCtx, tier1Input);
+        const decoded = await decodeAudioBufferGestureFree(tier1Input, 9000, MASTER_SAMPLE_RATE);
         if (decoded && decoded.length > 0) {
           arrayBuf = null;
           return toDecodedMediaAudio(decoded);
@@ -312,7 +291,7 @@ export async function decodeMediaAudioFromFile(file: File): Promise<DecodedMedia
               adtsStream.byteOffset,
               adtsStream.byteOffset + adtsStream.byteLength,
             ) as ArrayBuffer;
-            const decodedAac = await decodeBufferCompat(audioCtx, adtsCopy);
+            const decodedAac = await decodeAudioBufferGestureFree(adtsCopy, 9000, MASTER_SAMPLE_RATE);
             if (decodedAac && decodedAac.length > 0) {
               return toDecodedMediaAudio(decodedAac);
             }
@@ -324,11 +303,13 @@ export async function decodeMediaAudioFromFile(file: File): Promise<DecodedMedia
     }
   } finally {
     arrayBuf = null;
-    audioCtx.close().catch(() => {});
   }
 
-  // Tier 3: Offscreen HTMLMediaElement capture directly from File Blob (only for compact <= 25 MB files)
-  if (file.size <= 25 * 1024 * 1024) {
+  // Tier 3: Offscreen HTMLMediaElement capture ONLY when explicitly allowed (e.g. ALAC .m4a engine sound upload, never silent video clips)
+  const isExplicitAudio =
+    file.type.startsWith("audio/") ||
+    /\.(m4a|mp3|wav|aac|ogg|oga|flac|caf|m4r|wma|opus|aiff?)$/i.test(file.name);
+  if (opts?.allowRealtimeElementFallback !== false && isExplicitAudio && file.size <= 25 * 1024 * 1024) {
     return decodeViaHtmlMediaElementCapture(file, file.type || "", mp4Container);
   }
   return null;
@@ -901,7 +882,7 @@ export async function playAudioBufferAudition(
 
   const ctx = new Ctx();
   activeAuditionCtx = ctx;
-  if (ctx.state === "suspended") await ctx.resume().catch(() => {});
+  if (ctx.state === "suspended") await resumeAudioContextWithTimeout(ctx, 350);
 
   const src = ctx.createBufferSource();
   src.buffer = buffer;

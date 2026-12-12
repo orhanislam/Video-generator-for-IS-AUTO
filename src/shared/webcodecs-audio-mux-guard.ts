@@ -364,12 +364,24 @@ function encodeNalusToAvcc(nalus: Uint8Array[]): Uint8Array {
   return out;
 }
 
+export function areByteArraysEqual(
+  a?: Uint8Array | null,
+  b?: Uint8Array | null,
+): boolean {
+  if (!a || !b || a.byteLength !== b.byteLength) return false;
+  for (let i = 0; i < a.byteLength; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 /**
  * Normalizes WebCodecs VideoEncoder outputs against cross-platform hardware quirks:
  * - Non-zero / negative initial timestamps & nullable duration
  * - Annex-B H.264 start codes emitted by hardware drivers ignoring `avc: { format: "avc" }`
  * - Missing `avcC` description (synthesized automatically from Annex-B SPS + PPS NALUs)
  * - Invalid `rgb`/`gbr` or `null` canvas `colorSpace` fields (rewritten to `bt709` for `yuv420p`)
+ * - Seamless mid-timeline continuation from persisted per-clip H.264 segments (`resumeState`)
  */
 export function createVideoChunkSanitizer(opts: {
   container: "mp4" | "webm";
@@ -377,17 +389,29 @@ export function createVideoChunkSanitizer(opts: {
   height: number;
   fps: number;
   codec: string;
+  resumeState?: {
+    chunkIndex: number;
+    firstRawPtsUs: number;
+    lastEmittedPtsUs: number;
+    cachedAvcC: Uint8Array;
+  };
 }) {
-  let chunkIndex = 0;
-  let firstRawPtsUs: number | null = null;
-  let lastEmittedPtsUs = -1;
-  let nextFallbackPtsUs = 0;
-  let emittedDecoderConfig = false;
+  let chunkIndex = opts.resumeState ? opts.resumeState.chunkIndex : 0;
+  let firstRawPtsUs: number | null = opts.resumeState ? opts.resumeState.firstRawPtsUs : null;
+  let lastEmittedPtsUs = opts.resumeState ? opts.resumeState.lastEmittedPtsUs : -1;
+  const fallbackDurUs = Math.max(1, Math.round(1_000_000 / Math.max(1, opts.fps)));
+  let nextFallbackPtsUs =
+    opts.resumeState && opts.resumeState.lastEmittedPtsUs >= 0
+      ? opts.resumeState.lastEmittedPtsUs + fallbackDurUs
+      : 0;
+  let emittedDecoderConfig = Boolean(opts.resumeState);
   let cachedSps: Uint8Array | null = null;
   let cachedPps: Uint8Array | null = null;
-  let cachedAvcC: Uint8Array | null = null;
+  let cachedAvcC: Uint8Array | null = opts.resumeState?.cachedAvcC
+    ? new Uint8Array(opts.resumeState.cachedAvcC)
+    : null;
+  let latestObservedAvcC: Uint8Array | null = cachedAvcC ? new Uint8Array(cachedAvcC) : null;
 
-  const fallbackDurUs = Math.max(1, Math.round(1_000_000 / Math.max(1, opts.fps)));
   const cleanBt709 = {
     primaries: "bt709" as const,
     transfer: "bt709" as const,
@@ -396,6 +420,12 @@ export function createVideoChunkSanitizer(opts: {
   };
 
   return {
+    getCachedAvcC(): Uint8Array | null {
+      return cachedAvcC ? new Uint8Array(cachedAvcC) : null;
+    },
+    getLatestObservedAvcC(): Uint8Array | null {
+      return latestObservedAvcC ? new Uint8Array(latestObservedAvcC) : null;
+    },
     sanitize(input: RawEncodedVideoChunkInput): SanitizedVideoChunk {
       const durationUs =
         typeof input.duration === "number" && Number.isFinite(input.duration) && input.duration > 0
@@ -452,16 +482,20 @@ export function createVideoChunkSanitizer(opts: {
 
         const rawDesc = toUint8ArrayView(input.meta?.decoderConfig?.description);
         if (rawDesc && rawDesc.byteLength >= 7 && rawDesc[0] === 1) {
-          cachedAvcC = new Uint8Array(rawDesc);
-        } else if (!cachedAvcC && cachedSps && cachedPps && cachedSps.byteLength >= 4) {
-          cachedAvcC = buildAvcDecoderConfigRecord(cachedSps, cachedPps);
+          latestObservedAvcC = new Uint8Array(rawDesc);
+          if (!cachedAvcC) cachedAvcC = new Uint8Array(rawDesc);
+        } else if (cachedSps && cachedPps && cachedSps.byteLength >= 4) {
+          const built = buildAvcDecoderConfigRecord(cachedSps, cachedPps);
+          latestObservedAvcC = built;
+          if (!cachedAvcC) cachedAvcC = built;
         }
 
         if (chunkIndex === 1 && !emittedDecoderConfig && !cachedAvcC) {
           throw new Error("Missing H.264 avcC decoderConfig after first video chunk.");
         }
 
-        if ((!emittedDecoderConfig || Boolean(input.meta?.decoderConfig)) && cachedAvcC) {
+        // Only emit decoderConfig once on track initialization when resuming from pre-saved chunks
+        if ((!emittedDecoderConfig || (!opts.resumeState && Boolean(input.meta?.decoderConfig))) && cachedAvcC) {
           meta = {
             decoderConfig: {
               codec: input.meta?.decoderConfig?.codec || opts.codec,

@@ -17,10 +17,13 @@ import type {
 } from "../shared/clip-director-engine";
 import type { RenderedVideoJob, RenderRequest } from "../shared/types";
 
+import type { SanitizedVideoChunk } from "../shared/webcodecs-audio-mux-guard";
+
 const DB_NAME = "isauto_rendered_videos_vault_v1";
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_VIDEOS = "rendered_videos";
 const STORE_CHECKPOINTS = "pending_renders";
+const STORE_ENCODED_SEGMENTS = "pending_render_segments";
 
 export const MAX_STORED_VIDEOS = 12;
 const MAX_CHECKPOINT_AGE_MS = 12 * 60 * 60 * 1000; // 12 hours
@@ -68,6 +71,8 @@ export interface PendingClipRenderCheckpoint {
   lastPct: number;
   lastStage: string;
   resumeAttempts: number;
+  cloudJobId?: string;
+  cloudServerUrl?: string;
   selectedCarId: string | null;
   customTitle: string;
   customPriceEur: number;
@@ -92,6 +97,8 @@ export interface PendingPhotoRenderCheckpoint {
   lastPct: number;
   lastStage: string;
   resumeAttempts: number;
+  cloudJobId?: string;
+  cloudServerUrl?: string;
   carTitle: string;
   request: RenderRequest;
 }
@@ -99,6 +106,35 @@ export interface PendingPhotoRenderCheckpoint {
 export type PendingRenderCheckpoint =
   | PendingClipRenderCheckpoint
   | PendingPhotoRenderCheckpoint;
+
+export interface PersistedEncodedVideoChunk {
+  data: ArrayBuffer;
+  type: "key" | "delta";
+  timestampUs: number;
+  durationUs: number;
+}
+
+export interface PersistedEncodedSegmentRecord {
+  id: string;
+  checkpointId: string;
+  segmentOrder: number;
+  startFrame: number;
+  endFrameExclusive: number;
+  totalFrames: number;
+  codec: string;
+  avcCDescription?: ArrayBuffer;
+  coverBytes?: ArrayBuffer;
+  chunks: PersistedEncodedVideoChunk[];
+  savedAt: number;
+}
+
+export interface HydratedEncodedSegmentsProgress {
+  nextStartFrame: number;
+  completedSegmentsCount: number;
+  avcCDescription: Uint8Array;
+  coverBlob?: Blob;
+  chunks: SanitizedVideoChunk[];
+}
 
 interface CachedObjectUrlEntry {
   savedAt: number;
@@ -118,6 +154,7 @@ const objectUrlCache = new Map<string, CachedObjectUrlEntry>();
 // Fallback in-process backing store when IndexedDB is unavailable (e.g. restricted private mode or Node tests)
 const fallbackVideosStore = new Map<string, PersistedRenderedVideoRecord>();
 const fallbackCheckpointStore = new Map<RenderSourceKind, PendingRenderCheckpoint>();
+const fallbackEncodedSegmentsStore = new Map<string, PersistedEncodedSegmentRecord>();
 
 export function cleanMediaMimeType(
   rawMime: string | undefined,
@@ -339,6 +376,9 @@ function openVaultDb(): Promise<IDBDatabase | null> {
         }
         if (!db.objectStoreNames.contains(STORE_CHECKPOINTS)) {
           db.createObjectStore(STORE_CHECKPOINTS);
+        }
+        if (!db.objectStoreNames.contains(STORE_ENCODED_SEGMENTS)) {
+          db.createObjectStore(STORE_ENCODED_SEGMENTS, { keyPath: "id" });
         }
       };
       req.onsuccess = () => resolve(req.result);
@@ -680,6 +720,11 @@ export async function updatePendingRenderCheckpointProgress(
   kind: RenderSourceKind,
   pct: number,
   stage: string,
+  extra?: {
+    resetAttempts?: boolean;
+    cloudJobId?: string;
+    cloudServerUrl?: string;
+  },
 ): Promise<void> {
   const existing = await loadPendingRenderCheckpoint(kind, { incrementAttempt: false });
   if (!existing) return;
@@ -688,12 +733,251 @@ export async function updatePendingRenderCheckpointProgress(
     updatedAt: Date.now(),
     lastPct: pct,
     lastStage: stage,
+    ...(extra?.resetAttempts ? { resumeAttempts: 0 } : {}),
+    ...(extra?.cloudJobId !== undefined ? { cloudJobId: extra.cloudJobId } : {}),
+    ...(extra?.cloudServerUrl !== undefined ? { cloudServerUrl: extra.cloudServerUrl } : {}),
   };
   await savePendingRenderCheckpoint(updated);
 }
 
+export async function clearEncodedRenderSegments(checkpointId?: string): Promise<void> {
+  for (const [k, rec] of Array.from(fallbackEncodedSegmentsStore.entries())) {
+    if (!checkpointId || rec.checkpointId === checkpointId) {
+      fallbackEncodedSegmentsStore.delete(k);
+    }
+  }
+  const db = await openVaultDb();
+  if (!db) return;
+  try {
+    if (!db.objectStoreNames.contains(STORE_ENCODED_SEGMENTS)) return;
+    const all = await new Promise<PersistedEncodedSegmentRecord[]>((resolve) => {
+      try {
+        const tx = db.transaction(STORE_ENCODED_SEGMENTS, "readonly");
+        const req = tx.objectStore(STORE_ENCODED_SEGMENTS).getAll();
+        req.onsuccess = () =>
+          resolve(Array.isArray(req.result) ? (req.result as PersistedEncodedSegmentRecord[]) : []);
+        req.onerror = () => resolve([]);
+      } catch {
+        resolve([]);
+      }
+    });
+    const toDelete = all.filter((r) => !checkpointId || r.checkpointId === checkpointId);
+    if (toDelete.length === 0) return;
+    await new Promise<void>((resolve) => {
+      try {
+        const tx = db.transaction(STORE_ENCODED_SEGMENTS, "readwrite");
+        const store = tx.objectStore(STORE_ENCODED_SEGMENTS);
+        for (const r of toDelete) {
+          store.delete(r.id);
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch {
+        resolve();
+      }
+    });
+  } finally {
+    db.close();
+  }
+}
+
+export async function saveEncodedRenderSegment(params: {
+  checkpointId: string;
+  segmentOrder: number;
+  startFrame: number;
+  endFrameExclusive: number;
+  totalFrames: number;
+  codec: string;
+  avcCDescription?: Uint8Array | null;
+  coverBlob?: Blob | null;
+  chunks: SanitizedVideoChunk[];
+}): Promise<void> {
+  if (!params.checkpointId || params.chunks.length === 0) return;
+  const serializedChunks: PersistedEncodedVideoChunk[] = params.chunks.map((c) => ({
+    data: c.data.buffer.slice(c.data.byteOffset, c.data.byteOffset + c.data.byteLength) as ArrayBuffer,
+    type: c.type,
+    timestampUs: c.timestampUs,
+    durationUs: c.durationUs,
+  }));
+  const avcCAb =
+    params.avcCDescription && params.avcCDescription.byteLength > 0
+      ? (params.avcCDescription.buffer.slice(
+          params.avcCDescription.byteOffset,
+          params.avcCDescription.byteOffset + params.avcCDescription.byteLength,
+        ) as ArrayBuffer)
+      : undefined;
+  const coverAb =
+    params.coverBlob && params.coverBlob.size > 0
+      ? (await blobToArrayBufferSafe(params.coverBlob)) || undefined
+      : undefined;
+
+  const record: PersistedEncodedSegmentRecord = {
+    id: `${params.checkpointId}::seg_${params.segmentOrder}`,
+    checkpointId: params.checkpointId,
+    segmentOrder: params.segmentOrder,
+    startFrame: params.startFrame,
+    endFrameExclusive: params.endFrameExclusive,
+    totalFrames: params.totalFrames,
+    codec: params.codec,
+    avcCDescription: avcCAb,
+    coverBytes: coverAb,
+    chunks: serializedChunks,
+    savedAt: Date.now(),
+  };
+
+  fallbackEncodedSegmentsStore.set(record.id, record);
+  const db = await openVaultDb();
+  if (!db) return;
+  try {
+    if (!db.objectStoreNames.contains(STORE_ENCODED_SEGMENTS)) return;
+    await new Promise<void>((resolve) => {
+      try {
+        const tx = db.transaction(STORE_ENCODED_SEGMENTS, "readwrite");
+        tx.objectStore(STORE_ENCODED_SEGMENTS).put(record);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch {
+        resolve();
+      }
+    });
+  } finally {
+    db.close();
+  }
+}
+
+export async function loadEncodedRenderSegments(params: {
+  checkpointId: string;
+  expectedTotalFrames: number;
+  expectedCodec: string;
+  width: number;
+  height: number;
+}): Promise<HydratedEncodedSegmentsProgress | null> {
+  if (!params.checkpointId) return null;
+  let records: PersistedEncodedSegmentRecord[] = [];
+  const db = await openVaultDb();
+  if (db) {
+    try {
+      if (db.objectStoreNames.contains(STORE_ENCODED_SEGMENTS)) {
+        records = await new Promise<PersistedEncodedSegmentRecord[]>((resolve) => {
+          try {
+            const tx = db.transaction(STORE_ENCODED_SEGMENTS, "readonly");
+            const req = tx.objectStore(STORE_ENCODED_SEGMENTS).getAll();
+            req.onsuccess = () =>
+              resolve(
+                Array.isArray(req.result) ? (req.result as PersistedEncodedSegmentRecord[]) : [],
+              );
+            req.onerror = () => resolve([]);
+          } catch {
+            resolve([]);
+          }
+        });
+      }
+    } finally {
+      db.close();
+    }
+  }
+
+  const byId = new Map<string, PersistedEncodedSegmentRecord>();
+  for (const r of records) {
+    if (r?.checkpointId === params.checkpointId) byId.set(r.id, r);
+  }
+  for (const r of fallbackEncodedSegmentsStore.values()) {
+    if (r.checkpointId === params.checkpointId && !byId.has(r.id)) {
+      byId.set(r.id, r);
+    }
+  }
+
+  const ordered = Array.from(byId.values()).sort((a, b) => a.segmentOrder - b.segmentOrder);
+  if (ordered.length === 0) return null;
+
+  // Validate contiguous frame chain starting strictly at frame 0 with matching totalFrames & codec
+  const first = ordered[0];
+  if (
+    first.segmentOrder !== 0 ||
+    first.startFrame !== 0 ||
+    first.totalFrames !== params.expectedTotalFrames ||
+    first.codec !== params.expectedCodec ||
+    !first.avcCDescription ||
+    first.avcCDescription.byteLength < 7
+  ) {
+    return null;
+  }
+
+  const avcCDescription = new Uint8Array(first.avcCDescription);
+  const allChunks: SanitizedVideoChunk[] = [];
+  let expectedFrameCursor = 0;
+  let completedSegmentsCount = 0;
+  let coverBlob: Blob | undefined;
+
+  for (let i = 0; i < ordered.length; i++) {
+    const seg = ordered[i];
+    if (
+      seg.segmentOrder !== i ||
+      seg.startFrame !== expectedFrameCursor ||
+      seg.endFrameExclusive <= seg.startFrame ||
+      seg.totalFrames !== params.expectedTotalFrames ||
+      seg.codec !== params.expectedCodec ||
+      !Array.isArray(seg.chunks) ||
+      seg.chunks.length === 0
+    ) {
+      break;
+    }
+
+    if (!coverBlob && seg.coverBytes && seg.coverBytes.byteLength > 0) {
+      coverBlob = new Blob([seg.coverBytes], { type: "image/jpeg" });
+    }
+
+    for (let cIdx = 0; cIdx < seg.chunks.length; cIdx++) {
+      const ch = seg.chunks[cIdx];
+      const isGlobalFirstChunk = allChunks.length === 0;
+      allChunks.push({
+        data: new Uint8Array(ch.data),
+        type: ch.type,
+        timestampUs: ch.timestampUs,
+        durationUs: ch.durationUs,
+        ...(isGlobalFirstChunk
+          ? {
+              meta: {
+                decoderConfig: {
+                  codec: params.expectedCodec,
+                  codedWidth: params.width,
+                  codedHeight: params.height,
+                  description: new Uint8Array(avcCDescription),
+                  colorSpace: {
+                    primaries: "bt709",
+                    transfer: "bt709",
+                    matrix: "bt709",
+                    fullRange: false,
+                  },
+                },
+              },
+            }
+          : {}),
+      });
+    }
+
+    expectedFrameCursor = seg.endFrameExclusive;
+    completedSegmentsCount++;
+  }
+
+  if (completedSegmentsCount === 0 || allChunks.length === 0 || expectedFrameCursor <= 0) {
+    return null;
+  }
+
+  return {
+    nextStartFrame: expectedFrameCursor,
+    completedSegmentsCount,
+    avcCDescription,
+    coverBlob,
+    chunks: allChunks,
+  };
+}
+
 export async function clearPendingRenderCheckpoint(kind: RenderSourceKind): Promise<void> {
   fallbackCheckpointStore.delete(kind);
+  if (kind === "clip_director") {
+    await clearEncodedRenderSegments();
+  }
   const db = await openVaultDb();
   if (!db) return;
   try {
@@ -743,7 +1027,8 @@ export async function loadPendingRenderCheckpoint<K extends RenderSourceKind>(
 
   if (opts?.incrementAttempt) {
     const nextAttempts = (raw.resumeAttempts || 0) + 1;
-    if (nextAttempts > MAX_AUTO_RESUME_ATTEMPTS) {
+    const maxAllowed = raw.cloudJobId ? 25 : MAX_AUTO_RESUME_ATTEMPTS;
+    if (nextAttempts > maxAllowed) {
       // Exceeded safe automatic retry count — return record with exceeded attempts so UI can offer manual 1-click resume
       return { ...raw, resumeAttempts: nextAttempts } as any;
     }
@@ -760,6 +1045,7 @@ export async function loadPendingRenderCheckpoint<K extends RenderSourceKind>(
 }
 
 export function canAutoResumeCheckpoint(cp: PendingRenderCheckpoint): boolean {
+  if (cp.cloudJobId) return (cp.resumeAttempts || 0) <= 25;
   return (cp.resumeAttempts || 0) <= MAX_AUTO_RESUME_ATTEMPTS;
 }
 
@@ -774,5 +1060,6 @@ export function __resetInMemoryObjectUrlCacheForTests(clearDiskFallback = false)
   if (clearDiskFallback) {
     fallbackVideosStore.clear();
     fallbackCheckpointStore.clear();
+    fallbackEncodedSegmentsStore.clear();
   }
 }

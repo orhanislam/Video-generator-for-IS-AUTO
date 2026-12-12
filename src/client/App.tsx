@@ -491,6 +491,10 @@ export const App: React.FC = () => {
         title: photoResumeProgress.title,
         pct: photoResumeProgress.pct,
         stage: photoResumeProgress.stage,
+        canTogglePip: false,
+        pipActive: false,
+        onTogglePip: undefined as (() => void) | undefined,
+        onCancel: undefined as (() => void) | undefined,
       };
     }
     if (
@@ -501,6 +505,12 @@ export const App: React.FC = () => {
         title: clipRenderProgress.title,
         pct: clipRenderProgress.pct,
         stage: clipRenderProgress.stage,
+        canTogglePip: Boolean(
+          clipRenderProgress.canTogglePip && !clipRenderProgress.isServerDetached,
+        ),
+        pipActive: Boolean(clipRenderProgress.pipActive),
+        onTogglePip: clipRenderProgress.onTogglePip,
+        onCancel: clipRenderProgress.onCancel,
       };
     }
     if (activeInFlightServerJob) {
@@ -508,6 +518,10 @@ export const App: React.FC = () => {
         title: activeInFlightServerJob.carTitle,
         pct: activeInFlightServerJob.progress || 15,
         stage: activeInFlightServerJob.stageMessage || "Рендиране на сървъра...",
+        canTogglePip: false,
+        pipActive: false,
+        onTogglePip: undefined as (() => void) | undefined,
+        onCancel: undefined as (() => void) | undefined,
       };
     }
     return null;
@@ -661,9 +675,30 @@ export const App: React.FC = () => {
                       %)
                     </span>
                   </div>
-                  <span style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
-                    {activeTopRenderBanner.stage}
-                  </span>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    {activeTopRenderBanner.canTogglePip && activeTopRenderBanner.onTogglePip && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={activeTopRenderBanner.onTogglePip}
+                      >
+                        <Film size={13} />{" "}
+                        {activeTopRenderBanner.pipActive ? "Скрий фонов PiP" : "Фонов PiP режим"}
+                      </button>
+                    )}
+                    {activeTopRenderBanner.onCancel && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={activeTopRenderBanner.onCancel}
+                      >
+                        ✕ Спри
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div style={{ fontSize: 12.5, color: "var(--text-secondary)", marginBottom: 8 }}>
+                  {activeTopRenderBanner.stage}
                 </div>
                 <div className="progress-bar-track">
                   <div
