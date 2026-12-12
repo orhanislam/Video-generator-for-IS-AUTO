@@ -51,6 +51,7 @@ import {
   formatPriceEurBg,
 } from "../../shared/price-tracker";
 import { studioApi, type ClientCarListing, type ClientCarPhoto } from "../api";
+import { downloadMediaSafely } from "../video-download";
 
 const LS_STUDIO_RECENT_HOOKS = "isauto_studio_recent_hooks_v1";
 
@@ -1182,25 +1183,49 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
             {activeJob && activeJob.status === "completed" && activeJob.videoUrl && (
               <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                 <div style={{ display: "flex", gap: 8 }}>
-                  <a
-                    href={activeJob.videoUrl}
-                    download={`${car.id}.${activeJob.videoMimeType?.includes("webm") ? "webm" : "mp4"}`}
+                  <button
+                    type="button"
+                    onClick={(e) =>
+                      void downloadMediaSafely(
+                        {
+                          kind: "video",
+                          jobId: activeJob.id,
+                          url: activeJob.videoUrl,
+                          ext: activeJob.videoMimeType?.includes("webm") ? "webm" : "mp4",
+                          mimeType: activeJob.videoMimeType,
+                          fileName: `IS_AUTO_${car.title || car.id}`,
+                        },
+                        e,
+                      )
+                    }
                     className="btn btn-secondary btn-sm"
                     style={{ flex: 1 }}
                   >
                     <Download size={14} /> Изтегли{" "}
                     {activeJob.videoMimeType?.includes("webm") ? "WEBM" : "MP4"} (
                     {activeJob.durationSec.toFixed(1)}s)
-                  </a>
+                  </button>
                   {activeJob.coverUrl && (
-                    <a
-                      href={activeJob.coverUrl}
-                      download={`${car.id}_cover.jpg`}
+                    <button
+                      type="button"
+                      onClick={(e) =>
+                        void downloadMediaSafely(
+                          {
+                            kind: "cover",
+                            jobId: activeJob.id,
+                            url: activeJob.coverUrl,
+                            ext: "jpg",
+                            mimeType: "image/jpeg",
+                            fileName: `IS_AUTO_${car.title || car.id}_cover`,
+                          },
+                          e,
+                        )
+                      }
                       className="btn btn-secondary btn-sm"
                       style={{ flex: 1 }}
                     >
                       <ImageIcon size={14} /> Корица JPG
-                    </a>
+                    </button>
                   )}
                 </div>
 

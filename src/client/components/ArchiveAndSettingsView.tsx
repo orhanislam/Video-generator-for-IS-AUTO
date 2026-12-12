@@ -15,6 +15,7 @@ import type {
   RenderedVideoJob,
   StudioSettings,
 } from "../../shared/types";
+import { downloadMediaSafely } from "../video-download";
 
 interface ArchiveAndSettingsViewProps {
   jobs: RenderedVideoJob[];
@@ -181,22 +182,46 @@ export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
 
                       <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                         {job.videoUrl && (
-                          <a
-                            href={job.videoUrl}
-                            download={`${cleanFileBase}.${ext}`}
+                          <button
+                            type="button"
+                            onClick={(e) =>
+                              void downloadMediaSafely(
+                                {
+                                  kind: "video",
+                                  jobId: job.id,
+                                  url: job.videoUrl,
+                                  ext: ext === "webm" ? "webm" : "mp4",
+                                  mimeType: job.videoMimeType,
+                                  fileName: cleanFileBase,
+                                },
+                                e,
+                              )
+                            }
                             className="btn btn-primary btn-sm"
                           >
                             <Download size={13} /> Изтегли {ext.toUpperCase()}
-                          </a>
+                          </button>
                         )}
                         {job.coverUrl && (
-                          <a
-                            href={job.coverUrl}
-                            download={`${cleanFileBase}_cover.jpg`}
+                          <button
+                            type="button"
+                            onClick={(e) =>
+                              void downloadMediaSafely(
+                                {
+                                  kind: "cover",
+                                  jobId: job.id,
+                                  url: job.coverUrl,
+                                  ext: "jpg",
+                                  mimeType: "image/jpeg",
+                                  fileName: `${cleanFileBase}_cover`,
+                                },
+                                e,
+                              )
+                            }
                             className="btn btn-secondary btn-sm"
                           >
                             <ImageIcon size={13} /> Корица
-                          </a>
+                          </button>
                         )}
                         <button
                           type="button"

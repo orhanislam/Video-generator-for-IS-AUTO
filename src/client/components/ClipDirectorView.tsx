@@ -96,6 +96,7 @@ import {
   updatePendingRenderCheckpointProgress,
   type PendingClipRenderCheckpoint,
 } from "../rendered-videos-store";
+import { downloadMediaSafely } from "../video-download";
 
 export interface LiveClipRenderProgress {
   active: boolean;
@@ -368,6 +369,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
 
         if (latestSavedVideo) {
           setRenderResult({
+            jobId: latestSavedVideo.id,
             blob: latestSavedVideo.videoBlob,
             url: latestSavedVideo.videoUrl,
             coverBlob: latestSavedVideo.coverBlob || undefined,
@@ -1279,6 +1281,9 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
 
       setRenderResult({
         ...res,
+        jobId: hydrated.id,
+        blob: hydrated.videoBlob,
+        coverBlob: hydrated.coverBlob || res.coverBlob,
         url: hydrated.videoUrl,
         coverUrl: hydrated.coverUrl || posterFallback,
       });
@@ -2967,14 +2972,27 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                     className="rendered-vertical-player"
                   />
 
-                  <a
-                    href={renderResult.url}
-                    download={`IS_AUTO_${(customTitle || "video").replace(/[^a-zA-Z0-9а-яА-Я]+/g, "_").slice(0, 32)}.${renderResult.ext}`}
+                  <button
+                    type="button"
+                    onClick={(e) =>
+                      void downloadMediaSafely(
+                        {
+                          kind: "video",
+                          jobId: renderResult.jobId,
+                          blob: renderResult.blob,
+                          url: renderResult.url,
+                          ext: renderResult.ext,
+                          mimeType: renderResult.ext === "webm" ? "video/webm" : "video/mp4",
+                          fileName: `IS_AUTO_${customTitle || "video"}`,
+                        },
+                        e,
+                      )
+                    }
                     className="btn btn-primary"
                     style={{ width: "100%", justifyContent: "center" }}
                   >
                     <Download size={16} /> Изтегли 1080×1920 {renderResult.ext.toUpperCase()}
-                  </a>
+                  </button>
 
                   {socialCaption && (
                     <div className="social-copy-card">

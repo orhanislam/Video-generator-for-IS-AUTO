@@ -34,6 +34,16 @@ export interface PersistedRenderedVideoRecord {
   job: RenderedVideoJob;
   videoBlob: Blob;
   coverBlob?: Blob | null;
+  /**
+   * Raw MP4/WebM ArrayBuffer persisted in IndexedDB so iOS Safari / SFSafariViewController / WKWebView
+   * never hits detached IDB external-blob handles ("WebKitBlobResource error 1.").
+   */
+  videoBytes?: ArrayBuffer;
+  videoByteLength?: number;
+  videoMimeType?: string;
+  coverBytes?: ArrayBuffer | null;
+  coverByteLength?: number;
+  coverMimeType?: string;
   posterDataUrl?: string;
   ext: "mp4" | "webm";
   sizeMb: number;
@@ -89,68 +99,219 @@ export type PendingRenderCheckpoint =
   | PendingClipRenderCheckpoint
   | PendingPhotoRenderCheckpoint;
 
-// Reuse created Object URLs across repeated bootstrap/hydration calls within the same tab session
-const objectUrlCache = new Map<
-  string,
-  { videoBlob: Blob; videoUrl: string; coverBlob?: Blob | null; coverUrl?: string }
->();
+interface CachedObjectUrlEntry {
+  savedAt: number;
+  videoByteLength: number;
+  coverByteLength: number;
+  videoBlob: Blob;
+  videoUrl: string;
+  coverBlob: Blob | null;
+  coverUrl?: string;
+}
+
+// Reuse created Object URLs & RAM-backed Blobs across repeated bootstrap/hydration calls within the same tab session.
+// Keying stability by (savedAt, videoByteLength, coverByteLength) rather than JS Blob reference identity (`===`)
+// prevents IndexedDB structured-clone `getAll()` calls from revoking active `blob:` URLs still bound to React UI!
+const objectUrlCache = new Map<string, CachedObjectUrlEntry>();
 
 // Fallback in-process backing store when IndexedDB is unavailable (e.g. restricted private mode or Node tests)
 const fallbackVideosStore = new Map<string, PersistedRenderedVideoRecord>();
 const fallbackCheckpointStore = new Map<RenderSourceKind, PendingRenderCheckpoint>();
 
-function createOrReuseObjectUrls(rec: PersistedRenderedVideoRecord): {
+export function cleanMediaMimeType(
+  rawMime: string | undefined,
+  ext: "mp4" | "webm" | "jpg",
+): string {
+  if (ext === "jpg") return "image/jpeg";
+  if (ext === "webm" || rawMime?.toLowerCase().includes("webm")) return "video/webm";
+  return "video/mp4";
+}
+
+async function blobToArrayBufferSafe(blob?: Blob | null): Promise<ArrayBuffer | null> {
+  if (!blob || blob.size <= 0) return null;
+  try {
+    if (typeof blob.arrayBuffer === "function") {
+      return await blob.arrayBuffer();
+    }
+  } catch {}
+  if (typeof FileReader !== "undefined") {
+    return new Promise((resolve) => {
+      try {
+        const reader = new FileReader();
+        reader.onload = () =>
+          resolve(reader.result instanceof ArrayBuffer ? reader.result : null);
+        reader.onerror = () => resolve(null);
+        reader.readAsArrayBuffer(blob);
+      } catch {
+        resolve(null);
+      }
+    });
+  }
+  return null;
+}
+
+function scheduleSafeUrlRevoke(url: string | undefined, immediate = false): void {
+  if (!url || !url.startsWith("blob:")) return;
+  if (immediate) {
+    try {
+      URL.revokeObjectURL(url);
+    } catch {}
+    return;
+  }
+  // Delay revocation by 90s so any in-flight iOS/Safari download sheet or <video> player finishes cleanly
+  const timer = setTimeout(() => {
+    try {
+      URL.revokeObjectURL(url);
+    } catch {}
+  }, 90_000);
+  (timer as any)?.unref?.();
+}
+
+function resolveRecordBlobsAndUrls(raw: PersistedRenderedVideoRecord): {
+  videoBlob: Blob;
+  coverBlob: Blob | null;
   videoUrl: string;
   coverUrl?: string;
 } {
-  const existing = objectUrlCache.get(rec.id);
+  const ext: "mp4" | "webm" =
+    raw.ext ||
+    (raw.videoMimeType?.includes("webm") ||
+    raw.videoBlob?.type?.includes("webm") ||
+    raw.job?.videoMimeType?.includes("webm")
+      ? "webm"
+      : "mp4");
+  const cleanVideoMime = cleanMediaMimeType(
+    raw.videoMimeType || raw.videoBlob?.type || raw.job?.videoMimeType,
+    ext,
+  );
+  const expectedVideoSize =
+    raw.videoByteLength ??
+    raw.videoBytes?.byteLength ??
+    raw.videoBlob?.size ??
+    0;
+  const expectedCoverSize =
+    raw.coverByteLength ??
+    raw.coverBytes?.byteLength ??
+    raw.coverBlob?.size ??
+    0;
+
+  const existing = objectUrlCache.get(raw.id);
   if (
     existing &&
-    existing.videoBlob === rec.videoBlob &&
-    existing.coverBlob === (rec.coverBlob || null)
+    existing.savedAt === (raw.savedAt || 0) &&
+    existing.videoByteLength === expectedVideoSize &&
+    existing.coverByteLength === expectedCoverSize &&
+    existing.videoUrl
   ) {
-    return { videoUrl: existing.videoUrl, coverUrl: existing.coverUrl };
+    return {
+      videoBlob: existing.videoBlob,
+      coverBlob: existing.coverBlob,
+      videoUrl: existing.videoUrl,
+      coverUrl: existing.coverUrl,
+    };
   }
+
   if (existing) {
-    try {
-      if (existing.videoUrl.startsWith("blob:")) URL.revokeObjectURL(existing.videoUrl);
-      if (existing.coverUrl?.startsWith("blob:")) URL.revokeObjectURL(existing.coverUrl);
-    } catch {}
+    scheduleSafeUrlRevoke(existing.videoUrl, false);
+    scheduleSafeUrlRevoke(existing.coverUrl, false);
+  }
+
+  // Prefer live RAM-backed Blob from fallbackVideosStore or materialize a pure RAM Blob from ArrayBuffer
+  const inRam = fallbackVideosStore.get(raw.id);
+  let videoBlob: Blob;
+  if (
+    inRam?.videoBlob &&
+    inRam.savedAt === raw.savedAt &&
+    inRam.videoBlob.size === expectedVideoSize
+  ) {
+    videoBlob = inRam.videoBlob;
+  } else if (raw.videoBytes && raw.videoBytes.byteLength > 0) {
+    videoBlob = new Blob([raw.videoBytes], { type: cleanVideoMime });
+  } else if (raw.videoBlob) {
+    videoBlob = raw.videoBlob;
+  } else {
+    videoBlob = new Blob([], { type: cleanVideoMime });
+  }
+
+  let coverBlob: Blob | null = null;
+  if (
+    inRam?.coverBlob &&
+    inRam.savedAt === raw.savedAt &&
+    inRam.coverBlob.size === expectedCoverSize
+  ) {
+    coverBlob = inRam.coverBlob;
+  } else if (raw.coverBytes && raw.coverBytes.byteLength > 0) {
+    coverBlob = new Blob([raw.coverBytes], { type: "image/jpeg" });
+  } else if (raw.coverBlob && raw.coverBlob.size > 0) {
+    coverBlob = raw.coverBlob;
   }
 
   let videoUrl = "";
   if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
-    videoUrl = URL.createObjectURL(rec.videoBlob);
+    videoUrl = URL.createObjectURL(videoBlob);
   } else {
-    videoUrl = `memory://video/${rec.id}.${rec.ext}`;
+    videoUrl = `memory://video/${raw.id}.${ext}`;
   }
 
-  let coverUrl: string | undefined = rec.posterDataUrl || undefined;
-  if (rec.coverBlob && rec.coverBlob.size > 0) {
+  let coverUrl: string | undefined = raw.posterDataUrl || undefined;
+  if (coverBlob && coverBlob.size > 0) {
     if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
-      coverUrl = URL.createObjectURL(rec.coverBlob);
+      coverUrl = URL.createObjectURL(coverBlob);
     } else if (!coverUrl) {
-      coverUrl = `memory://cover/${rec.id}.jpg`;
+      coverUrl = `memory://cover/${raw.id}.jpg`;
     }
   }
 
-  objectUrlCache.set(rec.id, {
-    videoBlob: rec.videoBlob,
+  objectUrlCache.set(raw.id, {
+    savedAt: raw.savedAt || 0,
+    videoByteLength: videoBlob.size,
+    coverByteLength: coverBlob?.size || 0,
+    videoBlob,
     videoUrl,
-    coverBlob: rec.coverBlob || null,
+    coverBlob,
     coverUrl,
   });
-  return { videoUrl, coverUrl };
+
+  return { videoBlob, coverBlob, videoUrl, coverUrl };
 }
 
-function revokeCachedObjectUrls(id: string): void {
+function revokeCachedObjectUrls(id: string, immediate = false): void {
   const existing = objectUrlCache.get(id);
   if (!existing) return;
   objectUrlCache.delete(id);
-  try {
-    if (existing.videoUrl.startsWith("blob:")) URL.revokeObjectURL(existing.videoUrl);
-    if (existing.coverUrl?.startsWith("blob:")) URL.revokeObjectURL(existing.coverUrl);
-  } catch {}
+  scheduleSafeUrlRevoke(existing.videoUrl, immediate);
+  scheduleSafeUrlRevoke(existing.coverUrl, immediate);
+}
+
+/**
+ * Synchronous 0ms RAM-backed video Blob lookup by job ID.
+ * Crucial on iOS Safari / SFSafariViewController so `navigator.share({ files })` runs inside
+ * the user's synchronous tap gesture without losing transient user activation!
+ */
+export function getCachedLiveVideoBlob(jobId?: string | null): Blob | null {
+  if (!jobId) return null;
+  const cached = objectUrlCache.get(jobId);
+  if (cached?.videoBlob && cached.videoBlob.size > 0) return cached.videoBlob;
+  const fb = fallbackVideosStore.get(jobId);
+  if (fb?.videoBlob && fb.videoBlob.size > 0) return fb.videoBlob;
+  if (fb?.videoBytes && fb.videoBytes.byteLength > 0) {
+    return new Blob([fb.videoBytes], {
+      type: cleanMediaMimeType(fb.videoMimeType, fb.ext || "mp4"),
+    });
+  }
+  return null;
+}
+
+export function getCachedLiveCoverBlob(jobId?: string | null): Blob | null {
+  if (!jobId) return null;
+  const cached = objectUrlCache.get(jobId);
+  if (cached?.coverBlob && cached.coverBlob.size > 0) return cached.coverBlob;
+  const fb = fallbackVideosStore.get(jobId);
+  if (fb?.coverBlob && fb.coverBlob.size > 0) return fb.coverBlob;
+  if (fb?.coverBytes && fb.coverBytes.byteLength > 0) {
+    return new Blob([fb.coverBytes], { type: "image/jpeg" });
+  }
+  return null;
 }
 
 function stripTransientBlobUrlsFromJob(job: RenderedVideoJob): RenderedVideoJob {
@@ -219,7 +380,10 @@ function deleteRecordInDb(db: IDBDatabase, id: string): Promise<void> {
   });
 }
 
-function putRecordInDb(db: IDBDatabase, record: PersistedRenderedVideoRecord): Promise<boolean> {
+function putRecordInDb(
+  db: IDBDatabase,
+  record: Omit<PersistedRenderedVideoRecord, "videoBlob"> & { videoBlob?: Blob },
+): Promise<boolean> {
   return new Promise((resolve) => {
     try {
       const tx = db.transaction(STORE_VIDEOS, "readwrite");
@@ -233,21 +397,25 @@ function putRecordInDb(db: IDBDatabase, record: PersistedRenderedVideoRecord): P
 }
 
 function hydrateVideoRecord(rec: PersistedRenderedVideoRecord): HydratedRenderedVideo {
-  const { videoUrl, coverUrl } = createOrReuseObjectUrls(rec);
+  const { videoBlob, coverBlob, videoUrl, coverUrl } = resolveRecordBlobsAndUrls(rec);
+  const cleanVideoMime = cleanMediaMimeType(
+    rec.videoMimeType || rec.job.videoMimeType || videoBlob.type,
+    rec.ext,
+  );
   const hydratedJob: RenderedVideoJob = {
     ...rec.job,
     status: "completed",
     progress: 100,
     stageMessage: "Готово!",
     videoUrl,
-    videoMimeType:
-      rec.job.videoMimeType ||
-      rec.videoBlob.type ||
-      (rec.ext === "webm" ? "video/webm" : "video/mp4"),
+    videoMimeType: cleanVideoMime,
     coverUrl: coverUrl || rec.job.coverUrl,
   };
   return {
     ...rec,
+    videoBlob,
+    coverBlob,
+    videoMimeType: cleanVideoMime,
     videoUrl,
     coverUrl,
     job: hydratedJob,
@@ -255,7 +423,8 @@ function hydrateVideoRecord(rec: PersistedRenderedVideoRecord): HydratedRendered
 }
 
 /**
- * Saves a finished rendered video Blob + cover Blob + metadata to IndexedDB disk storage.
+ * Saves a finished rendered video + cover + metadata to IndexedDB disk storage using raw ArrayBuffer bytes
+ * (eliminating iOS WebKit's `WebKitBlobResource error 1` on IDB-stored Blobs).
  * Automatically evicts older videos beyond `MAX_STORED_VIDEOS` (or on tight mobile storage quota).
  */
 export async function saveRenderedVideoToVault(params: {
@@ -275,14 +444,44 @@ export async function saveRenderedVideoToVault(params: {
     (params.videoBlob.type.includes("webm") || params.job.videoMimeType?.includes("webm")
       ? "webm"
       : "mp4");
-  const sizeMb = Math.round((params.videoBlob.size / (1024 * 1024)) * 10) / 10;
+  const cleanVideoMime = cleanMediaMimeType(
+    params.videoBlob.type || params.job.videoMimeType,
+    ext,
+  );
 
-  const record: PersistedRenderedVideoRecord = {
+  // Extract pure ArrayBuffer bytes so IndexedDB never stores fragile WebKit Blob handles
+  // and so our live RAM Blob has a clean standard MIME ("video/mp4" or "video/webm").
+  const videoBytes = await blobToArrayBufferSafe(params.videoBlob);
+  const pureRamVideoBlob = videoBytes
+    ? new Blob([videoBytes], { type: cleanVideoMime })
+    : params.videoBlob;
+
+  const coverBytes =
+    params.coverBlob && params.coverBlob.size > 0
+      ? await blobToArrayBufferSafe(params.coverBlob)
+      : null;
+  const pureRamCoverBlob = coverBytes
+    ? new Blob([coverBytes], { type: "image/jpeg" })
+    : params.coverBlob || null;
+
+  const sizeMb = Math.round((pureRamVideoBlob.size / (1024 * 1024)) * 10) / 10;
+  const savedAt = params.job.completedAt || Date.now();
+
+  const memoryRecord: PersistedRenderedVideoRecord = {
     id: params.job.id,
     source: params.source,
-    job: stripTransientBlobUrlsFromJob(params.job),
-    videoBlob: params.videoBlob,
-    coverBlob: params.coverBlob || null,
+    job: stripTransientBlobUrlsFromJob({
+      ...params.job,
+      videoMimeType: cleanVideoMime,
+    }),
+    videoBlob: pureRamVideoBlob,
+    coverBlob: pureRamCoverBlob,
+    videoBytes: videoBytes || undefined,
+    videoByteLength: pureRamVideoBlob.size,
+    videoMimeType: cleanVideoMime,
+    coverBytes,
+    coverByteLength: pureRamCoverBlob?.size || 0,
+    coverMimeType: pureRamCoverBlob ? "image/jpeg" : undefined,
     posterDataUrl: params.posterDataUrl,
     ext,
     sizeMb,
@@ -290,10 +489,10 @@ export async function saveRenderedVideoToVault(params: {
     hadHumanSpeech: params.hadHumanSpeech,
     hadCarSound: params.hadCarSound,
     hashtags: params.hashtags,
-    savedAt: params.job.completedAt || Date.now(),
+    savedAt,
   };
 
-  fallbackVideosStore.set(record.id, record);
+  fallbackVideosStore.set(memoryRecord.id, memoryRecord);
   if (fallbackVideosStore.size > MAX_STORED_VIDEOS) {
     const sortedFallback = Array.from(fallbackVideosStore.values()).sort(
       (a, b) => b.savedAt - a.savedAt,
@@ -303,31 +502,41 @@ export async function saveRenderedVideoToVault(params: {
     }
   }
 
+  // Persist raw ArrayBuffer payload into IndexedDB (omit Blob wrapper when ArrayBuffer succeeded)
+  const idbRecord: Omit<PersistedRenderedVideoRecord, "videoBlob"> & { videoBlob?: Blob } =
+    videoBytes
+      ? {
+          ...memoryRecord,
+          videoBlob: undefined,
+          coverBlob: coverBytes ? undefined : memoryRecord.coverBlob,
+        }
+      : memoryRecord;
+
   const db = await openVaultDb();
   if (db) {
     try {
       const existing = await readAllRawRecordsFromDb(db);
       // Trim excess older entries before writing
-      const others = existing.filter((r) => r.id !== record.id);
+      const others = existing.filter((r) => r.id !== memoryRecord.id);
       if (others.length >= MAX_STORED_VIDEOS) {
         for (const old of others.slice(MAX_STORED_VIDEOS - 1)) {
-          revokeCachedObjectUrls(old.id);
+          revokeCachedObjectUrls(old.id, false);
           fallbackVideosStore.delete(old.id);
           await deleteRecordInDb(db, old.id);
         }
       }
 
-      let wrote = await putRecordInDb(db, record);
+      let wrote = await putRecordInDb(db, idbRecord);
       if (!wrote) {
         // Quota tight on device: progressively evict oldest videos until write succeeds
         const remainingOldestFirst = others
           .slice(0, MAX_STORED_VIDEOS - 1)
           .sort((a, b) => a.savedAt - b.savedAt);
         for (const victim of remainingOldestFirst) {
-          revokeCachedObjectUrls(victim.id);
+          revokeCachedObjectUrls(victim.id, false);
           fallbackVideosStore.delete(victim.id);
           await deleteRecordInDb(db, victim.id);
-          wrote = await putRecordInDb(db, record);
+          wrote = await putRecordInDb(db, idbRecord);
           if (wrote) break;
         }
       }
@@ -336,11 +545,11 @@ export async function saveRenderedVideoToVault(params: {
     }
   }
 
-  return hydrateVideoRecord(record);
+  return hydrateVideoRecord(memoryRecord);
 }
 
 /**
- * Loads all persisted rendered videos from IndexedDB (sorted newest first) with fresh playable `blob:` URLs.
+ * Loads all persisted rendered videos from IndexedDB (sorted newest first) with stable, un-revoked playable `blob:` URLs.
  */
 export async function loadPersistedRenderedVideos(): Promise<HydratedRenderedVideo[]> {
   const db = await openVaultDb();
@@ -353,13 +562,21 @@ export async function loadPersistedRenderedVideos(): Promise<HydratedRenderedVid
     }
   }
 
-  // Merge any in-process records that might not be in IDB (e.g. private browsing / tests)
+  // Merge persisted IDB records with any live in-process RAM records
   const byId = new Map<string, PersistedRenderedVideoRecord>();
   for (const r of records) {
-    if (r?.id && r?.videoBlob) byId.set(r.id, r);
+    const hasPayload = Boolean(
+      (r?.videoBytes && r.videoBytes.byteLength > 0) ||
+      (r?.videoBlob && r.videoBlob.size > 0),
+    );
+    if (r?.id && hasPayload) {
+      byId.set(r.id, r);
+    }
   }
   for (const [id, r] of fallbackVideosStore.entries()) {
-    if (!byId.has(id) && r?.videoBlob) byId.set(id, r);
+    if (!byId.has(id) && (r?.videoBlob || r?.videoBytes)) {
+      byId.set(id, r);
+    }
   }
 
   return Array.from(byId.values())
@@ -381,7 +598,7 @@ export async function getLatestPersistedClipDirectorVideo(): Promise<HydratedRen
 
 export async function deletePersistedRenderedVideo(jobId: string): Promise<void> {
   fallbackVideosStore.delete(jobId);
-  revokeCachedObjectUrls(jobId);
+  revokeCachedObjectUrls(jobId, true);
   const db = await openVaultDb();
   if (!db) return;
   try {
@@ -551,7 +768,7 @@ export function canAutoResumeCheckpoint(cp: PendingRenderCheckpoint): boolean {
  */
 export function __resetInMemoryObjectUrlCacheForTests(clearDiskFallback = false): void {
   for (const id of Array.from(objectUrlCache.keys())) {
-    revokeCachedObjectUrls(id);
+    revokeCachedObjectUrls(id, true);
   }
   if (clearDiskFallback) {
     fallbackVideosStore.clear();

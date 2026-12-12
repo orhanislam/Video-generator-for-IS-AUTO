@@ -41,6 +41,7 @@ import {
   loadPendingRenderCheckpoint,
   type PendingPhotoRenderCheckpoint,
 } from "./rendered-videos-store";
+import { downloadMediaSafely } from "./video-download";
 
 type StudioTab = "inventory" | "prices" | "studio" | "autopilot" | "archive";
 
@@ -816,20 +817,30 @@ export const App: React.FC = () => {
                       </button>
 
                       {latestReadyVideoJob.videoUrl && (
-                        <a
-                          href={latestReadyVideoJob.videoUrl}
-                          download={`IS_AUTO_${(
-                            latestReadyVideoJob.carTitle || latestReadyVideoJob.id
-                          )
-                            .replace(/[^a-zA-Z0-9а-яА-Я]+/g, "_")
-                            .slice(0, 34)}.${
-                            latestReadyVideoJob.videoMimeType?.includes("webm") ? "webm" : "mp4"
-                          }`}
+                        <button
+                          type="button"
+                          onClick={(e) =>
+                            void downloadMediaSafely(
+                              {
+                                kind: "video",
+                                jobId: latestReadyVideoJob.id,
+                                url: latestReadyVideoJob.videoUrl,
+                                ext: latestReadyVideoJob.videoMimeType?.includes("webm")
+                                  ? "webm"
+                                  : "mp4",
+                                mimeType: latestReadyVideoJob.videoMimeType,
+                                fileName: `IS_AUTO_${
+                                  latestReadyVideoJob.carTitle || latestReadyVideoJob.id
+                                }`,
+                              },
+                              e,
+                            )
+                          }
                           className="btn btn-primary btn-sm"
                         >
                           <Download size={14} /> Изтегли{" "}
                           {latestReadyVideoJob.videoMimeType?.includes("webm") ? "WEBM" : "MP4"}
-                        </a>
+                        </button>
                       )}
 
                       <button

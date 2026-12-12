@@ -78,6 +78,7 @@ export interface ClipDirectorRenderInput {
 }
 
 export interface ClipDirectorRenderResult {
+  jobId?: string;
   blob: Blob;
   url: string;
   coverBlob?: Blob;

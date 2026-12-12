@@ -794,17 +794,34 @@ export const serverlessStudioApi = {
       throw err;
     }
 
-    inMemoryBlobs.set(rendered.job.id, {
-      video: rendered.videoBlob,
-      cover: rendered.coverBlob,
-    });
-
     const hydrated = await saveRenderedVideoToVault({
       source: "photo_studio",
       job: rendered.job,
       videoBlob: rendered.videoBlob,
       coverBlob: rendered.coverBlob,
     });
+    inMemoryBlobs.set(rendered.job.id, {
+      video: hydrated.videoBlob,
+      cover: hydrated.coverBlob || rendered.coverBlob,
+    });
+    if (
+      rendered.job.videoUrl &&
+      rendered.job.videoUrl !== hydrated.videoUrl &&
+      rendered.job.videoUrl.startsWith("blob:")
+    ) {
+      try {
+        URL.revokeObjectURL(rendered.job.videoUrl);
+      } catch {}
+    }
+    if (
+      rendered.job.coverUrl &&
+      rendered.job.coverUrl !== hydrated.coverUrl &&
+      rendered.job.coverUrl.startsWith("blob:")
+    ) {
+      try {
+        URL.revokeObjectURL(rendered.job.coverUrl);
+      } catch {}
+    }
     await clearPendingRenderCheckpoint("photo_studio");
 
     const lsSafeJobs = [

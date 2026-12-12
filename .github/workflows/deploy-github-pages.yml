@@ -28,6 +28,7 @@ jobs:
     timeout-minutes: 10
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
     steps:
       - name: Checkout main repository
         uses: actions/checkout@v4
@@ -55,4 +56,11 @@ jobs:
             node scripts/deploy-github-pages.mjs --only-ui --seed-dir=.gh-pages-seed
           else
             node scripts/deploy-github-pages.mjs --skip-tts
+          fi
+
+      - name: Sync rebuilt UI bundle to Hugging Face Static Space (if HF_TOKEN configured)
+        continue-on-error: true
+        run: |
+          if [ -n "${HF_TOKEN}" ]; then
+            node scripts/deploy-hf-space.mjs --only-ui
           fi
