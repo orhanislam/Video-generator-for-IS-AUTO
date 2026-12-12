@@ -41,6 +41,15 @@ import {
   reclassifyCarPhotosWithGeminiInBrowser,
   renderCarVideoInBrowser,
 } from "./browser-video-renderer";
+import {
+  clearPendingRenderCheckpoint,
+  deletePersistedRenderedVideo,
+  getPersistedRenderedVideoById,
+  mergeJobsWithPersistedVault,
+  savePendingRenderCheckpoint,
+  saveRenderedVideoToVault,
+  updatePendingRenderCheckpointProgress,
+} from "./rendered-videos-store";
 
 const BUILD_TAG =
   (typeof import.meta !== "undefined" && import.meta.url
@@ -318,15 +327,7 @@ export const serverlessStudioApi = {
     writeLs(LS_INVENTORY, mergedInv);
 
     const rawJobs = readLs<RenderedVideoJob[]>(LS_JOBS, seed.jobs);
-    const jobs = rawJobs.map((j) =>
-      j.videoUrl?.startsWith("blob:") && !inMemoryBlobs.has(j.id)
-        ? {
-            ...j,
-            videoUrl: undefined,
-            coverUrl: j.coverUrl?.startsWith("blob:") ? undefined : j.coverUrl,
-          }
-        : j,
-    );
+    const jobs = await mergeJobsWithPersistedVault(rawJobs);
 
     const watcher = buildStaticWatcherState(seed);
 
@@ -753,27 +754,94 @@ export const serverlessStudioApi = {
       })),
     };
 
-    const rendered = await renderCarVideoInBrowser({
-      car,
-      req: payload,
-      prebundledTtsMap: bundle.tts,
-      googleCloudKey: boot.settings.googleCloudTtsApiKey,
-      geminiKey: boot.settings.geminiApiKey,
-      geminiVoiceName: boot.settings.geminiVoiceName,
-      elevenLabsKey: boot.settings.elevenLabsApiKey,
-      elevenLabsVoiceId: boot.settings.elevenLabsVoiceId,
-      caption: buildCaption(car),
-      onProgress,
+    const checkpointId = `photo_cp_${car.id}_${Date.now()}`;
+    await savePendingRenderCheckpoint({
+      kind: "photo_studio",
+      checkpointId,
+      startedAt: Date.now(),
+      updatedAt: Date.now(),
+      lastPct: 5,
+      lastStage: "Стартиране на 1080p HD рендер...",
+      resumeAttempts: 0,
+      carTitle: car.title,
+      request: payload,
     });
+
+    let lastCheckpointWriteAt = 0;
+    let rendered: Awaited<ReturnType<typeof renderCarVideoInBrowser>>;
+    try {
+      rendered = await renderCarVideoInBrowser({
+        car,
+        req: payload,
+        prebundledTtsMap: bundle.tts,
+        googleCloudKey: boot.settings.googleCloudTtsApiKey,
+        geminiKey: boot.settings.geminiApiKey,
+        geminiVoiceName: boot.settings.geminiVoiceName,
+        elevenLabsKey: boot.settings.elevenLabsApiKey,
+        elevenLabsVoiceId: boot.settings.elevenLabsVoiceId,
+        caption: buildCaption(car),
+        onProgress: (pct, stage) => {
+          onProgress?.(pct, stage);
+          const now = Date.now();
+          if (now - lastCheckpointWriteAt > 1800) {
+            lastCheckpointWriteAt = now;
+            void updatePendingRenderCheckpointProgress("photo_studio", pct, stage);
+          }
+        },
+      });
+    } catch (err) {
+      await clearPendingRenderCheckpoint("photo_studio");
+      throw err;
+    }
 
     inMemoryBlobs.set(rendered.job.id, {
       video: rendered.videoBlob,
       cover: rendered.coverBlob,
     });
 
-    const nextJobs = [rendered.job, ...boot.jobs];
-    writeLs(LS_JOBS, nextJobs);
-    return { ok: true, job: rendered.job };
+    const hydrated = await saveRenderedVideoToVault({
+      source: "photo_studio",
+      job: rendered.job,
+      videoBlob: rendered.videoBlob,
+      coverBlob: rendered.coverBlob,
+    });
+    await clearPendingRenderCheckpoint("photo_studio");
+
+    const lsSafeJobs = [
+      { ...hydrated.job, videoUrl: undefined, coverUrl: undefined },
+      ...boot.jobs
+        .filter((j) => j.id !== hydrated.job.id)
+        .map((j) => ({
+          ...j,
+          videoUrl: j.videoUrl?.startsWith("blob:") ? undefined : j.videoUrl,
+          coverUrl: j.coverUrl?.startsWith("blob:") ? undefined : j.coverUrl,
+        })),
+    ];
+    writeLs(LS_JOBS, lsSafeJobs);
+    return { ok: true, job: hydrated.job };
+  },
+
+  async recordClientJob(job: RenderedVideoJob) {
+    const rawJobs = readLs<RenderedVideoJob[]>(LS_JOBS, []);
+    const cleanMeta: RenderedVideoJob = {
+      ...job,
+      videoUrl: job.videoUrl?.startsWith("blob:") ? undefined : job.videoUrl,
+      coverUrl: job.coverUrl?.startsWith("blob:") ? undefined : job.coverUrl,
+    };
+    const nextRaw = [cleanMeta, ...rawJobs.filter((j) => j.id !== job.id)];
+    writeLs(LS_JOBS, nextRaw);
+    const merged = await mergeJobsWithPersistedVault(nextRaw);
+    return { ok: true, jobs: merged };
+  },
+
+  async deleteJob(jobId: string) {
+    inMemoryBlobs.delete(jobId);
+    await deletePersistedRenderedVideo(jobId);
+    const rawJobs = readLs<RenderedVideoJob[]>(LS_JOBS, []);
+    const nextRaw = rawJobs.filter((j) => j.id !== jobId);
+    writeLs(LS_JOBS, nextRaw);
+    const merged = await mergeJobsWithPersistedVault(nextRaw);
+    return { ok: true, jobs: merged };
   },
 
   async getJobs() {
@@ -814,8 +882,9 @@ export const serverlessStudioApi = {
       throw new Error("Въведете Upload-Post User в секция Автопилот.");
     }
 
-    let videoBlob = inMemoryBlobs.get(job.id)?.video;
-    let coverBlob = inMemoryBlobs.get(job.id)?.cover;
+    const persisted = await getPersistedRenderedVideoById(job.id);
+    let videoBlob = persisted?.videoBlob || inMemoryBlobs.get(job.id)?.video;
+    let coverBlob = persisted?.coverBlob || inMemoryBlobs.get(job.id)?.cover || undefined;
 
     if (!videoBlob && job.videoUrl) {
       const vr = await fetch(job.videoUrl);
@@ -826,7 +895,7 @@ export const serverlessStudioApi = {
       coverBlob = await cr.blob();
     }
     if (!videoBlob) {
-      throw new Error("Видео файлът не е наличен в паметта. Рендирайте видеото отново.");
+      throw new Error("Видео файлът не е наличен на устройството. Рендирайте видеото отново.");
     }
 
     const platforms = params?.platforms || boot.autopilot.uploadPostPlatforms || ["tiktok"];

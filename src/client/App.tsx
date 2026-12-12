@@ -1,5 +1,17 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Bot, Car, Clapperboard, Clock, Film, FolderKanban, Radar, Tag } from "lucide-react";
+import {
+  Bot,
+  Car,
+  CheckCircle2,
+  Clapperboard,
+  Clock,
+  Download,
+  Film,
+  FolderKanban,
+  Play,
+  Radar,
+  Tag,
+} from "lucide-react";
 import type {
   AutopilotConfig,
   CatalogWatcherConfig,
@@ -16,10 +28,19 @@ import {
 import { studioApi, type ClientCarListing } from "./api";
 import { ArchiveAndSettingsView } from "./components/ArchiveAndSettingsView";
 import { AutopilotView } from "./components/AutopilotView";
-import { ClipDirectorView } from "./components/ClipDirectorView";
+import {
+  ClipDirectorView,
+  type LiveClipRenderProgress,
+} from "./components/ClipDirectorView";
 import { InventoryView } from "./components/InventoryView";
 import { PriceChangesView } from "./components/PriceChangesView";
 import { StudioEditorView } from "./components/StudioEditorView";
+import {
+  canAutoResumeCheckpoint,
+  clearPendingRenderCheckpoint,
+  loadPendingRenderCheckpoint,
+  type PendingPhotoRenderCheckpoint,
+} from "./rendered-videos-store";
 
 type StudioTab = "inventory" | "prices" | "studio" | "autopilot" | "archive";
 
@@ -98,8 +119,20 @@ export const App: React.FC = () => {
   const [printedMap, setPrintedMap] = useState<Record<string, PrintedPriceMarker>>(() =>
     loadPrintedPriceMap(),
   );
+  const [clipRenderProgress, setClipRenderProgress] = useState<LiveClipRenderProgress | null>(null);
+  const [photoResumeProgress, setPhotoResumeProgress] = useState<{
+    active: boolean;
+    pct: number;
+    stage: string;
+    title: string;
+  } | null>(null);
+  const [manualPhotoCheckpoint, setManualPhotoCheckpoint] =
+    useState<PendingPhotoRenderCheckpoint | null>(null);
+  const [quickVideoPreviewOpen, setQuickVideoPreviewOpen] = useState(false);
+  const [dismissedReadyJobId, setDismissedReadyJobId] = useState<string | null>(null);
 
   const lastWatcherCheckedRef = useRef<number | undefined>(undefined);
+  const photoResumeCheckedRef = useRef(false);
 
   const showEmbeddedClipDirector =
     (activeTab === "inventory" && inlineRendererOpen) ||
@@ -141,6 +174,72 @@ export const App: React.FC = () => {
   useEffect(() => {
     void loadBootstrap();
   }, []);
+
+  const executePhotoCheckpointResume = async (cp: PendingPhotoRenderCheckpoint) => {
+    setManualPhotoCheckpoint(null);
+    setPhotoResumeProgress({
+      active: true,
+      pct: Math.max(5, cp.lastPct || 8),
+      stage: "Автоматично довършвам прекъснатото рендиране след отваряне на браузъра...",
+      title: cp.carTitle || "IS AUTO Варна",
+    });
+    try {
+      const res = await studioApi.renderVideo(cp.request, (pct, stage) => {
+        setPhotoResumeProgress({
+          active: true,
+          pct,
+          stage,
+          title: cp.carTitle || "IS AUTO Варна",
+        });
+      });
+      setJobs((prev) => [res.job, ...prev.filter((j) => j.id !== res.job.id)]);
+      setDismissedReadyJobId(null);
+      setQuickVideoPreviewOpen(true);
+    } catch (err: any) {
+      setGlobalError(err?.message || "Грешка при довършване на прекъснатото видео.");
+    } finally {
+      setPhotoResumeProgress(null);
+    }
+  };
+
+  // Auto-resume interrupted Photo Studio render if user closed browser mid-render
+  useEffect(() => {
+    if (loading || photoResumeCheckedRef.current) return;
+    photoResumeCheckedRef.current = true;
+    if (runtimeMode !== "static_cloud") return;
+    void (async () => {
+      const cp = await loadPendingRenderCheckpoint("photo_studio", { incrementAttempt: true });
+      if (!cp) return;
+      if (canAutoResumeCheckpoint(cp)) {
+        await executePhotoCheckpointResume(cp);
+      } else {
+        setManualPhotoCheckpoint(cp);
+      }
+    })();
+  }, [loading, runtimeMode]);
+
+  // Poll active server-side in-flight renders when user reopens browser mid-render in node_server mode
+  const hasInFlightServerJob = useMemo(
+    () =>
+      jobs.some(
+        (j) =>
+          j.status === "queued" ||
+          j.status === "synthesizing_tts" ||
+          j.status === "rendering_video",
+      ),
+    [jobs],
+  );
+
+  useEffect(() => {
+    if (!hasInFlightServerJob || runtimeMode !== "node_server") return;
+    const poll = window.setInterval(async () => {
+      try {
+        const res = await studioApi.getJobs();
+        setJobs(res.jobs);
+      } catch {}
+    }, 1600);
+    return () => window.clearInterval(poll);
+  }, [hasInFlightServerJob, runtimeMode]);
 
   // Fast 1.2s progress poll while active multi-page scan / watcher cycle is running
   useEffect(() => {
@@ -310,6 +409,14 @@ export const App: React.FC = () => {
     setInventory(res.inventory);
   };
 
+  const handleDeleteJob = async (jobId: string) => {
+    const res = await studioApi.deleteJob(jobId);
+    setJobs(res.jobs);
+    if (quickVideoPreviewOpen) {
+      setQuickVideoPreviewOpen(false);
+    }
+  };
+
   const persistPrintedMap = (next: Record<string, PrintedPriceMarker>) => {
     setPrintedMap(next);
     try {
@@ -359,6 +466,51 @@ export const App: React.FC = () => {
   const latestJobForSelectedCar =
     (selectedCar && jobs.find((j) => j.carId === selectedCar.id && j.status === "completed")) ||
     null;
+
+  const readyVideoJobs = useMemo(
+    () => jobs.filter((j) => j.status === "completed" && Boolean(j.videoUrl)),
+    [jobs],
+  );
+  const latestReadyVideoJob = readyVideoJobs[0] || null;
+
+  const activeInFlightServerJob = useMemo(
+    () =>
+      jobs.find(
+        (j) =>
+          j.status === "queued" ||
+          j.status === "synthesizing_tts" ||
+          j.status === "rendering_video",
+      ) || null,
+    [jobs],
+  );
+
+  const activeTopRenderBanner = useMemo(() => {
+    if (photoResumeProgress?.active) {
+      return {
+        title: photoResumeProgress.title,
+        pct: photoResumeProgress.pct,
+        stage: photoResumeProgress.stage,
+      };
+    }
+    if (
+      clipRenderProgress?.active &&
+      (clipRenderProgress.autoResumed || !showEmbeddedClipDirector)
+    ) {
+      return {
+        title: clipRenderProgress.title,
+        pct: clipRenderProgress.pct,
+        stage: clipRenderProgress.stage,
+      };
+    }
+    if (activeInFlightServerJob) {
+      return {
+        title: activeInFlightServerJob.carTitle,
+        pct: activeInFlightServerJob.progress || 15,
+        stage: activeInFlightServerJob.stageMessage || "Рендиране на сървъра...",
+      };
+    }
+    return null;
+  }, [photoResumeProgress, clipRenderProgress, showEmbeddedClipDirector, activeInFlightServerJob]);
 
   const outdoorReadyCount = inventory.filter((c) => c.isOutdoorDaylight && !c.publishedInfo).length;
 
@@ -479,6 +631,261 @@ export const App: React.FC = () => {
           </div>
         ) : (
           <>
+            {/* Live Auto-Resumed / Background Render Progress Banner */}
+            {activeTopRenderBanner && (
+              <div
+                className="panel no-print"
+                style={{
+                  marginBottom: 16,
+                  padding: "14px 18px",
+                  borderColor: "var(--status-sky)",
+                  background:
+                    "linear-gradient(135deg, rgba(14, 165, 233, 0.12), rgba(15, 23, 42, 0.94))",
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    gap: 12,
+                    flexWrap: "wrap",
+                    marginBottom: 8,
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 700 }}>
+                    <Film size={16} style={{ color: "var(--status-sky)" }} />
+                    <span>
+                      Рендира се видео: „{activeTopRenderBanner.title}“ ({activeTopRenderBanner.pct}
+                      %)
+                    </span>
+                  </div>
+                  <span style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+                    {activeTopRenderBanner.stage}
+                  </span>
+                </div>
+                <div className="progress-bar-track">
+                  <div
+                    className="progress-bar-fill"
+                    style={{ width: `${Math.max(4, activeTopRenderBanner.pct)}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {/* 1-Click Manual Resume Banner (only if an interrupted Photo Studio render exceeded auto-retry limit) */}
+            {manualPhotoCheckpoint && !photoResumeProgress?.active && (
+              <div
+                className="panel no-print"
+                style={{
+                  marginBottom: 16,
+                  padding: "14px 18px",
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  flexWrap: "wrap",
+                  gap: 12,
+                  borderColor: "var(--status-amber)",
+                }}
+              >
+                <div>
+                  <strong>
+                    Открито е незавършено видео от предходното затваряне на браузъра:
+                  </strong>{" "}
+                  <span>„{manualPhotoCheckpoint.carTitle}“</span>
+                </div>
+                <div style={{ display: "flex", gap: 8 }}>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => void executePhotoCheckpointResume(manualPhotoCheckpoint)}
+                  >
+                    <Play size={14} /> Довърши видеото сега
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => {
+                      setManualPhotoCheckpoint(null);
+                      void clearPendingRenderCheckpoint("photo_studio");
+                    }}
+                  >
+                    Откажи
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Always-Visible Ready Rendered Video Quick-Access Banner (survives browser close & reopen!) */}
+            {activeTab !== "archive" &&
+              latestReadyVideoJob &&
+              latestReadyVideoJob.id !== dismissedReadyJobId && (
+                <div
+                  id="ready-rendered-video-banner"
+                  className="panel no-print"
+                  style={{
+                    marginBottom: 16,
+                    padding: "14px 18px",
+                    borderColor: "hsla(154, 64%, 44%, 0.55)",
+                    background:
+                      "linear-gradient(135deg, rgba(16, 185, 129, 0.13), rgba(13, 17, 26, 0.96))",
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: 14,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 12,
+                        minWidth: 0,
+                        flex: 1,
+                      }}
+                    >
+                      {latestReadyVideoJob.coverUrl && (
+                        <img
+                          src={latestReadyVideoJob.coverUrl}
+                          alt={latestReadyVideoJob.carTitle}
+                          style={{
+                            width: 44,
+                            height: 64,
+                            objectFit: "cover",
+                            borderRadius: 8,
+                            border: "1px solid rgba(255,255,255,0.18)",
+                            flexShrink: 0,
+                          }}
+                        />
+                      )}
+                      <div style={{ minWidth: 0 }}>
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 6,
+                            color: "var(--status-emerald)",
+                            fontSize: 12.5,
+                            fontWeight: 800,
+                            marginBottom: 2,
+                          }}
+                        >
+                          <CheckCircle2 size={15} />
+                          ГОТОВО РЕНДИРАНО ВИДЕО (ЗАПАЗЕНО НА УСТРОЙСТВОТО)
+                        </div>
+                        <div
+                          style={{
+                            fontWeight: 800,
+                            fontSize: 15,
+                            whiteSpace: "nowrap",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                          }}
+                        >
+                          {latestReadyVideoJob.carTitle}
+                        </div>
+                        <div
+                          style={{
+                            fontSize: 12,
+                            color: "var(--text-secondary)",
+                            marginTop: 2,
+                          }}
+                        >
+                          {latestReadyVideoJob.aspectRatio} HD •{" "}
+                          {latestReadyVideoJob.durationSec.toFixed(1)} сек.
+                          {latestReadyVideoJob.carPriceText
+                            ? ` • ${latestReadyVideoJob.carPriceText}`
+                            : ""}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => setQuickVideoPreviewOpen((v) => !v)}
+                      >
+                        <Play size={14} />{" "}
+                        {quickVideoPreviewOpen ? "Скрий плеъра" : "Гледай видеото"}
+                      </button>
+
+                      {latestReadyVideoJob.videoUrl && (
+                        <a
+                          href={latestReadyVideoJob.videoUrl}
+                          download={`IS_AUTO_${(
+                            latestReadyVideoJob.carTitle || latestReadyVideoJob.id
+                          )
+                            .replace(/[^a-zA-Z0-9а-яА-Я]+/g, "_")
+                            .slice(0, 34)}.${
+                            latestReadyVideoJob.videoMimeType?.includes("webm") ? "webm" : "mp4"
+                          }`}
+                          className="btn btn-primary btn-sm"
+                        >
+                          <Download size={14} /> Изтегли{" "}
+                          {latestReadyVideoJob.videoMimeType?.includes("webm") ? "WEBM" : "MP4"}
+                        </a>
+                      )}
+
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={() => setActiveTab("archive")}
+                      >
+                        <FolderKanban size={14} /> Всички видеа ({readyVideoJobs.length})
+                      </button>
+
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={() => {
+                          setQuickVideoPreviewOpen(false);
+                          setDismissedReadyJobId(latestReadyVideoJob.id);
+                        }}
+                        title="Скрий известието (видеото остава във „Видеа & Настройки“)"
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  </div>
+
+                  {quickVideoPreviewOpen && latestReadyVideoJob.videoUrl && (
+                    <div
+                      style={{
+                        marginTop: 14,
+                        paddingTop: 14,
+                        borderTop: "1px solid rgba(255,255,255,0.1)",
+                        display: "flex",
+                        justifyContent: "center",
+                      }}
+                    >
+                      <video
+                        src={latestReadyVideoJob.videoUrl}
+                        poster={latestReadyVideoJob.coverUrl}
+                        controls
+                        playsInline
+                        preload="auto"
+                        onLoadedMetadata={(e) => {
+                          e.currentTarget.muted = false;
+                          if (e.currentTarget.volume === 0) e.currentTarget.volume = 1;
+                        }}
+                        style={{
+                          maxHeight: 460,
+                          maxWidth: "100%",
+                          borderRadius: 12,
+                          background: "#050609",
+                        }}
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+
             {activeTab === "studio" && (
               <div className="panel studio-mode-switcher" style={{ marginBottom: 16 }}>
                 <button
@@ -526,6 +933,11 @@ export const App: React.FC = () => {
                   if (restoredCarId) setSelectedCarId(restoredCarId);
                   setInlineRendererOpen(true);
                 }}
+                onJobCompleted={(job) => {
+                  setJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)]);
+                  setDismissedReadyJobId(null);
+                }}
+                onRenderProgressNotify={setClipRenderProgress}
               />
             </div>
 
@@ -571,9 +983,10 @@ export const App: React.FC = () => {
                   onCarUpdated={(updated) =>
                     setInventory((prev) => prev.map((c) => (c.id === updated.id ? updated : c)))
                   }
-                  onJobCompleted={(job) =>
-                    setJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)])
-                  }
+                  onJobCompleted={(job) => {
+                    setJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)]);
+                    setDismissedReadyJobId(null);
+                  }}
                   onSettingsSaved={(s) => setSettings(s)}
                   onPublishJob={handlePublishJob}
                 />
@@ -595,6 +1008,7 @@ export const App: React.FC = () => {
               setJobs(res.jobs);
               setLedger(res.ledger);
               setInventory(res.inventory);
+              setDismissedReadyJobId(null);
               if (!res.ok) throw new Error(res.message);
             }}
             onUnlockCar={async (carId) => {
@@ -612,6 +1026,7 @@ export const App: React.FC = () => {
                   setSettings(res.settings);
                 }}
                 onPublishJob={handlePublishJob}
+                onDeleteJob={handleDeleteJob}
               />
             )}
           </>

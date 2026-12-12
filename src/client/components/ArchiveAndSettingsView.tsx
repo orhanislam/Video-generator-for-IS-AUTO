@@ -1,5 +1,14 @@
 import React, { useState } from "react";
-import { Copy, Download, Film, Image as ImageIcon, Save, Send, Settings } from "lucide-react";
+import {
+  Copy,
+  Download,
+  Film,
+  Image as ImageIcon,
+  Save,
+  Send,
+  Settings,
+  Trash2,
+} from "lucide-react";
 import type {
   HalalAmbienceMode,
   HalalAudioLevel,
@@ -12,6 +21,7 @@ interface ArchiveAndSettingsViewProps {
   settings: StudioSettings;
   onSaveSettings: (patch: Partial<StudioSettings>) => Promise<void>;
   onPublishJob: (jobId: string) => Promise<void>;
+  onDeleteJob?: (jobId: string) => Promise<void>;
 }
 
 export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
@@ -19,10 +29,12 @@ export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
   settings,
   onSaveSettings,
   onPublishJob,
+  onDeleteJob,
 }) => {
   const [form, setForm] = useState<StudioSettings>(settings);
   const [saving, setSaving] = useState(false);
   const [publishingId, setPublishingId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [msg, setMsg] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
@@ -53,6 +65,20 @@ export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
     }
   };
 
+  const handleDelete = async (jobId: string) => {
+    if (!onDeleteJob) return;
+    setDeletingId(jobId);
+    setMsg(null);
+    try {
+      await onDeleteJob(jobId);
+      setMsg({ type: "success", text: "Видеото беше изтрито от архива на устройството." });
+    } catch (err: any) {
+      setMsg({ type: "error", text: err.message });
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
   const copyCaption = (job: RenderedVideoJob) => {
     navigator.clipboard?.writeText(job.caption || job.carTitle);
     setCopiedId(job.id);
@@ -71,106 +97,146 @@ export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
               <Film size={17} style={{ verticalAlign: "text-bottom", marginRight: 7 }} />
               Архив готови видео реклами ({jobs.length})
             </h2>
-            <p>Всички рендирани 1080p MP4 реклами (ръчни и от Автопилот) с корици и описание за TikTok/Reels/Shorts</p>
+            <p>
+              Всички рендирани 1080p MP4 реклами (от Клип Рендер, Фото Студио и Автопилот) — запазват се автоматично на устройството дори след затваряне на браузъра
+            </p>
           </div>
         </div>
         <div className="panel-body">
           {jobs.length === 0 ? (
             <div style={{ padding: "24px 0", textAlign: "center", color: "var(--text-muted)" }}>
-              Все още няма рендирани видеа. Генерирайте първото видео от „Автопарк“ или „Видео Студио“.
+              Все още няма рендирани видеа. Генерирайте първото видео от „Автопарк & Рендер“ или „Видео Студио“.
             </div>
           ) : (
             <div className="car-grid">
-              {jobs.map((job) => (
-                <article key={job.id} className="car-card">
-                  <div
-                    style={{
-                      background: "#050609",
-                      aspectRatio: job.aspectRatio === "9:16" ? "9 / 13" : "16 / 9",
-                      maxHeight: 380,
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "center",
-                    }}
-                  >
-                    {job.videoUrl ? (
-                      <video
-                        src={job.videoUrl}
-                        poster={job.coverUrl}
-                        controls
-                        playsInline
-                        preload="metadata"
-                        onLoadedMetadata={(e) => {
-                          e.currentTarget.muted = false;
-                          if (e.currentTarget.volume === 0) e.currentTarget.volume = 1;
-                        }}
-                        style={{ width: "100%", height: "100%", objectFit: "contain" }}
-                      />
-                    ) : (
-                      <span style={{ color: "var(--text-muted)", fontSize: 13 }}>{job.stageMessage}</span>
-                    )}
-                  </div>
-
-                  <div className="car-card-body">
-                    <h3 className="car-card-title">{job.carTitle}</h3>
-                    <div className="specs-row">
-                      <span className="spec-chip">{job.aspectRatio} HD</span>
-                      <span className="spec-chip">{job.durationSec.toFixed(1)} сек.</span>
-                      <span className="spec-chip">{job.isAutopilot ? "Автопилот" : "Студио"}</span>
-                      {job.carPriceText && <span className="spec-chip">{job.carPriceText}</span>}
-                    </div>
-
-                    <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                      TTS: {job.ttsEngineUsed}
-                    </div>
-
-                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                      {job.videoUrl && (
-                        <a
-                          href={job.videoUrl}
-                          download={`${job.id}.${job.videoMimeType?.includes("webm") ? "webm" : "mp4"}`}
-                          className="btn btn-secondary btn-sm"
-                        >
-                          <Download size={13} />{" "}
-                          {job.videoMimeType?.includes("webm") ? "WEBM" : "MP4"}
-                        </a>
+              {jobs.map((job) => {
+                const cleanFileBase = `IS_AUTO_${(job.carTitle || job.id)
+                  .replace(/[^a-zA-Z0-9а-яА-Я]+/g, "_")
+                  .slice(0, 34)}`;
+                const ext = job.videoMimeType?.includes("webm") ? "webm" : "mp4";
+                return (
+                  <article key={job.id} className="car-card">
+                    <div
+                      style={{
+                        background: "#050609",
+                        aspectRatio: job.aspectRatio === "9:16" ? "9 / 13" : "16 / 9",
+                        maxHeight: 380,
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        padding: job.videoUrl ? 0 : 16,
+                        textAlign: "center",
+                      }}
+                    >
+                      {job.videoUrl ? (
+                        <video
+                          src={job.videoUrl}
+                          poster={job.coverUrl}
+                          controls
+                          playsInline
+                          preload="metadata"
+                          onLoadedMetadata={(e) => {
+                            e.currentTarget.muted = false;
+                            if (e.currentTarget.volume === 0) e.currentTarget.volume = 1;
+                          }}
+                          style={{ width: "100%", height: "100%", objectFit: "contain" }}
+                        />
+                      ) : (
+                        <div style={{ width: "100%" }}>
+                          <div style={{ color: "var(--text-secondary)", fontSize: 13, marginBottom: 8 }}>
+                            {job.stageMessage || "Видеото се обработва..."}
+                          </div>
+                          {(job.status === "synthesizing_tts" ||
+                            job.status === "rendering_video" ||
+                            job.status === "queued") && (
+                            <div className="progress-bar-track">
+                              <div
+                                className="progress-bar-fill"
+                                style={{ width: `${Math.max(5, job.progress || 10)}%` }}
+                              />
+                            </div>
+                          )}
+                        </div>
                       )}
-                      {job.coverUrl && (
-                        <a
-                          href={job.coverUrl}
-                          download={`${job.id}_cover.jpg`}
-                          className="btn btn-secondary btn-sm"
-                        >
-                          <ImageIcon size={13} /> Корица
-                        </a>
-                      )}
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-sm"
-                        onClick={() => copyCaption(job)}
-                      >
-                        <Copy size={13} /> {copiedId === job.id ? "Копирано!" : "Описание"}
-                      </button>
                     </div>
 
-                    {job.status === "completed" && (
-                      <button
-                        type="button"
-                        className={`btn ${job.uploadPostPublished ? "btn-ghost" : "btn-emerald"} btn-sm`}
-                        disabled={publishingId === job.id || Boolean(job.uploadPostPublished)}
-                        onClick={() => handlePublish(job.id)}
-                      >
-                        <Send size={13} />
-                        {job.uploadPostPublished
-                          ? `Публикувано (${job.uploadPostRequestId})`
-                          : publishingId === job.id
-                            ? "Качване..."
-                            : "Качи чрез Upload-Post"}
-                      </button>
-                    )}
-                  </div>
-                </article>
-              ))}
+                    <div className="car-card-body">
+                      <h3 className="car-card-title">{job.carTitle}</h3>
+                      <div className="specs-row">
+                        <span className="spec-chip">{job.aspectRatio} HD</span>
+                        <span className="spec-chip">{job.durationSec.toFixed(1)} сек.</span>
+                        <span className="spec-chip">
+                          {job.isAutopilot
+                            ? "Автопилот"
+                            : job.id.startsWith("clip_job_")
+                              ? "Клип Рендер"
+                              : "Студио"}
+                        </span>
+                        {job.carPriceText && <span className="spec-chip">{job.carPriceText}</span>}
+                      </div>
+
+                      <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                        Озвучаване: {job.ttsEngineUsed}
+                      </div>
+
+                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                        {job.videoUrl && (
+                          <a
+                            href={job.videoUrl}
+                            download={`${cleanFileBase}.${ext}`}
+                            className="btn btn-primary btn-sm"
+                          >
+                            <Download size={13} /> Изтегли {ext.toUpperCase()}
+                          </a>
+                        )}
+                        {job.coverUrl && (
+                          <a
+                            href={job.coverUrl}
+                            download={`${cleanFileBase}_cover.jpg`}
+                            className="btn btn-secondary btn-sm"
+                          >
+                            <ImageIcon size={13} /> Корица
+                          </a>
+                        )}
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => copyCaption(job)}
+                        >
+                          <Copy size={13} /> {copiedId === job.id ? "Копирано!" : "Описание"}
+                        </button>
+                        {onDeleteJob && (
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            disabled={deletingId === job.id}
+                            onClick={() => void handleDelete(job.id)}
+                            title="Изтрий това видео от архива"
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        )}
+                      </div>
+
+                      {job.status === "completed" && job.videoUrl && (
+                        <button
+                          type="button"
+                          className={`btn ${job.uploadPostPublished ? "btn-ghost" : "btn-emerald"} btn-sm`}
+                          disabled={publishingId === job.id || Boolean(job.uploadPostPublished)}
+                          onClick={() => handlePublish(job.id)}
+                        >
+                          <Send size={13} />
+                          {job.uploadPostPublished
+                            ? `Публикувано (${job.uploadPostRequestId})`
+                            : publishingId === job.id
+                              ? "Качване..."
+                              : "Качи чрез Upload-Post"}
+                        </button>
+                      )}
+                    </div>
+                  </article>
+                );
+              })}
             </div>
           )}
         </div>

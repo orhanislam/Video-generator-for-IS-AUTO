@@ -311,6 +311,20 @@ export async function updateJob(
   return jobs[idx];
 }
 
+export async function deleteJob(jobId: string): Promise<RenderedVideoJob[]> {
+  const jobs = await readJobs();
+  const target = jobs.find((j) => j.id === jobId);
+  const next = jobs.filter((j) => j.id !== jobId);
+  await writeJsonAtomic(JOBS_FILE, next);
+  if (target?.videoFilePath) {
+    await fs.unlink(target.videoFilePath).catch(() => {});
+  }
+  if (target?.coverFilePath) {
+    await fs.unlink(target.coverFilePath).catch(() => {});
+  }
+  return next;
+}
+
 export async function readPublishedLedger(): Promise<PublishedCarRecord[]> {
   return readJsonSafe<PublishedCarRecord[]>(LEDGER_FILE, []);
 }

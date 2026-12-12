@@ -221,7 +221,28 @@ export function seekVideoPrecise(video: HTMLVideoElement, targetSec: number): Pr
       done = true;
       video.removeEventListener("seeked", finish);
       window.clearTimeout(tid);
-      requestAnimationFrame(() => resolve());
+      if (
+        typeof requestAnimationFrame === "function" &&
+        typeof document !== "undefined" &&
+        document.visibilityState === "visible"
+      ) {
+        let settled = false;
+        const rafGuard = window.setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            resolve();
+          }
+        }, 34);
+        requestAnimationFrame(() => {
+          if (!settled) {
+            settled = true;
+            window.clearTimeout(rafGuard);
+            resolve();
+          }
+        });
+      } else {
+        resolve();
+      }
     };
     const tid = window.setTimeout(finish, 1400);
     video.addEventListener("seeked", finish, { once: true });

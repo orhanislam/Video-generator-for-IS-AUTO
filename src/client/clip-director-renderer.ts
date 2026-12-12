@@ -70,6 +70,7 @@ export interface ClipDirectorRenderInput {
   dealerPhone?: string;
   dealerAddress?: string;
   geminiApiKey?: string;
+  abortSignal?: AbortSignal;
   onBeforeVideoEncode?: () => void;
   onProgress?: (pct: number, stage: string) => void;
 }
@@ -77,6 +78,8 @@ export interface ClipDirectorRenderInput {
 export interface ClipDirectorRenderResult {
   blob: Blob;
   url: string;
+  coverBlob?: Blob;
+  coverUrl?: string;
   ext: "mp4" | "webm";
   durationSec: number;
   sizeMb: number;
@@ -268,7 +271,23 @@ export async function synthesizeOptionalNarratorTts(
     return { audioBuffer: null, durationSec: 0, label: "Оригинален звук" };
   }
 
-  const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+  const OfflineCtx =
+    window.OfflineAudioContext ||
+    (window as unknown as { webkitOfflineAudioContext?: typeof OfflineAudioContext })
+      .webkitOfflineAudioContext;
+  if (OfflineCtx) {
+    try {
+      const offCtx = new OfflineCtx(2, MASTER_SAMPLE_RATE, MASTER_SAMPLE_RATE);
+      const audioBuffer = await offCtx.decodeAudioData(raw.arrayBuffer.slice(0));
+      return { audioBuffer, durationSec: audioBuffer.duration, label: raw.label };
+    } catch {
+      // Fall back to standard AudioContext below
+    }
+  }
+
+  const Ctx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
   const audioCtx = new Ctx({ sampleRate: MASTER_SAMPLE_RATE });
   try {
     const audioBuffer = await audioCtx.decodeAudioData(raw.arrayBuffer.slice(0));
@@ -732,9 +751,27 @@ function seekFastForRender(
       video.removeEventListener("loadeddata", onDataReady);
       video.removeEventListener("canplay", onDataReady);
       window.clearTimeout(tid);
-      if (isCutBoundary && typeof requestAnimationFrame === "function") {
-        // Yield 1 compositing tick on cut boundaries so iOS CoreAnimation latches the new CVPixelBuffer
-        requestAnimationFrame(() => resolve());
+      if (
+        isCutBoundary &&
+        typeof requestAnimationFrame === "function" &&
+        typeof document !== "undefined" &&
+        document.visibilityState === "visible"
+      ) {
+        // Yield 1 compositing tick when visible, guarded by a 34ms timer so minimizing mid-frame never hangs
+        let rafSettled = false;
+        const rafGuard = window.setTimeout(() => {
+          if (!rafSettled) {
+            rafSettled = true;
+            resolve();
+          }
+        }, 34);
+        requestAnimationFrame(() => {
+          if (!rafSettled) {
+            rafSettled = true;
+            window.clearTimeout(rafGuard);
+            resolve();
+          }
+        });
       } else {
         resolve();
       }
@@ -825,8 +862,9 @@ async function wakeSingleVideoDecoderOnIos(
       const anyV = v as HTMLVideoElement & {
         requestVideoFrameCallback?: (cb: () => void) => number;
       };
-      const tid = window.setTimeout(res, 220);
-      if (typeof anyV.requestVideoFrameCallback === "function") {
+      const isVisible = typeof document !== "undefined" && document.visibilityState === "visible";
+      const tid = window.setTimeout(res, isVisible ? 220 : 45);
+      if (isVisible && typeof anyV.requestVideoFrameCallback === "function") {
         anyV.requestVideoFrameCallback(() => {
           window.clearTimeout(tid);
           res();
@@ -1041,7 +1079,7 @@ async function tryRenderWebCodecsMp4(
   masterAudio: AudioBuffer | null,
   cues: SubtitleCueGroup[],
   gpuGrader: WebGlColorGrader | null,
-): Promise<{ blob: Blob; ext: "mp4" } | null> {
+): Promise<{ blob: Blob; coverBlob?: Blob; ext: "mp4" } | null> {
   if (typeof VideoEncoder === "undefined" || typeof VideoFrame === "undefined") {
     return null;
   }
@@ -1190,9 +1228,27 @@ async function tryRenderWebCodecsMp4(
   const safetyState = createClipFrameSafetyState(clips);
   let prevSegIdx = -1;
   let activeHydratedClip: LoadedDirectorClip | null = null;
+  let coverBlob: Blob | undefined;
+  const coverTargetFrame = Math.min(10, Math.max(0, totalFrames - 1));
+
+  const safeCloseEncoders = () => {
+    try {
+      if (vEnc.state !== "closed") vEnc.close();
+    } catch {}
+    try {
+      if (aEnc && aEnc.state !== "closed") aEnc.close();
+    } catch {}
+  };
 
   for (let f = 0; f < totalFrames; f++) {
-    if (encError) throw encError;
+    if (input.abortSignal?.aborted) {
+      safeCloseEncoders();
+      throw new Error("RENDER_ABORTED");
+    }
+    if (encError) {
+      safeCloseEncoders();
+      throw encError;
+    }
     const t = f / FPS;
 
     if (input.outroEnabled && timeline.outroDurationSec > 0 && t >= timeline.bodyDurationSec) {
@@ -1296,6 +1352,12 @@ async function tryRenderWebCodecsMp4(
       }
     }
 
+    if (!coverBlob && f === coverTargetFrame) {
+      coverBlob = await new Promise<Blob | undefined>((res) =>
+        canvas.toBlob((b) => res(b || undefined), "image/jpeg", 0.88),
+      );
+    }
+
     const frame = new VideoFrame(canvas, {
       timestamp: Math.round((f * 1_000_000) / FPS),
       duration: Math.round(1_000_000 / FPS),
@@ -1325,7 +1387,14 @@ async function tryRenderWebCodecsMp4(
     const chunkFrames = 1024;
 
     for (let off = 0; off < totalSamples; off += chunkFrames) {
-      if (encError) throw encError;
+      if (input.abortSignal?.aborted) {
+        safeCloseEncoders();
+        throw new Error("RENDER_ABORTED");
+      }
+      if (encError) {
+        safeCloseEncoders();
+        throw encError;
+      }
       const n = Math.min(chunkFrames, totalSamples - off);
       const planar = new Float32Array(n * 2);
       planar.set(ch0.subarray(off, off + n), 0);
@@ -1360,6 +1429,7 @@ async function tryRenderWebCodecsMp4(
 
   return {
     blob: new Blob([outBytes], { type: "video/mp4" }),
+    coverBlob,
     ext: "mp4",
   };
 }
@@ -1369,7 +1439,7 @@ async function renderFallbackMediaRecorder(
   masterAudio: AudioBuffer | null,
   cues: SubtitleCueGroup[],
   gpuGrader: WebGlColorGrader | null,
-): Promise<{ blob: Blob; ext: "mp4" | "webm" }> {
+): Promise<{ blob: Blob; coverBlob?: Blob; ext: "mp4" | "webm" }> {
   const canvas = document.createElement("canvas");
   canvas.width = W;
   canvas.height = H;
@@ -1421,9 +1491,17 @@ async function renderFallbackMediaRecorder(
   const safetyState = createClipFrameSafetyState(clips);
   let prevSegIdx = -1;
   let frameCounter = 0;
+  let coverBlob: Blob | undefined;
   const startWall = performance.now();
 
   while (true) {
+    if (input.abortSignal?.aborted) {
+      try {
+        recorder.stop();
+      } catch {}
+      if (audioCtx) audioCtx.close().catch(() => {});
+      throw new Error("RENDER_ABORTED");
+    }
     const t = (performance.now() - startWall) / 1000;
     if (t >= timeline.totalDurationSec) break;
 
@@ -1489,6 +1567,12 @@ async function renderFallbackMediaRecorder(
       }
     }
 
+    if (!coverBlob && frameCounter === 6) {
+      coverBlob = await new Promise<Blob | undefined>((res) =>
+        canvas.toBlob((b) => res(b || undefined), "image/jpeg", 0.88),
+      );
+    }
+
     frameCounter++;
     const pct = 30 + Math.min(66, Math.round((t / timeline.totalDurationSec) * 66));
     input.onProgress?.(
@@ -1504,6 +1588,7 @@ async function renderFallbackMediaRecorder(
 
   return {
     blob: new Blob(chunks, { type: mime || "video/webm" }),
+    coverBlob,
     ext: mime.includes("mp4") ? "mp4" : "webm",
   };
 }
@@ -1517,129 +1602,195 @@ async function renderFallbackMediaRecorder(
 export async function renderUnifiedClipVideo(
   input: ClipDirectorRenderInput,
 ): Promise<ClipDirectorRenderResult> {
-  if (document.fonts && document.fonts.ready) {
-    await document.fonts.ready.catch(() => {});
-  }
+  // Keep screen awake & prevent aggressive background tab timer throttling during active render
+  let keepAliveCtx: AudioContext | null = null;
+  let keepAliveOsc: OscillatorNode | null = null;
+  const wakeLockRef: { current: { release?: () => Promise<void> } | null } = { current: null };
 
-  // Step 1: Synthesize AI Narrator only when narrator mode wants it
-  let ttsResult: { audioBuffer: AudioBuffer | null; durationSec: number; label: string } = {
-    audioBuffer: null,
-    durationSec: 0,
-    label: "Оригинален човешки глас",
-  };
-
-  if (
-    input.voiceConfig.mode !== "human_only" &&
-    input.voiceConfig.aiVoiceChoice !== "none" &&
-    input.voiceoverText.trim().length > 0
-  ) {
-    input.onProgress?.(8, "Синтезирам български диктор...");
-    ttsResult = await synthesizeOptionalNarratorTts(
-      input.voiceoverText,
-      input.voiceConfig.aiVoiceChoice,
-      input.geminiApiKey,
-    );
-  }
-
-  // Recompute exact timeline against the true synthesized TTS duration (Engine First -> AI Narrator After!)
-  const effectiveTimeline = buildAllClipsTimeline({
-    clips: input.clips,
-    voiceConfig: input.voiceConfig,
-    carSoundConfig: input.carSoundConfig,
-    ttsDurationSec: ttsResult.durationSec,
-    outroEnabled: input.outroEnabled,
-  });
-  const effectiveInput: ClipDirectorRenderInput = {
-    ...input,
-    timeline: effectiveTimeline,
-  };
-
-  // Step 2: Master multi-track audio (Engine Startup/Gas FIRST + Human Speech + AI Narrator AFTER)
-  input.onProgress?.(16, "Мастерирам старта и газта на двигателя, гласа и аудио микса...");
-  const neededAudioClipIndices = new Set(
-    effectiveTimeline.segments.filter((s) => s.keepOriginalAudio).map((s) => s.clipIndex),
-  );
-  const clipAudioMap = new Map<number, AudioBuffer>();
-  for (const c of input.clips) {
-    if (!neededAudioClipIndices.has(c.clipIndex)) continue;
-    const ab = await ensureClipAudioBuffer(c);
-    if (ab) clipAudioMap.set(c.clipIndex, ab);
-  }
-
-  const masterAudio = await mixMasterTimelineAudio({
-    timeline: effectiveTimeline,
-    clipAudioMap,
-    voiceConfig: input.voiceConfig,
-    carSoundRawBuffer: input.carSoundRawBuffer,
-    carSoundConfig: input.carSoundConfig,
-    ttsAudioBuffer: ttsResult.audioBuffer,
-    onProgress: (m) => input.onProgress?.(22, m),
-  });
-  // Free per-clip raw PCM buffers immediately before 1080x1920 video encoding begins!
-  clipAudioMap.clear();
-
-  const subtitleCues =
-    ttsResult.audioBuffer && effectiveTimeline.narratorStartSec !== null
-      ? buildSubtitleCueGroups(
-          buildWordTimings(
-            input.voiceoverText,
-            ttsResult.durationSec,
-            effectiveTimeline.narratorStartSec,
-          ),
-        )
-      : [];
-
-  // Release any preview WebGL context so iOS Safari never holds 2 simultaneous WebGL2 contexts
-  input.onBeforeVideoEncode?.();
-
-  // Step 3: Initialize single WebGL GPU Color Grader (WebCodecs wakes 1 active <video> decoder at a time!)
-  const gpuGrader = new WebGlColorGrader(W, H);
-  input.onProgress?.(
-    27,
-    gpuGrader.ready
-      ? "Стартирам 1080×1920 H.264 рендер с WebGL2 Cinema Color Grading..."
-      : "Стартирам 1080×1920 H.264 рендер с Color Grading...",
-  );
-
-  let rendered: { blob: Blob; ext: "mp4" | "webm" } | null = null;
-  try {
+  const acquireWakeLock = async () => {
     try {
-      rendered = await tryRenderWebCodecsMp4(effectiveInput, masterAudio, subtitleCues, gpuGrader);
-    } catch (err) {
-      console.warn("[clip-director] WebCodecs MP4 fallback triggered:", err);
+      const navAny = navigator as unknown as {
+        wakeLock?: { request?: (kind: "screen") => Promise<{ release?: () => Promise<void> }> };
+      };
+      if (navAny?.wakeLock?.request && document.visibilityState === "visible") {
+        wakeLockRef.current = await navAny.wakeLock.request("screen");
+      }
+    } catch {}
+  };
+
+  const onVisibilityChange = () => {
+    if (document.visibilityState === "visible" && !wakeLockRef.current) {
+      void acquireWakeLock();
     }
-    if (!rendered) {
-      await hydrateClipsForIosRender(effectiveInput.clips, effectiveTimeline);
-      rendered = await renderFallbackMediaRecorder(
-        effectiveInput,
-        masterAudio,
-        subtitleCues,
-        gpuGrader,
+  };
+
+  try {
+    const Ctx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (Ctx) {
+      keepAliveCtx = new Ctx();
+      await keepAliveCtx.resume().catch(() => {});
+      const zeroGain = keepAliveCtx.createGain();
+      zeroGain.gain.value = 0.00001;
+      keepAliveOsc = keepAliveCtx.createOscillator();
+      keepAliveOsc.frequency.value = 20;
+      keepAliveOsc.connect(zeroGain);
+      zeroGain.connect(keepAliveCtx.destination);
+      keepAliveOsc.start();
+    }
+  } catch {}
+
+  await acquireWakeLock();
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", onVisibilityChange);
+  }
+
+  try {
+    if (document.fonts && document.fonts.ready) {
+      await document.fonts.ready.catch(() => {});
+    }
+    if (input.abortSignal?.aborted) throw new Error("RENDER_ABORTED");
+
+    // Step 1: Synthesize AI Narrator only when narrator mode wants it
+    let ttsResult: { audioBuffer: AudioBuffer | null; durationSec: number; label: string } = {
+      audioBuffer: null,
+      durationSec: 0,
+      label: "Оригинален човешки глас",
+    };
+
+    if (
+      input.voiceConfig.mode !== "human_only" &&
+      input.voiceConfig.aiVoiceChoice !== "none" &&
+      input.voiceoverText.trim().length > 0
+    ) {
+      input.onProgress?.(8, "Синтезирам български диктор...");
+      ttsResult = await synthesizeOptionalNarratorTts(
+        input.voiceoverText,
+        input.voiceConfig.aiVoiceChoice,
+        input.geminiApiKey,
       );
     }
-  } finally {
-    gpuGrader.dispose();
-    for (const c of effectiveInput.clips) {
-      releaseVideoElementDecoder(c.videoEl, c.objectUrl);
-      c.objectUrl = "";
+    if (input.abortSignal?.aborted) throw new Error("RENDER_ABORTED");
+
+    // Recompute exact timeline against the true synthesized TTS duration (Engine First -> AI Narrator After!)
+    const effectiveTimeline = buildAllClipsTimeline({
+      clips: input.clips,
+      voiceConfig: input.voiceConfig,
+      carSoundConfig: input.carSoundConfig,
+      ttsDurationSec: ttsResult.durationSec,
+      outroEnabled: input.outroEnabled,
+    });
+    const effectiveInput: ClipDirectorRenderInput = {
+      ...input,
+      timeline: effectiveTimeline,
+    };
+
+    // Step 2: Master multi-track audio (Engine Startup/Gas FIRST + Human Speech + AI Narrator AFTER)
+    input.onProgress?.(16, "Мастерирам старта и газта на двигателя, гласа и аудио микса...");
+    const neededAudioClipIndices = new Set(
+      effectiveTimeline.segments.filter((s) => s.keepOriginalAudio).map((s) => s.clipIndex),
+    );
+    const clipAudioMap = new Map<number, AudioBuffer>();
+    for (const c of input.clips) {
+      if (!neededAudioClipIndices.has(c.clipIndex)) continue;
+      const ab = await ensureClipAudioBuffer(c);
+      if (ab) clipAudioMap.set(c.clipIndex, ab);
     }
+
+    const masterAudio = await mixMasterTimelineAudio({
+      timeline: effectiveTimeline,
+      clipAudioMap,
+      voiceConfig: input.voiceConfig,
+      carSoundRawBuffer: input.carSoundRawBuffer,
+      carSoundConfig: input.carSoundConfig,
+      ttsAudioBuffer: ttsResult.audioBuffer,
+      onProgress: (m) => input.onProgress?.(22, m),
+    });
+    // Free per-clip raw PCM buffers immediately before 1080x1920 video encoding begins!
+    clipAudioMap.clear();
+    if (input.abortSignal?.aborted) throw new Error("RENDER_ABORTED");
+
+    const subtitleCues =
+      ttsResult.audioBuffer && effectiveTimeline.narratorStartSec !== null
+        ? buildSubtitleCueGroups(
+            buildWordTimings(
+              input.voiceoverText,
+              ttsResult.durationSec,
+              effectiveTimeline.narratorStartSec,
+            ),
+          )
+        : [];
+
+    // Release any preview WebGL context so iOS Safari never holds 2 simultaneous WebGL2 contexts
+    input.onBeforeVideoEncode?.();
+
+    // Step 3: Initialize single WebGL GPU Color Grader (WebCodecs wakes 1 active <video> decoder at a time!)
+    const gpuGrader = new WebGlColorGrader(W, H);
+    input.onProgress?.(
+      27,
+      gpuGrader.ready
+        ? "Стартирам 1080×1920 H.264 рендер с WebGL2 Cinema Color Grading..."
+        : "Стартирам 1080×1920 H.264 рендер с Color Grading...",
+    );
+
+    let rendered: { blob: Blob; coverBlob?: Blob; ext: "mp4" | "webm" } | null = null;
+    try {
+      try {
+        rendered = await tryRenderWebCodecsMp4(
+          effectiveInput,
+          masterAudio,
+          subtitleCues,
+          gpuGrader,
+        );
+      } catch (err: any) {
+        if (err?.message === "RENDER_ABORTED") throw err;
+        console.warn("[clip-director] WebCodecs MP4 fallback triggered:", err);
+      }
+      if (!rendered) {
+        await hydrateClipsForIosRender(effectiveInput.clips, effectiveTimeline);
+        rendered = await renderFallbackMediaRecorder(
+          effectiveInput,
+          masterAudio,
+          subtitleCues,
+          gpuGrader,
+        );
+      }
+    } finally {
+      gpuGrader.dispose();
+      for (const c of effectiveInput.clips) {
+        releaseVideoElementDecoder(c.videoEl, c.objectUrl);
+        c.objectUrl = "";
+      }
+    }
+
+    const sizeMb = Math.round((rendered.blob.size / (1024 * 1024)) * 100) / 100;
+    input.onProgress?.(
+      100,
+      `Готово! ${effectiveTimeline.includedClipIndices.length} клипа • ${effectiveTimeline.totalDurationSec.toFixed(1)}s (${sizeMb} MB) 1080×1920.`,
+    );
+
+    return {
+      blob: rendered.blob,
+      url: URL.createObjectURL(rendered.blob),
+      coverBlob: rendered.coverBlob,
+      coverUrl: rendered.coverBlob ? URL.createObjectURL(rendered.coverBlob) : undefined,
+      ext: rendered.ext,
+      durationSec: effectiveTimeline.totalDurationSec,
+      sizeMb,
+      clipsRenderedCount: effectiveTimeline.includedClipIndices.length,
+      hadHumanSpeech: effectiveTimeline.speechWindows.length > 0,
+      hadCarSound: Boolean(effectiveTimeline.carSoundSchedule && input.carSoundRawBuffer),
+      ttsLabel: ttsResult.label,
+    };
+  } finally {
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    }
+    try {
+      keepAliveOsc?.stop();
+    } catch {}
+    await wakeLockRef.current?.release?.().catch(() => {});
+    await keepAliveCtx?.close?.().catch(() => {});
   }
-
-  const sizeMb = Math.round((rendered.blob.size / (1024 * 1024)) * 100) / 100;
-  input.onProgress?.(
-    100,
-    `Готово! ${effectiveTimeline.includedClipIndices.length} клипа • ${effectiveTimeline.totalDurationSec.toFixed(1)}s (${sizeMb} MB) 1080×1920.`,
-  );
-
-  return {
-    blob: rendered.blob,
-    url: URL.createObjectURL(rendered.blob),
-    ext: rendered.ext,
-    durationSec: effectiveTimeline.totalDurationSec,
-    sizeMb,
-    clipsRenderedCount: effectiveTimeline.includedClipIndices.length,
-    hadHumanSpeech: effectiveTimeline.speechWindows.length > 0,
-    hadCarSound: Boolean(effectiveTimeline.carSoundSchedule && input.carSoundRawBuffer),
-    ttsLabel: ttsResult.label,
-  };
 }

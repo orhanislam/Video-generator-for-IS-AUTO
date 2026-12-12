@@ -50,6 +50,10 @@ export interface BootstrapResponse {
   ledger: PublishedCarRecord[];
 }
 
+import {
+  deletePersistedRenderedVideo,
+  mergeJobsWithPersistedVault,
+} from "./rendered-videos-store";
 import { serverlessStudioApi } from "./serverless-engine";
 
 let runtimeMode: "unknown" | "node_server" | "static_cloud" = "unknown";
@@ -102,7 +106,8 @@ export const studioApi = {
       return serverlessStudioApi.bootstrap();
     }
     const res = await requestJson<BootstrapResponse>("/api/bootstrap");
-    return { ...res, runtimeMode: "node_server" as const };
+    const mergedJobs = await mergeJobsWithPersistedVault(res.jobs || []);
+    return { ...res, jobs: mergedJobs, runtimeMode: "node_server" as const };
   },
 
   scanInventory: async (params?: {
@@ -289,10 +294,29 @@ export const studioApi = {
           body: JSON.stringify(payload),
         }),
 
-  getJobs: async () =>
-    (await detectMode()) === "static_cloud"
-      ? serverlessStudioApi.getJobs()
-      : requestJson<{ ok: boolean; jobs: RenderedVideoJob[] }>("/api/jobs"),
+  getJobs: async () => {
+    if ((await detectMode()) === "static_cloud") {
+      return serverlessStudioApi.getJobs();
+    }
+    const res = await requestJson<{ ok: boolean; jobs: RenderedVideoJob[] }>("/api/jobs");
+    const jobs = await mergeJobsWithPersistedVault(res.jobs || []);
+    return { ok: true, jobs };
+  },
+
+  recordClientJob: async (job: RenderedVideoJob) => serverlessStudioApi.recordClientJob(job),
+
+  deleteJob: async (jobId: string) => {
+    if ((await detectMode()) === "static_cloud") {
+      return serverlessStudioApi.deleteJob(jobId);
+    }
+    await deletePersistedRenderedVideo(jobId);
+    const res = await requestJson<{ ok: boolean; jobs: RenderedVideoJob[] }>(
+      `/api/jobs/${encodeURIComponent(jobId)}`,
+      { method: "DELETE" },
+    );
+    const jobs = await mergeJobsWithPersistedVault(res.jobs || []);
+    return { ok: true, jobs };
+  },
 
   publishJob: async (
     jobId: string,
@@ -302,7 +326,7 @@ export const studioApi = {
       caption?: string;
     },
   ) =>
-    (await detectMode()) === "static_cloud"
+    (await detectMode()) === "static_cloud" || jobId.startsWith("clip_job_")
       ? serverlessStudioApi.publishJob(jobId, params)
       : requestJson<{
           ok: boolean;

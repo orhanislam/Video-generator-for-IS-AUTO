@@ -143,6 +143,17 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
   }, [latestJobForCar]);
 
   useEffect(() => {
+    if (!rendering || typeof window === "undefined") return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue =
+        "Видеото се рендира в момента. Ако затворите браузъра, рендирането ще продължи при следващо отваряне.";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [rendering]);
+
+  useEffect(() => {
     setBranding(settings.branding);
   }, [settings.branding]);
 

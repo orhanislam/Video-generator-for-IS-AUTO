@@ -54,8 +54,13 @@ import {
   inferZoneFromShotTag,
   PHOTO_SHOT_LABELS_BG,
 } from "../../shared/photo-shot-tags";
-import type { PhotoShotTag, PhotoZone, StudioSettings } from "../../shared/types";
-import type { ClientCarListing } from "../api";
+import type {
+  PhotoShotTag,
+  PhotoZone,
+  RenderedVideoJob,
+  StudioSettings,
+} from "../../shared/types";
+import { studioApi, type ClientCarListing } from "../api";
 import {
   decodeMediaAudioFromFile,
   playAudioBufferAudition,
@@ -81,6 +86,24 @@ import {
   saveClipStudioSessionToIdb,
 } from "../clip-session-store";
 import { renderGradeSplitPreview, WebGlColorGrader } from "../color-grading-gpu";
+import {
+  canAutoResumeCheckpoint,
+  clearPendingRenderCheckpoint,
+  getLatestPersistedClipDirectorVideo,
+  loadPendingRenderCheckpoint,
+  savePendingRenderCheckpoint,
+  saveRenderedVideoToVault,
+  updatePendingRenderCheckpointProgress,
+  type PendingClipRenderCheckpoint,
+} from "../rendered-videos-store";
+
+export interface LiveClipRenderProgress {
+  active: boolean;
+  pct: number;
+  stage: string;
+  title: string;
+  autoResumed?: boolean;
+}
 
 interface ClipDirectorViewProps {
   selectedCar: ClientCarListing | null;
@@ -90,6 +113,8 @@ interface ClipDirectorViewProps {
   embeddedInInventory?: boolean;
   onCollapseInline?: () => void;
   onAutoRestoreInline?: (restoredCarId: string | null) => void;
+  onJobCompleted?: (job: RenderedVideoJob) => void;
+  onRenderProgressNotify?: (progress: LiveClipRenderProgress | null) => void;
 }
 
 const PRESET_ORDER: ColorGradePresetId[] = [
@@ -250,6 +275,8 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   embeddedInInventory = false,
   onCollapseInline,
   onAutoRestoreInline,
+  onJobCompleted,
+  onRenderProgressNotify,
 }) => {
   // Listing picker & auto-match state
   const [listingSearch, setListingSearch] = useState("");
@@ -268,6 +295,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   const [visionBusy, setVisionBusy] = useState(false);
   const [previewClipIdx, setPreviewClipIdx] = useState(0);
   const sessionHydratedRef = useRef(false);
+  const skipNextAutoScriptSyncRef = useRef(false);
 
   // Color Grading state + interactive split-screen slider
   const [colorGrade, setColorGrade] = useState<ColorGradeConfig>(DEFAULT_COLOR_GRADE_CONFIG);
@@ -297,44 +325,150 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   const [subtitlesEnabled, setSubtitlesEnabled] = useState(true);
   const [outroEnabled, setOutroEnabled] = useState(true);
 
-  // Render progress & output state
+  // Render progress, auto-resume & output state
   const [rendering, setRendering] = useState(false);
+  const [isAutoResumedRender, setIsAutoResumedRender] = useState(false);
   const [renderPct, setRenderPct] = useState(0);
   const [renderStage, setRenderStage] = useState("");
   const [renderError, setRenderError] = useState("");
   const [renderResult, setRenderResult] = useState<ClipDirectorRenderResult | null>(null);
   const [copiedCaption, setCopiedCaption] = useState(false);
+  const [manualResumeCheckpoint, setManualResumeCheckpoint] =
+    useState<PendingClipRenderCheckpoint | null>(null);
+  const [pendingAutoResumePayload, setPendingAutoResumePayload] = useState<{
+    checkpoint: PendingClipRenderCheckpoint;
+    clips: LoadedDirectorClip[];
+    carSoundRawBuffer: AudioBuffer | null;
+  } | null>(null);
+  const renderAbortRef = useRef<AbortController | null>(null);
 
-  // Auto-restore uploaded clips & car engine sound from IndexedDB if Safari ever reloaded or user refreshed!
+  // Warn desktop users before accidentally closing the tab mid-render
+  useEffect(() => {
+    if (!rendering || typeof window === "undefined") return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue =
+        "Видеото се рендира в момента. Ако затворите браузъра, рендирането ще продължи при следващо отваряне.";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [rendering]);
+
+  // Auto-restore finished video, uploaded clips, engine sound & any interrupted render from IndexedDB!
   useEffect(() => {
     let cancelled = false;
     void (async () => {
       try {
-        const saved = await restoreClipStudioSessionFromIdb();
-        if (cancelled || !saved) return;
-        if (saved.clips.length > 0 || saved.carSoundFile) {
-          onAutoRestoreInline?.(saved.selectedCarId);
+        const [saved, latestSavedVideo, pendingCp] = await Promise.all([
+          restoreClipStudioSessionFromIdb(),
+          getLatestPersistedClipDirectorVideo(),
+          loadPendingRenderCheckpoint("clip_director", { incrementAttempt: true }),
+        ]);
+        if (cancelled) return;
+
+        if (latestSavedVideo) {
+          setRenderResult({
+            blob: latestSavedVideo.videoBlob,
+            url: latestSavedVideo.videoUrl,
+            coverBlob: latestSavedVideo.coverBlob || undefined,
+            coverUrl: latestSavedVideo.coverUrl,
+            ext: latestSavedVideo.ext,
+            durationSec: latestSavedVideo.job.durationSec,
+            sizeMb: latestSavedVideo.sizeMb,
+            clipsRenderedCount: latestSavedVideo.clipsRenderedCount || saved?.clips.length || 1,
+            hadHumanSpeech: Boolean(latestSavedVideo.hadHumanSpeech),
+            hadCarSound: Boolean(latestSavedVideo.hadCarSound),
+            ttsLabel: latestSavedVideo.job.ttsEngineUsed,
+          });
+          if (latestSavedVideo.hashtags?.length) {
+            setHashtags(latestSavedVideo.hashtags);
+          }
+        }
+
+        if (!saved) {
+          if (pendingCp) {
+            await clearPendingRenderCheckpoint("clip_director");
+          }
+          if (latestSavedVideo) {
+            onAutoRestoreInline?.(latestSavedVideo.job.carId || null);
+          }
+          return;
+        }
+
+        const targetRestoreCarId = pendingCp?.selectedCarId ?? saved.selectedCarId;
+        if (saved.clips.length > 0 || saved.carSoundFile || latestSavedVideo || pendingCp) {
+          onAutoRestoreInline?.(targetRestoreCarId);
         }
         if (saved.clips.length > 0) {
           setClips(saved.clips);
           setPreviewClipIdx(0);
         }
-        if (saved.colorGrade) setColorGrade(saved.colorGrade);
-        if (saved.voiceConfig) setVoiceConfig(saved.voiceConfig);
-        if (saved.customTitle) setCustomTitle(saved.customTitle);
-        if (saved.customPriceEur > 0) setCustomPriceEur(saved.customPriceEur);
 
+        if (pendingCp) {
+          skipNextAutoScriptSyncRef.current = true;
+          setColorGrade(pendingCp.colorGrade || saved.colorGrade);
+          setVoiceConfig(pendingCp.voiceConfig || saved.voiceConfig);
+          if (pendingCp.customTitle) setCustomTitle(pendingCp.customTitle);
+          else if (saved.customTitle) setCustomTitle(saved.customTitle);
+          if (pendingCp.customPriceEur > 0) setCustomPriceEur(pendingCp.customPriceEur);
+          else if (saved.customPriceEur > 0) setCustomPriceEur(saved.customPriceEur);
+          setVoiceoverText(pendingCp.voiceoverText || "");
+          setSocialCaption(pendingCp.socialCaption || "");
+          if (pendingCp.hashtags?.length) setHashtags(pendingCp.hashtags);
+          setBrandingEnabled(pendingCp.brandingEnabled);
+          setZoneIndicatorEnabled(pendingCp.zoneIndicatorEnabled);
+          setSubtitlesEnabled(pendingCp.subtitlesEnabled);
+          setOutroEnabled(pendingCp.outroEnabled);
+        } else {
+          if (saved.colorGrade) setColorGrade(saved.colorGrade);
+          if (saved.voiceConfig) setVoiceConfig(saved.voiceConfig);
+          if (saved.customTitle) setCustomTitle(saved.customTitle);
+          if (saved.customPriceEur > 0) setCustomPriceEur(saved.customPriceEur);
+        }
+
+        let restoredSoundBuffer: AudioBuffer | null = null;
+        const effectiveSoundCfg = pendingCp?.carSoundConfig || saved.carSoundConfig;
         if (saved.carSoundFile) {
           setCarSoundFile(saved.carSoundFile);
-          setCarSoundConfig(saved.carSoundConfig);
+          setCarSoundConfig(effectiveSoundCfg);
           const decoded = await decodeMediaAudioFromFile(saved.carSoundFile);
           if (!cancelled && decoded) {
+            restoredSoundBuffer = decoded.buffer;
             setCarSoundRawBuffer(decoded.buffer);
-            if (saved.carSoundConfig.analysisSummaryBg) {
+            if (effectiveSoundCfg.analysisSummaryBg) {
               setCarSoundNotice(
-                `✅ Възстановен звук „${saved.carSoundConfig.filename}“: ${saved.carSoundConfig.analysisSummaryBg}`,
+                `✅ Възстановен звук „${effectiveSoundCfg.filename}“: ${effectiveSoundCfg.analysisSummaryBg}`,
               );
             }
+          }
+        } else if (
+          effectiveSoundCfg?.enabled &&
+          effectiveSoundCfg.sourceMode === "from_clip" &&
+          effectiveSoundCfg.sourceClipIndex !== null &&
+          saved.clips[effectiveSoundCfg.sourceClipIndex]
+        ) {
+          setCarSoundConfig(effectiveSoundCfg);
+          const clipBuf = await ensureClipAudioBuffer(
+            saved.clips[effectiveSoundCfg.sourceClipIndex],
+          );
+          if (!cancelled && clipBuf) {
+            restoredSoundBuffer = clipBuf;
+            setCarSoundRawBuffer(clipBuf);
+          }
+        }
+
+        if (!cancelled && pendingCp) {
+          const hasIncludedClips = saved.clips.some((c) => c.included);
+          if (!hasIncludedClips) {
+            await clearPendingRenderCheckpoint("clip_director");
+          } else if (canAutoResumeCheckpoint(pendingCp)) {
+            setPendingAutoResumePayload({
+              checkpoint: pendingCp,
+              clips: saved.clips,
+              carSoundRawBuffer: restoredSoundBuffer,
+            });
+          } else {
+            setManualResumeCheckpoint(pendingCp);
           }
         }
       } finally {
@@ -377,6 +511,10 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
 
   // Sync car listing data + recognized interior clips into title, price & Bulgarian script
   useEffect(() => {
+    if (skipNextAutoScriptSyncRef.current) {
+      skipNextAutoScriptSyncRef.current = false;
+      return;
+    }
     if (selectedCar) {
       setCustomTitle(selectedCar.title);
       setCustomPriceEur(selectedCar.priceEur || 0);
@@ -917,38 +1055,146 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     }
   };
 
-  // Execute full 1080x1920 Unified Studio Render!
-  const handleStartRender = async () => {
-    if (includedClipsCount === 0) {
+  const handleCancelRender = async () => {
+    renderAbortRef.current?.abort();
+    renderAbortRef.current = null;
+    setManualResumeCheckpoint(null);
+    await clearPendingRenderCheckpoint("clip_director");
+    setRendering(false);
+    setIsAutoResumedRender(false);
+    onRenderProgressNotify?.(null);
+  };
+
+  const runClipRenderWithPersistence = async (override?: {
+    isAutoResume: boolean;
+    checkpoint: PendingClipRenderCheckpoint;
+    clips: LoadedDirectorClip[];
+    carSoundRawBuffer: AudioBuffer | null;
+  }) => {
+    const activeClips = override ? override.clips : clips;
+    const activeIncluded = activeClips.filter((c) => c.included);
+    if (activeIncluded.length === 0) {
       setRenderError("Качете и включете поне 1 видео клип преди рендиране.");
       return;
     }
+
+    const cp = override?.checkpoint;
+    const targetCarId = cp ? cp.selectedCarId : selectedCar?.id || null;
+    const targetCar =
+      (targetCarId ? inventory.find((c) => c.id === targetCarId) : null) ||
+      (!cp ? selectedCar : null) ||
+      null;
+    const effTitle = (cp ? cp.customTitle : customTitle) || targetCar?.title || "IS AUTO Варна";
+    const effPriceEur = (cp ? cp.customPriceEur : customPriceEur) || targetCar?.priceEur || 0;
+    const effColorGrade = cp ? cp.colorGrade : colorGrade;
+    const effVoiceCfg = cp ? cp.voiceConfig : voiceConfig;
+    const effVoiceover = cp ? cp.voiceoverText : voiceoverText;
+    const effCaption = cp ? cp.socialCaption : socialCaption;
+    const effHashtags = cp?.hashtags?.length ? cp.hashtags : hashtags;
+    const effCarSoundCfg = cp ? cp.carSoundConfig : carSoundConfig;
+    const effCarSoundBuf = override ? override.carSoundRawBuffer : carSoundRawBuffer;
+    const effBranding = cp ? cp.brandingEnabled : brandingEnabled;
+    const effZoneInd = cp ? cp.zoneIndicatorEnabled : zoneIndicatorEnabled;
+    const effSubtitles = cp ? cp.subtitlesEnabled : subtitlesEnabled;
+    const effOutro = cp ? cp.outroEnabled : outroEnabled;
+
+    const effWords = effVoiceover.trim().split(/\s+/).filter(Boolean).length;
+    const effEstTtsDur =
+      effVoiceCfg.mode === "human_only" || effVoiceCfg.aiVoiceChoice === "none"
+        ? 0
+        : effWords > 0
+          ? Math.max(2.5, Math.round((effWords / 2.45) * 10) / 10)
+          : 0;
+    const effTimeline = buildAllClipsTimeline({
+      clips: activeClips,
+      voiceConfig: effVoiceCfg,
+      carSoundConfig: effCarSoundCfg,
+      ttsDurationSec: effEstTtsDur,
+      outroEnabled: effOutro,
+    });
+
     stopAudioAudition();
+    setManualResumeCheckpoint(null);
+    const abortCtrl = new AbortController();
+    renderAbortRef.current = abortCtrl;
+
+    const autoResumed = Boolean(override?.isAutoResume);
+    const initStage = autoResumed
+      ? "Автоматично довършвам прекъснатото рендиране след повторно отваряне на браузъра..."
+      : "Подготвям всички клипове, екстериор/интериор, аудио тракове и WebGL Color Grading...";
+
+    setIsAutoResumedRender(autoResumed);
     setRendering(true);
     setRenderError("");
     setRenderPct(4);
-    setRenderStage("Подготвям всички клипове, екстериор/интериор, аудио тракове и WebGL Color Grading...");
+    setRenderStage(initStage);
+    onRenderProgressNotify?.({
+      active: true,
+      pct: 4,
+      stage: initStage,
+      title: effTitle,
+      autoResumed,
+    });
 
+    // Immediately flush clips + engine sound + pending render checkpoint to disk BEFORE frame 0!
+    if (!override) {
+      await Promise.all([
+        saveClipStudioSessionToIdb({
+          selectedCarId: targetCarId,
+          customTitle: effTitle,
+          customPriceEur: effPriceEur,
+          clips: activeClips,
+          carSoundFile,
+          carSoundConfig: effCarSoundCfg,
+          colorGrade: effColorGrade,
+          voiceConfig: effVoiceCfg,
+        }),
+        savePendingRenderCheckpoint({
+          kind: "clip_director",
+          checkpointId: `clip_cp_${Date.now()}`,
+          startedAt: Date.now(),
+          updatedAt: Date.now(),
+          lastPct: 4,
+          lastStage: initStage,
+          resumeAttempts: 0,
+          selectedCarId: targetCarId,
+          customTitle: effTitle,
+          customPriceEur: effPriceEur,
+          colorGrade: effColorGrade,
+          voiceConfig: effVoiceCfg,
+          voiceoverText: effVoiceover,
+          socialCaption: effCaption,
+          hashtags: effHashtags,
+          carSoundConfig: effCarSoundCfg,
+          brandingEnabled: effBranding,
+          zoneIndicatorEnabled: effZoneInd,
+          subtitlesEnabled: effSubtitles,
+          outroEnabled: effOutro,
+        }),
+      ]);
+    }
+
+    let lastCpUpdateAt = 0;
     try {
-      if (renderResult?.url) URL.revokeObjectURL(renderResult.url);
       const res = await renderUnifiedClipVideo({
-        clips,
-        timeline,
-        selectedCar,
-        customTitle,
-        customPriceEur,
-        colorGrade,
-        voiceConfig,
-        voiceoverText,
-        carSoundConfig,
-        carSoundRawBuffer,
-        brandingEnabled,
-        zoneIndicatorEnabled,
-        subtitlesEnabled,
-        outroEnabled,
+        clips: activeClips,
+        timeline: effTimeline,
+        selectedCar: targetCar,
+        customTitle: effTitle,
+        customPriceEur: effPriceEur,
+        colorGrade: effColorGrade,
+        voiceConfig: effVoiceCfg,
+        voiceoverText: effVoiceover,
+        carSoundConfig: effCarSoundCfg,
+        carSoundRawBuffer: effCarSoundBuf,
+        brandingEnabled: effBranding,
+        zoneIndicatorEnabled: effZoneInd,
+        subtitlesEnabled: effSubtitles,
+        outroEnabled: effOutro,
         dealerPhone: settings.branding.phone,
         dealerAddress: settings.branding.cityAndAddress,
         geminiApiKey: settings.geminiApiKey,
+        abortSignal: abortCtrl.signal,
         onBeforeVideoEncode: () => {
           sharedGraderRef.current?.dispose();
           sharedGraderRef.current = null;
@@ -956,15 +1202,117 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         onProgress: (pct, stage) => {
           setRenderPct(pct);
           setRenderStage(stage);
+          onRenderProgressNotify?.({
+            active: true,
+            pct,
+            stage,
+            title: effTitle,
+            autoResumed,
+          });
+          const now = Date.now();
+          if (now - lastCpUpdateAt > 1800) {
+            lastCpUpdateAt = now;
+            void updatePendingRenderCheckpointProgress("clip_director", pct, stage);
+          }
         },
       });
-      setRenderResult(res);
+
+      const fullCaption = `${effCaption}\n\n${effHashtags.join(" ")}`.trim() || effTitle;
+      const priceText =
+        targetCar?.priceText ||
+        (effPriceEur > 0
+          ? `${effPriceEur.toString().replace(/\B(?=(\d{3})+(?!\d))/g, " ")} €`
+          : "");
+      const jobId = `clip_job_${targetCar?.id || "custom"}_${Date.now()}`;
+      const nowTs = Date.now();
+      const jobRecord: RenderedVideoJob = {
+        id: jobId,
+        carId: targetCar?.id || "custom_clips",
+        carTitle: effTitle,
+        carPriceText: priceText,
+        carSignature: targetCar?.carSignature || `sig_clip_${nowTs}`,
+        sourceUrl: targetCar?.sourceUrl || "https://isautovarna.mobile.bg",
+        aspectRatio: "9:16",
+        framingMode: "cinema_stage",
+        ttsEngineUsed: `${res.ttsLabel} • ${res.clipsRenderedCount} клипа`,
+        status: "completed",
+        progress: 100,
+        stageMessage: "Готово!",
+        segments: [],
+        wordTimings: [],
+        durationSec: Number(res.durationSec.toFixed(2)),
+        videoMimeType: res.ext === "webm" ? "video/webm" : "video/mp4",
+        caption: fullCaption,
+        createdAt: nowTs,
+        completedAt: nowTs,
+        isAutopilot: false,
+      };
+
+      const posterFallback =
+        activeClips.find((c) => c.included)?.thumbDataUrl || activePreviewClip?.thumbDataUrl;
+      const hydrated = await saveRenderedVideoToVault({
+        source: "clip_director",
+        job: jobRecord,
+        videoBlob: res.blob,
+        coverBlob: res.coverBlob || null,
+        posterDataUrl: posterFallback,
+        ext: res.ext,
+        clipsRenderedCount: res.clipsRenderedCount,
+        hadHumanSpeech: res.hadHumanSpeech,
+        hadCarSound: res.hadCarSound,
+        hashtags: effHashtags,
+      });
+      await clearPendingRenderCheckpoint("clip_director");
+      await studioApi.recordClientJob(hydrated.job).catch(() => {});
+
+      // Replace transient URL with vault-managed URL so it stays valid across tabs
+      if (res.url && res.url !== hydrated.videoUrl && res.url.startsWith("blob:")) {
+        try {
+          URL.revokeObjectURL(res.url);
+        } catch {}
+      }
+      if (res.coverUrl && res.coverUrl !== hydrated.coverUrl && res.coverUrl.startsWith("blob:")) {
+        try {
+          URL.revokeObjectURL(res.coverUrl);
+        } catch {}
+      }
+
+      setRenderResult({
+        ...res,
+        url: hydrated.videoUrl,
+        coverUrl: hydrated.coverUrl || posterFallback,
+      });
+      onJobCompleted?.(hydrated.job);
     } catch (err: any) {
-      setRenderError(err?.message || "Възникна грешка при рендирането на видеото.");
+      await clearPendingRenderCheckpoint("clip_director");
+      if (err?.message !== "RENDER_ABORTED") {
+        setRenderError(err?.message || "Възникна грешка при рендирането на видеото.");
+      }
     } finally {
+      renderAbortRef.current = null;
       setRendering(false);
+      setIsAutoResumedRender(false);
+      onRenderProgressNotify?.(null);
     }
   };
+
+  // Execute full 1080x1920 Unified Studio Render!
+  const handleStartRender = async () => {
+    await runClipRenderWithPersistence();
+  };
+
+  // Trigger automatic resume once clips + checkpoint are hydrated on browser reopen
+  useEffect(() => {
+    if (!pendingAutoResumePayload) return;
+    const payload = pendingAutoResumePayload;
+    setPendingAutoResumePayload(null);
+    void runClipRenderWithPersistence({
+      isAutoResume: true,
+      checkpoint: payload.checkpoint,
+      clips: payload.clips,
+      carSoundRawBuffer: payload.carSoundRawBuffer,
+    });
+  }, [pendingAutoResumePayload]);
 
   const handleCopyCaption = async () => {
     const fullText = `${socialCaption}\n\n${hashtags.join(" ")}`.trim();
@@ -2499,6 +2847,47 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                 </label>
               </div>
 
+              {manualResumeCheckpoint && !rendering && (
+                <div
+                  className="alert-banner info"
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 8,
+                    fontSize: 12.5,
+                    padding: "10px 12px",
+                  }}
+                >
+                  <div>
+                    <strong>Открито е незавършено видео при затваряне на браузъра</strong> (
+                    {manualResumeCheckpoint.customTitle || "IS AUTO Варна"})
+                  </div>
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      onClick={() =>
+                        void runClipRenderWithPersistence({
+                          isAutoResume: true,
+                          checkpoint: manualResumeCheckpoint,
+                          clips,
+                          carSoundRawBuffer,
+                        })
+                      }
+                    >
+                      <Play size={13} /> Довърши видеото
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => void handleCancelRender()}
+                    >
+                      Откажи
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <button
                 id="btn-render-unified-clips"
                 type="button"
@@ -2509,24 +2898,57 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
               >
                 <Film size={18} />
                 {rendering
-                  ? `Рендирам... ${renderPct}%`
+                  ? isAutoResumedRender
+                    ? `Довършвам видеото... ${renderPct}%`
+                    : `Рендирам... ${renderPct}%`
                   : `Рендирай 1080×1920 MP4 (${includedClipsCount} клипа)`}
               </button>
 
               {rendering && (
-                <div>
-                  <div className="progress-bar-track" style={{ marginBottom: 6 }}>
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <div className="progress-bar-track">
                     <div className="progress-bar-fill" style={{ width: `${renderPct}%` }} />
                   </div>
-                  <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>{renderStage}</div>
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: 8,
+                    }}
+                  >
+                    <div style={{ fontSize: 12, color: "var(--text-secondary)", flex: 1 }}>
+                      {renderStage}
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => void handleCancelRender()}
+                      title="Спри текущото рендиране"
+                    >
+                      <Square size={12} /> Спри
+                    </button>
+                  </div>
+                  <div
+                    style={{
+                      fontSize: 11.5,
+                      color: "var(--text-muted)",
+                      lineHeight: 1.4,
+                    }}
+                  >
+                    💾 Готовото видео се запазва автоматично на устройството (горе на екрана и във
+                    „Видеа & Настройки“). Ако затворите браузъра преди 100%, рендирането ще се
+                    довърши автоматично при следващо отваряне.
+                  </div>
                 </div>
               )}
 
               {renderResult && (
                 <div className="rendered-output-box">
                   <div className="alert-banner success" style={{ fontSize: 12.5, padding: "8px 10px" }}>
-                    <CheckCircle2 size={14} /> Готово! {renderResult.clipsRenderedCount} клипа •{" "}
-                    {renderResult.durationSec.toFixed(1)}s • {renderResult.sizeMb} MB
+                    <CheckCircle2 size={14} /> Запазено на устройството!{" "}
+                    {renderResult.clipsRenderedCount} клипа • {renderResult.durationSec.toFixed(1)}s
+                    • {renderResult.sizeMb} MB
                   </div>
 
                   <video
@@ -2534,7 +2956,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                     controls
                     playsInline
                     preload="auto"
-                    poster={activePreviewClip?.thumbDataUrl}
+                    poster={renderResult.coverUrl || activePreviewClip?.thumbDataUrl}
                     onLoadedData={(e) => {
                       try {
                         if (e.currentTarget.currentTime === 0) {

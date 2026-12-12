@@ -35,6 +35,7 @@ import {
 } from "./script-generator.js";
 import { getSofiaTime } from "./sofia-time.js";
 import {
+  deleteJob,
   ensureDataDirs,
   PHOTO_CACHE_DIR,
   readAutopilotConfig,
@@ -64,6 +65,20 @@ app.use(express.json({ limit: "12mb" }));
 // Serve cached normalized photos and rendered MP4/cover/audio files
 app.use("/media/photos", express.static(PHOTO_CACHE_DIR, { maxAge: "7d" }));
 app.use("/media/renders", express.static(RENDERS_DIR, { maxAge: "1h" }));
+
+const inFlightRenders = new Map<string, RenderedVideoJob>();
+
+function mergeInFlightJobs(savedJobs: RenderedVideoJob[]): RenderedVideoJob[] {
+  const savedIds = new Set(savedJobs.map((j) => j.id));
+  const prepended: RenderedVideoJob[] = [];
+  for (const live of inFlightRenders.values()) {
+    if (!savedIds.has(live.id)) {
+      prepended.push(live);
+    }
+  }
+  prepended.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  return [...prepended, ...savedJobs.map((j) => inFlightRenders.get(j.id) || j)];
+}
 
 let activeScanState: {
   running: boolean;
@@ -135,7 +150,7 @@ app.get("/api/bootstrap", async (_req, res) => {
       autopilot: toClientSafeAutopilotConfig(autopilot),
       inventory: decorateCarsWithLocalPhotoUrls(inventory),
       diagnostics,
-      jobs,
+      jobs: mergeInFlightJobs(jobs),
       ledger,
     });
   } catch (err: any) {
@@ -572,10 +587,9 @@ app.post("/api/tts/preview", async (req, res) => {
   }
 });
 
-// 7. Render 1080p HD Video Commercial + Cover Image
-const inFlightRenders = new Map<string, RenderedVideoJob>();
-
+// 7. Render 1080p HD Video Commercial + Cover Image (detaches cleanly if browser closes mid-render)
 app.post("/api/render", async (req, res) => {
+  let trackedJobId = "";
   try {
     const payload = req.body as RenderRequest;
     const inventory = await readInventory();
@@ -605,20 +619,35 @@ app.post("/api/render", async (req, res) => {
     };
 
     const job = await renderCarCommercialVideo(car, renderReq, (liveJob) => {
+      trackedJobId = liveJob.id;
       inFlightRenders.set(liveJob.id, { ...liveJob });
     });
     inFlightRenders.delete(job.id);
 
-    res.json({ ok: true, job });
+    if (!res.headersSent && !res.writableEnded) {
+      res.json({ ok: true, job });
+    }
   } catch (err: any) {
-    res.status(500).json({ ok: false, error: err?.message || String(err) });
+    if (trackedJobId) inFlightRenders.delete(trackedJobId);
+    if (!res.headersSent && !res.writableEnded) {
+      res.status(500).json({ ok: false, error: err?.message || String(err) });
+    }
   }
 });
 
 app.get("/api/jobs", async (_req, res) => {
   const jobs = await readJobs();
-  const merged = jobs.map((j) => inFlightRenders.get(j.id) || j);
-  res.json({ ok: true, jobs: merged });
+  res.json({ ok: true, jobs: mergeInFlightJobs(jobs) });
+});
+
+app.delete("/api/jobs/:jobId", async (req, res) => {
+  try {
+    inFlightRenders.delete(req.params.jobId);
+    const jobs = await deleteJob(req.params.jobId);
+    res.json({ ok: true, jobs: mergeInFlightJobs(jobs) });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err?.message || String(err) });
+  }
 });
 
 // 8. Upload-Post Manual Publish Endpoint
