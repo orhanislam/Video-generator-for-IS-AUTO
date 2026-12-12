@@ -632,16 +632,68 @@ const CAR_SOUND_PRESET_TUNING: Record<
  * - Adds gentle analog harmonic weight + subtle studio depth
  * - Normalizes & limits cleanly for punchy playback on phones and social feeds
  */
+async function spliceTwoAudioSlicesCrossfade(
+  rawBuffer: AudioBuffer,
+  winA: { startSec: number; endSec: number },
+  winB: { startSec: number; endSec: number },
+  crossfadeSec = 0.13,
+): Promise<AudioBuffer> {
+  const [bufA, bufB] = await Promise.all([
+    sliceAudioBuffer(rawBuffer, winA.startSec, winA.endSec, MASTER_SAMPLE_RATE),
+    sliceAudioBuffer(rawBuffer, winB.startSec, winB.endSec, MASTER_SAMPLE_RATE),
+  ]);
+  const chCount = Math.max(bufA.numberOfChannels, bufB.numberOfChannels, 1);
+  const xfadeSamples = Math.min(
+    Math.floor(bufA.length * 0.35),
+    Math.floor(bufB.length * 0.35),
+    Math.round(crossfadeSec * MASTER_SAMPLE_RATE),
+  );
+  const totalLen = Math.max(256, bufA.length + bufB.length - xfadeSamples);
+  const out = new OfflineAudioContext(chCount, totalLen, MASTER_SAMPLE_RATE).createBuffer(
+    chCount,
+    totalLen,
+    MASTER_SAMPLE_RATE,
+  );
+
+  for (let ch = 0; ch < chCount; ch++) {
+    const aData = bufA.getChannelData(Math.min(ch, bufA.numberOfChannels - 1));
+    const bData = bufB.getChannelData(Math.min(ch, bufB.numberOfChannels - 1));
+    const dst = out.getChannelData(ch);
+
+    const preLen = bufA.length - xfadeSamples;
+    dst.set(aData.subarray(0, preLen), 0);
+
+    // Equal-power cosine crossfade from Cold-Start idle into Throttle-Rev onset (zero click!)
+    for (let i = 0; i < xfadeSamples; i++) {
+      const phase = (i / Math.max(1, xfadeSamples)) * (Math.PI * 0.5);
+      const gA = Math.cos(phase);
+      const gB = Math.sin(phase);
+      dst[preLen + i] = aData[preLen + i] * gA + bData[i] * gB;
+    }
+
+    dst.set(bData.subarray(xfadeSamples), preLen + xfadeSamples);
+  }
+  return out;
+}
+
 export async function processCarEngineSoundBuffer(
   rawBuffer: AudioBuffer,
   config: CarSoundConfig,
 ): Promise<AudioBuffer> {
-  const sliced = await sliceAudioBuffer(
-    rawBuffer,
-    config.trimStartSec,
-    config.trimEndSec > config.trimStartSec + 0.2 ? config.trimEndSec : rawBuffer.duration,
-    MASTER_SAMPLE_RATE,
-  );
+  const spStart = config.spliceStartupWindow;
+  const spRev = config.spliceRevWindow;
+  const sliced =
+    spStart &&
+    spRev &&
+    spStart.endSec > spStart.startSec + 0.2 &&
+    spRev.endSec > spRev.startSec + 0.2
+      ? await spliceTwoAudioSlicesCrossfade(rawBuffer, spStart, spRev, 0.13)
+      : await sliceAudioBuffer(
+          rawBuffer,
+          config.trimStartSec,
+          config.trimEndSec > config.trimStartSec + 0.2 ? config.trimEndSec : rawBuffer.duration,
+          MASTER_SAMPLE_RATE,
+        );
 
   // Step 1: De-wind & broadband noise floor cleaner before compression/saturation
   if (config.noiseCleanup > 0.04) {
@@ -860,9 +912,25 @@ export async function mixMasterTimelineAudio(params: {
         node.playbackRate.value = seg.speed;
       }
       const gain = master.createGain();
-      // Keep natural B-roll ambience clean when human_only, gently ducked when AI narrator speaks
-      gain.gain.value =
-        voiceConfig.mode === "human_only" || !ttsAudioBuffer ? 0.42 : 0.16;
+      const baseBrollGain =
+        voiceConfig.mode === "human_only" || !ttsAudioBuffer ? 0.38 : 0.14;
+      gain.gain.setValueAtTime(baseBrollGain, seg.outStart);
+
+      // Duck noisy raw B-roll mic wind while the studio-cleaned Car Engine Startup & Gas Rev plays!
+      if (
+        timeline.carSoundSchedule &&
+        carSoundConfig.enabled &&
+        timeline.carSoundSchedule.outStart < seg.outEnd &&
+        timeline.carSoundSchedule.outEnd > seg.outStart
+      ) {
+        const dStart = Math.max(seg.outStart, timeline.carSoundSchedule.outStart);
+        const dEnd = Math.min(seg.outEnd, timeline.carSoundSchedule.outEnd);
+        gain.gain.setTargetAtTime(0.03, dStart, 0.03);
+        if (dEnd < seg.outEnd - 0.05) {
+          gain.gain.setTargetAtTime(baseBrollGain, dEnd, 0.12);
+        }
+      }
+
       node.connect(gain);
       gain.connect(master.destination);
       node.start(seg.outStart, 0, Math.max(0.1, seg.outEnd - seg.outStart));
@@ -870,13 +938,15 @@ export async function mixMasterTimelineAudio(params: {
     }
   }
 
-  // 2. Embed Studio-Processed Car Engine / Exhaust Sound!
+  // 2. Embed Studio-Processed Car Engine / Exhaust Sound (Startup + Throttle Rev FIRST)!
   if (timeline.carSoundSchedule && carSoundRawBuffer && carSoundConfig.enabled) {
-    params.onProgress?.("Обработвам и вграждам чистия звук на двигателя с ефекти...");
+    params.onProgress?.("Обработвам и вграждам чистия старт и подаване на газ на двигателя...");
     const cleanEngine = await processCarEngineSoundBuffer(carSoundRawBuffer, {
       ...carSoundConfig,
       trimStartSec: timeline.carSoundSchedule.srcTrimStart,
       trimEndSec: timeline.carSoundSchedule.srcTrimEnd,
+      spliceStartupWindow: timeline.carSoundSchedule.spliceStartupWindow,
+      spliceRevWindow: timeline.carSoundSchedule.spliceRevWindow,
     });
 
     const engNode = master.createBufferSource();

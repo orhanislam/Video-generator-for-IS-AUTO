@@ -282,9 +282,14 @@ export class WebGlColorGrader {
     }
   }
 
+  private videoStageCanvas: HTMLCanvasElement | null = null;
+  private videoStageCtx: CanvasRenderingContext2D | null = null;
+
   /**
    * Grades any HTMLVideoElement / HTMLCanvasElement / HTMLImageElement on GPU
    * and returns the WebGL canvas ready for instant `ctx.drawImage(gradedCanvas, ...)`.
+   * On iOS Safari (10-bit Dolby Vision / HLG HEVC & portrait-rotated MOV), HTMLVideoElement
+   * is always tone-mapped onto an 8-bit sRGB 2D canvas first so `gl.texImage2D` never uploads black!
    */
   public grade(
     source: TexImageSource,
@@ -295,13 +300,47 @@ export class WebGlColorGrader {
   ): HTMLCanvasElement | null {
     if (!this.ready || !this.gl || !this.program || !this.texture) return null;
     const gl = this.gl;
+    if (gl.isContextLost()) return null;
+
+    let uploadSource: TexImageSource = source;
+    if (typeof HTMLVideoElement !== "undefined" && source instanceof HTMLVideoElement) {
+      const sw = Math.max(16, Math.round(srcWidth));
+      const sh = Math.max(16, Math.round(srcHeight));
+      if (!this.videoStageCanvas || !this.videoStageCtx) {
+        this.videoStageCanvas = document.createElement("canvas");
+        this.videoStageCtx = this.videoStageCanvas.getContext("2d");
+      }
+      if (!this.videoStageCanvas || !this.videoStageCtx) return null;
+      if (this.videoStageCanvas.width !== sw || this.videoStageCanvas.height !== sh) {
+        this.videoStageCanvas.width = sw;
+        this.videoStageCanvas.height = sh;
+      }
+      try {
+        this.videoStageCtx.drawImage(source, 0, 0, sw, sh);
+        uploadSource = this.videoStageCanvas;
+      } catch {
+        return null;
+      }
+    }
 
     gl.viewport(0, 0, this.canvas.width, this.canvas.height);
     gl.useProgram(this.program);
 
+    // Clear any stale GL error flag before uploading texture
+    while (gl.getError() !== gl.NO_ERROR) {
+      // drain
+    }
+
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.texture);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+    try {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, uploadSource);
+    } catch {
+      return null;
+    }
+    if (gl.getError() !== gl.NO_ERROR) {
+      return null;
+    }
 
     gl.uniform1i(this.uniforms.u_tex, 0);
     gl.uniform2f(
@@ -337,6 +376,7 @@ export class WebGlColorGrader {
     gl.uniform1f(this.uniforms.u_splitX, splitX);
 
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gl.flush();
     return this.canvas;
   }
 

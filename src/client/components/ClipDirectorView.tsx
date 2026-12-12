@@ -27,13 +27,13 @@ import {
   Wand2,
 } from "lucide-react";
 import {
+  analyzeEngineStartupAndRevs,
   buildAllClipsTimeline,
   buildListingAutoScript,
   COLOR_GRADE_PRESETS,
   DEFAULT_CAR_SOUND_CONFIG,
   DEFAULT_COLOR_GRADE_CONFIG,
   DEFAULT_VOICE_MIX_CONFIG,
-  findPeakEngineWindow,
   matchCarListingsFromHints,
   resolveEffectiveColorGrade,
   sortClipsExteriorThenInterior,
@@ -123,8 +123,7 @@ const QUICK_SHOT_TAG_OPTIONS: Array<{ tag: PhotoShotTag; label: string }> = [
 function drawWaveformCanvas(
   canvas: HTMLCanvasElement,
   buffer: AudioBuffer,
-  trimStart: number,
-  trimEnd: number,
+  config: CarSoundConfig,
 ) {
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
@@ -137,15 +136,32 @@ function drawWaveformCanvas(
 
   const data = buffer.getChannelData(0);
   const dur = Math.max(0.01, buffer.duration);
-  const startRatio = Math.max(0, Math.min(1, trimStart / dur));
-  const endRatio = Math.max(startRatio, Math.min(1, trimEnd / dur));
+  const spStart = config.spliceStartupWindow;
+  const spRev = config.spliceRevWindow;
+  const hasSplice =
+    Boolean(spStart && spRev && spStart.endSec > spStart.startSec && spRev.endSec > spRev.startSec);
 
-  const selX0 = startRatio * w;
-  const selX1 = endRatio * w;
-  ctx.fillStyle = "rgba(230, 46, 61, 0.16)";
-  ctx.fillRect(selX0, 0, Math.max(2, selX1 - selX0), h);
+  const startRatio = Math.max(0, Math.min(1, config.trimStartSec / dur));
+  const endRatio = Math.max(startRatio, Math.min(1, config.trimEndSec / dur));
 
-  const bars = 120;
+  if (hasSplice && spStart && spRev) {
+    const s0 = Math.max(0, Math.min(1, spStart.startSec / dur)) * w;
+    const s1 = Math.max(0, Math.min(1, spStart.endSec / dur)) * w;
+    ctx.fillStyle = "rgba(56, 189, 248, 0.16)";
+    ctx.fillRect(s0, 0, Math.max(2, s1 - s0), h);
+
+    const r0 = Math.max(0, Math.min(1, spRev.startSec / dur)) * w;
+    const r1 = Math.max(0, Math.min(1, spRev.endSec / dur)) * w;
+    ctx.fillStyle = "rgba(230, 46, 61, 0.18)";
+    ctx.fillRect(r0, 0, Math.max(2, r1 - r0), h);
+  } else {
+    const selX0 = startRatio * w;
+    const selX1 = endRatio * w;
+    ctx.fillStyle = "rgba(230, 46, 61, 0.16)";
+    ctx.fillRect(selX0, 0, Math.max(2, selX1 - selX0), h);
+  }
+
+  const bars = 128;
   const blockSize = Math.max(1, Math.floor(data.length / bars));
   const barW = w / bars;
 
@@ -156,17 +172,65 @@ function drawWaveformCanvas(
       const v = Math.abs(data[base + j] || 0);
       if (v > peak) peak = v;
     }
-    const bh = Math.max(4, Math.min(h - 10, peak * (h - 8)));
+    const bh = Math.max(4, Math.min(h - 24, peak * (h - 20)));
     const x = i * barW;
-    const mid = i / bars;
-    const inRange = mid >= startRatio && mid <= endRatio;
-    ctx.fillStyle = inRange ? "#e62e3d" : "#3a4559";
-    ctx.fillRect(x + 1, (h - bh) / 2, Math.max(1.5, barW - 2), bh);
+    const tSec = ((i + 0.5) / bars) * dur;
+    let barColor = "#3a4559";
+    if (hasSplice && spStart && spRev) {
+      if (tSec >= spStart.startSec && tSec <= spStart.endSec) barColor = "#38bdf8";
+      else if (tSec >= spRev.startSec && tSec <= spRev.endSec) barColor = "#e62e3d";
+    } else if (tSec >= config.trimStartSec && tSec <= config.trimEndSec) {
+      barColor = "#e62e3d";
+    }
+    ctx.fillStyle = barColor;
+    ctx.fillRect(x + 1, 14 + (h - 18 - bh) / 2, Math.max(1.5, barW - 2), bh);
   }
 
-  ctx.fillStyle = "#f8c448";
-  ctx.fillRect(selX0, 0, 2, h);
-  ctx.fillRect(Math.max(0, selX1 - 2), 0, 2, h);
+  if (!hasSplice) {
+    const selX0 = startRatio * w;
+    const selX1 = endRatio * w;
+    ctx.fillStyle = "#f8c448";
+    ctx.fillRect(selX0, 0, 2, h);
+    ctx.fillRect(Math.max(0, selX1 - 2), 0, 2, h);
+  }
+
+  // Draw detected Startup ("СТАРТ") and Throttle Gas ("ГАЗ") pins right onto the waveform!
+  const drawMarkerPin = (sec: number, label: string, color: string, yTop: number) => {
+    const mx = Math.max(2, Math.min(w - 2, (sec / dur) * w));
+    ctx.fillStyle = color;
+    ctx.fillRect(mx - 1, 0, 2, h);
+    ctx.font = "700 11px Manrope, sans-serif";
+    const tw = ctx.measureText(label).width + 10;
+    const bx = Math.max(2, Math.min(w - tw - 2, mx + 3));
+    ctx.fillStyle = "rgba(11, 14, 20, 0.9)";
+    ctx.fillRect(bx, yTop, tw, 16);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(bx, yTop, tw, 16);
+    ctx.fillStyle = color;
+    ctx.textBaseline = "middle";
+    ctx.fillText(label, bx + 5, yTop + 8.5);
+  };
+
+  if (config.detectedStartupSec != null) {
+    drawMarkerPin(
+      config.detectedStartupSec,
+      `СТАРТ ${config.detectedStartupSec.toFixed(1)}s`,
+      "#38bdf8",
+      3,
+    );
+  }
+  if (config.detectedFirstGasSec != null) {
+    drawMarkerPin(
+      config.detectedFirstGasSec,
+      `ГАЗ ${config.detectedFirstGasSec.toFixed(1)}s`,
+      "#fde047",
+      config.detectedStartupSec != null &&
+        Math.abs(config.detectedFirstGasSec - config.detectedStartupSec) < dur * 0.16
+        ? 21
+        : 3,
+    );
+  }
 }
 
 export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
@@ -274,16 +338,23 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     );
   }, [activePreviewClip, colorGrade, splitRatio]);
 
-  // Redraw car engine waveform whenever buffer or trim range changes
+  // Redraw car engine waveform + Startup & Gas markers whenever buffer or config changes
   useEffect(() => {
     if (!waveformCanvasRef.current || !carSoundRawBuffer) return;
     drawWaveformCanvas(
       waveformCanvasRef.current,
       carSoundRawBuffer,
-      carSoundConfig.trimStartSec,
-      carSoundConfig.trimEndSec,
+      carSoundConfig,
     );
-  }, [carSoundRawBuffer, carSoundConfig.trimStartSec, carSoundConfig.trimEndSec]);
+  }, [
+    carSoundRawBuffer,
+    carSoundConfig.trimStartSec,
+    carSoundConfig.trimEndSec,
+    carSoundConfig.detectedStartupSec,
+    carSoundConfig.detectedFirstGasSec,
+    carSoundConfig.spliceStartupWindow,
+    carSoundConfig.spliceRevWindow,
+  ]);
 
   // Estimate TTS duration for visual timeline preview
   const estTtsDur = useMemo(() => {
@@ -603,6 +674,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   const removeClip = (clipIndex: number) => {
     const target = clips.find((c) => c.clipIndex === clipIndex);
     if (target) {
+      target.videoEl.remove();
       URL.revokeObjectURL(target.objectUrl);
     }
     const next = clips
@@ -634,10 +706,10 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         }
         return false;
       }
-      const bestWin = findPeakEngineWindow(
+      const analysis = analyzeEngineStartupAndRevs(
         decoded.monoSamples,
         decoded.sampleRate,
-        Math.min(4.2, decoded.durationSec),
+        5.2,
       );
       setCarSoundRawBuffer(decoded.buffer);
       setCarSoundConfig((prev) => ({
@@ -647,12 +719,21 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         sourceClipIndex: null,
         filename: file.name,
         durationSec: Math.round(decoded.durationSec * 100) / 100,
-        trimStartSec: bestWin.startSec,
-        trimEndSec: bestWin.endSec,
+        trimStartSec: analysis.recommendedTrimStartSec,
+        trimEndSec: analysis.recommendedTrimEndSec,
+        placement: "intro_hook",
+        detectedStartupSec: analysis.startupSec,
+        detectedIgnitionPeakSec: analysis.ignitionPeakSec,
+        detectedFirstGasSec: analysis.firstGasSec,
+        detectedPeakGasSec: analysis.peakGasSec,
+        detectedRevs: analysis.revMoments,
+        analysisSummaryBg: analysis.summaryBg,
+        spliceStartupWindow: analysis.spliceStartupWindow,
+        spliceRevWindow: analysis.spliceRevWindow,
       }));
       setRenderError("");
       setCarSoundNotice(
-        `✅ Звукът на двигателя „${file.name}“ (${decoded.durationSec.toFixed(1)} сек.) е качен, изчистен с ефект и вграден във видеото!`,
+        `✅ Звукът на двигателя „${file.name}“ е анализиран: ${analysis.summaryBg}!`,
       );
       return true;
     } finally {
@@ -668,10 +749,10 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     }
     stopAudioAudition();
     const mono = clip.audioBuffer.getChannelData(0);
-    const bestWin = findPeakEngineWindow(
+    const analysis = analyzeEngineStartupAndRevs(
       mono,
       clip.audioBuffer.sampleRate,
-      Math.min(4.2, clip.duration),
+      5.2,
     );
     setCarSoundRawBuffer(clip.audioBuffer);
     setCarSoundConfig((prev) => ({
@@ -681,10 +762,21 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
       sourceClipIndex: clip.clipIndex,
       filename: `Клип ${clip.clipIndex + 1} (${clip.filename})`,
       durationSec: Math.round(clip.audioBuffer!.duration * 100) / 100,
-      trimStartSec: bestWin.startSec,
-      trimEndSec: bestWin.endSec,
-      placement: "synced_clip",
+      trimStartSec: analysis.recommendedTrimStartSec,
+      trimEndSec: analysis.recommendedTrimEndSec,
+      placement: "intro_hook",
+      detectedStartupSec: analysis.startupSec,
+      detectedIgnitionPeakSec: analysis.ignitionPeakSec,
+      detectedFirstGasSec: analysis.firstGasSec,
+      detectedPeakGasSec: analysis.peakGasSec,
+      detectedRevs: analysis.revMoments,
+      analysisSummaryBg: analysis.summaryBg,
+      spliceStartupWindow: analysis.spliceStartupWindow,
+      spliceRevWindow: analysis.spliceRevWindow,
     }));
+    setCarSoundNotice(
+      `✅ Звукът от Клип ${clip.clipIndex + 1} е анализиран: ${analysis.summaryBg}!`,
+    );
     updateClip(clip.clipIndex, { audioRole: "car_sound" });
   };
 
@@ -1883,10 +1975,27 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                     </div>
                   </div>
 
+                  {carSoundConfig.analysisSummaryBg && (
+                    <div
+                      className="alert-banner info"
+                      style={{
+                        fontSize: 12.5,
+                        padding: "8px 12px",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <span>{carSoundConfig.analysisSummaryBg}</span>
+                    </div>
+                  )}
+
                   <canvas
                     ref={waveformCanvasRef}
                     width={720}
-                    height={92}
+                    height={104}
                     className="car-sound-waveform"
                   />
 
@@ -1907,6 +2016,8 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                             ...prev,
                             trimStartSec: s,
                             trimEndSec: Math.max(s + 0.4, prev.trimEndSec),
+                            spliceStartupWindow: null,
+                            spliceRevWindow: null,
                           }));
                         }}
                       />
@@ -1926,6 +2037,8 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                           setCarSoundConfig((prev) => ({
                             ...prev,
                             trimEndSec: Math.max(prev.trimStartSec + 0.4, en),
+                            spliceStartupWindow: null,
+                            spliceRevWindow: null,
                           }));
                         }}
                       />
@@ -2034,8 +2147,10 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                           }))
                         }
                       >
+                        <option value="intro_hook">
+                          1️⃣ ПЪРВО Двигател (Старт + Газ), ПОСЛЕ AI Диктор
+                        </option>
                         <option value="auto_smart">Умно в пауза (не пречи на говора)</option>
-                        <option value="intro_hook">Начален хит (0.15s — Cold Start Hook)</option>
                         <option value="synced_clip">Синхронизирано върху избрания клип</option>
                         <option value="custom_time">Точна секунда по избор</option>
                       </select>
@@ -2167,7 +2282,13 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
 
                   {timeline.carSoundSchedule && carSoundRawBuffer && (
                     <>
-                      <div className="track-label">🏎️ ЗВУК НА КОЛАТА (Изчистен FX)</div>
+                      <div className="track-label">
+                        🏎️ ЗВУК НА ДВИГАТЕЛЯ (
+                        {timeline.carSoundSchedule.outStart < 0.5
+                          ? `1️⃣ ПЪРВИ: ${timeline.carSoundSchedule.outStart.toFixed(1)}s–${timeline.carSoundSchedule.outEnd.toFixed(1)}s`
+                          : `${timeline.carSoundSchedule.outStart.toFixed(1)}s–${timeline.carSoundSchedule.outEnd.toFixed(1)}s`}
+                        )
+                      </div>
                       <div className="track-bar relative">
                         <div
                           className="track-abs-block engine"
@@ -2176,6 +2297,36 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                             width: `${Math.max(
                               4,
                               ((timeline.carSoundSchedule.outEnd - timeline.carSoundSchedule.outStart) /
+                                Math.max(0.1, timeline.totalDurationSec)) *
+                                100,
+                            )}%`,
+                          }}
+                        />
+                      </div>
+                    </>
+                  )}
+
+                  {timeline.narratorStartSec !== null && estTtsDur > 0 && (
+                    <>
+                      <div className="track-label">
+                        🤖 AI ДИКТОР (
+                        {timeline.carSoundSchedule && timeline.carSoundSchedule.outStart < 0.5
+                          ? `2️⃣ ПОСЛЕ: старт ${timeline.narratorStartSec.toFixed(1)}s`
+                          : `старт ${timeline.narratorStartSec.toFixed(1)}s`}
+                        )
+                      </div>
+                      <div className="track-bar relative">
+                        <div
+                          className="track-abs-block speech"
+                          style={{
+                            background: "linear-gradient(90deg, #38bdf8, #2563eb)",
+                            left: `${(timeline.narratorStartSec / Math.max(0.1, timeline.totalDurationSec)) * 100}%`,
+                            width: `${Math.max(
+                              5,
+                              (Math.min(
+                                estTtsDur,
+                                Math.max(0.5, timeline.bodyDurationSec - timeline.narratorStartSec),
+                              ) /
                                 Math.max(0.1, timeline.totalDurationSec)) *
                                 100,
                             )}%`,
@@ -2260,6 +2411,15 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                     src={renderResult.url}
                     controls
                     playsInline
+                    preload="auto"
+                    poster={activePreviewClip?.thumbDataUrl}
+                    onLoadedData={(e) => {
+                      try {
+                        if (e.currentTarget.currentTime === 0) {
+                          e.currentTarget.currentTime = 0.04;
+                        }
+                      } catch {}
+                    }}
                     className="rendered-vertical-player"
                   />
 

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import {
+  analyzeEngineStartupAndRevs,
   buildAllClipsTimeline,
   buildListingAutoScript,
   classifyVideoFrameOpticalInterior,
@@ -384,10 +385,114 @@ function testVideoAndInteriorVisionRecognition() {
   console.log("   ✔ Video & Interior Vision, walkaround HUD switching, cabin shadow lift & script sync verified.");
 }
 
+function testEngineStartupGasAnalyzerAndEngineFirstTimeline() {
+  console.log("7. Testing Car Startup & Gas/Throttle DSP Analyzer + Engine-First -> AI-Voice-After sequencing...");
+  const sr = 16000;
+
+  // Case A: 0..0.9s silence -> 1.0s V8 Cold Start flare -> 1.6..2.7s V8 idle -> 2.8..4.3s Throttle Gas Rev -> 5.0..6.0s silence
+  const durA = 6.0;
+  const bufA = new Float32Array(sr * durA);
+  for (let i = 0; i < bufA.length; i++) {
+    const t = i / sr;
+    let s = 0.001 * Math.sin(2 * Math.PI * 55 * t); // quiet pre-start floor
+    if (t >= 0.95 && t <= 5.0) {
+      // Sustained V8 cylinder firing idle (85 Hz + 170 Hz)
+      s += 0.085 * Math.sin(2 * Math.PI * 85 * t) + 0.045 * Math.sin(2 * Math.PI * 170 * t);
+      // Cold-start ignition bark at t = 1.05s
+      const startFlare = Math.exp(-Math.pow((t - 1.08) / 0.18, 2));
+      s +=
+        startFlare *
+        (0.34 * Math.sin(2 * Math.PI * 360 * t) + 0.24 * Math.sin(2 * Math.PI * 720 * t));
+      // Driver presses gas ("подава газ") from ~2.85s peaking at 3.45s with upper harmonic roar
+      const revFlare = Math.exp(-Math.pow((t - 3.45) / 0.42, 2));
+      s +=
+        revFlare *
+        (0.52 * Math.sin(2 * Math.PI * 460 * t) +
+          0.38 * Math.sin(2 * Math.PI * 1150 * t) +
+          0.22 * Math.sin(2 * Math.PI * 1850 * t));
+    }
+    bufA[i] = s;
+  }
+
+  const resA = analyzeEngineStartupAndRevs(bufA, sr, 5.2);
+  assert.equal(resA.hasStartup, true, "Must detect car cold startup");
+  assert.ok(
+    resA.startupSec !== null && resA.startupSec >= 0.7 && resA.startupSec <= 1.15,
+    `Expected startupSec ~0.95s, got ${resA.startupSec}`,
+  );
+  assert.equal(resA.hasThrottleRev, true, "Must detect throttle gas rev");
+  assert.ok(
+    resA.firstGasSec !== null && resA.firstGasSec >= 2.4 && resA.firstGasSec <= 3.35,
+    `Expected firstGasSec ~2.85s, got ${resA.firstGasSec}`,
+  );
+  assert.ok(
+    resA.peakGasSec >= 3.15 && resA.peakGasSec <= 3.75,
+    `Expected peakGasSec ~3.45s, got ${resA.peakGasSec}`,
+  );
+  assert.equal(resA.spliceStartupWindow, null, "Contiguous startup+rev should not need splicing");
+  assert.ok(resA.recommendedTrimStartSec >= 0.7, "Leading dead silence stripped");
+
+  // Case B: Long 5.5s flat idle between startup (0.9s) and gas rev (8.4s) -> auto-splices Startup + Rev!
+  const durB = 11.0;
+  const bufB = new Float32Array(sr * durB);
+  for (let i = 0; i < bufB.length; i++) {
+    const t = i / sr;
+    let s = 0.001 * Math.sin(2 * Math.PI * 55 * t);
+    if (t >= 0.9 && t <= 10.2) {
+      s += 0.075 * Math.sin(2 * Math.PI * 82 * t) + 0.035 * Math.sin(2 * Math.PI * 164 * t);
+      const startFlare = Math.exp(-Math.pow((t - 1.05) / 0.18, 2));
+      s += startFlare * (0.35 * Math.sin(2 * Math.PI * 380 * t) + 0.22 * Math.sin(2 * Math.PI * 760 * t));
+      const revFlare = Math.exp(-Math.pow((t - 8.5) / 0.48, 2));
+      s += revFlare * (0.58 * Math.sin(2 * Math.PI * 520 * t) + 0.42 * Math.sin(2 * Math.PI * 1240 * t));
+    }
+    bufB[i] = s;
+  }
+  const resB = analyzeEngineStartupAndRevs(bufB, sr, 5.2);
+  assert.equal(resB.hasStartup, true);
+  assert.equal(resB.hasThrottleRev, true);
+  assert.ok(resB.spliceStartupWindow && resB.spliceRevWindow, "Long idle gap must trigger Startup+Rev splice");
+
+  // Timeline Sequencing Guarantee: Even with ONE short 5.0s clip + 4.5s RS6 engine sound + 10.0s AI Narrator:
+  // 1) Engine Sound plays FIRST at 0.0s..4.5s
+  // 2) AI Narrator starts AFTER engine sound (>= 4.7s)
+  // 3) Video body extends cleanly so 100% of Engine + 100% of AI Narrator plays over visible car video!
+  assert.equal(DEFAULT_CAR_SOUND_CONFIG.placement, "intro_hook");
+  const singleShortClip = [makeClip(0, { duration: 5.0, trimEndSec: 5.0 })];
+  const tlSeq = buildAllClipsTimeline({
+    clips: singleShortClip,
+    voiceConfig: DEFAULT_VOICE_MIX_CONFIG,
+    carSoundConfig: {
+      ...DEFAULT_CAR_SOUND_CONFIG,
+      enabled: true,
+      durationSec: 6.0,
+      trimStartSec: 0.9,
+      trimEndSec: 5.4, // 4.5s engine startup + rev!
+      detectedStartupSec: 0.9,
+      detectedFirstGasSec: 2.8,
+    },
+    ttsDurationSec: 10.0,
+    outroEnabled: true,
+  });
+
+  assert.ok(tlSeq.carSoundSchedule, "Engine sound must be scheduled");
+  assert.equal(tlSeq.carSoundSchedule!.outStart, 0, "Engine sound MUST play FIRST at 0.00s");
+  assert.equal(tlSeq.carSoundSchedule!.outEnd, 4.5, "Full 4.5s engine startup + gas rev must play");
+  assert.ok(
+    tlSeq.narratorStartSec !== null && tlSeq.narratorStartSec >= tlSeq.carSoundSchedule!.outEnd + 0.2,
+    `AI Narrator MUST start AFTER engine sound finishes (>=4.7s), got ${tlSeq.narratorStartSec}`,
+  );
+  assert.ok(
+    tlSeq.bodyDurationSec >= tlSeq.narratorStartSec! + 10.0,
+    `Video body (${tlSeq.bodyDurationSec}s) must cover full Engine Intro + 10s AI Narrator`,
+  );
+  console.log("   ✔ Startup & Throttle Gas analyzer + Engine-First -> AI-Voice-After timeline verified.");
+}
+
 testAllClipsIncludedGuarantee();
 testHumanSpeechVadAndWindRejection();
 testCarEnginePeakAndPlacement();
 testCarListingAutoMatcherAndScript();
 testProColorGradingAutoMatch();
 testVideoAndInteriorVisionRecognition();
+testEngineStartupGasAnalyzerAndEngineFirstTimeline();
 console.log("\n✅ ALL UNIFIED CLIP DIRECTOR STUDIO UNIT TESTS PASSED!");

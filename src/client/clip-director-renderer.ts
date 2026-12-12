@@ -34,7 +34,7 @@ import {
 } from "../shared/webcodecs-audio-mux-guard";
 import type { ClientCarListing } from "./api";
 import { MASTER_SAMPLE_RATE, mixMasterTimelineAudio } from "./audio-fx-engine";
-import type { LoadedDirectorClip } from "./clip-analyzer";
+import { ensureOffscreenVideoHost, type LoadedDirectorClip } from "./clip-analyzer";
 import { applyColorGradeCpuFallback, WebGlColorGrader } from "./color-grading-gpu";
 
 const W = 1080;
@@ -461,37 +461,68 @@ function drawBrandingOverlay(
   ctx.restore();
 }
 
-function drawEngineSoundBadge(ctx: CanvasRenderingContext2D, t: number, alpha: number): void {
+function resolveEngineBadgeState(
+  config: CarSoundConfig,
+  schedule: NonNullable<UnifiedRenderTimeline["carSoundSchedule"]>,
+  engLocalSec: number,
+): { text: string; isGasPhase: boolean } {
+  const hasStartup = config.detectedStartupSec != null;
+  const hasGas = config.detectedFirstGasSec != null;
+  if (hasStartup && hasGas && schedule.gasPhaseOffsetSec != null) {
+    if (engLocalSec < Math.max(0.55, schedule.gasPhaseOffsetSec)) {
+      return { text: "СТАРТ НА ДВИГАТЕЛЯ", isGasPhase: false };
+    }
+    return { text: "ПОДАВАНЕ НА ГАЗ • ДВИГАТЕЛ", isGasPhase: true };
+  }
+  if (hasGas) {
+    return { text: "ПОДАВАНЕ НА ГАЗ • ДВИГАТЕЛ", isGasPhase: true };
+  }
+  if (hasStartup) {
+    return { text: "СТАРТ НА ДВИГАТЕЛЯ", isGasPhase: false };
+  }
+  return { text: "ЗВУК НА ДВИГАТЕЛЯ", isGasPhase: true };
+}
+
+function drawEngineSoundBadge(
+  ctx: CanvasRenderingContext2D,
+  t: number,
+  alpha: number,
+  badgeText = "ЗВУК НА ДВИГАТЕЛЯ",
+  isGasPhase = true,
+): void {
   if (alpha <= 0.02) return;
   ctx.save();
   ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
-  const pillW = 460;
+  ctx.font = "800 24px Manrope, sans-serif";
+  const txtW = ctx.measureText(badgeText).width;
+  const pillW = Math.min(W - 96, Math.max(460, Math.round(txtW + 140)));
   const pillH = 66;
   const x = (W - pillW) / 2;
   const y = H - 520;
 
+  const accent = isGasPhase ? "#e62e3d" : "#38bdf8";
   drawRoundedRect(ctx, x, y, pillW, pillH, 33);
   ctx.fillStyle = "rgba(12,15,22,0.88)";
   ctx.fill();
-  ctx.strokeStyle = "rgba(230,46,61,0.85)";
+  ctx.strokeStyle = isGasPhase ? "rgba(230,46,61,0.88)" : "rgba(56,189,248,0.88)";
   ctx.lineWidth = 2.5;
   ctx.stroke();
 
   // Animated studio equalizer bars
   const barX0 = x + 28;
   const barMidY = y + pillH / 2;
-  ctx.fillStyle = "#e62e3d";
+  ctx.fillStyle = accent;
   for (let i = 0; i < 6; i++) {
-    const wave = 0.35 + 0.65 * Math.abs(Math.sin(t * 14 + i * 1.15));
+    const freq = isGasPhase ? 16 : 10;
+    const wave = 0.35 + 0.65 * Math.abs(Math.sin(t * freq + i * 1.15));
     const bh = 10 + wave * 24;
     drawRoundedRect(ctx, barX0 + i * 10, barMidY - bh / 2, 6, bh, 3);
     ctx.fill();
   }
 
-  ctx.font = "800 24px Manrope, sans-serif";
   ctx.fillStyle = "#ffffff";
   ctx.textBaseline = "middle";
-  ctx.fillText("ЗВУК НА ДВИГАТЕЛЯ", barX0 + 76, barMidY + 1);
+  ctx.fillText(badgeText, barX0 + 76, barMidY + 1);
   ctx.restore();
 }
 
@@ -636,65 +667,330 @@ function getFastAmbientBlurCanvas(): { canvas: HTMLCanvasElement; ctx: CanvasRen
   return { canvas: sharedBlurCanvas, ctx: sharedBlurCtx };
 }
 
-function seekFastForRender(video: HTMLVideoElement, t: number): Promise<void> {
+let sharedProbeCanvas: HTMLCanvasElement | null = null;
+let sharedProbeCtx: CanvasRenderingContext2D | null = null;
+
+/**
+ * Ultra-fast (<0.02ms) 12x12 pixel readback check verifying that a `<video>` or WebGL `<canvas>`
+ * actually painted visible car pixels (preventing iOS Safari purged CVPixelBuffer / 10-bit HDR WebGL blackouts).
+ */
+function probeSourceHasVisiblePixels(
+  source: CanvasImageSource,
+  expectedClipMeanLuma = 40,
+): boolean {
+  try {
+    if (!sharedProbeCanvas || !sharedProbeCtx) {
+      sharedProbeCanvas = document.createElement("canvas");
+      sharedProbeCanvas.width = 12;
+      sharedProbeCanvas.height = 12;
+      sharedProbeCtx = sharedProbeCanvas.getContext("2d", { willReadFrequently: true });
+    }
+    if (!sharedProbeCtx) return true;
+    sharedProbeCtx.clearRect(0, 0, 12, 12);
+    sharedProbeCtx.drawImage(source, 0, 0, 12, 12);
+    const data = sharedProbeCtx.getImageData(0, 0, 12, 12).data;
+    let maxAlpha = 0;
+    let maxRgb = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      const a = data[i + 3];
+      if (a > maxAlpha) maxAlpha = a;
+      const m = Math.max(data[i], data[i + 1], data[i + 2]);
+      if (m > maxRgb) maxRgb = m;
+    }
+    if (maxAlpha < 16) return false; // Unpopulated / transparent video surface
+    if (expectedClipMeanLuma > 7 && maxRgb < 4) return false; // Solid black (0,0,0) surface on a non-black clip
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function seekFastForRender(
+  video: HTMLVideoElement,
+  t: number,
+  isCutBoundary = false,
+): Promise<void> {
   return new Promise((resolve) => {
     const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 1;
     const clamped = Math.max(0, Math.min(t, Math.max(0, dur - 0.04)));
-    if (Math.abs(video.currentTime - clamped) < 0.024 && video.readyState >= 2) {
+    if (!isCutBoundary && Math.abs(video.currentTime - clamped) < 0.022 && video.readyState >= 2) {
       resolve();
       return;
     }
+
     let done = false;
-    const fin = () => {
+    const finalize = () => {
       if (done) return;
       done = true;
-      video.removeEventListener("seeked", fin);
+      video.removeEventListener("seeked", onSeeked);
+      video.removeEventListener("loadeddata", onDataReady);
+      video.removeEventListener("canplay", onDataReady);
       window.clearTimeout(tid);
-      resolve();
+      if (isCutBoundary && typeof requestAnimationFrame === "function") {
+        // Yield 1 compositing tick on cut boundaries so iOS CoreAnimation latches the new CVPixelBuffer
+        requestAnimationFrame(() => resolve());
+      } else {
+        resolve();
+      }
     };
-    const tid = window.setTimeout(fin, 220);
-    video.addEventListener("seeked", fin, { once: true });
+
+    const onDataReady = () => {
+      if (!video.seeking && video.readyState >= 2) {
+        finalize();
+      }
+    };
+
+    const onSeeked = () => {
+      if (video.readyState >= 2) {
+        finalize();
+      } else {
+        video.addEventListener("loadeddata", onDataReady, { once: true });
+        video.addEventListener("canplay", onDataReady, { once: true });
+        window.setTimeout(finalize, 420);
+      }
+    };
+
+    // Important: iPhone 4K HEVC GOP seeks need up to 400-1500ms when cold; NEVER abort at 220ms!
+    const timeoutMs = isCutBoundary ? 2400 : 950;
+    const tid = window.setTimeout(finalize, timeoutMs);
+    video.addEventListener("seeked", onSeeked, { once: true });
     try {
       video.currentTime = clamped;
-      // If demuxer quantized clamped to the already-current sample, seeking stays false and seeked won't fire
       if (!video.seeking && video.readyState >= 2) {
-        fin();
+        finalize();
       }
     } catch {
-      fin();
+      finalize();
     }
   });
 }
 
-function drawGradedVideoFrame(
-  ctx: CanvasRenderingContext2D,
-  video: HTMLVideoElement,
-  framing: "smart_crop" | "blur_bg",
-  cropX: number,
-  zoomFactor: number,
-  gradeUniforms: ReturnType<typeof resolveEffectiveColorGrade>,
-  gpuGrader: WebGlColorGrader | null,
-  stageCanvas: HTMLCanvasElement,
-  stageCtx: CanvasRenderingContext2D,
-): void {
-  const vw = video.videoWidth || W;
-  const vh = video.videoHeight || H;
+async function wakeSingleVideoDecoderOnIos(
+  clip: LoadedDirectorClip,
+  targetStartSec: number,
+): Promise<void> {
+  const host = ensureOffscreenVideoHost();
+  const v = clip.videoEl;
+  if (host && v.parentElement !== host) {
+    v.style.cssText = "width:2px;height:2px;object-fit:contain;";
+    host.appendChild(v);
+  }
+  v.muted = true;
+  v.defaultMuted = true;
+  v.playsInline = true;
+  v.setAttribute("playsinline", "true");
+  v.setAttribute("webkit-playsinline", "true");
 
-  // Grade HTMLVideoElement directly on WebGL at native clip resolution (capped to 1080x1920) — zero 2D canvas readback!
-  let visualSource: CanvasImageSource = video;
-  if (gradeUniforms.enabled && gpuGrader && gpuGrader.ready) {
-    const gScale = Math.min(1, 1080 / Math.max(1, Math.min(vw, vh)), 1920 / Math.max(1, Math.max(vw, vh)));
-    const gw = Math.max(160, Math.round(vw * gScale));
-    const gh = Math.max(160, Math.round(vh * gScale));
-    gpuGrader.resize(gw, gh);
-    const graded = gpuGrader.grade(video, gw, gh, gradeUniforms, -1);
-    if (graded) {
-      visualSource = graded;
+  if (v.error || !v.src) {
+    const freshUrl = URL.createObjectURL(clip.file);
+    clip.objectUrl = freshUrl;
+    v.src = freshUrl;
+  }
+
+  if (v.readyState < 2) {
+    await new Promise<void>((res) => {
+      const tid = window.setTimeout(res, 2800);
+      const done = () => {
+        window.clearTimeout(tid);
+        v.removeEventListener("loadeddata", done);
+        v.removeEventListener("canplay", done);
+        res();
+      };
+      v.addEventListener("loadeddata", done, { once: true });
+      v.addEventListener("canplay", done, { once: true });
+      try {
+        if (v.readyState === 0) v.load();
+      } catch {
+        done();
+      }
+    });
+  }
+
+  await seekFastForRender(v, targetStartSec, true);
+  if (probeSourceHasVisiblePixels(v, clip.meanLuma)) {
+    return;
+  }
+
+  // Hardware surface was purged by iOS Safari while paused -> micro-play wakes VideoToolbox CVPixelBuffer!
+  try {
+    const playPromise = v.play();
+    if (playPromise) await playPromise;
+    await new Promise<void>((res) => {
+      const anyV = v as HTMLVideoElement & {
+        requestVideoFrameCallback?: (cb: () => void) => number;
+      };
+      const tid = window.setTimeout(res, 220);
+      if (typeof anyV.requestVideoFrameCallback === "function") {
+        anyV.requestVideoFrameCallback(() => {
+          window.clearTimeout(tid);
+          res();
+        });
+      }
+    });
+    v.pause();
+  } catch {
+    // Autoplay blocked or not needed — reload fallback
+    try {
+      v.load();
+    } catch {}
+  }
+
+  await seekFastForRender(v, targetStartSec, true);
+}
+
+/**
+ * Re-hydrates every included clip's `<video>` decoder immediately before frame 0 renders
+ * (right after TTS network synthesis & OfflineAudioContext mixing finish).
+ */
+async function hydrateClipsForIosRender(
+  clips: LoadedDirectorClip[],
+  timeline: UnifiedRenderTimeline,
+): Promise<void> {
+  const seen = new Set<number>();
+  for (const seg of timeline.segments) {
+    if (seen.has(seg.clipIndex)) continue;
+    seen.add(seg.clipIndex);
+    const clip = clips.find((c) => c.clipIndex === seg.clipIndex);
+    if (!clip) continue;
+    await wakeSingleVideoDecoderOnIos(clip, seg.startSec);
+  }
+}
+
+interface ClipFrameSafetyState {
+  rawClipCanvas: HTMLCanvasElement;
+  rawClipCtx: CanvasRenderingContext2D;
+  lastGoodCanvasByClip: Map<number, HTMLCanvasElement>;
+  reprimeCountByClip: Map<number, number>;
+  gpuBlackoutDetected: boolean;
+}
+
+function createClipFrameSafetyState(clips: LoadedDirectorClip[]): ClipFrameSafetyState {
+  const rawClipCanvas = document.createElement("canvas");
+  rawClipCanvas.width = W;
+  rawClipCanvas.height = H;
+  const rawClipCtx = rawClipCanvas.getContext("2d")!;
+
+  const lastGoodCanvasByClip = new Map<number, HTMLCanvasElement>();
+  for (const c of clips) {
+    if (c.heroCanvas && c.heroCanvas.width > 0 && c.heroCanvas.height > 0) {
+      const seed = document.createElement("canvas");
+      seed.width = c.heroCanvas.width;
+      seed.height = c.heroCanvas.height;
+      seed.getContext("2d")?.drawImage(c.heroCanvas, 0, 0);
+      lastGoodCanvasByClip.set(c.clipIndex, seed);
     }
   }
 
-  const targetCtx =
-    gradeUniforms.enabled && visualSource === video ? stageCtx : ctx;
+  return {
+    rawClipCanvas,
+    rawClipCtx,
+    lastGoodCanvasByClip,
+    reprimeCountByClip: new Map(),
+    gpuBlackoutDetected: false,
+  };
+}
+
+async function captureAndDrawGradedVideoFrame(params: {
+  ctx: CanvasRenderingContext2D;
+  clip: LoadedDirectorClip;
+  srcT: number;
+  framing: "smart_crop" | "blur_bg";
+  cropX: number;
+  zoomFactor: number;
+  gradeUniforms: ReturnType<typeof resolveEffectiveColorGrade>;
+  gpuGrader: WebGlColorGrader | null;
+  stageCanvas: HTMLCanvasElement;
+  stageCtx: CanvasRenderingContext2D;
+  safetyState: ClipFrameSafetyState;
+  verifyGpuOutput: boolean;
+}): Promise<void> {
+  const {
+    ctx,
+    clip,
+    srcT,
+    framing,
+    cropX,
+    zoomFactor,
+    gradeUniforms,
+    gpuGrader,
+    stageCanvas,
+    stageCtx,
+    safetyState,
+    verifyGpuOutput,
+  } = params;
+
+  const video = clip.videoEl;
+  const vw = video.videoWidth || clip.width || W;
+  const vh = video.videoHeight || clip.height || H;
+  const gScale = Math.min(1, 1080 / Math.max(1, Math.min(vw, vh)), 1920 / Math.max(1, Math.max(vw, vh)));
+  const gw = Math.max(160, Math.round(vw * gScale));
+  const gh = Math.max(160, Math.round(vh * gScale));
+
+  const { rawClipCanvas, rawClipCtx } = safetyState;
+  if (rawClipCanvas.width !== gw || rawClipCanvas.height !== gh) {
+    rawClipCanvas.width = gw;
+    rawClipCanvas.height = gh;
+  }
+
+  // Step 1: Always blit HTMLVideoElement onto an 8-bit sRGB 2D canvas FIRST!
+  // CoreGraphics 2D drawImage natively tone-maps iPhone 10-bit Dolby Vision / HLG HEVC & applies portrait rotation.
+  rawClipCtx.clearRect(0, 0, gw, gh);
+  try {
+    rawClipCtx.drawImage(video, 0, 0, gw, gh);
+  } catch {
+    // Handled by visibility probe below
+  }
+
+  let hasPixels = probeSourceHasVisiblePixels(rawClipCanvas, clip.meanLuma);
+  if (!hasPixels) {
+    const attempts = safetyState.reprimeCountByClip.get(clip.clipIndex) || 0;
+    if (attempts < 2) {
+      safetyState.reprimeCountByClip.set(clip.clipIndex, attempts + 1);
+      await wakeSingleVideoDecoderOnIos(clip, srcT);
+      rawClipCtx.clearRect(0, 0, gw, gh);
+      try {
+        rawClipCtx.drawImage(video, 0, 0, gw, gh);
+      } catch {}
+      hasPixels = probeSourceHasVisiblePixels(rawClipCanvas, clip.meanLuma);
+    }
+  }
+
+  if (hasPixels) {
+    let cacheCanvas = safetyState.lastGoodCanvasByClip.get(clip.clipIndex);
+    if (!cacheCanvas) {
+      cacheCanvas = document.createElement("canvas");
+      safetyState.lastGoodCanvasByClip.set(clip.clipIndex, cacheCanvas);
+    }
+    if (cacheCanvas.width !== gw || cacheCanvas.height !== gh) {
+      cacheCanvas.width = gw;
+      cacheCanvas.height = gh;
+    }
+    cacheCanvas.getContext("2d")?.drawImage(rawClipCanvas, 0, 0, gw, gh);
+  } else {
+    // Shield against any dropped GOP frame: hold last valid decoded frame (or verified heroCanvas!) — NEVER black!
+    const fallback = safetyState.lastGoodCanvasByClip.get(clip.clipIndex) || clip.heroCanvas;
+    if (fallback && fallback.width > 0 && fallback.height > 0) {
+      rawClipCtx.drawImage(fallback, 0, 0, gw, gh);
+    }
+  }
+
+  // Step 2: Apply Cinema Color Grading on 8-bit sRGB rawClipCanvas (with automatic CPU fallback if WebGL blacks out)
+  let visualSource: HTMLCanvasElement = rawClipCanvas;
+  let usedGpu = false;
+  if (gradeUniforms.enabled && gpuGrader && gpuGrader.ready && !safetyState.gpuBlackoutDetected) {
+    gpuGrader.resize(gw, gh);
+    const graded = gpuGrader.grade(rawClipCanvas, gw, gh, gradeUniforms, -1);
+    if (graded) {
+      if (verifyGpuOutput && !probeSourceHasVisiblePixels(graded, clip.meanLuma)) {
+        safetyState.gpuBlackoutDetected = true;
+      } else {
+        visualSource = graded;
+        usedGpu = true;
+      }
+    }
+  }
+
+  const targetCtx = gradeUniforms.enabled && !usedGpu ? stageCtx : ctx;
 
   targetCtx.save();
   targetCtx.fillStyle = "#080a0f";
@@ -729,7 +1025,7 @@ function drawGradedVideoFrame(
   }
   targetCtx.restore();
 
-  if (gradeUniforms.enabled && visualSource === video) {
+  if (gradeUniforms.enabled && !usedGpu) {
     applyColorGradeCpuFallback(stageCanvas, ctx, W, H, gradeUniforms, -1);
   }
 }
@@ -885,6 +1181,8 @@ async function tryRenderWebCodecsMp4(
   const totalFrames = Math.max(FPS, Math.ceil(timeline.totalDurationSec * FPS));
   const phone = input.dealerPhone || IS_AUTO_DEALER.phone;
   const address = input.dealerAddress || IS_AUTO_DEALER.address;
+  const safetyState = createClipFrameSafetyState(clips);
+  let prevSegIdx = -1;
 
   for (let f = 0; f < totalFrames; f++) {
     if (encError) throw encError;
@@ -906,28 +1204,38 @@ async function tryRenderWebCodecsMp4(
         timeline.segments.find((s) => t >= s.outStart && t < s.outEnd) ||
         timeline.segments[timeline.segments.length - 1];
       const clip = clips.find((c) => c.clipIndex === seg.clipIndex) || clips[0];
+      const isCutBoundary = f === 0 || seg.idx !== prevSegIdx;
+      prevSegIdx = seg.idx;
+
       const segDur = Math.max(0.2, seg.outEnd - seg.outStart);
       const localT = Math.max(0, t - seg.outStart);
       const srcT = Math.min(seg.endSec, seg.startSec + localT * seg.speed);
-      await seekFastForRender(clip.videoEl, srcT);
+      await seekFastForRender(clip.videoEl, srcT, isCutBoundary);
 
-      // Gentle luxury micro-zoom (1.00 -> 1.032) on B-roll, locked 1.00 on speaking shots
+      // Gentle luxury micro-zoom (1.00 -> 1.032) on B-roll, closer punch-in (1.07 -> 1.11) on continuation cuts
       const progressInSeg = Math.min(1, localT / segDur);
-      const zoomFactor = seg.hasHumanSpeech ? 1.0 : 1.0 + progressInSeg * 0.032;
+      const zoomFactor = seg.hasHumanSpeech
+        ? 1.0
+        : seg.isContinuationCut
+          ? 1.07 + progressInSeg * 0.04
+          : 1.0 + progressInSeg * 0.032;
 
       const activeVision = resolveClipActiveVisionAtTime(clip, srcT);
       const gradeUniforms = resolveEffectiveColorGrade(input.colorGrade, clip, activeVision.zone);
-      drawGradedVideoFrame(
+      await captureAndDrawGradedVideoFrame({
         ctx,
-        clip.videoEl,
-        seg.framing,
-        seg.cropXRatio,
+        clip,
+        srcT,
+        framing: seg.framing,
+        cropX: seg.cropXRatio,
         zoomFactor,
         gradeUniforms,
         gpuGrader,
         stageCanvas,
         stageCtx,
-      );
+        safetyState,
+        verifyGpuOutput: f === 0 || isCutBoundary || f % 45 === 0,
+      });
 
       // Clean subtle cinematic dip transition at cut boundaries (never black flash)
       if (seg.idx > 0 && localT < 0.14) {
@@ -945,7 +1253,7 @@ async function tryRenderWebCodecsMp4(
         );
       }
 
-      // Live Engine Sound Visualizer Badge while processed car sound is playing!
+      // Live Engine Sound Visualizer Badge (switches dynamically from Startup -> Gas Rev!)
       if (
         timeline.carSoundSchedule &&
         input.carSoundConfig.showEngineBadge &&
@@ -955,8 +1263,9 @@ async function tryRenderWebCodecsMp4(
         const engDur = Math.max(0.2, timeline.carSoundSchedule.outEnd - timeline.carSoundSchedule.outStart);
         const engLocal = t - timeline.carSoundSchedule.outStart;
         const alpha =
-          engLocal < 0.2 ? engLocal / 0.2 : engLocal > engDur - 0.25 ? (engDur - engLocal) / 0.25 : 1;
-        drawEngineSoundBadge(ctx, t, alpha);
+          engLocal < 0.18 ? engLocal / 0.18 : engLocal > engDur - 0.25 ? (engDur - engLocal) / 0.25 : 1;
+        const badgeState = resolveEngineBadgeState(input.carSoundConfig, timeline.carSoundSchedule, engLocal);
+        drawEngineSoundBadge(ctx, t, alpha, badgeState.text, badgeState.isGasPhase);
       }
 
       if (input.subtitlesEnabled && cues.length > 0) {
@@ -979,14 +1288,14 @@ async function tryRenderWebCodecsMp4(
       const pct = 28 + Math.round((f / totalFrames) * 62);
       input.onProgress?.(
         pct,
-        `Рендирам кадър ${f + 1}/${totalFrames} (1080×1920 WebGL Color Grading)...`,
+        `Рендирам кадър ${f + 1}/${totalFrames} (1080×1920 Color Grading)...`,
       );
     }
   }
 
-  // Encode stereo 48kHz AAC mastered soundtrack (Human Voice + Car Sound FX + Ducked Narrator)
+  // Encode stereo 48kHz AAC mastered soundtrack (Engine Startup & Rev FIRST + Human Voice + AI Narrator AFTER)
   if (aEnc && masterAudio) {
-    input.onProgress?.(93, "Вграждам мастерираното аудио (глас + звук на колата) в MP4...");
+    input.onProgress?.(93, "Вграждам мастерираното аудио (двигател + глас) в MP4...");
     const ch0 = masterAudio.getChannelData(0);
     const ch1 = masterAudio.numberOfChannels > 1 ? masterAudio.getChannelData(1) : ch0;
     const totalSamples = masterAudio.length;
@@ -1086,6 +1395,9 @@ async function renderFallbackMediaRecorder(
   const { timeline, clips } = input;
   const phone = input.dealerPhone || IS_AUTO_DEALER.phone;
   const address = input.dealerAddress || IS_AUTO_DEALER.address;
+  const safetyState = createClipFrameSafetyState(clips);
+  let prevSegIdx = -1;
+  let frameCounter = 0;
   const startWall = performance.now();
 
   while (true) {
@@ -1108,22 +1420,28 @@ async function renderFallbackMediaRecorder(
         timeline.segments.find((s) => t >= s.outStart && t < s.outEnd) ||
         timeline.segments[timeline.segments.length - 1];
       const clip = clips.find((c) => c.clipIndex === seg.clipIndex) || clips[0];
+      const isCutBoundary = frameCounter === 0 || seg.idx !== prevSegIdx;
+      prevSegIdx = seg.idx;
+
       const localT = Math.max(0, t - seg.outStart);
       const srcT = Math.min(seg.endSec, seg.startSec + localT * seg.speed);
-      await seekFastForRender(clip.videoEl, srcT);
+      await seekFastForRender(clip.videoEl, srcT, isCutBoundary);
       const activeVision = resolveClipActiveVisionAtTime(clip, srcT);
       const gradeUniforms = resolveEffectiveColorGrade(input.colorGrade, clip, activeVision.zone);
-      drawGradedVideoFrame(
+      await captureAndDrawGradedVideoFrame({
         ctx,
-        clip.videoEl,
-        seg.framing,
-        seg.cropXRatio,
-        1.0,
+        clip,
+        srcT,
+        framing: seg.framing,
+        cropX: seg.cropXRatio,
+        zoomFactor: seg.isContinuationCut ? 1.08 : 1.0,
         gradeUniforms,
         gpuGrader,
         stageCanvas,
         stageCtx,
-      );
+        safetyState,
+        verifyGpuOutput: frameCounter === 0 || isCutBoundary,
+      });
       if (input.brandingEnabled) {
         drawBrandingOverlay(
           ctx,
@@ -1139,13 +1457,16 @@ async function renderFallbackMediaRecorder(
         t >= timeline.carSoundSchedule.outStart &&
         t <= timeline.carSoundSchedule.outEnd
       ) {
-        drawEngineSoundBadge(ctx, t, 1);
+        const engLocal = t - timeline.carSoundSchedule.outStart;
+        const badgeState = resolveEngineBadgeState(input.carSoundConfig, timeline.carSoundSchedule, engLocal);
+        drawEngineSoundBadge(ctx, t, 1, badgeState.text, badgeState.isGasPhase);
       }
       if (input.subtitlesEnabled && cues.length > 0) {
         drawSubtitleAtTime(ctx, cues, t);
       }
     }
 
+    frameCounter++;
     const pct = 30 + Math.min(66, Math.round((t / timeline.totalDurationSec) * 66));
     input.onProgress?.(
       pct,
@@ -1167,8 +1488,8 @@ async function renderFallbackMediaRecorder(
 /**
  * Full End-to-End Unified Studio Video Render:
  * 1. Optional Bulgarian Neural TTS synthesis (only if narrator enabled)
- * 2. Studio Audio Mastering: Human Voice Cleanup + Car Engine Sound FX + Auto-Ducked Master Mix
- * 3. GPU Cinema Color Grading across ALL clips -> 1080x1920 30fps H.264 + AAC MP4!
+ * 2. Studio Audio Mastering: Car Engine Startup & Rev FIRST + Human Voice + AI Narrator AFTER
+ * 3. Hydrated iOS VideoToolbox Decode + GPU Cinema Color Grading -> 1080x1920 30fps H.264 + AAC MP4!
  */
 export async function renderUnifiedClipVideo(
   input: ClipDirectorRenderInput,
@@ -1197,7 +1518,7 @@ export async function renderUnifiedClipVideo(
     );
   }
 
-  // Recompute exact timeline against the true synthesized TTS duration (always preserves 100% of clips & speech!)
+  // Recompute exact timeline against the true synthesized TTS duration (Engine First -> AI Narrator After!)
   const effectiveTimeline = buildAllClipsTimeline({
     clips: input.clips,
     voiceConfig: input.voiceConfig,
@@ -1210,8 +1531,8 @@ export async function renderUnifiedClipVideo(
     timeline: effectiveTimeline,
   };
 
-  // Step 2: Master multi-track audio (Human Speech 100% Clear + Car Engine FX + Sidechain-Ducked Narrator)
-  input.onProgress?.(16, "Мастерирам гласа, звука на колата и аудио микса...");
+  // Step 2: Master multi-track audio (Engine Startup/Gas FIRST + Human Speech + AI Narrator AFTER)
+  input.onProgress?.(16, "Мастерирам старта и газта на двигателя, гласа и аудио микса...");
   const clipAudioMap = new Map<number, AudioBuffer>();
   for (const c of input.clips) {
     if (c.audioBuffer) clipAudioMap.set(c.clipIndex, c.audioBuffer);
@@ -1238,10 +1559,14 @@ export async function renderUnifiedClipVideo(
         )
       : [];
 
+  // Step 2.5: Re-hydrate iOS Safari hardware video decoders right before frame 0 (prevents purged black frames!)
+  input.onProgress?.(25, "Подготвям видео кадрите за 1080×1920 рендер...");
+  await hydrateClipsForIosRender(effectiveInput.clips, effectiveTimeline);
+
   // Step 3: Initialize WebGL GPU Color Grader
   const gpuGrader = new WebGlColorGrader(W, H);
   input.onProgress?.(
-    26,
+    27,
     gpuGrader.ready
       ? "Стартирам 1080×1920 H.264 рендер с WebGL2 Cinema Color Grading..."
       : "Стартирам 1080×1920 H.264 рендер с Color Grading...",
@@ -1255,6 +1580,7 @@ export async function renderUnifiedClipVideo(
       console.warn("[clip-director] WebCodecs MP4 fallback triggered:", err);
     }
     if (!rendered) {
+      await hydrateClipsForIosRender(effectiveInput.clips, effectiveTimeline);
       rendered = await renderFallbackMediaRecorder(
         effectiveInput,
         masterAudio,

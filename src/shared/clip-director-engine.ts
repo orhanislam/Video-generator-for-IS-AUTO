@@ -328,6 +328,30 @@ export type CarSoundPresetId =
 
 export type CarSoundPlacement = "intro_hook" | "auto_smart" | "synced_clip" | "custom_time";
 
+export interface EngineRevMoment {
+  startSec: number;
+  peakSec: number;
+  endSec: number;
+  intensity: number; // 0..1 normalized rev power
+}
+
+export interface EngineAudioAnalysis {
+  activeStartSec: number;
+  activeEndSec: number;
+  hasStartup: boolean;
+  startupSec: number | null;
+  ignitionPeakSec: number | null;
+  hasThrottleRev: boolean;
+  firstGasSec: number | null;
+  peakGasSec: number;
+  revMoments: EngineRevMoment[];
+  recommendedTrimStartSec: number;
+  recommendedTrimEndSec: number;
+  spliceStartupWindow: { startSec: number; endSec: number } | null;
+  spliceRevWindow: { startSec: number; endSec: number } | null;
+  summaryBg: string;
+}
+
 export interface CarSoundConfig {
   enabled: boolean;
   sourceMode: "upload" | "from_clip";
@@ -345,6 +369,15 @@ export interface CarSoundConfig {
   customStartSec: number;
   showEngineBadge: boolean;
   duckCompetingAudio: boolean;
+  // Auto-detected Engine Startup ("кога стартира колата") & Throttle/Gas ("кога подава газ") metadata
+  detectedStartupSec?: number | null;
+  detectedIgnitionPeakSec?: number | null;
+  detectedFirstGasSec?: number | null;
+  detectedPeakGasSec?: number | null;
+  detectedRevs?: EngineRevMoment[];
+  analysisSummaryBg?: string;
+  spliceStartupWindow?: { startSec: number; endSec: number } | null;
+  spliceRevWindow?: { startSec: number; endSec: number } | null;
 }
 
 export const DEFAULT_CAR_SOUND_CONFIG: CarSoundConfig = {
@@ -359,9 +392,9 @@ export const DEFAULT_CAR_SOUND_CONFIG: CarSoundConfig = {
   clarityBoost: 0.58,
   volume: 1.0,
   trimStartSec: 0,
-  trimEndSec: 4,
-  placement: "auto_smart",
-  customStartSec: 0.2,
+  trimEndSec: 4.8,
+  placement: "intro_hook",
+  customStartSec: 0,
   showEngineBadge: true,
   duckCompetingAudio: true,
 };
@@ -383,6 +416,7 @@ export interface DirectorCutSegment {
   outStart: number;
   outEnd: number;
   transitionIn: "none" | "fade" | "dissolve";
+  isContinuationCut?: boolean;
 }
 
 export interface CarSoundSchedule {
@@ -392,6 +426,9 @@ export interface CarSoundSchedule {
   srcTrimStart: number;
   srcTrimEnd: number;
   replacesClipIndex: number | null;
+  spliceStartupWindow?: { startSec: number; endSec: number } | null;
+  spliceRevWindow?: { startSec: number; endSec: number } | null;
+  gasPhaseOffsetSec?: number | null;
 }
 
 export interface NarratorWindow {
@@ -730,6 +767,446 @@ export function detectSpeechIntervalsFromSamples(
 }
 
 /**
+ * Physics-based Automotive DSP Analyzer for Car Startup ("кога стартира колата")
+ * and Throttle / Gas Revs ("кога подава газ"):
+ * - Dual-band 25ms envelope analysis:
+ *   1) Low Cylinder Combustion & Idle Rumble (45–230 Hz)
+ *   2) Upper-Mid Starter Crank, Cold-Start Bark, Throttle Roar & Exhaust Crackles (240–3400 Hz)
+ * - Strips leading/trailing dead silence automatically
+ * - Detects exact starter/ignition flare (`startupSec`) and pedal-down throttle surges (`revMoments`)
+ * - Builds optimal intro window (or dual-window `[Cold Start] + [Throttle Rev]` splice when separated by long idle)
+ */
+export function analyzeEngineStartupAndRevs(
+  samples: Float32Array,
+  sampleRate: number,
+  maxIntroDurSec = 5.2,
+): EngineAudioAnalysis {
+  const sr = Math.max(1000, sampleRate);
+  const totalSec = samples.length / sr;
+  if (samples.length < 256 || totalSec <= 0.35) {
+    const end = round2(Math.max(0.2, totalSec));
+    return {
+      activeStartSec: 0,
+      activeEndSec: end,
+      hasStartup: false,
+      startupSec: null,
+      ignitionPeakSec: null,
+      hasThrottleRev: false,
+      firstGasSec: 0,
+      peakGasSec: round2(end * 0.5),
+      revMoments: [],
+      recommendedTrimStartSec: 0,
+      recommendedTrimEndSec: end,
+      spliceStartupWindow: null,
+      spliceRevWindow: null,
+      summaryBg: `Звук на двигателя (${end.toFixed(1)}s) — ПЪРВИ преди AI диктора`,
+    };
+  }
+
+  // 25ms hop (40 Hz envelope rate)
+  const hop = Math.max(128, Math.round(sr * 0.025));
+  const numFrames = Math.max(1, Math.floor(samples.length / hop));
+  const frameDur = hop / sr;
+
+  const dt = 1 / sr;
+  const rcHpLow = 1 / (2 * Math.PI * 45);
+  const aHpLow = rcHpLow / (rcHpLow + dt);
+  const rcLpLow = 1 / (2 * Math.PI * 230);
+  const aLpLow = dt / (rcLpLow + dt);
+
+  const rcHpRoar = 1 / (2 * Math.PI * 240);
+  const aHpRoar = rcHpRoar / (rcHpRoar + dt);
+  const rcLpRoar = 1 / (2 * Math.PI * 3400);
+  const aLpRoar = dt / (rcLpRoar + dt);
+
+  let hpLowY = 0;
+  let hpLowX = 0;
+  let lpLowY = 0;
+  let hpRoarY = 0;
+  let hpRoarX = 0;
+  let lpRoarY = 0;
+
+  const lowRaw = new Float32Array(numFrames);
+  const roarRaw = new Float32Array(numFrames);
+  const totRaw = new Float32Array(numFrames);
+
+  for (let f = 0; f < numFrames; f++) {
+    const base = f * hop;
+    let sumLow = 0;
+    let sumRoar = 0;
+    for (let i = 0; i < hop; i++) {
+      const x = samples[base + i];
+      hpLowY = aHpLow * (hpLowY + x - hpLowX);
+      hpLowX = x;
+      lpLowY = lpLowY + aLpLow * (hpLowY - lpLowY);
+      sumLow += lpLowY * lpLowY;
+
+      hpRoarY = aHpRoar * (hpRoarY + x - hpRoarX);
+      hpRoarX = x;
+      lpRoarY = lpRoarY + aLpRoar * (hpRoarY - lpRoarY);
+      sumRoar += lpRoarY * lpRoarY;
+    }
+    const lRms = Math.sqrt(sumLow / hop);
+    const rRms = Math.sqrt(sumRoar / hop);
+    lowRaw[f] = lRms;
+    roarRaw[f] = rRms;
+    totRaw[f] = Math.hypot(lRms, rRms * 1.22);
+  }
+
+  // 3-frame (75ms) smoothing to reject isolated handling clicks
+  const lowEnv = new Float32Array(numFrames);
+  const roarEnv = new Float32Array(numFrames);
+  const totEnv = new Float32Array(numFrames);
+  for (let f = 0; f < numFrames; f++) {
+    const f0 = Math.max(0, f - 1);
+    const f2 = Math.min(numFrames - 1, f + 1);
+    lowEnv[f] = (lowRaw[f0] + lowRaw[f] + lowRaw[f2]) / 3;
+    roarEnv[f] = (roarRaw[f0] + roarRaw[f] + roarRaw[f2]) / 3;
+    totEnv[f] = (totRaw[f0] + totRaw[f] + totRaw[f2]) / 3;
+  }
+
+  const sortedTot = Array.from(totEnv).sort((a, b) => a - b);
+  const noiseFloor = Math.max(1e-5, sortedTot[Math.floor(sortedTot.length * 0.1)] || 1e-5);
+  const peak98 = Math.max(
+    noiseFloor * 2,
+    sortedTot[Math.min(sortedTot.length - 1, Math.floor(sortedTot.length * 0.98))] || 0.05,
+  );
+  const activeThresh = Math.max(noiseFloor * 2.2, peak98 * 0.085);
+
+  // 1. Strip dead silence at start & end
+  let activeStartF = 0;
+  for (let f = 0; f < numFrames; f++) {
+    const next1 = totEnv[Math.min(numFrames - 1, f + 1)];
+    const next2 = totEnv[Math.min(numFrames - 1, f + 2)];
+    if (totEnv[f] >= activeThresh && (next1 >= activeThresh * 0.85 || next2 >= activeThresh * 0.85)) {
+      activeStartF = f;
+      break;
+    }
+  }
+  let activeEndF = numFrames - 1;
+  for (let f = numFrames - 1; f >= activeStartF; f--) {
+    const prev1 = totEnv[Math.max(0, f - 1)];
+    if (totEnv[f] >= activeThresh * 0.75 && prev1 >= activeThresh * 0.75) {
+      activeEndF = f;
+      break;
+    }
+  }
+
+  const activeStartSec = round2(Math.max(0, (activeStartF - 2) * frameDur));
+  const activeEndSec = round2(Math.min(totalSec, (activeEndF + 4) * frameDur));
+
+  // 2. Detect Car Startup ("кога стартира колата"):
+  // Pre-ignition silence/crank followed by steep cold-start ignition bark into sustained engine idle/roar
+  let hasStartup = false;
+  let startupSec: number | null = null;
+  let ignitionPeakSec: number | null = null;
+  let ignitionPeakFrame = -1;
+
+  const maxStartupSearchF = Math.min(numFrames - 8, Math.max(12, Math.floor(numFrames * 0.7)));
+  for (let f = 0; f <= maxStartupSearchF; f++) {
+    const preLook = Math.min(f, 8); // up to 200ms pre-window
+    let preMean = totEnv[0];
+    if (preLook >= 2) {
+      let s = 0;
+      for (let k = f - preLook; k < f; k++) s += totEnv[k];
+      preMean = s / preLook;
+    }
+    const quietBefore = preMean <= Math.max(noiseFloor * 2.6, peak98 * 0.16);
+    if (!quietBefore) continue;
+
+    // Look ahead up to 0.95s (38 frames) for starter crank -> cold-start ignition flare
+    const flareEnd = Math.min(numFrames - 1, f + 38);
+    let localPeak = 0;
+    let localPeakF = f;
+    for (let k = f; k <= flareEnd; k++) {
+      if (totEnv[k] > localPeak) {
+        localPeak = totEnv[k];
+        localPeakF = k;
+      }
+    }
+
+    const strongFlare =
+      localPeak >= Math.max(noiseFloor * 4.5, peak98 * 0.3) &&
+      localPeak >= Math.max(1e-5, preMean) * 2.5;
+    if (!strongFlare) continue;
+
+    // Confirm engine STAYS running after ignition (at least 0.45s = 18 frames of sustained combustion, not a door slam!)
+    const sustainStart = Math.min(numFrames - 1, localPeakF + 2);
+    const sustainEnd = Math.min(numFrames - 1, localPeakF + 20);
+    if (sustainEnd - sustainStart >= 6) {
+      let activeCnt = 0;
+      let lowCombustionSum = 0;
+      for (let k = sustainStart; k <= sustainEnd; k++) {
+        if (totEnv[k] >= activeThresh * 0.9) activeCnt++;
+        lowCombustionSum += lowEnv[k];
+      }
+      const sustainRatio = activeCnt / (sustainEnd - sustainStart + 1);
+      const avgLowAfter = lowCombustionSum / (sustainEnd - sustainStart + 1);
+      if (sustainRatio >= 0.72 && avgLowAfter >= noiseFloor * 1.4) {
+        // Walk back from localPeakF to capture any brief starter-motor crank right before ignition flare
+        let crankStartF = f;
+        for (let k = localPeakF; k >= Math.max(0, f - 6); k--) {
+          if (totEnv[k] <= Math.max(noiseFloor * 1.6, preMean * 1.35)) {
+            crankStartF = k;
+            break;
+          }
+        }
+        hasStartup = true;
+        startupSec = round2(Math.max(0, (crankStartF - 2) * frameDur));
+        ignitionPeakFrame = localPeakF;
+        ignitionPeakSec = round2(localPeakF * frameDur);
+        break;
+      }
+    }
+  }
+
+  // 3. Detect Throttle / Gas Revs ("кога подава газ"):
+  // Compare roar-weighted energy against local 35th-percentile idle baseline (±1.5s = ±60 frames)
+  const roarWeighted = new Float32Array(numFrames);
+  let maxRoarWeighted = 1e-5;
+  let globalPeakFrame = activeStartF;
+  for (let f = 0; f < numFrames; f++) {
+    const rw = roarEnv[f] * 1.28 + lowEnv[f] * 0.72;
+    roarWeighted[f] = rw;
+    if (rw > maxRoarWeighted) {
+      maxRoarWeighted = rw;
+      globalPeakFrame = f;
+    }
+  }
+
+  const isRevFrame = new Uint8Array(numFrames);
+  // If cold-start flare was detected, skip its first ~0.75s (30 frames) unless the flare keeps climbing into an immediate rev
+  const revScanStartF =
+    hasStartup && ignitionPeakFrame >= 0
+      ? Math.min(activeEndF, ignitionPeakFrame + 22)
+      : activeStartF;
+
+  for (let f = revScanStartF; f <= activeEndF; f++) {
+    const w0 = Math.max(activeStartF, f - 56);
+    const w1 = Math.min(activeEndF, f + 56);
+    const winVals: number[] = [];
+    for (let k = w0; k <= w1; k += 2) winVals.push(roarWeighted[k]);
+    winVals.sort((a, b) => a - b);
+    const localIdle = Math.max(
+      activeThresh,
+      winVals[Math.floor(winVals.length * 0.35)] || activeThresh,
+    );
+
+    const revThresh = Math.max(localIdle * 1.34, maxRoarWeighted * 0.34);
+    if (roarWeighted[f] >= revThresh) {
+      isRevFrame[f] = 1;
+    }
+  }
+
+  // Bridge tiny <150ms dips during multi-blip throttle stabs / gear shifts
+  let lastRevOn = -999;
+  for (let f = revScanStartF; f <= activeEndF; f++) {
+    if (isRevFrame[f]) {
+      if (f - lastRevOn > 1 && f - lastRevOn <= 6) {
+        for (let k = lastRevOn + 1; k < f; k++) isRevFrame[k] = 1;
+      }
+      lastRevOn = f;
+    }
+  }
+
+  const revMoments: EngineRevMoment[] = [];
+  let rStart = -1;
+  for (let f = revScanStartF; f <= activeEndF + 1; f++) {
+    const on = f <= activeEndF && isRevFrame[f] === 1;
+    if (on && rStart < 0) {
+      rStart = f;
+    } else if (!on && rStart >= 0) {
+      const span = f - rStart;
+      if (span >= 5) {
+        let pkVal = 0;
+        let pkF = rStart;
+        for (let k = rStart; k < f; k++) {
+          if (roarWeighted[k] > pkVal) {
+            pkVal = roarWeighted[k];
+            pkF = k;
+          }
+        }
+        // Walk backward up to 0.45s (18 frames) along positive slope to find exact pedal-down onset!
+        let onsetF = rStart;
+        for (let k = rStart; k > Math.max(activeStartF, rStart - 18); k--) {
+          if (roarWeighted[k - 1] <= roarWeighted[k] * 1.03 && roarWeighted[k - 1] > activeThresh) {
+            onsetF = k - 1;
+          } else {
+            break;
+          }
+        }
+        // Walk forward up to 0.55s (22 frames) to include exhaust overrun / crackle decay
+        let tailF = f - 1;
+        const tailFloor = Math.max(activeThresh * 1.15, pkVal * 0.24);
+        for (let k = f; k <= Math.min(activeEndF, f + 22); k++) {
+          if (roarWeighted[k] >= tailFloor) tailF = k;
+          else break;
+        }
+
+        const startSecVal = round2(onsetF * frameDur);
+        const endSecVal = round2((tailF + 1) * frameDur);
+        const prev = revMoments[revMoments.length - 1];
+        if (prev && startSecVal <= prev.endSec + 0.12) {
+          // Merge overlapping onset/tail blips cleanly
+          if (pkVal / maxRoarWeighted > prev.intensity) {
+            prev.peakSec = round2(pkF * frameDur);
+            prev.intensity = round2(clamp(pkVal / maxRoarWeighted, 0.1, 1));
+          }
+          prev.endSec = Math.max(prev.endSec, endSecVal);
+        } else {
+          revMoments.push({
+            startSec: startSecVal,
+            peakSec: round2(pkF * frameDur),
+            endSec: endSecVal,
+            intensity: round2(clamp(pkVal / maxRoarWeighted, 0.1, 1)),
+          });
+        }
+      }
+      rStart = -1;
+    }
+  }
+
+  // Fallback when the entire recording IS a single continuous rev burst (no quiet idle baseline)
+  if (revMoments.length === 0 && (!hasStartup || globalPeakFrame > ignitionPeakFrame + 18)) {
+    const pkF = globalPeakFrame;
+    let onsetF = activeStartF;
+    for (let k = pkF; k > activeStartF; k--) {
+      if (roarWeighted[k] <= maxRoarWeighted * 0.28) {
+        onsetF = k;
+        break;
+      }
+    }
+    let tailF = activeEndF;
+    for (let k = pkF; k <= activeEndF; k++) {
+      if (roarWeighted[k] >= maxRoarWeighted * 0.22) tailF = k;
+    }
+    if (tailF - onsetF >= 5) {
+      revMoments.push({
+        startSec: round2(onsetF * frameDur),
+        peakSec: round2(pkF * frameDur),
+        endSec: round2(Math.min(totalSec, (tailF + 2) * frameDur)),
+        intensity: 1,
+      });
+    }
+  }
+
+  const hasThrottleRev = revMoments.length > 0;
+  const bestRev =
+    revMoments.length > 0
+      ? revMoments.reduce((best, cur) => (cur.intensity > best.intensity ? cur : best), revMoments[0])
+      : null;
+
+  const firstGasSec = revMoments.length > 0 ? revMoments[0].startSec : null;
+  const peakGasSec = bestRev
+    ? bestRev.peakSec
+    : ignitionPeakSec ?? round2(globalPeakFrame * frameDur);
+
+  // 4. Compute Optimal Intro Window (or Seamless Cold-Start + Throttle-Rev Splice!)
+  let recStart = activeStartSec;
+  let recEnd = Math.min(activeEndSec, activeStartSec + maxIntroDurSec);
+  let spliceStartupWindow: { startSec: number; endSec: number } | null = null;
+  let spliceRevWindow: { startSec: number; endSec: number } | null = null;
+
+  if (hasStartup && startupSec !== null && bestRev) {
+    const naturalEnd = Math.min(totalSec, bestRev.endSec + 0.32);
+    if (naturalEnd - startupSec <= maxIntroDurSec + 0.65) {
+      // Both Startup AND Throttle Rev fit naturally in one contiguous take!
+      recStart = startupSec;
+      recEnd = naturalEnd;
+    } else {
+      // Long boring idle gap between Startup and Throttle Rev -> splice Startup (~1.75s) + Throttle Rev (~3.2s)!
+      const stEnd = round2(
+        Math.min(
+          totalSec,
+          Math.max(startupSec + 1.1, (ignitionPeakSec ?? startupSec + 0.7) + 0.95),
+        ),
+      );
+      const rvStart = round2(Math.max(stEnd, bestRev.startSec - 0.18));
+      const rvEnd = round2(
+        Math.min(totalSec, Math.min(bestRev.endSec + 0.35, rvStart + 3.45)),
+      );
+      if (rvEnd - rvStart >= 0.6) {
+        spliceStartupWindow = { startSec: startupSec, endSec: stEnd };
+        spliceRevWindow = { startSec: rvStart, endSec: rvEnd };
+        recStart = startupSec;
+        recEnd = rvEnd;
+      } else {
+        recStart = startupSec;
+        recEnd = Math.min(totalSec, startupSec + maxIntroDurSec);
+      }
+    }
+  } else if (bestRev) {
+    // Include adjacent throttle blips around bestRev that fit within maxIntroDurSec
+    let cStart = Math.max(0, bestRev.startSec - 0.18);
+    let cEnd = Math.min(totalSec, bestRev.endSec + 0.34);
+    if (cEnd - cStart > maxIntroDurSec) {
+      cStart = Math.max(0, bestRev.peakSec - maxIntroDurSec * 0.36);
+      cEnd = Math.min(totalSec, cStart + maxIntroDurSec);
+    } else {
+      for (const rm of revMoments) {
+        const candStart = Math.min(cStart, Math.max(0, rm.startSec - 0.16));
+        const candEnd = Math.max(cEnd, Math.min(totalSec, rm.endSec + 0.3));
+        if (candEnd - candStart <= maxIntroDurSec + 0.25) {
+          cStart = candStart;
+          cEnd = candEnd;
+        }
+      }
+    }
+    recStart = round2(cStart);
+    recEnd = round2(cEnd);
+  } else if (hasStartup && startupSec !== null) {
+    recStart = startupSec;
+    recEnd = round2(Math.min(totalSec, startupSec + Math.min(maxIntroDurSec, 4.4)));
+  } else {
+    // Fallback energy window within active non-silent range
+    const span = activeEndSec - activeStartSec;
+    if (span <= maxIntroDurSec + 0.25) {
+      recStart = activeStartSec;
+      recEnd = activeEndSec;
+    } else {
+      recStart = round2(Math.max(activeStartSec, peakGasSec - maxIntroDurSec * 0.35));
+      recEnd = round2(Math.min(activeEndSec, recStart + maxIntroDurSec));
+    }
+  }
+
+  if (recEnd - recStart < 0.45) {
+    recStart = Math.max(0, Math.min(recStart, totalSec - 0.45));
+    recEnd = round2(Math.min(totalSec, recStart + Math.min(maxIntroDurSec, totalSec)));
+  }
+
+  // 5. Build clear Bulgarian diagnostic summary for the UI banner & timeline
+  let summaryBg: string;
+  if (hasStartup && startupSec !== null && hasThrottleRev && firstGasSec !== null) {
+    const spliceNote = spliceStartupWindow ? " • изрязан празен ход" : "";
+    summaryBg = `🔑 Старт на колата: ${startupSec.toFixed(1)}s → 🔥 Подаване на газ: ${firstGasSec.toFixed(1)}s (пик ${peakGasSec.toFixed(1)}s${spliceNote}) — ПЪРВО Двигател, ПОСЛЕ AI Глас`;
+  } else if (hasThrottleRev && firstGasSec !== null) {
+    const multi = revMoments.length > 1 ? `, ${revMoments.length} подавания на газ` : "";
+    summaryBg = `🔥 Подаване на газ на ${firstGasSec.toFixed(1)}s (пик ${peakGasSec.toFixed(1)}s${multi}) — ПЪРВО Двигател, ПОСЛЕ AI Глас`;
+  } else if (hasStartup && startupSec !== null) {
+    summaryBg = `🔑 Старт на колата на ${startupSec.toFixed(1)}s (пик ${(ignitionPeakSec ?? startupSec).toFixed(1)}s) — ПЪРВО Двигател, ПОСЛЕ AI Глас`;
+  } else {
+    summaryBg = `🏎️ Пик на двигателя на ${peakGasSec.toFixed(1)}s — ПЪРВО Двигател, ПОСЛЕ AI Глас`;
+  }
+
+  return {
+    activeStartSec,
+    activeEndSec,
+    hasStartup,
+    startupSec,
+    ignitionPeakSec,
+    hasThrottleRev,
+    firstGasSec,
+    peakGasSec,
+    revMoments,
+    recommendedTrimStartSec: round2(recStart),
+    recommendedTrimEndSec: round2(recEnd),
+    spliceStartupWindow,
+    spliceRevWindow,
+    summaryBg,
+  };
+}
+
+/**
  * Finds the punchiest engine/rev burst window in an uploaded car sound file
  * so the user gets an instant ideal default trim window.
  */
@@ -738,35 +1215,19 @@ export function findPeakEngineWindow(
   sampleRate: number,
   desiredDurSec = 4.0,
 ): { startSec: number; endSec: number; peakSec: number } {
+  const analysis = analyzeEngineStartupAndRevs(samples, sampleRate, desiredDurSec);
   const totalSec = samples.length / Math.max(1, sampleRate);
-  if (totalSec <= desiredDurSec + 0.25) {
-    return { startSec: 0, endSec: round2(totalSec), peakSec: round2(totalSec / 2) };
+  if (
+    !analysis.spliceStartupWindow &&
+    analysis.recommendedTrimEndSec - analysis.recommendedTrimStartSec <= desiredDurSec + 0.7
+  ) {
+    return {
+      startSec: analysis.recommendedTrimStartSec,
+      endSec: analysis.recommendedTrimEndSec,
+      peakSec: analysis.peakGasSec,
+    };
   }
-
-  const step = Math.max(256, Math.round(sampleRate * 0.1));
-  const numSteps = Math.floor(samples.length / step);
-  const env = new Float32Array(numSteps);
-  let maxVal = 0;
-  let maxIdx = 0;
-
-  for (let i = 0; i < numSteps; i++) {
-    let sum = 0;
-    const base = i * step;
-    for (let j = 0; j < step; j++) {
-      const s = samples[base + j];
-      sum += s * s;
-    }
-    const rms = Math.sqrt(sum / step);
-    env[i] = rms;
-    if (rms > maxVal) {
-      maxVal = rms;
-      maxIdx = i;
-    }
-  }
-
-  const peakSec = (maxIdx * step) / sampleRate;
-  // Position peak ~35% into the window so cold-start buildup + rev decay are both captured
-  let startSec = Math.max(0, peakSec - desiredDurSec * 0.35);
+  let startSec = Math.max(0, analysis.peakGasSec - desiredDurSec * 0.35);
   let endSec = startSec + desiredDurSec;
   if (endSec > totalSec) {
     endSec = totalSec;
@@ -775,7 +1236,7 @@ export function findPeakEngineWindow(
   return {
     startSec: round2(startSec),
     endSec: round2(endSec),
-    peakSec: round2(peakSec),
+    peakSec: analysis.peakGasSec,
   };
 }
 
@@ -1071,8 +1532,46 @@ export function buildAllClipsTimeline(params: {
     });
   }
 
-  // If AI narrator is active and longer than the sum of clips, gently extend ONLY non-speech B-roll
-  // clips within their real remaining duration (NEVER cutting speech clips and NEVER dropping clips!).
+  // Compute expected intro engine duration up-front so video body reserves room for:
+  // [0.0s .. engineEnd: ENGINE STARTUP & GAS REV SOLO] -> [engineEnd + 0.22s .. end: AI NARRATOR VOICE]
+  const calcRawEngineSoundDur = (): number => {
+    if (!params.carSoundConfig.enabled || params.carSoundConfig.durationSec <= 0.2) return 0;
+    const spStart = params.carSoundConfig.spliceStartupWindow;
+    const spRev = params.carSoundConfig.spliceRevWindow;
+    if (
+      spStart &&
+      spRev &&
+      spStart.endSec > spStart.startSec + 0.2 &&
+      spRev.endSec > spRev.startSec + 0.2
+    ) {
+      return Math.max(
+        0.6,
+        spStart.endSec - spStart.startSec + (spRev.endSec - spRev.startSec) - 0.13,
+      );
+    }
+    const s0 = clamp(
+      params.carSoundConfig.trimStartSec,
+      0,
+      Math.max(0, params.carSoundConfig.durationSec - 0.3),
+    );
+    const s1 = clamp(
+      params.carSoundConfig.trimEndSec > s0 + 0.3
+        ? params.carSoundConfig.trimEndSec
+        : params.carSoundConfig.durationSec,
+      s0 + 0.3,
+      params.carSoundConfig.durationSec,
+    );
+    return Math.max(0.5, s1 - s0);
+  };
+
+  const rawEngineDur = calcRawEngineSoundDur();
+  const isEngineFirstIntro =
+    rawEngineDur > 0 && params.carSoundConfig.placement === "intro_hook";
+  const engineIntroReserveSec = isEngineFirstIntro ? Math.min(6.8, rawEngineDur) + 0.22 : 0;
+
+  // If AI narrator (and/or intro engine hook) is longer than the sum of clips, extend ONLY non-speech B-roll
+  // clips (1: full clip trim, 2: smooth >=0.74x cinema slow-mo, 3: punch-in B-roll continuation cuts)
+  // so 100% of Engine Startup/Gas FIRST + 100% of AI Narrator AFTER plays over real car video!
   const calcBodyDur = () =>
     rawSegments.reduce((sum, s) => sum + Math.max(0.4, (s.endSec - s.startSec) / s.speed), 0);
 
@@ -1081,9 +1580,16 @@ export function buildAllClipsTimeline(params: {
     params.voiceConfig.aiVoiceChoice !== "none" &&
     params.ttsDurationSec > 0.5;
 
-  if (wantTtsExtension) {
-    const targetBody = params.ttsDurationSec + 0.45;
+  const targetBody = wantTtsExtension
+    ? engineIntroReserveSec + params.ttsDurationSec + 0.42
+    : engineIntroReserveSec > 0
+      ? Math.max(calcBodyDur(), engineIntroReserveSec + 0.5)
+      : 0;
+
+  if (targetBody > 0) {
     let deficit = targetBody - calcBodyDur();
+
+    // Pass 1: Extend non-speech B-roll trims up to their full natural duration
     if (deficit > 0.25) {
       for (const seg of rawSegments) {
         if (deficit <= 0.1) break;
@@ -1099,6 +1605,69 @@ export function buildAllClipsTimeline(params: {
           seg.startSec = round2(seg.startSec - addStart);
           deficit -= addStart / seg.speed;
         }
+      }
+    }
+
+    // Pass 2: Smooth luxury slow-motion (down to 0.74x) on non-speech B-roll if extra seconds needed
+    deficit = targetBody - calcBodyDur();
+    if (deficit > 0.25) {
+      for (const seg of rawSegments) {
+        if (deficit <= 0.1) break;
+        if (seg.hasHumanSpeech || seg.audioRole === "car_sound") continue;
+        const rawSpan = Math.max(0.4, seg.endSec - seg.startSec);
+        const curDur = rawSpan / seg.speed;
+        const minSpeed = 0.74;
+        if (seg.speed > minSpeed) {
+          const maxDurAtSlowMo = rawSpan / minSpeed;
+          const neededDur = Math.min(maxDurAtSlowMo, curDur + deficit);
+          seg.speed = round2(clamp(rawSpan / neededDur, minSpeed, seg.speed));
+          deficit = targetBody - calcBodyDur();
+        }
+      }
+    }
+
+    // Pass 3: If user uploaded very short clip(s) (e.g. 1x 5s clip) while Engine + AI Voice needs 14s,
+    // append seamless closer-detail B-roll continuation cuts so footage NEVER ends mid-voiceover!
+    deficit = targetBody - calcBodyDur();
+    if (deficit > 0.35) {
+      const brollPool = enabledClips.filter(
+        (c) =>
+          !(
+            c.audioRole === "speech" ||
+            (c.hasHumanSpeech && c.audioRole !== "car_sound" && params.voiceConfig.preserveAllSpeech)
+          ),
+      );
+      const fallbackPool = brollPool.length > 0 ? brollPool : enabledClips;
+      let passIdx = 0;
+      while (deficit > 0.3 && passIdx < 12 && fallbackPool.length > 0) {
+        const srcClip = fallbackPool[passIdx % fallbackPool.length];
+        const maxClipSpan = Math.max(0.6, srcClip.duration);
+        const speed = 0.86;
+        const takeDurOut = Math.min(maxClipSpan / speed, Math.max(1.2, deficit));
+        const takeSpanSrc = Math.min(maxClipSpan, round2(takeDurOut * speed));
+        const altCrop = clamp(
+          srcClip.subjectCenterX + (passIdx % 2 === 0 ? 0.08 : -0.08),
+          0.16,
+          0.84,
+        );
+        rawSegments.push({
+          clipIndex: srcClip.clipIndex,
+          clipId: srcClip.clipId,
+          startSec: 0,
+          endSec: Math.max(0.5, takeSpanSrc),
+          speed,
+          framing: srcClip.recommendedFraming,
+          cropXRatio: altCrop,
+          shotLabelBg: `Клип ${srcClip.clipIndex + 1} • Детайл`,
+          overlayCaption: null,
+          audioRole: "broll",
+          hasHumanSpeech: false,
+          keepOriginalAudio: false,
+          transitionIn: "dissolve",
+          isContinuationCut: true,
+        });
+        passIdx++;
+        deficit = targetBody - calcBodyDur();
       }
     }
   }
@@ -1158,13 +1727,14 @@ export function buildAllClipsTimeline(params: {
       srcStart + 0.3,
       params.carSoundConfig.durationSec,
     );
-    const soundDur = Math.min(Math.max(0.5, srcEnd - srcStart), Math.max(0.8, bodyDurationSec));
+    const soundDur = Math.min(Math.max(0.5, rawEngineDur), Math.max(0.8, bodyDurationSec));
 
-    let outStart = 0.15;
+    let outStart = 0;
     let replacesClipIndex: number | null = null;
 
     if (params.carSoundConfig.placement === "intro_hook") {
-      outStart = 0.15;
+      // Engine sound plays FIRST right from 0.00s (startup + throttle rev solo!)
+      outStart = 0;
     } else if (
       params.carSoundConfig.placement === "synced_clip" &&
       params.carSoundConfig.sourceClipIndex !== null
@@ -1177,7 +1747,7 @@ export function buildAllClipsTimeline(params: {
     } else if (params.carSoundConfig.placement === "custom_time") {
       outStart = clamp(params.carSoundConfig.customStartSec, 0, Math.max(0, bodyDurationSec - 0.5));
     } else {
-      // auto_smart: prefer synced car_sound clip, else largest non-speech B-roll gap, else intro 0.15s
+      // auto_smart: prefer synced car_sound clip, else largest non-speech B-roll gap, else intro 0.0s
       const carSeg = segments.find((s) => s.audioRole === "car_sound");
       if (carSeg) {
         outStart = carSeg.outStart;
@@ -1190,12 +1760,28 @@ export function buildAllClipsTimeline(params: {
           );
           outStart = bestNonSpeech.outStart;
         } else {
-          outStart = 0.15;
+          outStart = 0;
         }
       }
     }
 
     const outEnd = round2(Math.min(bodyDurationSec, outStart + soundDur));
+    const spStart = params.carSoundConfig.spliceStartupWindow || null;
+    const spRev = params.carSoundConfig.spliceRevWindow || null;
+
+    // Exact offset within the scheduled engine sound where throttle/gas rev begins (for live HUD badge!)
+    let gasPhaseOffsetSec: number | null = null;
+    if (spStart && spRev) {
+      gasPhaseOffsetSec = round2(Math.max(0, spStart.endSec - spStart.startSec - 0.08));
+    } else if (
+      params.carSoundConfig.detectedFirstGasSec != null &&
+      params.carSoundConfig.detectedFirstGasSec >= srcStart
+    ) {
+      gasPhaseOffsetSec = round2(
+        Math.max(0, params.carSoundConfig.detectedFirstGasSec - srcStart),
+      );
+    }
+
     carSoundSchedule = {
       enabled: true,
       outStart: round2(outStart),
@@ -1203,15 +1789,18 @@ export function buildAllClipsTimeline(params: {
       srcTrimStart: round2(srcStart),
       srcTrimEnd: round2(Math.min(srcEnd, srcStart + (outEnd - outStart))),
       replacesClipIndex,
+      spliceStartupWindow: spStart,
+      spliceRevWindow: spRev,
+      gasPhaseOffsetSec,
     };
   }
 
-  // Compute narrator start & ducking windows so AI voice NEVER drowns out human speech or engine rev
+  // Compute narrator start & ducking windows so AI voice NEVER overlaps or drowns out engine rev or human speech
   const duckGain = Math.pow(10, clamp(params.voiceConfig.duckBackgroundDb, -30, -6) / 20);
   const narratorDuckWindows: Array<{ startSec: number; endSec: number; gainLinear: number }> = [];
 
   for (const sw of speechWindows) {
-    // In smart_human_first, duck AI narrator almost silent (-24 dB) when the human speaks!
+    // In smart_human_first, duck AI narrator almost silent (-26 dB) when the human speaks!
     const speechDuckGain = params.voiceConfig.mode === "smart_human_first" ? 0.05 : duckGain;
     narratorDuckWindows.push({
       startSec: Math.max(0, round2(sw.outStart - 0.12)),
@@ -1223,22 +1812,31 @@ export function buildAllClipsTimeline(params: {
   if (carSoundSchedule && params.carSoundConfig.duckCompetingAudio) {
     narratorDuckWindows.push({
       startSec: Math.max(0, round2(carSoundSchedule.outStart - 0.08)),
-      endSec: round2(carSoundSchedule.outEnd + 0.15),
-      gainLinear: 0.16,
+      endSec: round2(carSoundSchedule.outEnd + 0.18),
+      gainLinear: 0.04,
     });
   }
 
   // Pick cleanest start time for AI narrator (if enabled):
-  // If intro hook car sound is at 0.15s and brief (< 3.5s) and we have room, let the rev breathe 1.2s first!
+  // RULE 1 (Engine First -> AI Voice After!): Whenever engine sound is scheduled at the start (outStart < 1.0s),
+  // ALWAYS let the full car startup + throttle rev finish FIRST, then start the AI Narrator at outEnd + 0.22s!
   let narratorStartSec: number | null = null;
   if (params.voiceConfig.mode !== "human_only" && params.voiceConfig.aiVoiceChoice !== "none") {
-    if (
-      carSoundSchedule &&
-      carSoundSchedule.outStart < 0.6 &&
-      carSoundSchedule.outEnd <= 3.6 &&
-      bodyDurationSec - carSoundSchedule.outEnd >= Math.min(4, params.ttsDurationSec * 0.7)
-    ) {
-      narratorStartSec = round2(Math.max(0.2, carSoundSchedule.outEnd - 0.35));
+    if (carSoundSchedule && carSoundSchedule.outStart < 1.0) {
+      let afterEngine = carSoundSchedule.outEnd + 0.22;
+      if (
+        params.voiceConfig.mode === "smart_human_first" &&
+        speechWindows.length > 0 &&
+        speechWindows[0].outStart <= afterEngine + 0.5
+      ) {
+        const afterSpeech = speechWindows[0].outEnd + 0.25;
+        if (afterSpeech < bodyDurationSec - 1.0) {
+          afterEngine = Math.max(afterEngine, afterSpeech);
+        }
+      }
+      narratorStartSec = round2(
+        Math.min(Math.max(0.2, bodyDurationSec - 0.4), Math.max(0.2, afterEngine)),
+      );
     } else if (
       params.voiceConfig.mode === "smart_human_first" &&
       speechWindows.length > 0 &&

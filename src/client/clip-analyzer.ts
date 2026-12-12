@@ -70,6 +70,20 @@ async function getBrowserVideoClipClassifier(): Promise<any | null> {
   return sharedVideoClipClassifierPromise;
 }
 
+export function ensureOffscreenVideoHost(): HTMLElement | null {
+  if (typeof document === "undefined" || !document.body) return null;
+  let host = document.getElementById("is-auto-video-decode-host");
+  if (!host) {
+    host = document.createElement("div");
+    host.id = "is-auto-video-decode-host";
+    // Important: NEVER use display:none or visibility:hidden — iOS WebKit suspends CVPixelBuffer video decoding!
+    host.style.cssText =
+      "position:fixed;left:-9999px;top:0;width:2px;height:2px;opacity:0.001;pointer-events:none;overflow:hidden;z-index:-1;";
+    document.body.appendChild(host);
+  }
+  return host;
+}
+
 export function loadVideoElementFromFile(
   file: File,
 ): Promise<{ video: HTMLVideoElement; url: string }> {
@@ -77,27 +91,83 @@ export function loadVideoElementFromFile(
     const url = URL.createObjectURL(file);
     const video = document.createElement("video");
     video.muted = true;
+    video.defaultMuted = true;
     video.playsInline = true;
+    video.setAttribute("playsinline", "true");
+    video.setAttribute("webkit-playsinline", "true");
     video.preload = "auto";
-    video.crossOrigin = "anonymous";
+    video.style.cssText = "width:2px;height:2px;object-fit:contain;";
+    // Do NOT set video.crossOrigin on local blob: URLs — triggers iOS WebKit hardware video surface bugs!
+    const host = ensureOffscreenVideoHost();
+    if (host) host.appendChild(video);
     video.src = url;
 
+    let settled = false;
+    let primeTimer = 0;
     const timer = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(primeTimer);
+      video.remove();
+      URL.revokeObjectURL(url);
       reject(new Error(`Таймаут при зареждане на видео клипа ${file.name}.`));
-    }, 20000);
+    }, 22000);
 
-    video.onloadedmetadata = () => {
+    const finishOk = () => {
+      if (settled) return;
+      settled = true;
       window.clearTimeout(timer);
+      window.clearTimeout(primeTimer);
       resolve({ video, url });
     };
+
+    video.onloadeddata = () => {
+      finishOk();
+    };
+
+    video.onloadedmetadata = () => {
+      // If audio-only file (0x0), finish immediately so caller can route to Car Sound FX
+      if (!video.videoWidth || !video.videoHeight) {
+        finishOk();
+        return;
+      }
+      if (video.readyState >= 2) {
+        finishOk();
+        return;
+      }
+      // On iOS Safari (especially Low Power Mode / HEVC), loadedmetadata fires at readyState=1
+      // and waits for play() or currentTime nudge before decoding the first CVPixelBuffer frame.
+      primeTimer = window.setTimeout(async () => {
+        if (settled) return;
+        try {
+          await video.play();
+          video.pause();
+        } catch {
+          try {
+            video.currentTime = 0.001;
+          } catch {}
+        }
+        finishOk();
+      }, 380);
+    };
+
     video.onerror = () => {
+      if (settled) return;
+      settled = true;
       window.clearTimeout(timer);
+      window.clearTimeout(primeTimer);
+      video.remove();
+      URL.revokeObjectURL(url);
       reject(
         new Error(
           `Браузърът не успя да декодира ${file.name}. Конвертирайте в MP4 (H.264) или опитайте друг клип.`,
         ),
       );
     };
+
+    try {
+      video.load();
+    } catch {}
   });
 }
 
@@ -117,7 +187,7 @@ export function seekVideoPrecise(video: HTMLVideoElement, targetSec: number): Pr
       window.clearTimeout(tid);
       requestAnimationFrame(() => resolve());
     };
-    const tid = window.setTimeout(finish, 500);
+    const tid = window.setTimeout(finish, 1400);
     video.addEventListener("seeked", finish, { once: true });
     try {
       video.currentTime = clamped;
@@ -328,6 +398,7 @@ export async function analyzeUploadedClip(
   ]);
 
   if (!video.videoWidth || !video.videoHeight) {
+    video.remove();
     URL.revokeObjectURL(url);
     const audioOnlyErr = new Error("AUDIO_ONLY_MEDIA_FILE");
     (audioOnlyErr as Error & { code?: string }).code = "AUDIO_ONLY_MEDIA_FILE";
