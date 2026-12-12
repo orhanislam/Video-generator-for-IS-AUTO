@@ -61,6 +61,14 @@ export function extractMobileBgCanonicalId(url: string): string {
 }
 
 /**
+ * Extracts the canonical 15–18 digit `mobile.bg` ad ID from any `mobile.bg` URL, `mobilebg_<id>`, or `focus.bg/mobile/photosorg/.../<id>_<code>.webp` photo URL/key.
+ */
+export function extract17DigitMobileId(value?: string): string {
+  const m = String(value || "").match(/(\d{15,18})(?:_[a-z0-9]+|(?![0-9]))/i);
+  return m ? m[1] : "";
+}
+
+/**
  * Extracts a CDN-independent canonical photo key from a `focus.bg`, `mobile.bg`, `bazar.bg`, or `isauto.net` photo URL.
  * Immune to CDN host rotation (`cdn1`/`cdn2`/`mobistatic1..4`), `/big1/` resolution upgrades, or thumbnail size prefixes.
  */
@@ -68,7 +76,9 @@ export function extractCanonicalPhotoKey(url?: string): string {
   const raw = String(url || "").trim().split("?")[0].split("#")[0];
   if (!raw) return "";
   const file = raw.split("/").pop()?.toLowerCase() || "";
-  if (!file || /(logo|icon|avatar|banner|placeholder|nophoto)/i.test(file)) return "";
+  if (!file || /(logo|icon|avatar|banner|placeholder|nophoto|houseslogos|housespicts)/i.test(file)) {
+    return "";
+  }
   return file.replace(/^v\d+x\d+-/i, "");
 }
 
@@ -98,6 +108,22 @@ export function extractMobileBgListingUrlsAndMaxPage(html: string): {
   const seen = new Set<string>();
   let maxPageDetected = 1;
 
+  // Pre-index exact first `focus.bg/mobile/photosorg/.../<17digitId>_<code>.webp` cover URL per 17-digit ad ID
+  const firstPhotoByMob17 = new Map<string, string>();
+  const photoMatches =
+    html.match(/(?:https?:)?\/\/[^"'\s<>]+focus\.bg\/mobile\/photosorg\/[^"'\s<>]+\.(?:webp|jpg|jpeg|pic)/gi) ||
+    [];
+  for (const rawMatch of photoMatches) {
+    const mob17 = extract17DigitMobileId(rawMatch);
+    if (!mob17 || firstPhotoByMob17.has(mob17)) continue;
+    const full = rawMatch.startsWith("//") ? `https:${rawMatch}` : rawMatch;
+    const upgraded = full.replace(
+      /(\/mobile\/photosorg\/\d+\/\d+\/)(?!big\d*\/)([^/?#]+\.(?:webp|jpg|jpeg|pic))/i,
+      "$1big1/$2",
+    );
+    firstPhotoByMob17.set(mob17, upgraded);
+  }
+
   $("a[href*='obiava-'], a[href*='act=3&adv=']").each((_, a) => {
     let href = $(a).attr("href") || "";
     if (!href) return;
@@ -109,15 +135,21 @@ export function extractMobileBgListingUrlsAndMaxPage(html: string): {
       listingUrls.push(cleanKey);
     }
     if (!heroImgByUrl[cleanKey]) {
-      const imgNode =
-        $(a).find("img").first().length > 0
-          ? $(a).find("img").first()
-          : $(a).closest(".item, .ads2023, tr, article, div").find("img").first();
-      let imgRaw = imgNode.attr("data-src") || imgNode.attr("src") || "";
-      if (imgRaw.startsWith("//")) imgRaw = "https:" + imgRaw;
-      else if (imgRaw.startsWith("/")) imgRaw = "https://www.mobile.bg" + imgRaw;
-      if (imgRaw && /(focus\.bg|mobile\.bg)/i.test(imgRaw) && extractCanonicalPhotoKey(imgRaw)) {
-        heroImgByUrl[cleanKey] = imgRaw;
+      const mob17 = extract17DigitMobileId(cleanKey);
+      const indexedPhoto = mob17 ? firstPhotoByMob17.get(mob17) : undefined;
+      if (indexedPhoto) {
+        heroImgByUrl[cleanKey] = indexedPhoto;
+      } else {
+        const imgNode =
+          $(a).find("img").first().length > 0
+            ? $(a).find("img").first()
+            : $(a).closest(".item, .ads2023, tr, article, div").find("img").first();
+        let imgRaw = imgNode.attr("data-src") || imgNode.attr("src") || "";
+        if (imgRaw.startsWith("//")) imgRaw = "https:" + imgRaw;
+        else if (imgRaw.startsWith("/")) imgRaw = "https://www.mobile.bg" + imgRaw;
+        if (imgRaw && /(focus\.bg|mobile\.bg)/i.test(imgRaw) && extractCanonicalPhotoKey(imgRaw)) {
+          heroImgByUrl[cleanKey] = imgRaw;
+        }
       }
     }
   });
@@ -1860,18 +1892,52 @@ export async function scanIsAutoInventory(options?: ScanInventoryOptions): Promi
 
   if (mobileBgDirectStatus === "ok" && mobileBgDiscovered.length > 0) {
     totalCandidatesFound = mobileBgDiscovered.length;
-    for (let i = 0; i < mobileBgDiscovered.length; i++) {
-      if (maxCarsCap > 0 && newlyImportedCars.length + keptExistingCars.length >= maxCarsCap) {
-        break;
+
+    // Build cross-source 17-digit mobile.bg ID indexes so `bazar_*` cars & cached records match `mobilebg_*` 1-to-1!
+    const prevByMob17 = new Map<string, CarListing>();
+    for (const c of prevInventory) {
+      const mId =
+        extract17DigitMobileId(c.id) ||
+        extract17DigitMobileId(c.mobileBgUrl) ||
+        extract17DigitMobileId(c.photos?.[0]?.url);
+      if (mId && !prevByMob17.has(mId)) {
+        prevByMob17.set(mId, c);
       }
+    }
+
+    const cachedByMob17 = new Map<string, ScreenedListingRecord>();
+    for (const rec of Object.values(updatedScreenedCache)) {
+      const mId =
+        extract17DigitMobileId(rec.externalId) ||
+        extract17DigitMobileId(rec.heroPhotoKey) ||
+        extract17DigitMobileId(rec.heroImgUrl);
+      if (mId && !cachedByMob17.has(mId)) {
+        cachedByMob17.set(mId, rec);
+      }
+    }
+
+    const mobileToScreen: Array<{
+      url: string;
+      externalId: string;
+      pageNumber: number;
+      heroImgUrl?: string;
+      existingCar?: CarListing;
+      cachedKey: string;
+    }> = [];
+
+    for (let i = 0; i < mobileBgDiscovered.length; i++) {
       const item = mobileBgDiscovered[i];
-      const existingCar = prevById.get(item.externalId);
-      const cached = updatedScreenedCache[item.externalId];
+      const mob17 = extract17DigitMobileId(item.externalId);
+      const existingCar = prevById.get(item.externalId) || (mob17 ? prevByMob17.get(mob17) : undefined);
+      const cached =
+        updatedScreenedCache[item.externalId] || (mob17 ? cachedByMob17.get(mob17) : undefined);
+      const cachedKey = cached?.externalId || existingCar?.id || item.externalId;
+
       const action = decideCatalogCardAction({
         card: {
           index: i,
           pageNumber: item.pageNumber,
-          externalId: item.externalId,
+          externalId: cachedKey,
           slugUrl: item.url,
           heroImgUrl: item.heroImgUrl || "",
           title: existingCar?.title || cached?.title || item.externalId,
@@ -1885,6 +1951,23 @@ export async function scanIsAutoInventory(options?: ScanInventoryOptions): Promi
       if (action === "keep_existing" && existingCar) {
         alreadyKnownCount++;
         keptExistingCars.push(existingCar);
+        if (!updatedScreenedCache[cachedKey] && item.heroImgUrl) {
+          updatedScreenedCache[cachedKey] = {
+            externalId: cachedKey,
+            sourceUrl: item.url,
+            title: existingCar.title,
+            heroImgUrl: item.heroImgUrl,
+            heroPhotoKey: extractCanonicalPhotoKey(item.heroImgUrl) || undefined,
+            isNoTent: existingCar.isOutdoorDaylight,
+            category: "no_tent_varna_glass",
+            margin: Number(((existingCar.outdoorConfidence - 0.5) * 0.12).toFixed(4)),
+            confidence: existingCar.outdoorConfidence,
+            reasonBg: existingCar.outdoorSummary,
+            imported: true,
+            pageNumber: item.pageNumber,
+            screenedAt: Date.now(),
+          };
+        }
         continue;
       }
       if (action === "skip_rejected") {
@@ -1892,10 +1975,71 @@ export async function scanIsAutoInventory(options?: ScanInventoryOptions): Promi
         continue;
       }
 
-      totalAnalyzed++;
+      mobileToScreen.push({ ...item, existingCar, cachedKey });
+    }
+
+    // Stage 1: Fast 6-parallel cover thumbnail CLIP screening before fetching full 16-photo detail pages
+    const mobileAccepted: typeof mobileToScreen = [];
+    const batchSize = 6;
+    for (let b = 0; b < mobileToScreen.length; b += batchSize) {
+      const slice = mobileToScreen.slice(b, b + batchSize);
+      const fetchedCovers = await Promise.all(
+        slice.map(async (item) => {
+          if (!item.heroImgUrl) return { item, buffer: null as Buffer | null };
+          try {
+            const { buffer } = await fetchAndCachePhoto(item.heroImgUrl, "https://isautovarna.mobile.bg/");
+            return { item, buffer };
+          } catch {
+            return { item, buffer: null as Buffer | null };
+          }
+        }),
+      );
+
+      for (const { item, buffer } of fetchedCovers) {
+        totalAnalyzed++;
+        if (!buffer) {
+          // Missing cover on list card -> inspect detail page directly
+          mobileAccepted.push(item);
+          continue;
+        }
+        const score = await classifyNoTentCanopyBuffer(buffer, {
+          geminiApiKey,
+          allowGeminiTieBreaker,
+        });
+        if (score.isNoTent || score.isNonExterior || !strictNoTentOnly) {
+          mobileAccepted.push(item);
+        } else {
+          const rec: ScreenedListingRecord = {
+            externalId: item.cachedKey,
+            sourceUrl: item.url,
+            title: item.existingCar?.title || item.externalId,
+            heroImgUrl: item.heroImgUrl,
+            heroPhotoKey: extractCanonicalPhotoKey(item.heroImgUrl) || undefined,
+            isNoTent: false,
+            category: score.category,
+            margin: score.margin,
+            confidence: score.confidence,
+            reasonBg: score.reasonBg,
+            imported: false,
+            pageNumber: item.pageNumber,
+            screenedAt: Date.now(),
+          };
+          updatedScreenedCache[item.cachedKey] = rec;
+          skippedUnderTentCount++;
+          options?.onCarSkippedTent?.(rec);
+        }
+      }
+    }
+
+    // Stage 2: Parse full detail gallery ONLY for БЕЗ ШАТРА (or non-exterior cover) candidates
+    for (let i = 0; i < mobileAccepted.length; i++) {
+      if (maxCarsCap > 0 && newlyImportedCars.length + keptExistingCars.length >= maxCarsCap) {
+        break;
+      }
+      const item = mobileAccepted[i];
       report(
-        `Анализ на обява ${i + 1}/${mobileBgDiscovered.length} (стр. ${item.pageNumber}/${totalPages})...`,
-        25 + Math.round(((i + 1) / Math.max(1, mobileBgDiscovered.length)) * 70),
+        `Анализ на обява БЕЗ шатра ${i + 1}/${mobileAccepted.length} (стр. ${item.pageNumber}/${totalPages})...`,
+        25 + Math.round(((i + 1) / Math.max(1, mobileAccepted.length)) * 70),
         { currentPage: item.pageNumber, totalPages },
       );
 
@@ -1907,14 +2051,29 @@ export async function scanIsAutoInventory(options?: ScanInventoryOptions): Promi
             allowGeminiTieBreaker,
           });
           if (parsed && parsed.photos.length > 0) {
-            const car = mergeManualPhotoOverrides(parsed, existingCar);
+            // Preserve canonical ID & price history if refreshing an existing bazar_* car's updated photos
+            const idPreserved: CarListing = item.existingCar
+              ? {
+                  ...parsed,
+                  id: item.existingCar.id,
+                  linkedBazarId: item.existingCar.linkedBazarId || parsed.linkedBazarId,
+                  previousPriceEur: item.existingCar.previousPriceEur,
+                  priceDeltaEur: item.existingCar.priceDeltaEur,
+                  priceChangedAt: item.existingCar.priceChangedAt,
+                  priceChangedAtSofia: item.existingCar.priceChangedAtSofia,
+                  priceChangeSource: item.existingCar.priceChangeSource,
+                  priceHistory: item.existingCar.priceHistory,
+                }
+              : parsed;
+            const car = mergeManualPhotoOverrides(idPreserved, item.existingCar);
             const heroUrl = item.heroImgUrl || car.photos[0]?.url || "";
+            const recKey = car.id;
             const rec: ScreenedListingRecord = {
-              externalId: car.id,
+              externalId: recKey,
               sourceUrl: item.url,
               title: car.title,
               heroImgUrl: heroUrl,
-              heroPhotoKey: extractCanonicalPhotoKey(heroUrl),
+              heroPhotoKey: extractCanonicalPhotoKey(heroUrl) || undefined,
               galleryFingerprint: buildGalleryPhotoFingerprint(car.photos.map((p) => p.url)),
               detailCheckedAt: Date.now(),
               isNoTent: car.isOutdoorDaylight,
@@ -1926,7 +2085,7 @@ export async function scanIsAutoInventory(options?: ScanInventoryOptions): Promi
               pageNumber: item.pageNumber,
               screenedAt: Date.now(),
             };
-            updatedScreenedCache[car.id] = rec;
+            updatedScreenedCache[recKey] = rec;
 
             if (!strictNoTentOnly || car.isOutdoorDaylight) {
               newlyImportedCars.push(car);
@@ -1938,7 +2097,7 @@ export async function scanIsAutoInventory(options?: ScanInventoryOptions): Promi
             }
           }
         }
-        await new Promise((r) => setTimeout(r, 200));
+        await new Promise((r) => setTimeout(r, 150));
       } catch {
         // Continue politely with next listing
       }

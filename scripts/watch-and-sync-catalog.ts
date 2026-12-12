@@ -276,7 +276,9 @@ async function main() {
   await fs.mkdir(DATA_DIR, { recursive: true });
 }
 
-main().catch((err) => {
-  console.error("[watch-sync] Fatal error:", err);
-  process.exit(1);
-});
+main()
+  .then(() => process.exit(0))
+  .catch((err) => {
+    console.error("[watch-sync] Fatal error:", err);
+    process.exit(1);
+  });
