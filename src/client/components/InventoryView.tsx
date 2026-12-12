@@ -44,6 +44,9 @@ interface InventoryViewProps {
     totalPages?: number;
   };
   printedMap?: Record<string, PrintedPriceMarker>;
+  activeSelectedCarId?: string | null;
+  inlineRendererOpen?: boolean;
+  onToggleInlineRenderer?: () => void;
   onOpenPricesTab?: () => void;
   onRunWatcherScan: (mode: "watch_new" | "full_all_pages") => void;
   onSaveWatcherConfig: (patch: Partial<CatalogWatcherConfig>) => Promise<void>;
@@ -63,6 +66,9 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   runtimeMode,
   scanState,
   printedMap = {},
+  activeSelectedCarId,
+  inlineRendererOpen = false,
+  onToggleInlineRenderer,
   onOpenPricesTab,
   onRunWatcherScan,
   onSaveWatcherConfig,
@@ -151,6 +157,32 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
 
   return (
     <section aria-label="Автопарк и постоянен скенер БЕЗ шатра">
+      {!inlineRendererOpen && onToggleInlineRenderer && (
+        <div className="panel inline-renderer-launcher" style={{ marginBottom: 14 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+            <span className="inline-launcher-icon">
+              <Film size={18} />
+            </span>
+            <div>
+              <strong style={{ fontSize: 14.5, display: "block" }}>
+                Вграден Видео & Клип Рендер (на същата страница с обявите)
+              </strong>
+              <span style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+                Всички клипове • AI разпознаване на Видеа & Интериор • Чист човешки глас • Звук на колата с ефект • Pro Color Grading
+              </span>
+            </div>
+          </div>
+          <button
+            id="btn-open-inline-renderer"
+            type="button"
+            className="btn btn-primary"
+            onClick={onToggleInlineRenderer}
+          >
+            <Film size={15} /> Отвори Рендера тук
+          </button>
+        </div>
+      )}
+
       {/* Continuous Paginated БЕЗ ШАТРА Watcher Panel */}
       <div className="panel watcher-panel" style={{ marginBottom: 14 }}>
         <div className="watcher-panel-top">
@@ -171,7 +203,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
               <span className="watcher-mode-chip">
                 {runtimeMode === "node_server"
                   ? "Сървърен режим • Живо прелистване"
-                  : "Облачен 24/7 синхрон • GitHub Actions → HF Space"}
+                  : "Автоматичен 24/7 синхрон на обявите • IS AUTO Варна"}
               </span>
             </div>
             <h2 className="watcher-heading">
@@ -467,8 +499,14 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
               const quote = calculateCarLeasingQuote(car);
               const priceFresh = evaluateCarPriceFreshness(car, printedMap);
 
+              const isSelectedForRender =
+                Boolean(inlineRendererOpen) && activeSelectedCarId === car.id;
+
               return (
-                <article key={car.id} className="car-card">
+                <article
+                  key={car.id}
+                  className={`car-card ${isSelectedForRender ? "selected-for-inline-render" : ""}`}
+                >
                   <div className="car-card-media">
                     {heroPhoto && (
                       <img
@@ -606,18 +644,19 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                         type="button"
                         className="btn btn-primary"
                         onClick={() => onSelectCarForClips(car)}
-                        title="Влез директно в Клип Рендер с тази обява (всички клипове + глас + звук на колата + Color Grading)"
+                        title="Отваря рендера с видео клипове директно тук на същата страница с тази обява"
                       >
-                        <Film size={15} /> Рендер с клипове
+                        <Film size={15} />{" "}
+                        {isSelectedForRender ? "Избрана в Рендера" : "Рендер тук (Клипове)"}
                       </button>
                       <button
                         id={`btn-open-studio-${car.id}`}
                         type="button"
                         className="btn btn-secondary"
                         onClick={() => onSelectCarForStudio(car)}
-                        title="Отвори фото-видео студио със снимките от обявата"
+                        title="Отвори Видео Студио със снимките от обявата"
                       >
-                        <CheckCircle2 size={15} /> Фото Студио
+                        <CheckCircle2 size={15} /> Снимки Студио
                       </button>
                     </div>
                   </div>

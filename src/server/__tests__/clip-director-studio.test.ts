@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import {
   buildAllClipsTimeline,
   buildListingAutoScript,
+  classifyVideoFrameOpticalInterior,
   COLOR_GRADE_PRESETS,
   computePerClipAutoMatch,
   DEFAULT_CAR_SOUND_CONFIG,
@@ -10,7 +11,10 @@ import {
   detectSpeechIntervalsFromSamples,
   findPeakEngineWindow,
   matchCarListingsFromHints,
+  resolveClipActiveVisionAtTime,
   resolveEffectiveColorGrade,
+  sortClipsExteriorThenInterior,
+  summarizeClipKeyframesVision,
   type ClipOpticalSummary,
 } from "../../shared/clip-director-engine";
 
@@ -287,9 +291,103 @@ function testProColorGradingAutoMatch() {
   console.log("   ✔ All 7 cinema presets & per-clip auto-matching verified.");
 }
 
+function testVideoAndInteriorVisionRecognition() {
+  console.log("6. Testing Video & Interior Vision recognition, walkaround transition & Exterior->Interior sorting...");
+
+  // Outdoor bright sky frame -> Exterior
+  const extPred = classifyVideoFrameOpticalInterior({
+    meanLuma: 142,
+    topBandLuma: 184,
+    midBandLuma: 128,
+    botBandLuma: 96,
+    topSkyBlueRatio: 0.48,
+    darkCabinShadowRatio: 0.08,
+    centerScreenGlowRatio: 0.01,
+    meanSaturation: 86,
+  });
+  assert.equal(extPred.zone, "exterior");
+  assert.ok(extPred.exactBadgeBg.startsWith("ЕКСТЕРИОР •"));
+
+  // Dark cabin frame with glowing infotainment screen & dark headliner -> Interior
+  const intPred = classifyVideoFrameOpticalInterior({
+    meanLuma: 68,
+    topBandLuma: 52,
+    midBandLuma: 86,
+    botBandLuma: 58,
+    topSkyBlueRatio: 0.01,
+    darkCabinShadowRatio: 0.49,
+    centerScreenGlowRatio: 0.09,
+    meanSaturation: 34,
+  });
+  assert.equal(intPred.zone, "interior");
+  assert.equal(intPred.shotTag, "int_screen_console");
+  assert.ok(intPred.exactBadgeBg.startsWith("ИНТЕРИОР •"));
+
+  // Walkaround video starting outside (0-4s) and entering the cabin interior (6-10s)
+  const walkSummary = summarizeClipKeyframesVision([
+    { tSec: 1.0, zone: "exterior", shotTag: "ext_side_profile", exactBadgeBg: "ЕКСТЕРИОР • СТРАНИЧЕН ПРОФИЛ", confidence: 0.91 },
+    { tSec: 5.0, zone: "interior", shotTag: "int_cockpit", exactBadgeBg: "ИНТЕРИОР • ВОЛАН И ТАБЛО", confidence: 0.94 },
+    { tSec: 9.0, zone: "interior", shotTag: "int_front_seats", exactBadgeBg: "ИНТЕРИОР • ПРЕДНИ СЕДАЛКИ", confidence: 0.92 },
+  ]);
+  assert.equal(walkSummary.isMixedWalkaround, true);
+  assert.equal(walkSummary.walkaroundTransitionSec, 3.0);
+
+  const walkClip = makeClip(0, {
+    zone: walkSummary.zone,
+    shotTag: walkSummary.shotTag,
+    exactBadgeBg: walkSummary.exactBadgeBg,
+    isMixedWalkaround: true,
+    keyframeVisions: [
+      { tSec: 1.0, zone: "exterior", shotTag: "ext_side_profile", exactBadgeBg: "ЕКСТЕРИОР • СТРАНИЧЕН ПРОФИЛ", confidence: 0.91 },
+      { tSec: 5.0, zone: "interior", shotTag: "int_cockpit", exactBadgeBg: "ИНТЕРИОР • ВОЛАН И ТАБЛО", confidence: 0.94 },
+    ],
+  });
+  assert.equal(resolveClipActiveVisionAtTime(walkClip, 1.4).zone, "exterior");
+  assert.equal(resolveClipActiveVisionAtTime(walkClip, 4.8).zone, "interior");
+  assert.equal(resolveClipActiveVisionAtTime(walkClip, 4.8).exactBadgeBg, "ИНТЕРИОР • ВОЛАН И ТАБЛО");
+
+  // Interior-aware color grading lifts cabin shadows more than exterior
+  const gradeExt = resolveEffectiveColorGrade(DEFAULT_COLOR_GRADE_CONFIG, walkClip, "exterior");
+  const gradeInt = resolveEffectiveColorGrade(DEFAULT_COLOR_GRADE_CONFIG, walkClip, "interior");
+  assert.ok(gradeInt.shadows > gradeExt.shadows + 0.1, "Interior frames get automatic cabin shadow lift");
+
+  // Smart Exterior -> Walkaround -> Interior clip sorting preserves 100% of clips
+  const unsorted = [
+    makeClip(0, { clipId: "c_int", zone: "interior", shotTag: "int_front_seats" }),
+    makeClip(1, {
+      clipId: "c_walk",
+      zone: "interior",
+      shotTag: "int_cockpit",
+      isMixedWalkaround: true,
+      keyframeVisions: [
+        { tSec: 0.5, zone: "exterior", shotTag: "ext_side_profile", exactBadgeBg: "ЕКСТЕРИОР", confidence: 0.9 },
+        { tSec: 4.0, zone: "interior", shotTag: "int_cockpit", exactBadgeBg: "ИНТЕРИОР", confidence: 0.9 },
+      ],
+    }),
+    makeClip(2, { clipId: "c_ext", zone: "exterior", shotTag: "ext_front_34" }),
+  ];
+  const sorted = sortClipsExteriorThenInterior(unsorted);
+  assert.deepEqual(
+    sorted.map((c) => c.clipId),
+    ["c_ext", "c_walk", "c_int"],
+  );
+
+  // Script weaves recognized interior features into Bulgarian voiceover
+  const scriptWithInterior = buildListingAutoScript(null, "Audi Q8 50 TDI", 64900, [
+    makeClip(0, {
+      zone: "interior",
+      shotTag: "int_cockpit",
+      detectedInteriorFeaturesBg: ["Дигитално табло", "Кожен салон"],
+    }),
+  ]);
+  assert.ok(scriptWithInterior.voiceoverText.includes("В интериора ви очакват Дигитално табло, Кожен салон"));
+  console.log("   ✔ Video & Interior Vision, walkaround HUD switching, cabin shadow lift & script sync verified.");
+}
+
 testAllClipsIncludedGuarantee();
 testHumanSpeechVadAndWindRejection();
 testCarEnginePeakAndPlacement();
 testCarListingAutoMatcherAndScript();
 testProColorGradingAutoMatch();
+testVideoAndInteriorVisionRecognition();
 console.log("\n✅ ALL UNIFIED CLIP DIRECTOR STUDIO UNIT TESTS PASSED!");

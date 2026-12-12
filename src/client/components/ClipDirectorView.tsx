@@ -1,23 +1,26 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
-  ArrowLeft,
+  ArrowLeftRight,
   ArrowUp,
   Car,
   Check,
   CheckCircle2,
+  ChevronUp,
   Copy,
   Download,
   Film,
   Gauge,
   Mic,
   Palette,
+  Pencil,
   Play,
   RotateCcw,
   Search,
   Sliders,
   Sparkles,
   Square,
+  Sun,
   Trash2,
   Upload,
   Volume2,
@@ -33,6 +36,7 @@ import {
   findPeakEngineWindow,
   matchCarListingsFromHints,
   resolveEffectiveColorGrade,
+  sortClipsExteriorThenInterior,
   type AiVoiceChoice,
   type CarListingMatch,
   type CarSoundConfig,
@@ -45,7 +49,12 @@ import {
   type VoiceMixMode,
 } from "../../shared/clip-director-engine";
 import { calculateCarLeasingQuote } from "../../shared/leasing-calculator";
-import type { StudioSettings } from "../../shared/types";
+import {
+  formatShortZoneBadge,
+  inferZoneFromShotTag,
+  PHOTO_SHOT_LABELS_BG,
+} from "../../shared/photo-shot-tags";
+import type { PhotoShotTag, PhotoZone, StudioSettings } from "../../shared/types";
 import type { ClientCarListing } from "../api";
 import {
   decodeMediaAudioFromFile,
@@ -55,7 +64,8 @@ import {
 } from "../audio-fx-engine";
 import {
   analyzeUploadedClip,
-  autoIdentifyCarFromClips,
+  autoIdentifyCarAndInteriorFromClips,
+  refineClipWithNeuralClipVision,
   type LoadedDirectorClip,
 } from "../clip-analyzer";
 import {
@@ -69,7 +79,8 @@ interface ClipDirectorViewProps {
   inventory: ClientCarListing[];
   settings: StudioSettings;
   onSelectCar: (car: ClientCarListing | null) => void;
-  onBackToInventory: () => void;
+  embeddedInInventory?: boolean;
+  onCollapseInline?: () => void;
 }
 
 const PRESET_ORDER: ColorGradePresetId[] = [
@@ -87,6 +98,26 @@ const CAR_SOUND_PRESETS: Array<{ id: CarSoundPresetId; label: string; desc: stri
   { id: "amg_deep_bass", label: "AMG / V8 Бас", desc: "Дълбок нисък гръм и топъл аналогов обем" },
   { id: "sport_crackle", label: "Спорт / Crackle", desc: "Остри пукоти, висока динамика и атака" },
   { id: "raw_denoised", label: "Натурален Изчистен", desc: "Само шумопотискане и чист баланс" },
+];
+
+const QUICK_SHOT_TAG_OPTIONS: Array<{ tag: PhotoShotTag; label: string }> = [
+  { tag: "ext_front_34", label: "☀ Екстериор • Преден 3/4 изглед" },
+  { tag: "ext_front_hero", label: "☀ Екстериор • Предна част и фарове" },
+  { tag: "ext_side_profile", label: "☀ Екстериор • Страничен профил" },
+  { tag: "ext_rear", label: "☀ Екстериор • Задна част и стопове" },
+  { tag: "ext_wheel", label: "☀ Екстериор • Джанти и спирачки" },
+  { tag: "ext_engine", label: "☀ Екстериор • Двигател" },
+  { tag: "ext_exhaust", label: "☀ Екстериор • Ауспуси и дифузьор" },
+  { tag: "int_cockpit", label: "🛋️ Интериор • Волан и табло" },
+  { tag: "int_gauges", label: "🛋️ Интериор • Дигитално табло / Уреди" },
+  { tag: "int_screen_console", label: "🛋️ Интериор • Мултимедия и екран" },
+  { tag: "int_camera_screen", label: "🛋️ Интериор • Камера 360° / Парктроник" },
+  { tag: "int_front_seats", label: "🛋️ Интериор • Предни седалки / Салон" },
+  { tag: "int_rear_seats", label: "🛋️ Интериор • Задни седалки" },
+  { tag: "int_gear_climate", label: "🛋️ Интериор • Конзола и климатроник" },
+  { tag: "int_door_panel", label: "🛋️ Интериор • Врата и озвучаване" },
+  { tag: "int_sunroof", label: "🛋️ Интериор • Панорамен покрив" },
+  { tag: "int_trunk", label: "🛋️ Интериор • Багажник" },
 ];
 
 function drawWaveformCanvas(
@@ -109,7 +140,6 @@ function drawWaveformCanvas(
   const startRatio = Math.max(0, Math.min(1, trimStart / dur));
   const endRatio = Math.max(startRatio, Math.min(1, trimEnd / dur));
 
-  // Highlight selected rev window
   const selX0 = startRatio * w;
   const selX1 = endRatio * w;
   ctx.fillStyle = "rgba(230, 46, 61, 0.16)";
@@ -134,7 +164,6 @@ function drawWaveformCanvas(
     ctx.fillRect(x + 1, (h - bh) / 2, Math.max(1.5, barW - 2), bh);
   }
 
-  // Trim markers
   ctx.fillStyle = "#f8c448";
   ctx.fillRect(selX0, 0, 2, h);
   ctx.fillRect(Math.max(0, selX1 - 2), 0, 2, h);
@@ -145,7 +174,8 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   inventory,
   settings,
   onSelectCar,
-  onBackToInventory,
+  embeddedInInventory = false,
+  onCollapseInline,
 }) => {
   // Listing picker & auto-match state
   const [listingSearch, setListingSearch] = useState("");
@@ -158,9 +188,10 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   const [customTitle, setCustomTitle] = useState(selectedCar?.title || "");
   const [customPriceEur, setCustomPriceEur] = useState(selectedCar?.priceEur || 0);
 
-  // Uploaded clips state (ALL clips included by default)
+  // Uploaded clips state (ALL clips included by default + Exterior/Interior recognized!)
   const [clips, setClips] = useState<LoadedDirectorClip[]>([]);
   const [analyzingMsg, setAnalyzingMsg] = useState("");
+  const [visionBusy, setVisionBusy] = useState(false);
   const [previewClipIdx, setPreviewClipIdx] = useState(0);
 
   // Color Grading state + interactive split-screen slider
@@ -184,6 +215,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
 
   // Branding & Output toggles
   const [brandingEnabled, setBrandingEnabled] = useState(true);
+  const [zoneIndicatorEnabled, setZoneIndicatorEnabled] = useState(true);
   const [subtitlesEnabled, setSubtitlesEnabled] = useState(true);
   const [outroEnabled, setOutroEnabled] = useState(true);
 
@@ -195,12 +227,12 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   const [renderResult, setRenderResult] = useState<ClipDirectorRenderResult | null>(null);
   const [copiedCaption, setCopiedCaption] = useState(false);
 
-  // Sync car listing data into title, price & Bulgarian script whenever selectedCar changes
+  // Sync car listing data + recognized interior clips into title, price & Bulgarian script
   useEffect(() => {
     if (selectedCar) {
       setCustomTitle(selectedCar.title);
       setCustomPriceEur(selectedCar.priceEur || 0);
-      const auto = buildListingAutoScript(selectedCar);
+      const auto = buildListingAutoScript(selectedCar, "", 0, clips);
       setVoiceoverText(auto.voiceoverText);
       setSocialCaption(auto.socialCaptionBg);
       setHashtags(auto.hashtags);
@@ -226,7 +258,11 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     if (!sharedGraderRef.current) {
       sharedGraderRef.current = new WebGlColorGrader(target.width, target.height);
     }
-    const resolved = resolveEffectiveColorGrade(colorGrade, activePreviewClip);
+    const resolved = resolveEffectiveColorGrade(
+      colorGrade,
+      activePreviewClip,
+      activePreviewClip.zone,
+    );
     renderGradeSplitPreview(
       activePreviewClip.heroCanvas,
       target,
@@ -291,12 +327,57 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     [clips],
   );
   const includedClipsCount = useMemo(() => clips.filter((c) => c.included).length, [clips]);
+  const exteriorClipsCount = useMemo(
+    () => clips.filter((c) => c.included && (c.zone || "exterior") === "exterior").length,
+    [clips],
+  );
+  const interiorClipsCount = useMemo(
+    () => clips.filter((c) => c.included && c.zone === "interior").length,
+    [clips],
+  );
+  const walkaroundClipsCount = useMemo(
+    () => clips.filter((c) => c.included && c.isMixedWalkaround).length,
+    [clips],
+  );
+  const allDetectedInteriorFeatures = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          clips
+            .filter((c) => c.included)
+            .flatMap((c) => c.detectedInteriorFeaturesBg || [])
+            .filter(Boolean),
+        ),
+      ),
+    [clips],
+  );
 
-  // Handle uploading multiple video clips (appends or loads all seamlessly)
+  // Background Neural CLIP Vision refinement on newly uploaded clips (zero API key needed!)
+  const runBackgroundClipNeuralVision = async (targetClips: LoadedDirectorClip[]) => {
+    setVisionBusy(true);
+    try {
+      for (const clip of targetClips) {
+        const patch = await refineClipWithNeuralClipVision(clip);
+        if (patch) {
+          setClips((prev) =>
+            prev.map((c) =>
+              c.clipId === clip.clipId && !c.manualZoneOverride ? { ...c, ...patch } : c,
+            ),
+          );
+        }
+      }
+    } finally {
+      setVisionBusy(false);
+    }
+  };
+
+  // Handle uploading multiple video clips (appends or loads all seamlessly + recognizes Exterior & Interior!)
   const handleAddClips = async (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
     setRenderError("");
-    const files = Array.from(fileList).filter((f) => f.type.startsWith("video/") || /\.(mp4|mov|webm|m4v|mkv)$/i.test(f.name));
+    const files = Array.from(fileList).filter(
+      (f) => f.type.startsWith("video/") || /\.(mp4|mov|webm|m4v|mkv)$/i.test(f.name),
+    );
     if (files.length === 0) {
       setRenderError("Изберете видео файлове (.mp4, .mov, .webm).");
       return;
@@ -324,6 +405,12 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         setPreviewClipIdx(0);
       }
 
+      // Refresh script to reflect recognized interior clips
+      const auto = buildListingAutoScript(selectedCar, customTitle, customPriceEur, merged);
+      setVoiceoverText(auto.voiceoverText);
+      setSocialCaption(auto.socialCaptionBg);
+      setHashtags(auto.hashtags);
+
       // Immediately run fast local filename match against the 155+ live listings if no car chosen yet
       if (!selectedCar && inventory.length > 0) {
         const quickMatches = matchCarListingsFromHints(
@@ -336,26 +423,52 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
           setAutoMatchStatus(`Открити ${quickMatches.length} възможни обяви по имената на клиповете.`);
         }
       }
+
+      // Upgrade every clip's Exterior/Interior recognition via in-browser Neural CLIP Vision!
+      void runBackgroundClipNeuralVision(newlyLoaded);
     }
   };
 
-  const handleAutoIdentifyCar = async () => {
+  const handleAutoIdentifyCarAndInterior = async () => {
     if (!clips.length) {
       setAutoMatchStatus("Първо качете поне 1 видео клип на колата.");
       return;
     }
     setMatchingCar(true);
-    setAutoMatchStatus("Търся колата сред всички активни обяви на IS AUTO Варна...");
+    setAutoMatchStatus("AI разпознава колата от обявите, видеата и детайлите в интериора...");
     try {
-      const res = await autoIdentifyCarFromClips(clips, inventory, settings.geminiApiKey);
+      const res = await autoIdentifyCarAndInteriorFromClips(
+        clips,
+        inventory,
+        settings.geminiApiKey,
+      );
       setAutoMatches(res.matches);
       setAutoMatchStatus(res.detectedSummaryBg);
+
+      let updatedClips = clips;
+      if (Object.keys(res.clipVisionPatches).length > 0) {
+        updatedClips = clips.map((c) => {
+          const patch = res.clipVisionPatches[c.clipIndex];
+          return patch && !c.manualZoneOverride ? { ...c, ...patch } : c;
+        });
+        setClips(updatedClips);
+      }
+
+      let matchedCar = selectedCar;
       if (res.matches.length > 0 && res.matches[0].score >= 82) {
         const found = inventory.find((c) => c.id === res.matches[0].carId);
-        if (found) onSelectCar(found);
+        if (found) {
+          matchedCar = found;
+          onSelectCar(found);
+        }
       }
+
+      const auto = buildListingAutoScript(matchedCar, customTitle, customPriceEur, updatedClips);
+      setVoiceoverText(auto.voiceoverText);
+      setSocialCaption(auto.socialCaptionBg);
+      setHashtags(auto.hashtags);
     } catch (err: any) {
-      setAutoMatchStatus(err?.message || "Грешка при автоматичното търсене.");
+      setAutoMatchStatus(err?.message || "Грешка при автоматичното разпознаване.");
     } finally {
       setMatchingCar(false);
     }
@@ -365,6 +478,71 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     setClips((prev) =>
       prev.map((c) => (c.clipIndex === clipIndex ? { ...c, ...patch } : c)),
     );
+  };
+
+  const handleToggleClipZone = (clip: LoadedDirectorClip) => {
+    const nextZone: PhotoZone = (clip.zone || "exterior") === "exterior" ? "interior" : "exterior";
+    const nextTag: PhotoShotTag = nextZone === "interior" ? "int_cockpit" : "ext_front_34";
+    updateClip(clip.clipIndex, {
+      zone: nextZone,
+      shotTag: nextTag,
+      shotLabelBg: PHOTO_SHOT_LABELS_BG[nextTag],
+      exactBadgeBg: formatShortZoneBadge(nextZone, nextTag),
+      isMixedWalkaround: false,
+      manualZoneOverride: true,
+      visionSource: "manual",
+    });
+  };
+
+  const handleChangeClipShotTag = (clip: LoadedDirectorClip, nextTag: PhotoShotTag) => {
+    const nextZone: PhotoZone = inferZoneFromShotTag(nextTag) || "exterior";
+    updateClip(clip.clipIndex, {
+      zone: nextZone,
+      shotTag: nextTag,
+      shotLabelBg: PHOTO_SHOT_LABELS_BG[nextTag],
+      exactBadgeBg: formatShortZoneBadge(nextZone, nextTag),
+      isMixedWalkaround: false,
+      manualZoneOverride: true,
+      visionSource: "manual",
+    });
+  };
+
+  const handleEditCustomClipBadge = (clip: LoadedDirectorClip) => {
+    const cur = clip.exactBadgeBg || formatShortZoneBadge(clip.zone || "exterior", clip.shotTag);
+    const entered = window.prompt(
+      "Редактирай точния надпис за горния индикатор (ЕКСТЕРИОР / ИНТЕРИОР):",
+      cur,
+    );
+    if (!entered || !entered.trim()) return;
+    const trimmed = entered.trim();
+    const detectedZone: PhotoZone = /^интериор/i.test(trimmed)
+      ? "interior"
+      : /^екстериор/i.test(trimmed)
+        ? "exterior"
+        : clip.zone || "exterior";
+    updateClip(clip.clipIndex, {
+      zone: detectedZone,
+      exactBadgeBg: formatShortZoneBadge(detectedZone, clip.shotTag, trimmed),
+      manualZoneOverride: true,
+      visionSource: "manual",
+    });
+  };
+
+  const handleSortExteriorToInterior = () => {
+    if (clips.length < 2) return;
+    const prevSourceId =
+      carSoundConfig.sourceMode === "from_clip" && carSoundConfig.sourceClipIndex !== null
+        ? clips[carSoundConfig.sourceClipIndex]?.clipId
+        : null;
+    const sorted = sortClipsExteriorThenInterior(clips);
+    setClips(sorted);
+    if (prevSourceId) {
+      const nextIdx = sorted.findIndex((c) => c.clipId === prevSourceId);
+      setCarSoundConfig((prev) => ({
+        ...prev,
+        sourceClipIndex: nextIdx >= 0 ? nextIdx : null,
+      }));
+    }
   };
 
   const moveClip = (idx: number, dir: -1 | 1) => {
@@ -408,7 +586,11 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
       setRenderError(`Не успях да извлека аудио от ${file.name}. Опитайте с MP3, WAV, M4A или MP4.`);
       return;
     }
-    const bestWin = findPeakEngineWindow(decoded.monoSamples, decoded.sampleRate, Math.min(4.2, decoded.durationSec));
+    const bestWin = findPeakEngineWindow(
+      decoded.monoSamples,
+      decoded.sampleRate,
+      Math.min(4.2, decoded.durationSec),
+    );
     setCarSoundRawBuffer(decoded.buffer);
     setCarSoundConfig((prev) => ({
       ...prev,
@@ -430,7 +612,11 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     }
     stopAudioAudition();
     const mono = clip.audioBuffer.getChannelData(0);
-    const bestWin = findPeakEngineWindow(mono, clip.audioBuffer.sampleRate, Math.min(4.2, clip.duration));
+    const bestWin = findPeakEngineWindow(
+      mono,
+      clip.audioBuffer.sampleRate,
+      Math.min(4.2, clip.duration),
+    );
     setCarSoundRawBuffer(clip.audioBuffer);
     setCarSoundConfig((prev) => ({
       ...prev,
@@ -488,7 +674,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     setRendering(true);
     setRenderError("");
     setRenderPct(4);
-    setRenderStage("Подготвям всички клипове, аудио тракове и WebGL Color Grading...");
+    setRenderStage("Подготвям всички клипове, екстериор/интериор, аудио тракове и WebGL Color Grading...");
 
     try {
       if (renderResult?.url) URL.revokeObjectURL(renderResult.url);
@@ -504,6 +690,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         carSoundConfig,
         carSoundRawBuffer,
         brandingEnabled,
+        zoneIndicatorEnabled,
         subtitlesEnabled,
         outroEnabled,
         dealerPhone: settings.branding.phone,
@@ -540,31 +727,25 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
       });
     }
     return null;
-  }, [selectedCar, customPriceEur, customTitle]);
+  }, [selectedCar, customPriceEur]);
 
   const selectedCarHero =
     selectedCar?.photos.find((p) => p.zone === "exterior" && !p.excluded) || selectedCar?.photos[0];
 
   return (
-    <div className="clip-director-root">
+    <div id="inline-clip-director-anchor" className="clip-director-root">
       {/* Top Unified Context Strip */}
       <div className="panel clip-hero-bar">
         <div className="clip-hero-left">
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm"
-            onClick={onBackToInventory}
-            title="Върни се към всички обяви"
-          >
-            <ArrowLeft size={15} /> Обявите ({inventory.length})
-          </button>
           <div>
             <h2 style={{ margin: 0, fontSize: 18, display: "flex", alignItems: "center", gap: 8 }}>
               <Film size={19} style={{ color: "var(--brand-crimson)" }} />
-              Студио Рендер с Реални Клипове — Всички Клипове • Глас • Звук на Колата • Pro Color Grading
+              Вграден Видео & Клип Рендер — Всички Клипове • Екстериор & Интериор AI • Глас • Звук на Колата • Pro Color Grading
             </h2>
             <p style={{ margin: "2px 0 0", fontSize: 12.5, color: "var(--text-secondary)" }}>
-              Директно свързано с обявите на IS AUTO Варна — без отделна страница, 100% локален 1080×1920 H.264 рендер.
+              {embeddedInInventory
+                ? `Вграден директно на една и съща страница с всички ${inventory.length} обяви по-долу — избери кола от картите долу или качи клипове тук.`
+                : `Обединен рендер на IS AUTO Варна — автоматично разпознава външните кадри и интериора във всяко видео.`}
             </p>
           </div>
         </div>
@@ -572,8 +753,18 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
           <span className="spec-chip" style={{ color: "var(--status-emerald)", fontWeight: 700 }}>
             <CheckCircle2 size={13} /> {includedClipsCount}/{clips.length} клипа
           </span>
-          {speechClipCount > 0 && (
+          {exteriorClipsCount > 0 && (
+            <span className="spec-chip" style={{ color: "var(--brand-crimson)", fontWeight: 700 }}>
+              <Sun size={13} /> {exteriorClipsCount} Екстериор
+            </span>
+          )}
+          {interiorClipsCount > 0 && (
             <span className="spec-chip" style={{ color: "var(--status-sky)", fontWeight: 700 }}>
+              🛋️ {interiorClipsCount} Интериор
+            </span>
+          )}
+          {speechClipCount > 0 && (
+            <span className="spec-chip" style={{ color: "var(--status-emerald)", fontWeight: 700 }}>
               <Mic size={13} /> {speechClipCount} с говор
             </span>
           )}
@@ -581,6 +772,17 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
             <span className="spec-chip" style={{ color: "var(--status-amber)", fontWeight: 700 }}>
               <Gauge size={13} /> Звук двигател FX
             </span>
+          )}
+          {embeddedInInventory && onCollapseInline && (
+            <button
+              id="btn-collapse-inline-renderer"
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={onCollapseInline}
+              title="Свий панела за рендер (качените клипове се запазват)"
+            >
+              <ChevronUp size={15} /> Свий панела
+            </button>
           )}
         </div>
       </div>
@@ -595,23 +797,25 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
             <div className="panel-header">
               <div>
                 <h2>1. Кола от обявите на IS AUTO Варна</h2>
-                <p>Избери директно от {inventory.length} активни обяви или намери автоматично от качените клипове</p>
+                <p>
+                  Избери директно от обявите{embeddedInInventory ? " по-долу на страницата" : ""} или
+                  разпознай автоматично колата и интериора от качените видеа
+                </p>
               </div>
               <button
                 id="btn-auto-find-car"
                 type="button"
                 className="btn btn-secondary btn-sm"
                 disabled={matchingCar || clips.length === 0}
-                onClick={handleAutoIdentifyCar}
-                title="Разпознава колата от клиповете и намира точната обява в IS AUTO Варна"
+                onClick={() => void handleAutoIdentifyCarAndInterior()}
+                title="Разпознава колата от обявите, външните клипове и детайлите в интериора"
               >
                 <Wand2 size={14} />
-                {matchingCar ? "Търся в обявите..." : "Намери от клиповете"}
+                {matchingCar ? "AI анализира..." : "AI Разпознай Кола & Интериор"}
               </button>
             </div>
 
             <div className="panel-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-              {/* Searchable Listing Selector */}
               <div className="listing-search-wrap">
                 <div className="search-input-box">
                   <Search size={15} style={{ color: "var(--text-muted)" }} />
@@ -693,7 +897,6 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                 )}
               </div>
 
-              {/* AI Auto-Match Suggestions */}
               {autoMatchStatus && (
                 <div className="alert-banner info" style={{ padding: "8px 12px", fontSize: 12.5 }}>
                   <span>{autoMatchStatus}</span>
@@ -720,7 +923,6 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                 </div>
               )}
 
-              {/* Selected Car Compact Summary Card */}
               {selectedCar ? (
                 <div className="selected-car-banner">
                   {selectedCarHero && (
@@ -795,44 +997,79 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
             </div>
           </section>
 
-          {/* 2. ALL VIDEO CLIPS UPLOADER & MANAGER (100% Used — Zero Drops!) */}
+          {/* 2. ALL VIDEO CLIPS + EXTERIOR & INTERIOR VISION RECOGNITION */}
           <section className="panel">
-            <div className="panel-header">
+            <div className="panel-header" style={{ flexWrap: "wrap", gap: 10 }}>
               <div>
-                <h2>2. Всички видео клипове (100% включване в рендера)</h2>
+                <h2>2. Всички видео клипове — Разпознаване на Видеа & Интериор (100% в рендера)</h2>
                 <p>
-                  Всеки качен клип се включва в монтажа + автоматично разпознаване кога човекът говори
+                  Автоматично разпознава Външни кадри (Екстериор), Интериор (волан, табло, мултимедия, седалки), преходи и човешки говор
                 </p>
               </div>
-              <label className="btn btn-primary btn-sm" style={{ cursor: "pointer" }}>
-                <Upload size={14} /> Добави клипове
-                <input
-                  id="clip-files-input"
-                  type="file"
-                  accept="video/*"
-                  multiple
-                  style={{ display: "none" }}
-                  onChange={(e) => {
-                    void handleAddClips(e.target.files);
-                    e.target.value = "";
-                  }}
-                />
-              </label>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                {clips.length >= 2 && (
+                  <button
+                    id="btn-sort-ext-to-int"
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={handleSortExteriorToInterior}
+                    title="Подрежда автоматично първо Външните видеа (Екстериор), после Преходните и след това Интериора (запазва 100% от клиповете)"
+                  >
+                    <Sparkles size={14} /> Подреди: Екстериор → Интериор
+                  </button>
+                )}
+                <label className="btn btn-primary btn-sm" style={{ cursor: "pointer" }}>
+                  <Upload size={14} /> Добави видео клипове
+                  <input
+                    id="clip-files-input"
+                    type="file"
+                    accept="video/*"
+                    multiple
+                    style={{ display: "none" }}
+                    onChange={(e) => {
+                      void handleAddClips(e.target.files);
+                      e.target.value = "";
+                    }}
+                  />
+                </label>
+              </div>
             </div>
 
             <div className="panel-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-              {analyzingMsg && (
-                <div className="alert-banner info">
-                  <Sparkles size={15} /> {analyzingMsg}
+              {(analyzingMsg || visionBusy) && (
+                <div className="alert-banner info" style={{ fontSize: 12.5 }}>
+                  <Sparkles size={15} />{" "}
+                  {analyzingMsg || "CLIP Vision разпознава екстериор и детайли в интериора по кадри..."}
+                </div>
+              )}
+
+              {clips.length > 0 && (
+                <div className="video-zones-summary-bar">
+                  <span className="zone-pill exterior">
+                    ☀ ВЪНШНИ • ЕКСТЕРИОР ({exteriorClipsCount})
+                  </span>
+                  <span className="zone-pill interior">
+                    🛋️ ВЪТРЕШНИ • ИНТЕРИОР ({interiorClipsCount})
+                  </span>
+                  {walkaroundClipsCount > 0 && (
+                    <span className="spec-chip" style={{ color: "var(--status-amber)", fontWeight: 700 }}>
+                      🔄 {walkaroundClipsCount} преход Отвън → Интериор
+                    </span>
+                  )}
+                  {allDetectedInteriorFeatures.length > 0 && (
+                    <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                      Разпознат интериор: <strong>{allDetectedInteriorFeatures.join(" • ")}</strong>
+                    </span>
+                  )}
                 </div>
               )}
 
               {clips.length === 0 ? (
                 <label className="clip-dropzone">
                   <Upload size={30} style={{ color: "var(--brand-crimson)" }} />
-                  <strong>Пусни всичките си клипове тук или кликни за избор</strong>
+                  <strong>Пусни всичките си видео клипове тук (външни + интериор) или кликни за избор</strong>
                   <span>
-                    Поддържа MP4 / MOV / WebM • Автоматично засича човешки говор и запазва всички клипове
+                    Поддържа MP4 / MOV / WebM • Автоматично разпознава Екстериор, Интериор (волан, табло, седалки, екран) и говор
                   </span>
                   <input
                     type="file"
@@ -847,171 +1084,231 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                 </label>
               ) : (
                 <div className="clips-list">
-                  {clips.map((clip, i) => (
-                    <div
-                      key={clip.clipId}
-                      className={`clip-row-card ${!clip.included ? "muted" : ""} ${previewClipIdx === i ? "preview-active" : ""}`}
-                    >
+                  {clips.map((clip, i) => {
+                    const isInterior = clip.zone === "interior";
+                    const badgeText =
+                      clip.exactBadgeBg ||
+                      formatShortZoneBadge(clip.zone || "exterior", clip.shotTag);
+                    return (
                       <div
-                        className="clip-row-thumb-wrap"
-                        onClick={() => setPreviewClipIdx(i)}
-                        title="Кликни за преглед на Color Grading върху този клип"
+                        key={clip.clipId}
+                        className={`clip-row-card ${!clip.included ? "muted" : ""} ${previewClipIdx === i ? "preview-active" : ""}`}
                       >
-                        <img src={clip.thumbDataUrl} alt={clip.filename} className="clip-row-thumb" />
-                        <span className="clip-num-badge">#{i + 1}</span>
-                        <span className="clip-dur-badge">{clip.duration.toFixed(1)}s</span>
-                      </div>
-
-                      <div className="clip-row-body">
-                        <div className="clip-row-top">
-                          <label className="clip-include-check">
-                            <input
-                              type="checkbox"
-                              checked={clip.included}
-                              onChange={(e) => updateClip(i, { included: e.target.checked })}
-                            />
-                            <strong title={clip.filename}>{clip.filename}</strong>
-                          </label>
-                          <div className="clip-row-badges">
-                            {clip.hasHumanSpeech ? (
-                              <span className="clip-speech-pill">
-                                <Mic size={11} /> Говор (
-                                {clip.speechIntervals[0]?.startSec.toFixed(1)}s–
-                                {clip.speechIntervals[clip.speechIntervals.length - 1]?.endSec.toFixed(1)}s)
-                              </span>
-                            ) : clip.hasAudioTrack ? (
-                              <span className="clip-audio-pill">🔊 Аудио</span>
-                            ) : (
-                              <span className="clip-audio-pill">🔇 Без звук</span>
-                            )}
-                            <span className="clip-audio-pill">
-                              {clip.width}×{clip.height}
-                            </span>
-                          </div>
+                        <div
+                          className="clip-row-thumb-wrap"
+                          onClick={() => setPreviewClipIdx(i)}
+                          title="Кликни за преглед на Color Grading върху този клип"
+                        >
+                          <img src={clip.thumbDataUrl} alt={clip.filename} className="clip-row-thumb" />
+                          <span className="clip-num-badge">#{i + 1}</span>
+                          <span className={`clip-zone-corner ${isInterior ? "interior" : "exterior"}`}>
+                            {isInterior ? "ИНТЕРИОР" : "ЕКСТЕРИОР"}
+                          </span>
+                          <span className="clip-dur-badge">{clip.duration.toFixed(1)}s</span>
                         </div>
 
-                        <div className="clip-row-controls">
-                          <div className="role-segment-group">
-                            {(
-                              [
-                                { id: "speech", label: "🎙️ Говор (100%)" },
-                                { id: "broll", label: "🎬 B-roll" },
-                                { id: "car_sound", label: "🏎️ Двигател" },
-                              ] as Array<{ id: ClipAudioRole; label: string }>
-                            ).map((r) => (
-                              <button
-                                key={r.id}
-                                type="button"
-                                className={`role-chip ${clip.audioRole === r.id ? "active" : ""}`}
-                                onClick={() => {
-                                  updateClip(i, { audioRole: r.id });
-                                  if (r.id === "car_sound" && clip.audioBuffer) {
-                                    handleUseClipAsCarSound(clip);
-                                  }
-                                }}
+                        <div className="clip-row-body">
+                          <div className="clip-row-top">
+                            <label className="clip-include-check">
+                              <input
+                                type="checkbox"
+                                checked={clip.included}
+                                onChange={(e) => updateClip(i, { included: e.target.checked })}
+                              />
+                              <strong title={clip.filename}>{clip.filename}</strong>
+                            </label>
+                            <div className="clip-row-badges">
+                              <span
+                                className={`clip-vision-pill ${isInterior ? "interior" : "exterior"}`}
+                                title={`Разпознато чрез ${clip.visionSource === "gemini_vision" ? "Gemini Vision" : clip.visionSource === "clip_neural" ? "CLIP Vision AI" : clip.visionSource === "manual" ? "ръчен избор" : "оптичен анализ"}`}
                               >
-                                {r.label}
-                              </button>
-                            ))}
+                                {isInterior ? "🛋️ " : "☀ "}
+                                {badgeText}
+                                {clip.zoneConfidence ? ` (${Math.round(clip.zoneConfidence * 100)}%)` : ""}
+                              </span>
+
+                              {clip.isMixedWalkaround && (
+                                <span className="clip-walkaround-pill">
+                                  🔄 Преход към интериор ({clip.walkaroundTransitionSec?.toFixed(1) || "~"}s)
+                                </span>
+                              )}
+
+                              {clip.hasHumanSpeech ? (
+                                <span className="clip-speech-pill">
+                                  <Mic size={11} /> Говор (
+                                  {clip.speechIntervals[0]?.startSec.toFixed(1)}s–
+                                  {clip.speechIntervals[clip.speechIntervals.length - 1]?.endSec.toFixed(1)}s)
+                                </span>
+                              ) : clip.hasAudioTrack ? (
+                                <span className="clip-audio-pill">🔊 Аудио</span>
+                              ) : (
+                                <span className="clip-audio-pill">🔇 Без звук</span>
+                              )}
+                            </div>
                           </div>
 
-                          <div className="clip-trim-inputs">
-                            <label>
-                              От
-                              <input
-                                type="number"
-                                step="0.1"
-                                min={0}
-                                max={Math.max(0, clip.duration - 0.3)}
-                                value={clip.trimStartSec}
-                                onChange={(e) =>
-                                  updateClip(i, {
-                                    trimStartSec: Math.max(
-                                      0,
-                                      Math.min(clip.trimEndSec - 0.3, Number(e.target.value) || 0),
-                                    ),
-                                  })
-                                }
-                              />
-                              s
-                            </label>
-                            <label>
-                              До
-                              <input
-                                type="number"
-                                step="0.1"
-                                min={0.3}
-                                max={clip.duration}
-                                value={clip.trimEndSec}
-                                onChange={(e) =>
-                                  updateClip(i, {
-                                    trimEndSec: Math.max(
-                                      clip.trimStartSec + 0.3,
-                                      Math.min(clip.duration, Number(e.target.value) || clip.duration),
-                                    ),
-                                  })
-                                }
-                              />
-                              s
-                            </label>
-                          </div>
-
-                          <div className="clip-order-btns">
-                            {clip.audioBuffer && (
+                          {/* Interior / Exterior Vision Controls + Audio Role + Trim */}
+                          <div className="clip-row-controls">
+                            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                               <button
                                 type="button"
                                 className="btn btn-ghost btn-sm"
-                                title="Използвай звука от този клип като обработен звук на колата"
-                                onClick={() => handleUseClipAsCarSound(clip)}
+                                onClick={() => handleToggleClipZone(clip)}
+                                title="Смени Екстериор ↔ Интериор с 1 клик"
                               >
-                                <Gauge size={13} />
+                                <ArrowLeftRight size={12} />{" "}
+                                {isInterior ? "Към Екстериор" : "Към Интериор"}
                               </button>
-                            )}
-                            <button
-                              type="button"
-                              className="btn btn-ghost btn-sm"
-                              disabled={i === 0}
-                              onClick={() => moveClip(i, -1)}
-                              title="Премести нагоре"
-                            >
-                              <ArrowUp size={13} />
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-ghost btn-sm"
-                              disabled={i === clips.length - 1}
-                              onClick={() => moveClip(i, 1)}
-                              title="Премести надолу"
-                            >
-                              <ArrowDown size={13} />
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-ghost btn-sm"
-                              onClick={() => removeClip(i)}
-                              title="Премахни клипа"
-                            >
-                              <Trash2 size={13} />
-                            </button>
+
+                              <select
+                                aria-label="Точен кадър (Екстериор / Интериор)"
+                                className="clip-shot-select"
+                                value={clip.shotTag || (isInterior ? "int_cockpit" : "ext_front_34")}
+                                onChange={(e) =>
+                                  handleChangeClipShotTag(clip, e.target.value as PhotoShotTag)
+                                }
+                              >
+                                {QUICK_SHOT_TAG_OPTIONS.map((opt) => (
+                                  <option key={opt.tag} value={opt.tag}>
+                                    {opt.label}
+                                  </option>
+                                ))}
+                              </select>
+
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-sm"
+                                onClick={() => handleEditCustomClipBadge(clip)}
+                                title="Редактирай точния надпис за горния индикатор"
+                              >
+                                <Pencil size={12} />
+                              </button>
+                            </div>
+
+                            <div className="role-segment-group">
+                              {(
+                                [
+                                  { id: "speech", label: "🎙️ Говор" },
+                                  { id: "broll", label: "🎬 Кадър" },
+                                  { id: "car_sound", label: "🏎️ Двигател" },
+                                ] as Array<{ id: ClipAudioRole; label: string }>
+                              ).map((r) => (
+                                <button
+                                  key={r.id}
+                                  type="button"
+                                  className={`role-chip ${clip.audioRole === r.id ? "active" : ""}`}
+                                  onClick={() => {
+                                    updateClip(i, { audioRole: r.id });
+                                    if (r.id === "car_sound" && clip.audioBuffer) {
+                                      handleUseClipAsCarSound(clip);
+                                    }
+                                  }}
+                                >
+                                  {r.label}
+                                </button>
+                              ))}
+                            </div>
+
+                            <div className="clip-trim-inputs">
+                              <label>
+                                От
+                                <input
+                                  type="number"
+                                  step="0.1"
+                                  min={0}
+                                  max={Math.max(0, clip.duration - 0.3)}
+                                  value={clip.trimStartSec}
+                                  onChange={(e) =>
+                                    updateClip(i, {
+                                      trimStartSec: Math.max(
+                                        0,
+                                        Math.min(clip.trimEndSec - 0.3, Number(e.target.value) || 0),
+                                      ),
+                                    })
+                                  }
+                                />
+                                s
+                              </label>
+                              <label>
+                                До
+                                <input
+                                  type="number"
+                                  step="0.1"
+                                  min={0.3}
+                                  max={clip.duration}
+                                  value={clip.trimEndSec}
+                                  onChange={(e) =>
+                                    updateClip(i, {
+                                      trimEndSec: Math.max(
+                                        clip.trimStartSec + 0.3,
+                                        Math.min(clip.duration, Number(e.target.value) || clip.duration),
+                                      ),
+                                    })
+                                  }
+                                />
+                                s
+                              </label>
+                            </div>
+
+                            <div className="clip-order-btns">
+                              {clip.audioBuffer && (
+                                <button
+                                  type="button"
+                                  className="btn btn-ghost btn-sm"
+                                  title="Използвай звука от този клип като обработен звук на колата"
+                                  onClick={() => handleUseClipAsCarSound(clip)}
+                                >
+                                  <Gauge size={13} />
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-sm"
+                                disabled={i === 0}
+                                onClick={() => moveClip(i, -1)}
+                                title="Премести нагоре"
+                              >
+                                <ArrowUp size={13} />
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-sm"
+                                disabled={i === clips.length - 1}
+                                onClick={() => moveClip(i, 1)}
+                                title="Премести надолу"
+                              >
+                                <ArrowDown size={13} />
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-sm"
+                                onClick={() => removeClip(i)}
+                                title="Премахни клипа"
+                              >
+                                <Trash2 size={13} />
+                              </button>
+                            </div>
                           </div>
                         </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
           </section>
 
-          {/* 3. PROFESSIONAL COLOR GRADING STUDIO (WebGL2 Cinema + Live Before/After Split) */}
+          {/* 3. PROFESSIONAL COLOR GRADING STUDIO (WebGL2 Cinema + Interior Cabin Lift) */}
           <section className="panel">
             <div className="panel-header">
               <div>
                 <h2 style={{ display: "flex", alignItems: "center", gap: 8 }}>
                   <Palette size={17} style={{ color: "var(--brand-crimson)" }} />
-                  3. Професионален Color Grading (WebGL2 Cinema Engine)
+                  3. Професионален Color Grading (WebGL2 Cinema + Интериор Баланс)
                 </h2>
-                <p>ACES Filmic S-Curve, 3-Way Split Toning, защита на кожата, GPU Clarity и авто-баланс между клиповете</p>
+                <p>
+                  ACES Filmic S-Curve, 3-Way Split Toning, защита на кожата и автоматично просветляване на тъмните сенки в интериора
+                </p>
               </div>
               <button
                 type="button"
@@ -1023,7 +1320,6 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
             </div>
 
             <div className="panel-body" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-              {/* Preset Cards */}
               <div className="grade-preset-grid">
                 {PRESET_ORDER.map((pid) => {
                   const p = COLOR_GRADE_PRESETS[pid];
@@ -1048,13 +1344,12 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                 })}
               </div>
 
-              {/* Live Draggable Before/After Split-Screen Preview */}
               {activePreviewClip ? (
                 <div className="grade-compare-box">
                   <div className="grade-compare-header">
                     <span style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
                       Реален WebGL преглед: <strong>Клип #{activePreviewClip.clipIndex + 1}</strong>{" "}
-                      (плъзни за ПРЕДИ / СЛЕД)
+                      ({activePreviewClip.zone === "interior" ? "🛋️ ИНТЕРИОР" : "☀ ЕКСТЕРИОР"} — плъзни за ПРЕДИ / СЛЕД)
                     </span>
                     {clips.length > 1 && (
                       <div style={{ display: "flex", gap: 4 }}>
@@ -1065,7 +1360,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                             className={`btn btn-sm ${previewClipIdx === idx ? "btn-primary" : "btn-ghost"}`}
                             onClick={() => setPreviewClipIdx(idx)}
                           >
-                            К{idx + 1}
+                            К{idx + 1} {c.zone === "interior" ? "🛋️" : "☀"}
                           </button>
                         ))}
                       </div>
@@ -1104,7 +1399,6 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                 </div>
               )}
 
-              {/* Primary Intensity + Per-Clip Auto-Match */}
               <div className="grade-controls-row">
                 <label className="slider-control" style={{ flex: 1 }}>
                   <div className="slider-head">
@@ -1130,7 +1424,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                       setColorGrade((prev) => ({ ...prev, autoMatchClips: e.target.checked }))
                     }
                   />
-                  <span>Авто-изравняване на експозиция/цвят между клиповете</span>
+                  <span>Авто-изравняване + Интериор сенки</span>
                 </label>
               </div>
 
@@ -1141,7 +1435,9 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                 onClick={() => setShowFineGradeSliders((v) => !v)}
               >
                 <Sliders size={14} />{" "}
-                {showFineGradeSliders ? "Скрий фините настройки" : "Фини Pro настройки (Сенки, Светлини, Clarity, Винетка)"}
+                {showFineGradeSliders
+                  ? "Скрий фините настройки"
+                  : "Фини Pro настройки (Сенки Салон, Светлини, Clarity, Винетка)"}
               </button>
 
               {showFineGradeSliders && (
@@ -1188,7 +1484,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
               <div>
                 <h2 style={{ display: "flex", alignItems: "center", gap: 8 }}>
                   <Mic size={17} style={{ color: "var(--status-sky)" }} />
-                  4. Глас на човека & БГ Озвучаване
+                  4. Глас на човека & БГ Озвучаване (Екстериор + Интериор)
                 </h2>
                 <p>Запазва, изчиства и усилва гласа на говорещия в клиповете — никога не се заглушава!</p>
               </div>
@@ -1324,13 +1620,18 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                         type="button"
                         className="btn btn-secondary btn-sm"
                         onClick={() => {
-                          const gen = buildListingAutoScript(selectedCar, customTitle, customPriceEur);
+                          const gen = buildListingAutoScript(
+                            selectedCar,
+                            customTitle,
+                            customPriceEur,
+                            clips,
+                          );
                           setVoiceoverText(gen.voiceoverText);
                           setSocialCaption(gen.socialCaptionBg);
                           setHashtags(gen.hashtags);
                         }}
                       >
-                        <Sparkles size={13} /> Обнови текста от обявата
+                        <Sparkles size={13} /> Обнови текста (Обява + Интериор)
                       </button>
                     </div>
                   </div>
@@ -1341,7 +1642,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                       rows={3}
                       value={voiceoverText}
                       onChange={(e) => setVoiceoverText(e.target.value)}
-                      placeholder="Сценарият се попълва автоматично от избраната обява..."
+                      placeholder="Сценарият се попълва автоматично от избраната обява и разпознатия интериор..."
                     />
                   </label>
                 </div>
@@ -1377,7 +1678,6 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
             </div>
 
             <div className="panel-body" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-              {/* Quick source picker from already uploaded video clips */}
               {clips.some((c) => c.audioBuffer) && (
                 <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
                   <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
@@ -1468,7 +1768,6 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                     </div>
                   </div>
 
-                  {/* Interactive Waveform Visualization */}
                   <canvas
                     ref={waveformCanvasRef}
                     width={720}
@@ -1476,7 +1775,6 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                     className="car-sound-waveform"
                   />
 
-                  {/* Trim Start/End + Placement */}
                   <div className="fine-sliders-grid">
                     <label className="slider-control">
                       <div className="slider-head">
@@ -1519,7 +1817,6 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                     </label>
                   </div>
 
-                  {/* 4 Automotive DSP FX Presets */}
                   <div className="engine-preset-grid">
                     {CAR_SOUND_PRESETS.map((p) => (
                       <button
@@ -1534,7 +1831,6 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                     ))}
                   </div>
 
-                  {/* Audio Cleanup & Punch Sliders */}
                   <div className="fine-sliders-grid">
                     <label className="slider-control">
                       <div className="slider-head">
@@ -1610,7 +1906,6 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                     </label>
                   </div>
 
-                  {/* Placement in final video */}
                   <div className="two-col-form">
                     <label className="form-field">
                       <span>Къде да се вгради звукът във видеото?</span>
@@ -1680,28 +1975,41 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
               <div>
                 <h2>Монтажен План & Рендер</h2>
                 <p>
-                  {timeline.includedClipIndices.length} клипа • {timeline.totalDurationSec.toFixed(1)} сек. • 1080×1920 9:16
+                  {timeline.includedClipIndices.length} клипа ({exteriorClipsCount} Екст. / {interiorClipsCount} Инт.) •{" "}
+                  {timeline.totalDurationSec.toFixed(1)} сек. • 1080×1920 9:16
                 </p>
               </div>
             </div>
 
             <div className="panel-body" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-              {/* Visual Multi-Track Timeline */}
               {timeline.segments.length > 0 ? (
                 <div className="multitrack-box">
-                  <div className="track-label">ВИДЕО (Всички {timeline.includedClipIndices.length} клипа)</div>
+                  <div className="track-label">
+                    ВИДЕО ({exteriorClipsCount} Екстериор • {interiorClipsCount} Интериор)
+                  </div>
                   <div className="track-bar">
                     {timeline.segments.map((seg) => {
                       const pct =
                         ((seg.outEnd - seg.outStart) / Math.max(0.1, timeline.totalDurationSec)) * 100;
+                      const srcClip = clips.find((c) => c.clipIndex === seg.clipIndex);
+                      const isInt = srcClip?.zone === "interior";
                       return (
                         <div
                           key={`${seg.clipId}_${seg.idx}`}
-                          className={`track-block video ${seg.hasHumanSpeech ? "speech" : seg.audioRole === "car_sound" ? "engine" : ""}`}
+                          className={`track-block video ${
+                            seg.hasHumanSpeech
+                              ? "speech"
+                              : seg.audioRole === "car_sound"
+                                ? "engine"
+                                : isInt
+                                  ? "interior"
+                                  : ""
+                          }`}
                           style={{ width: `${Math.max(4, pct)}%` }}
-                          title={`Клип #${seg.clipIndex + 1}: ${seg.startSec}s–${seg.endSec}s`}
+                          title={`Клип #${seg.clipIndex + 1} (${srcClip?.exactBadgeBg || "ЕКСТЕРИОР"}): ${seg.startSec}s–${seg.endSec}s`}
                         >
                           К{seg.clipIndex + 1}
+                          {isInt ? "🛋️" : "☀"}
                         </div>
                       );
                     })}
@@ -1764,11 +2072,10 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                 </div>
               ) : (
                 <div style={{ fontSize: 13, color: "var(--text-muted)", textAlign: "center", padding: 12 }}>
-                  Качете видео клипове, за да видите пълния монтажен план.
+                  Качете видео клипове, за да видите пълния монтажен план (Екстериор + Интериор).
                 </div>
               )}
 
-              {/* Quick Output Toggles */}
               <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                 <label className="toggle-pill">
                   <input
@@ -1777,6 +2084,14 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                     onChange={(e) => setBrandingEnabled(e.target.checked)}
                   />
                   <span>IS AUTO Варна брандинг + Цена & Лизинг</span>
+                </label>
+                <label className="toggle-pill">
+                  <input
+                    type="checkbox"
+                    checked={zoneIndicatorEnabled}
+                    onChange={(e) => setZoneIndicatorEnabled(e.target.checked)}
+                  />
+                  <span>Индикатор ЕКСТЕРИОР / ИНТЕРИОР горе вдясно</span>
                 </label>
                 <label className="toggle-pill">
                   <input
@@ -1796,7 +2111,6 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                 </label>
               </div>
 
-              {/* Render Action Button */}
               <button
                 id="btn-render-unified-clips"
                 type="button"
@@ -1820,7 +2134,6 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                 </div>
               )}
 
-              {/* Rendered Video Player + Download + Caption */}
               {renderResult && (
                 <div className="rendered-output-box">
                   <div className="alert-banner success" style={{ fontSize: 12.5, padding: "8px 10px" }}>

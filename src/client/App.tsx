@@ -21,7 +21,7 @@ import { InventoryView } from "./components/InventoryView";
 import { PriceChangesView } from "./components/PriceChangesView";
 import { StudioEditorView } from "./components/StudioEditorView";
 
-type StudioTab = "inventory" | "clips" | "prices" | "studio" | "autopilot" | "archive";
+type StudioTab = "inventory" | "prices" | "studio" | "autopilot" | "archive";
 
 const LS_PRINTED_PRICES = "isauto_price_printed_v1";
 
@@ -38,6 +38,10 @@ function loadPrintedPriceMap(): Record<string, PrintedPriceMarker> {
 
 export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<StudioTab>("inventory");
+  const [inlineRendererOpen, setInlineRendererOpen] = useState(false);
+  const [studioSourceMode, setStudioSourceMode] = useState<"video_clips" | "listing_photos">(
+    "video_clips",
+  );
   const [loading, setLoading] = useState(true);
   const [globalError, setGlobalError] = useState("");
   const [runtimeMode, setRuntimeMode] = useState<"node_server" | "static_cloud">("static_cloud");
@@ -231,17 +235,27 @@ export const App: React.FC = () => {
 
   const handleSelectCarForClips = (car: ClientCarListing) => {
     setSelectedCarId(car.id);
-    setActiveTab("clips");
-    window.scrollTo({ top: 0, behavior: "smooth" });
+    setActiveTab("inventory");
+    setInlineRendererOpen(true);
+    window.requestAnimationFrame(() => {
+      const el = document.getElementById("inline-clip-director-anchor");
+      if (el) {
+        el.scrollIntoView({ behavior: "smooth", block: "start" });
+      } else {
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      }
+    });
   };
 
   const handleSelectCarForStudio = (car: ClientCarListing) => {
     setSelectedCarId(car.id);
+    setStudioSourceMode("listing_photos");
     setActiveTab("studio");
   };
 
   const handleQuickRenderCar = async (car: ClientCarListing) => {
     setSelectedCarId(car.id);
+    setStudioSourceMode("listing_photos");
     setActiveTab("studio");
   };
 
@@ -249,7 +263,8 @@ export const App: React.FC = () => {
     const res = await studioApi.importListing(params);
     setInventory(res.inventory);
     setSelectedCarId(res.car.id);
-    setActiveTab("studio");
+    setInlineRendererOpen(true);
+    setActiveTab("inventory");
   };
 
   const handleToggleOutdoorManual = async (carId: string, isOutdoor: boolean) => {
@@ -322,6 +337,10 @@ export const App: React.FC = () => {
     ).length;
   }, [inventory, printedMap]);
 
+  const showEmbeddedClipDirector =
+    (activeTab === "inventory" && inlineRendererOpen) ||
+    (activeTab === "studio" && studioSourceMode === "video_clips");
+
   return (
     <div className="studio-shell">
       <header className="studio-topbar no-print">
@@ -333,7 +352,7 @@ export const App: React.FC = () => {
           </div>
           <div className="brand-heading">
             <h1>Автокъща IS AUTO — Видео Студио & Автопилот</h1>
-            <p>Автоматично следене БЕЗ шатра • Екстериор ↔ Интериор Синхрон • Google BG TTS</p>
+            <p>Обяви + Вграден Видео & Интериор Рендер • Pro Color Grading • БГ Озвучаване</p>
           </div>
         </div>
 
@@ -345,20 +364,8 @@ export const App: React.FC = () => {
             onClick={() => setActiveTab("inventory")}
           >
             <Car size={16} />
-            Автопарк
+            Автопарк & Рендер
             <span className="nav-badge">{inventory.filter((c) => c.isOutdoorDaylight).length}</span>
-          </button>
-
-          <button
-            id="nav-clips"
-            type="button"
-            className={`nav-tab ${activeTab === "clips" ? "active" : ""}`}
-            onClick={() => setActiveTab("clips")}
-            title="Рендер с реални видео клипове — Всички клипове, човешки глас, звук на колата и Pro Color Grading"
-          >
-            <Film size={16} />
-            Клип Рендер
-            <span className="nav-badge nav-badge-crimson">PRO</span>
           </button>
 
           <button
@@ -382,7 +389,7 @@ export const App: React.FC = () => {
             onClick={() => setActiveTab("studio")}
           >
             <Clapperboard size={16} />
-            Фото Студио
+            Видео Студио
           </button>
 
           <button
@@ -449,14 +456,49 @@ export const App: React.FC = () => {
           </div>
         ) : (
           <>
-            {/* Keep ClipDirectorView mounted when switching to Обявите so uploaded clips & car sound are never lost */}
-            <div style={{ display: activeTab === "clips" ? "block" : "none" }}>
+            {activeTab === "studio" && (
+              <div className="panel studio-mode-switcher" style={{ marginBottom: 16 }}>
+                <button
+                  id="btn-studio-mode-clips"
+                  type="button"
+                  className={`studio-mode-btn ${studioSourceMode === "video_clips" ? "active" : ""}`}
+                  onClick={() => setStudioSourceMode("video_clips")}
+                >
+                  <Film size={16} />
+                  <div>
+                    <strong>Рендер с Видео Клипове (Всички клипове + Интериор AI)</strong>
+                    <span>Човешки глас • Звук на двигателя с ефект • WebGL2 Pro Color Grading</span>
+                  </div>
+                </button>
+                <button
+                  id="btn-studio-mode-photos"
+                  type="button"
+                  className={`studio-mode-btn ${studioSourceMode === "listing_photos" ? "active" : ""}`}
+                  onClick={() => setStudioSourceMode("listing_photos")}
+                >
+                  <Clapperboard size={16} />
+                  <div>
+                    <strong>Рендер със Снимки от Обявата</strong>
+                    <span>Синхронизация на външни и вътрешни снимки от обявата + БГ диктор</span>
+                  </div>
+                </button>
+              </div>
+            )}
+
+            {/* Single persistent embedded ClipDirectorView: renders inline right above the 155 listings on Автопарк OR inside Видео Студио without ever losing uploaded clips */}
+            <div
+              style={{
+                display: showEmbeddedClipDirector ? "block" : "none",
+                marginBottom: activeTab === "inventory" && inlineRendererOpen ? 22 : 0,
+              }}
+            >
               <ClipDirectorView
                 selectedCar={selectedCar}
                 inventory={inventory}
                 settings={settings}
                 onSelectCar={(c) => setSelectedCarId(c ? c.id : null)}
-                onBackToInventory={() => setActiveTab("inventory")}
+                embeddedInInventory={activeTab === "inventory"}
+                onCollapseInline={() => setInlineRendererOpen(false)}
               />
             </div>
 
@@ -468,6 +510,9 @@ export const App: React.FC = () => {
                 runtimeMode={runtimeMode}
                 scanState={scanState}
                 printedMap={printedMap}
+                activeSelectedCarId={selectedCar?.id || null}
+                inlineRendererOpen={inlineRendererOpen}
+                onToggleInlineRenderer={() => setInlineRendererOpen((v) => !v)}
                 onOpenPricesTab={() => setActiveTab("prices")}
                 onRunWatcherScan={handleRunWatcherScan}
                 onSaveWatcherConfig={handleSaveWatcherConfig}
@@ -477,34 +522,36 @@ export const App: React.FC = () => {
                 onImportListing={handleImportListing}
                 onToggleOutdoorManual={handleToggleOutdoorManual}
               />
-            ) : activeTab === "clips" ? null : activeTab === "prices" ? (
-          <PriceChangesView
-            inventory={inventory}
-            runtimeMode={runtimeMode}
-            printedMap={printedMap}
-            onTogglePrinted={handleTogglePrinted}
-            onMarkManyPrinted={handleMarkManyPrinted}
-            onCheckPricesNow={handleCheckPricesNow}
-            onSelectCarForStudio={handleSelectCarForStudio}
-          />
-        ) : activeTab === "studio" ? (
-          <StudioEditorView
-            car={selectedCar}
-            allCars={inventory}
-            settings={settings}
-            latestJobForCar={latestJobForSelectedCar}
-            onSelectCar={(c) => setSelectedCarId(c.id)}
-            onOpenPricesTab={() => setActiveTab("prices")}
-            onCarUpdated={(updated) =>
-              setInventory((prev) => prev.map((c) => (c.id === updated.id ? updated : c)))
-            }
-            onJobCompleted={(job) =>
-              setJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)])
-            }
-            onSettingsSaved={(s) => setSettings(s)}
-            onPublishJob={handlePublishJob}
-          />
-        ) : activeTab === "autopilot" ? (
+            ) : activeTab === "prices" ? (
+              <PriceChangesView
+                inventory={inventory}
+                runtimeMode={runtimeMode}
+                printedMap={printedMap}
+                onTogglePrinted={handleTogglePrinted}
+                onMarkManyPrinted={handleMarkManyPrinted}
+                onCheckPricesNow={handleCheckPricesNow}
+                onSelectCarForStudio={handleSelectCarForStudio}
+              />
+            ) : activeTab === "studio" ? (
+              studioSourceMode === "listing_photos" ? (
+                <StudioEditorView
+                  car={selectedCar}
+                  allCars={inventory}
+                  settings={settings}
+                  latestJobForCar={latestJobForSelectedCar}
+                  onSelectCar={(c) => setSelectedCarId(c.id)}
+                  onOpenPricesTab={() => setActiveTab("prices")}
+                  onCarUpdated={(updated) =>
+                    setInventory((prev) => prev.map((c) => (c.id === updated.id ? updated : c)))
+                  }
+                  onJobCompleted={(job) =>
+                    setJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)])
+                  }
+                  onSettingsSaved={(s) => setSettings(s)}
+                  onPublishJob={handlePublishJob}
+                />
+              ) : null
+            ) : activeTab === "autopilot" ? (
           <AutopilotView
             autopilot={autopilot}
             sofiaTimeText={sofiaTimeText}

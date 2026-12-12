@@ -1,5 +1,11 @@
 import { calculateCarLeasingQuote } from "./leasing-calculator";
-import type { CarListing } from "./types";
+import {
+  formatShortZoneBadge,
+  inferZoneFromShotTag,
+  PHOTO_SHOT_LABELS_BG,
+} from "./photo-shot-tags";
+import { categorizeExtras } from "./script-sync";
+import type { CarListing, PhotoShotTag, PhotoZone } from "./types";
 
 export const IS_AUTO_DEALER = {
   name: "IS AUTO Варна",
@@ -236,6 +242,14 @@ export interface SpeechInterval {
 
 export type ClipAudioRole = "speech" | "broll" | "car_sound";
 
+export interface ClipKeyframeVision {
+  tSec: number;
+  zone: PhotoZone; // "exterior" | "interior"
+  shotTag: PhotoShotTag;
+  exactBadgeBg: string;
+  confidence: number;
+}
+
 export interface ClipOpticalSummary {
   clipIndex: number;
   clipId: string;
@@ -267,6 +281,18 @@ export interface ClipOpticalSummary {
   included: boolean;
   trimStartSec: number;
   trimEndSec: number;
+  // Video & Interior Vision Recognition fields
+  zone?: PhotoZone;
+  zoneConfidence?: number;
+  shotTag?: PhotoShotTag;
+  shotLabelBg?: string;
+  exactBadgeBg?: string;
+  visionSource?: "heuristic" | "clip_neural" | "gemini_vision" | "manual";
+  isMixedWalkaround?: boolean;
+  walkaroundTransitionSec?: number | null;
+  keyframeVisions?: ClipKeyframeVision[];
+  detectedInteriorFeaturesBg?: string[];
+  manualZoneOverride?: boolean;
 }
 
 export type VoiceMixMode = "smart_human_first" | "human_only" | "ai_narrator_lead";
@@ -455,8 +481,9 @@ export function resolveEffectiveColorGrade(
   config: ColorGradeConfig,
   clipOptical?: Pick<
     ClipOpticalSummary,
-    "autoExposureOffset" | "autoTempOffset" | "autoShadowsLift" | "autoHighlightsRecover"
+    "autoExposureOffset" | "autoTempOffset" | "autoShadowsLift" | "autoHighlightsRecover" | "zone"
   > | null,
+  activeFrameZone?: PhotoZone | null,
 ): ResolvedColorGradeUniforms {
   const preset = COLOR_GRADE_PRESETS[config.preset] || COLOR_GRADE_PRESETS.luxury_auto_cinema;
   const k = clamp(config.intensity, 0, 1);
@@ -491,10 +518,20 @@ export function resolveEffectiveColorGrade(
     };
   }
 
-  const autoExp = config.autoMatchClips && clipOptical ? clipOptical.autoExposureOffset : 0;
+  const effectiveZone = activeFrameZone || clipOptical?.zone || null;
+  const isInteriorFrame = config.autoMatchClips && effectiveZone === "interior";
+
+  const autoExp =
+    (config.autoMatchClips && clipOptical ? clipOptical.autoExposureOffset : 0) +
+    (isInteriorFrame ? 0.04 : 0);
   const autoTemp = config.autoMatchClips && clipOptical ? clipOptical.autoTempOffset : 0;
-  const autoShad = config.autoMatchClips && clipOptical ? clipOptical.autoShadowsLift : 0;
-  const autoHigh = config.autoMatchClips && clipOptical ? clipOptical.autoHighlightsRecover : 0;
+  // Lift dark cabin shadows (black leather, steering wheel buttons, console) & protect bright windows
+  const autoShad =
+    (config.autoMatchClips && clipOptical ? clipOptical.autoShadowsLift : 0) +
+    (isInteriorFrame ? 0.14 : 0);
+  const autoHigh =
+    (config.autoMatchClips && clipOptical ? clipOptical.autoHighlightsRecover : 0) +
+    (isInteriorFrame ? -0.09 : 0);
 
   return {
     enabled: true,
@@ -1230,14 +1267,315 @@ export function buildAllClipsTimeline(params: {
   };
 }
 
+export interface VideoFrameSpatialStats {
+  meanLuma: number;
+  topBandLuma: number; // upper 24% of frame (bright sky outdoors vs dark headliner indoors)
+  midBandLuma: number; // middle 46% of frame
+  botBandLuma: number; // lower 30% of frame (asphalt outdoors vs dark dashboard/seats indoors)
+  topSkyBlueRatio: number; // 0..1 fraction of pixels in top band with blue/bright sky signature
+  darkCabinShadowRatio: number; // 0..1 fraction of frame in deep cabin shadow (< 46 luma)
+  centerScreenGlowRatio: number; // 0..1 bright neutral/blue infotainment screen or gauge cluster pixels inside dark surround
+  meanSaturation: number;
+}
+
+/**
+ * Fast (< 2ms) deterministic optical + filename classifier distinguishing Exterior vs Interior
+ * car video frames, providing an instant zero-latency baseline before neural CLIP / Gemini Vision runs.
+ */
+export function classifyVideoFrameOpticalInterior(
+  stats: VideoFrameSpatialStats,
+  filenameHint = "",
+): {
+  zone: PhotoZone;
+  shotTag: PhotoShotTag;
+  exactBadgeBg: string;
+  confidence: number;
+} {
+  const fn = filenameHint.toLowerCase();
+
+  // Explicit filename cues if present (e.g. "clip2_interior.mp4", "salon.mov", "volan.mp4", "exterior.mp4")
+  const fnInterior =
+    /(?:interior|int_|inside|cabin|salon|салон|интериор|волан|volan|tablo|табло|sedalk|седалк|cockpit|screen|екран)/i.test(
+      fn,
+    );
+  const fnExterior =
+    /(?:exterior|ext_|outside|outdoor|екстериор|външ|front|rear|side|profile|wheel|джант|фар|двигател|exhaust)/i.test(
+      fn,
+    );
+
+  // Compute optical interior probability from spatial luminance & sky/headliner geometry:
+  // Outdoor car shots almost always have bright sky/daylight in top 24% (topBandLuma >> midBandLuma)
+  // and blue/cyan sky pixels; indoor cabin shots have darker headliner/pillars, high dark shadow enclosure,
+  // and lower mean saturation (black/grey/brown leather, carbon, plastic trim).
+  let intScore = 0.44;
+
+  if (stats.topSkyBlueRatio > 0.18 && stats.topBandLuma > 130) {
+    intScore -= 0.32;
+  } else if (stats.topSkyBlueRatio < 0.05 && stats.topBandLuma < 96) {
+    intScore += 0.16;
+  }
+
+  if (stats.topBandLuma < stats.midBandLuma - 6) {
+    // Dark car roof headliner above brighter side-window/dashboard center -> classic cabin signature
+    intScore += 0.16;
+  } else if (stats.topBandLuma > stats.midBandLuma + 14) {
+    // Sky/overcast clouds brighter than car body -> outdoor exterior signature
+    intScore -= 0.18;
+  }
+
+  if (stats.darkCabinShadowRatio > 0.4) {
+    intScore += 0.15;
+  } else if (stats.darkCabinShadowRatio < 0.16 && stats.meanLuma > 120) {
+    intScore -= 0.15;
+  }
+
+  if (stats.meanSaturation < 45 && stats.darkCabinShadowRatio > 0.32) {
+    // Low-saturation charcoal/black leather & dashboard plastics
+    intScore += 0.08;
+  }
+
+  if (stats.centerScreenGlowRatio > 0.045 && stats.darkCabinShadowRatio > 0.3) {
+    intScore += 0.15;
+  }
+
+  // Clamp pure optical score so explicit filename cues (if present) always resolve cleanly
+  intScore = clamp(intScore, 0.14, 0.84);
+  if (fnInterior && !fnExterior) intScore += 0.42;
+  if (fnExterior && !fnInterior) intScore -= 0.42;
+
+  const probInt = clamp(intScore, 0.04, 0.97);
+  const zone: PhotoZone = probInt >= 0.52 ? "interior" : "exterior";
+  const confidence = round2(zone === "interior" ? probInt : 1 - probInt);
+
+  let shotTag: PhotoShotTag;
+  if (zone === "interior") {
+    if (/(?:sedalk|седалк|seat)/i.test(fn)) {
+      shotTag = /(?:rear|задн)/i.test(fn) ? "int_rear_seats" : "int_front_seats";
+    } else if (/(?:screen|екран|мултимед|display|navi)/i.test(fn) || stats.centerScreenGlowRatio > 0.07) {
+      shotTag = "int_screen_console";
+    } else if (stats.botBandLuma > stats.topBandLuma + 12 && stats.darkCabinShadowRatio > 0.42) {
+      shotTag = "int_front_seats";
+    } else {
+      shotTag = "int_cockpit";
+    }
+  } else {
+    if (/(?:wheel|джант|rim|tire)/i.test(fn)) {
+      shotTag = "ext_wheel";
+    } else if (/(?:rear|задн|back|exhaust|ауспух)/i.test(fn)) {
+      shotTag = "ext_rear";
+    } else if (/(?:side|профил|profile)/i.test(fn)) {
+      shotTag = "ext_side_profile";
+    } else if (/(?:engine|двигател|motor)/i.test(fn)) {
+      shotTag = "ext_engine";
+    } else {
+      shotTag = "ext_front_34";
+    }
+  }
+
+  return {
+    zone,
+    shotTag,
+    exactBadgeBg: formatShortZoneBadge(zone, shotTag),
+    confidence,
+  };
+}
+
+/**
+ * Aggregates multi-keyframe vision predictions across a video clip:
+ * - Resolves dominant Exterior vs Interior zone and exact Bulgarian shot label
+ * - Detects continuous walkaround transitions (`ЕКСТЕРИОР → ИНТЕРИОР` or `ИНТЕРИОР → ЕКСТЕРИОР`)
+ *   with exact transition timestamp!
+ */
+export function summarizeClipKeyframesVision(keyframes: ReadonlyArray<ClipKeyframeVision>): {
+  zone: PhotoZone;
+  zoneConfidence: number;
+  shotTag: PhotoShotTag;
+  shotLabelBg: string;
+  exactBadgeBg: string;
+  isMixedWalkaround: boolean;
+  walkaroundTransitionSec: number | null;
+} {
+  if (!keyframes.length) {
+    const fallbackTag: PhotoShotTag = "ext_front_34";
+    return {
+      zone: "exterior",
+      zoneConfidence: 0.75,
+      shotTag: fallbackTag,
+      shotLabelBg: PHOTO_SHOT_LABELS_BG[fallbackTag],
+      exactBadgeBg: formatShortZoneBadge("exterior", fallbackTag),
+      isMixedWalkaround: false,
+      walkaroundTransitionSec: null,
+    };
+  }
+
+  const ordered = [...keyframes].sort((a, b) => a.tSec - b.tSec);
+  let extWeight = 0;
+  let intWeight = 0;
+  for (const kf of ordered) {
+    if (kf.zone === "interior") intWeight += Math.max(0.5, kf.confidence);
+    else extWeight += Math.max(0.5, kf.confidence);
+  }
+
+  const dominantZone: PhotoZone = intWeight > extWeight ? "interior" : "exterior";
+  const matchingFrames = ordered.filter((k) => k.zone === dominantZone);
+  const bestFrame =
+    matchingFrames.reduce((best, cur) => (cur.confidence > best.confidence ? cur : best), matchingFrames[0]) ||
+    ordered[0];
+
+  // Detect genuine walkaround transition (e.g. first frame(s) exterior -> later frame(s) interior)
+  let isMixedWalkaround = false;
+  let walkaroundTransitionSec: number | null = null;
+  if (ordered.length >= 2) {
+    const firstZone = ordered[0].zone;
+    for (let i = 1; i < ordered.length; i++) {
+      if (
+        ordered[i].zone !== firstZone &&
+        ordered[i].confidence >= 0.56 &&
+        ordered[0].confidence >= 0.56
+      ) {
+        isMixedWalkaround = true;
+        walkaroundTransitionSec = round2((ordered[i - 1].tSec + ordered[i].tSec) / 2);
+        break;
+      }
+    }
+  }
+
+  const avgConf =
+    matchingFrames.reduce((s, k) => s + k.confidence, 0) / Math.max(1, matchingFrames.length);
+
+  return {
+    zone: dominantZone,
+    zoneConfidence: round2(clamp(avgConf, 0.5, 0.99)),
+    shotTag: bestFrame.shotTag,
+    shotLabelBg: PHOTO_SHOT_LABELS_BG[bestFrame.shotTag] || bestFrame.exactBadgeBg,
+    exactBadgeBg:
+      bestFrame.exactBadgeBg || formatShortZoneBadge(dominantZone, bestFrame.shotTag),
+    isMixedWalkaround,
+    walkaroundTransitionSec,
+  };
+}
+
+/**
+ * Resolves the live active Exterior / Interior zone and exact HUD badge at timestamp `srcTimeSec`
+ * inside a video clip (supporting real-time switching during walkaround videos!).
+ */
+export function resolveClipActiveVisionAtTime(
+  clip: Pick<
+    ClipOpticalSummary,
+    "zone" | "shotTag" | "exactBadgeBg" | "keyframeVisions" | "manualZoneOverride"
+  >,
+  srcTimeSec: number,
+): {
+  zone: PhotoZone;
+  shotTag: PhotoShotTag;
+  exactBadgeBg: string;
+} {
+  const fallbackZone: PhotoZone =
+    clip.zone || inferZoneFromShotTag(clip.shotTag) || "exterior";
+  const fallbackTag: PhotoShotTag =
+    clip.shotTag || (fallbackZone === "interior" ? "int_cockpit" : "ext_front_34");
+  const fallbackBadge =
+    clip.exactBadgeBg || formatShortZoneBadge(fallbackZone, fallbackTag);
+
+  if (clip.manualZoneOverride || !clip.keyframeVisions || clip.keyframeVisions.length <= 1) {
+    return {
+      zone: fallbackZone,
+      shotTag: fallbackTag,
+      exactBadgeBg: fallbackBadge,
+    };
+  }
+
+  // Pick nearest sampled keyframe to `srcTimeSec`
+  let nearest = clip.keyframeVisions[0];
+  let bestDist = Math.abs(srcTimeSec - nearest.tSec);
+  for (let i = 1; i < clip.keyframeVisions.length; i++) {
+    const kf = clip.keyframeVisions[i];
+    const dist = Math.abs(srcTimeSec - kf.tSec);
+    if (dist < bestDist) {
+      bestDist = dist;
+      nearest = kf;
+    }
+  }
+
+  return {
+    zone: nearest.zone,
+    shotTag: nearest.shotTag,
+    exactBadgeBg:
+      nearest.exactBadgeBg || formatShortZoneBadge(nearest.zone, nearest.shotTag),
+  };
+}
+
+const SHOT_TAG_ORDER_PRIORITY: Partial<Record<PhotoShotTag, number>> = {
+  ext_front_hero: 1,
+  ext_front_34: 2,
+  ext_grille: 3,
+  ext_headlight: 4,
+  ext_side_profile: 5,
+  ext_wheel: 6,
+  ext_rear_34: 7,
+  ext_rear: 8,
+  ext_taillight: 9,
+  ext_exhaust: 10,
+  ext_engine: 11,
+  ext_roof: 12,
+  ext_detail: 13,
+  int_cockpit: 20,
+  int_gauges: 21,
+  int_screen_console: 22,
+  int_camera_screen: 23,
+  int_gear_climate: 24,
+  int_front_seats: 25,
+  int_door_panel: 26,
+  int_audio: 27,
+  int_sunroof: 28,
+  int_rear_seats: 29,
+  int_trunk: 30,
+  int_detail: 31,
+};
+
+/**
+ * Orders all uploaded video clips into a natural cinematic automotive walkaround:
+ * 1. Exterior clips (Front -> Profile -> Rear -> Wheels/Engine)
+ * 2. Continuous Exterior -> Interior walkaround transition clips
+ * 3. Interior cabin clips (Steering & Cockpit -> Multimedia -> Seats -> Rear/Trunk)
+ * Preserves 100% of clips without dropping a single one!
+ */
+export function sortClipsExteriorThenInterior<T extends Pick<ClipOpticalSummary, "clipIndex" | "zone" | "shotTag" | "isMixedWalkaround" | "keyframeVisions">>(
+  clips: ReadonlyArray<T>,
+): T[] {
+  return [...clips]
+    .sort((a, b) => {
+      const rankGroup = (c: T): number => {
+        const firstZone = c.keyframeVisions?.[0]?.zone || c.zone || "exterior";
+        if (c.isMixedWalkaround) {
+          return firstZone === "exterior" ? 1 : 2;
+        }
+        return (c.zone || "exterior") === "exterior" ? 0 : 3;
+      };
+      const ga = rankGroup(a);
+      const gb = rankGroup(b);
+      if (ga !== gb) return ga - gb;
+
+      const pa = (a.shotTag && SHOT_TAG_ORDER_PRIORITY[a.shotTag]) || 15;
+      const pb = (b.shotTag && SHOT_TAG_ORDER_PRIORITY[b.shotTag]) || 15;
+      if (pa !== pb) return pa - pb;
+      return a.clipIndex - b.clipIndex;
+    })
+    .map((c, idx) => ({ ...c, clipIndex: idx }));
+}
+
 /**
  * Generates authentic Bulgarian script, on-screen badges, and social media post
- * from a real IS AUTO Varna car listing (or custom car title/price).
+ * from a real IS AUTO Varna car listing (or custom car title/price), dynamically synchronized
+ * with recognized Exterior & Interior video clips and detected cabin features!
  */
 export function buildListingAutoScript(
   car: Pick<CarListing, "title" | "priceEur" | "priceText" | "specs" | "extras" | "description" | "vatNote"> | null,
   fallbackTitle = "",
   fallbackPriceEur = 0,
+  recognizedClips?: ReadonlyArray<
+    Pick<ClipOpticalSummary, "included" | "zone" | "shotTag" | "isMixedWalkaround" | "detectedInteriorFeaturesBg">
+  >,
 ): {
   onScreenTitle: string;
   onScreenSubtitle: string;
@@ -1261,17 +1599,46 @@ export function buildListingAutoScript(
   if (car?.specs.fuel) specBits.push(car.specs.fuel.toLowerCase());
   if (car?.specs.transmission) specBits.push(car.specs.transmission.toLowerCase());
 
-  const topExtras = (car?.extras || [])
+  const activeClips = (recognizedClips || []).filter((c) => c.included !== false);
+  const hasInteriorVideo = activeClips.some(
+    (c) => c.zone === "interior" || c.isMixedWalkaround,
+  );
+
+  // Collect visual interior features recognized in the videos + interior extras from the listing
+  const visualInteriorFeatures = Array.from(
+    new Set(
+      activeClips.flatMap((c) => c.detectedInteriorFeaturesBg || []).filter(Boolean),
+    ),
+  );
+  const categorized = categorizeExtras(car?.extras || []);
+  const extExtras = categorized.exteriorExtras
     .filter((e) => e.length >= 3 && e.length <= 36)
-    .slice(0, 3);
+    .slice(0, 2);
+  const intExtras = Array.from(
+    new Set([
+      ...visualInteriorFeatures,
+      ...categorized.interiorExtras.filter((e) => e.length >= 3 && e.length <= 36),
+    ]),
+  ).slice(0, 3);
 
   let vo = `Вижте отблизо ${cleanTitle} в Автокъща ИС АУТО Варна! `;
   if (specBits.length > 0) {
     vo += `${specBits.join(", ")}. `;
   }
-  if (topExtras.length > 0) {
-    vo += `Оборудван с ${topExtras.join(", ")}. `;
+  if (extExtras.length > 0) {
+    vo += `Отвън впечатлява с ${extExtras.join(" и ")}. `;
   }
+  if (intExtras.length > 0) {
+    vo += `В интериора ви очакват ${intExtras.join(", ")}. `;
+  } else if (hasInteriorVideo) {
+    vo += `Запазен и комфортен интериор с внимание към всеки детайл. `;
+  } else {
+    const topExtras = (car?.extras || []).filter((e) => e.length >= 3 && e.length <= 36).slice(0, 3);
+    if (topExtras.length > 0) {
+      vo += `Оборудван с ${topExtras.join(", ")}. `;
+    }
+  }
+
   if (quote.hasPrice) {
     vo += `Цена ${quote.priceBadgeText}, или на гъвкав лизинг с 20 процента първоначална вноска и около ${quote.monthlyInstallmentRoundedEur} евро на месец. `;
   } else {
@@ -1286,6 +1653,7 @@ export function buildListingAutoScript(
   const captionLines = [
     `🔥 ${car?.title || cleanTitle}`,
     specBits.length ? `⚙️ ${specBits.join(" • ")}` : "",
+    intExtras.length ? `🛋️ Интериор: ${intExtras.join(" • ")}` : "",
     quote.hasPrice
       ? `💶 Цена: ${quote.priceBadgeText}\n💳 Лизинг: 20% (${quote.downPaymentValueText}) • ~${quote.monthlyValueText} (${quote.termMonths} мес.)`
       : "💳 Гъвкав лизинг • Бързо одобрение • Бартер",

@@ -16,6 +16,7 @@ import { ArrayBufferTarget, Muxer as Mp4Muxer } from "mp4-muxer";
 import {
   buildAllClipsTimeline,
   IS_AUTO_DEALER,
+  resolveClipActiveVisionAtTime,
   resolveEffectiveColorGrade,
   type AiVoiceChoice,
   type CarSoundConfig,
@@ -25,6 +26,7 @@ import {
 } from "../shared/clip-director-engine";
 import { resolveLatestGeminiModels } from "../shared/gemini-model-resolver";
 import { calculateCarLeasingQuote } from "../shared/leasing-calculator";
+import type { PhotoZone } from "../shared/types";
 import {
   createAudioChunkSanitizer,
   createVideoChunkSanitizer,
@@ -57,6 +59,7 @@ export interface ClipDirectorRenderInput {
   carSoundConfig: CarSoundConfig;
   carSoundRawBuffer: AudioBuffer | null;
   brandingEnabled: boolean;
+  zoneIndicatorEnabled?: boolean;
   subtitlesEnabled: boolean;
   outroEnabled: boolean;
   dealerPhone?: string;
@@ -339,6 +342,7 @@ function drawBrandingOverlay(
   car: ClientCarListing | null,
   customTitle: string,
   customPriceEur: number,
+  activeVision?: { zone: PhotoZone; exactBadgeBg: string } | null,
 ): void {
   // Cinematic top and bottom dark gradients for effortless readability
   const gTop = ctx.createLinearGradient(0, 0, 0, 340);
@@ -385,6 +389,34 @@ function drawBrandingOverlay(
   ctx.fillStyle = "#ffffff";
   ctx.textBaseline = "middle";
   ctx.fillText(brandTxt, x0 + 24, yCur + 27);
+
+  // Top-right recognized Exterior / Interior Zone HUD Pill (updates dynamically as camera enters interior!)
+  if (activeVision && activeVision.exactBadgeBg) {
+    const isInt = activeVision.zone === "interior";
+    const accent = isInt ? "#38bdf8" : "#e62e3d";
+    ctx.font = "800 20px Manrope, sans-serif";
+    const badgeLabel = activeVision.exactBadgeBg.slice(0, 36);
+    const maxAvailW = W - 52 - (x0 + bw + 16);
+    const zw = Math.min(maxAvailW, ctx.measureText(badgeLabel).width + 62);
+    const zx = W - 52 - zw;
+    if (zw >= 180) {
+      drawRoundedRect(ctx, zx, yCur + 2, zw, 48, 24);
+      ctx.fillStyle = "rgba(11,14,20,0.88)";
+      ctx.fill();
+      ctx.strokeStyle = isInt ? "rgba(56,189,248,0.55)" : "rgba(230,46,61,0.55)";
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(zx + 22, yCur + 26, 6, 0, Math.PI * 2);
+      ctx.fillStyle = accent;
+      ctx.fill();
+
+      ctx.fillStyle = "#f8fafc";
+      ctx.fillText(badgeLabel, zx + 36, yCur + 27, zw - 56);
+    }
+  }
+
   yCur += 70;
 
   // Car Title
@@ -591,11 +623,24 @@ function drawOutroCard(
   ctx.restore();
 }
 
+let sharedBlurCanvas: HTMLCanvasElement | null = null;
+let sharedBlurCtx: CanvasRenderingContext2D | null = null;
+
+function getFastAmbientBlurCanvas(): { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D } {
+  if (!sharedBlurCanvas || !sharedBlurCtx) {
+    sharedBlurCanvas = document.createElement("canvas");
+    sharedBlurCanvas.width = 90;
+    sharedBlurCanvas.height = 160;
+    sharedBlurCtx = sharedBlurCanvas.getContext("2d")!;
+  }
+  return { canvas: sharedBlurCanvas, ctx: sharedBlurCtx };
+}
+
 function seekFastForRender(video: HTMLVideoElement, t: number): Promise<void> {
   return new Promise((resolve) => {
     const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 1;
     const clamped = Math.max(0, Math.min(t, Math.max(0, dur - 0.04)));
-    if (Math.abs(video.currentTime - clamped) < 0.014 && video.readyState >= 2) {
+    if (Math.abs(video.currentTime - clamped) < 0.024 && video.readyState >= 2) {
       resolve();
       return;
     }
@@ -607,9 +652,17 @@ function seekFastForRender(video: HTMLVideoElement, t: number): Promise<void> {
       window.clearTimeout(tid);
       resolve();
     };
-    const tid = window.setTimeout(fin, 1400);
+    const tid = window.setTimeout(fin, 220);
     video.addEventListener("seeked", fin, { once: true });
-    video.currentTime = clamped;
+    try {
+      video.currentTime = clamped;
+      // If demuxer quantized clamped to the already-current sample, seeking stays false and seeked won't fire
+      if (!video.seeking && video.readyState >= 2) {
+        fin();
+      }
+    } catch {
+      fin();
+    }
   });
 }
 
@@ -627,47 +680,57 @@ function drawGradedVideoFrame(
   const vw = video.videoWidth || W;
   const vh = video.videoHeight || H;
 
-  // Step 1: Frame video onto ungraded 1080x1920 stage canvas (with smooth Ken Burns zoom)
-  stageCtx.save();
-  stageCtx.fillStyle = "#080a0f";
-  stageCtx.fillRect(0, 0, W, H);
+  // Grade HTMLVideoElement directly on WebGL at native clip resolution (capped to 1080x1920) — zero 2D canvas readback!
+  let visualSource: CanvasImageSource = video;
+  if (gradeUniforms.enabled && gpuGrader && gpuGrader.ready) {
+    const gScale = Math.min(1, 1080 / Math.max(1, Math.min(vw, vh)), 1920 / Math.max(1, Math.max(vw, vh)));
+    const gw = Math.max(160, Math.round(vw * gScale));
+    const gh = Math.max(160, Math.round(vh * gScale));
+    gpuGrader.resize(gw, gh);
+    const graded = gpuGrader.grade(video, gw, gh, gradeUniforms, -1);
+    if (graded) {
+      visualSource = graded;
+    }
+  }
+
+  const targetCtx =
+    gradeUniforms.enabled && visualSource === video ? stageCtx : ctx;
+
+  targetCtx.save();
+  targetCtx.fillStyle = "#080a0f";
+  targetCtx.fillRect(0, 0, W, H);
 
   if (framing === "blur_bg" && vw > vh) {
-    // Ambient cinema blurred fill
-    const bgScale = Math.max(W / vw, H / vh) * 1.05;
-    const bw = vw * bgScale;
-    const bh = vh * bgScale;
-    stageCtx.filter = "blur(28px) brightness(68%) saturate(90%)";
-    stageCtx.drawImage(video, (W - bw) / 2, (H - bh) / 2, bw, bh);
-    stageCtx.filter = "none";
+    const blur = getFastAmbientBlurCanvas();
+    const bScale = Math.max(90 / vw, 160 / vh) * 1.05;
+    const sbw = vw * bScale;
+    const sbh = vh * bScale;
+    blur.ctx.filter = "blur(2.5px)";
+    blur.ctx.drawImage(visualSource, (90 - sbw) / 2, (160 - sbh) / 2, sbw, sbh);
+    blur.ctx.filter = "none";
+    blur.ctx.fillStyle = "rgba(6, 8, 13, 0.34)";
+    blur.ctx.fillRect(0, 0, 90, 160);
 
-    // Crisp uncropped center car frame with gentle cinema zoom
+    targetCtx.imageSmoothingEnabled = true;
+    targetCtx.imageSmoothingQuality = "high";
+    targetCtx.drawImage(blur.canvas, 0, 0, W, H);
+
     const fgScale = Math.min(W / vw, 1380 / vh) * zoomFactor;
     const fw = vw * fgScale;
     const fh = vh * fgScale;
-    stageCtx.drawImage(video, (W - fw) / 2, (H - fh) / 2, fw, fh);
+    targetCtx.drawImage(visualSource, (W - fw) / 2, (H - fh) / 2, fw, fh);
   } else {
     const scale = Math.max(W / vw, H / vh) * zoomFactor;
     const dw = vw * scale;
     const dh = vh * scale;
     const dx = -Math.round((dw - W) * Math.max(0, Math.min(1, cropX)));
     const dy = -Math.round((dh - H) / 2);
-    stageCtx.drawImage(video, dx, dy, dw, dh);
+    targetCtx.drawImage(visualSource, dx, dy, dw, dh);
   }
-  stageCtx.restore();
+  targetCtx.restore();
 
-  // Step 2: Apply TRUE WebGL2 Cinema Color Grading on full 1080x1920 frame (< 1ms on GPU!)
-  if (gradeUniforms.enabled) {
-    if (gpuGrader && gpuGrader.ready) {
-      const graded = gpuGrader.grade(stageCanvas, W, H, gradeUniforms, -1);
-      if (graded) {
-        ctx.drawImage(graded, 0, 0, W, H);
-        return;
-      }
-    }
+  if (gradeUniforms.enabled && visualSource === video) {
     applyColorGradeCpuFallback(stageCanvas, ctx, W, H, gradeUniforms, -1);
-  } else {
-    ctx.drawImage(stageCanvas, 0, 0, W, H);
   }
 }
 
@@ -852,7 +915,8 @@ async function tryRenderWebCodecsMp4(
       const progressInSeg = Math.min(1, localT / segDur);
       const zoomFactor = seg.hasHumanSpeech ? 1.0 : 1.0 + progressInSeg * 0.032;
 
-      const gradeUniforms = resolveEffectiveColorGrade(input.colorGrade, clip);
+      const activeVision = resolveClipActiveVisionAtTime(clip, srcT);
+      const gradeUniforms = resolveEffectiveColorGrade(input.colorGrade, clip, activeVision.zone);
       drawGradedVideoFrame(
         ctx,
         clip.videoEl,
@@ -872,7 +936,13 @@ async function tryRenderWebCodecsMp4(
       }
 
       if (input.brandingEnabled) {
-        drawBrandingOverlay(ctx, input.selectedCar, input.customTitle, input.customPriceEur);
+        drawBrandingOverlay(
+          ctx,
+          input.selectedCar,
+          input.customTitle,
+          input.customPriceEur,
+          input.zoneIndicatorEnabled !== false ? activeVision : null,
+        );
       }
 
       // Live Engine Sound Visualizer Badge while processed car sound is playing!
@@ -1041,7 +1111,8 @@ async function renderFallbackMediaRecorder(
       const localT = Math.max(0, t - seg.outStart);
       const srcT = Math.min(seg.endSec, seg.startSec + localT * seg.speed);
       await seekFastForRender(clip.videoEl, srcT);
-      const gradeUniforms = resolveEffectiveColorGrade(input.colorGrade, clip);
+      const activeVision = resolveClipActiveVisionAtTime(clip, srcT);
+      const gradeUniforms = resolveEffectiveColorGrade(input.colorGrade, clip, activeVision.zone);
       drawGradedVideoFrame(
         ctx,
         clip.videoEl,
@@ -1054,7 +1125,13 @@ async function renderFallbackMediaRecorder(
         stageCtx,
       );
       if (input.brandingEnabled) {
-        drawBrandingOverlay(ctx, input.selectedCar, input.customTitle, input.customPriceEur);
+        drawBrandingOverlay(
+          ctx,
+          input.selectedCar,
+          input.customTitle,
+          input.customPriceEur,
+          input.zoneIndicatorEnabled !== false ? activeVision : null,
+        );
       }
       if (
         timeline.carSoundSchedule &&
