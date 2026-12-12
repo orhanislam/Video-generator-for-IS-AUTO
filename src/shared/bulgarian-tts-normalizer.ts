@@ -1,0 +1,414 @@
+/**
+ * Shared Literary Bulgarian Automotive Phonetic & Number-to-Words Normalizer
+ * (Inspired by islamicreelsupdated/src/lib/bulgarian-numbers.ts, tailored for IS AUTO Varna car ads).
+ *
+ * Converts automotive numbers, years, prices, horsepower, mileage, phone numbers,
+ * and foreign car makes/models into natural spoken Bulgarian so `bg-BG-BorislavNeural`
+ * and `Gemini Studio TTS` pronounce every specification like a native broadcast narrator.
+ */
+
+export type NumberGender = "masculine" | "feminine" | "neuter";
+
+const UNITS = [
+  "нула",
+  "едно",
+  "две",
+  "три",
+  "четири",
+  "пет",
+  "шест",
+  "седем",
+  "осем",
+  "девет",
+];
+
+const TEENS = [
+  "десет",
+  "единадесет",
+  "дванадесет",
+  "тринадесет",
+  "четиринадесет",
+  "петнадесет",
+  "шестнадесет",
+  "седемнадесет",
+  "осемнадесет",
+  "деветнадесет",
+];
+
+const TENS = [
+  "",
+  "десет",
+  "двадесет",
+  "тридесет",
+  "четиридесет",
+  "петдесет",
+  "шестдесет",
+  "седемдесет",
+  "осемдесет",
+  "деветдесет",
+];
+
+const HUNDREDS = [
+  "",
+  "сто",
+  "двеста",
+  "триста",
+  "четиристотин",
+  "петстотин",
+  "шестстотин",
+  "седемстотин",
+  "осемстотин",
+  "деветстотин",
+];
+
+const FEMININE_YEAR_ORDINALS_UNDER_20: Record<number, string> = {
+  1: "първа",
+  2: "втора",
+  3: "трета",
+  4: "четвърта",
+  5: "пета",
+  6: "шеста",
+  7: "седма",
+  8: "осма",
+  9: "девета",
+  10: "десета",
+  11: "единадесета",
+  12: "дванадесета",
+  13: "тринадесета",
+  14: "четиринадесета",
+  15: "петнадесета",
+  16: "шестнадесета",
+  17: "седемнадесета",
+  18: "осемнадесета",
+  19: "деветнадесета",
+};
+
+const FEMININE_YEAR_TENS_ORDINALS: Record<number, string> = {
+  20: "двадесета",
+  30: "тридесета",
+  40: "четиридесета",
+  50: "петдесета",
+  60: "шестдесета",
+  70: "седемдесета",
+  80: "осемдесета",
+  90: "деветдесета",
+};
+
+function formatUnder100(n: number, gender: NumberGender = "neuter"): string {
+  if (n === 0) return "";
+  if (n < 10) {
+    if (gender === "masculine") return n === 1 ? "един" : n === 2 ? "два" : UNITS[n];
+    if (gender === "feminine") return n === 1 ? "една" : n === 2 ? "две" : UNITS[n];
+    return UNITS[n];
+  }
+  if (n < 20) return TEENS[n - 10];
+  if (n % 10 === 0) return TENS[n / 10];
+  return `${TENS[Math.floor(n / 10)]} и ${formatUnder100(n % 10, gender)}`;
+}
+
+function formatUnder1000(n: number, gender: NumberGender = "neuter"): string {
+  if (n < 100) return formatUnder100(n, gender);
+  const h = Math.floor(n / 100);
+  const rem = n % 100;
+  const hStr = HUNDREDS[h];
+  if (rem === 0) return hStr;
+  if (rem < 20 || rem % 10 === 0) {
+    return `${hStr} и ${formatUnder100(rem, gender)}`;
+  }
+  return `${hStr} ${formatUnder100(rem, gender)}`;
+}
+
+export function integerToBulgarianWords(n: number, gender: NumberGender = "neuter"): string {
+  const num = Math.round(Math.abs(n));
+  if (num === 0) return "нула";
+  if (num < 1000) return formatUnder1000(num, gender);
+  if (num < 1_000_000) {
+    const th = Math.floor(num / 1000);
+    const rem = num % 1000;
+    const thStr = th === 1 ? "хиляда" : `${formatUnder1000(th, "feminine")} хиляди`;
+    if (rem === 0) return thStr;
+    const remStr = formatUnder1000(rem, gender);
+    return remStr.includes(" и ") ? `${thStr} ${remStr}` : `${thStr} и ${remStr}`;
+  }
+  return String(num);
+}
+
+/**
+ * Converts a calendar year like 2023 -> "две хиляди двадесет и трета"
+ * or 2020 -> "две хиляди и двадесета".
+ */
+export function yearToBulgarianFeminineOrdinal(year: number): string {
+  if (year === 2000) return "двехилядната";
+  if (year > 2000 && year < 2100) {
+    const rem = year - 2000;
+    if (rem < 20 && FEMININE_YEAR_ORDINALS_UNDER_20[rem]) {
+      return `две хиляди и ${FEMININE_YEAR_ORDINALS_UNDER_20[rem]}`;
+    }
+    if (rem % 10 === 0 && FEMININE_YEAR_TENS_ORDINALS[rem]) {
+      return `две хиляди и ${FEMININE_YEAR_TENS_ORDINALS[rem]}`;
+    }
+    const tens = Math.floor(rem / 10) * 10;
+    const unit = rem % 10;
+    return `две хиляди ${TENS[tens / 10]} и ${FEMININE_YEAR_ORDINALS_UNDER_20[unit] || UNITS[unit]}`;
+  }
+  if (year >= 1980 && year < 2000) {
+    const rem = year - 1900;
+    if (rem % 10 === 0 && FEMININE_YEAR_TENS_ORDINALS[rem]) {
+      return `хиляда деветстотин и ${FEMININE_YEAR_TENS_ORDINALS[rem]}`;
+    }
+    const tens = Math.floor(rem / 10) * 10;
+    const unit = rem % 10;
+    return `хиляда деветстотин ${TENS[tens / 10]} и ${FEMININE_YEAR_ORDINALS_UNDER_20[unit] || UNITS[unit]}`;
+  }
+  return integerToBulgarianWords(year, "feminine");
+}
+
+function phoneDigitsToWords(d: string): string {
+  return d
+    .split("")
+    .map((ch) => UNITS[Number(ch)] ?? ch)
+    .join(" ");
+}
+
+/**
+ * Full studio phonetic & number verbalization for Bulgarian car commercials.
+ */
+export function normalizeBulgarianCarTextForStudioTts(rawText: string): string {
+  let t = String(rawText || "").trim();
+  if (!t) return "";
+
+  // Strip any accidental stage directions
+  t = t
+    .replace(
+      /^\s*(?:прочети|изговори|озвучи|tts\s*инструкци\p{L}*|инструкци\p{L}*\s+за\s+tts)[^:\n]{0,180}:\s*/iu,
+      "",
+    )
+    .replace(/\[(?:tts|глас|тон|пауза|инструкци[^\]]*)\]/giu, " ");
+
+  // 1. Phone numbers FIRST (before collapsing space-separated thousands!):
+  // "0899 266 666" -> natural 3-group spoken Bulgarian digits
+  t = t.replace(/\b(08\d{2})[\s\-]?(\d{3})[\s\-]?(\d{3})\b/g, (_m, g1, g2, g3) => {
+    const pairMap: Record<string, string> = {
+      "08": "нула осем",
+    };
+    const p1 =
+      g1.startsWith("08") && Number(g1.slice(2)) >= 10
+        ? `${pairMap["08"]} ${integerToBulgarianWords(Number(g1.slice(2)), "neuter")}`
+        : phoneDigitsToWords(g1);
+    const p2 = Number(g2) >= 100 ? integerToBulgarianWords(Number(g2), "neuter") : phoneDigitsToWords(g2);
+    const p3 = Number(g3) >= 100 ? integerToBulgarianWords(Number(g3), "neuter") : phoneDigitsToWords(g3);
+    return `${p1}, ${p2}, ${p3}`;
+  });
+
+  // 2. Collapse space-separated thousands ("29 900" -> "29900", "185 000" -> "185000")
+  t = t.replace(/\b(\d{1,3})[\s\u00A0](\d{3})(?!\d)/g, "$1$2");
+  t = t.replace(/\b(\d{1,3})[\s\u00A0](\d{3})(?!\d)/g, "$1$2");
+
+  // 3. Building codes ("сграда B6" / "сграда В6" / "сграда Б6" -> "сграда Бе шест")
+  t = t.replace(
+    /(сграда\s+)[BВБ]\s*(\d+)/giu,
+    (_m, prefix, d) => `${prefix}Бе ${integerToBulgarianWords(Number(d), "neuter")}`,
+  );
+
+  // 4. Engine displacement decimals ("3.5 V6" -> "три цяло и пет Ве шест", "2.0 TDI" -> "две нула Те Де И")
+  t = t.replace(/\b([1-6])[\.,]([0-9])\b/g, (_m, a, b) => {
+    const na = Number(a);
+    const nb = Number(b);
+    if (nb === 0) {
+      return `${integerToBulgarianWords(na, "neuter")} нула`;
+    }
+    return `${integerToBulgarianWords(na, "neuter")} цяло и ${integerToBulgarianWords(nb, "neuter")}`;
+  });
+
+  // 5. Years: "2023 г." or "2023 година" -> "две хиляди двадесет и трета година"
+  t = t.replace(
+    /\b(19[89]\d|20[0-3]\d)\s*(?:г\.|година)(?=\s|$|[,.!?])/gi,
+    (_m, y) => `${yearToBulgarianFeminineOrdinal(Number(y))} година`,
+  );
+
+  // 6. Currency, horsepower, displacement, mileage with proper grammatical gender
+  t = t.replace(
+    /\b(\d{1,7})\s*(?:€|EUR|евро)(?=\s|$|[,.!?])/gi,
+    (_m, n) => `${integerToBulgarianWords(Number(n), "neuter")} евро`,
+  );
+  t = t.replace(
+    /\b(\d{1,7})\s*(?:лв\.?|лева)(?=\s|$|[,.!?])/gi,
+    (_m, n) => `${integerToBulgarianWords(Number(n), "masculine")} лева`,
+  );
+  t = t.replace(
+    /\b(\d{2,4})\s*(?:к\.?\s*с\.?|конски сили)(?=\s|$|[,.!?])/gi,
+    (_m, n) => `${integerToBulgarianWords(Number(n), "feminine")} конски сили`,
+  );
+  t = t.replace(
+    /\b(\d{3,5})\s*(?:куб\.?\s*см\.?|кубика)(?=\s|$|[,.!?])/gi,
+    (_m, n) => `${integerToBulgarianWords(Number(n), "masculine")} кубика`,
+  );
+  t = t.replace(
+    /\b(\d{1,7})\s*(?:км\.?|километра)(?=\s|$|[,.!?])/gi,
+    (_m, n) => `${integerToBulgarianWords(Number(n), "masculine")} километра`,
+  );
+  t = t.replace(/\b(\d{1,3})\s*%/g, (_m, n) => {
+    const val = Number(n);
+    return val === 1 ? "един процент" : `${integerToBulgarianWords(val, "masculine")} процента`;
+  });
+
+  // 7. Popular car makes, models, & automotive abbreviations in Cyrillic phonetics so TTS
+  // never pronounces raw slashes ("наклонена черта"), abbreviations, or slurred acronyms
+  const brandPhonetics: Array<[RegExp, string]> = [
+    [/(?<!\p{L})ИС\s*АУТО(?!\p{L})/giu, "И Ес Ауто"],
+    [/\bIS\s*AUTO\b/gi, "И Ес Ауто"],
+    [/\bISauto\b/gi, "И Ес Ауто"],
+    [/(?<!\p{L})ДДС(?!\p{L})/giu, "Де Де Се"],
+    [/(?<!\p{L})Дистр\.?(?!\p{L})/giu, "Дистроник"],
+    [/(?<!\p{L})МултиВолан(?!\p{L})/gu, "мултиволан"],
+    [/\bStart\s*\/\s*Stop\b/gi, "Старт Стоп"],
+    [/\bUSB\s*\/\s*audio\s*interface\b/gi, "Ю Ес Би аудио интерфейс"],
+    [/\bUSB\b/gi, "Ю Ес Би"],
+    [/\bAUX\b/gi, "Аукс"],
+    [/\bAmbient\s+interior\s+light\b/gi, "амбиентно осветление"],
+    [/\bBrake\s+Energy\s+Regeneration\b/gi, "регенерация на спирачната енергия"],
+    [/\bPRE[\-\s]?SAFE\b/gi, "Пре Сейф"],
+    [/\bPLUS\b/gi, "Плюс"],
+    [/\bAudio\b/gi, "Аудио"],
+    [/\bCity\b/gi, "Сити"],
+    [/\bRecaro\b/gi, "Рекаро"],
+    [/\bMercedes(?:-Benz)?\b/gi, "Мерцедес"],
+    [/\bCLE\b/g, "Це Ел Е"],
+    [/\bCLA\b/g, "Це Ел А"],
+    [/\bCLS\b/g, "Це Ел Ес"],
+    [/\bGLE\b/g, "Ге Ел Е"],
+    [/\bGLC\b/g, "Ге Ел Це"],
+    [/\bGLS\b/g, "Ге Ел Ес"],
+    [/\bML\b/g, "Ем Ел"],
+    [/\bPorsche\b/gi, "Порше"],
+    [/\bCayenne\b/gi, "Кайен"],
+    [/\bPanamera\b/gi, "Панамера"],
+    [/\bMacan\b/gi, "Макан"],
+    [/\bToyota\b/gi, "Тойота"],
+    [/\bTacoma\b/gi, "Такома"],
+    [/\bVW\b/g, "Фолксваген"],
+    [/\bVolkswagen\b/gi, "Фолксваген"],
+    [/\bPassat\b/gi, "Пасат"],
+    [/\bTiguan\b/gi, "Тигуан"],
+    [/\bTouareg\b/gi, "Туарег"],
+    [/\bPeugeot\b/gi, "Пежо"],
+    [/\bPure\s*Tech\b/gi, "Пюр Тек"],
+    [/\bRenault\b/gi, "Рено"],
+    [/\bCitroen\b/gi, "Ситроен"],
+    [/\bAudi\b/gi, "Ауди"],
+    [/\bBMW\b/g, "Бе Ем Ве"],
+    [/\bOpel\b/gi, "Опел"],
+    [/\bInsignia\b/gi, "Инсигния"],
+    [/\bInfinitY\b/gi, "Инфинити"],
+    [/\bAndroid\b/gi, "Андроид"],
+    [/\bCarPlay\b/gi, "Карплей"],
+    [/\bBluetooth\b/gi, "Блутут"],
+    [/\bSkoda\b/gi, "Шкода"],
+    [/\bHyundai\b/gi, "Хюндай"],
+    [/\bNissan\b/gi, "Нисан"],
+    [/\bMazda\b/gi, "Мазда"],
+    [/\bVolvo\b/gi, "Волво"],
+    [/\b4Matic\b/gi, "Форматик"],
+    [/\b4Motion\b/gi, "Формоушън"],
+    [/\bxDrive\b/gi, "екс драйв"],
+    [/\bquattro\b/gi, "куатро"],
+    [/\b4x4\b/gi, "четири по четири"],
+    [/\bAMG\s*Line\b/gi, "А Ем Ге Лайн"],
+    [/\bAMG\b/g, "А Ем Ге"],
+    [/\bM\s*pack\b/gi, "Ем Пакет"],
+    [/\bMpack\b/gi, "Ем Пакет"],
+    [/\bOPC\b/g, "О Пе Це"],
+    [/\bDSG\b/g, "Де Ес Ге"],
+    [/\bDSR\b/g, "асистент при спускане"],
+    [/\bECO\b/gi, "Еко"],
+    [/\bF1\b/g, "Еф едно"],
+    [/\bTDI\b/g, "Те Де И"],
+    [/\bTSI\b/g, "Те Ес И"],
+    [/\bTFSI\b/g, "Те Еф Ес И"],
+    [/\bCDI\b/g, "Це Де И"],
+    [/\bLPG\b/g, "газов инжекцион"],
+    [/\bPASM\b/g, "активно окачване"],
+    [/\bPDLS\b/g, "динамични лед фарове"],
+    [/\bPDC\b/g, "парктроник"],
+    [/\bHuD\b/gi, "хед ъп дисплей"],
+    [/\bSide\s*Ass(?:\.|ist)?\b/gi, "Сайд Асист"],
+    [/\bMemory\b/gi, "памет на седалките"],
+    [/\bVirtual\b/gi, "дигитално табло"],
+    [/\bNavi\b/gi, "навигация"],
+    [/\bLED\b/g, "лед"],
+    [/\bSUV\b/gi, "джип"],
+    [/\bV6\b/gi, "Ве шест"],
+    [/\bV8\b/gi, "Ве осем"],
+    [/\b360\b/g, "триста и шестдесет градуса"],
+  ];
+
+  for (const [rx, rep] of brandPhonetics) {
+    t = t.replace(rx, ` ${rep} `);
+  }
+
+  // Replace slashes between words ("водача/пътника" -> "водача и пътника") so TTS never says "наклонена черта"
+  t = t.replace(/([\p{L}\d]+)\s*\/\s*([\p{L}\d]+)/gu, "$1 и $2");
+  // Remove parentheses so TTS flows naturally with commas
+  t = t.replace(/\(\s*([^)]+?)\s*\)/g, ", $1");
+
+  // 8. Convert any remaining 1-6 digit standalone numbers (e.g. model numbers "300", "250", "535", "308")
+  t = t.replace(/\b(\d{1,6})\b/g, (_m, n) => integerToBulgarianWords(Number(n), "neuter"));
+
+  return t
+    .replace(/\.\s*,/g, ",")
+    .replace(/\.\.+/g, ".")
+    .replace(/\s+([,.!?])/g, "$1")
+    .replace(/,\s*,+/g, ",")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
+/**
+ * Splits normalized spoken Bulgarian car commercials into ~180-340 char natural sentence chunks
+ * so Google AI Studio (Gemini Flash TTS) never truncates final CTA / leasing sentences due to single-turn output caps.
+ */
+export function splitSpokenTextForGeminiTts(spokenText: string, maxChars = 340): string[] {
+  const clean = String(spokenText || "").replace(/\s+/g, " ").trim();
+  if (!clean) return [];
+  if (clean.length <= maxChars) return [clean];
+
+  const rawSentences = clean.split(/(?<=[.!?…])\s+/).filter(Boolean);
+  const atomicPieces: string[] = [];
+
+  for (const sentence of rawSentences) {
+    if (sentence.length <= maxChars + 40) {
+      atomicPieces.push(sentence);
+      continue;
+    }
+    const clauses = sentence.split(/(?<=[,;—])\s+/).filter(Boolean);
+    let sub = "";
+    for (const clause of clauses) {
+      if (!sub) {
+        sub = clause;
+      } else if ((sub + " " + clause).length <= maxChars) {
+        sub += " " + clause;
+      } else {
+        atomicPieces.push(sub);
+        sub = clause;
+      }
+    }
+    if (sub) atomicPieces.push(sub);
+  }
+
+  const chunks: string[] = [];
+  let cur = "";
+  for (const piece of atomicPieces) {
+    if (!cur) {
+      cur = piece;
+    } else if ((cur + " " + piece).length <= maxChars) {
+      cur += " " + piece;
+    } else {
+      chunks.push(cur);
+      cur = piece;
+    }
+  }
+  if (cur) chunks.push(cur);
+
+  return chunks.length > 0 ? chunks : [clean];
+}
+

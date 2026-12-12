@@ -1,0 +1,80 @@
+name: IS AUTO Varna — 24/7 Watch New & Updated БЕЗ ШАТРА Listings (GitHub Server)
+
+on:
+  workflow_dispatch:
+    inputs:
+      full_rescan:
+        description: "Прелисти и пресканирай отново всички страници (БЕЗ шатра)"
+        required: false
+        type: boolean
+        default: false
+  schedule:
+    # Runs every 30 minutes 24/7 on GitHub to flip through ALL pages, auto-import new БЕЗ ШАТРА cars,
+    # detect СЪС шатра -> БЕЗ шатра photo updates, and publish directly to GitHub Pages!
+    - cron: "*/30 * * * *"
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: is-auto-github-pages-sync
+  cancel-in-progress: false
+
+jobs:
+  watch-and-publish-github:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      TZ: Europe/Sofia
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      MOBILE_BG_PROXY_URL: ${{ secrets.MOBILE_BG_PROXY_URL }}
+    steps:
+      - name: Checkout main repository
+        uses: actions/checkout@v4
+
+      - name: Checkout current gh-pages catalog snapshot (shallow depth=1)
+        continue-on-error: true
+        run: |
+          git clone --branch gh-pages --single-branch --depth 1 \
+            "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+            .gh-pages-seed
+          rm -rf .gh-pages-seed/.git
+
+      - name: Install FFmpeg and Edge-TTS for instant BorislavNeural voice packs
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg python3-pip
+          pip3 install --quiet --break-system-packages edge-tts
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Restore CLIP model & BorislavNeural TTS cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            data/cache/tts-packs-borislav-v5
+            data/cache/car-tts-packs.json
+            ~/.cache/huggingface
+          key: isauto-github-watcher-v4-${{ github.run_id }}
+          restore-keys: |
+            isauto-github-watcher-v4-
+            isauto-watcher-v3-
+
+      - name: Scan ALL pages (new cars + СЪС шатра -> БЕЗ шатра updates) & deploy to GitHub Pages
+        run: |
+          if [ "${{ inputs.full_rescan }}" = "true" ]; then
+            npx tsx scripts/watch-and-sync-catalog.ts --hydrate-from-cloud --seed-dir=.gh-pages-seed --full --deploy-github --deploy
+          else
+            npx tsx scripts/watch-and-sync-catalog.ts --hydrate-from-cloud --seed-dir=.gh-pages-seed --deploy-github --deploy
+          fi

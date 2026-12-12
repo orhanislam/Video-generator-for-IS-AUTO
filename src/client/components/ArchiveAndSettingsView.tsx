@@ -1,0 +1,388 @@
+import React, { useState } from "react";
+import { Copy, Download, Film, Image as ImageIcon, Save, Send, Settings } from "lucide-react";
+import type {
+  HalalAmbienceMode,
+  HalalAudioLevel,
+  RenderedVideoJob,
+  StudioSettings,
+} from "../../shared/types";
+
+interface ArchiveAndSettingsViewProps {
+  jobs: RenderedVideoJob[];
+  settings: StudioSettings;
+  onSaveSettings: (patch: Partial<StudioSettings>) => Promise<void>;
+  onPublishJob: (jobId: string) => Promise<void>;
+}
+
+export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
+  jobs,
+  settings,
+  onSaveSettings,
+  onPublishJob,
+}) => {
+  const [form, setForm] = useState<StudioSettings>(settings);
+  const [saving, setSaving] = useState(false);
+  const [publishingId, setPublishingId] = useState<string | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [msg, setMsg] = useState<{ type: "success" | "error"; text: string } | null>(null);
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    setMsg(null);
+    try {
+      await onSaveSettings(form);
+      setMsg({ type: "success", text: "Настройките на студиото и брандинга са запазени!" });
+    } catch (err: any) {
+      setMsg({ type: "error", text: err.message });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handlePublish = async (jobId: string) => {
+    setPublishingId(jobId);
+    setMsg(null);
+    try {
+      await onPublishJob(jobId);
+      setMsg({ type: "success", text: "Видеото е качено успешно чрез Upload-Post API!" });
+    } catch (err: any) {
+      setMsg({ type: "error", text: err.message });
+    } finally {
+      setPublishingId(null);
+    }
+  };
+
+  const copyCaption = (job: RenderedVideoJob) => {
+    navigator.clipboard?.writeText(job.caption || job.carTitle);
+    setCopiedId(job.id);
+    setTimeout(() => setCopiedId(null), 1800);
+  };
+
+  return (
+    <section aria-label="Готови видеа и настройки" style={{ display: "flex", flexDirection: "column", gap: 22 }}>
+      {msg && <div className={`alert-banner ${msg.type}`}>{msg.text}</div>}
+
+      {/* Rendered Videos Archive */}
+      <div className="panel">
+        <div className="panel-header">
+          <div>
+            <h2>
+              <Film size={17} style={{ verticalAlign: "text-bottom", marginRight: 7 }} />
+              Архив готови видео реклами ({jobs.length})
+            </h2>
+            <p>Всички рендирани 1080p MP4 реклами (ръчни и от Автопилот) с корици и описание за TikTok/Reels/Shorts</p>
+          </div>
+        </div>
+        <div className="panel-body">
+          {jobs.length === 0 ? (
+            <div style={{ padding: "24px 0", textAlign: "center", color: "var(--text-muted)" }}>
+              Все още няма рендирани видеа. Генерирайте първото видео от „Автопарк“ или „Видео Студио“.
+            </div>
+          ) : (
+            <div className="car-grid">
+              {jobs.map((job) => (
+                <article key={job.id} className="car-card">
+                  <div
+                    style={{
+                      background: "#050609",
+                      aspectRatio: job.aspectRatio === "9:16" ? "9 / 13" : "16 / 9",
+                      maxHeight: 380,
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                    }}
+                  >
+                    {job.videoUrl ? (
+                      <video
+                        src={job.videoUrl}
+                        poster={job.coverUrl}
+                        controls
+                        playsInline
+                        preload="metadata"
+                        onLoadedMetadata={(e) => {
+                          e.currentTarget.muted = false;
+                          if (e.currentTarget.volume === 0) e.currentTarget.volume = 1;
+                        }}
+                        style={{ width: "100%", height: "100%", objectFit: "contain" }}
+                      />
+                    ) : (
+                      <span style={{ color: "var(--text-muted)", fontSize: 13 }}>{job.stageMessage}</span>
+                    )}
+                  </div>
+
+                  <div className="car-card-body">
+                    <h3 className="car-card-title">{job.carTitle}</h3>
+                    <div className="specs-row">
+                      <span className="spec-chip">{job.aspectRatio} HD</span>
+                      <span className="spec-chip">{job.durationSec.toFixed(1)} сек.</span>
+                      <span className="spec-chip">{job.isAutopilot ? "Автопилот" : "Студио"}</span>
+                      {job.carPriceText && <span className="spec-chip">{job.carPriceText}</span>}
+                    </div>
+
+                    <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                      TTS: {job.ttsEngineUsed}
+                    </div>
+
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      {job.videoUrl && (
+                        <a
+                          href={job.videoUrl}
+                          download={`${job.id}.${job.videoMimeType?.includes("webm") ? "webm" : "mp4"}`}
+                          className="btn btn-secondary btn-sm"
+                        >
+                          <Download size={13} />{" "}
+                          {job.videoMimeType?.includes("webm") ? "WEBM" : "MP4"}
+                        </a>
+                      )}
+                      {job.coverUrl && (
+                        <a
+                          href={job.coverUrl}
+                          download={`${job.id}_cover.jpg`}
+                          className="btn btn-secondary btn-sm"
+                        >
+                          <ImageIcon size={13} /> Корица
+                        </a>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={() => copyCaption(job)}
+                      >
+                        <Copy size={13} /> {copiedId === job.id ? "Копирано!" : "Описание"}
+                      </button>
+                    </div>
+
+                    {job.status === "completed" && (
+                      <button
+                        type="button"
+                        className={`btn ${job.uploadPostPublished ? "btn-ghost" : "btn-emerald"} btn-sm`}
+                        disabled={publishingId === job.id || Boolean(job.uploadPostPublished)}
+                        onClick={() => handlePublish(job.id)}
+                      >
+                        <Send size={13} />
+                        {job.uploadPostPublished
+                          ? `Публикувано (${job.uploadPostRequestId})`
+                          : publishingId === job.id
+                            ? "Качване..."
+                            : "Качи чрез Upload-Post"}
+                      </button>
+                    )}
+                  </div>
+                </article>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Studio Global Branding, TTS Keys & Scanner Settings */}
+      <form className="panel" onSubmit={handleSave}>
+        <div className="panel-header">
+          <div>
+            <h2>
+              <Settings size={17} style={{ verticalAlign: "text-bottom", marginRight: 7 }} />
+              Настройки на брандинг (IS AUTO Варна), Google TTS API и Прокси
+            </h2>
+            <p>Глобални параметри за видео рендера и скенера на isautovarna.mobile.bg</p>
+          </div>
+        </div>
+        <div className="panel-body" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 18 }}>
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <div className="form-group">
+              <label className="form-label">URL на автокъщата в mobile.bg</label>
+              <input
+                className="form-input"
+                value={form.dealerUrl}
+                onChange={(e) => setForm({ ...form, dealerUrl: e.target.value })}
+              />
+            </div>
+
+            <div className="form-group">
+              <label className="form-label">
+                Българско HTTP/HTTPS прокси за mobile.bg (по избор при чуждестранен хостинг)
+              </label>
+              <input
+                className="form-input"
+                placeholder="http://user:pass@bg-proxy-host:port (оставете празно на БГ сървър)"
+                value={form.mobileBgProxyUrl}
+                onChange={(e) => setForm({ ...form, mobileBgProxyUrl: e.target.value })}
+              />
+            </div>
+
+            <div className="form-group">
+              <label className="form-label">Адрес за брандинг лентата във видеото</label>
+              <input
+                className="form-input"
+                value={form.branding.cityAndAddress}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    branding: { ...form.branding, cityAndAddress: e.target.value },
+                  })
+                }
+              />
+            </div>
+
+            <div className="form-group">
+              <label className="form-label">Телефон за контакт във видеото</label>
+              <input
+                className="form-input"
+                value={form.branding.phone}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    branding: { ...form.branding, phone: e.target.value },
+                  })
+                }
+              />
+            </div>
+
+            <div className="form-group">
+              <label className="form-label">
+                Халал Натурално Аудио — Природен фонов шум (0% музика)
+              </label>
+              <select
+                className="form-select"
+                value={form.branding.halalAmbienceMode || "outdoor_breeze"}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    branding: {
+                      ...form.branding,
+                      halalAmbienceMode: e.target.value as HalalAmbienceMode,
+                    },
+                  })
+                }
+              >
+                <option value="outdoor_breeze">Лек външен вятър / открит въздух</option>
+                <option value="gentle_rain">Тих природен дъжд</option>
+                <option value="cabin_air">Естествен тих въздух</option>
+                <option value="none">Без фонов шум</option>
+              </select>
+            </div>
+
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                checked={form.branding.halalSfxEnabled !== false}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    branding: { ...form.branding, halalSfxEnabled: e.target.checked },
+                  })
+                }
+              />
+              <span>Натурални Халал SFX ефекти (затвор на камера, затваряне на врата, въздух)</span>
+            </label>
+
+            <div className="form-group">
+              <label className="form-label">Интензивност на натуралните SFX и фон</label>
+              <select
+                className="form-select"
+                value={form.branding.halalAmbienceLevel || "subtle"}
+                onChange={(e) => {
+                  const lvl = e.target.value as HalalAudioLevel;
+                  setForm({
+                    ...form,
+                    branding: {
+                      ...form.branding,
+                      halalAmbienceLevel: lvl,
+                      halalSfxLevel: lvl,
+                    },
+                  });
+                }}
+              >
+                <option value="subtle">Деликатно (препоръчано)</option>
+                <option value="medium">Умерено</option>
+              </select>
+            </div>
+          </div>
+
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <div className="form-group">
+              <label className="form-label">
+                Google Gemini Studio API ключ — Глас №1 от IslamicReels (Charon + Shure SM7B){" "}
+                {settings.hasGeminiApiKey ? "✓ Запазен" : ""}
+              </label>
+              <input
+                type="password"
+                className="form-input"
+                placeholder="AIzaSy... (GEMINI_API_KEY от Вашия IslamicReels сървър)"
+                value={form.geminiApiKey}
+                onChange={(e) => setForm({ ...form, geminiApiKey: e.target.value })}
+              />
+            </div>
+
+            <div className="form-group">
+              <label className="form-label">Глас за Gemini Studio TTS</label>
+              <select
+                className="form-select"
+                value={form.geminiVoiceName}
+                onChange={(e) => setForm({ ...form, geminiVoiceName: e.target.value })}
+              >
+                <option value="Charon">Charon (Дълбок мъжки студиен глас от IslamicReels)</option>
+                <option value="Orus">Orus (Плътен рекламен мъжки глас)</option>
+                <option value="Fenrir">Fenrir (Енергичен мъжки рекламен глас)</option>
+                <option value="Puck">Puck (Динамичен младежки глас)</option>
+                <option value="Kore">Kore (Ясен женски студиен глас)</option>
+              </select>
+            </div>
+
+            <div className="form-group">
+              <label className="form-label">
+                ElevenLabs API ключ — Глас №2 от IslamicReels (eleven_multilingual_v2 • Adam){" "}
+                {settings.hasElevenLabsApiKey ? "✓ Запазен" : ""}
+              </label>
+              <input
+                type="password"
+                className="form-input"
+                placeholder="sk_... (ELEVENLABS_API_KEY от Вашия IslamicReels сървър)"
+                value={form.elevenLabsApiKey || ""}
+                onChange={(e) => setForm({ ...form, elevenLabsApiKey: e.target.value })}
+              />
+            </div>
+
+            <div className="form-group">
+              <label className="form-label">Глас за ElevenLabs Multilingual v2</label>
+              <select
+                className="form-select"
+                value={form.elevenLabsVoiceId || "pNInz6obpgDQGcFmaJgB"}
+                onChange={(e) => setForm({ ...form, elevenLabsVoiceId: e.target.value })}
+              >
+                <option value="pNInz6obpgDQGcFmaJgB">
+                  Adam (pNInz6obpgDQGcFmaJgB — Основен мъжки глас от IslamicReels)
+                </option>
+                <option value="nPczCjzI2devNBz1zQrb">Brian (Дълбок кинематографичен глас)</option>
+                <option value="onwK4e9ZLuTAKqWW03F9">Daniel (Авторитетен дикторски глас)</option>
+                <option value="N2lVS1w4EtoT3dr4eOWO">Callum (Плътен мъжки глас)</option>
+                <option value="ErXwobaYiN019PkySvjV">Antoni (Топъл рекламен глас)</option>
+              </select>
+            </div>
+
+            <div className="form-group">
+              <label className="form-label">
+                Google Cloud Text-to-Speech API ключ (по избор){" "}
+                {settings.hasGoogleCloudTtsApiKey ? "✓ Запазен" : ""}
+              </label>
+              <input
+                type="password"
+                className="form-input"
+                placeholder="AIzaSy..."
+                value={form.googleCloudTtsApiKey}
+                onChange={(e) => setForm({ ...form, googleCloudTtsApiKey: e.target.value })}
+              />
+            </div>
+
+            <div style={{ marginTop: "auto", paddingTop: 10 }}>
+              <button type="submit" className="btn btn-primary" disabled={saving}>
+                <Save size={16} />
+                {saving ? "Запазване..." : "Запази глобалните настройки"}
+              </button>
+            </div>
+          </div>
+        </div>
+      </form>
+    </section>
+  );
+};

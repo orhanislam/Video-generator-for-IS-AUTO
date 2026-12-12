@@ -1,0 +1,785 @@
+import cors from "cors";
+import express from "express";
+import fs from "fs/promises";
+import os from "os";
+import path from "path";
+import sharp from "sharp";
+import type {
+  PhotoShotTag,
+  PhotoZone,
+  RenderedVideoJob,
+  RenderRequest,
+  ScriptSegment,
+} from "../shared/types.js";
+import {
+  formatShortZoneBadge,
+  PHOTO_SHOT_LABELS_BG,
+  VALID_PHOTO_SHOT_TAGS,
+} from "../shared/photo-shot-tags.js";
+import { reclassifyCachedCarGalleryPhotos } from "./photo-classifier.js";
+import { isAutopilotBusy, runAutopilotCycle, startAutopilotScheduler } from "./autopilot.js";
+import { importSingleListing, syncOutdoorCarPricesAndDates } from "./scraper.js";
+import {
+  getCatalogWatcherSnapshot,
+  isCatalogWatcherRunning,
+  runCatalogWatchCycle,
+  startCatalogWatcher,
+  updateCatalogWatcherConfig,
+} from "./watcher.js";
+import {
+  assignSynchronizedPhotosToSegments,
+  detectZoneFromBulgarianText,
+  generateSynchronizedBulgarianScript,
+  generateSynchronizedBulgarianScriptWithMeta,
+  type ScriptStylePreset,
+} from "./script-generator.js";
+import { getSofiaTime } from "./sofia-time.js";
+import {
+  ensureDataDirs,
+  PHOTO_CACHE_DIR,
+  readAutopilotConfig,
+  readInventory,
+  readJobs,
+  readPublishedLedger,
+  readScanDiagnostics,
+  readSettings,
+  removeLedgerRecord,
+  RENDERS_DIR,
+  saveAutopilotConfig,
+  saveSettings,
+  toClientSafeAutopilotConfig,
+  toClientSafeSettings,
+  updateCarInInventory,
+} from "./storage.js";
+import { synthesizeSingleBulgarianClip } from "./tts-engine.js";
+import { publishJobToUploadPost } from "./upload-post.js";
+import { renderCarCommercialVideo } from "./video-renderer.js";
+
+const app = express();
+const PORT = Number(process.env.PORT || 3030);
+
+app.use(cors());
+app.use(express.json({ limit: "12mb" }));
+
+// Serve cached normalized photos and rendered MP4/cover/audio files
+app.use("/media/photos", express.static(PHOTO_CACHE_DIR, { maxAge: "7d" }));
+app.use("/media/renders", express.static(RENDERS_DIR, { maxAge: "1h" }));
+
+let activeScanState: {
+  running: boolean;
+  message: string;
+  progress: number;
+  currentPage?: number;
+  totalPages?: number;
+} = {
+  running: false,
+  message: "Готов за сканиране",
+  progress: 0,
+};
+
+function decorateCarsWithLocalPhotoUrls<T extends { photos: Array<{ localCachePath?: string; url: string }> }>(
+  cars: T[],
+): T[] {
+  return cars.map((c) => ({
+    ...c,
+    photos: c.photos.map((p) => ({
+      ...p,
+      localPreviewUrl: p.localCachePath ? `/media/photos/${path.basename(p.localCachePath)}` : p.url,
+    })),
+  }));
+}
+
+// 0. Healthcheck & Keep-Alive Endpoint (for Docker / Cloud / cron-job.org keep-alive)
+app.get("/api/health", (_req, res) => {
+  const sofia = getSofiaTime();
+  res.json({
+    ok: true,
+    service: "is-auto-varna-video-studio",
+    sofiaTime: sofia.timeHms,
+    sofiaDate: sofia.dateYmd,
+    uptimeSec: Math.round(process.uptime()),
+  });
+});
+
+// 1. Studio Bootstrap State
+app.get("/api/bootstrap", async (_req, res) => {
+  try {
+    await ensureDataDirs();
+    const [settings, autopilot, inventory, diagnostics, jobs, ledger, watcher] = await Promise.all([
+      readSettings(),
+      readAutopilotConfig(),
+      readInventory(),
+      readScanDiagnostics(),
+      readJobs(),
+      readPublishedLedger(),
+      getCatalogWatcherSnapshot(),
+    ]);
+
+    const mergedScanState = watcher.running
+      ? {
+          running: true,
+          message: watcher.message,
+          progress: watcher.progress,
+          currentPage: watcher.currentPage,
+          totalPages: watcher.totalPages,
+        }
+      : activeScanState;
+
+    res.json({
+      ok: true,
+      sofiaClock: getSofiaTime(),
+      scanState: mergedScanState,
+      autopilotBusy: isAutopilotBusy(),
+      watcher,
+      settings: toClientSafeSettings(settings),
+      autopilot: toClientSafeAutopilotConfig(autopilot),
+      inventory: decorateCarsWithLocalPhotoUrls(inventory),
+      diagnostics,
+      jobs,
+      ledger,
+    });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err?.message || String(err) });
+  }
+});
+
+// 2. Scan IS AUTO Varna Inventory (all pages, visual БЕЗ ШАТРА filter)
+app.post("/api/scan", async (req, res) => {
+  if (activeScanState.running || isCatalogWatcherRunning()) {
+    res.status(409).json({ ok: false, error: "В момента вече тече прелистване и сканиране на обявите." });
+    return;
+  }
+
+  activeScanState = { running: true, message: "Стартиране на многостраничния скенер БЕЗ шатра...", progress: 3 };
+  try {
+    const settings = await readSettings();
+    const maxCars = req.body?.maxCars !== undefined ? Number(req.body.maxCars) : 0;
+    const mode = req.body?.mode === "full_all_pages" ? "full_all_pages" : "watch_new";
+    const strictNoTentOnly =
+      req.body?.strictNoTentOnly !== undefined ? Boolean(req.body.strictNoTentOnly) : true;
+    const dealerUrl = String(req.body?.dealerUrl || settings.dealerUrl || "https://isautovarna.mobile.bg");
+    const proxyUrl = String(
+      req.body?.proxyUrl !== undefined ? req.body.proxyUrl : settings.mobileBgProxyUrl || "",
+    );
+
+    const result = await runCatalogWatchCycle({
+      dealerUrl,
+      proxyUrl,
+      maxCars,
+      mode,
+      strictNoTentOnly,
+      trigger: "manual",
+      onProgress: (msg, pct, meta) => {
+        activeScanState = {
+          running: true,
+          message: msg,
+          progress: pct,
+          currentPage: meta?.currentPage,
+          totalPages: meta?.totalPages,
+        };
+      },
+    });
+
+    if (!result.ok) {
+      activeScanState = { running: false, message: result.error || "Грешка", progress: 0 };
+      res.status(500).json({ ok: false, error: result.error || "Грешка при сканиране" });
+      return;
+    }
+
+    activeScanState = { running: false, message: result.watcher.message, progress: 100 };
+    res.json({
+      ok: true,
+      cars: decorateCarsWithLocalPhotoUrls(result.cars),
+      newlyImportedCount: result.newlyImportedCars.length,
+      diagnostics: result.diagnostics,
+      watcher: result.watcher,
+    });
+  } catch (err: any) {
+    activeScanState = {
+      running: false,
+      message: `Грешка: ${err?.message || err}`,
+      progress: 0,
+    };
+    res.status(500).json({ ok: false, error: err?.message || String(err) });
+  }
+});
+
+app.get("/api/scan/status", async (_req, res) => {
+  const watcher = await getCatalogWatcherSnapshot();
+  const scanState = watcher.running
+    ? {
+        running: true,
+        message: watcher.message,
+        progress: watcher.progress,
+        currentPage: watcher.currentPage,
+        totalPages: watcher.totalPages,
+      }
+    : activeScanState;
+  res.json({ ok: true, scanState, watcher });
+});
+
+// 2b. Continuous Paginated "БЕЗ ШАТРА" Catalog Watcher Endpoints
+app.get("/api/watcher/status", async (_req, res) => {
+  try {
+    const watcher = await getCatalogWatcherSnapshot();
+    res.json({ ok: true, watcher });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err?.message || String(err) });
+  }
+});
+
+app.post("/api/watcher/config", async (req, res) => {
+  try {
+    const watcher = await updateCatalogWatcherConfig(req.body || {});
+    res.json({ ok: true, watcher });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err?.message || String(err) });
+  }
+});
+
+app.post("/api/watcher/run-now", async (req, res) => {
+  if (activeScanState.running || isCatalogWatcherRunning()) {
+    res.status(409).json({ ok: false, error: "Вече тече проверка за нови обяви БЕЗ шатра." });
+    return;
+  }
+
+  const mode = req.body?.mode === "full_all_pages" ? "full_all_pages" : "watch_new";
+  activeScanState = { running: true, message: "Проверка за нови обяви БЕЗ шатра...", progress: 3 };
+  try {
+    const result = await runCatalogWatchCycle({
+      mode,
+      trigger: "manual",
+      strictNoTentOnly:
+        req.body?.strictNoTentOnly !== undefined ? Boolean(req.body.strictNoTentOnly) : undefined,
+      onProgress: (msg, pct, meta) => {
+        activeScanState = {
+          running: true,
+          message: msg,
+          progress: pct,
+          currentPage: meta?.currentPage,
+          totalPages: meta?.totalPages,
+        };
+      },
+    });
+    activeScanState = {
+      running: false,
+      message: result.watcher.message,
+      progress: result.ok ? 100 : 0,
+    };
+    if (!result.ok) {
+      res.status(500).json({ ok: false, error: result.error, watcher: result.watcher });
+      return;
+    }
+    res.json({
+      ok: true,
+      cars: decorateCarsWithLocalPhotoUrls(result.cars),
+      newlyImportedCount: result.newlyImportedCars.length,
+      diagnostics: result.diagnostics,
+      watcher: result.watcher,
+    });
+  } catch (err: any) {
+    activeScanState = { running: false, message: `Грешка: ${err?.message || err}`, progress: 0 };
+    res.status(500).json({ ok: false, error: err?.message || String(err) });
+  }
+});
+
+// 2c. Fast live price-change & mobile.bg update-date check for all БЕЗ ШАТРА cars
+app.post("/api/prices/check", async (_req, res) => {
+  try {
+    const result = await syncOutdoorCarPricesAndDates({
+      fetchExactTimeForRecent: true,
+    });
+    res.json({
+      ok: true,
+      cars: decorateCarsWithLocalPhotoUrls(result.cars),
+      priceChangesCount: result.priceChangedCars.length,
+      matchedOutdoorCount: result.matchedOutdoorCount,
+      checkedAt: result.checkedAt,
+    });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err?.message || String(err) });
+  }
+});
+
+// 3. Direct URL / Pasted HTML Import from mobile.bg
+app.post("/api/import-listing", async (req, res) => {
+  try {
+    const settings = await readSettings();
+    const car = await importSingleListing({
+      url: req.body?.url,
+      html: req.body?.html,
+      proxyUrl: settings.mobileBgProxyUrl,
+    });
+    const inventory = await readInventory();
+    res.json({
+      ok: true,
+      car: decorateCarsWithLocalPhotoUrls([car])[0],
+      inventory: decorateCarsWithLocalPhotoUrls(inventory),
+    });
+  } catch (err: any) {
+    res.status(400).json({ ok: false, error: err?.message || String(err) });
+  }
+});
+
+// 3b. Single-Request Batch Thumbnail Atlas (eliminates burst parallel image requests)
+const thumbAtlasCache = new Map<string, Record<string, string>>();
+
+app.get("/api/cars/:carId/thumbnails", async (req, res) => {
+  try {
+    const { carId } = req.params;
+    const cached = thumbAtlasCache.get(carId);
+    if (cached) {
+      res.json({ ok: true, thumbnails: cached });
+      return;
+    }
+
+    const inventory = await readInventory();
+    const car = inventory.find((c) => c.id === carId);
+    if (!car) {
+      res.status(404).json({ ok: false, error: "Автомобилът не е намерен." });
+      return;
+    }
+
+    const thumbnails: Record<string, string> = {};
+    await Promise.all(
+      car.photos.map(async (p) => {
+        try {
+          if (p.localCachePath) {
+            const buf = await fs.readFile(p.localCachePath);
+            const thumb = await sharp(buf)
+              .resize(320, 240, { fit: "cover" })
+              .jpeg({ quality: 78 })
+              .toBuffer();
+            thumbnails[p.id] = `data:image/jpeg;base64,${thumb.toString("base64")}`;
+          }
+        } catch {}
+      }),
+    );
+
+    if (Object.keys(thumbnails).length > 0) {
+      thumbAtlasCache.set(carId, thumbnails);
+    }
+    res.json({ ok: true, thumbnails });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err?.message || String(err) });
+  }
+});
+
+// 4. Toggle Car Photo Zone (Exterior <-> Interior), Exact Label, Exclude, or Outdoor Override
+app.patch("/api/cars/:carId/photos/:photoId", async (req, res) => {
+  try {
+    const { carId, photoId } = req.params;
+    const { zone, excluded, shotTag, exactBadgeBg } = req.body as {
+      zone?: PhotoZone;
+      excluded?: boolean;
+      shotTag?: PhotoShotTag;
+      exactBadgeBg?: string;
+    };
+
+    const updated = await updateCarInInventory(carId, (car) => ({
+      ...car,
+      photos: car.photos.map((p) => {
+        if (p.id !== photoId) return p;
+        const nextZone = zone === "exterior" || zone === "interior" ? zone : p.zone;
+        const nextShotTag =
+          shotTag && VALID_PHOTO_SHOT_TAGS.has(shotTag) ? shotTag : p.shotTag;
+        const nextExact =
+          typeof exactBadgeBg === "string"
+            ? exactBadgeBg.trim()
+              ? formatShortZoneBadge(nextZone, nextShotTag, exactBadgeBg.trim())
+              : formatShortZoneBadge(nextZone, nextShotTag)
+            : zone === "exterior" || zone === "interior"
+              ? formatShortZoneBadge(nextZone, nextShotTag)
+              : p.exactBadgeBg;
+        return {
+          ...p,
+          ...(zone === "exterior" || zone === "interior"
+            ? { zone: nextZone, manualOverride: true, zoneConfidence: 1, zoneReason: "Ръчен избор" }
+            : {}),
+          ...(nextShotTag
+            ? { shotTag: nextShotTag, shotLabelBg: PHOTO_SHOT_LABELS_BG[nextShotTag] }
+            : {}),
+          ...(nextExact !== undefined ? { exactBadgeBg: nextExact, visionVerified: true } : {}),
+          ...(typeof excluded === "boolean" ? { excluded } : {}),
+        };
+      }),
+    }));
+
+    if (!updated) {
+      res.status(404).json({ ok: false, error: "Автомобилът не е намерен." });
+      return;
+    }
+
+    res.json({ ok: true, car: decorateCarsWithLocalPhotoUrls([updated])[0] });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err?.message || String(err) });
+  }
+});
+
+app.post("/api/cars/:carId/reanalyze-photos", async (req, res) => {
+  try {
+    const { carId } = req.params;
+    const inventory = await readInventory();
+    const car = inventory.find((c) => c.id === carId);
+    if (!car) {
+      res.status(404).json({ ok: false, error: "Автомобилът не е намерен." });
+      return;
+    }
+    const settings = await readSettings();
+    const geminiApiKey = settings.geminiApiKey || process.env.GEMINI_API_KEY || "";
+    const analyzed = await reclassifyCachedCarGalleryPhotos(car.photos || [], {
+      geminiApiKey,
+      allowGeminiTieBreaker: false,
+      useGeminiExactShotTags: true,
+    });
+    const updated = await updateCarInInventory(carId, (existing) => ({
+      ...existing,
+      photos: analyzed.photos,
+    }));
+    res.json({
+      ok: true,
+      car: decorateCarsWithLocalPhotoUrls([updated || { ...car, photos: analyzed.photos }])[0],
+      visionVerifiedCount: analyzed.photos.filter((p) => p.visionVerified).length,
+    });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err?.message || String(err) });
+  }
+});
+
+app.patch("/api/cars/:carId/outdoor", async (req, res) => {
+  try {
+    const { carId } = req.params;
+    const isOutdoorDaylight = Boolean(req.body?.isOutdoorDaylight);
+    const updated = await updateCarInInventory(carId, (car) => ({
+      ...car,
+      isOutdoorDaylight,
+      outdoorSummary: isOutdoorDaylight
+        ? "Снимана БЕЗ шатра (Одобрена ръчно)"
+        : "Под шатра / Закрито (Маркирана ръчно)",
+    }));
+    if (!updated) {
+      res.status(404).json({ ok: false, error: "Автомобилът не е намерен." });
+      return;
+    }
+    res.json({ ok: true, car: decorateCarsWithLocalPhotoUrls([updated])[0] });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err?.message || String(err) });
+  }
+});
+
+// 5. Generate & Re-Sync Bulgarian Script (Exterior <-> Interior) with fresh unique hook every time
+app.post("/api/script/generate", async (req, res) => {
+  try {
+    const { carId, preset, variantSeed, avoidHookIds, previousHookText, randomize } = req.body as {
+      carId: string;
+      preset?: ScriptStylePreset;
+      variantSeed?: number | string;
+      avoidHookIds?: string[];
+      previousHookText?: string;
+      randomize?: boolean;
+    };
+    const inventory = await readInventory();
+    const car = inventory.find((c) => c.id === carId);
+    if (!car) {
+      res.status(404).json({ ok: false, error: "Автомобилът не е намерен." });
+      return;
+    }
+    const settings = await readSettings();
+    const generated = await generateSynchronizedBulgarianScriptWithMeta(car, {
+      preset: preset || "dynamic_reel",
+      geminiApiKey: settings.geminiApiKey,
+      variantSeed,
+      avoidHookIds: Array.isArray(avoidHookIds) ? avoidHookIds : undefined,
+      previousHookText: typeof previousHookText === "string" ? previousHookText : undefined,
+      randomize: randomize !== false,
+    });
+    res.json({
+      ok: true,
+      segments: generated.segments,
+      hookMeta: generated.hookMeta,
+      usedGemini: generated.usedGemini,
+    });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err?.message || String(err) });
+  }
+});
+
+app.post("/api/script/sync", async (req, res) => {
+  try {
+    const { carId, segments, autoDetectZones } = req.body as {
+      carId: string;
+      segments: ScriptSegment[];
+      autoDetectZones?: boolean;
+    };
+    const inventory = await readInventory();
+    const car = inventory.find((c) => c.id === carId);
+    if (!car) {
+      res.status(404).json({ ok: false, error: "Автомобилът не е намерен." });
+      return;
+    }
+
+    const normalized = (segments || []).map((seg, idx) => ({
+      ...seg,
+      order: idx,
+      zone: autoDetectZones ? detectZoneFromBulgarianText(seg.text, seg.zone) : seg.zone,
+    }));
+
+    const synced = assignSynchronizedPhotosToSegments(car, normalized);
+    res.json({ ok: true, segments: synced });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err?.message || String(err) });
+  }
+});
+
+// 6. Preview Bulgarian TTS Voice Immediately
+app.post("/api/tts/preview", async (req, res) => {
+  const tmpMp3 = path.join(os.tmpdir(), `tts_preview_${Date.now()}.mp3`);
+  try {
+    const settings = await readSettings();
+    const text = String(
+      req.body?.text ||
+        "Автокъща ИС АУТО Варна представя проверени автомобили с гаранция за качество и гъвкав лизинг.",
+    ).slice(0, 500);
+    const engine = req.body?.engine || settings.ttsEngine || "google_free";
+
+    const result = await synthesizeSingleBulgarianClip({
+      text,
+      engine,
+      googleCloudApiKey: settings.googleCloudTtsApiKey,
+      googleCloudVoiceName: req.body?.voiceName || settings.googleCloudVoiceName,
+      geminiApiKey: settings.geminiApiKey,
+      geminiVoiceName: req.body?.voiceName || settings.geminiVoiceName,
+      elevenLabsApiKey: settings.elevenLabsApiKey,
+      elevenLabsVoiceId:
+        engine === "elevenlabs"
+          ? req.body?.voiceName || settings.elevenLabsVoiceId
+          : settings.elevenLabsVoiceId,
+      outMp3Path: tmpMp3,
+      allowFallbackToFree: false,
+    });
+
+    const buf = await fs.readFile(tmpMp3);
+    res.json({
+      ok: true,
+      engineLabel: result.engineLabel,
+      durationSec: result.durationSec,
+      audioDataUrl: `data:audio/mpeg;base64,${buf.toString("base64")}`,
+    });
+  } catch (err: any) {
+    res.status(400).json({ ok: false, error: err?.message || String(err) });
+  } finally {
+    await fs.unlink(tmpMp3).catch(() => {});
+  }
+});
+
+// 7. Render 1080p HD Video Commercial + Cover Image
+const inFlightRenders = new Map<string, RenderedVideoJob>();
+
+app.post("/api/render", async (req, res) => {
+  try {
+    const payload = req.body as RenderRequest;
+    const inventory = await readInventory();
+    const car = inventory.find((c) => c.id === payload.carId);
+    if (!car) {
+      res.status(404).json({ ok: false, error: "Избраният автомобил не е намерен." });
+      return;
+    }
+
+    const settings = await readSettings();
+    const renderReq: RenderRequest = {
+      carId: car.id,
+      segments:
+        Array.isArray(payload.segments) && payload.segments.length > 0
+          ? payload.segments
+          : await generateSynchronizedBulgarianScript(car, {
+              geminiApiKey: settings.geminiApiKey,
+            }),
+      aspectRatio: payload.aspectRatio || settings.defaultAspectRatio || "9:16",
+      framingMode: payload.framingMode || settings.defaultFramingMode || "cinema_stage",
+      ttsEngine: payload.ttsEngine || settings.ttsEngine || "google_free",
+      voiceName: payload.voiceName,
+      branding: {
+        ...settings.branding,
+        ...(payload.branding || {}),
+      },
+    };
+
+    const job = await renderCarCommercialVideo(car, renderReq, (liveJob) => {
+      inFlightRenders.set(liveJob.id, { ...liveJob });
+    });
+    inFlightRenders.delete(job.id);
+
+    res.json({ ok: true, job });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err?.message || String(err) });
+  }
+});
+
+app.get("/api/jobs", async (_req, res) => {
+  const jobs = await readJobs();
+  const merged = jobs.map((j) => inFlightRenders.get(j.id) || j);
+  res.json({ ok: true, jobs: merged });
+});
+
+// 8. Upload-Post Manual Publish Endpoint
+app.post("/api/jobs/:jobId/publish", async (req, res) => {
+  try {
+    const result = await publishJobToUploadPost({
+      jobId: req.params.jobId,
+      platforms: req.body?.platforms,
+      postMode: req.body?.postMode,
+      captionOverride: req.body?.caption,
+      forceBypassDuplicate: Boolean(req.body?.forceBypassDuplicate),
+    });
+
+    if (!result.published) {
+      res.status(result.alreadyPublished ? 409 : 400).json({ ok: false, ...result });
+      return;
+    }
+
+    const [jobs, ledger, inventory] = await Promise.all([
+      readJobs(),
+      readPublishedLedger(),
+      readInventory(),
+    ]);
+    res.json({
+      ok: true,
+      ...result,
+      jobs,
+      ledger,
+      inventory: decorateCarsWithLocalPhotoUrls(inventory),
+    });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err?.message || String(err) });
+  }
+});
+
+// 9. Studio Settings & Autopilot Configuration
+app.post("/api/settings", async (req, res) => {
+  try {
+    const saved = await saveSettings(req.body || {});
+    res.json({ ok: true, settings: toClientSafeSettings(saved) });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err?.message || String(err) });
+  }
+});
+
+app.get("/api/autopilot", async (_req, res) => {
+  const cfg = await readAutopilotConfig();
+  res.json({
+    ok: true,
+    autopilot: toClientSafeAutopilotConfig(cfg),
+    busy: isAutopilotBusy(),
+    sofiaClock: getSofiaTime(),
+  });
+});
+
+app.post("/api/autopilot/config", async (req, res) => {
+  try {
+    const saved = await saveAutopilotConfig(req.body || {});
+    res.json({ ok: true, autopilot: toClientSafeAutopilotConfig(saved) });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err?.message || String(err) });
+  }
+});
+
+app.post("/api/autopilot/run-now", async (_req, res) => {
+  try {
+    const result = await runAutopilotCycle({ isManualTrigger: true });
+    const [autopilot, jobs, ledger, inventory] = await Promise.all([
+      readAutopilotConfig(),
+      readJobs(),
+      readPublishedLedger(),
+      readInventory(),
+    ]);
+    res.json({
+      ...result,
+      autopilot: toClientSafeAutopilotConfig(autopilot),
+      jobs,
+      ledger,
+      inventory: decorateCarsWithLocalPhotoUrls(inventory),
+    });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err?.message || String(err) });
+  }
+});
+
+app.delete("/api/ledger/:carId", async (req, res) => {
+  try {
+    await removeLedgerRecord(req.params.carId);
+    const [ledger, inventory] = await Promise.all([readPublishedLedger(), readInventory()]);
+    res.json({
+      ok: true,
+      ledger,
+      inventory: decorateCarsWithLocalPhotoUrls(inventory),
+    });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err?.message || String(err) });
+  }
+});
+
+// Serve production Vite bundle when built
+const distDir = path.resolve(process.cwd(), "dist");
+app.use(express.static(distDir));
+app.get("*", async (req, res, next) => {
+  if (req.path.startsWith("/api/") || req.path.startsWith("/media/")) {
+    next();
+    return;
+  }
+  try {
+    const indexHtml = path.join(distDir, "index.html");
+    await fs.access(indexHtml);
+    res.sendFile(indexHtml);
+  } catch {
+    res.status(200).send("IS AUTO Video Studio API Server is running on port " + PORT);
+  }
+});
+
+async function boot(): Promise<void> {
+  await ensureDataDirs();
+  startAutopilotScheduler();
+  startCatalogWatcher();
+
+  app.listen(PORT, "0.0.0.0", () => {
+    console.log(
+      `[is-auto-studio] IS AUTO Varna Video Studio & Autopilot API running at http://localhost:${PORT} (Sofia time: ${getSofiaTime().timeHms})`,
+    );
+  });
+
+  // Auto-populate initial real IS AUTO Varna БЕЗ ШАТРА inventory on first boot if empty
+  const existing = await readInventory();
+  if (existing.length === 0) {
+    console.log("[is-auto-studio] First boot: scanning all pages for БЕЗ ШАТРА cars...");
+    activeScanState = {
+      running: true,
+      message: "Първоначално прелистване на всички страници за коли БЕЗ шатра...",
+      progress: 5,
+    };
+    runCatalogWatchCycle({
+      mode: "full_all_pages",
+      strictNoTentOnly: true,
+      trigger: "boot",
+      onProgress: (msg, pct, meta) => {
+        activeScanState = {
+          running: true,
+          message: msg,
+          progress: pct,
+          currentPage: meta?.currentPage,
+          totalPages: meta?.totalPages,
+        };
+      },
+    })
+      .then((r) => {
+        activeScanState = { running: false, message: r.watcher.message, progress: 100 };
+        console.log(
+          `[is-auto-studio] Initial scan ready: ${r.cars.filter((c) => c.isOutdoorDaylight).length} БЕЗ ШАТРА cars loaded.`,
+        );
+      })
+      .catch((err) => {
+        activeScanState = { running: false, message: "Готов", progress: 0 };
+        console.warn("[is-auto-studio] Initial background scan warning:", err);
+      });
+  }
+}
+
+void boot();

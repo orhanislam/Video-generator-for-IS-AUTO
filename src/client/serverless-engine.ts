@@ -1,0 +1,1045 @@
+import type {
+  AutopilotConfig,
+  CatalogWatcherConfig,
+  CatalogWatcherState,
+  PhotoShotTag,
+  PhotoZone,
+  PublishedCarRecord,
+  RenderedVideoJob,
+  RenderRequest,
+  ScanDiagnostics,
+  ScriptSegment,
+  StudioSettings,
+  TtsEngineType,
+  UploadPlatform,
+  UploadPostMode,
+} from "../shared/types";
+import type { PrebundledTtsEntry } from "../shared/acoustic-subtitle-aligner";
+import { resolveLatestGeminiModels } from "../shared/gemini-model-resolver";
+import { calculateCarLeasingQuote } from "../shared/leasing-calculator";
+import { evaluateCarPriceFreshness } from "../shared/price-tracker";
+import {
+  formatBulgarianVideoAddress,
+  formatShortZoneBadge,
+  PHOTO_SHOT_LABELS_BG,
+  VALID_PHOTO_SHOT_TAGS,
+} from "../shared/photo-shot-tags";
+import {
+  assignSynchronizedPhotosToSegments,
+  buildBulgarianScriptWithMeta,
+  buildDeterministicBulgarianScript,
+  buildGeminiBulgarianScriptPrompt,
+  CREATIVE_HOOK_ANGLES_BG,
+  detectZoneFromBulgarianText,
+  type ScriptHookMeta,
+  type ScriptStylePreset,
+} from "../shared/script-sync";
+import type { BootstrapResponse, ClientCarListing } from "./api";
+import { synthesizeBrowserBulgarianAudio } from "./browser-tts";
+import {
+  parseMobileBgHtmlInBrowser,
+  reclassifyCarPhotosWithGeminiInBrowser,
+  renderCarVideoInBrowser,
+} from "./browser-video-renderer";
+
+const BUILD_TAG =
+  (typeof import.meta !== "undefined" && import.meta.url
+    ? import.meta.url.split("/").pop()?.split("?")[0] || "v5"
+    : "v5"
+  ).replace(/[^a-zA-Z0-9_-]/g, "") || "v5";
+
+const LS_SETTINGS = "isauto_studio_settings_v1";
+const LS_AUTOPILOT = "isauto_studio_autopilot_v1";
+const LS_WATCHER_CFG = "isauto_studio_watcher_cfg_v1";
+const LS_RECENT_HOOKS = "isauto_studio_recent_hooks_v1";
+const LS_INVENTORY = `isauto_studio_inventory_${BUILD_TAG}`;
+const LS_JOBS = "isauto_studio_jobs_v1";
+const LS_LEDGER = "isauto_studio_ledger_v1";
+
+const inMemoryBlobs = new Map<string, { video?: Blob; cover?: Blob }>();
+
+function getSofiaClockNow() {
+  const now = new Date();
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Europe/Sofia",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  }).formatToParts(now);
+  const g = (t: string) => parts.find((p) => p.type === t)?.value || "00";
+  const dateYmd = `${g("year")}-${g("month")}-${g("day")}`;
+  const h = g("hour") === "24" ? "00" : g("hour");
+  const timeHm = `${h}:${g("minute")}`;
+  const timeHms = `${timeHm}:${g("second")}`;
+  const fullBulgarianText = new Intl.DateTimeFormat("bg-BG", {
+    timeZone: "Europe/Sofia",
+    weekday: "short",
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  }).format(now);
+  return { dateYmd, timeHm, timeHms, fullBulgarianText };
+}
+
+function readLs<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeLs(key: string, val: unknown): void {
+  try {
+    localStorage.setItem(key, JSON.stringify(val));
+  } catch {}
+}
+
+let cachedSeed: BootstrapResponse | null = null;
+
+async function getSeed(forceFresh = false): Promise<BootstrapResponse> {
+  if (cachedSeed && !forceFresh) return cachedSeed;
+  const minuteBucket = Math.floor(Date.now() / 60_000);
+  const cacheBust = forceFresh
+    ? `t=${Date.now()}`
+    : `v=${encodeURIComponent(BUILD_TAG)}_${minuteBucket}`;
+  const res = await fetch(`./static-data/bootstrap.json?${cacheBust}`, {
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error("Неуспешно зареждане на статичния каталог.");
+  cachedSeed = (await res.json()) as BootstrapResponse;
+  return cachedSeed;
+}
+
+function buildStaticWatcherState(seed: BootstrapResponse): CatalogWatcherState {
+  const savedCfg = readLs<Partial<CatalogWatcherConfig>>(LS_WATCHER_CFG, {});
+  const base = seed.watcher;
+  return {
+    enabled: savedCfg.enabled ?? base?.enabled ?? true,
+    intervalMinutes: savedCfg.intervalMinutes ?? base?.intervalMinutes ?? 30,
+    strictNoTentOnly: savedCfg.strictNoTentOnly ?? base?.strictNoTentOnly ?? true,
+    scanAllPages: savedCfg.scanAllPages ?? base?.scanAllPages ?? true,
+    useGeminiTieBreaker: savedCfg.useGeminiTieBreaker ?? base?.useGeminiTieBreaker ?? true,
+    running: false,
+    currentPage: base?.currentPage || seed.diagnostics?.pagesCrawled || 0,
+    totalPages: base?.totalPages || seed.diagnostics?.totalPages || 0,
+    progress: 100,
+    message:
+      base?.message ||
+      `Облачен 24/7 скенер БЕЗ шатра (${seed.inventory.filter((c) => c.isOutdoorDaylight).length} активни коли).`,
+    lastCheckedAt: base?.lastCheckedAt || seed.diagnostics?.finishedAt,
+    lastCheckedSofia: base?.lastCheckedSofia,
+    nextCheckAt: base?.nextCheckAt,
+    nextCheckSofia: base?.nextCheckSofia,
+    totalScreenedCached: base?.totalScreenedCached || seed.diagnostics?.totalCandidatesFound || 0,
+    totalNoTentKnown:
+      base?.totalNoTentKnown || seed.inventory.filter((c) => c.isOutdoorDaylight).length,
+    totalUnderTentSkipped:
+      base?.totalUnderTentSkipped || seed.diagnostics?.skippedUnderTentCount || 0,
+    lastRunNewImported: base?.lastRunNewImported ?? seed.diagnostics?.newlyImportedCount ?? 0,
+    lastRunSkippedTent: base?.lastRunSkippedTent ?? seed.diagnostics?.skippedUnderTentCount ?? 0,
+    lastRunPagesCrawled: base?.lastRunPagesCrawled ?? seed.diagnostics?.pagesCrawled ?? 0,
+    recentEvents: base?.recentEvents || [],
+  };
+}
+
+function mergeCloudInventoryWithLocalOverrides(
+  seedCars: ClientCarListing[],
+  localCars: ClientCarListing[],
+): { merged: ClientCarListing[]; newlyAddedCount: number } {
+  const localById = new Map(localCars.map((c) => [c.id, c]));
+  const manual = localCars.filter((c) => c.source === "manual_import");
+  let newlyAddedCount = 0;
+
+  const mergedCloud = seedCars
+    .filter((sc) => !manual.some((m) => m.id === sc.id))
+    .map((sc) => {
+      const prev = localById.get(sc.id);
+      if (!prev) {
+        newlyAddedCount++;
+        return sc;
+      }
+      // If the cloud listing's photos changed (e.g. СЪС шатра -> БЕЗ шатра or refreshed gallery), evict cached bundle
+      const photosChanged =
+        (sc.photos?.[0]?.url || "") !== (prev.photos?.[0]?.url || "") ||
+        (sc.photos?.length || 0) !== (prev.photos?.length || 0);
+      if (photosChanged) {
+        staticCarBundleCache.delete(sc.id);
+        newlyAddedCount++;
+      }
+      // Preserve any local manual photo zone/exclusion edits
+      const overridesByPhotoId = new Map(
+        prev.photos.filter((p) => p.manualOverride || p.excluded).map((p) => [p.id, p]),
+      );
+      if (overridesByPhotoId.size === 0) return sc;
+      return {
+        ...sc,
+        photos: sc.photos.map((p) => {
+          const ov = overridesByPhotoId.get(p.id);
+          return ov
+            ? {
+                ...p,
+                ...(ov.manualOverride
+                  ? {
+                      zone: ov.zone,
+                      manualOverride: true,
+                      ...(ov.shotTag ? { shotTag: ov.shotTag } : {}),
+                      ...(ov.shotLabelBg ? { shotLabelBg: ov.shotLabelBg } : {}),
+                      ...(ov.exactBadgeBg ? { exactBadgeBg: ov.exactBadgeBg } : {}),
+                    }
+                  : {}),
+                ...(ov.excluded ? { excluded: true } : {}),
+              }
+            : p;
+        }),
+      };
+    });
+
+  return { merged: [...manual, ...mergedCloud], newlyAddedCount };
+}
+
+function buildCaption(car: ClientCarListing): string {
+  const { specs } = car;
+  const quote = calculateCarLeasingQuote(car);
+  const specBullets = [
+    specs.year ? `📅 ${specs.year} г.` : "",
+    specs.fuel ? `⛽ ${specs.fuel}` : "",
+    specs.powerHp ? `⚡ ${specs.powerHp} к.с.` : "",
+    specs.transmission ? `⚙️ ${specs.transmission}` : "",
+  ]
+    .filter(Boolean)
+    .join(" | ");
+  return [
+    `🔥 ${car.title}`,
+    `💶 Цена: ${quote.priceBadgeText}`,
+    quote.hasPrice
+      ? `💳 Лизинг (60 мес.): 20% първоначална вноска ${quote.downPaymentValueText} • Месечна вноска ${quote.monthlyValueText}`
+      : `💳 Възможен лизинг и бартер!`,
+    specBullets,
+    `📍 Автокъща IS AUTO Варна — Варна, Бизнес парк сграда Б6`,
+    `📞 За оглед и тест драйв: ${car.dealerPhone || "0899 266 666"}`,
+    `#isauto #isautovarna #варна #автокъща #автомобили #лизинг #mobilebg`,
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+function hydratePublishedFlag(
+  cars: ClientCarListing[],
+  ledger: PublishedCarRecord[],
+): ClientCarListing[] {
+  return cars.map((c) => ({
+    ...c,
+    publishedInfo:
+      ledger.find(
+        (r) =>
+          r.carId === c.id ||
+          (c.carSignature && r.carSignature === c.carSignature),
+      ) || null,
+  }));
+}
+
+interface StaticCarBundle {
+  photos: Record<string, string>;
+  tts: Record<string, PrebundledTtsEntry>;
+}
+
+const staticCarBundleCache = new Map<string, StaticCarBundle>();
+
+async function loadStaticCarBundle(carId: string): Promise<StaticCarBundle> {
+  const cached = staticCarBundleCache.get(carId);
+  if (cached) return cached;
+  try {
+    const seedCar = cachedSeed?.inventory?.find((c) => c.id === carId);
+    const versionTag = seedCar?.scannedAt ? `${BUILD_TAG}_${seedCar.scannedAt}` : BUILD_TAG;
+    const res = await fetch(
+      `./static-data/cars/${encodeURIComponent(carId)}.json?v=${encodeURIComponent(versionTag)}`,
+      { cache: "no-cache" },
+    );
+    if (res.ok) {
+      const raw = (await res.json()) as any;
+      const bundle: StaticCarBundle =
+        raw && typeof raw === "object" && ("photos" in raw || "tts" in raw)
+          ? {
+              photos: (raw.photos as Record<string, string>) || {},
+              tts: (raw.tts as Record<string, PrebundledTtsEntry>) || {},
+            }
+          : {
+              photos: (raw as Record<string, string>) || {},
+              tts: {},
+            };
+      staticCarBundleCache.set(carId, bundle);
+      return bundle;
+    }
+  } catch {}
+  return { photos: {}, tts: {} };
+}
+
+export const serverlessStudioApi = {
+  async bootstrap(): Promise<BootstrapResponse> {
+    const seed = await getSeed(false);
+    const sofiaClock = getSofiaClockNow();
+    const rawSettings = readLs<StudioSettings & { _islamicReelsStudioPriorityV1?: boolean }>(
+      LS_SETTINGS,
+      seed.settings,
+    );
+    let settings = rawSettings;
+    if (!rawSettings._islamicReelsStudioPriorityV1) {
+      const upgradedEngine: TtsEngineType = rawSettings.geminiApiKey
+        ? "gemini_studio"
+        : rawSettings.elevenLabsApiKey
+          ? "elevenlabs"
+          : rawSettings.ttsEngine || "google_free";
+      settings = {
+        ...rawSettings,
+        ttsEngine: upgradedEngine,
+        geminiVoiceName: rawSettings.geminiVoiceName || "Charon",
+        elevenLabsVoiceId: rawSettings.elevenLabsVoiceId || "pNInz6obpgDQGcFmaJgB",
+        _islamicReelsStudioPriorityV1: true,
+      };
+      writeLs(LS_SETTINGS, settings);
+    }
+    const autopilot = readLs<AutopilotConfig>(LS_AUTOPILOT, seed.autopilot);
+    const ledger = readLs<PublishedCarRecord[]>(LS_LEDGER, seed.ledger || []);
+    const storedInv = readLs<ClientCarListing[]>(LS_INVENTORY, []);
+    const mergedInv =
+      storedInv.length > 0
+        ? mergeCloudInventoryWithLocalOverrides(seed.inventory, storedInv).merged
+        : seed.inventory;
+    writeLs(LS_INVENTORY, mergedInv);
+
+    const rawJobs = readLs<RenderedVideoJob[]>(LS_JOBS, seed.jobs);
+    const jobs = rawJobs.map((j) =>
+      j.videoUrl?.startsWith("blob:") && !inMemoryBlobs.has(j.id)
+        ? {
+            ...j,
+            videoUrl: undefined,
+            coverUrl: j.coverUrl?.startsWith("blob:") ? undefined : j.coverUrl,
+          }
+        : j,
+    );
+
+    const watcher = buildStaticWatcherState(seed);
+
+    return {
+      ok: true,
+      runtimeMode: "static_cloud",
+      sofiaClock,
+      scanState: { running: false, message: watcher.message, progress: 100 },
+      autopilotBusy: false,
+      watcher,
+      settings: {
+        ...seed.settings,
+        ...settings,
+        branding: {
+          ...seed.settings.branding,
+          ...(settings.branding || {}),
+          cityAndAddress: formatBulgarianVideoAddress(
+            settings.branding?.cityAndAddress || seed.settings.branding.cityAndAddress,
+          ),
+        },
+        elevenLabsApiKey: settings.elevenLabsApiKey || "",
+        elevenLabsVoiceId: settings.elevenLabsVoiceId || "pNInz6obpgDQGcFmaJgB",
+        hasGeminiApiKey: Boolean(settings.geminiApiKey),
+        hasGoogleCloudTtsApiKey: Boolean(settings.googleCloudTtsApiKey),
+        hasElevenLabsApiKey: Boolean(settings.elevenLabsApiKey),
+      },
+      autopilot: {
+        ...autopilot,
+        hasUploadPostApiKey: Boolean(autopilot.uploadPostApiKey),
+        serverSofiaTime: sofiaClock.timeHms,
+        serverSofiaDate: sofiaClock.fullBulgarianText,
+      },
+      inventory: hydratePublishedFlag(mergedInv, ledger),
+      diagnostics: seed.diagnostics,
+      jobs,
+      ledger,
+    };
+  },
+
+  async scanInventory(): Promise<{
+    ok: boolean;
+    cars: ClientCarListing[];
+    newlyImportedCount?: number;
+    diagnostics: ScanDiagnostics;
+    watcher: CatalogWatcherState;
+  }> {
+    return this.runWatcherNow();
+  },
+
+  async getScanStatus() {
+    const seed = await getSeed(false);
+    const watcher = buildStaticWatcherState(seed);
+    return {
+      ok: true,
+      scanState: { running: false, message: watcher.message, progress: 100 },
+      watcher,
+    };
+  },
+
+  async getWatcherStatus() {
+    const seed = await getSeed(true);
+    return {
+      ok: true,
+      watcher: buildStaticWatcherState(seed),
+    };
+  },
+
+  async saveWatcherConfig(patch: Partial<CatalogWatcherConfig>) {
+    const prev = readLs<Partial<CatalogWatcherConfig>>(LS_WATCHER_CFG, {});
+    writeLs(LS_WATCHER_CFG, { ...prev, ...patch });
+    const seed = await getSeed(false);
+    return {
+      ok: true,
+      watcher: buildStaticWatcherState(seed),
+    };
+  },
+
+  async runWatcherNow(): Promise<{
+    ok: boolean;
+    cars: ClientCarListing[];
+    newlyImportedCount: number;
+    diagnostics: ScanDiagnostics;
+    watcher: CatalogWatcherState;
+  }> {
+    const seed = await getSeed(true);
+    const ledger = readLs<PublishedCarRecord[]>(LS_LEDGER, seed.ledger || []);
+    const existing = readLs<ClientCarListing[]>(LS_INVENTORY, []);
+    const { merged, newlyAddedCount } = mergeCloudInventoryWithLocalOverrides(
+      seed.inventory,
+      existing,
+    );
+    writeLs(LS_INVENTORY, merged);
+    const watcher = buildStaticWatcherState(seed);
+    return {
+      ok: true,
+      cars: hydratePublishedFlag(merged, ledger),
+      newlyImportedCount: newlyAddedCount,
+      diagnostics: {
+        ...(seed.diagnostics as ScanDiagnostics),
+        finishedAt: Date.now(),
+      },
+      watcher,
+    };
+  },
+
+  async checkPricesNow(): Promise<{
+    ok: boolean;
+    cars: ClientCarListing[];
+    priceChangesCount: number;
+    matchedOutdoorCount: number;
+    checkedAt: number;
+  }> {
+    const res = await this.runWatcherNow();
+    const outdoor = res.cars.filter((c) => c.isOutdoorDaylight);
+    const priceChangesCount = outdoor.filter(
+      (c) => evaluateCarPriceFreshness(c).hasConfirmedPriceChange,
+    ).length;
+    return {
+      ok: true,
+      cars: res.cars,
+      priceChangesCount,
+      matchedOutdoorCount: outdoor.length,
+      checkedAt: Date.now(),
+    };
+  },
+
+  async importListing(params: { url?: string; html?: string }) {
+    if (!params.html || params.html.trim().length < 80) {
+      throw new Error(
+        "В безплатния браузърен облачен режим поставете HTML кода (Ctrl+U / View Source) на обявата от mobile.bg в полето за HTML код.",
+      );
+    }
+    const car = await parseMobileBgHtmlInBrowser(params.html, params.url);
+    const boot = await this.bootstrap();
+    const nextInv = [car, ...boot.inventory.filter((c) => c.id !== car.id)];
+    writeLs(LS_INVENTORY, nextInv);
+    return { ok: true, car, inventory: nextInv };
+  },
+
+  async getCarThumbnails(carId: string) {
+    const [boot, bundle] = await Promise.all([this.bootstrap(), loadStaticCarBundle(carId)]);
+    const car = boot.inventory.find((c) => c.id === carId);
+    const thumbnails: Record<string, string> = {};
+    if (car) {
+      for (const p of car.photos) {
+        thumbnails[p.id] = bundle.photos[p.id] || p.localPreviewUrl || p.url;
+      }
+    }
+    return { ok: true, thumbnails };
+  },
+
+  async updatePhoto(
+    carId: string,
+    photoId: string,
+    patch: { zone?: PhotoZone; excluded?: boolean; shotTag?: PhotoShotTag; exactBadgeBg?: string },
+  ) {
+    const boot = await this.bootstrap();
+    let updatedCar: ClientCarListing | null = null;
+    const nextInv = boot.inventory.map((c) => {
+      if (c.id !== carId) return c;
+      updatedCar = {
+        ...c,
+        photos: c.photos.map((p) => {
+          if (p.id !== photoId) return p;
+          const nextZone = patch.zone || p.zone;
+          const nextShotTag =
+            patch.shotTag && VALID_PHOTO_SHOT_TAGS.has(patch.shotTag) ? patch.shotTag : p.shotTag;
+          const nextExact =
+            typeof patch.exactBadgeBg === "string"
+              ? patch.exactBadgeBg.trim()
+                ? formatShortZoneBadge(nextZone, nextShotTag, patch.exactBadgeBg.trim())
+                : formatShortZoneBadge(nextZone, nextShotTag)
+              : patch.zone
+                ? formatShortZoneBadge(nextZone, nextShotTag)
+                : p.exactBadgeBg;
+          return {
+            ...p,
+            ...(patch.zone ? { zone: nextZone, manualOverride: true } : {}),
+            ...(nextShotTag
+              ? { shotTag: nextShotTag, shotLabelBg: PHOTO_SHOT_LABELS_BG[nextShotTag] }
+              : {}),
+            ...(nextExact !== undefined
+              ? { exactBadgeBg: nextExact, manualOverride: true, visionVerified: true }
+              : {}),
+            ...(typeof patch.excluded === "boolean" ? { excluded: patch.excluded } : {}),
+          };
+        }),
+      };
+      return updatedCar;
+    });
+    if (!updatedCar) throw new Error("Колата не е намерена");
+    writeLs(LS_INVENTORY, nextInv);
+    return { ok: true, car: updatedCar };
+  },
+
+  async reanalyzeCarPhotos(carId: string) {
+    const [boot, bundle] = await Promise.all([this.bootstrap(), loadStaticCarBundle(carId)]);
+    const rawCar = boot.inventory.find((c) => c.id === carId);
+    if (!rawCar) throw new Error("Колата не е намерена.");
+
+    const hydratedPhotos = rawCar.photos.map((p) => ({
+      ...p,
+      localPreviewUrl: bundle.photos[p.id] || p.localPreviewUrl || p.url,
+    }));
+    const analyzedPhotos = await reclassifyCarPhotosWithGeminiInBrowser(
+      hydratedPhotos,
+      boot.settings.geminiApiKey || "",
+    );
+
+    const updatedCar: ClientCarListing = {
+      ...rawCar,
+      photos: analyzedPhotos.map((p) => ({ ...p, manualOverride: true })),
+    };
+    const nextInv = boot.inventory.map((c) => (c.id === carId ? updatedCar : c));
+    writeLs(LS_INVENTORY, nextInv);
+    return {
+      ok: true,
+      car: updatedCar,
+      visionVerifiedCount: analyzedPhotos.filter((p) => p.visionVerified).length,
+    };
+  },
+
+  async updateCarOutdoor(carId: string, isOutdoorDaylight: boolean) {
+    const boot = await this.bootstrap();
+    let updatedCar: ClientCarListing | null = null;
+    const nextInv = boot.inventory.map((c) => {
+      if (c.id !== carId) return c;
+      updatedCar = {
+        ...c,
+        isOutdoorDaylight,
+        outdoorSummary: isOutdoorDaylight
+          ? "Снимана БЕЗ шатра (Одобрена ръчно)"
+          : "Под шатра / Закрито (Маркирана ръчно)",
+      };
+      return updatedCar;
+    });
+    if (!updatedCar) throw new Error("Колата не е намерена");
+    writeLs(LS_INVENTORY, nextInv);
+    return { ok: true, car: updatedCar };
+  },
+
+  async generateScript(
+    carId: string,
+    preset?: ScriptStylePreset,
+    options?: {
+      variantSeed?: number | string;
+      avoidHookIds?: string[];
+      previousHookText?: string;
+      randomize?: boolean;
+    },
+  ): Promise<{
+    ok: boolean;
+    segments: ScriptSegment[];
+    hookMeta: ScriptHookMeta;
+    usedGemini: boolean;
+  }> {
+    const boot = await this.bootstrap();
+    const car = boot.inventory.find((c) => c.id === carId);
+    if (!car) throw new Error("Колата не е намерена");
+
+    const style = preset || "dynamic_reel";
+    const storedRecent = readLs<string[]>(LS_RECENT_HOOKS, []);
+    const mergedAvoid = Array.from(
+      new Set([...storedRecent, ...(options?.avoidHookIds || [])]),
+    ).slice(-10);
+
+    const apiKey = String(boot.settings.geminiApiKey || "").trim();
+    if (apiKey.length > 10 && !apiKey.includes("••••")) {
+      try {
+        const angleIdx = Math.floor(Math.random() * CREATIVE_HOOK_ANGLES_BG.length);
+        const angleBg = CREATIVE_HOOK_ANGLES_BG[angleIdx];
+        const prompt = buildGeminiBulgarianScriptPrompt(
+          car,
+          style,
+          angleBg,
+          options?.previousHookText,
+        );
+        const models = await resolveLatestGeminiModels(apiKey, "chat");
+        for (const model of models.slice(0, 2)) {
+          const res = await fetch(
+            `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                contents: [{ parts: [{ text: prompt }] }],
+                generationConfig: {
+                  responseMimeType: "application/json",
+                  temperature: 0.92,
+                },
+              }),
+              signal: AbortSignal.timeout(16_000),
+            },
+          );
+          if (!res.ok) continue;
+          const json: any = await res.json();
+          const rawTxt = json?.candidates?.[0]?.content?.parts?.[0]?.text;
+          if (!rawTxt) continue;
+          const parsed = JSON.parse(rawTxt);
+          if (!Array.isArray(parsed) || parsed.length < 2) continue;
+
+          const shortAngle = angleBg.split("(")[0].trim();
+          const llmSegs: ScriptSegment[] = parsed.map((item: any, idx: number) => ({
+            id: `seg_${idx + 1}_${Date.now()}`,
+            order: idx,
+            label: String(
+              item.label ||
+                (idx === 0
+                  ? `Външна визия и Hook (${shortAngle})`
+                  : item.zone === "interior"
+                    ? "Интериор"
+                    : "Екстериор"),
+            ),
+            zone: item.zone === "interior" ? "interior" : "exterior",
+            zoneAutoDetected: true,
+            text: String(item.text || "").trim(),
+            assignedPhotoIds: [],
+          }));
+          const hookMeta: ScriptHookMeta = {
+            hookId: `gemini_angle_${angleIdx}_${Date.now()}`,
+            hookLabelBg: `Gemini AI • ${shortAngle}`,
+            preset: style,
+            seed: Date.now() >>> 0,
+            usedGemini: true,
+          };
+          return {
+            ok: true,
+            segments: assignSynchronizedPhotosToSegments(car, llmSegs),
+            hookMeta,
+            usedGemini: true,
+          };
+        }
+      } catch {
+        // Fallback to multi-variation Bulgarian hook engine
+      }
+    }
+
+    const built = buildBulgarianScriptWithMeta(car, style, {
+      variantSeed: options?.variantSeed,
+      avoidHookIds: mergedAvoid,
+      randomize: options?.randomize !== false,
+    });
+    const nextRecent = [...mergedAvoid, built.hookMeta.hookId].slice(-10);
+    writeLs(LS_RECENT_HOOKS, nextRecent);
+
+    return {
+      ok: true,
+      segments: built.segments,
+      hookMeta: built.hookMeta,
+      usedGemini: false,
+    };
+  },
+
+  async syncScript(carId: string, segments: ScriptSegment[], autoDetectZones = false) {
+    const boot = await this.bootstrap();
+    const car = boot.inventory.find((c) => c.id === carId);
+    if (!car) throw new Error("Колата не е намерена");
+    const norm = segments.map((s, idx) => ({
+      ...s,
+      order: idx,
+      zone: autoDetectZones ? detectZoneFromBulgarianText(s.text, s.zone) : s.zone,
+    }));
+    return { ok: true, segments: assignSynchronizedPhotosToSegments(car, norm) };
+  },
+
+  async previewTts(params: {
+    text: string;
+    engine: TtsEngineType;
+    voiceName?: string;
+    carId?: string;
+  }) {
+    const boot = await this.bootstrap();
+    let prebundledTtsMap: Record<string, PrebundledTtsEntry> = {};
+    if (params.carId) {
+      const bundle = await loadStaticCarBundle(params.carId);
+      prebundledTtsMap = bundle.tts;
+    } else {
+      for (const b of staticCarBundleCache.values()) {
+        Object.assign(prebundledTtsMap, b.tts);
+      }
+    }
+
+    const res = await synthesizeBrowserBulgarianAudio({
+      text: params.text,
+      engine: params.engine,
+      prebundledTtsMap,
+      googleCloudKey: boot.settings.googleCloudTtsApiKey,
+      geminiKey: boot.settings.geminiApiKey,
+      geminiVoiceName:
+        params.engine === "gemini_studio"
+          ? params.voiceName || boot.settings.geminiVoiceName
+          : boot.settings.geminiVoiceName,
+      elevenLabsKey: boot.settings.elevenLabsApiKey,
+      elevenLabsVoiceId:
+        params.engine === "elevenlabs"
+          ? params.voiceName || boot.settings.elevenLabsVoiceId
+          : boot.settings.elevenLabsVoiceId,
+    });
+
+    return {
+      ok: true,
+      engineLabel: res.engineLabel,
+      durationSec: res.durationSec,
+      audioDataUrl: res.audioDataUrl,
+    };
+  },
+
+  async renderVideo(
+    payload: RenderRequest,
+    onProgress?: (pct: number, stage: string) => void,
+  ) {
+    const [boot, bundle] = await Promise.all([
+      this.bootstrap(),
+      loadStaticCarBundle(payload.carId),
+    ]);
+    const rawCar = boot.inventory.find((c) => c.id === payload.carId);
+    if (!rawCar) throw new Error("Избраният автомобил не е намерен.");
+
+    const car: ClientCarListing = {
+      ...rawCar,
+      photos: rawCar.photos.map((p) => ({
+        ...p,
+        localPreviewUrl: bundle.photos[p.id] || p.localPreviewUrl || p.url,
+      })),
+    };
+
+    const rendered = await renderCarVideoInBrowser({
+      car,
+      req: payload,
+      prebundledTtsMap: bundle.tts,
+      googleCloudKey: boot.settings.googleCloudTtsApiKey,
+      geminiKey: boot.settings.geminiApiKey,
+      geminiVoiceName: boot.settings.geminiVoiceName,
+      elevenLabsKey: boot.settings.elevenLabsApiKey,
+      elevenLabsVoiceId: boot.settings.elevenLabsVoiceId,
+      caption: buildCaption(car),
+      onProgress,
+    });
+
+    inMemoryBlobs.set(rendered.job.id, {
+      video: rendered.videoBlob,
+      cover: rendered.coverBlob,
+    });
+
+    const nextJobs = [rendered.job, ...boot.jobs];
+    writeLs(LS_JOBS, nextJobs);
+    return { ok: true, job: rendered.job };
+  },
+
+  async getJobs() {
+    const boot = await this.bootstrap();
+    return { ok: true, jobs: boot.jobs };
+  },
+
+  async publishJob(
+    jobId: string,
+    params?: {
+      platforms?: UploadPlatform[];
+      postMode?: UploadPostMode;
+      caption?: string;
+    },
+  ) {
+    const boot = await this.bootstrap();
+    const job = boot.jobs.find((j) => j.id === jobId);
+    if (!job) throw new Error("Видеото не е намерено.");
+
+    // Strict Anti-Duplicate Check
+    const dup = boot.ledger.find(
+      (r) =>
+        r.carId === job.carId ||
+        (job.carSignature && r.carSignature === job.carSignature),
+    );
+    if (dup) {
+      throw new Error(
+        `Защита от дублиране: „${dup.carTitle}“ вече е качена на ${dup.publishedAtSofia} (${dup.requestId}).`,
+      );
+    }
+
+    const rawKey = (boot.autopilot.uploadPostApiKey || "").trim().replace(/^Apikey\s+/i, "");
+    const user = (boot.autopilot.uploadPostUser || "").trim();
+    if (!rawKey || rawKey.includes("••••")) {
+      throw new Error("Въведете и запазете Вашия Upload-Post API ключ в секция Автопилот.");
+    }
+    if (!user) {
+      throw new Error("Въведете Upload-Post User в секция Автопилот.");
+    }
+
+    let videoBlob = inMemoryBlobs.get(job.id)?.video;
+    let coverBlob = inMemoryBlobs.get(job.id)?.cover;
+
+    if (!videoBlob && job.videoUrl) {
+      const vr = await fetch(job.videoUrl);
+      videoBlob = await vr.blob();
+    }
+    if (!coverBlob && job.coverUrl) {
+      const cr = await fetch(job.coverUrl);
+      coverBlob = await cr.blob();
+    }
+    if (!videoBlob) {
+      throw new Error("Видео файлът не е наличен в паметта. Рендирайте видеото отново.");
+    }
+
+    const platforms = params?.platforms || boot.autopilot.uploadPostPlatforms || ["tiktok"];
+    const postMode = params?.postMode || boot.autopilot.postMode || "DIRECT_POST";
+    const captionText = (params?.caption || job.caption || job.carTitle).slice(0, 2200);
+
+    const form = new FormData();
+    form.append("user", user);
+    form.append("title", captionText);
+    form.append("tiktok_description", captionText);
+    for (const p of platforms) form.append("platform[]", p);
+
+    if (postMode === "MEDIA_UPLOAD") {
+      form.append("post_mode", "MEDIA_UPLOAD");
+      form.append("tiktokPostMode", "MEDIA_UPLOAD");
+      form.append("upload_to_draft", "true");
+      form.append("privacy_level", "SELF_ONLY");
+    } else if (postMode === "SELF_ONLY") {
+      form.append("post_mode", "DIRECT_POST");
+      form.append("tiktokPostMode", "DIRECT_POST");
+      form.append("privacy_level", "SELF_ONLY");
+      form.append("tiktok_privacy_level", "SELF_ONLY");
+    } else {
+      form.append("post_mode", "DIRECT_POST");
+      form.append("tiktokPostMode", "DIRECT_POST");
+      form.append("privacy_level", "PUBLIC_TO_EVERYONE");
+      form.append("tiktok_privacy_level", "PUBLIC_TO_EVERYONE");
+    }
+
+    form.append(
+      "video",
+      videoBlob,
+      videoBlob.type?.includes("webm") ? "is-auto-varna-ad.webm" : "is-auto-varna-ad.mp4",
+    );
+    if (coverBlob) {
+      form.append("cover", coverBlob, "is-auto-varna-cover.jpg");
+      form.append("tiktok_cover", coverBlob, "is-auto-varna-cover.jpg");
+    }
+
+    const res = await fetch("https://api.upload-post.com/api/upload", {
+      method: "POST",
+      headers: { Authorization: `Apikey ${rawKey}` },
+      body: form,
+    });
+    const json = await res.json().catch(() => null);
+    if (!res.ok || json?.success === false) {
+      throw new Error(json?.message || json?.error || `Upload-Post HTTP ${res.status}`);
+    }
+
+    const requestId = String(json?.request_id || json?.id || `up_${Date.now()}`);
+    const sofia = getSofiaClockNow();
+    const rec: PublishedCarRecord = {
+      carId: job.carId,
+      externalId: job.carId,
+      carSignature: job.carSignature,
+      carTitle: job.carTitle,
+      sourceUrl: job.sourceUrl,
+      jobId: job.id,
+      videoSha256: `sha_${job.id}`,
+      platforms,
+      postMode,
+      requestId,
+      publishedAt: Date.now(),
+      publishedAtSofia: sofia.fullBulgarianText,
+    };
+
+    const nextLedger = [rec, ...boot.ledger];
+    const nextJobs = boot.jobs.map((j) =>
+      j.id === job.id
+        ? { ...j, uploadPostPublished: true, uploadPostRequestId: requestId }
+        : j,
+    );
+    writeLs(LS_LEDGER, nextLedger);
+    writeLs(LS_JOBS, nextJobs);
+
+    return {
+      ok: true,
+      published: true,
+      requestId,
+      jobs: nextJobs,
+      ledger: nextLedger,
+      inventory: hydratePublishedFlag(boot.inventory, nextLedger),
+    };
+  },
+
+  async saveSettings(patch: Partial<StudioSettings>) {
+    const boot = await this.bootstrap();
+    const next: StudioSettings = {
+      ...boot.settings,
+      ...patch,
+      googleCloudTtsApiKey:
+        patch.googleCloudTtsApiKey && !patch.googleCloudTtsApiKey.includes("••••")
+          ? patch.googleCloudTtsApiKey
+          : boot.settings.googleCloudTtsApiKey,
+      geminiApiKey:
+        patch.geminiApiKey && !patch.geminiApiKey.includes("••••")
+          ? patch.geminiApiKey
+          : boot.settings.geminiApiKey,
+      elevenLabsApiKey:
+        patch.elevenLabsApiKey && !patch.elevenLabsApiKey.includes("••••")
+          ? patch.elevenLabsApiKey
+          : boot.settings.elevenLabsApiKey,
+      branding: {
+        ...boot.settings.branding,
+        ...(patch.branding || {}),
+      },
+    };
+    writeLs(LS_SETTINGS, next);
+    return {
+      ok: true,
+      settings: {
+        ...next,
+        hasGeminiApiKey: Boolean(next.geminiApiKey),
+        hasGoogleCloudTtsApiKey: Boolean(next.googleCloudTtsApiKey),
+        hasElevenLabsApiKey: Boolean(next.elevenLabsApiKey),
+      },
+    };
+  },
+
+  async saveAutopilot(patch: Partial<AutopilotConfig>) {
+    const boot = await this.bootstrap();
+    const next: AutopilotConfig = {
+      ...boot.autopilot,
+      ...patch,
+      uploadPostApiKey:
+        patch.uploadPostApiKey && !patch.uploadPostApiKey.includes("••••")
+          ? patch.uploadPostApiKey
+          : boot.autopilot.uploadPostApiKey,
+    };
+    writeLs(LS_AUTOPILOT, next);
+    return {
+      ok: true,
+      autopilot: {
+        ...next,
+        hasUploadPostApiKey: Boolean(next.uploadPostApiKey),
+      },
+    };
+  },
+
+  async runAutopilotNow() {
+    const boot = await this.bootstrap();
+    const nextCar = boot.inventory.find((c) => c.isOutdoorDaylight && !c.publishedInfo);
+    if (!nextCar) {
+      throw new Error("Всички налични Outdoor коли вече са публикувани (Защитата от дублиране е активна).");
+    }
+
+    const scriptRes = await this.generateScript(nextCar.id, "dynamic_reel", { randomize: true });
+    const segments = scriptRes.segments;
+    const renderRes = await this.renderVideo({
+      carId: nextCar.id,
+      segments,
+      aspectRatio: boot.autopilot.aspectRatio,
+      framingMode: boot.autopilot.framingMode,
+      ttsEngine: boot.autopilot.ttsEngine,
+      branding: boot.settings.branding,
+      isAutopilot: true,
+    });
+
+    const sofia = getSofiaClockNow();
+    let msg = `Рендирано ${boot.autopilot.aspectRatio} HD видео за „${nextCar.title}“.`;
+
+    if (
+      boot.autopilot.uploadPostEnabled &&
+      boot.autopilot.uploadPostApiKey &&
+      !boot.autopilot.uploadPostApiKey.includes("••••")
+    ) {
+      const pub = await this.publishJob(renderRes.job.id);
+      msg = `Рендирано и качено в Upload-Post (${pub.requestId})!`;
+    }
+
+    const refreshed = await this.bootstrap();
+    const updatedAp: AutopilotConfig = {
+      ...refreshed.autopilot,
+      totalAutopilotVideos: (refreshed.autopilot.totalAutopilotVideos || 0) + 1,
+      lastRunStatus: "completed",
+      lastRunMessage: msg,
+      historyLog: [
+        {
+          id: `h_${Date.now()}`,
+          timestamp: Date.now(),
+          sofiaTime: `${sofia.dateYmd} ${sofia.timeHms}`,
+          carId: nextCar.id,
+          carTitle: nextCar.title,
+          jobId: renderRes.job.id,
+          action: "render" as const,
+          status: "success" as const,
+          message: msg,
+        },
+        ...(refreshed.autopilot.historyLog || []),
+      ].slice(0, 40),
+    };
+    writeLs(LS_AUTOPILOT, updatedAp);
+
+    const finalBoot = await this.bootstrap();
+    return {
+      ok: true,
+      message: msg,
+      renderedJobs: [renderRes.job],
+      autopilot: finalBoot.autopilot,
+      jobs: finalBoot.jobs,
+      ledger: finalBoot.ledger,
+      inventory: finalBoot.inventory,
+    };
+  },
+
+  async unlockLedgerCar(carId: string) {
+    const boot = await this.bootstrap();
+    const nextLedger = boot.ledger.filter((r) => r.carId !== carId);
+    writeLs(LS_LEDGER, nextLedger);
+    return {
+      ok: true,
+      ledger: nextLedger,
+      inventory: hydratePublishedFlag(boot.inventory, nextLedger),
+    };
+  },
+};

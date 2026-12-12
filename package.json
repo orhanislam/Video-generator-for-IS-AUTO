@@ -1,0 +1,49 @@
+{
+  "name": "is-auto-video-studio",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Уеб студио и Автопилот за видео реклами на Автокъща IS AUTO Варна (isautovarna.mobile.bg)",
+  "type": "module",
+  "scripts": {
+    "dev": "concurrently -k -n SERVER,CLIENT -c crimson,cyan \"tsx watch src/server/index.ts\" \"vite --host 0.0.0.0 --port 5173\"",
+    "dev:server": "tsx src/server/index.ts",
+    "build": "vite build",
+    "start": "NODE_ENV=production tsx src/server/index.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx src/server/__tests__/studio-pipeline.test.ts",
+    "watch:sync": "tsx scripts/watch-and-sync-catalog.ts",
+    "watch:sync:github": "tsx scripts/watch-and-sync-catalog.ts --hydrate-from-cloud --deploy-github",
+    "watch:full": "tsx scripts/watch-and-sync-catalog.ts --full",
+    "deploy:github": "node scripts/deploy-github-pages.mjs",
+    "deploy:hf": "node scripts/deploy-hf-space.mjs"
+  },
+  "dependencies": {
+    "@huggingface/transformers": "^4.3.2",
+    "@mintplex-labs/piper-tts-web": "^1.0.5",
+    "@napi-rs/canvas": "^0.1.68",
+    "cheerio": "^1.0.0",
+    "cors": "^2.8.5",
+    "express": "^4.21.2",
+    "https-proxy-agent": "^7.0.6",
+    "lucide-react": "^0.475.0",
+    "mp4-muxer": "^5.2.2",
+    "node-cron": "^3.0.3",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "sharp": "^0.33.5",
+    "webm-muxer": "^5.1.4"
+  },
+  "devDependencies": {
+    "@types/cors": "^2.8.17",
+    "@types/express": "^4.17.21",
+    "@types/node": "^22.13.4",
+    "@types/node-cron": "^3.0.11",
+    "@types/react": "^19.0.8",
+    "@types/react-dom": "^19.0.3",
+    "@vitejs/plugin-react": "^4.3.4",
+    "concurrently": "^9.1.2",
+    "tsx": "^4.19.3",
+    "typescript": "^5.7.3",
+    "vite": "^6.1.1"
+  }
+}
