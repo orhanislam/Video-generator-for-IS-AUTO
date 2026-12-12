@@ -97,7 +97,10 @@ export function buildGalleryPhotoFingerprint(urls: readonly string[]): string {
  * Extracts all car listing URLs, cover photo URLs, and detects the highest pagination page number (`/p-N`)
  * from a `mobile.bg` dealer listing page.
  */
-export function extractMobileBgListingUrlsAndMaxPage(html: string): {
+export function extractMobileBgListingUrlsAndMaxPage(
+  html: string,
+  dealerHost?: string,
+): {
   listingUrls: string[];
   heroImgByUrl: Record<string, string>;
   maxPageDetected: number;
@@ -107,6 +110,9 @@ export function extractMobileBgListingUrlsAndMaxPage(html: string): {
   const heroImgByUrl: Record<string, string> = {};
   const seen = new Set<string>();
   let maxPageDetected = 1;
+  const cleanDealerHost = (dealerHost || "").trim().toLowerCase();
+  const enforceDealerSubdomain =
+    cleanDealerHost.endsWith(".mobile.bg") && cleanDealerHost !== "www.mobile.bg";
 
   // Pre-index exact first `focus.bg/mobile/photosorg/.../<17digitId>_<code>.webp` cover URL per 17-digit ad ID
   const firstPhotoByMob17 = new Map<string, string>();
@@ -128,7 +134,16 @@ export function extractMobileBgListingUrlsAndMaxPage(html: string): {
     let href = $(a).attr("href") || "";
     if (!href) return;
     if (href.startsWith("//")) href = "https:" + href;
-    else if (href.startsWith("/")) href = "https://www.mobile.bg" + href;
+    else if (href.startsWith("/")) {
+      href = `https://${enforceDealerSubdomain ? cleanDealerHost : "www.mobile.bg"}${href}`;
+    }
+    if (enforceDealerSubdomain) {
+      try {
+        if (new URL(href).hostname.toLowerCase() !== cleanDealerHost) return;
+      } catch {
+        return;
+      }
+    }
     const cleanKey = href.split("#")[0];
     if (!seen.has(cleanKey)) {
       seen.add(cleanKey);
@@ -1803,53 +1818,65 @@ export async function scanIsAutoInventory(options?: ScanInventoryOptions): Promi
   }> = [];
   const seenMobileIds = new Set<string>();
 
-  // Step 1: Attempt direct (or BG-proxied) dynamic multi-page crawl of isautovarna.mobile.bg
+  const preferBazarMirrorForConsistentIds =
+    !options?.proxyUrl?.trim() &&
+    dealerUrl.includes("isautovarna.mobile.bg") &&
+    prevInventory.some((c) => c.source === "bazar_bg_mirror");
+  let expectedDealerHost = "";
   try {
-    let detectedMaxMobilePages = 1;
-    for (let pageNum = 1; pageNum <= maxPages; pageNum++) {
-      const pageUrl =
-        pageNum === 1
-          ? `${dealerUrl}/obiavi/avtomobili-dzhipove`
-          : `${dealerUrl}/obiavi/avtomobili-dzhipove/p-${pageNum}`;
+    expectedDealerHost = new URL(dealerUrl).hostname.toLowerCase();
+  } catch {}
 
-      const { status, html } = await fetchHtmlWithOptionalProxy(pageUrl, options?.proxyUrl);
-      if (status === 403 || html.includes("технически затруднения")) {
-        mobileBgDirectStatus = "geo_blocked_403";
-        mobileBgStatusDetail =
-          "isautovarna.mobile.bg върна Cloudflare HTTP 403 за не-български сървърен IP адрес. Автоматично прелистване през официалния каталог на IS AUTO (isauto.net — всички страници) + поддръжка на BG прокси.";
-        break;
-      }
+  // Step 1: Attempt direct (or BG-proxied) dynamic multi-page crawl of isautovarna.mobile.bg
+  // (Skipped when canonical inventory already uses the 1:1 `isautovarna.bazar.bg` mirror IDs, which provides
+  // structured EUR prices, `"днес"`/`"вчера"` edit dates, 0 third-party promo ads, and ~50s full 14-page scans!)
+  if (!preferBazarMirrorForConsistentIds) {
+    try {
+      let detectedMaxMobilePages = 1;
+      for (let pageNum = 1; pageNum <= maxPages; pageNum++) {
+        const pageUrl =
+          pageNum === 1
+            ? `${dealerUrl}/obiavi/avtomobili-dzhipove`
+            : `${dealerUrl}/obiavi/avtomobili-dzhipove/p-${pageNum}`;
 
-      if (status >= 200 && status < 400 && html.length > 2500) {
-        mobileBgDirectStatus = "ok";
-        mobileBgStatusDetail = "Директно многостранично прелистване на isautovarna.mobile.bg е активно.";
-        const extracted = extractMobileBgListingUrlsAndMaxPage(html);
-        if (extracted.maxPageDetected > detectedMaxMobilePages) {
-          detectedMaxMobilePages = Math.min(maxPages, extracted.maxPageDetected);
+        const { status, html } = await fetchHtmlWithOptionalProxy(pageUrl, options?.proxyUrl);
+        if (status === 403 || html.includes("технически затруднения")) {
+          mobileBgDirectStatus = "geo_blocked_403";
+          mobileBgStatusDetail =
+            "isautovarna.mobile.bg върна Cloudflare HTTP 403 за не-български сървърен IP адрес. Автоматично прелистване през официалния каталог на IS AUTO (isauto.net — всички страници) + поддръжка на BG прокси.";
+          break;
         }
-        pagesCrawled = pageNum;
-        totalPages = detectedMaxMobilePages;
 
-        let newOnPage = 0;
-        for (const u of extracted.listingUrls) {
-          const cid = extractMobileBgCanonicalId(u);
-          if (!seenMobileIds.has(cid)) {
-            seenMobileIds.add(cid);
-            mobileBgDiscovered.push({
-              url: u,
-              externalId: cid,
-              pageNumber: pageNum,
-              heroImgUrl: extracted.heroImgByUrl[u],
-            });
-            newOnPage++;
+        if (status >= 200 && status < 400 && html.length > 2500) {
+          mobileBgDirectStatus = "ok";
+          mobileBgStatusDetail = "Директно многостранично прелистване на isautovarna.mobile.bg е активно.";
+          const extracted = extractMobileBgListingUrlsAndMaxPage(html, expectedDealerHost);
+          if (extracted.maxPageDetected > detectedMaxMobilePages) {
+            detectedMaxMobilePages = Math.min(maxPages, extracted.maxPageDetected);
           }
-        }
+          pagesCrawled = pageNum;
+          totalPages = detectedMaxMobilePages;
 
-        // Fallback check root dealerUrl on page 1 if /obiavi/ returned 0 links
-        if (pageNum === 1 && newOnPage === 0) {
-          const rootRes = await fetchHtmlWithOptionalProxy(dealerUrl, options?.proxyUrl);
-          if (rootRes.status >= 200 && rootRes.status < 400 && !rootRes.html.includes("технически затруднения")) {
-            const rootExt = extractMobileBgListingUrlsAndMaxPage(rootRes.html);
+          let newOnPage = 0;
+          for (const u of extracted.listingUrls) {
+            const cid = extractMobileBgCanonicalId(u);
+            if (!seenMobileIds.has(cid)) {
+              seenMobileIds.add(cid);
+              mobileBgDiscovered.push({
+                url: u,
+                externalId: cid,
+                pageNumber: pageNum,
+                heroImgUrl: extracted.heroImgByUrl[u],
+              });
+              newOnPage++;
+            }
+          }
+
+          // Fallback check root dealerUrl on page 1 if /obiavi/ returned 0 links
+          if (pageNum === 1 && newOnPage === 0) {
+            const rootRes = await fetchHtmlWithOptionalProxy(dealerUrl, options?.proxyUrl);
+            if (rootRes.status >= 200 && rootRes.status < 400 && !rootRes.html.includes("технически затруднения")) {
+              const rootExt = extractMobileBgListingUrlsAndMaxPage(rootRes.html, expectedDealerHost);
             for (const u of rootExt.listingUrls) {
               const cid = extractMobileBgCanonicalId(u);
               if (!seenMobileIds.has(cid)) {
@@ -1880,9 +1907,13 @@ export async function scanIsAutoInventory(options?: ScanInventoryOptions): Promi
         break;
       }
     }
-  } catch (err: any) {
-    mobileBgDirectStatus = "network_error";
-    mobileBgStatusDetail = `Грешка при достъп до mobile.bg: ${err?.message || err}`;
+    } catch (err: any) {
+      mobileBgDirectStatus = "network_error";
+      mobileBgStatusDetail = `Грешка при достъп до mobile.bg: ${err?.message || err}`;
+    }
+  } else {
+    mobileBgStatusDetail =
+      "Директно синхронизиране през официалното 1:1 огледало isautovarna.bazar.bg (100% IS AUTO Варна обяви, live цени в € и детектор СЪС шатра -> БЕЗ шатра).";
   }
 
   const newlyImportedCars: CarListing[] = [];
