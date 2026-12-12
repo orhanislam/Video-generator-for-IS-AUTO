@@ -210,6 +210,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   // Car Engine / Exhaust Sound FX state
   const [carSoundConfig, setCarSoundConfig] = useState<CarSoundConfig>(DEFAULT_CAR_SOUND_CONFIG);
   const [carSoundRawBuffer, setCarSoundRawBuffer] = useState<AudioBuffer | null>(null);
+  const [carSoundLoading, setCarSoundLoading] = useState(false);
   const [auditionState, setAuditionState] = useState<"idle" | "raw" | "fx" | "processing">("idle");
   const waveformCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
@@ -376,7 +377,11 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     if (!fileList || fileList.length === 0) return;
     setRenderError("");
     const files = Array.from(fileList).filter(
-      (f) => f.type.startsWith("video/") || /\.(mp4|mov|webm|m4v|mkv)$/i.test(f.name),
+      (f) =>
+        f.type.startsWith("video/") ||
+        !f.type ||
+        f.type === "application/octet-stream" ||
+        /\.(mp4|mov|webm|m4v|mkv|3gp|mpeg|mpg)$/i.test(f.name),
     );
     if (files.length === 0) {
       setRenderError("Изберете видео файлове (.mp4, .mov, .webm).");
@@ -576,32 +581,39 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     if (previewClipIdx >= next.length) setPreviewClipIdx(Math.max(0, next.length - 1));
   };
 
-  // Load dedicated Car Engine / Exhaust Sound file (audio OR video)
+  // Load dedicated Car Engine / Exhaust Sound file (MPEG-4, M4A, MP4, MOV, MP3, WAV, Voice Memos, extensionless iOS downloads)
   const handleUploadCarSound = async (file: File | null) => {
     if (!file) return;
     stopAudioAudition();
     setRenderError("");
-    const decoded = await decodeMediaAudioFromFile(file);
-    if (!decoded) {
-      setRenderError(`Не успях да извлека аудио от ${file.name}. Опитайте с MP3, WAV, M4A или MP4.`);
-      return;
+    setCarSoundLoading(true);
+    try {
+      const decoded = await decodeMediaAudioFromFile(file);
+      if (!decoded) {
+        setRenderError(
+          `Не успях да извлека аудио от „${file.name}“. Проверете дали файлът съдържа звукова пътека (MPEG-4, M4A, MP4, MOV, MP3, WAV).`,
+        );
+        return;
+      }
+      const bestWin = findPeakEngineWindow(
+        decoded.monoSamples,
+        decoded.sampleRate,
+        Math.min(4.2, decoded.durationSec),
+      );
+      setCarSoundRawBuffer(decoded.buffer);
+      setCarSoundConfig((prev) => ({
+        ...prev,
+        enabled: true,
+        sourceMode: "upload",
+        sourceClipIndex: null,
+        filename: file.name,
+        durationSec: Math.round(decoded.durationSec * 100) / 100,
+        trimStartSec: bestWin.startSec,
+        trimEndSec: bestWin.endSec,
+      }));
+    } finally {
+      setCarSoundLoading(false);
     }
-    const bestWin = findPeakEngineWindow(
-      decoded.monoSamples,
-      decoded.sampleRate,
-      Math.min(4.2, decoded.durationSec),
-    );
-    setCarSoundRawBuffer(decoded.buffer);
-    setCarSoundConfig((prev) => ({
-      ...prev,
-      enabled: true,
-      sourceMode: "upload",
-      sourceClipIndex: null,
-      filename: file.name,
-      durationSec: Math.round(decoded.durationSec * 100) / 100,
-      trimStartSec: bestWin.startSec,
-      trimEndSec: bestWin.endSec,
-    }));
   };
 
   // Extract Car Engine Sound directly from one of the uploaded video clips!
@@ -1023,7 +1035,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                   <input
                     id="clip-files-input"
                     type="file"
-                    accept="video/*"
+                    accept="video/*,video/mp4,video/quicktime,.mp4,.mov,.m4v,.webm,.3gp,.mkv"
                     multiple
                     style={{ display: "none" }}
                     onChange={(e) => {
@@ -1065,7 +1077,20 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
               )}
 
               {clips.length === 0 ? (
-                <label className="clip-dropzone">
+                <label
+                  className="clip-dropzone"
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (e.dataTransfer?.files?.length) {
+                      void handleAddClips(e.dataTransfer.files);
+                    }
+                  }}
+                >
                   <Upload size={30} style={{ color: "var(--brand-crimson)" }} />
                   <strong>Пусни всичките си видео клипове тук (външни + интериор) или кликни за избор</strong>
                   <span>
@@ -1073,7 +1098,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                   </span>
                   <input
                     type="file"
-                    accept="video/*"
+                    accept="video/*,video/mp4,video/quicktime,.mp4,.mov,.m4v,.webm,.3gp,.mkv"
                     multiple
                     style={{ display: "none" }}
                     onChange={(e) => {
@@ -1663,11 +1688,10 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                 </p>
               </div>
               <label className="btn btn-secondary btn-sm" style={{ cursor: "pointer" }}>
-                <Upload size={14} /> Качи звук / видео
+                <Upload size={14} /> {carSoundLoading ? "Зареждам..." : "Качи звук / MPEG-4"}
                 <input
                   id="car-sound-file-input"
                   type="file"
-                  accept="audio/*,video/*"
                   style={{ display: "none" }}
                   onChange={(e) => {
                     void handleUploadCarSound(e.target.files?.[0] || null);
@@ -1678,6 +1702,12 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
             </div>
 
             <div className="panel-body" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+              {carSoundLoading && (
+                <div className="alert-banner info" style={{ fontSize: 12.5 }}>
+                  <Sparkles size={15} /> Извличам и обработвам MPEG-4 / аудио звука на двигателя...
+                </div>
+              )}
+
               {clips.some((c) => c.audioBuffer) && (
                 <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
                   <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
@@ -1704,13 +1734,27 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
               )}
 
               {!carSoundRawBuffer ? (
-                <label className="clip-dropzone compact">
+                <label
+                  className="clip-dropzone compact"
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const dropped = e.dataTransfer?.files?.[0] || null;
+                    if (dropped) void handleUploadCarSound(dropped);
+                  }}
+                >
                   <Volume2 size={24} style={{ color: "var(--status-amber)" }} />
-                  <strong>Добави файл със звук на двигателя (MP3, WAV, M4A, MP4, MOV)</strong>
-                  <span>Автоматично намираме пика на форсирането, чистим шума и го вграждаме чисто</span>
+                  <strong>Добави файл със звук на двигателя (MPEG-4, M4A, MP4, MP3, WAV, MOV)</strong>
+                  <span>
+                    Работи с iPhone Файлове / Downloads (MPEG-4 без разширение, Voice Memos, видео и аудио)
+                  </span>
                   <input
+                    id="car-sound-dropzone-input"
                     type="file"
-                    accept="audio/*,video/*"
                     style={{ display: "none" }}
                     onChange={(e) => {
                       void handleUploadCarSound(e.target.files?.[0] || null);

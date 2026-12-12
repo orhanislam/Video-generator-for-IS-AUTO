@@ -18,6 +18,10 @@ import type {
   UnifiedRenderTimeline,
   VoiceMixConfig,
 } from "../shared/clip-director-engine";
+import {
+  extractAdtsAacFromMp4Buffer,
+  isLikelyMp4Container,
+} from "../shared/mp4-aac-extractor";
 
 export const MASTER_SAMPLE_RATE = 48000;
 
@@ -28,46 +32,232 @@ export interface DecodedMediaAudio {
   durationSec: number;
 }
 
+function createCompatibleAudioContext(): AudioContext | null {
+  const Ctx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!Ctx) return null;
+  try {
+    return new Ctx({ sampleRate: MASTER_SAMPLE_RATE });
+  } catch {
+    try {
+      return new Ctx();
+    } catch {
+      return null;
+    }
+  }
+}
+
+function decodeBufferCompat(ctx: AudioContext, buf: ArrayBuffer): Promise<AudioBuffer> {
+  return new Promise<AudioBuffer>((resolve, reject) => {
+    let settled = false;
+    const onOk = (ab: AudioBuffer) => {
+      if (!settled) {
+        settled = true;
+        resolve(ab);
+      }
+    };
+    const onErr = (err: unknown) => {
+      if (!settled) {
+        settled = true;
+        reject(err || new Error("decodeAudioData failed"));
+      }
+    };
+    try {
+      const p = ctx.decodeAudioData(buf, onOk, onErr);
+      if (p && typeof p.then === "function") {
+        p.then(onOk, onErr);
+      }
+    } catch (err) {
+      onErr(err);
+    }
+  });
+}
+
+function toDecodedMediaAudio(decoded: AudioBuffer): DecodedMediaAudio {
+  const len = decoded.length;
+  const mono = new Float32Array(len);
+  const chCount = Math.max(1, decoded.numberOfChannels);
+  for (let ch = 0; ch < chCount; ch++) {
+    const data = decoded.getChannelData(ch);
+    const scale = 1 / chCount;
+    for (let i = 0; i < len; i++) {
+      mono[i] += data[i] * scale;
+    }
+  }
+  return {
+    buffer: decoded,
+    monoSamples: mono,
+    sampleRate: decoded.sampleRate,
+    durationSec: decoded.duration,
+  };
+}
+
 /**
- * Decodes the audio track from any uploaded video (.mp4, .mov, .webm) or audio (.mp3, .wav, .m4a, .ogg) file.
- * Returns null gracefully if the clip has no audio track or unsupported audio codec.
+ * Fallback Tier 3: Decodes audio via offscreen `<video>`/`<audio>` element + WebAudio capture
+ * for exotic containers/codecs (e.g. Apple Lossless ALAC `.m4a` on iOS Safari CoreAudio).
+ */
+async function decodeViaHtmlMediaElementCapture(
+  arrayBuf: ArrayBuffer,
+  mimeHint: string,
+): Promise<DecodedMediaAudio | null> {
+  const ctx = createCompatibleAudioContext();
+  if (!ctx) return null;
+
+  const mime =
+    mimeHint && mimeHint !== "application/octet-stream"
+      ? mimeHint
+      : isLikelyMp4Container(arrayBuf)
+        ? "audio/mp4"
+        : "video/mp4";
+
+  const blobUrl = URL.createObjectURL(new Blob([arrayBuf], { type: mime }));
+  const media = document.createElement("video");
+  media.playsInline = true;
+  media.preload = "auto";
+  media.src = blobUrl;
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const timer = window.setTimeout(() => reject(new Error("Media metadata timeout")), 8000);
+      media.onloadedmetadata = () => {
+        window.clearTimeout(timer);
+        resolve();
+      };
+      media.onerror = () => {
+        window.clearTimeout(timer);
+        reject(new Error("Media load error"));
+      };
+    });
+
+    const dur = Number.isFinite(media.duration) && media.duration > 0 ? Math.min(45, media.duration) : 0;
+    if (dur <= 0.05) return null;
+
+    if (ctx.state === "suspended") await ctx.resume().catch(() => {});
+
+    const srcNode = ctx.createMediaElementSource(media);
+    const proc = ctx.createScriptProcessor(4096, 2, 2);
+    const muteGain = ctx.createGain();
+    muteGain.gain.value = 0;
+
+    const leftChunks: Float32Array[] = [];
+    const rightChunks: Float32Array[] = [];
+    let capturedFrames = 0;
+    const maxFrames = Math.ceil((dur + 0.5) * ctx.sampleRate);
+
+    proc.onaudioprocess = (ev) => {
+      if (capturedFrames >= maxFrames) return;
+      const inL = ev.inputBuffer.getChannelData(0);
+      const inR = ev.inputBuffer.numberOfChannels > 1 ? ev.inputBuffer.getChannelData(1) : inL;
+      leftChunks.push(new Float32Array(inL));
+      rightChunks.push(new Float32Array(inR));
+      capturedFrames += inL.length;
+    };
+
+    srcNode.connect(proc);
+    proc.connect(muteGain);
+    muteGain.connect(ctx.destination);
+
+    await new Promise<void>((resolve) => {
+      const maxWaitMs = Math.min(20000, Math.ceil(dur * 1000) + 1200);
+      const timer = window.setTimeout(resolve, maxWaitMs);
+      media.onended = () => {
+        window.clearTimeout(timer);
+        resolve();
+      };
+      media.onerror = () => {
+        window.clearTimeout(timer);
+        resolve();
+      };
+      media.play().catch(() => {
+        window.clearTimeout(timer);
+        resolve();
+      });
+    });
+
+    media.pause();
+    proc.disconnect();
+    srcNode.disconnect();
+    muteGain.disconnect();
+
+    if (capturedFrames < 256) return null;
+
+    const outBuf = ctx.createBuffer(2, capturedFrames, ctx.sampleRate);
+    const outL = outBuf.getChannelData(0);
+    const outR = outBuf.getChannelData(1);
+    let offset = 0;
+    for (let i = 0; i < leftChunks.length; i++) {
+      outL.set(leftChunks[i], offset);
+      outR.set(rightChunks[i], offset);
+      offset += leftChunks[i].length;
+    }
+    return toDecodedMediaAudio(outBuf);
+  } catch {
+    return null;
+  } finally {
+    media.src = "";
+    URL.revokeObjectURL(blobUrl);
+    ctx.close().catch(() => {});
+  }
+}
+
+/**
+ * Decodes the audio track from any uploaded MPEG-4 (.m4a, .mp4, .mov, fMP4, Voice Memos, extensionless MPEG-4),
+ * video (.webm, .mkv, .3gp), or audio (.mp3, .wav, .aac, .ogg, .flac) file across 3 resilient tiers:
+ *   Tier 1: Native WebAudio `decodeAudioData` (iOS 44.1/48kHz & legacy callback compatible)
+ *   Tier 2: Pure TypeScript ISO-BMFF (`moov/stbl` + fragmented `moof/trun`) -> Raw ADTS AAC extractor + `decodeAudioData`
+ *   Tier 3: Offscreen HTMLMediaElement + CoreAudio/WebAudio stream capture
  */
 export async function decodeMediaAudioFromFile(file: File): Promise<DecodedMediaAudio | null> {
-  const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-  if (!Ctx) return null;
+  const audioCtx = createCompatibleAudioContext();
+  if (!audioCtx) return null;
 
   let arrayBuf: ArrayBuffer;
   try {
     arrayBuf = await file.arrayBuffer();
   } catch {
+    audioCtx.close().catch(() => {});
     return null;
   }
 
-  const audioCtx = new Ctx({ sampleRate: MASTER_SAMPLE_RATE });
-  try {
-    // Pass a copy so Safari/Chrome never detaches caller buffers
-    const decoded = await audioCtx.decodeAudioData(arrayBuf.slice(0));
-    const len = decoded.length;
-    const mono = new Float32Array(len);
-    const chCount = decoded.numberOfChannels;
-    for (let ch = 0; ch < chCount; ch++) {
-      const data = decoded.getChannelData(ch);
-      const scale = 1 / chCount;
-      for (let i = 0; i < len; i++) {
-        mono[i] += data[i] * scale;
-      }
-    }
-    return {
-      buffer: decoded,
-      monoSamples: mono,
-      sampleRate: decoded.sampleRate,
-      durationSec: decoded.duration,
-    };
-  } catch {
+  if (!arrayBuf || arrayBuf.byteLength < 16) {
+    audioCtx.close().catch(() => {});
     return null;
+  }
+
+  try {
+    // Tier 1: Direct WebAudio decodeAudioData
+    try {
+      const decoded = await decodeBufferCompat(audioCtx, arrayBuf.slice(0));
+      if (decoded && decoded.length > 0) {
+        return toDecodedMediaAudio(decoded);
+      }
+    } catch {
+      // Proceed to Tier 2 ISO-BMFF MPEG-4 -> ADTS AAC extractor
+    }
+
+    // Tier 2: Extract raw AAC frames from MPEG-4 (standard MP4/M4A/MOV OR fragmented fMP4/Voice Memo) into ADTS stream
+    try {
+      const adtsStream = extractAdtsAacFromMp4Buffer(arrayBuf);
+      if (adtsStream && adtsStream.byteLength > 16) {
+        const adtsCopy = adtsStream.buffer.slice(
+          adtsStream.byteOffset,
+          adtsStream.byteOffset + adtsStream.byteLength,
+        ) as ArrayBuffer;
+        const decodedAac = await decodeBufferCompat(audioCtx, adtsCopy);
+        if (decodedAac && decodedAac.length > 0) {
+          return toDecodedMediaAudio(decodedAac);
+        }
+      }
+    } catch {
+      // Proceed to Tier 3 HTMLMediaElement CoreAudio fallback
+    }
   } finally {
     audioCtx.close().catch(() => {});
   }
+
+  // Tier 3: Offscreen HTMLMediaElement capture
+  return decodeViaHtmlMediaElementCapture(arrayBuf, file.type || "");
 }
 
 /**
