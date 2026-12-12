@@ -34,7 +34,12 @@ import {
 } from "../shared/webcodecs-audio-mux-guard";
 import type { ClientCarListing } from "./api";
 import { MASTER_SAMPLE_RATE, mixMasterTimelineAudio } from "./audio-fx-engine";
-import { ensureOffscreenVideoHost, type LoadedDirectorClip } from "./clip-analyzer";
+import {
+  ensureClipAudioBuffer,
+  ensureOffscreenVideoHost,
+  releaseVideoElementDecoder,
+  type LoadedDirectorClip,
+} from "./clip-analyzer";
 import { applyColorGradeCpuFallback, WebGlColorGrader } from "./color-grading-gpu";
 
 const W = 1080;
@@ -65,6 +70,7 @@ export interface ClipDirectorRenderInput {
   dealerPhone?: string;
   dealerAddress?: string;
   geminiApiKey?: string;
+  onBeforeVideoEncode?: () => void;
   onProgress?: (pct: number, stage: string) => void;
 }
 
@@ -1183,12 +1189,18 @@ async function tryRenderWebCodecsMp4(
   const address = input.dealerAddress || IS_AUTO_DEALER.address;
   const safetyState = createClipFrameSafetyState(clips);
   let prevSegIdx = -1;
+  let activeHydratedClip: LoadedDirectorClip | null = null;
 
   for (let f = 0; f < totalFrames; f++) {
     if (encError) throw encError;
     const t = f / FPS;
 
     if (input.outroEnabled && timeline.outroDurationSec > 0 && t >= timeline.bodyDurationSec) {
+      if (activeHydratedClip) {
+        releaseVideoElementDecoder(activeHydratedClip.videoEl, activeHydratedClip.objectUrl);
+        activeHydratedClip.objectUrl = "";
+        activeHydratedClip = null;
+      }
       drawOutroCard(
         ctx,
         input.selectedCar,
@@ -1210,7 +1222,18 @@ async function tryRenderWebCodecsMp4(
       const segDur = Math.max(0.2, seg.outEnd - seg.outStart);
       const localT = Math.max(0, t - seg.outStart);
       const srcT = Math.min(seg.endSec, seg.startSec + localT * seg.speed);
-      await seekFastForRender(clip.videoEl, srcT, isCutBoundary);
+
+      // Stream 1 hardware video decoder at a time on iOS Safari so 5-15 4K clips NEVER exceed Jetsam RAM!
+      if (!activeHydratedClip || activeHydratedClip.clipId !== clip.clipId) {
+        if (activeHydratedClip) {
+          releaseVideoElementDecoder(activeHydratedClip.videoEl, activeHydratedClip.objectUrl);
+          activeHydratedClip.objectUrl = "";
+        }
+        await wakeSingleVideoDecoderOnIos(clip, srcT);
+        activeHydratedClip = clip;
+      } else {
+        await seekFastForRender(clip.videoEl, srcT, isCutBoundary);
+      }
 
       // Gentle luxury micro-zoom (1.00 -> 1.032) on B-roll, closer punch-in (1.07 -> 1.11) on continuation cuts
       const progressInSeg = Math.min(1, localT / segDur);
@@ -1533,9 +1556,14 @@ export async function renderUnifiedClipVideo(
 
   // Step 2: Master multi-track audio (Engine Startup/Gas FIRST + Human Speech + AI Narrator AFTER)
   input.onProgress?.(16, "Мастерирам старта и газта на двигателя, гласа и аудио микса...");
+  const neededAudioClipIndices = new Set(
+    effectiveTimeline.segments.filter((s) => s.keepOriginalAudio).map((s) => s.clipIndex),
+  );
   const clipAudioMap = new Map<number, AudioBuffer>();
   for (const c of input.clips) {
-    if (c.audioBuffer) clipAudioMap.set(c.clipIndex, c.audioBuffer);
+    if (!neededAudioClipIndices.has(c.clipIndex)) continue;
+    const ab = await ensureClipAudioBuffer(c);
+    if (ab) clipAudioMap.set(c.clipIndex, ab);
   }
 
   const masterAudio = await mixMasterTimelineAudio({
@@ -1547,6 +1575,8 @@ export async function renderUnifiedClipVideo(
     ttsAudioBuffer: ttsResult.audioBuffer,
     onProgress: (m) => input.onProgress?.(22, m),
   });
+  // Free per-clip raw PCM buffers immediately before 1080x1920 video encoding begins!
+  clipAudioMap.clear();
 
   const subtitleCues =
     ttsResult.audioBuffer && effectiveTimeline.narratorStartSec !== null
@@ -1559,11 +1589,10 @@ export async function renderUnifiedClipVideo(
         )
       : [];
 
-  // Step 2.5: Re-hydrate iOS Safari hardware video decoders right before frame 0 (prevents purged black frames!)
-  input.onProgress?.(25, "Подготвям видео кадрите за 1080×1920 рендер...");
-  await hydrateClipsForIosRender(effectiveInput.clips, effectiveTimeline);
+  // Release any preview WebGL context so iOS Safari never holds 2 simultaneous WebGL2 contexts
+  input.onBeforeVideoEncode?.();
 
-  // Step 3: Initialize WebGL GPU Color Grader
+  // Step 3: Initialize single WebGL GPU Color Grader (WebCodecs wakes 1 active <video> decoder at a time!)
   const gpuGrader = new WebGlColorGrader(W, H);
   input.onProgress?.(
     27,
@@ -1590,6 +1619,10 @@ export async function renderUnifiedClipVideo(
     }
   } finally {
     gpuGrader.dispose();
+    for (const c of effectiveInput.clips) {
+      releaseVideoElementDecoder(c.videoEl, c.objectUrl);
+      c.objectUrl = "";
+    }
   }
 
   const sizeMb = Math.round((rendered.blob.size / (1024 * 1024)) * 100) / 100;

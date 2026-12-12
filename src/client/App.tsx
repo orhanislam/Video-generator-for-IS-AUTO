@@ -36,6 +36,37 @@ function loadPrintedPriceMap(): Record<string, PrintedPriceMarker> {
   }
 }
 
+const SofiaClockChip: React.FC<{ initialTime: string }> = React.memo(({ initialTime }) => {
+  const [timeText, setTimeText] = useState(initialTime || "--:--:--");
+  useEffect(() => {
+    if (initialTime && initialTime !== "--:--:--") {
+      setTimeText(initialTime);
+    }
+  }, [initialTime]);
+  useEffect(() => {
+    const update = () => {
+      const nowSofia = new Intl.DateTimeFormat("en-GB", {
+        timeZone: "Europe/Sofia",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+        hour12: false,
+      }).format(new Date());
+      setTimeText(nowSofia);
+    };
+    update();
+    const timer = window.setInterval(update, 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  return (
+    <div className="sofia-clock-chip" title="Часова зона Europe/Sofia">
+      <Clock size={14} />
+      <span>София:</span>
+      <strong>{timeText}</strong>
+    </div>
+  );
+});
+
 export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<StudioTab>("inventory");
   const [inlineRendererOpen, setInlineRendererOpen] = useState(false);
@@ -70,6 +101,10 @@ export const App: React.FC = () => {
 
   const lastWatcherCheckedRef = useRef<number | undefined>(undefined);
 
+  const showEmbeddedClipDirector =
+    (activeTab === "inventory" && inlineRendererOpen) ||
+    (activeTab === "studio" && studioSourceMode === "video_clips");
+
   const loadBootstrap = async () => {
     try {
       const data = await studioApi.bootstrap();
@@ -88,10 +123,14 @@ export const App: React.FC = () => {
       setJobs(data.jobs);
       setLedger(data.ledger);
 
-      if (!selectedCarId && data.inventory.length > 0) {
-        const firstOutdoor = data.inventory.find((c) => c.isOutdoorDaylight) || data.inventory[0];
-        setSelectedCarId(firstOutdoor.id);
-      }
+      setSelectedCarId((prev) => {
+        if (prev) return prev;
+        if (data.inventory.length > 0) {
+          const firstOutdoor = data.inventory.find((c) => c.isOutdoorDaylight) || data.inventory[0];
+          return firstOutdoor.id;
+        }
+        return null;
+      });
     } catch (err: any) {
       setGlobalError(err?.message || "Грешка при връзка със сървъра");
     } finally {
@@ -101,21 +140,6 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     void loadBootstrap();
-  }, []);
-
-  // Live Europe/Sofia clock ticker
-  useEffect(() => {
-    const timer = window.setInterval(() => {
-      const nowSofia = new Intl.DateTimeFormat("en-GB", {
-        timeZone: "Europe/Sofia",
-        hour: "2-digit",
-        minute: "2-digit",
-        second: "2-digit",
-        hour12: false,
-      }).format(new Date());
-      setSofiaTimeText(nowSofia);
-    }, 1000);
-    return () => window.clearInterval(timer);
   }, []);
 
   // Fast 1.2s progress poll while active multi-page scan / watcher cycle is running
@@ -135,11 +159,11 @@ export const App: React.FC = () => {
   }, [scanState.running]);
 
   // Continuous background watcher live-refresh:
-  // - Node server mode: polls /api/watcher/status every 20s and auto-loads newly imported БЕЗ ШАТРА cars
-  // - Static HF Cloud mode: checks fresh static-data/bootstrap.json every 60s to pull newly auto-synced cars
+  // IMPORTANT: Pause heavy background bootstrap.json re-fetches while user has the Video Clip Renderer open
+  // so mobile Safari never spikes RAM or interrupts scrolling/editing!
   useEffect(() => {
-    if (loading || !watcher?.enabled) return;
-    const intervalMs = runtimeMode === "node_server" ? 20_000 : 60_000;
+    if (loading || !watcher?.enabled || showEmbeddedClipDirector) return;
+    const intervalMs = runtimeMode === "node_server" ? 20_000 : 90_000;
     const timer = window.setInterval(async () => {
       if (scanState.running) return;
       try {
@@ -183,7 +207,14 @@ export const App: React.FC = () => {
       } catch {}
     }, intervalMs);
     return () => window.clearInterval(timer);
-  }, [loading, runtimeMode, watcher?.enabled, scanState.running, inventory.length]);
+  }, [
+    loading,
+    runtimeMode,
+    watcher?.enabled,
+    scanState.running,
+    inventory.length,
+    showEmbeddedClipDirector,
+  ]);
 
   const handleRunWatcherScan = async (mode: "watch_new" | "full_all_pages") => {
     setGlobalError("");
@@ -337,10 +368,6 @@ export const App: React.FC = () => {
     ).length;
   }, [inventory, printedMap]);
 
-  const showEmbeddedClipDirector =
-    (activeTab === "inventory" && inlineRendererOpen) ||
-    (activeTab === "studio" && studioSourceMode === "video_clips");
-
   return (
     <div className="studio-shell">
       <header className="studio-topbar no-print">
@@ -429,11 +456,7 @@ export const App: React.FC = () => {
                 : "Скенер OFF"}
           </button>
 
-          <div className="sofia-clock-chip" title="Часова зона Europe/Sofia">
-            <Clock size={14} />
-            <span>София:</span>
-            <strong>{sofiaTimeText}</strong>
-          </div>
+          <SofiaClockChip initialTime={sofiaTimeText} />
 
           <button
             type="button"
@@ -499,6 +522,10 @@ export const App: React.FC = () => {
                 onSelectCar={(c) => setSelectedCarId(c ? c.id : null)}
                 embeddedInInventory={activeTab === "inventory"}
                 onCollapseInline={() => setInlineRendererOpen(false)}
+                onAutoRestoreInline={(restoredCarId) => {
+                  if (restoredCarId) setSelectedCarId(restoredCarId);
+                  setInlineRendererOpen(true);
+                }}
               />
             </div>
 

@@ -98,8 +98,9 @@ function toDecodedMediaAudio(decoded: AudioBuffer): DecodedMediaAudio {
  * for exotic containers/codecs (e.g. Apple Lossless ALAC `.m4a` on iOS Safari CoreAudio).
  */
 async function decodeViaHtmlMediaElementCapture(
-  arrayBuf: ArrayBuffer,
+  fileOrBlob: Blob,
   mimeHint: string,
+  mp4Hint = false,
 ): Promise<DecodedMediaAudio | null> {
   const ctx = createCompatibleAudioContext();
   if (!ctx) return null;
@@ -107,11 +108,15 @@ async function decodeViaHtmlMediaElementCapture(
   const mime =
     mimeHint && mimeHint !== "application/octet-stream"
       ? mimeHint
-      : isLikelyMp4Container(arrayBuf)
+      : mp4Hint
         ? "audio/mp4"
         : "video/mp4";
 
-  const blobUrl = URL.createObjectURL(new Blob([arrayBuf], { type: mime }));
+  const blobToUse =
+    fileOrBlob.type && fileOrBlob.type !== "application/octet-stream"
+      ? fileOrBlob
+      : new Blob([fileOrBlob], { type: mime });
+  const blobUrl = URL.createObjectURL(blobToUse);
   const media = document.createElement("video");
   media.playsInline = true;
   media.preload = "auto";
@@ -195,7 +200,10 @@ async function decodeViaHtmlMediaElementCapture(
   } catch {
     return null;
   } finally {
-    media.src = "";
+    media.removeAttribute("src");
+    try {
+      media.load();
+    } catch {}
     URL.revokeObjectURL(blobUrl);
     ctx.close().catch(() => {});
   }
@@ -203,16 +211,24 @@ async function decodeViaHtmlMediaElementCapture(
 
 /**
  * Decodes the audio track from any uploaded MPEG-4 (.m4a, .mp4, .mov, fMP4, Voice Memos, extensionless MPEG-4),
- * video (.webm, .mkv, .3gp), or audio (.mp3, .wav, .aac, .ogg, .flac) file across 3 resilient tiers:
- *   Tier 1: Native WebAudio `decodeAudioData` (iOS 44.1/48kHz & legacy callback compatible)
- *   Tier 2: Pure TypeScript ISO-BMFF (`moov/stbl` + fragmented `moof/trun`) -> Raw ADTS AAC extractor + `decodeAudioData`
- *   Tier 3: Offscreen HTMLMediaElement + CoreAudio/WebAudio stream capture
+ * video (.webm, .mkv, .3gp), or audio (.mp3, .wav, .aac, .ogg, .flac) file with ultra-low iOS RAM usage:
+ *   - For large MP4/MOV video files (> 4 MB, e.g. 100 MB iPhone 4K .MOV), extracts ONLY the ~300 KB AAC ADTS
+ *     audio track FIRST and immediately releases the 100 MB video ArrayBuffer BEFORE calling `decodeAudioData`
+ *     (eliminating 200-350 MB peak RAM spikes that trigger iOS Safari Jetsam tab reloads!).
+ *   - Tier 1: Native WebAudio `decodeAudioData`
+ *   - Tier 2: Pure TypeScript ISO-BMFF (`moov/stbl` + fragmented `moof/trun`) -> Raw ADTS AAC extractor
+ *   - Tier 3: Offscreen HTMLMediaElement + CoreAudio/WebAudio stream capture directly from File Blob
  */
 export async function decodeMediaAudioFromFile(file: File): Promise<DecodedMediaAudio | null> {
+  // Guard against multi-hundred-MB raw ProRes video files exhausting mobile Safari JS heap
+  if (file.size > 240 * 1024 * 1024) {
+    return null;
+  }
+
   const audioCtx = createCompatibleAudioContext();
   if (!audioCtx) return null;
 
-  let arrayBuf: ArrayBuffer;
+  let arrayBuf: ArrayBuffer | null = null;
   try {
     arrayBuf = await file.arrayBuffer();
   } catch {
@@ -225,39 +241,90 @@ export async function decodeMediaAudioFromFile(file: File): Promise<DecodedMedia
     return null;
   }
 
-  try {
-    // Tier 1: Direct WebAudio decodeAudioData
-    try {
-      const decoded = await decodeBufferCompat(audioCtx, arrayBuf.slice(0));
-      if (decoded && decoded.length > 0) {
-        return toDecodedMediaAudio(decoded);
-      }
-    } catch {
-      // Proceed to Tier 2 ISO-BMFF MPEG-4 -> ADTS AAC extractor
-    }
+  const mp4Container = isLikelyMp4Container(arrayBuf);
+  const isLargeMediaFile = arrayBuf.byteLength > 4 * 1024 * 1024;
 
-    // Tier 2: Extract raw AAC frames from MPEG-4 (standard MP4/M4A/MOV OR fragmented fMP4/Voice Memo) into ADTS stream
-    try {
-      const adtsStream = extractAdtsAacFromMp4Buffer(arrayBuf);
-      if (adtsStream && adtsStream.byteLength > 16) {
-        const adtsCopy = adtsStream.buffer.slice(
-          adtsStream.byteOffset,
-          adtsStream.byteOffset + adtsStream.byteLength,
-        ) as ArrayBuffer;
-        const decodedAac = await decodeBufferCompat(audioCtx, adtsCopy);
-        if (decodedAac && decodedAac.length > 0) {
-          return toDecodedMediaAudio(decodedAac);
+  try {
+    // Fast Low-RAM Path for large MP4/MOV video clips (> 4 MB):
+    // Extract the tiny ~300 KB AAC audio track FIRST and drop the 50-200 MB video buffer BEFORE decodeAudioData!
+    if (isLargeMediaFile && mp4Container) {
+      let adtsCopy: ArrayBuffer | null = null;
+      try {
+        const adtsStream = extractAdtsAacFromMp4Buffer(arrayBuf);
+        if (adtsStream && adtsStream.byteLength > 16) {
+          adtsCopy = adtsStream.buffer.slice(
+            adtsStream.byteOffset,
+            adtsStream.byteOffset + adtsStream.byteLength,
+          ) as ArrayBuffer;
+        }
+      } catch {}
+
+      if (adtsCopy) {
+        // Release the huge 4K video ArrayBuffer immediately before WebKit C++ AudioFileReader runs!
+        arrayBuf = null;
+        try {
+          const decodedAac = await decodeBufferCompat(audioCtx, adtsCopy);
+          if (decodedAac && decodedAac.length > 0) {
+            return toDecodedMediaAudio(decodedAac);
+          }
+        } catch {}
+      }
+
+      // If MP4/MOV had non-AAC audio (e.g. PCM/ALAC), decode without .slice(0) duplication
+      if (arrayBuf) {
+        const directBuf = arrayBuf;
+        arrayBuf = null;
+        try {
+          const decoded = await decodeBufferCompat(audioCtx, directBuf);
+          if (decoded && decoded.length > 0) {
+            return toDecodedMediaAudio(decoded);
+          }
+        } catch {}
+      }
+    } else {
+      // Standard small/medium file path (<= 4 MB audio/clip):
+      // Only clone arrayBuf if it's an MP4 container that might need Tier-2 ADTS fallback
+      try {
+        const tier1Input = mp4Container ? arrayBuf.slice(0) : arrayBuf;
+        if (!mp4Container) arrayBuf = null;
+        const decoded = await decodeBufferCompat(audioCtx, tier1Input);
+        if (decoded && decoded.length > 0) {
+          arrayBuf = null;
+          return toDecodedMediaAudio(decoded);
+        }
+      } catch {
+        // Proceed to Tier 2 ISO-BMFF MPEG-4 -> ADTS AAC extractor
+      }
+
+      if (arrayBuf && mp4Container) {
+        try {
+          const adtsStream = extractAdtsAacFromMp4Buffer(arrayBuf);
+          arrayBuf = null;
+          if (adtsStream && adtsStream.byteLength > 16) {
+            const adtsCopy = adtsStream.buffer.slice(
+              adtsStream.byteOffset,
+              adtsStream.byteOffset + adtsStream.byteLength,
+            ) as ArrayBuffer;
+            const decodedAac = await decodeBufferCompat(audioCtx, adtsCopy);
+            if (decodedAac && decodedAac.length > 0) {
+              return toDecodedMediaAudio(decodedAac);
+            }
+          }
+        } catch {
+          arrayBuf = null;
         }
       }
-    } catch {
-      // Proceed to Tier 3 HTMLMediaElement CoreAudio fallback
     }
   } finally {
+    arrayBuf = null;
     audioCtx.close().catch(() => {});
   }
 
-  // Tier 3: Offscreen HTMLMediaElement capture
-  return decodeViaHtmlMediaElementCapture(arrayBuf, file.type || "");
+  // Tier 3: Offscreen HTMLMediaElement capture directly from File Blob (only for compact <= 25 MB files)
+  if (file.size <= 25 * 1024 * 1024) {
+    return decodeViaHtmlMediaElementCapture(file, file.type || "", mp4Container);
+  }
+  return null;
 }
 
 /**

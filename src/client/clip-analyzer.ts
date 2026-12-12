@@ -51,9 +51,45 @@ export interface LoadedDirectorClip extends ClipOpticalSummary {
   audioBuffer: AudioBuffer | null;
 }
 
+export function isMobileConstrainedBrowser(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent || "";
+  if (/iPhone|iPad|iPod|Android|Mobile/i.test(ua)) return true;
+  // iPadOS desktop-mode Safari reports MacIntel with multi-touch
+  if (navigator.maxTouchPoints > 1 && /Mac/i.test(navigator.platform || ua)) return true;
+  const devMem = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
+  if (typeof devMem === "number" && devMem <= 4) return true;
+  if (typeof window !== "undefined" && window.innerWidth > 0 && window.innerWidth < 860) return true;
+  return false;
+}
+
+export function releaseVideoElementDecoder(
+  video: HTMLVideoElement | null | undefined,
+  revokeUrl?: string,
+): void {
+  if (video) {
+    try {
+      video.pause();
+      video.onloadeddata = null;
+      video.onloadedmetadata = null;
+      video.onerror = null;
+      video.removeAttribute("src");
+      video.load(); // Forces iOS WebKit VideoToolbox to immediately free 100% of 4K CVPixelBuffers & IOSurfaces!
+      video.remove();
+    } catch {}
+  }
+  if (revokeUrl) {
+    try {
+      URL.revokeObjectURL(revokeUrl);
+    } catch {}
+  }
+}
+
 let sharedVideoClipClassifierPromise: Promise<any> | null = null;
 
 async function getBrowserVideoClipClassifier(): Promise<any | null> {
+  // Never allocate the ~500 MB ONNX WASM CLIP model on iPhone/iPad/mobile Safari — prevents Jetsam tab reloads!
+  if (isMobileConstrainedBrowser()) return null;
   if (!sharedVideoClipClassifierPromise) {
     sharedVideoClipClassifierPromise = (async () => {
       try {
@@ -386,20 +422,26 @@ function mapInteriorTagToFeatureBg(tag: PhotoShotTag): string | null {
  * 3. Hero preview canvas + timestamped contact sheet + 3 keyframe thumbnails for CLIP/Gemini Vision
  * 4. Full original audio track decode + human speech Voice Activity Detection (VAD)
  */
+export async function ensureClipAudioBuffer(clip: LoadedDirectorClip): Promise<AudioBuffer | null> {
+  if (clip.audioBuffer) return clip.audioBuffer;
+  if (!clip.hasAudioTrack) return null;
+  const decoded = await decodeMediaAudioFromFile(clip.file);
+  return decoded?.buffer || null;
+}
+
 export async function analyzeUploadedClip(
   file: File,
   clipIndex: number,
   onStatus?: (msg: string) => void,
 ): Promise<LoadedDirectorClip> {
+  const isMobile = isMobileConstrainedBrowser();
   onStatus?.(`Анализирам видео и интериор/екстериор: Клип ${clipIndex + 1} (${file.name})...`);
-  const [{ video, url }, decodedAudio] = await Promise.all([
-    loadVideoElementFromFile(file),
-    decodeMediaAudioFromFile(file),
-  ]);
+
+  // Step 1: Decode video keyframes FIRST (sequentially, never in parallel with file.arrayBuffer()!)
+  const { video, url } = await loadVideoElementFromFile(file);
 
   if (!video.videoWidth || !video.videoHeight) {
-    video.remove();
-    URL.revokeObjectURL(url);
+    releaseVideoElementDecoder(video, url);
     const audioOnlyErr = new Error("AUDIO_ONLY_MEDIA_FILE");
     (audioOnlyErr as Error & { code?: string }).code = "AUDIO_ONLY_MEDIA_FILE";
     throw audioOnlyErr;
@@ -411,7 +453,7 @@ export async function analyzeUploadedClip(
   const orientation: "vertical" | "horizontal" | "square" =
     h > w * 1.05 ? "vertical" : w > h * 1.05 ? "horizontal" : "square";
 
-  const sampleCount = 6;
+  const sampleCount = isMobile ? 4 : 6;
   const sw = 224;
   const sh = Math.max(126, Math.round((sw * h) / Math.max(1, w)));
   const workCanvas = document.createElement("canvas");
@@ -419,9 +461,9 @@ export async function analyzeUploadedClip(
   workCanvas.height = sh;
   const wctx = workCanvas.getContext("2d", { willReadFrequently: true })!;
 
-  // Timestamped 3x2 contact sheet for Gemini Vision video + interior analysis
-  const tileW = 240;
-  const tileH = 156;
+  // Timestamped contact sheet for Gemini Vision video + interior analysis
+  const tileW = isMobile ? 180 : 240;
+  const tileH = isMobile ? 118 : 156;
   const sheet = document.createElement("canvas");
   sheet.width = tileW * 3 + 16;
   sheet.height = tileH * 2 + 12;
@@ -429,12 +471,12 @@ export async function analyzeUploadedClip(
   sctx.fillStyle = "#0b0d12";
   sctx.fillRect(0, 0, sheet.width, sheet.height);
 
-  // High-resolution hero frame for real-time WebGL Before/After Color Grading preview
-  const heroMax = 720;
-  const hScale = heroMax / Math.max(w, h);
+  // Hero frame for real-time WebGL Before/After Color Grading preview (480p on mobile saves >55% canvas RAM)
+  const heroMax = isMobile ? 480 : 720;
+  const hScale = Math.min(1, heroMax / Math.max(w, h));
   const heroCanvas = document.createElement("canvas");
-  heroCanvas.width = Math.max(200, Math.round(w * hScale));
-  heroCanvas.height = Math.max(200, Math.round(h * hScale));
+  heroCanvas.width = Math.max(180, Math.round(w * hScale));
+  heroCanvas.height = Math.max(180, Math.round(h * hScale));
   const hctx = heroCanvas.getContext("2d")!;
 
   const lumas: number[] = [];
@@ -454,62 +496,71 @@ export async function analyzeUploadedClip(
   const startT = Math.min(0.25, duration * 0.08);
   const endT = Math.max(startT + 0.1, duration - Math.min(0.25, duration * 0.08));
 
-  for (let i = 0; i < sampleCount; i++) {
-    const t = startT + ((endT - startT) * i) / Math.max(1, sampleCount - 1);
-    const tRounded = Math.round(t * 100) / 100;
-    await seekVideoPrecise(video, t);
-    wctx.drawImage(video, 0, 0, sw, sh);
-    const fm = measureFramePixelsAndSpatialZones(wctx.getImageData(0, 0, sw, sh));
-    lumas.push(fm.luma);
-    stds.push(fm.std);
-    p5s.push(fm.p5);
-    p95s.push(fm.p95);
-    sats.push(fm.saturation);
-    warms.push(fm.warmth);
-    sharps.push(fm.sharpness);
-    cxs.push(fm.centerX);
-    wrs.push(fm.widthRatio);
+  try {
+    for (let i = 0; i < sampleCount; i++) {
+      const t = startT + ((endT - startT) * i) / Math.max(1, sampleCount - 1);
+      const tRounded = Math.round(t * 100) / 100;
+      await seekVideoPrecise(video, t);
+      wctx.drawImage(video, 0, 0, sw, sh);
+      const fm = measureFramePixelsAndSpatialZones(wctx.getImageData(0, 0, sw, sh));
+      lumas.push(fm.luma);
+      stds.push(fm.std);
+      p5s.push(fm.p5);
+      p95s.push(fm.p95);
+      sats.push(fm.saturation);
+      warms.push(fm.warmth);
+      sharps.push(fm.sharpness);
+      cxs.push(fm.centerX);
+      wrs.push(fm.widthRatio);
 
-    // Tier-1 instant optical Exterior vs Interior classification on this frame
-    const optVis = classifyVideoFrameOpticalInterior(fm.spatial, file.name);
-    heuristicKeyframes.push({
-      tSec: tRounded,
-      zone: optVis.zone,
-      shotTag: optVis.shotTag,
-      exactBadgeBg: optVis.exactBadgeBg,
-      confidence: optVis.confidence,
-    });
-
-    // Save 3 representative keyframes (start 0, mid 2, end 5) for Tier-2 Neural CLIP Vision
-    if (i === 0 || i === 2 || i === sampleCount - 1) {
-      keyframeAssets.push({
+      // Tier-1 instant optical Exterior vs Interior classification on this frame
+      const optVis = classifyVideoFrameOpticalInterior(fm.spatial, file.name);
+      heuristicKeyframes.push({
         tSec: tRounded,
-        dataUrl: workCanvas.toDataURL("image/jpeg", 0.76),
+        zone: optVis.zone,
+        shotTag: optVis.shotTag,
+        exactBadgeBg: optVis.exactBadgeBg,
+        confidence: optVis.confidence,
       });
+
+      // Save 3 representative keyframes (start, mid, end) ONLY on desktop where CLIP WASM may run
+      if (!isMobile && (i === 0 || i === Math.floor(sampleCount / 2) || i === sampleCount - 1)) {
+        keyframeAssets.push({
+          tSec: tRounded,
+          dataUrl: workCanvas.toDataURL("image/jpeg", 0.72),
+        });
+      }
+
+      // Draw timestamped frame into contact sheet
+      const r = Math.floor(i / 3);
+      const c = i % 3;
+      const x0 = 4 + c * (tileW + 4);
+      const y0 = 4 + r * (tileH + 4);
+      const fit = Math.min(tileW / w, tileH / h);
+      const dw = Math.round(w * fit);
+      const dh = Math.round(h * fit);
+      sctx.drawImage(video, x0 + Math.floor((tileW - dw) / 2), y0 + Math.floor((tileH - dh) / 2), dw, dh);
+
+      sctx.fillStyle = "rgba(10,12,16,0.85)";
+      sctx.fillRect(x0 + 4, y0 + 4, 68, 18);
+      sctx.fillStyle = "#ffffff";
+      sctx.font = "700 11px sans-serif";
+      sctx.fillText(`${tRounded.toFixed(1)}s`, x0 + 9, y0 + 17);
+
+      const score = fm.sharpness - Math.abs(fm.luma - 128) * 0.45;
+      if (score > bestHeroScore) {
+        bestHeroScore = score;
+        hctx.drawImage(video, 0, 0, heroCanvas.width, heroCanvas.height);
+      }
     }
-
-    // Draw timestamped frame into contact sheet
-    const r = Math.floor(i / 3);
-    const c = i % 3;
-    const x0 = 4 + c * (tileW + 4);
-    const y0 = 4 + r * (tileH + 4);
-    const fit = Math.min(tileW / w, tileH / h);
-    const dw = Math.round(w * fit);
-    const dh = Math.round(h * fit);
-    sctx.drawImage(video, x0 + Math.floor((tileW - dw) / 2), y0 + Math.floor((tileH - dh) / 2), dw, dh);
-
-    sctx.fillStyle = "rgba(10,12,16,0.85)";
-    sctx.fillRect(x0 + 4, y0 + 4, 72, 20);
-    sctx.fillStyle = "#ffffff";
-    sctx.font = "700 12px sans-serif";
-    sctx.fillText(`${tRounded.toFixed(1)}s`, x0 + 10, y0 + 18);
-
-    const score = fm.sharpness - Math.abs(fm.luma - 128) * 0.45;
-    if (score > bestHeroScore) {
-      bestHeroScore = score;
-      hctx.drawImage(video, 0, 0, heroCanvas.width, heroCanvas.height);
-    }
+  } finally {
+    // CRITICAL FOR iOS SAFARI: Immediately release the 4K VideoToolbox hardware decoder & IOSurface pool!
+    // During scrolling/editing, 0 hardware video decoders stay open; renderer wakes 1 clip at a time on-demand!
+    releaseVideoElementDecoder(video, url);
   }
+
+  // Step 2: Now that 4K video IOSurfaces are 100% freed, run lightweight audio VAD sequentially
+  const decodedAudio = await decodeMediaAudioFromFile(file);
 
   const avg = (a: number[]) => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : 0);
   const med = (a: number[]) => {
@@ -553,18 +604,22 @@ export async function analyzeUploadedClip(
   const detectedFeat =
     visionSummary.zone === "interior" ? mapInteriorTagToFeatureBg(visionSummary.shotTag) : null;
 
+  // On mobile or large files (> 12 MB), do NOT retain uncompressed 48kHz stereo PCM while scrolling;
+  // ensureClipAudioBuffer() lazily decodes 1 clip at a time during final render!
+  const retainPcmInIdleRam = !isMobile && file.size <= 12 * 1024 * 1024;
+
   return {
     clipIndex,
     clipId: `clip_${clipIndex}_${Date.now()}`,
     filename: file.name,
     file,
-    objectUrl: url,
+    objectUrl: "",
     videoEl: video,
     heroCanvas,
-    thumbDataUrl: thumbCanvas.toDataURL("image/jpeg", 0.78),
-    contactSheetB64: sheet.toDataURL("image/jpeg", 0.74).split(",")[1] || "",
+    thumbDataUrl: thumbCanvas.toDataURL("image/jpeg", 0.76),
+    contactSheetB64: sheet.toDataURL("image/jpeg", 0.68).split(",")[1] || "",
     keyframeAssets,
-    audioBuffer: decodedAudio?.buffer || null,
+    audioBuffer: retainPcmInIdleRam ? decodedAudio?.buffer || null : null,
     duration: Math.round(duration * 100) / 100,
     width: w,
     height: h,

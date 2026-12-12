@@ -65,13 +65,21 @@ import {
 import {
   analyzeUploadedClip,
   autoIdentifyCarAndInteriorFromClips,
+  ensureClipAudioBuffer,
+  isMobileConstrainedBrowser,
   refineClipWithNeuralClipVision,
+  releaseVideoElementDecoder,
   type LoadedDirectorClip,
 } from "../clip-analyzer";
 import {
   renderUnifiedClipVideo,
   type ClipDirectorRenderResult,
 } from "../clip-director-renderer";
+import {
+  clearClipStudioSessionInIdb,
+  restoreClipStudioSessionFromIdb,
+  saveClipStudioSessionToIdb,
+} from "../clip-session-store";
 import { renderGradeSplitPreview, WebGlColorGrader } from "../color-grading-gpu";
 
 interface ClipDirectorViewProps {
@@ -81,6 +89,7 @@ interface ClipDirectorViewProps {
   onSelectCar: (car: ClientCarListing | null) => void;
   embeddedInInventory?: boolean;
   onCollapseInline?: () => void;
+  onAutoRestoreInline?: (restoredCarId: string | null) => void;
 }
 
 const PRESET_ORDER: ColorGradePresetId[] = [
@@ -240,6 +249,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   onSelectCar,
   embeddedInInventory = false,
   onCollapseInline,
+  onAutoRestoreInline,
 }) => {
   // Listing picker & auto-match state
   const [listingSearch, setListingSearch] = useState("");
@@ -257,6 +267,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   const [analyzingMsg, setAnalyzingMsg] = useState("");
   const [visionBusy, setVisionBusy] = useState(false);
   const [previewClipIdx, setPreviewClipIdx] = useState(0);
+  const sessionHydratedRef = useRef(false);
 
   // Color Grading state + interactive split-screen slider
   const [colorGrade, setColorGrade] = useState<ColorGradeConfig>(DEFAULT_COLOR_GRADE_CONFIG);
@@ -273,6 +284,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
 
   // Car Engine / Exhaust Sound FX state
   const [carSoundConfig, setCarSoundConfig] = useState<CarSoundConfig>(DEFAULT_CAR_SOUND_CONFIG);
+  const [carSoundFile, setCarSoundFile] = useState<File | null>(null);
   const [carSoundRawBuffer, setCarSoundRawBuffer] = useState<AudioBuffer | null>(null);
   const [carSoundLoading, setCarSoundLoading] = useState(false);
   const [carSoundNotice, setCarSoundNotice] = useState("");
@@ -293,6 +305,76 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   const [renderResult, setRenderResult] = useState<ClipDirectorRenderResult | null>(null);
   const [copiedCaption, setCopiedCaption] = useState(false);
 
+  // Auto-restore uploaded clips & car engine sound from IndexedDB if Safari ever reloaded or user refreshed!
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const saved = await restoreClipStudioSessionFromIdb();
+        if (cancelled || !saved) return;
+        if (saved.clips.length > 0 || saved.carSoundFile) {
+          onAutoRestoreInline?.(saved.selectedCarId);
+        }
+        if (saved.clips.length > 0) {
+          setClips(saved.clips);
+          setPreviewClipIdx(0);
+        }
+        if (saved.colorGrade) setColorGrade(saved.colorGrade);
+        if (saved.voiceConfig) setVoiceConfig(saved.voiceConfig);
+        if (saved.customTitle) setCustomTitle(saved.customTitle);
+        if (saved.customPriceEur > 0) setCustomPriceEur(saved.customPriceEur);
+
+        if (saved.carSoundFile) {
+          setCarSoundFile(saved.carSoundFile);
+          setCarSoundConfig(saved.carSoundConfig);
+          const decoded = await decodeMediaAudioFromFile(saved.carSoundFile);
+          if (!cancelled && decoded) {
+            setCarSoundRawBuffer(decoded.buffer);
+            if (saved.carSoundConfig.analysisSummaryBg) {
+              setCarSoundNotice(
+                `✅ Възстановен звук „${saved.carSoundConfig.filename}“: ${saved.carSoundConfig.analysisSummaryBg}`,
+              );
+            }
+          }
+        }
+      } finally {
+        if (!cancelled) {
+          sessionHydratedRef.current = true;
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Auto-persist uploaded clips & engine sound to disk-backed IndexedDB (zero RAM copy!)
+  useEffect(() => {
+    if (!sessionHydratedRef.current) return;
+    const tid = window.setTimeout(() => {
+      void saveClipStudioSessionToIdb({
+        selectedCarId: selectedCar?.id || null,
+        customTitle,
+        customPriceEur,
+        clips,
+        carSoundFile,
+        carSoundConfig,
+        colorGrade,
+        voiceConfig,
+      });
+    }, 320);
+    return () => window.clearTimeout(tid);
+  }, [
+    clips,
+    carSoundFile,
+    carSoundConfig,
+    selectedCar?.id,
+    customTitle,
+    customPriceEur,
+    colorGrade,
+    voiceConfig,
+  ]);
+
   // Sync car listing data + recognized interior clips into title, price & Bulgarian script
   useEffect(() => {
     if (selectedCar) {
@@ -303,7 +385,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
       setSocialCaption(auto.socialCaptionBg);
       setHashtags(auto.hashtags);
     }
-  }, [selectedCar?.id]);
+  }, [selectedCar?.id, clips.length]);
 
   // Dispose WebGL preview grader & audio audition on unmount
   useEffect(() => {
@@ -531,8 +613,10 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         }
       }
 
-      // Upgrade every clip's Exterior/Interior recognition via in-browser Neural CLIP Vision!
-      void runBackgroundClipNeuralVision(newlyLoaded);
+      // Upgrade Exterior/Interior recognition via Neural CLIP Vision ONLY on desktop (mobile uses zero-RAM optical vision to prevent iOS Safari tab reloads!)
+      if (!isMobileConstrainedBrowser()) {
+        void runBackgroundClipNeuralVision(newlyLoaded);
+      }
     }
   };
 
@@ -674,14 +758,27 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   const removeClip = (clipIndex: number) => {
     const target = clips.find((c) => c.clipIndex === clipIndex);
     if (target) {
-      target.videoEl.remove();
-      URL.revokeObjectURL(target.objectUrl);
+      releaseVideoElementDecoder(target.videoEl, target.objectUrl);
     }
     const next = clips
       .filter((c) => c.clipIndex !== clipIndex)
       .map((c, i) => ({ ...c, clipIndex: i }));
     setClips(next);
     if (previewClipIdx >= next.length) setPreviewClipIdx(Math.max(0, next.length - 1));
+  };
+
+  const handleClearAllClips = () => {
+    stopAudioAudition();
+    for (const c of clips) {
+      releaseVideoElementDecoder(c.videoEl, c.objectUrl);
+    }
+    setClips([]);
+    setPreviewClipIdx(0);
+    setRenderResult(null);
+    setRenderError("");
+    if (!carSoundFile) {
+      void clearClipStudioSessionInIdb();
+    }
   };
 
   // Load dedicated Car Engine / Exhaust Sound file (MPEG-4, M4A, MP4, MOV, MP3, WAV, Voice Memos, extensionless iOS downloads)
@@ -711,6 +808,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         decoded.sampleRate,
         5.2,
       );
+      setCarSoundFile(file);
       setCarSoundRawBuffer(decoded.buffer);
       setCarSoundConfig((prev) => ({
         ...prev,
@@ -742,42 +840,49 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   };
 
   // Extract Car Engine Sound directly from one of the uploaded video clips!
-  const handleUseClipAsCarSound = (clip: LoadedDirectorClip) => {
-    if (!clip.audioBuffer) {
-      setRenderError(`Клип ${clip.clipIndex + 1} (${clip.filename}) няма аудио пътека.`);
-      return;
-    }
+  const handleUseClipAsCarSound = async (clip: LoadedDirectorClip) => {
     stopAudioAudition();
-    const mono = clip.audioBuffer.getChannelData(0);
-    const analysis = analyzeEngineStartupAndRevs(
-      mono,
-      clip.audioBuffer.sampleRate,
-      5.2,
-    );
-    setCarSoundRawBuffer(clip.audioBuffer);
-    setCarSoundConfig((prev) => ({
-      ...prev,
-      enabled: true,
-      sourceMode: "from_clip",
-      sourceClipIndex: clip.clipIndex,
-      filename: `Клип ${clip.clipIndex + 1} (${clip.filename})`,
-      durationSec: Math.round(clip.audioBuffer!.duration * 100) / 100,
-      trimStartSec: analysis.recommendedTrimStartSec,
-      trimEndSec: analysis.recommendedTrimEndSec,
-      placement: "intro_hook",
-      detectedStartupSec: analysis.startupSec,
-      detectedIgnitionPeakSec: analysis.ignitionPeakSec,
-      detectedFirstGasSec: analysis.firstGasSec,
-      detectedPeakGasSec: analysis.peakGasSec,
-      detectedRevs: analysis.revMoments,
-      analysisSummaryBg: analysis.summaryBg,
-      spliceStartupWindow: analysis.spliceStartupWindow,
-      spliceRevWindow: analysis.spliceRevWindow,
-    }));
-    setCarSoundNotice(
-      `✅ Звукът от Клип ${clip.clipIndex + 1} е анализиран: ${analysis.summaryBg}!`,
-    );
-    updateClip(clip.clipIndex, { audioRole: "car_sound" });
+    setCarSoundLoading(true);
+    try {
+      const audioBuf = await ensureClipAudioBuffer(clip);
+      if (!audioBuf) {
+        setRenderError(`Клип ${clip.clipIndex + 1} (${clip.filename}) няма аудио пътека.`);
+        return;
+      }
+      const mono = audioBuf.getChannelData(0);
+      const analysis = analyzeEngineStartupAndRevs(
+        mono,
+        audioBuf.sampleRate,
+        5.2,
+      );
+      setCarSoundFile(null);
+      setCarSoundRawBuffer(audioBuf);
+      setCarSoundConfig((prev) => ({
+        ...prev,
+        enabled: true,
+        sourceMode: "from_clip",
+        sourceClipIndex: clip.clipIndex,
+        filename: `Клип ${clip.clipIndex + 1} (${clip.filename})`,
+        durationSec: Math.round(audioBuf.duration * 100) / 100,
+        trimStartSec: analysis.recommendedTrimStartSec,
+        trimEndSec: analysis.recommendedTrimEndSec,
+        placement: "intro_hook",
+        detectedStartupSec: analysis.startupSec,
+        detectedIgnitionPeakSec: analysis.ignitionPeakSec,
+        detectedFirstGasSec: analysis.firstGasSec,
+        detectedPeakGasSec: analysis.peakGasSec,
+        detectedRevs: analysis.revMoments,
+        analysisSummaryBg: analysis.summaryBg,
+        spliceStartupWindow: analysis.spliceStartupWindow,
+        spliceRevWindow: analysis.spliceRevWindow,
+      }));
+      setCarSoundNotice(
+        `✅ Звукът от Клип ${clip.clipIndex + 1} е анализиран: ${analysis.summaryBg}!`,
+      );
+      updateClip(clip.clipIndex, { audioRole: "car_sound" });
+    } finally {
+      setCarSoundLoading(false);
+    }
   };
 
   // Audition Raw vs FX-Processed Car Engine Sound right inside the UI!
@@ -844,6 +949,10 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         dealerPhone: settings.branding.phone,
         dealerAddress: settings.branding.cityAndAddress,
         geminiApiKey: settings.geminiApiKey,
+        onBeforeVideoEncode: () => {
+          sharedGraderRef.current?.dispose();
+          sharedGraderRef.current = null;
+        },
         onProgress: (pct, stage) => {
           setRenderPct(pct);
           setRenderStage(stage);
@@ -1156,6 +1265,17 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                 </p>
               </div>
               <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                {clips.length > 0 && (
+                  <button
+                    id="btn-clear-all-clips"
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={handleClearAllClips}
+                    title="Изчисти качените клипове за нов проект"
+                  >
+                    <Trash2 size={14} /> Изчисти ({clips.length})
+                  </button>
+                )}
                 {clips.length >= 2 && (
                   <button
                     id="btn-sort-ext-to-int"
@@ -1871,13 +1991,13 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                 </div>
               )}
 
-              {clips.some((c) => c.audioBuffer) && (
+              {clips.some((c) => c.hasAudioTrack || Boolean(c.audioBuffer)) && (
                 <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
                   <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
                     Или вземи директно от качен клип:
                   </span>
                   {clips
-                    .filter((c) => c.audioBuffer)
+                    .filter((c) => c.hasAudioTrack || Boolean(c.audioBuffer))
                     .map((c) => (
                       <button
                         key={c.clipId}
@@ -1888,7 +2008,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                             ? "active"
                             : ""
                         }`}
-                        onClick={() => handleUseClipAsCarSound(c)}
+                        onClick={() => void handleUseClipAsCarSound(c)}
                       >
                         🏎️ Клип #{c.clipIndex + 1} ({c.duration.toFixed(1)}s)
                       </button>
@@ -1966,7 +2086,9 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                         className="btn btn-ghost btn-sm"
                         onClick={() => {
                           stopAudioAudition();
+                          setCarSoundFile(null);
                           setCarSoundRawBuffer(null);
+                          setCarSoundNotice("");
                           setCarSoundConfig(DEFAULT_CAR_SOUND_CONFIG);
                         }}
                       >
