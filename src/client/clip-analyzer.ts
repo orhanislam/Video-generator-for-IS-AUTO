@@ -327,7 +327,14 @@ export async function analyzeUploadedClip(
     decodeMediaAudioFromFile(file),
   ]);
 
-  const w = video.videoWidth || 1080;
+  if (!video.videoWidth || !video.videoHeight) {
+    URL.revokeObjectURL(url);
+    const audioOnlyErr = new Error("AUDIO_ONLY_MEDIA_FILE");
+    (audioOnlyErr as Error & { code?: string }).code = "AUDIO_ONLY_MEDIA_FILE";
+    throw audioOnlyErr;
+  }
+
+  const w = video.videoWidth;
   const h = video.videoHeight || 1920;
   const duration = Math.max(0.5, Number.isFinite(video.duration) ? video.duration : 4);
   const orientation: "vertical" | "horizontal" | "square" =

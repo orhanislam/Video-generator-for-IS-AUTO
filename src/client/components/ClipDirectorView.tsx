@@ -211,6 +211,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   const [carSoundConfig, setCarSoundConfig] = useState<CarSoundConfig>(DEFAULT_CAR_SOUND_CONFIG);
   const [carSoundRawBuffer, setCarSoundRawBuffer] = useState<AudioBuffer | null>(null);
   const [carSoundLoading, setCarSoundLoading] = useState(false);
+  const [carSoundNotice, setCarSoundNotice] = useState("");
   const [auditionState, setAuditionState] = useState<"idle" | "raw" | "fx" | "processing">("idle");
   const waveformCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
@@ -372,37 +373,67 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     }
   };
 
-  // Handle uploading multiple video clips (appends or loads all seamlessly + recognizes Exterior & Interior!)
+  // Handle uploading multiple video clips AND/OR car engine audio files (MPEG-4, M4A, MP3, WAV, extensionless iOS files)
   const handleAddClips = async (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
     setRenderError("");
-    const files = Array.from(fileList).filter(
-      (f) =>
-        f.type.startsWith("video/") ||
-        !f.type ||
-        f.type === "application/octet-stream" ||
-        /\.(mp4|mov|webm|m4v|mkv|3gp|mpeg|mpg)$/i.test(f.name),
-    );
-    if (files.length === 0) {
-      setRenderError("Изберете видео файлове (.mp4, .mov, .webm).");
-      return;
-    }
+    const allFiles = Array.from(fileList);
 
     const startIdx = clips.length;
     const newlyLoaded: LoadedDirectorClip[] = [];
+    let loadedAudioCount = 0;
+    let skippedStaticCount = 0;
 
-    for (let i = 0; i < files.length; i++) {
+    for (const file of allFiles) {
+      // Skip non-media static files (PDFs, screenshots, photos) if user opened unfiltered iOS picker
+      if (
+        file.type.startsWith("image/") ||
+        file.type === "application/pdf" ||
+        /\.(pdf|png|jpe?g|heic|heif|webp|gif|svg|txt|zip|docx?|xlsx?)$/i.test(file.name)
+      ) {
+        skippedStaticCount++;
+        continue;
+      }
+
+      // Explicit audio MIME or audio extension -> route directly to Car Engine Sound FX!
+      if (
+        file.type.startsWith("audio/") ||
+        /\.(m4a|mp3|wav|aac|ogg|oga|flac|caf|m4r|wma|opus|aiff?)$/i.test(file.name)
+      ) {
+        const ok = await handleUploadCarSound(file);
+        if (ok) loadedAudioCount++;
+        continue;
+      }
+
+      // Video OR extensionless/MPEG-4 container (e.g. iPhone "rs6 sound"): try video first, auto-fallback to Car Engine Sound if audio-only!
       try {
-        const analyzed = await analyzeUploadedClip(files[i], startIdx + i, (msg) =>
-          setAnalyzingMsg(msg),
+        const analyzed = await analyzeUploadedClip(
+          file,
+          startIdx + newlyLoaded.length,
+          (msg) => setAnalyzingMsg(msg),
         );
         newlyLoaded.push(analyzed);
       } catch (err: any) {
-        setRenderError(err?.message || `Грешка при четене на ${files[i].name}`);
+        const isAudioOnly =
+          err?.code === "AUDIO_ONLY_MEDIA_FILE" ||
+          String(err?.message || "").includes("AUDIO_ONLY_MEDIA_FILE");
+        const ok = await handleUploadCarSound(file, { silentOnFail: !isAudioOnly });
+        if (ok) {
+          loadedAudioCount++;
+        } else {
+          setRenderError(err?.message || `Грешка при четене на ${file.name}`);
+        }
       }
     }
 
     setAnalyzingMsg("");
+    if (newlyLoaded.length === 0 && loadedAudioCount === 0 && skippedStaticCount > 0) {
+      setRenderError(
+        "Изберете видео клип (.mp4, .mov) или аудио файл със звук на двигателя (MPEG-4, M4A, MP3, WAV).",
+      );
+      return;
+    }
+
     if (newlyLoaded.length > 0) {
       const merged = [...clips, ...newlyLoaded].map((c, idx) => ({ ...c, clipIndex: idx }));
       setClips(merged);
@@ -582,18 +613,26 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   };
 
   // Load dedicated Car Engine / Exhaust Sound file (MPEG-4, M4A, MP4, MOV, MP3, WAV, Voice Memos, extensionless iOS downloads)
-  const handleUploadCarSound = async (file: File | null) => {
-    if (!file) return;
+  const handleUploadCarSound = async (
+    file: File | null,
+    opts?: { silentOnFail?: boolean },
+  ): Promise<boolean> => {
+    if (!file) return false;
     stopAudioAudition();
-    setRenderError("");
+    if (!opts?.silentOnFail) {
+      setRenderError("");
+      setCarSoundNotice("");
+    }
     setCarSoundLoading(true);
     try {
       const decoded = await decodeMediaAudioFromFile(file);
       if (!decoded) {
-        setRenderError(
-          `Не успях да извлека аудио от „${file.name}“. Проверете дали файлът съдържа звукова пътека (MPEG-4, M4A, MP4, MOV, MP3, WAV).`,
-        );
-        return;
+        if (!opts?.silentOnFail) {
+          setRenderError(
+            `Не успях да извлека аудио от „${file.name}“. Проверете дали файлът съдържа звукова пътека (MPEG-4, M4A, MP4, MOV, MP3, WAV).`,
+          );
+        }
+        return false;
       }
       const bestWin = findPeakEngineWindow(
         decoded.monoSamples,
@@ -611,6 +650,11 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         trimStartSec: bestWin.startSec,
         trimEndSec: bestWin.endSec,
       }));
+      setRenderError("");
+      setCarSoundNotice(
+        `✅ Звукът на двигателя „${file.name}“ (${decoded.durationSec.toFixed(1)} сек.) е качен, изчистен с ефект и вграден във видеото!`,
+      );
+      return true;
     } finally {
       setCarSoundLoading(false);
     }
@@ -800,6 +844,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
       </div>
 
       {renderError && <div className="alert-banner error">{renderError}</div>}
+      {carSoundNotice && <div className="alert-banner success">{carSoundNotice}</div>}
 
       <div className="clip-director-grid">
         {/* LEFT COLUMN: Workflow Controls */}
@@ -1015,7 +1060,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
               <div>
                 <h2>2. Всички видео клипове — Разпознаване на Видеа & Интериор (100% в рендера)</h2>
                 <p>
-                  Автоматично разпознава Външни кадри (Екстериор), Интериор (волан, табло, мултимедия, седалки), преходи и човешки говор
+                  Автоматично разпознава Външни кадри (Екстериор), Интериор (волан, табло, мултимедия, седалки), говор и звук на двигателя (MPEG-4 / M4A / MP3 / WAV)
                 </p>
               </div>
               <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
@@ -1030,12 +1075,32 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                     <Sparkles size={14} /> Подреди: Екстериор → Интериор
                   </button>
                 )}
+                <label
+                  className="btn btn-secondary btn-sm"
+                  style={{
+                    cursor: "pointer",
+                    borderColor: "var(--status-amber)",
+                    color: "var(--status-amber)",
+                    fontWeight: 700,
+                  }}
+                  title="Качи аудио или MPEG-4 файл със звук на двигателя директно от iPhone Downloads / Файлове"
+                >
+                  <Gauge size={14} /> {carSoundLoading ? "Зареждам звук..." : "Качи звук на двигателя"}
+                  <input
+                    id="top-car-sound-input"
+                    type="file"
+                    style={{ display: "none" }}
+                    onChange={(e) => {
+                      void handleUploadCarSound(e.target.files?.[0] || null);
+                      e.target.value = "";
+                    }}
+                  />
+                </label>
                 <label className="btn btn-primary btn-sm" style={{ cursor: "pointer" }}>
                   <Upload size={14} /> Добави видео клипове
                   <input
                     id="clip-files-input"
                     type="file"
-                    accept="video/*,video/mp4,video/quicktime,.mp4,.mov,.m4v,.webm,.3gp,.mkv"
                     multiple
                     style={{ display: "none" }}
                     onChange={(e) => {
@@ -1048,6 +1113,12 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
             </div>
 
             <div className="panel-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              {carSoundNotice && (
+                <div className="alert-banner success" style={{ fontSize: 12.5 }}>
+                  {carSoundNotice}
+                </div>
+              )}
+
               {(analyzingMsg || visionBusy) && (
                 <div className="alert-banner info" style={{ fontSize: 12.5 }}>
                   <Sparkles size={15} />{" "}
@@ -1092,13 +1163,13 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                   }}
                 >
                   <Upload size={30} style={{ color: "var(--brand-crimson)" }} />
-                  <strong>Пусни всичките си видео клипове тук (външни + интериор) или кликни за избор</strong>
+                  <strong>Пусни всичките си видео клипове и звук на двигателя тук или кликни за избор</strong>
                   <span>
-                    Поддържа MP4 / MOV / WebM • Автоматично разпознава Екстериор, Интериор (волан, табло, седалки, екран) и говор
+                    Поддържа всички видео и аудио файлове (MP4, MOV, MPEG-4 аудио, M4A, MP3, WAV, iPhone Downloads)
                   </span>
                   <input
+                    id="clip-dropzone-input"
                     type="file"
-                    accept="video/*,video/mp4,video/quicktime,.mp4,.mov,.m4v,.webm,.3gp,.mkv"
                     multiple
                     style={{ display: "none" }}
                     onChange={(e) => {
