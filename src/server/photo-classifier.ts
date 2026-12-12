@@ -1142,8 +1142,12 @@ async function analyzePreparedEntries(
 
   // Sort exterior photos in walkaround order (Front -> Profile -> Rear -> Detail)
   // and interior photos in cabin tour order (Cockpit -> Screen/Console -> Front Seats -> Rear Seats -> Detail)
-  const sortGroup = <T extends { photo: ClassifiedPhoto }>(items: T[]) =>
+  const sortGroup = <T extends { photo: ClassifiedPhoto }>(items: T[], preferOutdoorFirst = false) =>
     items.sort((a, b) => {
+      if (preferOutdoorFirst && a.photo.environment !== b.photo.environment) {
+        if (a.photo.environment === "outdoor_daylight") return -1;
+        if (b.photo.environment === "outdoor_daylight") return 1;
+      }
       const sa = a.photo.shotTag ? SHOT_TAG_SORT_ORDER[a.photo.shotTag] : 99;
       const sb = b.photo.shotTag ? SHOT_TAG_SORT_ORDER[b.photo.shotTag] : 99;
       if (sa !== sb) return sa - sb;
@@ -1158,22 +1162,10 @@ async function analyzePreparedEntries(
   );
   const interiorItems = sortGroup(classifiedItems.filter((x) => x.photo.zone === "interior"));
 
-  const photos = [
-    ...fullExteriorItems.map((x) => x.photo),
-    ...detailExteriorItems.map((x) => x.photo),
-    ...interiorItems.map((x) => x.photo),
-  ];
-
-  if (!photos.some((p) => p.zone === "exterior") && photos.length > 0) {
-    photos[0].zone = "exterior";
-    photos[0].shotTag = "ext_front_hero";
-    photos[0].shotLabelBg = PHOTO_SHOT_LABELS_BG.ext_front_hero;
-    photos[0].exactBadgeBg = formatShortZoneBadge("exterior", "ext_front_hero");
-  }
-
   // Aggregate multi-photo "БЕЗ ШАТРА" decision across evaluated exterior photos (front/early exterior shots prioritized).
   // Uses top-2 exterior margins so genuine Varna glass-building cars whose rear shots face trees/walls
-  // are never falsely killed, while covered Sofia shatra cars stay cleanly rejected across all angles.
+  // (or listings updated from СЪС шатра -> БЕЗ шатра with newly added outdoor photos) are never falsely killed,
+  // while covered Sofia shatra cars stay cleanly rejected across all angles.
   const evaluatedExteriorItems = [...fullExteriorItems, ...detailExteriorItems]
     .filter((x) => x.shatraScore && !x.shatraScore.isNonExterior)
     .sort((a, b) => a.photo.index - b.photo.index)
@@ -1184,13 +1176,19 @@ async function analyzePreparedEntries(
   let topReason = "";
 
   if (evaluatedExteriorItems.length > 0) {
-    const heroItem =
-      evaluatedExteriorItems.find((x) => x.photo.index === 0) ||
-      evaluatedExteriorItems.find((x) => x.photo.shotTag === "ext_front_hero") ||
-      evaluatedExteriorItems[0];
     const sortedByMarginDesc = [...evaluatedExteriorItems].sort(
       (a, b) => b.shatraScore!.margin - a.shatraScore!.margin,
     );
+    const noTentVotes = evaluatedExteriorItems.filter((x) => x.shatraScore!.isNoTent).length;
+    const indexZeroItem = evaluatedExteriorItems.find((x) => x.photo.index === 0);
+    // If >=2 exterior photos are БЕЗ шатра while photo #0 is an older tent shot, inspect the best БЕЗ шатра exterior photo!
+    const heroItem =
+      (noTentVotes >= 2 && indexZeroItem && !indexZeroItem.shatraScore!.isNoTent
+        ? sortedByMarginDesc[0]
+        : indexZeroItem) ||
+      evaluatedExteriorItems.find((x) => x.photo.shotTag === "ext_front_hero") ||
+      sortedByMarginDesc[0] ||
+      evaluatedExteriorItems[0];
     const top2Items = sortedByMarginDesc.slice(0, Math.min(2, sortedByMarginDesc.length));
     const top2AvgMargin =
       top2Items.reduce((sum, x) => sum + x.shatraScore!.margin, 0) / top2Items.length;
@@ -1203,7 +1201,6 @@ async function analyzePreparedEntries(
     const avgConf =
       evaluatedExteriorItems.reduce((sum, x) => sum + x.shatraScore!.confidence, 0) /
       evaluatedExteriorItems.length;
-    const noTentVotes = evaluatedExteriorItems.filter((x) => x.shatraScore!.isNoTent).length;
     const strongUnderTentVotes = evaluatedExteriorItems.filter(
       (x) => x.shatraScore!.margin <= -0.06,
     ).length;
@@ -1211,6 +1208,7 @@ async function analyzePreparedEntries(
     isOutdoorDaylight =
       (top2AvgMargin >= SHATRA_VISION_PROTOTYPES.acceptMarginThreshold &&
         noTentVotes >= Math.ceil(evaluatedExteriorItems.length * 0.5)) ||
+      (noTentVotes >= 2 && top2AvgMargin >= 0.04) ||
       (avgMargin >= SHATRA_VISION_PROTOTYPES.acceptMarginThreshold && noTentVotes >= 1) ||
       (maxMargin >= 0.08 && strongUnderTentVotes === 0);
 
@@ -1243,10 +1241,14 @@ async function analyzePreparedEntries(
           ?.shatraScore?.reasonBg || sortedByMarginDesc[0].shatraScore!.reasonBg;
     }
   } else {
+    const tempPhotos = [
+      ...fullExteriorItems.map((x) => x.photo),
+      ...detailExteriorItems.map((x) => x.photo),
+    ];
     const primaryExteriors = (
       fullExteriorItems.length > 0
         ? fullExteriorItems.map((x) => x.photo)
-        : photos.filter((p) => p.zone === "exterior")
+        : tempPhotos.filter((p) => p.zone === "exterior")
     ).slice(0, 5);
     finalConfidence =
       primaryExteriors.reduce((sum, p) => sum + p.outdoorScore, 0) /
@@ -1262,6 +1264,25 @@ async function analyzePreparedEntries(
           ? p.environment === "outdoor_daylight"
           : p.environment === "indoor_showroom",
       )?.environmentReason || "";
+  }
+
+  // If accepted as БЕЗ ШАТРА, promote clean outdoor_daylight exterior shots ahead of any leftover indoor/tent shots
+  if (isOutdoorDaylight) {
+    sortGroup(fullExteriorItems, true);
+    sortGroup(detailExteriorItems, true);
+  }
+
+  const photos = [
+    ...fullExteriorItems.map((x) => x.photo),
+    ...detailExteriorItems.map((x) => x.photo),
+    ...interiorItems.map((x) => x.photo),
+  ];
+
+  if (!photos.some((p) => p.zone === "exterior") && photos.length > 0) {
+    photos[0].zone = "exterior";
+    photos[0].shotTag = "ext_front_hero";
+    photos[0].shotLabelBg = PHOTO_SHOT_LABELS_BG.ext_front_hero;
+    photos[0].exactBadgeBg = formatShortZoneBadge("exterior", "ext_front_hero");
   }
 
   const outdoorSummary = isOutdoorDaylight

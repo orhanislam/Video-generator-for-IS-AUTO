@@ -56,8 +56,16 @@ let runtimeMode: "unknown" | "node_server" | "static_cloud" = "unknown";
 
 async function detectMode(): Promise<"node_server" | "static_cloud"> {
   if (runtimeMode !== "unknown") return runtimeMode;
+  if (
+    typeof window !== "undefined" &&
+    (window.location.hostname.endsWith(".github.io") ||
+      window.location.hostname.endsWith(".hf.space"))
+  ) {
+    runtimeMode = "static_cloud";
+    return runtimeMode;
+  }
   try {
-    const res = await fetch("/api/health", { method: "GET" });
+    const res = await fetch("./api/health", { method: "GET" });
     const ct = res.headers.get("content-type") || "";
     if (res.ok && ct.includes("application/json")) {
       runtimeMode = "node_server";

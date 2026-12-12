@@ -108,9 +108,12 @@ let cachedSeed: BootstrapResponse | null = null;
 
 async function getSeed(forceFresh = false): Promise<BootstrapResponse> {
   if (cachedSeed && !forceFresh) return cachedSeed;
-  const cacheBust = forceFresh ? `t=${Date.now()}` : `v=${encodeURIComponent(BUILD_TAG)}`;
+  const minuteBucket = Math.floor(Date.now() / 60_000);
+  const cacheBust = forceFresh
+    ? `t=${Date.now()}`
+    : `v=${encodeURIComponent(BUILD_TAG)}_${minuteBucket}`;
   const res = await fetch(`./static-data/bootstrap.json?${cacheBust}`, {
-    cache: forceFresh ? "no-store" : "no-cache",
+    cache: "no-store",
   });
   if (!res.ok) throw new Error("Неуспешно зареждане на статичния каталог.");
   cachedSeed = (await res.json()) as BootstrapResponse;
@@ -164,6 +167,14 @@ function mergeCloudInventoryWithLocalOverrides(
       if (!prev) {
         newlyAddedCount++;
         return sc;
+      }
+      // If the cloud listing's photos changed (e.g. СЪС шатра -> БЕЗ шатра or refreshed gallery), evict cached bundle
+      const photosChanged =
+        (sc.photos?.[0]?.url || "") !== (prev.photos?.[0]?.url || "") ||
+        (sc.photos?.length || 0) !== (prev.photos?.length || 0);
+      if (photosChanged) {
+        staticCarBundleCache.delete(sc.id);
+        newlyAddedCount++;
       }
       // Preserve any local manual photo zone/exclusion edits
       const overridesByPhotoId = new Map(
@@ -248,8 +259,10 @@ async function loadStaticCarBundle(carId: string): Promise<StaticCarBundle> {
   const cached = staticCarBundleCache.get(carId);
   if (cached) return cached;
   try {
+    const seedCar = cachedSeed?.inventory?.find((c) => c.id === carId);
+    const versionTag = seedCar?.scannedAt ? `${BUILD_TAG}_${seedCar.scannedAt}` : BUILD_TAG;
     const res = await fetch(
-      `./static-data/cars/${encodeURIComponent(carId)}.json?v=${encodeURIComponent(BUILD_TAG)}`,
+      `./static-data/cars/${encodeURIComponent(carId)}.json?v=${encodeURIComponent(versionTag)}`,
       { cache: "no-cache" },
     );
     if (res.ok) {

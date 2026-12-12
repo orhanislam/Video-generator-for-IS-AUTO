@@ -323,6 +323,11 @@ export interface ScreenedListingRecord {
   sourceUrl: string;
   title: string;
   heroImgUrl?: string;
+  heroPhotoKey?: string;
+  galleryFingerprint?: string;
+  listingDateText?: string;
+  listingUpdatedAt?: number;
+  detailCheckedAt?: number;
   isNoTent: boolean;
   category: string;
   margin: number;

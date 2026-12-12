@@ -1,0 +1,58 @@
+name: IS AUTO Varna — Build & Deploy Studio UI to GitHub Pages
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "src/**"
+      - "public/**"
+      - "index.html"
+      - "vite.config.ts"
+      - "package.json"
+      - "scripts/deploy-github-pages.mjs"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: is-auto-github-pages-sync
+  cancel-in-progress: false
+
+jobs:
+  deploy-ui:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout main repository
+        uses: actions/checkout@v4
+
+      - name: Checkout current gh-pages catalog snapshot (shallow depth=1)
+        continue-on-error: true
+        run: |
+          git clone --branch gh-pages --single-branch --depth 1 \
+            "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+            .gh-pages-seed
+          rm -rf .gh-pages-seed/.git
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Rebuild UI and publish to GitHub Pages preserving live static-data catalog
+        run: |
+          if [ -d ".gh-pages-seed/static-data" ]; then
+            node scripts/deploy-github-pages.mjs --only-ui --seed-dir=.gh-pages-seed
+          else
+            node scripts/deploy-github-pages.mjs --skip-tts
+          fi

@@ -61,15 +61,40 @@ export function extractMobileBgCanonicalId(url: string): string {
 }
 
 /**
- * Extracts all car listing URLs and detects the highest pagination page number (`/p-N`)
+ * Extracts a CDN-independent canonical photo key from a `focus.bg`, `mobile.bg`, `bazar.bg`, or `isauto.net` photo URL.
+ * Immune to CDN host rotation (`cdn1`/`cdn2`/`mobistatic1..4`), `/big1/` resolution upgrades, or thumbnail size prefixes.
+ */
+export function extractCanonicalPhotoKey(url?: string): string {
+  const raw = String(url || "").trim().split("?")[0].split("#")[0];
+  if (!raw) return "";
+  const file = raw.split("/").pop()?.toLowerCase() || "";
+  if (!file || /(logo|icon|avatar|banner|placeholder|nophoto)/i.test(file)) return "";
+  return file.replace(/^v\d+x\d+-/i, "");
+}
+
+/**
+ * Builds an order-preserving gallery photo fingerprint from all photo URLs of a listing
+ * so adding, removing, replacing, or reordering any photo (e.g. СЪС шатра -> БЕЗ шатра) is immediately detected.
+ */
+export function buildGalleryPhotoFingerprint(urls: readonly string[]): string {
+  return urls
+    .map((u) => extractCanonicalPhotoKey(u))
+    .filter(Boolean)
+    .join("|");
+}
+
+/**
+ * Extracts all car listing URLs, cover photo URLs, and detects the highest pagination page number (`/p-N`)
  * from a `mobile.bg` dealer listing page.
  */
 export function extractMobileBgListingUrlsAndMaxPage(html: string): {
   listingUrls: string[];
+  heroImgByUrl: Record<string, string>;
   maxPageDetected: number;
 } {
   const $ = cheerio.load(html);
   const listingUrls: string[] = [];
+  const heroImgByUrl: Record<string, string> = {};
   const seen = new Set<string>();
   let maxPageDetected = 1;
 
@@ -82,6 +107,18 @@ export function extractMobileBgListingUrlsAndMaxPage(html: string): {
     if (!seen.has(cleanKey)) {
       seen.add(cleanKey);
       listingUrls.push(cleanKey);
+    }
+    if (!heroImgByUrl[cleanKey]) {
+      const imgNode =
+        $(a).find("img").first().length > 0
+          ? $(a).find("img").first()
+          : $(a).closest(".item, .ads2023, tr, article, div").find("img").first();
+      let imgRaw = imgNode.attr("data-src") || imgNode.attr("src") || "";
+      if (imgRaw.startsWith("//")) imgRaw = "https:" + imgRaw;
+      else if (imgRaw.startsWith("/")) imgRaw = "https://www.mobile.bg" + imgRaw;
+      if (imgRaw && /(focus\.bg|mobile\.bg)/i.test(imgRaw) && extractCanonicalPhotoKey(imgRaw)) {
+        heroImgByUrl[cleanKey] = imgRaw;
+      }
     }
   });
 
@@ -96,7 +133,7 @@ export function extractMobileBgListingUrlsAndMaxPage(html: string): {
     }
   });
 
-  return { listingUrls, maxPageDetected };
+  return { listingUrls, heroImgByUrl, maxPageDetected };
 }
 
 /**
@@ -1549,6 +1586,131 @@ export function resolveUnambiguousBazarMatches(
   return { cardByCarId, carByBazarId };
 }
 
+export type CatalogCardScreeningAction =
+  | "keep_existing"
+  | "skip_rejected"
+  | "check_gallery_or_screen"
+  | "screen";
+
+/**
+ * Determines whether a catalog card can be kept/skipped from cache or MUST be re-screened:
+ * 1. If a listing was previously rejected as "под шатра" (`isNoTent: false`), ANY change in its
+ *    canonical cover photo key (`heroPhotoKey`) — or missing cover photo key — IMMEDIATELY triggers `"screen"`.
+ * 2. Even if the catalog card thumbnail CDN still shows the same cover photo URL, if a previously-rejected
+ *    listing shows a recent edit (`"днес"` / `"вчера"`, changed `listingDateText`, or `listingUpdatedAt > screenedAt`),
+ *    returns `"check_gallery_or_screen"` (with a 90-min detail-HTML check cooldown) so newly added/replaced
+ *    outdoor "БЕЗ шатра" photos inside the detail gallery are caught immediately!
+ * 3. For an ALREADY-IMPORTED outdoor car (`existingCar.isOutdoorDaylight === true`), if the dealer replaces
+ *    its cover photo with a brand-new photo not present in `cached` or `existingCar.photos`, returns `"screen"`
+ *    so the car's gallery, title, specs, and TTS pack are refreshed automatically!
+ */
+export function decideCatalogCardAction(params: {
+  card: IsAutoCatalogCard;
+  existingCar?: CarListing;
+  cached?: ScreenedListingRecord;
+  mirrorProvider?: "bazar_bg_mirror" | "isauto_official_sync";
+  mode: "watch_new" | "full_all_pages";
+  strictNoTentOnly: boolean;
+  nowMs?: number;
+}): CatalogCardScreeningAction {
+  const { card, existingCar, cached, mirrorProvider, mode, strictNoTentOnly } = params;
+  const nowMs = params.nowMs ?? Date.now();
+  const cardHeroKey = extractCanonicalPhotoKey(card.heroImgUrl);
+  const cachedHeroKey = cached?.heroPhotoKey || extractCanonicalPhotoKey(cached?.heroImgUrl);
+
+  // 1. Existing verified БЕЗ ШАТРА car in inventory: keep unless its cover photo changed to a brand-new photo!
+  if (existingCar && existingCar.isOutdoorDaylight) {
+    const existingPhotoKeys = new Set(
+      (existingCar.photos || []).map((p) => extractCanonicalPhotoKey(p.url)).filter(Boolean),
+    );
+    const samePhotoDomain =
+      !mirrorProvider ||
+      existingCar.source === mirrorProvider ||
+      (mirrorProvider === "bazar_bg_mirror" &&
+        (existingCar.photos || []).some((p) => /(focus\.bg|mobile\.bg)/i.test(p.url)));
+
+    if (cardHeroKey && samePhotoDomain) {
+      const heroChangedVsCache = Boolean(cachedHeroKey && cachedHeroKey !== cardHeroKey);
+      const heroMissingFromGallery = Boolean(
+        !cachedHeroKey && existingPhotoKeys.size > 0 && !existingPhotoKeys.has(cardHeroKey),
+      );
+      if (heroChangedVsCache || heroMissingFromGallery) {
+        return "screen";
+      }
+    }
+    return "keep_existing";
+  }
+
+  // 2. Full rescan mode: screen everything not already kept as verified outdoor car
+  if (mode === "full_all_pages") {
+    return "screen";
+  }
+
+  // 3. Incremental watch_new mode:
+  if (!cached) {
+    return "screen";
+  }
+
+  // If cache says БЕЗ шатра (`isNoTent: true`) yet car is missing from outdoor inventory, re-import it!
+  if (cached.isNoTent) {
+    return "screen";
+  }
+
+  if (!strictNoTentOnly) {
+    return "screen";
+  }
+
+  // Previously rejected as ПОД ШАТРА (`cached.isNoTent === false`):
+  // Re-screen IMMEDIATELY if cover photo key is missing or changed (`СЪС шатра -> БЕЗ шатра` cover swap!)
+  if (!cardHeroKey || !cachedHeroKey || cardHeroKey !== cachedHeroKey) {
+    return "screen";
+  }
+
+  // Even if catalog thumbnail URL hasn't changed yet, check detail gallery fingerprint on recently edited ads!
+  const isRecentEditBadge = /(?:^|\s)(днес|вчера)(?:$|\s|,)/i.test(card.listingDateText || "");
+  const dateTextChanged = Boolean(
+    card.listingDateText && cached.listingDateText && card.listingDateText !== cached.listingDateText,
+  );
+  const updatedAfterScreen = Boolean(
+    card.listingUpdatedAt && cached.screenedAt && card.listingUpdatedAt > cached.screenedAt + 60_000,
+  );
+  const lastDetailCheck = cached.detailCheckedAt || cached.screenedAt || 0;
+  const detailCooldownElapsed = nowMs - lastDetailCheck >= 90 * 60_000;
+
+  if (
+    dateTextChanged ||
+    updatedAfterScreen ||
+    (isRecentEditBadge && (!cached.galleryFingerprint || detailCooldownElapsed))
+  ) {
+    return "check_gallery_or_screen";
+  }
+
+  return "skip_rejected";
+}
+
+function extractMirrorGalleryUrlsFromHtml(
+  detailHtml: string,
+  mirrorProvider: "bazar_bg_mirror" | "isauto_official_sync",
+): string[] {
+  if (mirrorProvider === "bazar_bg_mirror") {
+    const $det = cheerio.load(detailHtml);
+    return extractBazarDetailGalleryUrls(detailHtml, $det);
+  }
+  const mainPart = detailHtml.split("Подобни")[0];
+  const rawMatches = mainPart.match(/\/uploads\/itemphoto\/[^"'\s>]+/g) || [];
+  const urls: string[] = [];
+  const seenDir = new Set<string>();
+  for (const p of rawMatches) {
+    if (p.includes("/v800x800-") || p.includes("/v1080x1080-")) continue;
+    const dirKey = p.split("/image/")[0];
+    if (!seenDir.has(dirKey)) {
+      seenDir.add(dirKey);
+      urls.push(`https://isauto.net${p}`);
+    }
+  }
+  return urls;
+}
+
 /**
  * Primary Multi-Page Scanner & Incremental "БЕЗ ШАТРА" Watcher:
  * 1. Connects to `https://isautovarna.mobile.bg` and flips dynamically through ALL paginated `/obiavi/avtomobili-dzhipove/p-N` pages.
@@ -1556,7 +1718,7 @@ export function resolveUnambiguousBazarMatches(
  *    ALL pages (`1..14+`) of IS AUTO Varna's official 1:1 mirror (`https://isautovarna.bazar.bg`), falling back to `isauto.net`.
  * 3. Uses our calibrated CLIP ViT-B/32 Vision Multi-Prototype classifier (+ optional Gemini Vision borderline tie-breaker)
  *    to recognize ONLY cars photographed WITHOUT the tent/canopy ("БЕЗ ШАТРА") and automatically imports them.
- * 4. On every watch cycle, also tracks live price changes & `mobile.bg` update timestamps for all existing БЕЗ ШАТРА cars!
+ * 4. Detects `СЪС ШАТРА -> БЕЗ ШАТРА` photo replacements on existing listings as well as live price & date updates!
  */
 export async function scanIsAutoInventory(options?: ScanInventoryOptions): Promise<{
   cars: CarListing[];
@@ -1601,7 +1763,12 @@ export async function scanIsAutoInventory(options?: ScanInventoryOptions): Promi
 
   let mobileBgDirectStatus: ScanDiagnostics["mobileBgDirectStatus"] = "not_tried";
   let mobileBgStatusDetail = "";
-  const mobileBgDiscovered: Array<{ url: string; externalId: string; pageNumber: number }> = [];
+  const mobileBgDiscovered: Array<{
+    url: string;
+    externalId: string;
+    pageNumber: number;
+    heroImgUrl?: string;
+  }> = [];
   const seenMobileIds = new Set<string>();
 
   // Step 1: Attempt direct (or BG-proxied) dynamic multi-page crawl of isautovarna.mobile.bg
@@ -1636,7 +1803,12 @@ export async function scanIsAutoInventory(options?: ScanInventoryOptions): Promi
           const cid = extractMobileBgCanonicalId(u);
           if (!seenMobileIds.has(cid)) {
             seenMobileIds.add(cid);
-            mobileBgDiscovered.push({ url: u, externalId: cid, pageNumber: pageNum });
+            mobileBgDiscovered.push({
+              url: u,
+              externalId: cid,
+              pageNumber: pageNum,
+              heroImgUrl: extracted.heroImgByUrl[u],
+            });
             newOnPage++;
           }
         }
@@ -1650,7 +1822,12 @@ export async function scanIsAutoInventory(options?: ScanInventoryOptions): Promi
               const cid = extractMobileBgCanonicalId(u);
               if (!seenMobileIds.has(cid)) {
                 seenMobileIds.add(cid);
-                mobileBgDiscovered.push({ url: u, externalId: cid, pageNumber: 1 });
+                mobileBgDiscovered.push({
+                  url: u,
+                  externalId: cid,
+                  pageNumber: 1,
+                  heroImgUrl: rootExt.heroImgByUrl[u],
+                });
                 newOnPage++;
               }
             }
@@ -1690,15 +1867,28 @@ export async function scanIsAutoInventory(options?: ScanInventoryOptions): Promi
       const item = mobileBgDiscovered[i];
       const existingCar = prevById.get(item.externalId);
       const cached = updatedScreenedCache[item.externalId];
+      const action = decideCatalogCardAction({
+        card: {
+          index: i,
+          pageNumber: item.pageNumber,
+          externalId: item.externalId,
+          slugUrl: item.url,
+          heroImgUrl: item.heroImgUrl || "",
+          title: existingCar?.title || cached?.title || item.externalId,
+        },
+        existingCar,
+        cached,
+        mode,
+        strictNoTentOnly,
+      });
 
-      if (mode === "watch_new" && (existingCar || (cached && !cached.isNoTent && strictNoTentOnly))) {
-        alreadyKnownCount++;
-        if (existingCar) keptExistingCars.push(existingCar);
-        continue;
-      }
-      if (mode === "full_all_pages" && existingCar && cached?.imported && existingCar.isOutdoorDaylight) {
+      if (action === "keep_existing" && existingCar) {
         alreadyKnownCount++;
         keptExistingCars.push(existingCar);
+        continue;
+      }
+      if (action === "skip_rejected") {
+        alreadyKnownCount++;
         continue;
       }
 
@@ -1718,10 +1908,15 @@ export async function scanIsAutoInventory(options?: ScanInventoryOptions): Promi
           });
           if (parsed && parsed.photos.length > 0) {
             const car = mergeManualPhotoOverrides(parsed, existingCar);
+            const heroUrl = item.heroImgUrl || car.photos[0]?.url || "";
             const rec: ScreenedListingRecord = {
               externalId: car.id,
               sourceUrl: item.url,
               title: car.title,
+              heroImgUrl: heroUrl,
+              heroPhotoKey: extractCanonicalPhotoKey(heroUrl),
+              galleryFingerprint: buildGalleryPhotoFingerprint(car.photos.map((p) => p.url)),
+              detailCheckedAt: Date.now(),
               isNoTent: car.isOutdoorDaylight,
               category: car.isOutdoorDaylight ? "no_tent_open_sky" : "under_tent_shatra",
               margin: Number(((car.outdoorConfidence - 0.5) * 0.1).toFixed(4)),
@@ -1839,28 +2034,6 @@ export async function scanIsAutoInventory(options?: ScanInventoryOptions): Promi
       return prevById.get(card.externalId);
     };
 
-    const isFreshCachedSkip = (
-      card: IsAutoCatalogCard,
-      existingCar?: CarListing,
-    ): "keep_existing" | "skip_rejected" | "screen" => {
-      const cached = updatedScreenedCache[card.externalId];
-      const sameHero = Boolean(cached && (!card.heroImgUrl || cached.heroImgUrl === card.heroImgUrl));
-
-      if (mode === "watch_new") {
-        if (existingCar) return "keep_existing";
-        if (cached && sameHero && !cached.isNoTent && strictNoTentOnly) {
-          return "skip_rejected";
-        }
-        return "screen";
-      }
-
-      // full_all_pages: reuse already-verified БЕЗ ШАТРА cars with unchanged hero image (or matched existing outdoor car)
-      if (existingCar && existingCar.isOutdoorDaylight && (!cached || sameHero)) {
-        return "keep_existing";
-      }
-      return "screen";
-    };
-
     let detailMetaFetchesUsed = 0;
 
     for (let pageIdx = 0; pageIdx < pagesLimit; pageIdx++) {
@@ -1880,9 +2053,22 @@ export async function scanIsAutoInventory(options?: ScanInventoryOptions): Promi
       );
 
       const cardsToScreen: IsAutoCatalogCard[] = [];
+      const galleryCheckCards: IsAutoCatalogCard[] = [];
+      const prefetchedDetailHtmlByCardId = new Map<string, string>();
+      const galleryUrlsByCardId = new Map<string, string[]>();
+      const forceGalleryProbeCardIds = new Set<string>();
+
       for (const card of pageCards) {
         const existingCar = findMatchingExistingCar(card);
-        const action = isFreshCachedSkip(card, existingCar);
+        const cached = updatedScreenedCache[card.externalId];
+        const action = decideCatalogCardAction({
+          card,
+          existingCar,
+          cached,
+          mirrorProvider,
+          mode,
+          strictNoTentOnly,
+        });
         if (action === "keep_existing" && existingCar) {
           alreadyKnownCount++;
           let refreshedCar = existingCar;
@@ -1953,12 +2139,17 @@ export async function scanIsAutoInventory(options?: ScanInventoryOptions): Promi
             }
           }
           keptExistingCars.push(refreshedCar);
-          if (!updatedScreenedCache[card.externalId]) {
+          const heroKey = extractCanonicalPhotoKey(card.heroImgUrl);
+          if (!updatedScreenedCache[card.externalId] || !updatedScreenedCache[card.externalId].heroPhotoKey) {
             updatedScreenedCache[card.externalId] = {
+              ...(updatedScreenedCache[card.externalId] || {}),
               externalId: card.externalId,
               sourceUrl: card.slugUrl,
               title: refreshedCar.title,
               heroImgUrl: card.heroImgUrl,
+              heroPhotoKey: heroKey || updatedScreenedCache[card.externalId]?.heroPhotoKey,
+              listingDateText: card.listingDateText,
+              listingUpdatedAt: card.listingUpdatedAt,
               isNoTent: refreshedCar.isOutdoorDaylight,
               category: "no_tent_varna_glass",
               margin: Number(((refreshedCar.outdoorConfidence - 0.5) * 0.12).toFixed(4)),
@@ -1966,14 +2157,83 @@ export async function scanIsAutoInventory(options?: ScanInventoryOptions): Promi
               reasonBg: refreshedCar.outdoorSummary,
               imported: true,
               pageNumber: pageNum,
-              screenedAt: Date.now(),
+              screenedAt: updatedScreenedCache[card.externalId]?.screenedAt || Date.now(),
             };
           }
         } else if (action === "skip_rejected") {
           alreadyKnownCount++;
+        } else if (action === "check_gallery_or_screen") {
+          galleryCheckCards.push(card);
         } else {
           cardsToScreen.push(card);
         }
+      }
+
+      // Lightweight detail-HTML gallery fingerprint check for recently edited "под шатра" listings:
+      // detects `СЪС шатра -> БЕЗ шатра` photo replacements/additions even when the catalog card thumbnail CDN is stale
+      // or when outdoor photos were added inside the gallery while photo #0 stayed unchanged!
+      for (let g = 0; g < galleryCheckCards.length; g += 6) {
+        const gSlice = galleryCheckCards.slice(g, g + 6);
+        await Promise.all(
+          gSlice.map(async (card) => {
+            const cached = updatedScreenedCache[card.externalId];
+            try {
+              const detRes = await fetchHtmlWithOptionalProxy(card.slugUrl, undefined, 14_000);
+              if (detRes.status >= 200 && detRes.status < 400) {
+                const gUrls = extractMirrorGalleryUrlsFromHtml(detRes.html, mirrorProvider);
+                const newFp = buildGalleryPhotoFingerprint(gUrls);
+                const cachedHeroKey =
+                  cached?.heroPhotoKey || extractCanonicalPhotoKey(cached?.heroImgUrl);
+                const detailCoverKey = extractCanonicalPhotoKey(gUrls[0]);
+
+                if (cached?.galleryFingerprint && newFp && cached.galleryFingerprint === newFp) {
+                  // Gallery is 100% unchanged -> update timestamp & skip vision inference!
+                  updatedScreenedCache[card.externalId] = {
+                    ...cached,
+                    heroPhotoKey: cachedHeroKey || undefined,
+                    listingDateText: card.listingDateText ?? cached.listingDateText,
+                    listingUpdatedAt: card.listingUpdatedAt ?? cached.listingUpdatedAt,
+                    detailCheckedAt: Date.now(),
+                  };
+                  alreadyKnownCount++;
+                  return;
+                }
+
+                // If legacy cached entry had no galleryFingerprint yet AND detail cover #0 still matches cachedHeroKey,
+                // record the baseline galleryFingerprint now; if galleryFingerprint actually changed OR detail cover #0
+                // already changed ahead of the catalog thumbnail CDN, re-screen the full gallery!
+                const galleryActuallyChanged = Boolean(
+                  (cached?.galleryFingerprint && newFp && cached.galleryFingerprint !== newFp) ||
+                    (detailCoverKey && cachedHeroKey && detailCoverKey !== cachedHeroKey),
+                );
+                if (!galleryActuallyChanged && cached && detailCoverKey === cachedHeroKey && newFp) {
+                  updatedScreenedCache[card.externalId] = {
+                    ...cached,
+                    heroPhotoKey: cachedHeroKey,
+                    galleryFingerprint: newFp,
+                    listingDateText: card.listingDateText ?? cached.listingDateText,
+                    listingUpdatedAt: card.listingUpdatedAt ?? cached.listingUpdatedAt,
+                    detailCheckedAt: Date.now(),
+                  };
+                  alreadyKnownCount++;
+                  return;
+                }
+
+                prefetchedDetailHtmlByCardId.set(card.slugUrl, detRes.html);
+                if (gUrls.length > 0) {
+                  galleryUrlsByCardId.set(card.externalId, gUrls);
+                  if (gUrls[0]) card.heroImgUrl = gUrls[0];
+                }
+                forceGalleryProbeCardIds.add(card.externalId);
+                cardsToScreen.push(card);
+                return;
+              }
+            } catch {
+              // On transient network error, keep previous cache record for next cycle
+            }
+            alreadyKnownCount++;
+          }),
+        );
       }
 
       if (cardsToScreen.length === 0) {
@@ -2010,6 +2270,9 @@ export async function scanIsAutoInventory(options?: ScanInventoryOptions): Promi
               sourceUrl: card.slugUrl,
               title: card.title,
               heroImgUrl: card.heroImgUrl,
+              heroPhotoKey: extractCanonicalPhotoKey(card.heroImgUrl) || undefined,
+              listingDateText: card.listingDateText,
+              listingUpdatedAt: card.listingUpdatedAt,
               isNoTent: false,
               category: "non_exterior",
               margin: -0.5,
@@ -2028,44 +2291,38 @@ export async function scanIsAutoInventory(options?: ScanInventoryOptions): Promi
             geminiApiKey,
             allowGeminiTieBreaker,
           });
-          let prefetchedDetailHtml: string | undefined;
+          let prefetchedDetailHtml = prefetchedDetailHtmlByCardId.get(card.slugUrl);
+          let knownGalleryUrls = galleryUrlsByCardId.get(card.externalId);
+          const mustProbeGallery =
+            score.isNonExterior || (!score.isNoTent && forceGalleryProbeCardIds.has(card.externalId));
 
-          // If cover photo #0 is a non-exterior logo/interior shot, probe across the gallery
-          // (beginning, middle, AND end — e.g. listings that upload interior photos first and exterior last!)
-          if (score.isNonExterior) {
+          // Probe across the gallery when cover #0 is non-exterior OR when gallery photos were newly edited
+          // (e.g. dealer added outdoor БЕЗ шатра photos #1..#5 before removing an old tent cover #0!)
+          if (mustProbeGallery) {
             try {
-              const detRes = await fetchHtmlWithOptionalProxy(card.slugUrl);
-              if (detRes.status >= 200 && detRes.status < 400) {
-                prefetchedDetailHtml = detRes.html;
-                let altUrls: string[] = [];
-                if (mirrorProvider === "bazar_bg_mirror") {
-                  const $det = cheerio.load(detRes.html);
-                  altUrls = extractBazarDetailGalleryUrls(detRes.html, $det);
-                } else {
-                  const mainPart = detRes.html.split("Подобни")[0];
-                  const rawMatches = mainPart.match(/\/uploads\/itemphoto\/[^"'\s>]+/g) || [];
-                  const seenDir = new Set<string>();
-                  for (const p of rawMatches) {
-                    if (p.includes("/v800x800-") || p.includes("/v1080x1080-")) continue;
-                    const dirKey = p.split("/image/")[0];
-                    if (!seenDir.has(dirKey)) {
-                      seenDir.add(dirKey);
-                      altUrls.push(`https://isauto.net${p}`);
-                    }
-                  }
+              if (!prefetchedDetailHtml) {
+                const detRes = await fetchHtmlWithOptionalProxy(card.slugUrl);
+                if (detRes.status >= 200 && detRes.status < 400) {
+                  prefetchedDetailHtml = detRes.html;
                 }
+              }
+              if (prefetchedDetailHtml) {
+                const altUrls =
+                  knownGalleryUrls ||
+                  extractMirrorGalleryUrlsFromHtml(prefetchedDetailHtml, mirrorProvider);
+                knownGalleryUrls = altUrls;
                 const nAlt = altUrls.length;
                 const probeOrder = Array.from(
                   new Set(
                     [
-                      nAlt - 1,
                       1,
-                      nAlt - 2,
-                      Math.floor(nAlt / 2),
                       2,
-                      nAlt - 3,
-                      Math.floor(nAlt * 0.75),
+                      nAlt - 1,
+                      Math.floor(nAlt / 2),
                       3,
+                      nAlt - 2,
+                      Math.floor(nAlt * 0.75),
+                      4,
                     ].filter((idx) => idx >= 1 && idx < nAlt),
                   ),
                 ).slice(0, 8);
@@ -2078,7 +2335,11 @@ export async function scanIsAutoInventory(options?: ScanInventoryOptions): Promi
                       geminiApiKey,
                       allowGeminiTieBreaker,
                     });
-                    if (!altScore.isNonExterior) {
+                    if (score.isNonExterior && !altScore.isNonExterior) {
+                      score = altScore;
+                      break;
+                    }
+                    if (!score.isNonExterior && altScore.isNoTent) {
                       score = altScore;
                       break;
                     }
@@ -2088,7 +2349,7 @@ export async function scanIsAutoInventory(options?: ScanInventoryOptions): Promi
                 }
               }
             } catch {
-              // Keep non_exterior verdict
+              // Keep cover verdict
             }
           }
 
@@ -2100,6 +2361,13 @@ export async function scanIsAutoInventory(options?: ScanInventoryOptions): Promi
               sourceUrl: card.slugUrl,
               title: card.title,
               heroImgUrl: card.heroImgUrl,
+              heroPhotoKey: extractCanonicalPhotoKey(card.heroImgUrl) || undefined,
+              galleryFingerprint: knownGalleryUrls
+                ? buildGalleryPhotoFingerprint(knownGalleryUrls)
+                : undefined,
+              listingDateText: card.listingDateText,
+              listingUpdatedAt: card.listingUpdatedAt,
+              detailCheckedAt: knownGalleryUrls ? Date.now() : undefined,
               isNoTent: false,
               category: score.category,
               margin: score.margin,
@@ -2138,6 +2406,9 @@ export async function scanIsAutoInventory(options?: ScanInventoryOptions): Promi
           }
           if (!detailHtml) continue;
 
+          const rawGalleryUrls = extractMirrorGalleryUrlsFromHtml(detailHtml, mirrorProvider);
+          const galleryFp = buildGalleryPhotoFingerprint(rawGalleryUrls);
+
           const parsed =
             mirrorProvider === "bazar_bg_mirror"
               ? await parseBazarBgDetailHtml(detailHtml, card.slugUrl, {
@@ -2150,8 +2421,21 @@ export async function scanIsAutoInventory(options?: ScanInventoryOptions): Promi
                 });
           if (!parsed || parsed.photos.length < 2) continue;
 
-          const existingCar = prevById.get(parsed.id);
-          const car = mergeManualPhotoOverrides(parsed, existingCar);
+          const existingCar = findMatchingExistingCar(card) || prevById.get(parsed.id);
+          // Preserve verified price history when refreshing an already-imported car's updated photos
+          const mergedWithHistory: CarListing =
+            existingCar && existingCar.priceHistory && existingCar.priceHistory.length > 0
+              ? {
+                  ...parsed,
+                  previousPriceEur: existingCar.previousPriceEur,
+                  priceDeltaEur: existingCar.priceDeltaEur,
+                  priceChangedAt: existingCar.priceChangedAt,
+                  priceChangedAtSofia: existingCar.priceChangedAtSofia,
+                  priceChangeSource: existingCar.priceChangeSource,
+                  priceHistory: existingCar.priceHistory,
+                }
+              : parsed;
+          const car = mergeManualPhotoOverrides(mergedWithHistory, existingCar);
 
           // Multi-photo gallery verification guard: reject if multi-photo analysis detects covered tent/studio!
           if (strictNoTentOnly && !car.isOutdoorDaylight) {
@@ -2160,6 +2444,11 @@ export async function scanIsAutoInventory(options?: ScanInventoryOptions): Promi
               sourceUrl: card.slugUrl,
               title: car.title,
               heroImgUrl: card.heroImgUrl,
+              heroPhotoKey: extractCanonicalPhotoKey(card.heroImgUrl) || undefined,
+              galleryFingerprint: galleryFp || undefined,
+              listingDateText: card.listingDateText,
+              listingUpdatedAt: card.listingUpdatedAt,
+              detailCheckedAt: Date.now(),
               isNoTent: false,
               category: "under_tent_shatra",
               margin: Number(((car.outdoorConfidence - 0.5) * 0.1).toFixed(4)),
@@ -2180,6 +2469,11 @@ export async function scanIsAutoInventory(options?: ScanInventoryOptions): Promi
             sourceUrl: card.slugUrl,
             title: car.title,
             heroImgUrl: card.heroImgUrl,
+            heroPhotoKey: extractCanonicalPhotoKey(card.heroImgUrl) || undefined,
+            galleryFingerprint: galleryFp || undefined,
+            listingDateText: card.listingDateText,
+            listingUpdatedAt: card.listingUpdatedAt,
+            detailCheckedAt: Date.now(),
             isNoTent: car.isOutdoorDaylight,
             category: car.isOutdoorDaylight ? "no_tent_varna_glass" : "under_tent_shatra",
             margin: Number(((car.outdoorConfidence - 0.5) * 0.12).toFixed(4)),
@@ -2201,12 +2495,20 @@ export async function scanIsAutoInventory(options?: ScanInventoryOptions): Promi
       }
 
       // Per-page durable checkpoint: persist newly imported БЕЗ ШАТРА cars & screenedCache immediately!
-      if (cardsToScreen.length > 0) {
+      if (cardsToScreen.length > 0 || galleryCheckCards.length > 0) {
         if (newlyImportedCars.length > 0) {
           const snapById = new Map<string, CarListing>();
-          for (const c of newlyImportedCars) snapById.set(c.id, c);
+          const snapBazarIds = new Set<string>();
+          for (const c of newlyImportedCars) {
+            snapById.set(c.id, c);
+            if (c.id.startsWith("bazar_")) snapBazarIds.add(c.id);
+            if (c.linkedBazarId) snapBazarIds.add(c.linkedBazarId);
+          }
           for (const c of prevInventory) {
-            if (!snapById.has(c.id)) snapById.set(c.id, c);
+            if (snapById.has(c.id)) continue;
+            if (c.linkedBazarId && snapBazarIds.has(c.linkedBazarId)) continue;
+            if (strictNoTentOnly && !c.isOutdoorDaylight) continue;
+            snapById.set(c.id, c);
           }
           const snapList = Array.from(snapById.values()).sort((a, b) => {
             if (a.isOutdoorDaylight !== b.isOutdoorDaylight) return a.isOutdoorDaylight ? -1 : 1;
