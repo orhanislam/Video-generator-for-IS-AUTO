@@ -12,6 +12,7 @@
 
 import type {
   CarSoundConfig,
+  ClipBackgroundAudioConfig,
   ColorGradeConfig,
   VoiceMixConfig,
 } from "../shared/clip-director-engine";
@@ -82,6 +83,7 @@ export interface PendingClipRenderCheckpoint {
   socialCaption: string;
   hashtags: string[];
   carSoundConfig: CarSoundConfig;
+  backgroundAudioConfig?: ClipBackgroundAudioConfig;
   brandingEnabled: boolean;
   zoneIndicatorEnabled: boolean;
   subtitlesEnabled: boolean;

@@ -26,13 +26,16 @@ import {
   Upload,
   Volume2,
   Wand2,
+  Wind,
 } from "lucide-react";
 import {
   analyzeEngineStartupAndRevs,
   buildAllClipsTimeline,
+  buildExpandedAudioShotsFromClipTimeline,
   buildListingAutoScript,
   COLOR_GRADE_PRESETS,
   DEFAULT_CAR_SOUND_CONFIG,
+  DEFAULT_CLIP_BACKGROUND_AUDIO_CONFIG,
   DEFAULT_COLOR_GRADE_CONFIG,
   DEFAULT_VOICE_MIX_CONFIG,
   matchCarListingsFromHints,
@@ -45,11 +48,17 @@ import {
   type CarSoundPlacement,
   type CarSoundPresetId,
   type ClipAudioRole,
+  type ClipBackgroundAudioConfig,
   type ColorGradeConfig,
   type ColorGradePresetId,
   type VoiceMixConfig,
   type VoiceMixMode,
 } from "../../shared/clip-director-engine";
+import {
+  analyzeVideoAtmosphereForAudio,
+  buildHalalAudioPreviewWav,
+  buildHalalSfxCuesFromShots,
+} from "../../shared/halal-natural-audio";
 import { calculateCarLeasingQuote } from "../../shared/leasing-calculator";
 import {
   formatShortZoneBadge,
@@ -57,6 +66,8 @@ import {
   PHOTO_SHOT_LABELS_BG,
 } from "../../shared/photo-shot-tags";
 import type {
+  HalalAmbienceMode,
+  HalalAudioLevel,
   PhotoShotTag,
   PhotoZone,
   RenderedVideoJob,
@@ -367,6 +378,19 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   const [auditionState, setAuditionState] = useState<"idle" | "raw" | "fx" | "processing">("idle");
   const waveformCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
+  // Frame- & Atmosphere-Aware Halal Background Noise + Photo-Studio SFX state (0% music)
+  const [backgroundAudioConfig, setBackgroundAudioConfig] = useState<ClipBackgroundAudioConfig>(
+    () => ({
+      ...DEFAULT_CLIP_BACKGROUND_AUDIO_CONFIG,
+      sfxEnabled: settings.branding.halalSfxEnabled !== false,
+      ambienceMode: settings.branding.halalAmbienceMode === "none" ? "none" : "auto",
+      level: settings.branding.halalAmbienceLevel || "subtle",
+    }),
+  );
+  const [atmosPreviewPlaying, setAtmosPreviewPlaying] = useState(false);
+  const atmosPreviewAudioRef = useRef<HTMLAudioElement | null>(null);
+  const atmosPreviewUrlRef = useRef<string | null>(null);
+
   // Branding, Speed Ramps & Output toggles
   const [brandingEnabled, setBrandingEnabled] = useState(true);
   const [zoneIndicatorEnabled, setZoneIndicatorEnabled] = useState(true);
@@ -512,6 +536,13 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
           }
           setColorGrade(pendingCp.colorGrade || saved.colorGrade);
           setVoiceConfig(pendingCp.voiceConfig || saved.voiceConfig);
+          if (pendingCp.backgroundAudioConfig || saved.backgroundAudioConfig) {
+            setBackgroundAudioConfig((prev) => ({
+              ...prev,
+              ...(saved.backgroundAudioConfig || {}),
+              ...(pendingCp.backgroundAudioConfig || {}),
+            }));
+          }
           if (pendingCp.customTitle) setCustomTitle(pendingCp.customTitle);
           else if (saved.customTitle) setCustomTitle(saved.customTitle);
           if (pendingCp.customPriceEur > 0) setCustomPriceEur(pendingCp.customPriceEur);
@@ -528,6 +559,9 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         } else {
           if (saved.colorGrade) setColorGrade(saved.colorGrade);
           if (saved.voiceConfig) setVoiceConfig(saved.voiceConfig);
+          if (saved.backgroundAudioConfig) {
+            setBackgroundAudioConfig((prev) => ({ ...prev, ...saved.backgroundAudioConfig }));
+          }
           if (saved.customTitle) setCustomTitle(saved.customTitle);
           if (saved.customPriceEur > 0) setCustomPriceEur(saved.customPriceEur);
         }
@@ -638,6 +672,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         carSoundConfig,
         colorGrade,
         voiceConfig,
+        backgroundAudioConfig,
       });
     }, 320);
     return () => window.clearTimeout(tid);
@@ -650,6 +685,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     customPriceEur,
     colorGrade,
     voiceConfig,
+    backgroundAudioConfig,
   ]);
 
   // Sync car listing data + recognized interior clips into title, price & Bulgarian script
@@ -672,6 +708,18 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   useEffect(() => {
     return () => {
       stopAudioAudition();
+      if (atmosPreviewAudioRef.current) {
+        try {
+          atmosPreviewAudioRef.current.pause();
+        } catch {}
+        atmosPreviewAudioRef.current = null;
+      }
+      if (atmosPreviewUrlRef.current) {
+        try {
+          URL.revokeObjectURL(atmosPreviewUrlRef.current);
+        } catch {}
+        atmosPreviewUrlRef.current = null;
+      }
       sharedGraderRef.current?.dispose();
       sharedGraderRef.current = null;
     };
@@ -739,6 +787,136 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
       }),
     [clips, voiceConfig, carSoundConfig, estTtsDur, outroEnabled, speedRampsEnabled],
   );
+
+  // Live Frame- & Atmosphere-Aware Audio Plan + Synchronized Foley SFX Cues
+  const expandedAudioShots = useMemo(
+    () => buildExpandedAudioShotsFromClipTimeline(timeline, clips),
+    [timeline, clips],
+  );
+
+  const liveAtmospherePlan = useMemo(
+    () =>
+      analyzeVideoAtmosphereForAudio({
+        requestedMode: backgroundAudioConfig.ambienceMode,
+        dynamicZoneCrossfade: backgroundAudioConfig.dynamicZoneCrossfade,
+        clips,
+        shots: expandedAudioShots,
+        colorGradePreset: colorGrade.preset,
+        temperatureOffset: colorGrade.temperatureOffset,
+        contextText: [customTitle, selectedCar?.title, selectedCar?.description]
+          .filter(Boolean)
+          .join(" "),
+        hasEngineIntro: Boolean(
+          timeline.carSoundSchedule &&
+            carSoundConfig.enabled &&
+            timeline.carSoundSchedule.outStart < 0.38,
+        ),
+        hasHumanSpeech: timeline.speechWindows.length > 0,
+      }),
+    [
+      backgroundAudioConfig.ambienceMode,
+      backgroundAudioConfig.dynamicZoneCrossfade,
+      clips,
+      expandedAudioShots,
+      colorGrade.preset,
+      colorGrade.temperatureOffset,
+      customTitle,
+      selectedCar?.title,
+      selectedCar?.description,
+      timeline.carSoundSchedule,
+      timeline.speechWindows.length,
+      carSoundConfig.enabled,
+    ],
+  );
+
+  const liveSfxCues = useMemo(() => {
+    if (!backgroundAudioConfig.sfxEnabled || timeline.totalDurationSec <= 0.4) return [];
+    return buildHalalSfxCuesFromShots(expandedAudioShots, timeline.totalDurationSec, {
+      engineWindows:
+        timeline.carSoundSchedule && carSoundConfig.enabled
+          ? [
+              {
+                startSec: timeline.carSoundSchedule.outStart,
+                endSec: timeline.carSoundSchedule.outEnd,
+              },
+            ]
+          : [],
+      speechWindows: timeline.speechWindows.map((sw) => ({
+        startSec: sw.outStart,
+        endSec: sw.outEnd,
+      })),
+      outroStartSec:
+        outroEnabled && timeline.outroDurationSec > 0 ? timeline.bodyDurationSec : null,
+    });
+  }, [
+    backgroundAudioConfig.sfxEnabled,
+    expandedAudioShots,
+    timeline.totalDurationSec,
+    timeline.carSoundSchedule,
+    timeline.speechWindows,
+    timeline.outroDurationSec,
+    timeline.bodyDurationSec,
+    carSoundConfig.enabled,
+    outroEnabled,
+  ]);
+
+  const handlePreviewAtmosphereAndSfx = () => {
+    if (atmosPreviewPlaying && atmosPreviewAudioRef.current) {
+      try {
+        atmosPreviewAudioRef.current.pause();
+      } catch {}
+      atmosPreviewAudioRef.current = null;
+      setAtmosPreviewPlaying(false);
+      return;
+    }
+    if (
+      !backgroundAudioConfig.sfxEnabled &&
+      liveAtmospherePlan.resolvedExteriorMode === "none"
+    ) {
+      return;
+    }
+    stopAudioAudition();
+    setAuditionState("idle");
+    setVoiceAuditionState("idle");
+    try {
+      const wavBuf = buildHalalAudioPreviewWav(
+        {
+          sfxEnabled: backgroundAudioConfig.sfxEnabled,
+          sfxLevel: backgroundAudioConfig.level,
+          ambienceMode: backgroundAudioConfig.ambienceMode,
+          ambienceLevel: backgroundAudioConfig.level,
+          dynamicZoneCrossfade: backgroundAudioConfig.dynamicZoneCrossfade,
+        },
+        44100,
+        {
+          shots: expandedAudioShots,
+          clips,
+          colorGradePreset: colorGrade.preset,
+        },
+      );
+      const blob = new Blob([wavBuf], { type: "audio/wav" });
+      const url = URL.createObjectURL(blob);
+      if (atmosPreviewUrlRef.current) {
+        try {
+          URL.revokeObjectURL(atmosPreviewUrlRef.current);
+        } catch {}
+      }
+      atmosPreviewUrlRef.current = url;
+      if (atmosPreviewAudioRef.current) {
+        try {
+          atmosPreviewAudioRef.current.pause();
+        } catch {}
+      }
+      const el = new Audio(url);
+      atmosPreviewAudioRef.current = el;
+      setAtmosPreviewPlaying(true);
+      el.onended = () => setAtmosPreviewPlaying(false);
+      el.onerror = () => setAtmosPreviewPlaying(false);
+      void el.play().catch(() => setAtmosPreviewPlaying(false));
+    } catch {
+      setAtmosPreviewPlaying(false);
+    }
+  };
 
   // Instant listing search results over ALL 155+ IS AUTO Varna cars
   const filteredListings = useMemo(() => {
@@ -1350,6 +1528,9 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     const effCarSoundCfg = cp ? cp.carSoundConfig : carSoundConfig;
     const effCarSoundBuf =
       override?.carSoundRawBuffer !== undefined ? override.carSoundRawBuffer : carSoundRawBuffer;
+    const effBgAudioCfg: ClipBackgroundAudioConfig = cp?.backgroundAudioConfig
+      ? { ...backgroundAudioConfig, ...cp.backgroundAudioConfig }
+      : backgroundAudioConfig;
     const effBranding = cp ? cp.brandingEnabled : brandingEnabled;
     const effZoneInd = cp ? cp.zoneIndicatorEnabled : zoneIndicatorEnabled;
     const effSubtitles = cp ? cp.subtitlesEnabled : subtitlesEnabled;
@@ -1377,6 +1558,13 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         : null;
 
     stopAudioAudition();
+    if (atmosPreviewAudioRef.current) {
+      try {
+        atmosPreviewAudioRef.current.pause();
+      } catch {}
+      atmosPreviewAudioRef.current = null;
+      setAtmosPreviewPlaying(false);
+    }
     setManualResumeCheckpoint(null);
     const abortCtrl = new AbortController();
     renderAbortRef.current = abortCtrl;
@@ -1446,6 +1634,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         socialCaption: effCaption,
         hashtags: effHashtags,
         carSoundConfig: effCarSoundCfg,
+        backgroundAudioConfig: effBgAudioCfg,
         brandingEnabled: effBranding,
         zoneIndicatorEnabled: effZoneInd,
         subtitlesEnabled: effSubtitles,
@@ -1461,6 +1650,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         carSoundConfig: effCarSoundCfg,
         colorGrade: effColorGrade,
         voiceConfig: effVoiceCfg,
+        backgroundAudioConfig: effBgAudioCfg,
       });
     }
 
@@ -1516,6 +1706,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
               hashtags: effHashtags,
               carSoundFile,
               carSoundConfig: effCarSoundCfg,
+              backgroundAudioConfig: effBgAudioCfg,
               brandingEnabled: effBranding,
               zoneIndicatorEnabled: effZoneInd,
               subtitlesEnabled: effSubtitles,
@@ -1574,7 +1765,8 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
           subtitlesEnabled: effSubtitles,
           outroEnabled: effOutro,
           speedRampsEnabled: effSpeedRamps,
-          halalSfxEnabled: settings.branding.halalSfxEnabled,
+          backgroundAudioConfig: effBgAudioCfg,
+          halalSfxEnabled: effBgAudioCfg.sfxEnabled,
           dealerPhone: settings.branding.phone,
           dealerAddress: settings.branding.cityAndAddress,
           geminiApiKey: settings.geminiApiKey,
@@ -3122,6 +3314,202 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
               )}
             </div>
           </section>
+
+          {/* 6. FRAME- & ATMOSPHERE-AWARE HALAL SFX & NATURAL BACKGROUND NOISE STUDIO (FROM PHOTO STUDIO) */}
+          <section className="panel">
+            <div className="panel-header" style={{ flexWrap: "wrap", gap: 10 }}>
+              <div>
+                <h2 style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <Wind size={17} style={{ color: "var(--status-emerald)" }} />
+                  6. Фонови SFX & Природна Атмосфера (От Фото Рендера • 0% музика • Авто-синхрон)
+                </h2>
+                <p>
+                  Избира автоматично най-точния природен фонов шум и SFX според кадрите, светлината,
+                  Екстериор ↔ Интериор преходите, гласа и двигателя
+                </p>
+              </div>
+              <button
+                id="btn-audition-atmosphere-sfx"
+                type="button"
+                className={`btn btn-sm ${atmosPreviewPlaying ? "btn-primary" : "btn-secondary"}`}
+                disabled={
+                  !backgroundAudioConfig.sfxEnabled &&
+                  liveAtmospherePlan.resolvedExteriorMode === "none"
+                }
+                onClick={handlePreviewAtmosphereAndSfx}
+                title="Чуй 3.2-секунден пример на избраната атмосфера и SFX преходите според текущите кадри"
+              >
+                {atmosPreviewPlaying ? <Square size={13} /> : <Volume2 size={13} />}{" "}
+                {atmosPreviewPlaying ? "Спри примера" : "Чуй атмосфера & SFX"}
+              </button>
+            </div>
+
+            <div className="panel-body" style={{ display: "flex", flexDirection: "column", gap: 13 }}>
+              {/* Live Frame & Atmosphere Intelligence Summary Card */}
+              <div
+                style={{
+                  padding: "10px 13px",
+                  borderRadius: 10,
+                  background: "var(--bg-input)",
+                  border: "1px solid hsla(154, 64%, 44%, 0.34)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 6,
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    flexWrap: "wrap",
+                    gap: 6,
+                  }}
+                >
+                  <strong style={{ fontSize: 12.8, color: "var(--status-emerald)" }}>
+                    {backgroundAudioConfig.ambienceMode === "auto" ? "🤖 Авто-избор по кадрите: " : "🌿 Избран фон: "}
+                    {liveAtmospherePlan.labelBg}
+                  </strong>
+                  {backgroundAudioConfig.sfxEnabled && liveSfxCues.length > 0 && (
+                    <span className="spec-chip" style={{ color: "var(--status-sky)", fontWeight: 700 }}>
+                      🎬 {liveSfxCues.length} синхронизирани SFX
+                    </span>
+                  )}
+                </div>
+                <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.4 }}>
+                  {liveAtmospherePlan.reasonBg}
+                </div>
+
+                {backgroundAudioConfig.sfxEnabled && liveSfxCues.length > 0 && (
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 5, marginTop: 2 }}>
+                    {liveSfxCues.slice(0, 8).map((cue, cIdx) => (
+                      <span
+                        key={`${cue.kind}_${cIdx}`}
+                        className="spec-chip"
+                        style={{
+                          fontSize: 11,
+                          background: "rgba(15, 23, 42, 0.72)",
+                          border: "1px solid rgba(148, 163, 184, 0.22)",
+                        }}
+                      >
+                        {cue.timeSec.toFixed(1)}s • {cue.labelBg}
+                      </span>
+                    ))}
+                    {liveSfxCues.length > 8 && (
+                      <span className="spec-chip" style={{ fontSize: 11 }}>
+                        +{liveSfxCues.length - 8} още
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <div className="two-col-form">
+                <label className="form-field">
+                  <span>Природен фонов шум (Background Noise • без музика)</span>
+                  <select
+                    id="clip-select-halal-ambience"
+                    className="form-select"
+                    value={backgroundAudioConfig.ambienceMode}
+                    onChange={(e) =>
+                      setBackgroundAudioConfig((prev) => ({
+                        ...prev,
+                        ambienceMode: e.target.value as HalalAmbienceMode,
+                      }))
+                    }
+                  >
+                    <option value="auto">
+                      🤖 Автоматично според кадрите и атмосферата (Препоръчано)
+                    </option>
+                    <option value="outdoor_breeze">
+                      🌬️ Лек външен вятър / открит въздух
+                    </option>
+                    <option value="gentle_rain">
+                      🌧️ Тих природен дъжд
+                    </option>
+                    <option value="cabin_air">
+                      🛋️ Тих изолиран салон / шоурум въздух
+                    </option>
+                    <option value="none">
+                      🔇 Без фонов шум (само глас / двигател / SFX)
+                    </option>
+                  </select>
+                </label>
+
+                <label className="form-field">
+                  <span>Интензивност спрямо гласа и двигателя</span>
+                  <select
+                    id="clip-select-halal-level"
+                    className="form-select"
+                    value={backgroundAudioConfig.level}
+                    onChange={(e) =>
+                      setBackgroundAudioConfig((prev) => ({
+                        ...prev,
+                        level: e.target.value as HalalAudioLevel,
+                      }))
+                    }
+                  >
+                    <option value="subtle">
+                      Деликатно (гласът и двигателят са 100% на преден план)
+                    </option>
+                    <option value="medium">
+                      Умерено / Кино (по-осезаема атмосфера и преходи)
+                    </option>
+                  </select>
+                </label>
+              </div>
+
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 10 }}>
+                <label className="toggle-pill">
+                  <input
+                    type="checkbox"
+                    checked={backgroundAudioConfig.sfxEnabled}
+                    onChange={(e) =>
+                      setBackgroundAudioConfig((prev) => ({
+                        ...prev,
+                        sfxEnabled: e.target.checked,
+                      }))
+                    }
+                  />
+                  <span>
+                    Натурални SFX от Фото Студиото (затвор, врата, багажник, whip въздух, бутони, салон)
+                  </span>
+                </label>
+
+                <label className="toggle-pill">
+                  <input
+                    type="checkbox"
+                    checked={backgroundAudioConfig.dynamicZoneCrossfade}
+                    disabled={backgroundAudioConfig.ambienceMode === "none"}
+                    onChange={(e) =>
+                      setBackgroundAudioConfig((prev) => ({
+                        ...prev,
+                        dynamicZoneCrossfade: e.target.checked,
+                      }))
+                    }
+                  />
+                  <span>
+                    Истинска акустика Екстериор ↔ Интериор (затваряне на купето заглушава вятъра/дъжда)
+                  </span>
+                </label>
+
+                <label className="toggle-pill">
+                  <input
+                    type="checkbox"
+                    checked={backgroundAudioConfig.cleanBrollUnderAmbience}
+                    disabled={backgroundAudioConfig.ambienceMode === "none"}
+                    onChange={(e) =>
+                      setBackgroundAudioConfig((prev) => ({
+                        ...prev,
+                        cleanBrollUnderAmbience: e.target.checked,
+                      }))
+                    }
+                  />
+                  <span>Омекоти суровия микрофонен шум от клиповете под чистия фон</span>
+                </label>
+              </div>
+            </div>
+          </section>
         </div>
 
         {/* RIGHT STICKY COLUMN: Multi-Track Timeline + Render + MP4 Player */}
@@ -3258,6 +3646,79 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                             )}%`,
                           }}
                         />
+                      </div>
+                    </>
+                  )}
+
+                  {(liveAtmospherePlan.resolvedExteriorMode !== "none" ||
+                    liveSfxCues.length > 0) && (
+                    <>
+                      <div className="track-label">
+                        🌿 ФОНОВ ШУМ & SFX (
+                        {liveAtmospherePlan.resolvedExteriorMode !== "none"
+                          ? liveAtmospherePlan.resolvedExteriorMode === "gentle_rain"
+                            ? "Тих дъжд"
+                            : liveAtmospherePlan.resolvedExteriorMode === "cabin_air"
+                              ? "Тих салон"
+                              : "Външен вятър"
+                          : "Без фон"}
+                        {liveAtmospherePlan.dynamicZoneCrossfade ? " ↔ Купе" : ""}
+                        {liveSfxCues.length > 0 ? ` • ${liveSfxCues.length} SFX` : ""})
+                      </div>
+                      <div className="track-bar relative">
+                        {liveAtmospherePlan.resolvedExteriorMode !== "none" &&
+                          expandedAudioShots.map((sh, sIdx) => {
+                            const isCabin =
+                              sh.zone === "interior" &&
+                              (liveAtmospherePlan.dynamicZoneCrossfade ||
+                                liveAtmospherePlan.resolvedExteriorMode === "cabin_air");
+                            return (
+                              <div
+                                key={`amb_${sIdx}`}
+                                className="track-abs-block"
+                                title={
+                                  isCabin
+                                    ? `${sh.startSec.toFixed(1)}s–${sh.endSec.toFixed(1)}s: Изолиран интериор (купе)`
+                                    : `${sh.startSec.toFixed(1)}s–${sh.endSec.toFixed(1)}s: ${liveAtmospherePlan.labelBg}`
+                                }
+                                style={{
+                                  left: `${(sh.startSec / Math.max(0.1, timeline.totalDurationSec)) * 100}%`,
+                                  width: `${Math.max(
+                                    1.5,
+                                    ((sh.endSec - sh.startSec) /
+                                      Math.max(0.1, timeline.totalDurationSec)) *
+                                      100,
+                                  )}%`,
+                                  background: isCabin
+                                    ? "rgba(14, 165, 233, 0.36)"
+                                    : liveAtmospherePlan.resolvedExteriorMode === "gentle_rain"
+                                      ? "rgba(96, 165, 250, 0.42)"
+                                      : "rgba(16, 185, 129, 0.38)",
+                                }}
+                              />
+                            );
+                          })}
+                        {liveSfxCues.map((cue, cIdx) => (
+                          <div
+                            key={`sfx_pin_${cIdx}`}
+                            title={`${cue.timeSec.toFixed(2)}s: ${cue.labelBg}`}
+                            style={{
+                              position: "absolute",
+                              top: 1,
+                              bottom: 1,
+                              width: 3,
+                              borderRadius: 2,
+                              background: "#fde047",
+                              left: `${Math.min(
+                                98.8,
+                                Math.max(
+                                  0.4,
+                                  (cue.timeSec / Math.max(0.1, timeline.totalDurationSec)) * 100,
+                                ),
+                              )}%`,
+                            }}
+                          />
+                        ))}
                       </div>
                     </>
                   )}

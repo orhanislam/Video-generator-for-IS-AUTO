@@ -358,9 +358,10 @@ export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
                   })
                 }
               >
+                <option value="auto">🤖 Автоматично според кадрите и атмосферата (Екстериор ↔ Интериор)</option>
                 <option value="outdoor_breeze">Лек външен вятър / открит въздух</option>
                 <option value="gentle_rain">Тих природен дъжд</option>
-                <option value="cabin_air">Естествен тих въздух</option>
+                <option value="cabin_air">Естествен тих въздух (Салон / Шоурум)</option>
                 <option value="none">Без фонов шум</option>
               </select>
             </div>

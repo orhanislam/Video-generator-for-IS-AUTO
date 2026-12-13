@@ -1,3 +1,4 @@
+import type { TimelineShotForAudio } from "./halal-natural-audio";
 import { calculateCarLeasingQuote } from "./leasing-calculator";
 import {
   formatShortZoneBadge,
@@ -5,7 +6,13 @@ import {
   PHOTO_SHOT_LABELS_BG,
 } from "./photo-shot-tags";
 import { buildBulgarianScriptWithMeta, categorizeExtras } from "./script-sync";
-import type { CarListing, PhotoShotTag, PhotoZone } from "./types";
+import type {
+  CarListing,
+  HalalAmbienceMode,
+  HalalAudioLevel,
+  PhotoShotTag,
+  PhotoZone,
+} from "./types";
 
 export const IS_AUTO_DEALER = {
   name: "IS AUTO Варна",
@@ -421,6 +428,22 @@ export const DEFAULT_CAR_SOUND_CONFIG: CarSoundConfig = {
   customStartSec: 0,
   showEngineBadge: true,
   duckCompetingAudio: true,
+};
+
+export interface ClipBackgroundAudioConfig {
+  sfxEnabled: boolean;
+  ambienceMode: HalalAmbienceMode; // "auto" picks outdoor_breeze / gentle_rain / cabin_air from frames & grade
+  dynamicZoneCrossfade: boolean; // smooth Exterior open-air <-> Interior insulated cabin transition
+  level: HalalAudioLevel; // "subtle" | "medium"
+  cleanBrollUnderAmbience: boolean; // gently attenuates raw phone-mic street hiss when clean ambience is active
+}
+
+export const DEFAULT_CLIP_BACKGROUND_AUDIO_CONFIG: ClipBackgroundAudioConfig = {
+  sfxEnabled: true,
+  ambienceMode: "auto",
+  dynamicZoneCrossfade: true,
+  level: "subtle",
+  cleanBrollUnderAmbience: true,
 };
 
 export type SpeedRampStyle = "none" | "hero_reveal" | "cinema_velocity" | "gentle_settle";
@@ -2725,6 +2748,195 @@ export function resolveClipActiveVisionAtTime(
     exactBadgeBg:
       nearest.exactBadgeBg || formatShortZoneBadge(nearest.zone, nearest.shotTag),
   };
+}
+
+/**
+ * Maps a source clip timestamp `targetSrcSec` inside `[seg.startSec, seg.endSec]` to its exact
+ * output timeline timestamp `[seg.outStart, seg.outEnd]`, inverting `evaluateCinemaSpeedRamp`
+ * to < 0.3ms precision via monotonic binary search.
+ */
+export function mapClipSourceTimeToOutputTime(
+  seg: Pick<
+    DirectorCutSegment,
+    "startSec" | "endSec" | "outStart" | "outEnd" | "speed" | "speedRamp" | "hasHumanSpeech" | "audioRole"
+  >,
+  targetSrcSec: number,
+): number {
+  const outDur = Math.max(0.05, seg.outEnd - seg.outStart);
+  if (targetSrcSec <= seg.startSec) return seg.outStart;
+  if (targetSrcSec >= seg.endSec) return seg.outEnd;
+
+  let lo = 0;
+  let hi = outDur;
+  for (let iter = 0; iter < 14; iter++) {
+    const mid = (lo + hi) * 0.5;
+    const evalMid = evaluateCinemaSpeedRamp(seg, mid);
+    if (evalMid.srcT < targetSrcSec) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  return Number((seg.outStart + (lo + hi) * 0.5).toFixed(3));
+}
+
+/**
+ * Expands `UnifiedRenderTimeline.segments` into frame-accurate `TimelineShotForAudio[]` shots:
+ * - Splits continuous walkaround clips (`isMixedWalkaround` / multi-keyframe `keyframeVisions`)
+ *   at exact intra-clip zone/detail boundaries mapped through Cinema Speed Ramps!
+ * - Attaches `transitionIn`, `speedRamp`, `isContinuationCut`, and optical `motionScore` so the
+ *   Salafi Halal audio engine picks the exact right SFX & exterior/interior background noise at every frame.
+ */
+export function buildExpandedAudioShotsFromClipTimeline(
+  timeline: Pick<UnifiedRenderTimeline, "segments" | "bodyDurationSec">,
+  clipsMeta?: ReadonlyArray<
+    Pick<
+      ClipOpticalSummary,
+      | "clipIndex"
+      | "zone"
+      | "shotTag"
+      | "isMixedWalkaround"
+      | "walkaroundTransitionSec"
+      | "keyframeVisions"
+      | "manualZoneOverride"
+      | "qualityTimeline"
+    >
+  >,
+): TimelineShotForAudio[] {
+  const clipMap = new Map((clipsMeta || []).map((c) => [c.clipIndex, c]));
+  const expanded: TimelineShotForAudio[] = [];
+
+  for (const seg of timeline.segments) {
+    const clip = clipMap.get(seg.clipIndex);
+
+    // Average camera motion score inside [seg.startSec, seg.endSec]
+    let avgMotion: number | undefined;
+    if (clip?.qualityTimeline && clip.qualityTimeline.length > 0) {
+      const inRange = clip.qualityTimeline.filter(
+        (q) => q.tSec >= seg.startSec - 0.35 && q.tSec <= seg.endSec + 0.35,
+      );
+      const pool = inRange.length > 0 ? inRange : clip.qualityTimeline;
+      avgMotion =
+        Math.round(
+          (pool.reduce((acc, q) => acc + q.motionScore, 0) / Math.max(1, pool.length)) * 1000,
+        ) / 1000;
+    }
+
+    // Check for intra-clip walkaround or multi-part keyframe transitions inside [seg.startSec, seg.endSec]
+    const subSplitsSrc: Array<{ tSrc: number; zone: PhotoZone; shotTag?: PhotoShotTag }> = [];
+    if (clip && !clip.manualZoneOverride && clip.keyframeVisions && clip.keyframeVisions.length >= 2) {
+      const orderedKf = [...clip.keyframeVisions].sort((a, b) => a.tSec - b.tSec);
+      const startVis = resolveClipActiveVisionAtTime(clip, seg.startSec + 0.05);
+      let curZone: PhotoZone = startVis.zone;
+      let curTag: PhotoShotTag | undefined = startVis.shotTag;
+
+      for (let k = 1; k < orderedKf.length; k++) {
+        const prevKf = orderedKf[k - 1];
+        const nextKf = orderedKf[k];
+        if (nextKf.confidence < 0.54) continue;
+        const rawMidSrc =
+          prevKf.zone !== nextKf.zone &&
+          clip.walkaroundTransitionSec != null &&
+          clip.walkaroundTransitionSec > prevKf.tSec &&
+          clip.walkaroundTransitionSec < nextKf.tSec
+            ? clip.walkaroundTransitionSec
+            : (prevKf.tSec + nextKf.tSec) * 0.5;
+
+        if (rawMidSrc <= seg.startSec + 0.42 || rawMidSrc >= seg.endSec - 0.42) {
+          if (rawMidSrc <= seg.startSec + 0.42 && nextKf.tSec <= seg.endSec) {
+            curZone = nextKf.zone;
+            curTag = nextKf.shotTag;
+          }
+          continue;
+        }
+
+        const zoneChanged = nextKf.zone !== curZone;
+        const distinctPartChanged = nextKf.shotTag !== curTag && nextKf.confidence >= 0.64;
+        if (zoneChanged || distinctPartChanged) {
+          subSplitsSrc.push({
+            tSrc: rawMidSrc,
+            zone: nextKf.zone,
+            shotTag: nextKf.shotTag,
+          });
+          curZone = nextKf.zone;
+          curTag = nextKf.shotTag;
+        }
+      }
+    } else if (
+      clip &&
+      !clip.manualZoneOverride &&
+      clip.isMixedWalkaround &&
+      clip.walkaroundTransitionSec != null &&
+      clip.walkaroundTransitionSec > seg.startSec + 0.42 &&
+      clip.walkaroundTransitionSec < seg.endSec - 0.42
+    ) {
+      const startZone: PhotoZone = seg.zone || clip.zone || "exterior";
+      const afterZone: PhotoZone = startZone === "exterior" ? "interior" : "exterior";
+      subSplitsSrc.push({
+        tSrc: clip.walkaroundTransitionSec,
+        zone: afterZone,
+        shotTag: afterZone === "interior" ? "int_cockpit" : "ext_front_34",
+      });
+    }
+
+    const initialVis = clip
+      ? resolveClipActiveVisionAtTime(clip, seg.startSec + 0.05)
+      : {
+          zone: (seg.zone || "exterior") as PhotoZone,
+          shotTag: seg.shotTag,
+        };
+
+    if (subSplitsSrc.length === 0) {
+      expanded.push({
+        zone: initialVis.zone,
+        startSec: seg.outStart,
+        endSec: seg.outEnd,
+        shotTag: initialVis.shotTag || seg.shotTag,
+        transitionIn: seg.transitionIn,
+        speedRamp: seg.speedRamp,
+        isContinuationCut: seg.isContinuationCut,
+        motionScore: avgMotion,
+      });
+    } else {
+      let curOutStart = seg.outStart;
+      let curZone = initialVis.zone;
+      let curTag: PhotoShotTag | undefined = initialVis.shotTag || seg.shotTag;
+      let isFirstSub = true;
+
+      for (const sp of subSplitsSrc) {
+        const splitOut = mapClipSourceTimeToOutputTime(seg, sp.tSrc);
+        if (splitOut - curOutStart >= 0.45 && seg.outEnd - splitOut >= 0.45) {
+          expanded.push({
+            zone: curZone,
+            startSec: curOutStart,
+            endSec: splitOut,
+            shotTag: curTag,
+            transitionIn: isFirstSub ? seg.transitionIn : "none",
+            speedRamp: isFirstSub ? seg.speedRamp : "none",
+            isContinuationCut: isFirstSub ? seg.isContinuationCut : false,
+            motionScore: avgMotion,
+          });
+          curOutStart = splitOut;
+          curZone = sp.zone;
+          curTag = sp.shotTag;
+          isFirstSub = false;
+        }
+      }
+
+      expanded.push({
+        zone: curZone,
+        startSec: curOutStart,
+        endSec: seg.outEnd,
+        shotTag: curTag,
+        transitionIn: isFirstSub ? seg.transitionIn : "none",
+        speedRamp: isFirstSub ? seg.speedRamp : "none",
+        isContinuationCut: isFirstSub ? seg.isContinuationCut : false,
+        motionScore: avgMotion,
+      });
+    }
+  }
+
+  return expanded;
 }
 
 const SHOT_TAG_ORDER_PRIORITY: Partial<Record<PhotoShotTag, number>> = {

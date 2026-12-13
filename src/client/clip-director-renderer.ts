@@ -21,6 +21,7 @@ import {
   resolveEffectiveColorGrade,
   type AiVoiceChoice,
   type CarSoundConfig,
+  type ClipBackgroundAudioConfig,
   type ColorGradeConfig,
   type DirectorCutSegment,
   type UnifiedRenderTimeline,
@@ -117,6 +118,7 @@ export interface ClipDirectorRenderInput {
   subtitlesEnabled: boolean;
   outroEnabled: boolean;
   speedRampsEnabled?: boolean;
+  backgroundAudioConfig?: Partial<ClipBackgroundAudioConfig>;
   halalSfxEnabled?: boolean;
   dealerPhone?: string;
   dealerAddress?: string;
@@ -3182,6 +3184,16 @@ export async function renderUnifiedClipVideo(
       carSoundConfig: input.carSoundConfig,
       ttsAudioBuffer: ttsResult.audioBuffer,
       narratorPlacements: narratorPlan.placements,
+      clipsMeta: input.clips,
+      colorGrade: input.colorGrade,
+      contextText: [
+        input.customTitle,
+        input.selectedCar?.title,
+        input.selectedCar?.description,
+      ]
+        .filter(Boolean)
+        .join(" "),
+      backgroundAudioConfig: input.backgroundAudioConfig,
       halalSfxEnabled: input.halalSfxEnabled,
       onProgress: (m) => reportProgress(22, m),
     });

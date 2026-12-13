@@ -148,7 +148,7 @@ export type VideoAspectRatio = "9:16" | "16:9";
 
 export type VideoFramingMode = "cinema_stage" | "full_bleed_pan";
 
-export type HalalAmbienceMode = "outdoor_breeze" | "gentle_rain" | "cabin_air" | "none";
+export type HalalAmbienceMode = "auto" | "outdoor_breeze" | "gentle_rain" | "cabin_air" | "none";
 
 export type HalalAudioLevel = "subtle" | "medium";
 

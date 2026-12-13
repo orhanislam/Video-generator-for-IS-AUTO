@@ -1112,8 +1112,11 @@ export async function renderCarCommercialVideo(
           startSec: s.startSec,
           endSec: s.endSec,
           shotTag: s.slide.photo.shotTag,
+          environment: s.slide.photo.environment,
         })),
         config: halalCfg,
+        photos: car.photos,
+        contextText: `${car.title || ""} ${car.description || ""}`,
       });
       await writeWavAndMp3Master({
         pcm: mixedMaster,

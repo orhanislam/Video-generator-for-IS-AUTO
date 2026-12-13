@@ -15,16 +15,22 @@ import { promisify } from "util";
 import { createCanvas, GlobalFonts, type SKRSContext2D } from "@napi-rs/canvas";
 import {
   buildAllClipsTimeline,
+  buildExpandedAudioShotsFromClipTimeline,
+  DEFAULT_CLIP_BACKGROUND_AUDIO_CONFIG,
   IS_AUTO_DEALER,
   resolveClipActiveVisionAtTime,
   resolveEffectiveColorGrade,
   type CarSoundConfig,
+  type ClipBackgroundAudioConfig,
   type ClipOpticalSummary,
   type ColorGradeConfig,
   type UnifiedRenderTimeline,
   type VoiceMixConfig,
 } from "../shared/clip-director-engine.js";
-import { mixHalalNaturalAudioIntoNarration } from "../shared/halal-natural-audio.js";
+import {
+  analyzeVideoAtmosphereForAudio,
+  synthesizeHalalStudioAtmosphereStereo,
+} from "../shared/halal-natural-audio.js";
 import { calculateCarLeasingQuote } from "../shared/leasing-calculator.js";
 import type {
   CarListing,
@@ -101,6 +107,7 @@ export interface ServerClipRenderManifest {
   subtitlesEnabled: boolean;
   outroEnabled: boolean;
   speedRampsEnabled?: boolean;
+  backgroundAudioConfig?: Partial<ClipBackgroundAudioConfig>;
   halalSfxEnabled?: boolean;
   dealerPhone?: string;
   dealerAddress?: string;
@@ -1385,13 +1392,59 @@ async function executeServerClipRenderPipeline(
     );
     const mixLeft = new Float32Array(totalAudioSamples);
     const mixRight = new Float32Array(totalAudioSamples);
+    const voiceRefPcm = new Float32Array(totalAudioSamples);
     const hasActiveNarrator = Boolean(ttsPcm48k && narratorPlan.placements.length > 0);
+
+    const bgCfg: ClipBackgroundAudioConfig = {
+      ...DEFAULT_CLIP_BACKGROUND_AUDIO_CONFIG,
+      ...(manifest.halalSfxEnabled !== undefined
+        ? { sfxEnabled: manifest.halalSfxEnabled }
+        : {}),
+      ...(manifest.backgroundAudioConfig || {}),
+    };
+
+    const expandedAudioShots = buildExpandedAudioShotsFromClipTimeline(
+      timeline,
+      manifest.clipsMeta,
+    );
+    const activeEngineWindow =
+      timeline.carSoundSchedule && manifest.carSoundConfig.enabled
+        ? [
+            {
+              startSec: timeline.carSoundSchedule.outStart,
+              endSec: timeline.carSoundSchedule.outEnd,
+            },
+          ]
+        : [];
+
+    const atmosphere = analyzeVideoAtmosphereForAudio({
+      requestedMode: bgCfg.ambienceMode,
+      dynamicZoneCrossfade: bgCfg.dynamicZoneCrossfade,
+      clips: manifest.clipsMeta,
+      shots: expandedAudioShots,
+      colorGradePreset: manifest.colorGrade?.preset,
+      temperatureOffset: manifest.colorGrade?.temperatureOffset,
+      contextText: [
+        manifest.customTitle,
+        matchedCar?.title,
+        matchedCar?.description,
+      ]
+        .filter(Boolean)
+        .join(" "),
+      hasEngineIntro: Boolean(
+        activeEngineWindow.length > 0 && activeEngineWindow[0].startSec < 0.38,
+      ),
+      hasHumanSpeech: timeline.speechWindows.length > 0,
+    });
+    const hasCleanAmbienceBed =
+      atmosphere.resolvedExteriorMode !== "none" && bgCfg.cleanBrollUnderAmbience !== false;
 
     const addMonoIntoStereoAt = (
       mono: Float32Array,
       outStartSec: number,
       maxDurSec: number,
       gain: number,
+      recordAsVoice = false,
     ) => {
       const dstStart = Math.max(0, Math.round(outStartSec * MASTER_SAMPLE_RATE));
       const maxLen = Math.min(
@@ -1409,6 +1462,9 @@ async function executeServerClipRenderPipeline(
         const s = mono[i] * env;
         mixLeft[dstStart + i] += s;
         mixRight[dstStart + i] += s;
+        if (recordAsVoice) {
+          voiceRefPcm[dstStart + i] += s;
+        }
       }
     };
 
@@ -1437,19 +1493,27 @@ async function executeServerClipRenderPipeline(
         });
         if (cleanVoice) {
           const g = manifest.voiceConfig.mode === "ai_narrator_lead" ? 0.55 : 0.95;
-          addMonoIntoStereoAt(cleanVoice, seg.outStart, outDur, g);
+          addMonoIntoStereoAt(cleanVoice, seg.outStart, outDur, g, true);
         }
       } else if (seg.audioRole === "broll") {
         const broll = await decodeSliceToMono48kWithFfmpeg({
           inputPath: clipPath,
           startSec: seg.startSec,
           durationSec: srcDur,
-          afChain: "highpass=f=190,lowpass=f=6400",
+          afChain: hasCleanAmbienceBed
+            ? "highpass=f=225,lowpass=f=5400"
+            : "highpass=f=190,lowpass=f=6400",
           tmpDir: stagingDir,
           tag: `broll_${seg.idx}`,
         });
         if (broll) {
-          const baseGain = hasActiveNarrator ? 0.032 : 0.28;
+          const baseGain = hasActiveNarrator
+            ? hasCleanAmbienceBed
+              ? 0.018
+              : 0.032
+            : hasCleanAmbienceBed
+              ? 0.12
+              : 0.28;
           addMonoIntoStereoAt(broll, seg.outStart, outDur, baseGain);
         }
       }
@@ -1543,32 +1607,36 @@ async function executeServerClipRenderPipeline(
         const s1 = Math.min(ttsPcm48k.length, Math.round(pl.srcEndSec * MASTER_SAMPLE_RATE));
         if (s1 > s0 + 64) {
           const slice = ttsPcm48k.subarray(s0, s1);
-          addMonoIntoStereoAt(slice, pl.outStartSec, (s1 - s0) / MASTER_SAMPLE_RATE, 0.96);
+          addMonoIntoStereoAt(slice, pl.outStartSec, (s1 - s0) / MASTER_SAMPLE_RATE, 0.96, true);
         }
       }
     }
 
-    // Halal Natural Transition Foley
-    if (manifest.halalSfxEnabled !== false && timeline.segments.length >= 2) {
-      const foley = mixHalalNaturalAudioIntoNarration({
-        voicePcm: new Float32Array(totalAudioSamples),
+    // Frame- & Atmosphere-Aware Stereo Background Noise + Photo-Studio Natural SFX
+    if (
+      timeline.segments.length >= 1 &&
+      (bgCfg.sfxEnabled || atmosphere.resolvedExteriorMode !== "none")
+    ) {
+      const atmosStereo = synthesizeHalalStudioAtmosphereStereo({
+        totalSamples: totalAudioSamples,
         sampleRate: MASTER_SAMPLE_RATE,
-        shots: timeline.segments.map((s) => ({
-          zone: s.zone || "exterior",
-          startSec: s.outStart,
-          endSec: s.outEnd,
-          shotTag: s.shotTag,
+        shots: expandedAudioShots,
+        atmosphere,
+        sfxEnabled: bgCfg.sfxEnabled,
+        level: bgCfg.level,
+        voiceReferencePcm: voiceRefPcm,
+        engineWindows: activeEngineWindow,
+        speechWindows: timeline.speechWindows.map((sw) => ({
+          startSec: sw.outStart,
+          endSec: sw.outEnd,
         })),
-        config: {
-          sfxEnabled: true,
-          sfxLevel: "subtle",
-          ambienceMode: "none",
-          ambienceLevel: "subtle",
-        },
+        outroStartSec: timeline.outroDurationSec > 0 ? timeline.bodyDurationSec : null,
       });
-      for (let i = 0; i < totalAudioSamples; i++) {
-        mixLeft[i] += foley[i] * 0.8;
-        mixRight[i] += foley[i] * 0.8;
+      if (atmosStereo.hasOutput) {
+        for (let i = 0; i < totalAudioSamples; i++) {
+          mixLeft[i] += atmosStereo.left[i] * 0.9;
+          mixRight[i] += atmosStereo.right[i] * 0.9;
+        }
       }
     }
 

@@ -13,6 +13,7 @@
 
 import type {
   CarSoundConfig,
+  ClipBackgroundAudioConfig,
   ClipOpticalSummary,
   ColorGradeConfig,
   VoiceMixConfig,
@@ -214,6 +215,7 @@ export async function submitAndPollCloudClipRender(params: {
   hashtags: string[];
   carSoundFile: File | null;
   carSoundConfig: CarSoundConfig;
+  backgroundAudioConfig?: Partial<ClipBackgroundAudioConfig>;
   brandingEnabled: boolean;
   zoneIndicatorEnabled: boolean;
   subtitlesEnabled: boolean;
@@ -264,7 +266,9 @@ export async function submitAndPollCloudClipRender(params: {
       subtitlesEnabled: params.subtitlesEnabled,
       outroEnabled: params.outroEnabled,
       speedRampsEnabled: params.speedRampsEnabled,
-      halalSfxEnabled: params.settings.branding.halalSfxEnabled,
+      backgroundAudioConfig: params.backgroundAudioConfig,
+      halalSfxEnabled:
+        params.backgroundAudioConfig?.sfxEnabled ?? params.settings.branding.halalSfxEnabled,
       dealerPhone: params.settings.branding.phone,
       dealerAddress: params.settings.branding.cityAndAddress,
       geminiApiKey: params.settings.geminiApiKey,

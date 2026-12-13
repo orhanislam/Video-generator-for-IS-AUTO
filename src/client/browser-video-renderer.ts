@@ -1811,8 +1811,11 @@ export async function renderCarVideoInBrowser(params: {
           startSec: s.startSec,
           endSec: s.endSec,
           shotTag: s.slide.photo.shotTag,
+          environment: s.slide.photo.environment,
         })),
         config: halalCfg,
+        photos: car.photos,
+        contextText: `${car.title || ""} ${car.description || ""}`,
       });
       voiceChannel.set(mixedPcm);
     }

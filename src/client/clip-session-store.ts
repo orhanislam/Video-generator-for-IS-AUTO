@@ -10,6 +10,7 @@
 
 import type {
   CarSoundConfig,
+  ClipBackgroundAudioConfig,
   ClipOpticalSummary,
   ColorGradeConfig,
   VoiceMixConfig,
@@ -38,6 +39,7 @@ export interface PersistedClipStudioSession {
   carSoundConfig: CarSoundConfig;
   colorGrade: ColorGradeConfig;
   voiceConfig: VoiceMixConfig;
+  backgroundAudioConfig?: ClipBackgroundAudioConfig;
 }
 
 function openSessionDb(timeoutMs = 3500): Promise<IDBDatabase | null> {
@@ -129,6 +131,7 @@ export async function saveClipStudioSessionToIdb(params: {
   carSoundConfig: CarSoundConfig;
   colorGrade: ColorGradeConfig;
   voiceConfig: VoiceMixConfig;
+  backgroundAudioConfig?: ClipBackgroundAudioConfig;
 }): Promise<void> {
   const db = await openSessionDb();
   if (!db) return;
@@ -190,6 +193,7 @@ export async function saveClipStudioSessionToIdb(params: {
       carSoundConfig: params.carSoundConfig,
       colorGrade: params.colorGrade,
       voiceConfig: params.voiceConfig,
+      backgroundAudioConfig: params.backgroundAudioConfig,
     };
 
     await new Promise<void>((res) => {
@@ -228,6 +232,7 @@ export async function restoreClipStudioSessionFromIdb(): Promise<{
   carSoundConfig: CarSoundConfig;
   colorGrade: ColorGradeConfig;
   voiceConfig: VoiceMixConfig;
+  backgroundAudioConfig?: ClipBackgroundAudioConfig;
 } | null> {
   const db = await openSessionDb();
   if (!db) return null;
@@ -307,6 +312,7 @@ export async function restoreClipStudioSessionFromIdb(): Promise<{
       carSoundConfig: raw.carSoundConfig,
       colorGrade: raw.colorGrade,
       voiceConfig: raw.voiceConfig,
+      backgroundAudioConfig: raw.backgroundAudioConfig,
     };
   } catch {
     return null;
