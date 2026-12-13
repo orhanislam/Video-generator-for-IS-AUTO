@@ -89,6 +89,7 @@ import {
   ensureClipAudioBuffer,
   isMobileConstrainedBrowser,
   reanalyzeClipOptimalTrim,
+  reanalyzeRestoredClipMetadata,
   refineClipWithNeuralClipVision,
   releaseVideoElementDecoder,
   type LoadedDirectorClip,
@@ -597,12 +598,17 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
             restoredSoundBuffer = decoded.buffer;
             setCarSoundRawBuffer(decoded.buffer);
 
-            // Auto-upgrade cached engine sound analysis with 4-band Startup + Peak-Anchored Best Gas Rev splicer!
+            // Auto-upgrade cached engine sound analysis with 4-band Startup (incl. 0.00s Cold-Start) + Peak-Anchored Best Gas Rev splicer!
             const hadTruncatedSplice =
               effectiveSoundCfg.spliceRevWindow != null &&
               effectiveSoundCfg.detectedPeakGasSec != null &&
               effectiveSoundCfg.spliceRevWindow.endSec < effectiveSoundCfg.detectedPeakGasSec;
-            if (!pendingCp || hadTruncatedSplice || !effectiveSoundCfg.analysisSummaryBg?.includes("Най-добра газ")) {
+            if (
+              !pendingCp ||
+              saved.needsVisionAndAudioUpgrade ||
+              hadTruncatedSplice ||
+              !effectiveSoundCfg.analysisSummaryBg?.includes("Най-добра газ")
+            ) {
               const freshAnalysis = analyzeEngineStartupAndRevs(
                 decoded.monoSamples,
                 decoded.sampleRate,
@@ -644,6 +650,94 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
           if (!cancelled && clipBuf) {
             restoredSoundBuffer = clipBuf;
             setCarSoundRawBuffer(clipBuf);
+            if (
+              !pendingCp &&
+              (saved.needsVisionAndAudioUpgrade || !effectiveSoundCfg.spliceStartupWindow)
+            ) {
+              const ch0 = clipBuf.getChannelData(0);
+              let mono: Float32Array = ch0;
+              if (clipBuf.numberOfChannels > 1) {
+                const ch1 = clipBuf.getChannelData(1);
+                mono = new Float32Array(clipBuf.length);
+                for (let k = 0; k < clipBuf.length; k++) {
+                  mono[k] = (ch0[k] + ch1[k]) * 0.5;
+                }
+              }
+              const freshAnalysis = analyzeEngineStartupAndRevs(mono, clipBuf.sampleRate, 5.6);
+              effectiveSoundCfg = {
+                ...effectiveSoundCfg,
+                durationSec: Math.round(clipBuf.duration * 100) / 100,
+                trimStartSec: freshAnalysis.recommendedTrimStartSec,
+                trimEndSec: freshAnalysis.recommendedTrimEndSec,
+                detectedStartupSec: freshAnalysis.startupSec,
+                detectedIgnitionPeakSec: freshAnalysis.ignitionPeakSec,
+                detectedFirstGasSec:
+                  freshAnalysis.selectedGasStartSec ?? freshAnalysis.firstGasSec,
+                detectedPeakGasSec: freshAnalysis.peakGasSec,
+                detectedRevs: freshAnalysis.revMoments,
+                analysisSummaryBg: freshAnalysis.summaryBg,
+                spliceStartupWindow: freshAnalysis.spliceStartupWindow,
+                spliceRevWindow: freshAnalysis.spliceRevWindow,
+              };
+              setCarSoundConfig(effectiveSoundCfg);
+            }
+          }
+        }
+
+        // Sequentially upgrade legacy (< v5) restored clips so already-saved clips get sharp heroCanvas,
+        // accurate 360°/HUD optical zone tags, and 0.00s cold-start engine event recognition without re-uploading!
+        if (!cancelled && !pendingCp && saved.needsVisionAndAudioUpgrade && hydratedClips.length > 0) {
+          const sourceSoundClipId =
+            effectiveSoundCfg?.enabled &&
+            effectiveSoundCfg.sourceMode === "from_clip" &&
+            effectiveSoundCfg.sourceClipIndex !== null
+              ? hydratedClips[effectiveSoundCfg.sourceClipIndex]?.clipId || null
+              : null;
+
+          const refreshedList: LoadedDirectorClip[] = [];
+          for (let idx = 0; idx < hydratedClips.length; idx++) {
+            if (cancelled) break;
+            const c = hydratedClips[idx];
+            setAnalyzingMsg(
+              `Обновявам анализа на запазен клип ${idx + 1}/${hydratedClips.length} (${c.filename})...`,
+            );
+            const patch = await reanalyzeRestoredClipMetadata(c);
+            refreshedList.push({ ...c, ...patch });
+          }
+          setAnalyzingMsg("");
+
+          if (!cancelled && refreshedList.length === hydratedClips.length) {
+            hydratedClips = enforceStartupBeforeRevClipOrder(refreshedList).map((c, idx) => ({
+              ...c,
+              clipIndex: idx,
+            }));
+            if (sourceSoundClipId) {
+              const newSrcIdx = hydratedClips.findIndex((c) => c.clipId === sourceSoundClipId);
+              if (newSrcIdx >= 0 && newSrcIdx !== effectiveSoundCfg.sourceClipIndex) {
+                effectiveSoundCfg = { ...effectiveSoundCfg, sourceClipIndex: newSrcIdx };
+                setCarSoundConfig(effectiveSoundCfg);
+              }
+            }
+            sessionHydratedRef.current = true;
+            setClips(hydratedClips);
+
+            const restoredCar =
+              (targetRestoreCarId ? inventory.find((c) => c.id === targetRestoreCarId) : null) ||
+              selectedCar;
+            const staticBundle = restoredCar
+              ? await loadStaticCarBundle(restoredCar.id).catch(() => null)
+              : null;
+            const prebundledKeys = staticBundle?.tts ? Object.keys(staticBundle.tts) : undefined;
+            const refreshedScript = buildListingAutoScript(
+              restoredCar,
+              saved.customTitle,
+              saved.customPriceEur,
+              hydratedClips,
+              prebundledKeys,
+            );
+            setVoiceoverText(refreshedScript.voiceoverText);
+            setSocialCaption(refreshedScript.socialCaptionBg);
+            setHashtags(refreshedScript.hashtags);
           }
         }
 
@@ -1007,15 +1101,36 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   const runBackgroundClipNeuralVision = async (targetClips: LoadedDirectorClip[]) => {
     setVisionBusy(true);
     try {
+      let latestList: LoadedDirectorClip[] | null = null;
       for (const clip of targetClips) {
+        if (renderAbortRef.current) break;
         const patch = await refineClipWithNeuralClipVision(clip);
+        if (renderAbortRef.current) break;
         if (patch) {
-          setClips((prev) =>
-            prev.map((c) =>
+          setClips((prev) => {
+            const next = prev.map((c) =>
               c.clipId === clip.clipId && !c.manualZoneOverride ? { ...c, ...patch } : c,
-            ),
-          );
+            );
+            latestList = next;
+            return next;
+          });
         }
+      }
+      if (latestList && !renderAbortRef.current) {
+        const staticBundle = selectedCar
+          ? await loadStaticCarBundle(selectedCar.id).catch(() => null)
+          : null;
+        const prebundledKeys = staticBundle?.tts ? Object.keys(staticBundle.tts) : undefined;
+        const refreshed = buildListingAutoScript(
+          selectedCar,
+          customTitle,
+          customPriceEur,
+          latestList,
+          prebundledKeys,
+        );
+        setVoiceoverText(refreshed.voiceoverText);
+        setSocialCaption(refreshed.socialCaptionBg);
+        setHashtags(refreshed.hashtags);
       }
     } finally {
       setVisionBusy(false);
@@ -1674,6 +1789,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
             ttsDurationSec: effEstTtsDur,
             outroEnabled: effOutro,
             speedRampsEnabled: effSpeedRamps,
+            voiceoverText: effVoiceover,
           })
         : null;
 

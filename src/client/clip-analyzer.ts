@@ -267,36 +267,53 @@ export function loadVideoElementFromFile(
   });
 }
 
-export function seekVideoPrecise(video: HTMLVideoElement, targetSec: number): Promise<void> {
+export async function seekVideoPrecise(video: HTMLVideoElement, targetSec: number): Promise<void> {
+  if (video.seeking) {
+    await new Promise<void>((res) => {
+      let settled = false;
+      const doneWait = () => {
+        if (settled) return;
+        settled = true;
+        video.removeEventListener("seeked", doneWait);
+        globalThis.clearTimeout(waitTid);
+        res();
+      };
+      const waitTid = globalThis.setTimeout(doneWait, 300);
+      video.addEventListener("seeked", doneWait, { once: true });
+    });
+  }
+
   return new Promise((resolve) => {
     const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 1;
     const clamped = Math.max(0, Math.min(targetSec, Math.max(0, dur - 0.04)));
-    if (Math.abs(video.currentTime - clamped) < 0.022 && video.readyState >= 2) {
+    if (!video.seeking && Math.abs(video.currentTime - clamped) < 0.022 && video.readyState >= 2) {
       resolve();
       return;
     }
     let done = false;
+    let settleCheckTid: ReturnType<typeof globalThis.setTimeout> | number = 0;
     const finish = () => {
       if (done) return;
       done = true;
       video.removeEventListener("seeked", finish);
-      window.clearTimeout(tid);
+      globalThis.clearTimeout(tid);
+      globalThis.clearTimeout(settleCheckTid);
       if (
         typeof requestAnimationFrame === "function" &&
         typeof document !== "undefined" &&
         document.visibilityState === "visible"
       ) {
         let settled = false;
-        const rafGuard = window.setTimeout(() => {
+        const rafGuard = globalThis.setTimeout(() => {
           if (!settled) {
             settled = true;
             resolve();
           }
-        }, 34);
+        }, 28);
         requestAnimationFrame(() => {
           if (!settled) {
             settled = true;
-            window.clearTimeout(rafGuard);
+            globalThis.clearTimeout(rafGuard);
             resolve();
           }
         });
@@ -304,13 +321,15 @@ export function seekVideoPrecise(video: HTMLVideoElement, targetSec: number): Pr
         resolve();
       }
     };
-    const tid = window.setTimeout(finish, 1400);
+    const tid = globalThis.setTimeout(finish, 380);
     video.addEventListener("seeked", finish, { once: true });
     try {
       video.currentTime = clamped;
-      if (!video.seeking && video.readyState >= 2) {
-        finish();
-      }
+      settleCheckTid = globalThis.setTimeout(() => {
+        if (!done && !video.seeking && video.readyState >= 2 && Math.abs(video.currentTime - clamped) < 0.05) {
+          finish();
+        }
+      }, 22);
     } catch {
       finish();
     }
@@ -361,8 +380,12 @@ function measureFramePixelsAndSpatialZones(img: ImageData): {
   let darkCabinCnt = 0;
   let centerScreenGlowCnt = 0;
   let centerCnt = 0;
-  let camera360GuideCnt = 0;
-  let hudProjCnt = 0;
+  let guideGreenCnt = 0;
+  let guideYellowCnt = 0;
+  let guideRedCnt = 0;
+  let guideCyanCnt = 0;
+  let hudEmissiveColorCnt = 0;
+  let hudCrispWhiteCnt = 0;
   let hudZoneCnt = 0;
   let sunroofCenterBrightCnt = 0;
   let sunroofCenterCnt = 0;
@@ -427,25 +450,28 @@ function measureFramePixelsAndSpatialZones(img: ImageData): {
         if (lum > 140 && (b > r + 12 || sat > 72)) {
           centerScreenGlowCnt++;
         }
-        // 360° camera / parktronic trajectory guide lines (vivid green, yellow/amber, red, or cyan bird's-eye overlay)
-        const isGreenGuide = g > 135 && g > r + 28 && g > b + 22;
-        const isYellowGuide = r > 165 && g > 135 && b < 92 && sat > 95;
-        const isRedGuide = r > 165 && r > g + 52 && r > b + 52;
-        const isCyanGuide = b > 145 && g > 135 && b > r + 32 && g > r + 22;
-        if (isGreenGuide || isYellowGuide || isRedGuide || isCyanGuide) {
-          camera360GuideCnt++;
+        // 360° camera / parktronic trajectory guide lines (tracked per color so solid exterior car paint / seats never false-trigger)
+        if (g > 138 && g > r + 30 && g > b + 24 && sat > 85) {
+          guideGreenCnt++;
+        } else if (r > 170 && g > 138 && b < 88 && sat > 105) {
+          guideYellowCnt++;
+        } else if (r > 170 && r > g + 58 && r > b + 58 && sat > 105) {
+          guideRedCnt++;
+        } else if (b > 150 && g > 138 && b > r + 36 && g > r + 24 && sat > 85) {
+          guideCyanCnt++;
         }
       }
 
       if (inHudY && xn >= 0.26 && xn <= 0.74) {
         hudZoneCnt++;
-        // Glowing HUD projection digits (cyan/green/white/amber floating above dark dashboard cowl)
-        const isEmissiveHud =
-          (lum > 175 && (g > r + 14 || b > r + 14)) ||
-          (lum > 205 && sat < 42) ||
-          (r > 195 && g > 125 && b < 85);
-        if (isEmissiveHud) {
-          hudProjCnt++;
+        // Glowing HUD projection digits (emissive green/cyan/amber phosphor floating above dark dashboard cowl)
+        const isColorHudPhosphor =
+          (lum > 150 && (g > r + 24 || (b > 150 && g > 135 && g > r + 18))) ||
+          (r > 205 && g > 125 && b < 78 && sat > 115);
+        if (isColorHudPhosphor) {
+          hudEmissiveColorCnt++;
+        } else if (lum > 228 && sat < 26) {
+          hudCrispWhiteCnt++;
         }
       }
 
@@ -538,6 +564,36 @@ function measureFramePixelsAndSpatialZones(img: ImageData): {
   const sunroofAperture =
     sidePillarMean < 68 ? sunroofCenterBrightCnt / Math.max(1, sunroofCenterCnt) : 0;
 
+  const topBandLuma = topLumaSum / Math.max(1, topCnt);
+  const midBandLuma = midLumaSum / Math.max(1, midCnt);
+  const botBandLuma = botLumaSum / Math.max(1, botCnt);
+  const darkCabinShadowRatio = darkCabinCnt / total;
+
+  // Require dark cabin surround AND >=2 thin guide line colors (0.08%..8.5% each) so solid paint/grass/seats never trigger 360° camera
+  const safeCenterCnt = Math.max(1, centerCnt);
+  const guideRatios = [
+    guideGreenCnt / safeCenterCnt,
+    guideYellowCnt / safeCenterCnt,
+    guideRedCnt / safeCenterCnt,
+    guideCyanCnt / safeCenterCnt,
+  ];
+  const thinGuideColors = guideRatios.filter((r) => r >= 0.0008 && r <= 0.085);
+  const hasSolidColorFill = guideRatios.some((r) => r > 0.12);
+  const camera360SplitGuideRatio =
+    darkCabinShadowRatio >= 0.28 && thinGuideColors.length >= 2 && !hasSolidColorFill
+      ? Math.min(1, thinGuideColors.reduce((a, b) => a + b, 0) * 1.65)
+      : 0;
+
+  const safeHudCnt = Math.max(1, hudZoneCnt);
+  const whiteHudRatio =
+    darkCabinShadowRatio >= 0.34 && botBandLuma < 56 && topBandLuma < 170
+      ? hudCrispWhiteCnt / safeHudCnt
+      : 0;
+  const hudProjectionRatio = Math.min(
+    1,
+    hudEmissiveColorCnt / safeHudCnt + (whiteHudRatio <= 0.08 ? whiteHudRatio : 0),
+  );
+
   return {
     luma: meanL,
     std: Math.sqrt(varSum / total),
@@ -552,15 +608,15 @@ function measureFramePixelsAndSpatialZones(img: ImageData): {
     gridLuma,
     spatial: {
       meanLuma: meanL,
-      topBandLuma: topLumaSum / Math.max(1, topCnt),
-      midBandLuma: midLumaSum / Math.max(1, midCnt),
-      botBandLuma: botLumaSum / Math.max(1, botCnt),
+      topBandLuma,
+      midBandLuma,
+      botBandLuma,
       topSkyBlueRatio: topSkyBlueCnt / Math.max(1, topCnt),
-      darkCabinShadowRatio: darkCabinCnt / total,
-      centerScreenGlowRatio: centerScreenGlowCnt / Math.max(1, centerCnt),
+      darkCabinShadowRatio,
+      centerScreenGlowRatio: centerScreenGlowCnt / safeCenterCnt,
       meanSaturation: meanSat,
-      camera360SplitGuideRatio: camera360GuideCnt / Math.max(1, centerCnt),
-      hudProjectionRatio: hudProjCnt / Math.max(1, hudZoneCnt),
+      camera360SplitGuideRatio,
+      hudProjectionRatio,
       sunroofSkyApertureRatio: sunroofAperture,
       gaugesClusterGlowRatio: gaugesGlowCnt / Math.max(1, gaugesZoneCnt),
     },
@@ -1086,6 +1142,209 @@ export async function reanalyzeClipOptimalTrim(
 }
 
 /**
+ * Upgrades an IndexedDB-restored clip sequentially (1 active video decoder at a time, releasing IOSurfaces immediately):
+ * - Rebuilds a crisp full-resolution `heroCanvas` from real video bytes (replacing compressed JPEG snapshot)
+ * - Refreshes `qualityTimeline` and Tier-1 optical `zone` / `shotTag` / `360°` / `HUD` recognition (unless `manualZoneOverride`)
+ * - Re-runs 4-band `0.00s` cold-start & rev audio splice detection so already-saved clips get all engine & vision upgrades!
+ */
+export async function reanalyzeRestoredClipMetadata(
+  clip: LoadedDirectorClip,
+): Promise<Partial<LoadedDirectorClip>> {
+  const isMobile = isMobileConstrainedBrowser();
+  const patch: Partial<LoadedDirectorClip> = {};
+
+  try {
+    const { video, url } = await loadVideoElementFromFile(clip.file);
+    const w = video.videoWidth || clip.width || 1080;
+    const h = video.videoHeight || clip.height || 1920;
+    const dur = Math.max(0.5, Number.isFinite(video.duration) ? video.duration : clip.duration);
+    const cleanDur = Math.round(dur * 100) / 100;
+    const sampleCount = dur < 1.8 ? 4 : isMobile ? 6 : 8;
+    const sw = 224;
+    const sh = Math.max(126, Math.round((sw * h) / Math.max(1, w)));
+    const workCanvas = document.createElement("canvas");
+    workCanvas.width = sw;
+    workCanvas.height = sh;
+    const wctx = workCanvas.getContext("2d", { willReadFrequently: true })!;
+
+    const heroMax = isMobile ? 1440 : 1920;
+    const hScale = Math.min(1, heroMax / Math.max(w, h));
+    const heroCanvas = document.createElement("canvas");
+    heroCanvas.width = Math.max(180, Math.round(w * hScale));
+    heroCanvas.height = Math.max(180, Math.round(h * hScale));
+    const hctx = heroCanvas.getContext("2d")!;
+    hctx.imageSmoothingEnabled = true;
+    hctx.imageSmoothingQuality = "high";
+
+    const rawSamples: Array<{
+      tSec: number;
+      sharpness: number;
+      luma: number;
+      std: number;
+      motionScore: number;
+      centerX: number;
+      centerY: number;
+    }> = [];
+    const heuristicKeyframes: ClipKeyframeVision[] = [];
+    const cxs: number[] = [];
+    const cys: number[] = [];
+    let bestHeroScore = -1e9;
+    let prevGrid: Float32Array | null = null;
+    const startT = Math.min(0.18, dur * 0.04);
+    const endT = Math.max(startT + 0.1, dur - Math.min(0.18, dur * 0.04));
+
+    try {
+      for (let i = 0; i < sampleCount; i++) {
+        const t = startT + ((endT - startT) * i) / Math.max(1, sampleCount - 1);
+        const tRounded = Math.round(t * 100) / 100;
+        await seekVideoPrecise(video, t);
+        wctx.drawImage(video, 0, 0, sw, sh);
+        const fm = measureFramePixelsAndSpatialZones(wctx.getImageData(0, 0, sw, sh));
+        const motionScore = computeBlockMotionScore(prevGrid, fm.gridLuma);
+        prevGrid = fm.gridLuma;
+        cxs.push(fm.centerX);
+        cys.push(fm.centerY);
+        rawSamples.push({
+          tSec: tRounded,
+          sharpness: fm.sharpness,
+          luma: fm.luma,
+          std: fm.std,
+          motionScore,
+          centerX: fm.centerX,
+          centerY: fm.centerY,
+        });
+
+        const optVis = classifyVideoFrameOpticalInterior(fm.spatial, clip.filename);
+        heuristicKeyframes.push({
+          tSec: tRounded,
+          zone: optVis.zone,
+          shotTag: optVis.shotTag,
+          exactBadgeBg: optVis.exactBadgeBg,
+          confidence: optVis.confidence,
+        });
+
+        const shakePenalty = motionScore > 0.24 ? (motionScore - 0.24) * 38 : 0;
+        const score = fm.sharpness - Math.abs(fm.luma - 128) * 0.42 - shakePenalty;
+        if (score > bestHeroScore) {
+          bestHeroScore = score;
+          hctx.drawImage(video, 0, 0, heroCanvas.width, heroCanvas.height);
+        }
+      }
+    } finally {
+      releaseVideoElementDecoder(video, url);
+    }
+
+    if (bestHeroScore > -1e8) {
+      patch.heroCanvas = heroCanvas;
+    }
+    const qualityTimeline = buildNormalizedQualityTimeline(rawSamples);
+    if (qualityTimeline.length > 0) {
+      patch.qualityTimeline = qualityTimeline;
+    }
+    patch.duration = cleanDur;
+
+    if (!clip.manualZoneOverride && heuristicKeyframes.length > 0) {
+      const visionSummary = summarizeClipKeyframesVision(heuristicKeyframes);
+      const detectedInteriorSet = new Set<string>();
+      if (visionSummary.zone === "interior") {
+        const primaryFeat = mapInteriorTagToFeatureBg(visionSummary.shotTag);
+        if (primaryFeat) detectedInteriorSet.add(primaryFeat);
+      }
+      for (const kf of heuristicKeyframes) {
+        if (kf.zone === "interior" && kf.confidence >= 0.54) {
+          const kfFeat = mapInteriorTagToFeatureBg(kf.shotTag);
+          if (kfFeat) detectedInteriorSet.add(kfFeat);
+        }
+      }
+      patch.zone = visionSummary.zone;
+      patch.zoneConfidence = visionSummary.zoneConfidence;
+      patch.shotTag = visionSummary.shotTag;
+      patch.shotLabelBg = visionSummary.shotLabelBg;
+      patch.exactBadgeBg = visionSummary.exactBadgeBg;
+      patch.visionSource = "heuristic";
+      patch.isMixedWalkaround = visionSummary.isMixedWalkaround;
+      patch.walkaroundTransitionSec = visionSummary.walkaroundTransitionSec;
+      patch.keyframeVisions = heuristicKeyframes;
+      patch.detectedInteriorFeaturesBg = Array.from(detectedInteriorSet);
+    }
+
+    const decodedAudio = clip.hasAudioTrack ? await decodeMediaAudioFromFile(clip.file) : null;
+    const vad = decodedAudio
+      ? detectSpeechIntervalsFromSamples(decodedAudio.monoSamples, decodedAudio.sampleRate)
+      : {
+          hasHumanSpeech: clip.hasHumanSpeech,
+          speechRatio: clip.speechRatio,
+          peakAudioDb: clip.peakAudioDb,
+          intervals: clip.speechIntervals || [],
+        };
+    const engineEvent =
+      decodedAudio && !vad.hasHumanSpeech
+        ? classifyClipEngineAudioEvent(decodedAudio.monoSamples, decodedAudio.sampleRate, clip.filename)
+        : {
+            engineEventRole: "none" as const,
+            startupSec: null,
+            revSec: null,
+            recommendedStartSec: 0,
+            recommendedEndSec: cleanDur,
+            spliceStartupWindow: null,
+            spliceRevWindow: null,
+          };
+    const hasEngineEvent = engineEvent.engineEventRole !== "none";
+    patch.engineEventRole = engineEvent.engineEventRole;
+    patch.engineStartupSec = engineEvent.startupSec;
+    patch.engineRevSec = engineEvent.revSec;
+    patch.engineSpliceStartupWindow = engineEvent.spliceStartupWindow ?? null;
+    patch.engineSpliceRevWindow = engineEvent.spliceRevWindow ?? null;
+    if (!vad.hasHumanSpeech && clip.audioRole !== "speech") {
+      patch.audioRole = hasEngineEvent ? "car_sound" : "broll";
+    }
+    if (hasEngineEvent && decodedAudio && decodedAudio.durationSec <= 25) {
+      patch.audioBuffer = decodedAudio.buffer;
+    }
+
+    const med = (a: number[]) => {
+      if (!a.length) return 0.5;
+      const s = [...a].sort((x, y) => x - y);
+      return s[Math.floor(s.length / 2)];
+    };
+    const rawCenterX = Math.round(med(cxs) * 1000) / 1000;
+    const rawCenterY = Math.round(med(cys) * 1000) / 1000;
+    const defaultPreviewSpan = Math.min(cleanDur, Math.max(2.1, Math.min(3.4, cleanDur * 0.56)));
+    const bestSub = selectBestClipSubwindow(
+      {
+        duration: cleanDur,
+        trimStartSec: 0,
+        trimEndSec: cleanDur,
+        subjectCenterX: rawCenterX,
+        subjectCenterY: rawCenterY,
+        qualityTimeline: patch.qualityTimeline || clip.qualityTimeline,
+        autoTrimApplied: true,
+      },
+      defaultPreviewSpan,
+      { ignoreAutoTrimBounds: true },
+    );
+    const optStart = hasEngineEvent ? engineEvent.recommendedStartSec : bestSub.startSec;
+    const optEnd = hasEngineEvent ? engineEvent.recommendedEndSec : bestSub.endSec;
+    patch.optimalStartSec = optStart;
+    patch.optimalEndSec = optEnd;
+    patch.subjectCenterX = bestSub.cropXRatio;
+    patch.subjectCenterY = bestSub.cropYRatio;
+
+    const untouched =
+      clip.trimStartSec <= 0.03 && Math.abs((clip.trimEndSec || cleanDur) - cleanDur) <= 0.06;
+    if (!vad.hasHumanSpeech && (clip.autoTrimApplied || untouched || hasEngineEvent)) {
+      patch.trimStartSec = cleanDur >= 2.4 ? optStart : 0;
+      patch.trimEndSec = cleanDur >= 2.4 ? optEnd : cleanDur;
+      patch.autoTrimApplied = cleanDur >= 2.4;
+    }
+  } catch {
+    // Keep hydrated metadata as-is if browser media decode fails transiently
+  }
+
+  return patch;
+}
+
+/**
  * Tier-2 Zero-Key Neural Vision Classifier (`Xenova/clip-vit-base-patch32` in WebAssembly):
  * Classifies up to 6 keyframes of every uploaded video clip into:
  * - Exterior vs Interior (`ЕКСТЕРИОР` vs `ИНТЕРИОР`)
@@ -1107,7 +1366,7 @@ export async function refineClipWithNeuralClipVision(
   const intFeatLabels = CLIP_INT_FEATURE_DEFS;
 
   const neuralKeyframes: ClipKeyframeVision[] = [];
-  const interiorFeaturesSet = new Set<string>(clip.detectedInteriorFeaturesBg || []);
+  const interiorFeaturesSet = new Set<string>();
 
   for (const kf of clip.keyframeAssets) {
     try {
@@ -1116,8 +1375,21 @@ export async function refineClipWithNeuralClipVision(
         binInt,
       ]);
       const extScore = binPreds.find((p) => p.label === binExt)?.score ?? 0.5;
-      const zone: PhotoZone = extScore >= 0.5 ? "exterior" : "interior";
-      const conf = Math.round(Math.max(extScore, 1 - extScore) * 100) / 100;
+      // Preserve high-confidence optical HUD / 360° screen interior detection when street/windshield pixels cause marginal CLIP exterior bias
+      const nearestOpt = (clip.keyframeVisions || []).find((v) => Math.abs(v.tSec - kf.tSec) < 0.35);
+      const hasStrongOpticalHudOr360 =
+        nearestOpt &&
+        nearestOpt.zone === "interior" &&
+        (nearestOpt.shotTag === "int_hud" || nearestOpt.shotTag === "int_camera_screen") &&
+        nearestOpt.confidence >= 0.7;
+
+      const zone: PhotoZone =
+        hasStrongOpticalHudOr360 && extScore < 0.76
+          ? "interior"
+          : extScore >= 0.5
+            ? "exterior"
+            : "interior";
+      const conf = Math.round(Math.max(extScore, 1 - extScore, hasStrongOpticalHudOr360 ? 0.74 : 0) * 100) / 100;
 
       const defs = zone === "exterior" ? extFeatLabels : intFeatLabels;
       const featPreds: Array<{ label: string; score: number }> = await classifier(
@@ -1127,7 +1399,9 @@ export async function refineClipWithNeuralClipVision(
       const topLabel = featPreds[0]?.label;
       const matchedDef = defs.find((d) => d.label === topLabel) || defs[0];
       const shotTag: PhotoShotTag =
-        matchedDef?.shotTag || (zone === "interior" ? "int_cockpit" : "ext_front_34");
+        hasStrongOpticalHudOr360 && zone === "interior"
+          ? nearestOpt!.shotTag
+          : matchedDef?.shotTag || (zone === "interior" ? "int_cockpit" : "ext_front_34");
       const exactBadgeBg = formatShortZoneBadge(zone, shotTag);
 
       if (zone === "interior") {
@@ -1160,7 +1434,10 @@ export async function refineClipWithNeuralClipVision(
     isMixedWalkaround: summary.isMixedWalkaround,
     walkaroundTransitionSec: summary.walkaroundTransitionSec,
     keyframeVisions: neuralKeyframes,
-    detectedInteriorFeaturesBg: Array.from(interiorFeaturesSet),
+    detectedInteriorFeaturesBg:
+      summary.zone === "interior" || summary.isMixedWalkaround
+        ? Array.from(interiorFeaturesSet)
+        : [],
   };
 }
 

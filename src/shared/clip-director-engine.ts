@@ -1099,7 +1099,9 @@ export function analyzeEngineStartupAndRevs(
       preLowMean = sLow / preLook;
     }
     const quietCeiling = Math.max(ambientFloor * 3.2, Math.min(idleLevel * 0.62, peak98 * 0.16));
-    if (f > 2 ? preMean > quietCeiling : totEnv[0] > Math.max(quietCeiling * 1.35, peak98 * 0.24)) {
+    const immediateHeadFrames = Math.max(3, Math.round(0.28 / frameDur));
+    const isImmediateClipHead = f <= immediateHeadFrames && activeStartF <= immediateHeadFrames;
+    if (!isImmediateClipHead && preMean > quietCeiling) {
       continue;
     }
 
@@ -1113,12 +1115,13 @@ export function analyzeEngineStartupAndRevs(
       }
     }
 
+    const silenceFloor = isImmediateClipHead ? Math.min(ambientFloor, 0.012) : ambientFloor;
     const minColdFlareLevel = Math.max(
-      ambientFloor * 4.5,
+      silenceFloor * 4.5,
       Math.min(idleLevel * 1.45, peak98 * 0.28),
       peak98 * 0.12,
     );
-    const effectivePreMean = f <= 1 ? Math.min(preMean, localPeak * 0.28) : preMean;
+    const effectivePreMean = isImmediateClipHead ? Math.min(preMean, localPeak * 0.26) : preMean;
     const strongFlare =
       localPeak >= minColdFlareLevel &&
       localPeak >= Math.max(1e-5, effectivePreMean) * 2.45;
@@ -1139,7 +1142,9 @@ export function analyzeEngineStartupAndRevs(
     let midIdleSum = 0;
     let barkAfterSum = 0;
     let totAfterSum = 0;
-    const postIdleFloor = Math.max(activeThresh * 0.85, Math.min(idleLevel * 0.55, peak98 * 0.06));
+    const postIdleFloor = isImmediateClipHead
+      ? Math.max(silenceFloor * 2.5, Math.min(idleLevel * 0.48, peak98 * 0.055))
+      : Math.max(activeThresh * 0.85, Math.min(idleLevel * 0.55, peak98 * 0.06));
     for (let k = sustainStart; k <= sustainEnd; k++) {
       if (totEnv[k] >= postIdleFloor || lowEnv[k] >= postIdleFloor * 0.72) activeCnt++;
       lowCombustionSum += lowEnv[k];
@@ -1154,9 +1159,12 @@ export function analyzeEngineStartupAndRevs(
     const avgTotAfter = totAfterSum / sustainCount;
 
     // Post-flare cylinder idle must remain meaningfully louder than pre-crank quietness
+    const effectivePreLow = isImmediateClipHead
+      ? Math.min(preLowMean, avgLowAfter * 0.62, localPeak * 0.14)
+      : preLowMean;
     if (
       sustainRatio < 0.72 ||
-      avgLowAfter < Math.max(ambientFloor * 1.5, Math.min(preLowMean, localPeak * 0.15) * 1.45)
+      avgLowAfter < Math.max(silenceFloor * 1.5, Math.min(effectivePreLow, localPeak * 0.15) * 1.45)
     ) {
       continue;
     }
@@ -1180,8 +1188,11 @@ export function analyzeEngineStartupAndRevs(
       }
     }
 
-    // Reject sustained high-RPM exhaust scream that lacks post-flare low-RPM cylinder idle settle
+    // Reject sustained high-RPM exhaust scream or flat steady-state idle that lacks post-flare cylinder idle settle
     const settlesToIdleRatio = avgTotAfter / Math.max(1e-5, localPeak);
+    if (isImmediateClipHead && totEnv[0] > quietCeiling * 1.35 && settlesToIdleRatio > 0.74) {
+      continue;
+    }
     const lowDominatesBarkInIdle = avgLowAfter / Math.max(1e-5, avgBarkAfter + 1e-4);
     if (
       (settlesToIdleRatio > 0.68 && lowDominatesBarkInIdle < 0.72) ||
@@ -3697,7 +3708,21 @@ export function buildAllClipsTimeline(params: {
       }
 
       let continuationCounter = 0;
-      const pickZoneFallbackClip = (targetZone: PhotoZone, prefTags: PhotoShotTag[]): {
+      const usageCountByClip = new Map<number, number>();
+      for (const cs of consolidated) {
+        for (const ent of cs.entries) {
+          usageCountByClip.set(
+            ent.clip.clipIndex,
+            (usageCountByClip.get(ent.clip.clipIndex) || 0) + 1,
+          );
+        }
+      }
+
+      const pickZoneFallbackClip = (
+        targetZone: PhotoZone,
+        prefTags: PhotoShotTag[],
+        avoidClipIdx: number | null,
+      ): {
         clip: ClipOpticalSummary;
         anchorSec: number | null;
         shotTag: PhotoShotTag | undefined;
@@ -3712,13 +3737,27 @@ export function buildAllClipsTimeline(params: {
         };
         let bestClip = brollClips[0];
         let bestEv = scoreClipAgainstSpokenSlot(bestClip, dummySlot);
+        let bestAdjusted =
+          bestEv.score -
+          (usageCountByClip.get(bestClip.clipIndex) || 0) * 65 -
+          (bestClip.clipIndex === avoidClipIdx ? 95 : 0);
         for (let i = 1; i < brollClips.length; i++) {
-          const ev = scoreClipAgainstSpokenSlot(brollClips[i], dummySlot);
-          if (ev.score > bestEv.score) {
+          const cand = brollClips[i];
+          const ev = scoreClipAgainstSpokenSlot(cand, dummySlot);
+          const adjusted =
+            ev.score -
+            (usageCountByClip.get(cand.clipIndex) || 0) * 65 -
+            (cand.clipIndex === avoidClipIdx ? 95 : 0);
+          if (adjusted > bestAdjusted) {
+            bestAdjusted = adjusted;
             bestEv = ev;
-            bestClip = brollClips[i];
+            bestClip = cand;
           }
         }
+        usageCountByClip.set(
+          bestClip.clipIndex,
+          (usageCountByClip.get(bestClip.clipIndex) || 0) + 1,
+        );
         return {
           clip: bestClip,
           anchorSec: bestEv.anchorSec,
@@ -3736,7 +3775,9 @@ export function buildAllClipsTimeline(params: {
         }
 
         if (cSlot.entries.length === 0) {
-          const fb = pickZoneFallbackClip(cSlot.zone, cSlot.preferredTags);
+          const prevAssignedClipIdx =
+            rawSegments.length > 0 ? rawSegments[rawSegments.length - 1].clipIndex : null;
+          const fb = pickZoneFallbackClip(cSlot.zone, cSlot.preferredTags, prevAssignedClipIdx);
           cSlot.entries.push({
             clip: fb.clip,
             anchorSec: fb.anchorSec,
@@ -3747,9 +3788,21 @@ export function buildAllClipsTimeline(params: {
           usedPrimaryClips.add(fb.clip.clipIndex);
         }
 
-        const perEntryDur = slotTargetDur / cSlot.entries.length;
+        const rawPerEntryDur = slotTargetDur / cSlot.entries.length;
         for (const entry of cSlot.entries) {
-          const desiredSrcSpan = clamp(perEntryDur, 0.85, Math.max(0.85, entry.clip.duration - 0.15));
+          // Guarantee every primary uploaded clip plays for a full clear showcase duration (never chopped to 0.6s!)
+          const minPrimaryOutDur =
+            !entry.isContinuation && cSlot.entries.length >= 2
+              ? Math.min(2.05, Math.max(1.55, entry.clip.duration * 0.54))
+              : 0.55;
+          const targetEntryOutDur = Math.max(rawPerEntryDur, minPrimaryOutDur);
+
+          // Request enough source span up front so a single smooth pass covers `targetEntryOutDur` without duplicate jump cuts
+          const desiredSrcSpan = clamp(
+            Math.max(targetEntryOutDur * 0.92, idealBrollSpanSec * 0.75),
+            0.85,
+            Math.max(0.85, entry.clip.duration - 0.14),
+          );
           const built = buildStandardClipSegments(entry.clip, {
             desiredSpanSec: desiredSrcSpan,
             anchorKeyframeSec: entry.anchorSec,
@@ -3765,35 +3818,74 @@ export function buildAllClipsTimeline(params: {
 
           let entryAllocatedOut = 0;
           for (const seg of built) {
-            const rawSpan = Math.max(0.4, seg.endSec - seg.startSec);
-            // Fit output duration of `seg` to `perEntryDur` within smooth B-roll speed bounds [0.74x .. 1.24x]
-            const fittedSpeed = clamp(rawSpan / Math.max(0.45, perEntryDur), 0.74, 1.24);
+            let rawSpan = Math.max(0.4, seg.endSec - seg.startSec);
+            // If `targetEntryOutDur` needs more seconds than `rawSpan / 0.74`, first expand `seg` cleanly
+            // within the clip's steady bounds BEFORE ever adding a duplicate jump cut!
+            if (
+              targetEntryOutDur > rawSpan / 0.78 + 0.18 &&
+              !seg.hasHumanSpeech &&
+              seg.audioRole !== "car_sound"
+            ) {
+              const safeHead = entry.clip.duration >= 2.2 ? 0.18 : 0;
+              const safeTail = entry.clip.duration >= 2.2 ? 0.18 : 0;
+              const cleanMaxEnd = Math.max(seg.endSec, entry.clip.duration - safeTail);
+              const cleanMinStart = Math.min(seg.startSec, safeHead);
+              const neededSrc = Math.max(0, targetEntryOutDur * 0.84 - rawSpan);
+              if (neededSrc > 0.05) {
+                const addEnd = Math.min(Math.max(0, cleanMaxEnd - seg.endSec), neededSrc);
+                seg.endSec = round2(seg.endSec + addEnd);
+                const remSrc = neededSrc - addEnd;
+                if (remSrc > 0.05 && seg.startSec > cleanMinStart) {
+                  const addStart = Math.min(seg.startSec - cleanMinStart, remSrc);
+                  seg.startSec = round2(seg.startSec - addStart);
+                }
+                rawSpan = Math.max(0.4, seg.endSec - seg.startSec);
+              }
+            }
+
+            // Fit output duration of `seg` to `targetEntryOutDur` within smooth B-roll speed bounds [0.74x .. 1.22x]
+            const fittedSpeed = clamp(rawSpan / Math.max(0.45, targetEntryOutDur), 0.74, 1.22);
             seg.speed = round2(fittedSpeed);
             seg.transitionIn = rawSegments.length === 0 ? "none" : seg.transitionIn;
             rawSegments.push(seg);
             entryAllocatedOut += rawSpan / seg.speed;
           }
 
-          // If `perEntryDur` is still longer than `entryAllocatedOut + 0.38s` (e.g. short 2s clip covering 5.5s Exterior intro),
-          // pad the remaining seconds in THIS exact zone before advancing to the next spoken feature/zone!
-          let rem = perEntryDur - entryAllocatedOut;
+          // If `targetEntryOutDur` is still longer than `entryAllocatedOut + 0.55s`, pad using DISTINCT clips
+          // (NEVER repeating the exact same clip 8 times back-to-back!)
+          let rem = targetEntryOutDur - entryAllocatedOut;
           let padGuard = 0;
           const sameZonePool = brollClips.filter(
             (c) => (c.zone || inferZoneFromShotTag(c.shotTag) || "exterior") === cSlot.zone,
           );
-          const padPool = sameZonePool.length > 0 ? sameZonePool : brollClips;
-          while (rem > 0.42 && padGuard < 6 && padPool.length > 0) {
+          while (rem > 0.55 && padGuard < 2 && brollClips.length > 0) {
+            const lastClipIdx =
+              rawSegments.length > 0 ? rawSegments[rawSegments.length - 1].clipIndex : -1;
+            const distinctSameZone = sameZonePool.filter((c) => c.clipIndex !== lastClipIdx);
+            const distinctAnyZone = brollClips.filter((c) => c.clipIndex !== lastClipIdx);
+            const padPool =
+              distinctSameZone.length > 0
+                ? distinctSameZone
+                : distinctAnyZone.length > 0
+                  ? distinctAnyZone
+                  : padGuard === 0
+                    ? sameZonePool.length > 0
+                      ? sameZonePool
+                      : brollClips
+                    : [];
+            if (padPool.length === 0) break;
+
             const padClip = padPool[(continuationCounter + padGuard) % padPool.length];
-            const wantSrc = clamp(rem * 0.86, 0.7, Math.max(0.7, padClip.duration - 0.15));
+            const wantSrc = clamp(rem * 0.9, 0.85, Math.max(0.85, padClip.duration - 0.15));
             const padSegs = buildStandardClipSegments(padClip, {
               desiredSpanSec: wantSrc,
               overrideZone: cSlot.zone,
               isContinuationCut: true,
-              altCropOffset: (continuationCounter + padGuard) % 2 === 0 ? 0.07 : -0.07,
+              altCropOffset: (continuationCounter + padGuard) % 2 === 0 ? 0.08 : -0.08,
             });
             for (const pSeg of padSegs) {
               const pSpan = Math.max(0.4, pSeg.endSec - pSeg.startSec);
-              pSeg.speed = round2(clamp(pSpan / Math.max(0.42, rem), 0.74, 1.18));
+              pSeg.speed = round2(clamp(pSpan / Math.max(0.45, rem), 0.74, 1.16));
               pSeg.transitionIn = rawSegments.length === 0 ? "none" : pSeg.transitionIn;
               rawSegments.push(pSeg);
               rem -= pSpan / pSeg.speed;
@@ -4226,37 +4318,53 @@ export function classifyVideoFrameOpticalInterior(
 
   let intScore = 0.44;
 
-  if ((stats.sunroofSkyApertureRatio ?? 0) >= 0.14 && stats.darkCabinShadowRatio > 0.26) {
+  // Driver-POV Windshield Head-Up Display: bright upper windshield view + deep dark lower dashboard/steering-wheel cowl + emissive HUD digits
+  const isWindshieldHudPov =
+    (stats.hudProjectionRatio ?? 0) >= 0.011 &&
+    stats.darkCabinShadowRatio >= 0.34 &&
+    stats.botBandLuma < 58 &&
+    stats.topBandLuma > stats.botBandLuma + 40;
+
+  if (isWindshieldHudPov) {
+    intScore += 0.28;
+  } else if ((stats.sunroofSkyApertureRatio ?? 0) >= 0.14 && stats.darkCabinShadowRatio > 0.26) {
     // Bright panoramic glass aperture framed by dark interior headliner pillars
     intScore += 0.24;
-  } else if (stats.topSkyBlueRatio > 0.18 && stats.topBandLuma > 130) {
+  } else if (stats.topSkyBlueRatio > 0.18 && stats.topBandLuma > 120) {
     intScore -= 0.32;
-  } else if (stats.topSkyBlueRatio < 0.05 && stats.topBandLuma < 96) {
+  } else if (
+    stats.topSkyBlueRatio < 0.05 &&
+    stats.topBandLuma < 96 &&
+    stats.darkCabinShadowRatio >= 0.22
+  ) {
     intScore += 0.16;
   }
 
-  if (stats.topBandLuma < stats.midBandLuma - 6) {
+  if (stats.topBandLuma < stats.midBandLuma - 6 && stats.darkCabinShadowRatio >= 0.2) {
     intScore += 0.16;
-  } else if (stats.topBandLuma > stats.midBandLuma + 14 && (stats.hudProjectionRatio ?? 0) < 0.016) {
+  } else if (
+    !isWindshieldHudPov &&
+    stats.topBandLuma > stats.midBandLuma + 14 &&
+    (stats.hudProjectionRatio ?? 0) < 0.014
+  ) {
     intScore -= 0.18;
   }
 
-  if (stats.darkCabinShadowRatio > 0.4) {
+  if (stats.darkCabinShadowRatio > 0.42) {
     intScore += 0.15;
-  } else if (stats.darkCabinShadowRatio < 0.16 && stats.meanLuma > 120) {
-    intScore -= 0.15;
+  } else if (stats.darkCabinShadowRatio < 0.18 && stats.meanLuma > 46) {
+    intScore -= 0.22;
   }
 
-  if (stats.meanSaturation < 45 && stats.darkCabinShadowRatio > 0.32) {
+  if (stats.meanSaturation < 45 && stats.darkCabinShadowRatio > 0.36) {
     intScore += 0.08;
   }
 
   if (
-    (stats.centerScreenGlowRatio > 0.045 ||
-      (stats.camera360SplitGuideRatio ?? 0) >= 0.02 ||
-      (stats.hudProjectionRatio ?? 0) >= 0.018 ||
-      (stats.gaugesClusterGlowRatio ?? 0) >= 0.05) &&
-    stats.darkCabinShadowRatio > 0.24
+    ((stats.centerScreenGlowRatio > 0.045 && stats.darkCabinShadowRatio > 0.32) ||
+      ((stats.camera360SplitGuideRatio ?? 0) >= 0.012 && stats.darkCabinShadowRatio >= 0.30) ||
+      ((stats.hudProjectionRatio ?? 0) >= 0.011 && stats.darkCabinShadowRatio >= 0.24) ||
+      ((stats.gaugesClusterGlowRatio ?? 0) >= 0.05 && stats.darkCabinShadowRatio > 0.32))
   ) {
     intScore += 0.18;
   }
@@ -4271,16 +4379,15 @@ export function classifyVideoFrameOpticalInterior(
 
   let shotTag: PhotoShotTag;
   if (zone === "interior") {
-    if (
-      /(?:hud|head[-_ ]?up|хед[-_ ]?ъп|проекц)/i.test(fn) ||
-      ((stats.hudProjectionRatio ?? 0) >= 0.02 && stats.darkCabinShadowRatio >= 0.24)
-    ) {
+    if (/(?:hud|head[-_ ]?up|хед[-_ ]?ъп|проекц)/i.test(fn) || isWindshieldHudPov) {
       shotTag = "int_hud";
     } else if (
       /(?:360|surround|bird|camera|камер|парктроник|parktronic)/i.test(fn) ||
-      (stats.camera360SplitGuideRatio ?? 0) >= 0.022
+      (stats.camera360SplitGuideRatio ?? 0) >= 0.012
     ) {
       shotTag = "int_camera_screen";
+    } else if ((stats.hudProjectionRatio ?? 0) >= 0.016 && stats.darkCabinShadowRatio >= 0.24) {
+      shotTag = "int_hud";
     } else if (
       /(?:sunroof|panoram|панорам|шибедах)/i.test(fn) ||
       (stats.sunroofSkyApertureRatio ?? 0) >= 0.14
@@ -4335,9 +4442,18 @@ export function classifyVideoFrameOpticalInterior(
   };
 }
 
+const SPECIFIC_INTERIOR_FEATURE_TAGS = new Set<PhotoShotTag>([
+  "int_hud",
+  "int_camera_screen",
+  "int_sunroof",
+  "int_gauges",
+]);
+
 /**
  * Aggregates multi-keyframe vision predictions across a video clip:
  * - Resolves dominant Exterior vs Interior zone and exact Bulgarian shot label
+ * - Preserves specific recognized cabin detail features (`int_hud`, `int_camera_screen`, `int_sunroof`, `int_gauges`)
+ *   when present across high-confidence interior keyframes
  * - Detects continuous walkaround transitions (`ЕКСТЕРИОР → ИНТЕРИОР` or `ИНТЕРИОР → ЕКСТЕРИОР`)
  *   with exact transition timestamp!
  */
@@ -4373,9 +4489,24 @@ export function summarizeClipKeyframesVision(keyframes: ReadonlyArray<ClipKeyfra
 
   const dominantZone: PhotoZone = intWeight > extWeight ? "interior" : "exterior";
   const matchingFrames = ordered.filter((k) => k.zone === dominantZone);
-  const bestFrame =
+  let bestFrame =
     matchingFrames.reduce((best, cur) => (cur.confidence > best.confidence ? cur : best), matchingFrames[0]) ||
     ordered[0];
+
+  if (dominantZone === "interior" && !SPECIFIC_INTERIOR_FEATURE_TAGS.has(bestFrame.shotTag)) {
+    const specificMatches = matchingFrames.filter(
+      (k) => SPECIFIC_INTERIOR_FEATURE_TAGS.has(k.shotTag) && k.confidence >= 0.58,
+    );
+    if (specificMatches.length >= 2 || (specificMatches.length === 1 && ordered.length <= 4)) {
+      const topSpecific = specificMatches.reduce(
+        (best, cur) => (cur.confidence > best.confidence ? cur : best),
+        specificMatches[0],
+      );
+      if (topSpecific.confidence >= bestFrame.confidence - 0.16) {
+        bestFrame = topSpecific;
+      }
+    }
+  }
 
   // Detect genuine walkaround transition (e.g. first frame(s) exterior -> later frame(s) interior)
   let isMixedWalkaround = false;

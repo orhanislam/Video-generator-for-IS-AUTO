@@ -56,7 +56,10 @@ import {
   releaseVideoElementDecoder,
   type LoadedDirectorClip,
 } from "./clip-analyzer";
-import { applyColorGradeCpuFallback, WebGlColorGrader } from "./color-grading-gpu";
+import {
+  applyFastNativeCanvas2dVideoGrade,
+  WebGlColorGrader,
+} from "./color-grading-gpu";
 import {
   awaitWithTimeout,
   resumeAudioContextWithTimeout,
@@ -609,11 +612,9 @@ export function drawBrandingOverlay(
 
     for (const line of titleLines) {
       ctx.save();
-      ctx.shadowColor = "rgba(0, 0, 0, 0.78)";
-      ctx.shadowBlur = 14;
-      ctx.shadowOffsetY = 3;
-      ctx.lineWidth = 6;
-      ctx.strokeStyle = "rgba(5, 7, 12, 0.95)";
+      ctx.lineWidth = 7;
+      ctx.strokeStyle = "rgba(5, 7, 12, 0.96)";
+      ctx.strokeText(line, x0, yCur + 2);
       ctx.strokeText(line, x0, yCur);
       ctx.fillStyle = "#ffffff";
       ctx.fillText(line, x0, yCur);
@@ -1740,9 +1741,11 @@ interface ClipFrameSafetyState {
   lastGradedCleanCtx: CanvasRenderingContext2D;
   prevSegmentExitCanvas: HTMLCanvasElement;
   prevSegmentExitCtx: CanvasRenderingContext2D;
+  activeClipLastGoodCanvas: HTMLCanvasElement;
+  activeClipLastGoodCtx: CanvasRenderingContext2D;
+  activeClipLastGoodIndex: number;
   hasLastGradedCleanFrame: boolean;
   hasPrevSegmentExitFrame: boolean;
-  lastGoodCanvasByClip: Map<number, HTMLCanvasElement>;
   reprimeCountByClip: Map<number, number>;
   consecutiveSlowSeeksByClip: Map<number, number>;
   lastLumaSigByClip: Map<number, { srcT: number; sig: Float32Array; stagnantCount: number }>;
@@ -1782,7 +1785,7 @@ function computeLumaSigMeanDelta(a: Float32Array, b: Float32Array): number {
   return sum / n;
 }
 
-function createClipFrameSafetyState(clips: LoadedDirectorClip[]): ClipFrameSafetyState {
+function createClipFrameSafetyState(_clips: LoadedDirectorClip[]): ClipFrameSafetyState {
   const rawClipCanvas = document.createElement("canvas");
   rawClipCanvas.width = W;
   rawClipCanvas.height = H;
@@ -1798,28 +1801,11 @@ function createClipFrameSafetyState(clips: LoadedDirectorClip[]): ClipFrameSafet
   prevSegmentExitCanvas.height = H;
   const prevSegmentExitCtx = prevSegmentExitCanvas.getContext("2d")!;
 
-  const lastGoodCanvasByClip = new Map<number, HTMLCanvasElement>();
-  for (const c of clips) {
-    if (c.heroCanvas && c.heroCanvas.width > 0 && c.heroCanvas.height > 0) {
-      const seed = document.createElement("canvas");
-      seed.width = W;
-      seed.height = H;
-      const seedCtx = seed.getContext("2d");
-      if (seedCtx) {
-        const crop = computeNative9x16SourceCropRect(
-          c.heroCanvas.width,
-          c.heroCanvas.height,
-          c.subjectCenterX ?? 0.5,
-          c.subjectCenterY ?? 0.52,
-          1.0,
-        );
-        seedCtx.imageSmoothingEnabled = true;
-        seedCtx.imageSmoothingQuality = "high";
-        seedCtx.drawImage(c.heroCanvas, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, W, H);
-      }
-      lastGoodCanvasByClip.set(c.clipIndex, seed);
-    }
-  }
+  // Single 1080x1920 safety frame buffer for the currently active clip (8.3 MB instead of N x 8.3 MB = 141 MB!)
+  const activeClipLastGoodCanvas = document.createElement("canvas");
+  activeClipLastGoodCanvas.width = W;
+  activeClipLastGoodCanvas.height = H;
+  const activeClipLastGoodCtx = activeClipLastGoodCanvas.getContext("2d")!;
 
   return {
     rawClipCanvas,
@@ -1828,9 +1814,11 @@ function createClipFrameSafetyState(clips: LoadedDirectorClip[]): ClipFrameSafet
     lastGradedCleanCtx,
     prevSegmentExitCanvas,
     prevSegmentExitCtx,
+    activeClipLastGoodCanvas,
+    activeClipLastGoodCtx,
+    activeClipLastGoodIndex: -1,
     hasLastGradedCleanFrame: false,
     hasPrevSegmentExitFrame: false,
-    lastGoodCanvasByClip,
     reprimeCountByClip: new Map(),
     consecutiveSlowSeeksByClip: new Map(),
     lastLumaSigByClip: new Map(),
@@ -1996,17 +1984,20 @@ async function captureAndDrawGradedVideoFrame(params: {
   let sourceVh = clip.videoEl.videoHeight || clip.height || H;
   let videoHasPixels = false;
 
+  let usedTier1WebCodecs = false;
+
   // Tier 1: Direct WebCodecs VideoDecoder upright canvas (100% deterministic forward GOP frames!)
   if (
     decodedFrameCanvas &&
     decodedFrameCanvas.width > 8 &&
     decodedFrameCanvas.height > 8 &&
-    probeSourceHasVisiblePixels(decodedFrameCanvas, clip.meanLuma)
+    (!verifyGpuOutput || probeSourceHasVisiblePixels(decodedFrameCanvas, clip.meanLuma))
   ) {
     activeSource = decodedFrameCanvas;
     sourceVw = decodedFrameCanvas.width;
     sourceVh = decodedFrameCanvas.height;
     videoHasPixels = true;
+    usedTier1WebCodecs = true;
   } else {
     // Tier 2: Probe `<video>` DIRECTLY on a transparent canvas BEFORE painting onto `#07090e` stage!
     videoHasPixels = probeSourceHasVisiblePixels(clip.videoEl, clip.meanLuma);
@@ -2069,28 +2060,28 @@ async function captureAndDrawGradedVideoFrame(params: {
         cropY,
         zoomFactor,
       );
-      hasPixels = probeSourceHasVisiblePixels(rawClipCanvas, clip.meanLuma, {
-        rejectStageBackdrop: true,
-      });
+      hasPixels =
+        usedTier1WebCodecs && !verifyGpuOutput
+          ? true
+          : probeSourceHasVisiblePixels(rawClipCanvas, clip.meanLuma, {
+              rejectStageBackdrop: true,
+            });
     } catch {
       hasPixels = false;
     }
   }
 
   if (hasPixels) {
-    let cacheCanvas = safetyState.lastGoodCanvasByClip.get(clip.clipIndex);
-    if (!cacheCanvas) {
-      cacheCanvas = document.createElement("canvas");
-      cacheCanvas.width = W;
-      cacheCanvas.height = H;
-      safetyState.lastGoodCanvasByClip.set(clip.clipIndex, cacheCanvas);
-    }
-    cacheCanvas.getContext("2d")?.drawImage(rawClipCanvas, 0, 0, W, H);
+    safetyState.activeClipLastGoodCtx.clearRect(0, 0, W, H);
+    safetyState.activeClipLastGoodCtx.drawImage(rawClipCanvas, 0, 0, W, H);
+    safetyState.activeClipLastGoodIndex = clip.clipIndex;
   } else {
     // Shield against any unprimed opening or dropped GOP frame: hold crisp 1080x1920 frame (or heroCanvas) — NEVER black!
-    const fallback = safetyState.lastGoodCanvasByClip.get(clip.clipIndex);
-    if (fallback && fallback.width > 0 && fallback.height > 0) {
-      rawClipCtx.drawImage(fallback, 0, 0, W, H);
+    if (
+      safetyState.activeClipLastGoodIndex === clip.clipIndex &&
+      safetyState.activeClipLastGoodCanvas.width > 0
+    ) {
+      rawClipCtx.drawImage(safetyState.activeClipLastGoodCanvas, 0, 0, W, H);
     } else if (clip.heroCanvas && clip.heroCanvas.width > 0 && clip.heroCanvas.height > 0) {
       drawSourceInto1080x1920Stage(
         rawClipCtx,
@@ -2125,10 +2116,7 @@ async function captureAndDrawGradedVideoFrame(params: {
 
   if (!usedGpu) {
     if (gradeUniforms.enabled) {
-      // stageCanvas acts as scratch buffer for CPU color grade fallback into ctx
-      const sCtx = stageCanvas.getContext("2d");
-      sCtx?.drawImage(rawClipCanvas, 0, 0, W, H);
-      applyColorGradeCpuFallback(stageCanvas, ctx, W, H, gradeUniforms, -1);
+      applyFastNativeCanvas2dVideoGrade(rawClipCanvas, ctx, W, H, gradeUniforms);
     } else {
       ctx.drawImage(rawClipCanvas, 0, 0, W, H);
     }
@@ -2836,7 +2824,7 @@ export async function tryRenderWebCodecsMp4(
   const canvas = document.createElement("canvas");
   canvas.width = W;
   canvas.height = H;
-  const ctx = canvas.getContext("2d", { willReadFrequently: !gpuGrader?.ready })!;
+  const ctx = canvas.getContext("2d")!;
 
   const stageCanvas = document.createElement("canvas");
   stageCanvas.width = W;

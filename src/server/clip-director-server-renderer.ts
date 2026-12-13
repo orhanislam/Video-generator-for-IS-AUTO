@@ -1428,13 +1428,9 @@ function buildServerSpeedRampTimingFilter(
 
   if (!canRamp) {
     const ptsFactor = (1 / effSpeed).toFixed(5);
-    const fpsFilter =
-      effSpeed < 0.96
-        ? `framerate=fps=${FPS}:interp_start=15:interp_end=240:scene=35,tpad=stop_mode=clone:stop_duration=0.15`
-        : `fps=${FPS},tpad=stop_mode=clone:stop_duration=0.15`;
     return {
       preFilter: `settb=1/90000,setpts=${ptsFactor}*(PTS-STARTPTS)`,
-      postFilter: fpsFilter,
+      postFilter: `fps=${FPS},tpad=stop_mode=clone:stop_duration=0.15`,
     };
   }
 
@@ -1453,7 +1449,7 @@ function buildServerSpeedRampTimingFilter(
 
   return {
     preFilter: `settb=1/90000,setpts='(${od}*${uExpr})/TB'`,
-    postFilter: `framerate=fps=${FPS}:interp_start=15:interp_end=240:scene=35,tpad=stop_mode=clone:stop_duration=0.15`,
+    postFilter: `fps=${FPS},tpad=stop_mode=clone:stop_duration=0.15`,
   };
 }
 

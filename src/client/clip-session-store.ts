@@ -572,7 +572,7 @@ export async function saveClipStudioSessionToIdb(params: {
     await pruneOrphanBinaryChunks(db, activeBinaryIds);
 
     const record: PersistedClipStudioSession = {
-      schemaVersion: 4,
+      schemaVersion: 5,
       savedAt: Date.now(),
       selectedCarId: params.selectedCarId,
       customTitle: params.customTitle,
@@ -606,6 +606,7 @@ export async function restoreClipStudioSessionFromIdb(): Promise<{
   colorGrade: ColorGradeConfig;
   voiceConfig: VoiceMixConfig;
   backgroundAudioConfig?: ClipBackgroundAudioConfig;
+  needsVisionAndAudioUpgrade?: boolean;
 } | null> {
   const db = await openSessionDb();
   if (!db) return null;
@@ -727,6 +728,7 @@ export async function restoreClipStudioSessionFromIdb(): Promise<{
       colorGrade: raw.colorGrade,
       voiceConfig: migrated.voiceConfig,
       backgroundAudioConfig: migrated.backgroundAudioConfig,
+      needsVisionAndAudioUpgrade: (raw.schemaVersion ?? 1) < 5,
     };
   } catch {
     return null;

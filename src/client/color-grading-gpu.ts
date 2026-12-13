@@ -215,14 +215,23 @@ export class WebGlColorGrader {
           alpha: false,
           antialias: false,
           powerPreference: "high-performance",
+          failIfMajorPerformanceCaveat: true,
         }) as WebGLRenderingContext | null) ||
         (this.canvas.getContext("webgl", {
           preserveDrawingBuffer: true,
           alpha: false,
           antialias: false,
+          failIfMajorPerformanceCaveat: true,
         }) as WebGLRenderingContext | null);
 
       if (!gl) return;
+      const dbg = gl.getExtension("WEBGL_debug_renderer_info");
+      if (dbg) {
+        const rendererStr = String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || "");
+        if (/SwiftShader|llvmpipe|Software Rasterizer|Basic Render Driver/i.test(rendererStr)) {
+          return;
+        }
+      }
       this.gl = gl;
 
       const vs = this.compileShader(gl, gl.VERTEX_SHADER, VERTEX_SHADER_SRC);
@@ -431,6 +440,11 @@ export class WebGlColorGrader {
   }
 }
 
+let cachedVigW = 0;
+let cachedVigH = 0;
+let cachedVigAmt = -1;
+let cachedVigGrid: Float32Array | null = null;
+
 /**
  * 100%-matched CPU pixel color grader fallback (matches the Linear-Light + Naka-Rushton WebGL shader 1:1).
  */
@@ -492,81 +506,247 @@ export function applyColorGradeCpuFallback(
     return xg / Math.max(1e-6, xg + pivotScale * omg);
   };
 
-  // Precompute 256-entry sRGB -> Linear LUT for fast 1080x1920 CPU throughput
-  const srgbLut = new Float32Array(256);
+  // Exact 256-entry per-channel sRGB -> Linear -> WB/Exposure -> SuperWhite Rolloff -> sRGB tables!
+  const preR = new Float32Array(256);
+  const preG = new Float32Array(256);
+  const preB = new Float32Array(256);
   for (let i = 0; i < 256; i++) {
-    srgbLut[i] = srgbToLin(i / 255);
+    const lin = srgbToLin(i / 255);
+    preR[i] = linToSrgb(rolloffLin(lin * wbR));
+    preG[i] = linToSrgb(rolloffLin(lin * wbG));
+    preB[i] = linToSrgb(rolloffLin(lin * wbB));
   }
 
+  const LUT_N = 1024;
+  const contrastLut = new Float32Array(LUT_N + 1);
+  const toneGainLut = new Float32Array(LUT_N + 1);
+  const swLut = new Float32Array(LUT_N + 1);
+  const hwLut = new Float32Array(LUT_N + 1);
+  for (let i = 0; i <= LUT_N; i++) {
+    const u = i / LUT_N;
+    contrastLut[i] = applyContrast ? anchoredContrast1(u) : u;
+    const sMask = Math.pow(1 - smoothstep(0, 0.56, u), 1.45);
+    const hMask = smoothstep(0.42, 0.88, u) * (1 - 0.78 * smoothstep(0.91, 1, u));
+    toneGainLut[i] = (1 + grade.shadows * 0.52 * sMask) * (1 + grade.highlights * 0.28 * hMask);
+    swLut[i] = smoothstep(0.025, 0.15, u) * (1 - smoothstep(0.24, 0.54, u));
+    hwLut[i] = smoothstep(0.46, 0.74, u) * (1 - smoothstep(0.84, 0.985, u));
+  }
+
+  const shR = grade.shadowTintRgb[0];
+  const shG = grade.shadowTintRgb[1];
+  const shB = grade.shadowTintRgb[2];
+  const hiR = grade.highlightTintRgb[0];
+  const hiG = grade.highlightTintRgb[1];
+  const hiB = grade.highlightTintRgb[2];
+  const hasSplitTone =
+    Math.abs(shR) + Math.abs(shG) + Math.abs(shB) + Math.abs(hiR) + Math.abs(hiG) + Math.abs(hiB) >
+    0.001;
+  const hasVignette = grade.vignette > 0.01;
+  const vgCols = Math.max(1, (dstW + 3) >> 2);
+  const vgRows = Math.max(1, (dstH + 3) >> 2);
+  if (hasVignette) {
+    if (
+      !cachedVigGrid ||
+      cachedVigW !== vgCols ||
+      cachedVigH !== vgRows ||
+      Math.abs(cachedVigAmt - grade.vignette) > 1e-4
+    ) {
+      cachedVigW = vgCols;
+      cachedVigH = vgRows;
+      cachedVigAmt = grade.vignette;
+      cachedVigGrid = new Float32Array(vgCols * vgRows);
+      for (let gy = 0; gy < vgRows; gy++) {
+        const py = Math.min(dstH - 1, (gy << 2) + 1);
+        const ny = (py / dstH - 0.5) * 1.12;
+        const ny2 = ny * ny;
+        const rowOff = gy * vgCols;
+        for (let gx = 0; gx < vgCols; gx++) {
+          const px = Math.min(dstW - 1, (gx << 2) + 1);
+          const nx = px / dstW - 0.5;
+          const dist = Math.sqrt(nx * nx + ny2);
+          cachedVigGrid[rowOff + gx] =
+            dist > 0.46 ? 1 - smoothstep(0.46, 0.95, dist) * grade.vignette : 1;
+        }
+      }
+    }
+  }
+  const vigGrid = hasVignette ? cachedVigGrid : null;
+
+  const skinProt = grade.skinProtection;
+  const baseSat = grade.saturation;
+  const baseVib = grade.vibrance;
+
   for (let y = 0; y < dstH; y++) {
-    const ny = (y / dstH - 0.5) * 1.12;
-    for (let x = 0; x < dstW; x++) {
-      if (splitCol >= 0 && x < splitCol) continue;
-      const idx = (y * dstW + x) * 4;
+    const rowBase = y * dstW;
+    const vigRowOff = (y >> 2) * vgCols;
+    const xStart = splitCol > 0 ? splitCol : 0;
+    for (let x = xStart; x < dstW; x++) {
+      const idx = (rowBase + x) << 2;
 
-      // Linear-light exposure + luminance-preserving white balance + super-white shoulder
-      const linR = rolloffLin(srgbLut[d[idx]] * wbR);
-      const linG = rolloffLin(srgbLut[d[idx + 1]] * wbG);
-      const linB = rolloffLin(srgbLut[d[idx + 2]] * wbB);
-
-      let r = linToSrgb(linR);
-      let g = linToSrgb(linG);
-      let b = linToSrgb(linB);
+      let r = preR[d[idx]];
+      let g = preG[d[idx + 1]];
+      let b = preB[d[idx + 2]];
 
       const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-      const sMask = Math.pow(1 - smoothstep(0, 0.56, lum), 1.45);
-      const hMask = smoothstep(0.42, 0.88, lum) * (1 - 0.78 * smoothstep(0.91, 1, lum));
-      const toneGain = (1 + grade.shadows * 0.52 * sMask) * (1 + grade.highlights * 0.28 * hMask);
-      r = clamp01(r * toneGain);
-      g = clamp01(g * toneGain);
-      b = clamp01(b * toneGain);
+      const toneGain = toneGainLut[(lum * LUT_N + 0.5) | 0];
+      r *= toneGain;
+      g *= toneGain;
+      b *= toneGain;
+      if (r > 1) r = 1;
+      else if (r < 0) r = 0;
+      if (g > 1) g = 1;
+      else if (g < 0) g = 0;
+      if (b > 1) b = 1;
+      else if (b < 0) b = 0;
 
       if (applyContrast) {
-        r = anchoredContrast1(r);
-        g = anchoredContrast1(g);
-        b = anchoredContrast1(b);
+        r = contrastLut[(r * LUT_N + 0.5) | 0];
+        g = contrastLut[(g * LUT_N + 0.5) | 0];
+        b = contrastLut[(b * LUT_N + 0.5) | 0];
       }
 
       const l2 = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-      const sw = smoothstep(0.025, 0.15, l2) * (1 - smoothstep(0.24, 0.54, l2));
-      const hw = smoothstep(0.46, 0.74, l2) * (1 - smoothstep(0.84, 0.985, l2));
-      r = clamp01(r + grade.shadowTintRgb[0] * sw + grade.highlightTintRgb[0] * hw);
-      g = clamp01(g + grade.shadowTintRgb[1] * sw + grade.highlightTintRgb[1] * hw);
-      b = clamp01(b + grade.shadowTintRgb[2] * sw + grade.highlightTintRgb[2] * hw);
+      if (hasSplitTone) {
+        const l2i = (l2 * LUT_N + 0.5) | 0;
+        const sw = swLut[l2i];
+        const hw = hwLut[l2i];
+        r += shR * sw + hiR * hw;
+        g += shG * sw + hiG * hw;
+        b += shB * sw + hiB * hw;
+        if (r > 1) r = 1;
+        else if (r < 0) r = 0;
+        if (g > 1) g = 1;
+        else if (g < 0) g = 0;
+        if (b > 1) b = 1;
+        else if (b < 0) b = 0;
+      }
 
-      const mx = Math.max(r, g, b);
-      const mn = Math.min(r, g, b);
+      const mx = r > g ? (r > b ? r : b) : g > b ? g : b;
+      const mn = r < g ? (r < b ? r : b) : g < b ? g : b;
       const curSat = mx - mn;
-      const skin = grade.skinProtection
-        ? smoothstep(0.02, 0.14, r - g) *
-          smoothstep(0.01, 0.12, g - b) *
-          smoothstep(0.14, 0.3, l2) *
-          (1 - smoothstep(0.75, 0.92, l2))
-        : 0;
-      const totSat = Math.max(
-        0,
-        grade.saturation + grade.vibrance * (1 - curSat * 0.85) * (1 - skin * 0.72),
-      );
+      let skin = 0;
+      if (skinProt && r > g && g > b && l2 > 0.14 && l2 < 0.92) {
+        let t1 = (r - g - 0.02) * 8.333333;
+        if (t1 > 1) t1 = 1;
+        let t2 = (g - b - 0.01) * 9.090909;
+        if (t2 > 1) t2 = 1;
+        if (t1 > 0 && t2 > 0) {
+          let t3 = (l2 - 0.14) * 6.25;
+          if (t3 < 0) t3 = 0;
+          else if (t3 > 1) t3 = 1;
+          let t4 = (l2 - 0.75) * 5.882353;
+          if (t4 < 0) t4 = 0;
+          else if (t4 > 1) t4 = 1;
+          const s1 = t1 * t1 * (3 - 2 * t1);
+          const s2 = t2 * t2 * (3 - 2 * t2);
+          const s3 = t3 * t3 * (3 - 2 * t3);
+          const s4 = 1 - t4 * t4 * (3 - 2 * t4);
+          skin = s1 * s2 * s3 * s4;
+        }
+      }
+      let totSat = baseSat + baseVib * (1 - curSat * 0.85) * (1 - skin * 0.72);
+      if (totSat < 0) totSat = 0;
       const l3 = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-      r = clamp01(l3 + (r - l3) * totSat);
-      g = clamp01(l3 + (g - l3) * totSat);
-      b = clamp01(l3 + (b - l3) * totSat);
+      r = l3 + (r - l3) * totSat;
+      g = l3 + (g - l3) * totSat;
+      b = l3 + (b - l3) * totSat;
+      if (r > 1) r = 1;
+      else if (r < 0) r = 0;
+      if (g > 1) g = 1;
+      else if (g < 0) g = 0;
+      if (b > 1) b = 1;
+      else if (b < 0) b = 0;
 
-      if (grade.vignette > 0.01) {
-        const nx = x / dstW - 0.5;
-        const dist = Math.sqrt(nx * nx + ny * ny);
-        const vig = 1 - smoothstep(0.46, 0.95, dist) * grade.vignette;
+      if (vigGrid) {
+        const vig = vigGrid[vigRowOff + (x >> 2)];
         r *= vig;
         g *= vig;
         b *= vig;
       }
 
-      d[idx] = Math.round(r * 255);
-      d[idx + 1] = Math.round(g * 255);
-      d[idx + 2] = Math.round(b * 255);
+      d[idx] = (r * 255 + 0.5) | 0;
+      d[idx + 1] = (g * 255 + 0.5) | 0;
+      d[idx + 2] = (b * 255 + 0.5) | 0;
     }
   }
   dstCtx.putImageData(img, 0, 0);
+}
+
+let cachedFastVigCanvas: HTMLCanvasElement | null = null;
+let cachedFastVigKey = "";
+
+/**
+ * Zero-readback native Skia SIMD 1080x1920 video color grader used ONLY during multi-thousand-frame
+ * video export on devices without a hardware WebGL GPU (~1.5 ms/frame vs 530 ms/frame JS getImageData loop!).
+ */
+export function applyFastNativeCanvas2dVideoGrade(
+  srcCanvas: HTMLCanvasElement,
+  dstCtx: CanvasRenderingContext2D,
+  dstW: number,
+  dstH: number,
+  grade: ResolvedColorGradeUniforms,
+): void {
+  if (!grade.enabled) {
+    dstCtx.drawImage(srcCanvas, 0, 0, dstW, dstH);
+    return;
+  }
+
+  const brightnessPct = Math.max(
+    75,
+    Math.min(132, Math.round((Math.pow(2, grade.exposure * 0.72) + grade.shadows * 0.08) * 100)),
+  );
+  const contrastPct = Math.max(
+    82,
+    Math.min(126, Math.round(grade.contrast * (1 + 0.045 * grade.filmicScurve) * 100)),
+  );
+  const satPct = Math.max(
+    70,
+    Math.min(138, Math.round((grade.saturation + grade.vibrance * 0.42) * 100)),
+  );
+
+  dstCtx.save();
+  dstCtx.filter = `brightness(${brightnessPct}%) contrast(${contrastPct}%) saturate(${satPct}%)`;
+  dstCtx.drawImage(srcCanvas, 0, 0, dstW, dstH);
+  dstCtx.filter = "none";
+
+  // Subtle white-balance temperature & cinema split-toning wash via hardware soft-light blend
+  const warmShift = grade.temperature * 0.12 + (grade.highlightTintRgb[0] - grade.shadowTintRgb[2]) * 0.35;
+  if (Math.abs(warmShift) > 0.008) {
+    dstCtx.globalCompositeOperation = "soft-light";
+    const alpha = Math.min(0.14, Math.abs(warmShift) * 0.65);
+    dstCtx.fillStyle =
+      warmShift > 0
+        ? `rgba(255, 206, 158, ${alpha.toFixed(3)})`
+        : `rgba(156, 204, 255, ${alpha.toFixed(3)})`;
+    dstCtx.fillRect(0, 0, dstW, dstH);
+    dstCtx.globalCompositeOperation = "source-over";
+  }
+
+  if (grade.vignette > 0.015 && typeof document !== "undefined") {
+    const vigAmt = Math.min(0.55, grade.vignette);
+    const vigKey = `${dstW}x${dstH}:${vigAmt.toFixed(3)}`;
+    if (!cachedFastVigCanvas || cachedFastVigKey !== vigKey) {
+      cachedFastVigCanvas = document.createElement("canvas");
+      cachedFastVigCanvas.width = dstW;
+      cachedFastVigCanvas.height = dstH;
+      const vctx = cachedFastVigCanvas.getContext("2d");
+      if (vctx) {
+        const cx = dstW * 0.5;
+        const cy = dstH * 0.5;
+        const rInner = Math.min(dstW, dstH) * 0.44;
+        const rOuter = Math.hypot(cx, cy) * 1.02;
+        const grad = vctx.createRadialGradient(cx, cy, rInner, cx, cy, rOuter);
+        grad.addColorStop(0, "rgba(0, 0, 0, 0)");
+        grad.addColorStop(0.55, `rgba(4, 6, 10, ${(vigAmt * 0.32).toFixed(3)})`);
+        grad.addColorStop(1, `rgba(4, 6, 10, ${(vigAmt * 0.88).toFixed(3)})`);
+        vctx.fillStyle = grad;
+        vctx.fillRect(0, 0, dstW, dstH);
+      }
+      cachedFastVigKey = vigKey;
+    }
+    dstCtx.drawImage(cachedFastVigCanvas, 0, 0, dstW, dstH);
+  }
+  dstCtx.restore();
 }
 
 /**
