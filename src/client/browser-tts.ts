@@ -1418,7 +1418,9 @@ async function measureAudioArrayBufferDuration(ab: ArrayBuffer): Promise<number>
 }
 
 function inferStudioSegmentZone(text: string): "interior" | "exterior" {
-  return /интериор|салон|волан|седалк|табло|екран|навигац|панорам/iu.test(text)
+  return /интериор|салон|волан|седалк|табло|екран|навигац|панорам|камер|360|head[\-\s]?up|\bhud\b|хед[\-\s]?ъп|дисплей|кокпит|мултимед|километраж|озвуч/iu.test(
+    text,
+  )
     ? "interior"
     : "exterior";
 }

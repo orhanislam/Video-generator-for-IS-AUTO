@@ -17,6 +17,7 @@ export type PhotoShotTag =
   | "ext_detail"
   | "int_cockpit"
   | "int_gauges"
+  | "int_hud"
   | "int_screen_console"
   | "int_camera_screen"
   | "int_gear_climate"

@@ -27,6 +27,10 @@ export interface CarLeasingQuote {
   monthlyInstallmentExactEur: number;
   monthlyInstallmentRoundedEur: number;
   priceBadgeText: string;
+  finalPriceRoundedEur: number;
+  finalPriceValueText: string;
+  finalPriceBadgeText: string;
+  netPriceSubText: string;
   downPaymentShortLabel: string;
   downPaymentValueText: string;
   monthlyValueText: string;
@@ -104,6 +108,7 @@ export function calculateCarLeasingQuote(
   const basePriceEur = grossPriceEur;
 
   if (basePriceEur <= 0) {
+    const fallbackBadge = car.priceText || "По запитване";
     return {
       hasPrice: false,
       vatMode,
@@ -125,7 +130,11 @@ export function calculateCarLeasingQuote(
       annualInterestRate: params.annualInterestRate,
       monthlyInstallmentExactEur: 0,
       monthlyInstallmentRoundedEur: 0,
-      priceBadgeText: car.priceText || "По запитване",
+      priceBadgeText: fallbackBadge,
+      finalPriceRoundedEur: 0,
+      finalPriceValueText: fallbackBadge,
+      finalPriceBadgeText: `КРАЙНА ЦЕНА: ${fallbackBadge}`,
+      netPriceSubText: "",
       downPaymentShortLabel: "20% ПЪРВОНАЧАЛНА ВНОСКА",
       downPaymentValueText: "По запитване",
       monthlyValueText: "По запитване",
@@ -153,7 +162,8 @@ export function calculateCarLeasingQuote(
   // Never append "с ДДС" next to down payment or monthly installment display values
   const vatSuffix = "";
   const rawPriceStr = formatBgInt(rawPriceEur);
-  const grossPriceStr = formatBgInt(grossPriceEur);
+  const finalPriceRoundedEur = Math.round(grossPriceEur);
+  const grossPriceStr = formatBgInt(finalPriceRoundedEur);
   const downStr = formatBgInt(downPaymentRoundedEur);
   const monthlyStr = formatBgInt(monthlyInstallmentRoundedEur);
   const pctInt = Math.round(params.downPaymentPct * 100);
@@ -173,6 +183,19 @@ export function calculateCarLeasingQuote(
         : hasExplicitVatExempt
           ? `${rawPriceStr} € ОСВОБОДЕН ОТ ДДС`
           : `${rawPriceStr} €`;
+
+  const finalPriceValueText =
+    vatMode === "excl_vat" || vatMode === "incl_vat"
+      ? `${grossPriceStr} € С ДДС`
+      : `${grossPriceStr} €`;
+
+  const finalPriceBadgeText = `КРАЙНА ЦЕНА: ${finalPriceValueText}`;
+  const netPriceSubText =
+    vatMode === "excl_vat"
+      ? `${rawPriceStr} € БЕЗ ДДС`
+      : hasExplicitVatExempt
+        ? "ОСВОБОДЕН ОТ ДДС"
+        : "";
 
   const downPaymentShortLabel = `${pctInt}% ПЪРВОНАЧАЛНА ВНОСКА`;
   const downPaymentValueText = `${downStr} €`;
@@ -204,6 +227,10 @@ export function calculateCarLeasingQuote(
     monthlyInstallmentExactEur: Number(monthlyInstallmentExactEur.toFixed(2)),
     monthlyInstallmentRoundedEur,
     priceBadgeText,
+    finalPriceRoundedEur,
+    finalPriceValueText,
+    finalPriceBadgeText,
+    netPriceSubText,
     downPaymentShortLabel,
     downPaymentValueText,
     monthlyValueText,

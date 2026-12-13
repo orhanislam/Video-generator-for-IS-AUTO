@@ -33,8 +33,9 @@ export const PHOTO_SHOT_LABELS_BG: Record<PhotoShotTag, string> = {
   ext_detail: "Екстериор • Външен детайл",
   int_cockpit: "Интериор • Волан и табло",
   int_gauges: "Интериор • Километраж и уреди",
+  int_hud: "Интериор • Head-Up Дисплей",
   int_screen_console: "Интериор • Мултимедия и екран",
-  int_camera_screen: "Интериор • Камера 360° / Парктроник",
+  int_camera_screen: "Интериор • 360° Камери и парктроник",
   int_gear_climate: "Интериор • Скоростен лост и конзола",
   int_climate: "Интериор • Климатроник",
   int_front_seats: "Интериор • Предни седалки",
@@ -116,10 +117,12 @@ export function formatShortZoneBadge(
       return "ИНТЕРИОР • ВОЛАН И ТАБЛО";
     case "int_gauges":
       return "ИНТЕРИОР • КИЛОМЕТРАЖ И УРЕДИ";
+    case "int_hud":
+      return "ИНТЕРИОР • HEAD-UP ДИСПЛЕЙ";
     case "int_screen_console":
       return "ИНТЕРИОР • МУЛТИМЕДИЯ И ЕКРАН";
     case "int_camera_screen":
-      return "ИНТЕРИОР • КАМЕРА 360°";
+      return "ИНТЕРИОР • 360° КАМЕРА";
     case "int_gear_climate":
       return "ИНТЕРИОР • СКОРОСТЕН ЛОСТ И КОНЗОЛА";
     case "int_climate":
@@ -162,18 +165,19 @@ export const SHOT_TAG_SORT_ORDER: Record<PhotoShotTag, number> = {
   ext_detail: 13,
   int_cockpit: 20,
   int_gauges: 21,
-  int_screen_console: 22,
-  int_camera_screen: 23,
-  int_gear_climate: 24,
-  int_climate: 25,
-  int_front_seats: 26,
-  int_rear_seats: 27,
-  int_door_panel: 28,
-  int_audio: 29,
-  int_sunroof: 30,
-  int_trunk: 31,
-  int_key_fob: 32,
-  int_detail: 33,
+  int_hud: 22,
+  int_screen_console: 23,
+  int_camera_screen: 24,
+  int_gear_climate: 25,
+  int_climate: 26,
+  int_front_seats: 27,
+  int_rear_seats: 28,
+  int_door_panel: 29,
+  int_audio: 30,
+  int_sunroof: 31,
+  int_trunk: 32,
+  int_key_fob: 33,
+  int_detail: 34,
 };
 
 export const DETAIL_CLOSEUP_SHOT_TAGS = new Set<PhotoShotTag>([
@@ -187,6 +191,8 @@ export const DETAIL_CLOSEUP_SHOT_TAGS = new Set<PhotoShotTag>([
   "ext_exhaust",
   "ext_detail",
   "int_gauges",
+  "int_hud",
+  "int_camera_screen",
   "int_climate",
   "int_door_panel",
   "int_audio",
@@ -306,13 +312,19 @@ export const CLIP_INT_FEATURE_DEFS: ClipFeaturePromptDef[] = [
     reasonBg: "CLIP Vision: интериор — километраж и дигитално табло",
   },
   {
+    label: "interior driver point-of-view photo looking through car front windshield above dashboard hood showing glowing Head-Up Display HUD digital speed and navigation projected onto windshield glass",
+    zone: "interior",
+    shotTag: "int_hud",
+    reasonBg: "CLIP Vision: интериор — Head-Up дисплей на предното стъкло",
+  },
+  {
     label: "close-up interior photo of car infotainment touchscreen display showing navigation map or media menu",
     zone: "interior",
     shotTag: "int_screen_console",
     reasonBg: "CLIP Vision: интериор — мултимедия и екран",
   },
   {
-    label: "close-up interior photo of car screen displaying 360 surround view parking camera or rear backup camera guidelines",
+    label: "close-up interior photo of car screen displaying top-down 360 degree surround view bird's-eye car graphic and rear parking camera guidelines",
     zone: "interior",
     shotTag: "int_camera_screen",
     reasonBg: "CLIP Vision: интериор — 360° камера и парктроник",
@@ -395,10 +407,10 @@ export function buildGeminiExactPhotoBatchPrompt(batchCount: number): string {
     `You are an expert automotive photo editor for IS AUTO Varna (Bulgaria).`,
     `Inspect all ${batchCount} car listing photos attached in exact order (index 0 to ${batchCount - 1}).`,
     `For EACH photo, identify with VERY HIGH ACCURACY:`,
-    `1. "zone": strictly "exterior" (outside body, wheels, lights, engine bay, open hood, exterior badges/mirrors) OR "interior" (inside cabin, dashboard, seats, steering wheel, screens, door panels, open trunk interior, sunroof from inside, keys/documents).`,
+    `1. "zone": strictly "exterior" (outside body, wheels, lights, engine bay, open hood, exterior badges/mirrors) OR "interior" (inside cabin, dashboard, seats, steering wheel, screens, Head-Up display, 360 camera screen, door panels, open trunk interior, sunroof from inside, keys/documents).`,
     `2. "shotTag": choose the SINGLE MOST ACCURATE tag from this exact list:`,
     `   Exterior: ext_front_hero, ext_front_34, ext_side_profile, ext_rear, ext_rear_34, ext_wheel, ext_headlight, ext_taillight, ext_grille, ext_mirror, ext_roof, ext_engine, ext_exhaust, ext_detail`,
-    `   Interior: int_cockpit, int_gauges, int_screen_console, int_camera_screen, int_gear_climate, int_climate, int_front_seats, int_rear_seats, int_door_panel, int_audio, int_sunroof, int_trunk, int_key_fob, int_detail`,
+    `   Interior: int_cockpit, int_gauges, int_hud, int_screen_console, int_camera_screen, int_gear_climate, int_climate, int_front_seats, int_rear_seats, int_door_panel, int_audio, int_sunroof, int_trunk, int_key_fob, int_detail`,
     `3. "exactBadgeBg": a crisp, ultra-accurate 2-4 word Bulgarian label describing EXACTLY what the viewer sees in THIS specific photo right now (without repeating "Екстериор"/"Интериор").`,
     `CRITICAL ACCURACY RULES:`,
     `- NEVER label a whole-car exterior shot as "ext_mirror", "ext_wheel", or "ext_headlight" just because a mirror/wheel/headlight is visible on the car! Only use detail tags when the detail fills most of the frame as a close-up.`,
@@ -406,8 +418,9 @@ export function buildGeminiExactPhotoBatchPrompt(batchCount: number): string {
     `- Distinguish interior views with surgical precision:`,
     `  * Steering wheel + dashboard wide view -> int_cockpit ("Волан и табло")`,
     `  * Speedometer / digital cluster / odometer close-up -> int_gauges ("Дигитален километраж" or "Километраж и уреди")`,
+    `  * Head-Up Display (HUD) digital speed/navigation projected on windshield glass above dashboard -> int_hud ("Head-Up дисплей")`,
     `  * Infotainment screen / navigation -> int_screen_console ("Мултимедия и навигация" or "Централен екран")`,
-    `  * Parking camera / 360 surround camera on screen -> int_camera_screen ("Камера 360°" or "Камера за заден ход")`,
+    `  * Parking camera / 360 surround bird's-eye camera on screen -> int_camera_screen ("360° Камера" or "Камера за заден ход")`,
     `  * Gear shifter / center console / drive modes -> int_gear_climate ("Скоростен лост и конзола")`,
     `  * Climate control panel (front or rear) -> int_climate ("Климатроник" or "Заден климатроник")`,
     `  * Front driver/passenger seats -> int_front_seats ("Предни седалки" or "Предни кожени седалки")`,

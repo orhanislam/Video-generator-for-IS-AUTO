@@ -391,6 +391,9 @@ export function normalizeBulgarianCarTextForStudioTts(rawText: string): string {
     [/\bPASM\b/g, "активно окачване"],
     [/\bPDLS\b/g, "динамични лед фарове"],
     [/\bPDC\b/g, "парктроник"],
+    [/\bHead[\-\s]?Up\s+Display\b/gi, "хед ъп дисплей"],
+    [/\bHead[\-\s]?Up\b/gi, "хед ъп"],
+    [/\bHuD(?=\s+дисплей)/giu, "хед ъп"],
     [/\bHuD\b/gi, "хед ъп дисплей"],
     [/\bSide\s*Ass(?:\.|ist)?\b/gi, "Сайд Асист"],
     [/\bMemory\b/gi, "памет на седалките"],
@@ -402,6 +405,8 @@ export function normalizeBulgarianCarTextForStudioTts(rawText: string): string {
     [/\bV8\b/gi, "Ве осем"],
     [/\bV10\b/gi, "Ве десет"],
     [/\bV12\b/gi, "Ве дванадесет"],
+    [/\b360\s*°?\s*[\-\s]?\s*(градусов\p{L}*)/giu, "триста и шестдесет $1"],
+    [/\b360\s*°/g, "триста и шестдесет градуса"],
     [/\b360\b/g, "триста и шестдесет градуса"],
   ];
 

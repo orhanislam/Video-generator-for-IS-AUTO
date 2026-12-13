@@ -80,11 +80,19 @@ const BG_CLITICS = new Set([
 ]);
 
 function computeBulgarianPhoneticWeight(cleanWord: string): number {
-  const lower = cleanWord.toLowerCase();
-  if (!lower) return 0.45;
-  if (BG_CLITICS.has(lower)) {
-    return 0.22 + lower.length * 0.14;
+  const rawLower = cleanWord.toLowerCase();
+  if (!rawLower) return 0.45;
+  if (BG_CLITICS.has(rawLower)) {
+    return 0.22 + rawLower.length * 0.14;
   }
+  // Bulgarian orthoepic elisions in natural TTS speech ("шестдесет" -> "шейсет", "единадесет" -> "единайсет", etc.)
+  const lower = rawLower
+    .replace(/шестдесет/gu, "шейсет")
+    .replace(/двадесет/gu, "двайсет")
+    .replace(/тридесет/gu, "трийсет")
+    .replace(/петдесет/gu, "педесет")
+    .replace(/четиридесет/gu, "четирсет")
+    .replace(/надесет/gu, "найсет");
   const rawVowels = (lower.match(/[аеиоуъюяaeiouy]/gu) || []).length;
   const vowelPairs = (lower.match(/[аеиоуъюяaeiouy]{2}/gu) || []).length;
   const effSyllables = Math.max(1, rawVowels - vowelPairs * 0.35);

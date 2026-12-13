@@ -49,10 +49,21 @@ const INTERIOR_TEXT_TRIGGERS = [
   "климатик",
   "зонов",
   "head-up",
+  "head up",
+  "headup",
+  "hud",
   "хед-ъп",
   "хед ъп",
+  "хедъп",
+  "проекция на предното",
+  "проекция на стъклото",
   "дистроник",
   "камера",
+  "камери",
+  "360-градусов",
+  "360 градусов",
+  "360°",
+  "surround view",
   "памет на седалк",
   "скоростен лост",
   "автомат",
@@ -296,6 +307,13 @@ export function detectVisualFeatureFromText(
     };
   }
   if (/панорам|шибедах|стъклен\s+покрив/i.test(low)) {
+    if (fallbackZone === "interior" || /интериор|салон|отвътре|вътре/i.test(low)) {
+      return {
+        featureKey: "sunroof_interior",
+        zone: "interior",
+        preferredTags: ["int_sunroof", "ext_roof", "int_cockpit", "int_front_seats"],
+      };
+    }
     return {
       featureKey: "roof",
       zone: "exterior",
@@ -310,6 +328,7 @@ export function detectVisualFeatureFromText(
     };
   }
   if (
+    !/камер[аи]|360|surround/i.test(low) &&
     /отзад|стопов|спойлер|теглич|ремарке|ауспух|ауспуси|дифузьор|тониран|задно\s+стъкло|сензори\s+за\s+паркиран|парктроник|\bpdc\b/i.test(
       low,
     )
@@ -332,12 +351,30 @@ export function detectVisualFeatureFromText(
     };
   }
 
-  // Interior specific visual features
-  if (/километраж|уреди|бордови|тахометър|virtual|head[\-\s]?up|хед[\-\s]?ъп/i.test(low)) {
+  // Interior specific visual features (ordered most-specific first so Head-Up & 360° Cameras win deterministically!)
+  if (
+    /head[\-\s]?up|\bhud\b|хед[\-\s]?ъп|проекци\w*\s+на\s+(?:предното\s+)?стъкло/i.test(low)
+  ) {
+    return {
+      featureKey: "head_up",
+      zone: "interior",
+      preferredTags: ["int_hud", "int_gauges", "int_cockpit", "int_screen_console"],
+    };
+  }
+  if (
+    /360|триста\s+и\s+шестдесет|камер[аи]|surround\s*view|bird'?s?[\-\s]*eye/i.test(low)
+  ) {
+    return {
+      featureKey: "camera_screen",
+      zone: "interior",
+      preferredTags: ["int_camera_screen", "int_screen_console", "int_cockpit", "int_gear_climate"],
+    };
+  }
+  if (/километраж|уреди|бордови|тахометър|virtual|дигиталн\w*\s+табло|виртуалн\w*\s+табло/i.test(low)) {
     return {
       featureKey: "gauges",
       zone: "interior",
-      preferredTags: ["int_gauges", "int_cockpit", "int_screen_console", "int_front_seats"],
+      preferredTags: ["int_gauges", "int_cockpit", "int_hud", "int_screen_console"],
     };
   }
   if (/волан|мултиволан|табло|арматур|педали|дистроник/i.test(low)) {
@@ -345,13 +382,6 @@ export function detectVisualFeatureFromText(
       featureKey: "cockpit",
       zone: "interior",
       preferredTags: ["int_cockpit", "int_gauges", "int_screen_console", "int_gear_climate"],
-    };
-  }
-  if (/камера|surround\s+view|360/i.test(low)) {
-    return {
-      featureKey: "camera_screen",
-      zone: "interior",
-      preferredTags: ["int_camera_screen", "int_screen_console", "int_cockpit", "int_gear_climate"],
     };
   }
   if (
@@ -550,7 +580,7 @@ export function buildClauseSyncedShotTimeline(
       feat: DetectedVisualFeature;
     }
 
-    const atomicChunks: RawClause[] = [];
+    const rawPunctChunks: RawClause[] = [];
     if (segWords.length >= 2) {
       let curWords: WordTiming[] = [];
       for (let wi = 0; wi < segWords.length; wi++) {
@@ -562,13 +592,13 @@ export function buildClauseSyncedShotTimeline(
         if (isLastWord || endsPhrase) {
           const text = curWords.map((cw) => cw.word).join(" ");
           const cStart =
-            atomicChunks.length === 0 ? sStart : atomicChunks[atomicChunks.length - 1].endSec;
+            rawPunctChunks.length === 0 ? sStart : rawPunctChunks[rawPunctChunks.length - 1].endSec;
           const cEnd = isLastWord
             ? sEnd
             : Math.min(sEnd, (w.end + (segWords[wi + 1]?.start ?? w.end)) * 0.5);
           const feat = detectVisualFeatureFromText(text, seg.zone);
 
-          atomicChunks.push({
+          rawPunctChunks.push({
             startSec: cStart,
             endSec: Math.max(cStart + 0.2, cEnd),
             words: [...curWords],
@@ -580,6 +610,61 @@ export function buildClauseSyncedShotTimeline(
         }
       }
     }
+
+    // Split conjunction-joined multi-feature phrases (e.g. "360-градусови камери и Head-Up дисплей")
+    // right at the spoken conjunction timestamp when left & right describe DISTINCT visual features!
+    const splitConjunctionChunk = (chunk: RawClause): RawClause[] => {
+      if (chunk.words.length < 3) return [chunk];
+      for (let k = 1; k < chunk.words.length - 1; k++) {
+        const cleanTok = chunk.words[k].word.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "").toLowerCase();
+        if (cleanTok === "и" || cleanTok === "плюс" || cleanTok === "както" || cleanTok === "също") {
+          // Avoid splitting numeric phrases like "триста и шестдесет"
+          const prevClean = chunk.words[k - 1].word.replace(/[^\p{L}\p{N}]/gu, "").toLowerCase();
+          if (/^(?:сто|двеста|триста|четиристотин|петстотин|хиляда|хиляди|\d+)$/iu.test(prevClean)) {
+            continue;
+          }
+          const leftWords = chunk.words.slice(0, k);
+          const rightWords = chunk.words.slice(k);
+          const leftText = leftWords.map((w) => w.word).join(" ");
+          const rightText = rightWords.map((w) => w.word).join(" ");
+          const leftFeat = detectVisualFeatureFromText(leftText, chunk.zone);
+          const rightFeat = detectVisualFeatureFromText(rightText, leftFeat.zone);
+          if (
+            leftFeat.featureKey !== null &&
+            rightFeat.featureKey !== null &&
+            leftFeat.featureKey !== rightFeat.featureKey
+          ) {
+            const splitT = Math.max(
+              chunk.startSec + 0.22,
+              Math.min(
+                chunk.endSec - 0.22,
+                (chunk.words[k - 1].end + chunk.words[k].start) * 0.5,
+              ),
+            );
+            const leftChunk: RawClause = {
+              startSec: chunk.startSec,
+              endSec: splitT,
+              words: leftWords,
+              text: leftText,
+              zone: leftFeat.zone,
+              feat: leftFeat,
+            };
+            const rightChunk: RawClause = {
+              startSec: splitT,
+              endSec: chunk.endSec,
+              words: rightWords,
+              text: rightText,
+              zone: rightFeat.zone,
+              feat: rightFeat,
+            };
+            return [leftChunk, ...splitConjunctionChunk(rightChunk)];
+          }
+        }
+      }
+      return [chunk];
+    };
+
+    const atomicChunks: RawClause[] = rawPunctChunks.flatMap(splitConjunctionChunk);
 
     // Smart merge: coalesce short un-featured intro phrases forward & keep distinct features separate
     const mergedClauses: RawClause[] = [];
@@ -766,6 +851,8 @@ const ENGLISH_TO_BG_EXTRA_MAP: Array<[RegExp, string]> = [
   [/^mpack$/i, "оригинален M пакет"],
   [/^m\s+leather\s+steering\s+wheel$/i, "спортен кожен M волан"],
   [/^surround\s+view$/i, "360-градусови камери"],
+  [/^(?:360\s*°?\s*(?:camera|cameras|view|кам\w*)|камера\s*360\s*°?)$/i, "360-градусови камери"],
+  [/^(?:head[\-\s]?up(?:\s+display)?|hud)$/i, "Head-Up дисплей"],
 ];
 
 const MUNDANE_EXTRA_FILTER_RX =
@@ -775,7 +862,8 @@ function getExtraConceptKey(cleanText: string): string {
   const low = cleanText.toLowerCase();
   if (/^pdc$|сензори\s+за\s+паркиран/i.test(low)) return "pdc_sensors";
   if (/навигац|^navi$/i.test(low)) return "navigation";
-  if (/камера|surround\s+view|360/i.test(low)) return "camera";
+  if (/head[\-\s]?up|\bhud\b|хед[\-\s]?ъп|проекци/i.test(low)) return "head_up_display";
+  if (/камер[аи]|surround\s+view|360/i.test(low)) return "camera";
   if (/амбиент/i.test(low)) return "ambient_light";
   if (/мултиволан|контроли\s+на\s+волана/i.test(low)) return "mf_steering";
   return low;

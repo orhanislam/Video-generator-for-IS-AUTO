@@ -50,20 +50,53 @@ const FRAGMENT_SHADER_SRC = `
     return dot(c, vec3(0.2126, 0.7152, 0.0722));
   }
 
-  vec3 acesFilmic(vec3 x) {
-    const float a = 2.51;
-    const float b = 0.03;
-    const float c = 2.43;
-    const float d = 0.59;
-    const float e = 0.14;
-    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+  // Exact IEC 61966-2-1 sRGB <-> Linear Light transfer (0->0 and 1->1 invariant)
+  vec3 srgbToLinear(vec3 c) {
+    vec3 clamped = clamp(c, 0.0, 1.0);
+    vec3 lo = clamped / 12.92;
+    vec3 hi = pow((clamped + 0.055) / 1.055, vec3(2.4));
+    return mix(lo, hi, step(vec3(0.04045), clamped));
   }
 
-  // Smooth filmic S-curve around mid-grey keeping crisp blacks & velvety highlight rolloff
-  vec3 softSCurve(vec3 x) {
-    vec3 clamped = clamp(x, 0.0, 1.0);
-    vec3 s = clamped * clamped * (3.0 - 2.0 * clamped);
-    return mix(clamped, s, 0.38);
+  vec3 linearToSrgb(vec3 c) {
+    vec3 clamped = clamp(c, 0.0, 1.0);
+    vec3 lo = clamped * 12.92;
+    vec3 hi = 1.055 * pow(max(clamped, vec3(1e-6)), vec3(1.0 / 2.4)) - 0.055;
+    return clamp(mix(lo, hi, step(vec3(0.0031308), clamped)), 0.0, 1.0);
+  }
+
+  // Smooth linear-light shoulder rolloff: preserves [0..0.75] 1:1 and maps 1.0 -> 1.0 at 0EV
+  // while smoothly compressing >1.0 super-white specular highlights without hue shifts.
+  vec3 rolloffSuperWhitesLinear(vec3 lin, float filmicAmt) {
+    vec3 pos = max(lin, vec3(0.0));
+    vec3 over = max(pos - vec3(0.78), vec3(0.0));
+    float k = 0.28 + 0.52 * clamp(filmicAmt, 0.0, 1.0);
+    // For x <= 0.78 -> exact x; for x = 1.0 -> soft knee normalized so 1.0 stays crisp white; > 1.0 compresses smoothly
+    vec3 excessAboveOne = max(pos - vec3(1.0), vec3(0.0));
+    vec3 compressed = pos / (vec3(1.0) + k * excessAboveOne);
+    // Gentle velvety knee between 0.78..1.0 only when super-whites exist
+    return clamp(mix(pos, compressed, step(vec3(0.78), pos)), 0.0, 1.0);
+  }
+
+  // Zero-crush Naka-Rushton anchored S-contrast curve:
+  // Exact endpoints C(0)=0, C(pivot)=pivot, C(1)=1, slope C'(pivot)=gamma, strictly monotonic on (0,1).
+  float anchoredContrast1(float x, float gamma, float pivot) {
+    float xc = clamp(x, 0.0, 1.0);
+    if (xc <= 1e-5) return 0.0;
+    if (xc >= 0.99999) return 1.0;
+    float g = clamp(gamma, 0.65, 1.65);
+    float xg = pow(xc, g);
+    float oneMinusXg = pow(1.0 - xc, g);
+    float pivotScale = pow(pivot / (1.0 - pivot), g - 1.0);
+    return xg / max(1e-6, xg + pivotScale * oneMinusXg);
+  }
+
+  vec3 anchoredContrast(vec3 c, float gamma, float pivot) {
+    return vec3(
+      anchoredContrast1(c.r, gamma, pivot),
+      anchoredContrast1(c.g, gamma, pivot),
+      anchoredContrast1(c.b, gamma, pivot)
+    );
   }
 
   void main() {
@@ -77,7 +110,7 @@ const FRAGMENT_SHADER_SRC = `
 
     vec3 col = orig;
 
-    // 1. 9-Tap Isotropic Optical Unsharp Mask Clarity (razor-sharp headlights, RS honeycomb grille, rims & stitching)
+    // 1. 9-Tap Isotropic Optical Unsharp Mask Clarity (halo-guarded at highlights & noise-guarded in deep shadows)
     if (u_clarity > 0.01) {
       vec2 tx = vec2(u_texelSize.x, 0.0);
       vec2 ty = vec2(0.0, u_texelSize.y);
@@ -92,60 +125,57 @@ const FRAGMENT_SHADER_SRC = `
       vec3 blur = (cL + cR + cU + cD) * 0.16 + (cUL + cUR + cDL + cDR) * 0.09;
       float curL = getLuma(col);
       float detail = curL - getLuma(blur);
-      // Protect ultra-bright LED/chrome specular edges from white haloing while boosting midtone automotive micro-detail
-      float haloGuard = 1.0 - smoothstep(0.86, 0.985, curL) * 0.65;
-      float sharpDelta = clamp(detail * (u_clarity * 1.72) * haloGuard, -0.16, 0.16);
+      float haloGuard = (1.0 - smoothstep(0.84, 0.98, curL) * 0.72) * smoothstep(0.02, 0.10, curL);
+      float sharpDelta = clamp(detail * (u_clarity * 1.55) * haloGuard, -0.14, 0.14);
       col = clamp(col + vec3(sharpDelta), 0.0, 1.0);
     }
 
-    // 2. Exposure stops (linear-ish response)
-    col *= exp2(u_exposure * 1.25);
+    // 2. Convert to Linear Light -> Physical Exposure (EV stops) & Luminance-Preserving White Balance
+    vec3 lin = srgbToLinear(col);
+    lin *= exp2(u_exposure);
 
-    // 3. White-balance Temperature (warm/cool) & Tint (green/magenta)
-    vec3 wbMul = vec3(
-      1.0 + u_temperature * 0.18 + u_tint * 0.06,
-      1.0 + u_temperature * 0.02 - u_tint * 0.08,
-      1.0 - u_temperature * 0.18 + u_tint * 0.06
+    vec3 rawWb = vec3(
+      1.0 + u_temperature * 0.20 + u_tint * 0.06,
+      1.0 - u_tint * 0.08,
+      1.0 - u_temperature * 0.20 + u_tint * 0.06
     );
-    col = clamp(col * wbMul, 0.0, 1.5);
+    float wbLuma = max(0.25, getLuma(rawWb));
+    lin *= rawWb / wbLuma;
 
-    // 4. Selective Shadow Lift & Highlight Recovery
-    float lum = getLuma(clamp(col, 0.0, 1.0));
-    float shadowMask = pow(1.0 - smoothstep(0.0, 0.58, lum), 1.45);
-    float highlightMask = pow(smoothstep(0.42, 1.0, lum), 1.45);
-    col += col * (u_shadows * 0.42 * shadowMask) + vec3(max(0.0, u_shadows) * 0.065 * shadowMask);
-    col += (u_highlights * 0.34 * highlightMask) * (col + vec3(0.08));
-    col = clamp(col, 0.0, 1.35);
+    // 3. Smooth Linear-Light Highlight Headroom Roll-Off -> Back to Perceptual sRGB
+    lin = rolloffSuperWhitesLinear(lin, u_filmic);
+    col = linearToSrgb(lin);
 
-    // 5. Filmic ACES + S-Curve Tone Mapping
-    if (u_filmic > 0.01) {
-      vec3 aces = acesFilmic(col * 1.12);
-      vec3 sc = softSCurve(clamp(col, 0.0, 1.0));
-      vec3 filmicCol = mix(sc, aces, 0.46);
-      col = mix(clamp(col, 0.0, 1.0), filmicCol, u_filmic);
-    } else {
-      col = clamp(col, 0.0, 1.0);
+    // 4. Zero-Crush Multiplicative Shadow Toe Lift & White-Point-Safe Mid-Highlight Recovery
+    float lum = getLuma(col);
+    float shadowMask = pow(1.0 - smoothstep(0.0, 0.56, lum), 1.45);
+    // Bell-shaped mid-highlight recovery mask: recovers 0.45..0.92 paint reflections without dulling 1.0 pure white!
+    float highlightMask = smoothstep(0.42, 0.88, lum) * (1.0 - 0.78 * smoothstep(0.91, 1.0, lum));
+    col *= 1.0 + u_shadows * 0.52 * shadowMask;
+    col += u_highlights * 0.28 * highlightMask * col;
+    col = clamp(col, 0.0, 1.0);
+
+    // 5. White-Point-Normalized Anchored Filmic S-Contrast (0->0, 0.46->0.46, 1->1, zero shadow crush!)
+    float effectiveContrast = u_contrast * (1.0 + 0.075 * clamp(u_filmic, 0.0, 1.0));
+    if (abs(effectiveContrast - 1.0) > 0.004) {
+      col = anchoredContrast(col, effectiveContrast, 0.46);
     }
 
-    // 6. Contrast around perceptual mid-grey (0.48)
-    col = clamp((col - 0.48) * u_contrast + 0.48, 0.0, 1.0);
-
-    // 7. 3-Way Cinema Split Toning (Shadows + Highlights)
+    // 6. Neutral-Safe 3-Way Cinema Split Toning (rolls smoothly to 0 at pure black AND at pure specular white!)
     float l2 = getLuma(col);
-    float sWeight = (1.0 - smoothstep(0.02, 0.55, l2)) * smoothstep(0.0, 0.06, l2);
-    float hWeight = smoothstep(0.45, 0.96, l2);
+    float sWeight = smoothstep(0.025, 0.15, l2) * (1.0 - smoothstep(0.24, 0.54, l2));
+    float hWeight = smoothstep(0.46, 0.74, l2) * (1.0 - smoothstep(0.84, 0.985, l2));
     col = clamp(col + u_shadowTint * sWeight + u_highlightTint * hWeight, 0.0, 1.0);
 
-    // 8. Skin-Tone Protected Vibrance + Saturation
+    // 7. Skin-Tone Protected Vibrance + Saturation
     float maxC = max(col.r, max(col.g, col.b));
     float minC = min(col.r, min(col.g, col.b));
     float curSat = maxC - minC;
     float skinMask = 0.0;
     if (u_skinProtect > 0.5) {
-      // Smoothly detect human skin-tone cone (R > G > B with warm chroma balance)
       float rg = smoothstep(0.02, 0.14, col.r - col.g);
       float gb = smoothstep(0.01, 0.12, col.g - col.b);
-      float lumRange = smoothstep(0.14, 0.3, l2) * (1.0 - smoothstep(0.75, 0.92, l2));
+      float lumRange = smoothstep(0.14, 0.30, l2) * (1.0 - smoothstep(0.75, 0.92, l2));
       skinMask = rg * gb * lumRange;
     }
     float vibScale = u_vibrance * (1.0 - curSat * 0.85) * (1.0 - skinMask * 0.72);
@@ -153,11 +183,11 @@ const FRAGMENT_SHADER_SRC = `
     float l3 = getLuma(col);
     col = clamp(mix(vec3(l3), col, totalSat), 0.0, 1.0);
 
-    // 9. Optical Cinema Vignette (elliptical, smooth, never harsh)
+    // 8. Smooth Optical Cinema Vignette (subtle elliptical falloff)
     if (u_vignette > 0.01) {
       vec2 centered = (v_uv - 0.5) * vec2(1.0, 1.12);
       float dist = length(centered);
-      float vig = 1.0 - smoothstep(0.42, 0.92, dist) * u_vignette;
+      float vig = 1.0 - smoothstep(0.46, 0.95, dist) * u_vignette;
       col *= vig;
     }
 
@@ -402,7 +432,7 @@ export class WebGlColorGrader {
 }
 
 /**
- * 100%-matched CPU pixel color grader fallback (used only if WebGL is unavailable).
+ * 100%-matched CPU pixel color grader fallback (matches the Linear-Light + Naka-Rushton WebGL shader 1:1).
  */
 export function applyColorGradeCpuFallback(
   srcCanvas: HTMLCanvasElement,
@@ -421,10 +451,14 @@ export function applyColorGradeCpuFallback(
 
   const img = dstCtx.getImageData(0, 0, dstW, dstH);
   const d = img.data;
-  const expMul = Math.pow(2, grade.exposure * 1.25);
-  const wbR = 1 + grade.temperature * 0.18 + grade.tint * 0.06;
-  const wbG = 1 + grade.temperature * 0.02 - grade.tint * 0.08;
-  const wbB = 1 - grade.temperature * 0.18 + grade.tint * 0.06;
+  const expMul = Math.pow(2, grade.exposure);
+  const rawWbR = 1 + grade.temperature * 0.20 + grade.tint * 0.06;
+  const rawWbG = 1 - grade.tint * 0.08;
+  const rawWbB = 1 - grade.temperature * 0.20 + grade.tint * 0.06;
+  const wbLuma = Math.max(0.25, 0.2126 * rawWbR + 0.7152 * rawWbG + 0.0722 * rawWbB);
+  const wbR = (rawWbR / wbLuma) * expMul;
+  const wbG = (rawWbG / wbLuma) * expMul;
+  const wbB = (rawWbB / wbLuma) * expMul;
   const splitCol = splitX >= 0 ? Math.round(splitX * dstW) : -1;
 
   const clamp01 = (v: number) => (v < 0 ? 0 : v > 1 ? 1 : v);
@@ -432,39 +466,70 @@ export function applyColorGradeCpuFallback(
     const t = clamp01((x - e0) / Math.max(1e-5, e1 - e0));
     return t * t * (3 - 2 * t);
   };
-  const aces = (x: number) => clamp01((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14));
+  const srgbToLin = (c: number) => (c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4));
+  const linToSrgb = (c: number) => {
+    const cl = clamp01(c);
+    return cl <= 0.0031308 ? cl * 12.92 : clamp01(1.055 * Math.pow(cl, 1 / 2.4) - 0.055);
+  };
+  const filmicAmt = clamp01(grade.filmicScurve);
+  const rollK = 0.28 + 0.52 * filmicAmt;
+  const rolloffLin = (v: number) => {
+    if (v <= 0) return 0;
+    if (v <= 1) return v;
+    return clamp01(v / (1 + rollK * (v - 1)));
+  };
+
+  const effContrast = Math.max(0.65, Math.min(1.65, grade.contrast * (1 + 0.075 * filmicAmt)));
+  const applyContrast = Math.abs(effContrast - 1) > 0.004;
+  const pivot = 0.46;
+  const pivotScale = Math.pow(pivot / (1 - pivot), effContrast - 1);
+  const anchoredContrast1 = (x: number) => {
+    const xc = clamp01(x);
+    if (xc <= 1e-5) return 0;
+    if (xc >= 0.99999) return 1;
+    const xg = Math.pow(xc, effContrast);
+    const omg = Math.pow(1 - xc, effContrast);
+    return xg / Math.max(1e-6, xg + pivotScale * omg);
+  };
+
+  // Precompute 256-entry sRGB -> Linear LUT for fast 1080x1920 CPU throughput
+  const srgbLut = new Float32Array(256);
+  for (let i = 0; i < 256; i++) {
+    srgbLut[i] = srgbToLin(i / 255);
+  }
 
   for (let y = 0; y < dstH; y++) {
     const ny = (y / dstH - 0.5) * 1.12;
     for (let x = 0; x < dstW; x++) {
       if (splitCol >= 0 && x < splitCol) continue;
       const idx = (y * dstW + x) * 4;
-      let r = (d[idx] / 255) * expMul * wbR;
-      let g = (d[idx + 1] / 255) * expMul * wbG;
-      let b = (d[idx + 2] / 255) * expMul * wbB;
 
-      const lum = 0.2126 * clamp01(r) + 0.7152 * clamp01(g) + 0.0722 * clamp01(b);
-      const sMask = Math.pow(1 - smoothstep(0, 0.58, lum), 1.45);
-      const hMask = Math.pow(smoothstep(0.42, 1, lum), 1.45);
-      const sLift = Math.max(0, grade.shadows) * 0.065 * sMask;
-      r = clamp01(r + r * grade.shadows * 0.42 * sMask + sLift + grade.highlights * 0.34 * hMask * (r + 0.08));
-      g = clamp01(g + g * grade.shadows * 0.42 * sMask + sLift + grade.highlights * 0.34 * hMask * (g + 0.08));
-      b = clamp01(b + b * grade.shadows * 0.42 * sMask + sLift + grade.highlights * 0.34 * hMask * (b + 0.08));
+      // Linear-light exposure + luminance-preserving white balance + super-white shoulder
+      const linR = rolloffLin(srgbLut[d[idx]] * wbR);
+      const linG = rolloffLin(srgbLut[d[idx + 1]] * wbG);
+      const linB = rolloffLin(srgbLut[d[idx + 2]] * wbB);
 
-      if (grade.filmicScurve > 0.01) {
-        const f = grade.filmicScurve;
-        r = r + (aces(r * 1.12) - r) * f * 0.6;
-        g = g + (aces(g * 1.12) - g) * f * 0.6;
-        b = b + (aces(b * 1.12) - b) * f * 0.6;
+      let r = linToSrgb(linR);
+      let g = linToSrgb(linG);
+      let b = linToSrgb(linB);
+
+      const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      const sMask = Math.pow(1 - smoothstep(0, 0.56, lum), 1.45);
+      const hMask = smoothstep(0.42, 0.88, lum) * (1 - 0.78 * smoothstep(0.91, 1, lum));
+      const toneGain = (1 + grade.shadows * 0.52 * sMask) * (1 + grade.highlights * 0.28 * hMask);
+      r = clamp01(r * toneGain);
+      g = clamp01(g * toneGain);
+      b = clamp01(b * toneGain);
+
+      if (applyContrast) {
+        r = anchoredContrast1(r);
+        g = anchoredContrast1(g);
+        b = anchoredContrast1(b);
       }
 
-      r = clamp01((r - 0.48) * grade.contrast + 0.48);
-      g = clamp01((g - 0.48) * grade.contrast + 0.48);
-      b = clamp01((b - 0.48) * grade.contrast + 0.48);
-
       const l2 = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-      const sw = (1 - smoothstep(0.02, 0.55, l2)) * smoothstep(0, 0.06, l2);
-      const hw = smoothstep(0.45, 0.96, l2);
+      const sw = smoothstep(0.025, 0.15, l2) * (1 - smoothstep(0.24, 0.54, l2));
+      const hw = smoothstep(0.46, 0.74, l2) * (1 - smoothstep(0.84, 0.985, l2));
       r = clamp01(r + grade.shadowTintRgb[0] * sw + grade.highlightTintRgb[0] * hw);
       g = clamp01(g + grade.shadowTintRgb[1] * sw + grade.highlightTintRgb[1] * hw);
       b = clamp01(b + grade.shadowTintRgb[2] * sw + grade.highlightTintRgb[2] * hw);
@@ -473,9 +538,15 @@ export function applyColorGradeCpuFallback(
       const mn = Math.min(r, g, b);
       const curSat = mx - mn;
       const skin = grade.skinProtection
-        ? smoothstep(0.02, 0.14, r - g) * smoothstep(0.01, 0.12, g - b)
+        ? smoothstep(0.02, 0.14, r - g) *
+          smoothstep(0.01, 0.12, g - b) *
+          smoothstep(0.14, 0.3, l2) *
+          (1 - smoothstep(0.75, 0.92, l2))
         : 0;
-      const totSat = Math.max(0, grade.saturation + grade.vibrance * (1 - curSat * 0.85) * (1 - skin * 0.72));
+      const totSat = Math.max(
+        0,
+        grade.saturation + grade.vibrance * (1 - curSat * 0.85) * (1 - skin * 0.72),
+      );
       const l3 = 0.2126 * r + 0.7152 * g + 0.0722 * b;
       r = clamp01(l3 + (r - l3) * totSat);
       g = clamp01(l3 + (g - l3) * totSat);
@@ -484,7 +555,7 @@ export function applyColorGradeCpuFallback(
       if (grade.vignette > 0.01) {
         const nx = x / dstW - 0.5;
         const dist = Math.sqrt(nx * nx + ny * ny);
-        const vig = 1 - smoothstep(0.42, 0.92, dist) * grade.vignette;
+        const vig = 1 - smoothstep(0.46, 0.95, dist) * grade.vignette;
         r *= vig;
         g *= vig;
         b *= vig;

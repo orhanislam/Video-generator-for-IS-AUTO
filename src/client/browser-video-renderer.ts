@@ -60,7 +60,8 @@ import {
   yieldUnthrottledRenderTick,
 } from "./ios-background-keepalive";
 
-const FONT_STACK = '"Manrope", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+const FONT_STACK =
+  '"Montserrat", "Manrope", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
 
 interface LoadedBrowserSlide {
   photo: ClientCarPhoto;
@@ -598,32 +599,49 @@ function renderBrowserFrame(params: {
       );
     }
 
-    // Row 1: Crimson Price Pill (+ VAT status / ОСВОБОДЕН ОТ ДДС) + Phone & Full Bulgarian Address Pill (y = 1020..1084)
+    // Row 1: Crimson Final Price Pill (+ БЕЗ ДДС / ОСВОБОДЕН ОТ ДДС) + Phone & Full Bulgarian Address Pill (y = 1020..1084)
     const row1Y = 1020;
     const row1H = 64;
     let curX = colLeft;
     const contactText = `${branding.phone} • ${bgAddress}`;
 
     if (branding.showPriceBadge && quote.priceBadgeText) {
-      const isLongPriceBadge = quote.priceBadgeText.length > 18;
-      const maxPricePillW = isLongPriceBadge ? 396 : 340;
+      const isExclVat = quote.vatMode === "excl_vat" && quote.hasPrice;
+      const topLabel = isExclVat ? quote.netPriceSubText : quote.hasPrice ? "КРАЙНА ЦЕНА" : "";
+      const mainLabel = isExclVat ? `КРАЙНА: ${quote.finalPriceValueText}` : quote.priceBadgeText;
+      const isLongPriceBadge = mainLabel.length > 18;
+      const maxPricePillW = isExclVat ? 416 : isLongPriceBadge ? 396 : 344;
       const pricePx = fitFontSize(
         ctx,
-        quote.priceBadgeText,
+        mainLabel,
         maxPricePillW - 28,
-        isLongPriceBadge ? 22 : 27,
-        16,
+        isLongPriceBadge ? 22 : 26,
+        15,
         800,
       );
       ctx.font = `800 ${pricePx}px ${FONT_STACK}`;
-      const pw = Math.min(maxPricePillW, Math.max(210, ctx.measureText(quote.priceBadgeText).width + 32));
+      const mainW = ctx.measureText(mainLabel).width;
+      ctx.font = `800 13px ${FONT_STACK}`;
+      const topW = topLabel ? ctx.measureText(topLabel).width : 0;
+      const pw = Math.min(maxPricePillW, Math.max(216, Math.max(mainW, topW) + 32));
       drawRoundedRect(ctx, curX, row1Y, pw, row1H, 15);
       ctx.fillStyle = accent;
       ctx.fill();
-      ctx.fillStyle = "#ffffff";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(quote.priceBadgeText, curX + pw / 2, row1Y + row1H / 2, pw - 18);
+      if (topLabel) {
+        const subPx = fitFontSize(ctx, topLabel, pw - 22, 13, 11, 800);
+        ctx.font = `800 ${subPx}px ${FONT_STACK}`;
+        ctx.fillStyle = "rgba(255, 255, 255, 0.90)";
+        ctx.fillText(topLabel, curX + pw / 2, row1Y + 17);
+        ctx.font = `800 ${pricePx}px ${FONT_STACK}`;
+        ctx.fillStyle = "#ffffff";
+        ctx.fillText(mainLabel, curX + pw / 2, row1Y + 43);
+      } else {
+        ctx.font = `800 ${pricePx}px ${FONT_STACK}`;
+        ctx.fillStyle = "#ffffff";
+        ctx.fillText(mainLabel, curX + pw / 2, row1Y + row1H / 2);
+      }
       curX += pw + 10;
     }
 
@@ -635,11 +653,11 @@ function renderBrowserFrame(params: {
       ctx.strokeStyle = "rgba(255, 255, 255, 0.22)";
       ctx.lineWidth = 1.6;
       ctx.stroke();
-      fitFontSize(ctx, contactText, contactW - 24, 22, 15, 800);
+      fitFontSize(ctx, contactText, contactW - 24, 22, 14, 800);
       ctx.fillStyle = "#fde68a";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(contactText, curX + contactW / 2, row1Y + row1H / 2, contactW - 18);
+      ctx.fillText(contactText, curX + contactW / 2, row1Y + row1H / 2);
     }
 
     // Row 2: Centered Two-Row Leasing Calculator Box (y = 1094..1240) — NEVER displays "с ДДС" next to installments.

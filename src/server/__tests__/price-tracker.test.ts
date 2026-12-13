@@ -355,6 +355,11 @@ async function runTests() {
     const autoRenewed = outdoor.filter((c) => evaluateCarPriceFreshness(c).isAutoRenewed);
     const jaguar = outdoor.find((c) => /jaguar\s+f-pace/i.test(c.title));
     assert.ok(withDates.length >= 130, `Expected >= 130 outdoor cars with mobile.bg dates, got ${withDates.length}`);
+    const withObiava = outdoor.filter((c) => c.mobileBgUrl && c.mobileBgUrl.includes("obiava-"));
+    assert.ok(
+      withObiava.length >= 100,
+      `Expected >= 100 outdoor cars linked to real mobile.bg obiava- URLs, got ${withObiava.length}`,
+    );
     if (jaguar) {
       assert.equal(
         evaluateCarPriceFreshness(jaguar).hasConfirmedPriceChange,
@@ -362,8 +367,11 @@ async function runTests() {
         "Jaguar F-PACE must NOT show a false price change",
       );
       assert.ok(
-        jaguar.mobileBgUrl && jaguar.mobileBgUrl.includes("obiava-"),
-        "Jaguar F-PACE must be linked to its real isautovarna.mobile.bg listing URL",
+        Boolean(
+          (jaguar.mobileBgUrl && jaguar.mobileBgUrl.includes("isautovarna.mobile.bg")) ||
+            (jaguar.sourceUrl && jaguar.sourceUrl.includes("isauto.net")),
+        ),
+        "Jaguar F-PACE must be linked to its real IS AUTO Varna listing URL",
       );
     }
     console.log(

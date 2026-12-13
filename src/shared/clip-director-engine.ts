@@ -1,17 +1,26 @@
 import type { TimelineShotForAudio } from "./halal-natural-audio";
 import { calculateCarLeasingQuote } from "./leasing-calculator";
 import {
+  DETAIL_CLOSEUP_SHOT_TAGS,
   formatShortZoneBadge,
   inferZoneFromShotTag,
   PHOTO_SHOT_LABELS_BG,
 } from "./photo-shot-tags";
-import { buildBulgarianScriptWithMeta, categorizeExtras } from "./script-sync";
+import {
+  buildBulgarianScriptWithMeta,
+  categorizeExtras,
+  detectVisualFeatureFromText,
+  detectZoneFromBulgarianText,
+} from "./script-sync";
 import type {
   CarListing,
+  ClassifiedPhoto,
   HalalAmbienceMode,
   HalalAudioLevel,
   PhotoShotTag,
   PhotoZone,
+  ScriptSegment,
+  WordTiming,
 } from "./types";
 
 export const IS_AUTO_DEALER = {
@@ -57,19 +66,19 @@ export const COLOR_GRADE_PRESETS: Record<ColorGradePresetId, ColorGradePresetSpe
     nameBg: "IS AUTO Cinema",
     taglineBg: "Филмов S-curve, чиста боя, защита на кожа, студийна острота",
     swatchColors: ["#111827", "#dc2626", "#f5d0a9"],
-    exposure: 0.04,
-    contrast: 1.14,
-    highlights: -0.18,
-    shadows: 0.16,
-    temperature: 0.04,
-    tint: 0.01,
-    vibrance: 0.22,
-    saturation: 1.04,
-    clarity: 0.34,
-    vignette: 0.22,
-    filmicScurve: 0.78,
-    shadowTintRgb: [-0.035, -0.008, 0.042],
-    highlightTintRgb: [0.028, 0.016, -0.015],
+    exposure: 0.03,
+    contrast: 1.09,
+    highlights: -0.14,
+    shadows: 0.14,
+    temperature: 0.02,
+    tint: 0.0,
+    vibrance: 0.18,
+    saturation: 1.03,
+    clarity: 0.28,
+    vignette: 0.14,
+    filmicScurve: 0.62,
+    shadowTintRgb: [-0.018, -0.004, 0.022],
+    highlightTintRgb: [0.014, 0.008, -0.008],
     skinProtection: true,
   },
   teal_orange_commercial: {
@@ -321,6 +330,8 @@ export interface ClipOpticalSummary {
   engineEventRole?: ClipEngineEventRole;
   engineStartupSec?: number | null;
   engineRevSec?: number | null;
+  engineSpliceStartupWindow?: { startSec: number; endSec: number } | null;
+  engineSpliceRevWindow?: { startSec: number; endSec: number } | null;
 }
 
 export type VoiceMixMode = "smart_human_first" | "human_only" | "ai_narrator_lead";
@@ -528,7 +539,9 @@ function round2(v: number): number {
 
 /**
  * Computes per-clip objective optical normalization offsets so mixed outdoor/interior
- * clips match evenly BEFORE the cinema grade preset is applied.
+ * clips match evenly BEFORE the cinema grade preset is applied — with dual-percentile
+ * dynamic-range protection so glossy black cars are never washed out to grey and
+ * Alpine-white cars are never darkened.
  */
 export function computePerClipAutoMatch(optical: {
   meanLuma: number;
@@ -542,26 +555,32 @@ export function computePerClipAutoMatch(optical: {
   autoHighlightsRecover: number;
 } {
   let autoExposureOffset = 0;
-  if (optical.meanLuma < 105) {
-    autoExposureOffset = clamp((118 - optical.meanLuma) / 180, 0.04, 0.32);
-  } else if (optical.meanLuma > 168) {
-    autoExposureOffset = -clamp((optical.meanLuma - 150) / 190, 0.04, 0.28);
+  if (optical.meanLuma < 102) {
+    // Full lift when p95Luma <= 185 (truly dark interior); tapers to 0 when p95Luma >= 225 (glossy black car in sun!)
+    const headroomFactor = clamp((225 - optical.p95Luma) / 40, 0, 1);
+    const rawBoost = clamp((110 - optical.meanLuma) / 185, 0, 0.26) * headroomFactor;
+    autoExposureOffset = rawBoost >= 0.02 ? rawBoost : 0;
+  } else if (optical.meanLuma > 174) {
+    // Only pull global exposure down if shadows are floated/washed out (protects white cars with crisp dark tires!)
+    const shadowFloatFactor = clamp((optical.p5Luma - 26) / 48, 0.12, 1);
+    const rawPull = clamp((optical.meanLuma - 170) / 210, 0, 0.22) * shadowFloatFactor;
+    autoExposureOffset = rawPull >= 0.02 ? -rawPull : 0;
   }
 
   let autoShadowsLift = 0;
-  if (optical.p5Luma < 24) {
-    autoShadowsLift = clamp((28 - optical.p5Luma) / 70, 0.05, 0.34);
+  if (optical.p5Luma < 22) {
+    autoShadowsLift = clamp((24 - optical.p5Luma) / 92, 0.03, 0.24);
   }
 
   let autoHighlightsRecover = 0;
-  if (optical.p95Luma > 232) {
-    autoHighlightsRecover = -clamp((optical.p95Luma - 224) / 75, 0.06, 0.35);
+  if (optical.p95Luma > 234) {
+    autoHighlightsRecover = -clamp((optical.p95Luma - 228) / 82, 0.04, 0.28);
   }
 
   // Neutralize strong color casts gently (warmthBias > 0 means yellow/orange cast -> cool slightly)
   let autoTempOffset = 0;
-  if (Math.abs(optical.warmthBias) > 10) {
-    autoTempOffset = clamp(-optical.warmthBias / 95, -0.26, 0.26);
+  if (Math.abs(optical.warmthBias) > 11) {
+    autoTempOffset = clamp(-optical.warmthBias / 110, -0.22, 0.22);
   }
 
   return {
@@ -1276,7 +1295,8 @@ export function analyzeEngineStartupAndRevs(
 
   const minRevSpanFrames = Math.max(5, Math.round(0.14 / frameDur));
   const maxOnsetLookback = Math.max(10, Math.round(0.45 / frameDur));
-  const maxCrackleTail = Math.max(16, Math.round(1.15 / frameDur));
+  const maxCrackleTail = Math.max(24, Math.round(2.35 / frameDur));
+  const maxCrackleGapFrames = Math.max(4, Math.round(0.34 / frameDur));
 
   const revMoments: EngineRevMoment[] = [];
   let rStart = -1;
@@ -1312,20 +1332,44 @@ export function analyzeEngineStartupAndRevs(
             break;
           }
         }
-        // Walk forward up to 1.15s to keep 100% of exhaust overrun crackles & pops ("пукоти при връщане на газта"), stopping before any later startup mask
+        // Walk forward up to 2.35s to keep 100% of exhaust overrun crackles & pops ("пукоти при връщане на газта"),
+        // bridging up to 340ms pauses between discrete RS6 / AMG / M overrun pops while stopping before any later startup mask!
         let tailF = f - 1;
-        const tailFloor = Math.max(activeThresh * 1.12, pkVal * 0.2);
-        const crackleFloor = Math.max(noiseFloor * 2.4, barkEnv[pkF] * 0.18);
+        const tailFloor = Math.max(activeThresh * 1.12, pkVal * 0.18);
+        const crackleFloor = Math.max(noiseFloor * 2.15, barkEnv[pkF] * 0.14);
         const maxTailBound =
           startupMaskStartF >= 0 && f <= startupMaskStartF
             ? Math.min(startupMaskStartF - 1, f + maxCrackleTail)
             : Math.min(activeEndF, f + maxCrackleTail);
-        for (let k = f; k <= maxTailBound; k++) {
-          if (roarWeighted[k] >= tailFloor || barkEnv[k] >= crackleFloor) {
+        let k = f;
+        while (k <= maxTailBound) {
+          const popTransient =
+            barkEnv[k] >= crackleFloor ||
+            (hasHighBand && hissEnv[k] >= noiseFloor * 2.4 && barkEnv[k] >= crackleFloor * 0.8);
+          if (roarWeighted[k] >= tailFloor || popTransient) {
             tailF = k;
-          } else if (k + 1 <= maxTailBound && barkEnv[k + 1] >= crackleFloor * 1.25) {
-            // Bridge 20-40ms gap between discrete RS6/AMG exhaust overrun pops!
-            tailF = k + 1;
+            k++;
+            continue;
+          }
+          // Look ahead up to 340ms for the next discrete exhaust overrun pop/crackle burst
+          let nextPopIdx = -1;
+          const lookEnd = Math.min(maxTailBound, k + maxCrackleGapFrames);
+          for (let m = k + 1; m <= lookEnd; m++) {
+            const prevBark = barkEnv[Math.max(0, m - 1)];
+            const isDiscretePop =
+              (barkEnv[m] >= crackleFloor * 1.14 && barkEnv[m] > prevBark * 1.1) ||
+              (hasHighBand &&
+                hissEnv[m] >= noiseFloor * 2.6 &&
+                barkEnv[m] >= crackleFloor * 0.92 &&
+                barkEnv[m] > prevBark * 1.08);
+            if (isDiscretePop) {
+              nextPopIdx = m;
+              break;
+            }
+          }
+          if (nextPopIdx >= 0) {
+            tailF = nextPopIdx;
+            k = nextPopIdx + 1;
           } else {
             break;
           }
@@ -1336,7 +1380,7 @@ export function analyzeEngineStartupAndRevs(
         const prev = revMoments[revMoments.length - 1];
         const crossesStartup =
           startupSec !== null && prev && prev.endSec <= startupSec && startSecVal >= startupSec;
-        if (prev && !crossesStartup && startSecVal <= prev.endSec + 0.16) {
+        if (prev && !crossesStartup && startSecVal <= prev.endSec + 0.18) {
           if (pkVal / maxRoarWeighted > prev.intensity) {
             prev.peakSec = round2(pkF * frameDur);
             prev.intensity = round2(clamp(pkVal / maxRoarWeighted, 0.1, 1));
@@ -1407,37 +1451,37 @@ export function analyzeEngineStartupAndRevs(
       (midEnv[fPk] + barkEnv[fPk] * 1.3) / Math.max(1e-5, lowEnv[fPk] + midEnv[fPk] + barkEnv[fPk]);
     const rpmSweepScore = clamp(0.45 + (peakHighRatio - onsetHighRatio) * 1.8, 0.2, 1);
 
-    // Post-peak exhaust overrun crackles/pops modulation in [peak .. peak + 1.0s]
-    const crEnd = Math.min(numFrames - 1, fPk + Math.round(1.0 / frameDur));
+    // Post-peak exhaust overrun crackles/pops modulation in [peak .. min(end, peak + 2.2s)]
+    const crEnd = Math.min(numFrames - 1, Math.max(f1, fPk + Math.round(2.2 / frameDur)));
     let crackleBursts = 0;
     let crackleEnergySum = 0;
     for (let k = fPk + 1; k <= crEnd; k++) {
       crackleEnergySum += barkEnv[k];
       if (
         k < crEnd &&
-        barkEnv[k] > barkEnv[k - 1] * 1.12 &&
+        barkEnv[k] > barkEnv[k - 1] * 1.1 &&
         barkEnv[k] >= barkEnv[k + 1] &&
-        barkEnv[k] > noiseFloor * 2.5
+        barkEnv[k] > noiseFloor * 2.2
       ) {
         crackleBursts++;
       }
     }
     const avgCrackle = crEnd > fPk ? crackleEnergySum / (crEnd - fPk) : 0;
     const crackleScore = clamp(
-      (avgCrackle / Math.max(1e-5, maxRoarWeighted * 0.35)) * 0.55 + Math.min(1, crackleBursts / 4) * 0.45,
+      (avgCrackle / Math.max(1e-5, maxRoarWeighted * 0.34)) * 0.45 + Math.min(1, crackleBursts / 5) * 0.55,
       0,
       1,
     );
 
-    // Duration sweet-spot bonus: rich 0.7s..4.2s throttle pulls beat tiny <0.3s accidental blips
+    // Duration sweet-spot bonus: rich 0.7s..4.8s throttle pulls + crackle tails beat tiny <0.3s accidental blips
     const durSecVal = Math.max(0.1, rm.endSec - rm.startSec);
     const durationFactor =
-      durSecVal < 0.35 ? 0.55 : durSecVal < 0.65 ? 0.82 : durSecVal <= 5.5 ? 1.0 : 0.92;
+      durSecVal < 0.35 ? 0.55 : durSecVal < 0.65 ? 0.82 : durSecVal <= 6.2 ? 1.0 : 0.92;
 
     const spanFramesCheck = spanCount > 0 ? 1 : 0.8;
     rm.qualityScore = round2(
       clamp(
-        (sustainedPower * 0.54 + rpmSweepScore * 0.24 + crackleScore * 0.22) *
+        (sustainedPower * 0.5 + rpmSweepScore * 0.22 + crackleScore * 0.28) *
           durationFactor *
           spanFramesCheck,
         0.05,
@@ -1495,7 +1539,7 @@ export function analyzeEngineStartupAndRevs(
       if (closeBefore || closeAfter) {
         const candStart = Math.min(groupStart, other.startSec);
         const candEnd = Math.max(groupEnd, other.endSec);
-        if (candEnd - candStart + 0.5 <= maxSliceDur + 0.35) {
+        if (candEnd - candStart + 0.5 <= maxSliceDur + 0.45) {
           groupStart = candStart;
           groupEnd = candEnd;
         }
@@ -1508,11 +1552,15 @@ export function analyzeEngineStartupAndRevs(
       return { startSec: round2(natStart), endSec: round2(Math.max(natStart + 0.25, natEnd)) };
     }
 
-    // Long throttle climb: anchor directly around `rev.peakSec` so redline + exhaust crackles are 100% preserved!
-    const desiredTailAfterPeak = clamp(natEnd - rev.peakSec, 0.85, maxSliceDur * 0.42);
+    // Long throttle climb: anchor directly around `rev.peakSec` so redline + up to 2.35s of exhaust crackles are 100% preserved!
+    const desiredTailAfterPeak = clamp(
+      natEnd - rev.peakSec,
+      0.95,
+      Math.max(1.85, maxSliceDur * 0.6),
+    );
     let rvEnd = Math.min(
       maxAllowedEnd,
-      Math.max(rev.peakSec + 0.75, Math.min(natEnd, rev.peakSec + desiredTailAfterPeak)),
+      Math.max(rev.peakSec + 0.85, Math.min(natEnd, rev.peakSec + desiredTailAfterPeak)),
     );
     let rvStart = Math.max(minAllowedStart, Math.max(natStart, rvEnd - maxSliceDur));
     if (rvEnd - rvStart < Math.min(maxSliceDur, natEnd - natStart)) {
@@ -1651,6 +1699,8 @@ export function classifyClipEngineAudioEvent(
   revSec: number | null;
   recommendedStartSec: number;
   recommendedEndSec: number;
+  spliceStartupWindow?: { startSec: number; endSec: number } | null;
+  spliceRevWindow?: { startSec: number; endSec: number } | null;
 } {
   const sr = Math.max(1000, sampleRate);
   const totalSec = round2(samples.length / sr);
@@ -1661,6 +1711,8 @@ export function classifyClipEngineAudioEvent(
       revSec: null,
       recommendedStartSec: 0,
       recommendedEndSec: Math.max(0.4, totalSec),
+      spliceStartupWindow: null,
+      spliceRevWindow: null,
     };
   }
 
@@ -1672,6 +1724,8 @@ export function classifyClipEngineAudioEvent(
       revSec: null,
       recommendedStartSec: 0,
       recommendedEndSec: totalSec,
+      spliceStartupWindow: null,
+      spliceRevWindow: null,
     };
   }
 
@@ -1689,6 +1743,8 @@ export function classifyClipEngineAudioEvent(
       revSec: null,
       recommendedStartSec: 0,
       recommendedEndSec: totalSec,
+      spliceStartupWindow: null,
+      spliceRevWindow: null,
     };
   }
 
@@ -1753,6 +1809,8 @@ export function classifyClipEngineAudioEvent(
         revSec: null,
         recommendedStartSec: 0,
         recommendedEndSec: totalSec,
+        spliceStartupWindow: null,
+        spliceRevWindow: null,
       };
     }
   }
@@ -1760,7 +1818,7 @@ export function classifyClipEngineAudioEvent(
   const analysis = analyzeEngineStartupAndRevs(
     samples,
     sr,
-    Math.min(6.2, Math.max(3.6, totalSec)),
+    Math.min(6.4, Math.max(3.8, totalSec)),
   );
 
   let hasStart = analysis.hasStartup;
@@ -1796,34 +1854,36 @@ export function classifyClipEngineAudioEvent(
     revSec: analysis.selectedGasStartSec ?? analysis.firstGasSec,
     recommendedStartSec: analysis.recommendedTrimStartSec,
     recommendedEndSec: analysis.recommendedTrimEndSec,
+    spliceStartupWindow: analysis.spliceStartupWindow,
+    spliceRevWindow: analysis.spliceRevWindow,
   };
 }
 
 /**
- * Guarantees across any list of video clips that NO throttle/gas-rev clip (`"rev"`) ever plays
- * BEFORE an engine-startup clip (`"startup"` or `"startup_and_rev"`).
- * All non-engine clips preserve their exact relative sequence.
+ * Guarantees across any list of video clips that:
+ * 1. Engine Startup clips (`"startup"` or `"startup_and_rev"`) ALWAYS play at the very start (`0.00s` / index `0`),
+ * 2. Throttle/Gas-Rev + Crackles clips (`"rev"`) play IMMEDIATELY after Startup (and NEVER before Startup),
+ * 3. All remaining non-engine B-roll / speech clips preserve their exact relative sequence right after!
  */
 export function enforceStartupBeforeRevClipOrder<
   T extends Pick<ClipOpticalSummary, "engineEventRole">,
 >(clips: ReadonlyArray<T>): T[] {
-  const firstRevIdx = clips.findIndex((c) => c.engineEventRole === "rev");
-  if (firstRevIdx < 0) return [...clips];
-
-  const hasLaterStartup = clips
-    .slice(firstRevIdx + 1)
-    .some((c) => c.engineEventRole === "startup" || c.engineEventRole === "startup_and_rev");
-  if (!hasLaterStartup) return [...clips];
-
-  const beforeRev = clips.slice(0, firstRevIdx);
-  const fromRevOnward = clips.slice(firstRevIdx);
-  const laterStartups = fromRevOnward.filter(
-    (c) => c.engineEventRole === "startup" || c.engineEventRole === "startup_and_rev",
-  );
-  const remaining = fromRevOnward.filter(
-    (c) => c.engineEventRole !== "startup" && c.engineEventRole !== "startup_and_rev",
-  );
-  return [...beforeRev, ...laterStartups, ...remaining];
+  const startups: T[] = [];
+  const revs: T[] = [];
+  const others: T[] = [];
+  for (const c of clips) {
+    if (c.engineEventRole === "startup" || c.engineEventRole === "startup_and_rev") {
+      startups.push(c);
+    } else if (c.engineEventRole === "rev") {
+      revs.push(c);
+    } else {
+      others.push(c);
+    }
+  }
+  if (startups.length === 0 && revs.length === 0) {
+    return [...clips];
+  }
+  return [...startups, ...revs, ...others];
 }
 
 /**
@@ -1858,6 +1918,160 @@ export function findPeakEngineWindow(
     endSec: round2(endSec),
     peakSec: analysis.peakGasSec,
   };
+}
+
+/**
+ * Shared 1:1 Browser + Server Transient-Protected Crackle-Safe Automotive Engine Denoiser:
+ * - Cleans steady background wind, phone-mic hiss, and pre-start / post-rev ambient floor by 8.5–13.5 dB
+ * - 0.0ms instant transient bypass on starter crank clicks and exhaust overrun crackles/pops (1.25–6.8 kHz high-crest spikes)
+ *   with a 45ms post-pop resonance hold so 100% of exhaust crackles remain razor-sharp!
+ * - Protects rhythmic low-mid V8/V6 idle pulses (48–900 Hz) from gain pumping.
+ */
+export function applyTransientProtectedEngineCleaner(
+  channels: Float32Array[],
+  sampleRate: number,
+  cleanupAmount = 0.2,
+): void {
+  if (!channels.length || channels[0].length < 512) return;
+  const sr = Math.max(8000, sampleRate);
+  const len = channels[0].length;
+  const ch0 = channels[0];
+  const ch1 = channels.length > 1 ? channels[1] : null;
+
+  const effectiveStrength = Math.max(0.25, Math.min(1.0, 0.42 + cleanupAmount * 0.58));
+  const maxReductionDb = 7.5 + effectiveStrength * 6.5;
+  const maxAttenGain = Math.pow(10, -maxReductionDb / 20);
+
+  const hop = Math.max(128, Math.round(sr * 0.01)); // 10ms micro-frames for crackle precision
+  const numFrames = Math.floor(len / hop);
+  if (numFrames < 6) return;
+
+  const rmsArr = new Float32Array(numFrames);
+  const crackleArr = new Float32Array(numFrames);
+  const bodyArr = new Float32Array(numFrames);
+  const crestArr = new Float32Array(numFrames);
+
+  const dt = 1 / sr;
+  const rcBodyLp = 1 / (2 * Math.PI * 900);
+  const aBodyLp = dt / (rcBodyLp + dt);
+  const rcBodyHp = 1 / (2 * Math.PI * 48);
+  const aBodyHp = rcBodyHp / (rcBodyHp + dt);
+  const rcCrackleHp = 1 / (2 * Math.PI * 1350);
+  const aCrackleHp = rcCrackleHp / (rcCrackleHp + dt);
+
+  let bodyLp = 0;
+  let bodyHpY = 0;
+  let bodyHpX = 0;
+  let crackHpY = 0;
+  let crackHpX = 0;
+
+  for (let f = 0; f < numFrames; f++) {
+    const base = f * hop;
+    let sumSq = 0;
+    let bodySq = 0;
+    let crackSq = 0;
+    let pk = 1e-6;
+    for (let i = 0; i < hop; i++) {
+      const s = ch1 ? 0.5 * (ch0[base + i] + ch1[base + i]) : ch0[base + i];
+      sumSq += s * s;
+      const absS = Math.abs(s);
+      if (absS > pk) pk = absS;
+
+      bodyHpY = aBodyHp * (bodyHpY + s - bodyHpX);
+      bodyHpX = s;
+      bodyLp = bodyLp + aBodyLp * (bodyHpY - bodyLp);
+      bodySq += bodyLp * bodyLp;
+
+      crackHpY = aCrackleHp * (crackHpY + s - crackHpX);
+      crackHpX = s;
+      crackSq += crackHpY * crackHpY;
+    }
+    const r = Math.sqrt(sumSq / hop);
+    rmsArr[f] = r;
+    bodyArr[f] = Math.sqrt(bodySq / hop);
+    crackleArr[f] = Math.sqrt(crackSq / hop);
+    crestArr[f] = pk / Math.max(1e-5, r);
+  }
+
+  const sortedRms = Array.from(rmsArr).sort((a, b) => a - b);
+  const sortedCrack = Array.from(crackleArr).sort((a, b) => a - b);
+  const peakRms = sortedRms[sortedRms.length - 1] || 0.01;
+  const noiseFloor = Math.max(
+    0.0008,
+    Math.min(peakRms * 0.24, sortedRms[Math.floor(sortedRms.length * 0.16)] || 0.0015),
+  );
+  const crackleNoiseFloor = Math.max(
+    0.0004,
+    sortedCrack[Math.floor(sortedCrack.length * 0.18)] || 0.0008,
+  );
+  const floorCeiling = noiseFloor * 1.22;
+  const gateThreshold = noiseFloor * (2.05 + cleanupAmount * 0.85);
+
+  const holdFramesAfterPop = Math.max(3, Math.round(0.045 / 0.01)); // 45ms post-crackle resonance hold
+  let popHoldCountdown = 0;
+
+  const attackCoeff = Math.exp(-0.01 / 0.0035); // 3.5ms ultra-fast opening
+  const releaseCoeff = Math.exp(-0.01 / 0.11); // 110ms smooth hiss decay
+  const envGain = new Float32Array(numFrames);
+  let curGain = -1;
+
+  for (let f = 0; f < numFrames; f++) {
+    const r = rmsArr[f];
+    const cr = crackleArr[f];
+    const prevCr = crackleArr[Math.max(0, f - 1)];
+    const body = bodyArr[f];
+    const crest = crestArr[f];
+
+    const isCrackleOrClick =
+      (cr > crackleNoiseFloor * 2.6 && (cr > prevCr * 1.25 || crest >= 3.15)) ||
+      (crest >= 3.6 && r > noiseFloor * 1.75);
+
+    if (isCrackleOrClick) {
+      popHoldCountdown = holdFramesAfterPop;
+    }
+
+    let target = 1.0;
+    if (popHoldCountdown > 0) {
+      target = 1.0;
+      curGain = 1.0;
+      popHoldCountdown--;
+    } else if (body >= gateThreshold * 1.12) {
+      target = 1.0;
+    } else if (r < gateThreshold) {
+      const tOpen = clamp((r - floorCeiling) / Math.max(1e-5, gateThreshold - floorCeiling), 0, 1);
+      const smoothOpen = tOpen * tOpen * (3 - 2 * tOpen);
+      target = maxAttenGain + (1 - maxAttenGain) * smoothOpen;
+    }
+
+    if (curGain < 0) {
+      curGain = target;
+    } else if (target > curGain) {
+      curGain = attackCoeff * curGain + (1 - attackCoeff) * target;
+    } else {
+      curGain = releaseCoeff * curGain + (1 - releaseCoeff) * target;
+    }
+    envGain[f] = curGain;
+  }
+
+  // 10ms lookahead pre-open right before any transient crackle or starter click so peak retention is 100.0%
+  for (let f = 0; f < numFrames - 1; f++) {
+    if (envGain[f + 1] > 0.985 && envGain[f] < 0.985) {
+      envGain[f] = 1.0;
+    }
+  }
+
+  for (let f = 0; f < numFrames; f++) {
+    const base = f * hop;
+    const end = Math.min(len, base + hop);
+    const g0 = envGain[f];
+    const g1 = f + 1 < numFrames ? envGain[f + 1] : g0;
+    const span = Math.max(1, end - base);
+    for (let i = 0; i < span; i++) {
+      const g = g0 + ((g1 - g0) * i) / span;
+      ch0[base + i] *= g;
+      if (ch1) ch1[base + i] *= g;
+    }
+  }
 }
 
 /**
@@ -2004,16 +2218,19 @@ export function matchCarListingsFromHints(
 }
 
 /**
- * Closed-form C1-smooth Cinema Speed Ramp Evaluator (`Fast Entry Whip -> Silky Hero Slow-Mo -> Fast Exit Whip`).
+ * Closed-form C2-smooth Quintic Cinema Speed Ramp Evaluator (`Fast Entry Whip -> Silky Hero Slow-Mo -> Fast Exit Whip`).
  *
  * Mathematical guarantees:
- * 1. Exact analytical antiderivative `R(u) = \int_0^u r(\tau) d\tau` normalized by `R(1)`:
+ * 1. Velocity profile `r(u)` uses Perlin's C2-continuous quintic polynomial `S5(s) = s^3*(6*s^2 - 15*s + 10)`
+ *    whose first AND second derivatives vanish at both endpoints (`S5'(0)=S5'(1)=0` and `S5''(0)=S5''(1)=0`),
+ *    making velocity `C2`-continuous and position `srcT(t)` `C3`-continuous (ZERO acceleration jerk at plateau joints!).
+ * 2. Exact analytical antiderivative `\int_0^s S5(\sigma) d\sigma = s^4*(s^2 - 3*s + 2.5)` normalized by `R(1)`:
  *    - `u = 0` -> `srcT === seg.startSec` (exact start, zero offset)
  *    - `u = 1` -> `srcT === seg.endSec` (exact end, zero drift or overshoot)
- * 2. Strictly positive velocity `r(u) >= 0.74 > 0` everywhere -> 100% monotonically increasing `srcT`
+ * 3. Strictly positive velocity `r(u) >= 0.70 > 0` everywhere -> 100% monotonically increasing `srcT`
  *    (forward-only GOP hardware decoding on iOS VideoToolbox, zero backward seeks!).
- * 3. Velocity-matched cut boundaries (`~1.88x` exit velocity matching `~1.88x` next-clip entry velocity)
- *    coupled with `0.74x` buttery showcase slow-motion across the middle 56% of every B-roll shot.
+ * 4. Velocity-matched cut boundaries (`~1.85x` exit velocity matching `~1.85x` next-clip entry velocity)
+ *    coupled with `~0.67x` buttery showcase slow-motion across the hero plateau.
  */
 export function evaluateCinemaSpeedRamp(
   seg: Pick<
@@ -2048,11 +2265,12 @@ export function evaluateCinemaSpeedRamp(
     };
   }
 
-  const alpha = 0.22; // 22% entry whip, 56% slow-mo hero plateau, 22% exit whip
-  const vIn = style === "hero_reveal" ? 1.06 : 1.88;
-  const vMid = 0.74;
-  const vOut = style === "gentle_settle" ? 0.94 : 1.88;
+  const alpha = 0.28; // 28% C2 quintic entry glide, 44% hero slow-mo plateau, 28% C2 quintic exit glide
+  const vIn = style === "hero_reveal" ? 1.06 : 1.94;
+  const vMid = 0.70;
+  const vOut = style === "gentle_settle" ? 0.94 : 1.94;
 
+  // Point-symmetry of S5(s) around (0.5, 0.5) ensures \int_0^1 S5(s) ds === 0.5 exactly
   const rAlpha = 0.5 * (vIn + vMid) * alpha;
   const rOneMinusAlpha = rAlpha + vMid * (1 - 2 * alpha);
   const rTotal = rOneMinusAlpha + 0.5 * (vOut + vMid) * alpha;
@@ -2061,21 +2279,25 @@ export function evaluateCinemaSpeedRamp(
   let integralCur: number;
 
   if (u <= alpha) {
-    const theta = (Math.PI * u) / alpha;
-    rCur = vMid + (vIn - vMid) * 0.5 * (1 + Math.cos(theta));
-    integralCur =
-      vMid * u + 0.5 * (vIn - vMid) * (u + (alpha / Math.PI) * Math.sin(theta));
+    const s = u / alpha;
+    const s3 = s * s * s;
+    const s4 = s3 * s;
+    const quintic = s3 * (s * (6 * s - 15) + 10); // S5(s): 0 -> 1
+    const quinticInt = s4 * (s * s - 3 * s + 2.5); // \int_0^s S5(\sigma) d\sigma: 0 -> 0.5
+    rCur = vIn - (vIn - vMid) * quintic;
+    integralCur = vIn * u - (vIn - vMid) * alpha * quinticInt;
   } else if (u <= 1 - alpha) {
     rCur = vMid;
     integralCur = rAlpha + vMid * (u - alpha);
   } else {
     const xi = u - (1 - alpha);
-    const theta = (Math.PI * xi) / alpha;
-    rCur = vMid + (vOut - vMid) * 0.5 * (1 - Math.cos(theta));
-    integralCur =
-      rOneMinusAlpha +
-      vMid * xi +
-      0.5 * (vOut - vMid) * (xi - (alpha / Math.PI) * Math.sin(theta));
+    const s = xi / alpha;
+    const s3 = s * s * s;
+    const s4 = s3 * s;
+    const quintic = s3 * (s * (6 * s - 15) + 10); // S5(s): 0 -> 1
+    const quinticInt = s4 * (s * s - 3 * s + 2.5); // \int_0^s S5(\sigma) d\sigma: 0 -> 0.5
+    rCur = vMid + (vOut - vMid) * quintic;
+    integralCur = rOneMinusAlpha + vMid * xi + (vOut - vMid) * alpha * quinticInt;
   }
 
   const p = clamp(integralCur / Math.max(1e-6, rTotal), 0, 1);
@@ -2271,16 +2493,559 @@ export function selectBestClipSubwindow(
 }
 
 /**
+ * Selects the sharpest, steadiest subwindow `[startSec, endSec]` inside `clip`:
+ * - When `anchorKeyframeSec` is provided (e.g. an intra-clip keyframe where the camera shows
+ *   the 360° camera screen or Head-Up Display), locks the subwindow around `anchorKeyframeSec`
+ *   while optimizing steadiness and sharpness!
+ * - Otherwise delegates to `selectBestClipSubwindow`.
+ */
+export function selectFeatureMatchedSubwindow(
+  clip: Pick<
+    ClipOpticalSummary,
+    | "duration"
+    | "trimStartSec"
+    | "trimEndSec"
+    | "subjectCenterX"
+    | "subjectCenterY"
+    | "qualityTimeline"
+    | "autoTrimApplied"
+  >,
+  desiredSpanSec: number,
+  anchorKeyframeSec?: number | null,
+  opts?: { ignoreAutoTrimBounds?: boolean },
+): {
+  startSec: number;
+  endSec: number;
+  cropXRatio: number;
+  cropYRatio: number;
+  windowScore: number;
+} {
+  if (anchorKeyframeSec == null || !Number.isFinite(anchorKeyframeSec)) {
+    return selectBestClipSubwindow(clip, desiredSpanSec, opts);
+  }
+
+  const dur = Math.max(0.4, clip.duration);
+  const useFullClip =
+    Boolean(opts?.ignoreAutoTrimBounds && clip.autoTrimApplied) ||
+    (clip.trimStartSec <= 0.03 && Math.abs((clip.trimEndSec || dur) - dur) <= 0.06);
+  const boundMin = useFullClip ? 0 : clamp(clip.trimStartSec, 0, Math.max(0, dur - 0.4));
+  const boundMax = useFullClip
+    ? dur
+    : clamp(clip.trimEndSec > boundMin + 0.3 ? clip.trimEndSec : dur, boundMin + 0.3, dur);
+  const availSpan = Math.max(0.4, boundMax - boundMin);
+  const targetSpan = clamp(desiredSpanSec, Math.min(1.0, availSpan), availSpan);
+
+  const anchor = clamp(anchorKeyframeSec, boundMin, boundMax);
+  // Keep `anchor` comfortably inside the chosen window (`~38%` into the shot so viewer sees it immediately)
+  const minStartContainingAnchor = clamp(
+    anchor - targetSpan * 0.72,
+    boundMin,
+    Math.max(boundMin, boundMax - targetSpan),
+  );
+  const maxStartContainingAnchor = clamp(
+    anchor - targetSpan * 0.18,
+    minStartContainingAnchor,
+    Math.max(boundMin, boundMax - targetSpan),
+  );
+
+  const qt = clip.qualityTimeline;
+  const fallbackX = clamp(clip.subjectCenterX ?? 0.5, 0.12, 0.88);
+  const fallbackY = clamp(clip.subjectCenterY ?? 0.52, 0.24, 0.76);
+
+  if (!qt || qt.length < 2) {
+    const startSec = round2(
+      clamp(anchor - targetSpan * 0.38, boundMin, Math.max(boundMin, boundMax - targetSpan)),
+    );
+    const endSec = round2(Math.min(boundMax, Math.max(startSec + 0.4, startSec + targetSpan)));
+    return {
+      startSec,
+      endSec,
+      cropXRatio: round2(fallbackX),
+      cropYRatio: round2(fallbackY),
+      windowScore: 0.84,
+    };
+  }
+
+  let bestStart = clamp(
+    anchor - targetSpan * 0.38,
+    minStartContainingAnchor,
+    maxStartContainingAnchor,
+  );
+  let bestScore = -1e9;
+  let bestCropX = fallbackX;
+  let bestCropY = fallbackY;
+  const probeCount = 5;
+
+  for (let p = 0; p <= probeCount; p++) {
+    const s =
+      minStartContainingAnchor +
+      ((maxStartContainingAnchor - minStartContainingAnchor) * p) / Math.max(1, probeCount);
+    const e = Math.min(boundMax, s + targetSpan);
+    const inWin = qt.filter((q) => q.tSec >= s - 0.25 && q.tSec <= e + 0.25);
+    const samples = inWin.length > 0 ? inWin : qt;
+    let sumScore = 0;
+    let cxSum = 0;
+    let cySum = 0;
+    let wSum = 0;
+    for (const q of samples) {
+      const shakePen = q.motionScore > 0.24 ? (q.motionScore - 0.24) * 1.4 : 0;
+      sumScore += q.score - shakePen;
+      const w = Math.max(0.1, q.score);
+      cxSum += q.centerX * w;
+      cySum += q.centerY * w;
+      wSum += w;
+    }
+    const avgScore = sumScore / samples.length;
+    if (avgScore > bestScore) {
+      bestScore = avgScore;
+      bestStart = s;
+      bestCropX = wSum > 0 ? clamp(cxSum / wSum, 0.12, 0.88) : fallbackX;
+      bestCropY = wSum > 0 ? clamp(cySum / wSum, 0.24, 0.76) : fallbackY;
+    }
+  }
+
+  const finalStart = round2(bestStart);
+  const finalEnd = round2(Math.min(boundMax, Math.max(finalStart + 0.4, bestStart + targetSpan)));
+  return {
+    startSec: finalStart,
+    endSec: finalEnd,
+    cropXRatio: round2(bestCropX),
+    cropYRatio: round2(bestCropY),
+    windowScore: round2(clamp(bestScore, 0.1, 1)),
+  };
+}
+
+interface SpokenDirectorVisualSlot {
+  outStart: number;
+  outEnd: number;
+  zone: PhotoZone;
+  featureKey: string | null;
+  preferredTags: PhotoShotTag[];
+  text: string;
+  isEngineCoverSlot?: boolean;
+}
+
+/**
+ * Splits a Bulgarian voiceover script (or exact synthesized `timedSegments` + `wordTimings`)
+ * into chronological visual target slots starting at `narratorStartEstSec`, separating both
+ * punctuation clauses and conjunction-joined distinct features (e.g. `"360-градусови камери и Head-Up дисплей"`).
+ */
+function extractSpokenVisualSlotsForDirector(params: {
+  voiceoverText?: string;
+  timedSegments?: ReadonlyArray<ScriptSegment>;
+  wordTimings?: ReadonlyArray<WordTiming>;
+  narratorPlacements?: ReadonlyArray<{
+    startSec: number;
+    endSec: number;
+    outStart: number;
+    outEnd: number;
+  }>;
+  narratorStartEstSec: number;
+  ttsDurationSec: number;
+}): SpokenDirectorVisualSlot[] {
+  const mapTtsTimeToOutput = (ttsSec: number): number => {
+    const placements = params.narratorPlacements;
+    if (placements && placements.length > 0) {
+      for (const pl of placements) {
+        if (ttsSec >= pl.startSec - 0.04 && ttsSec <= pl.endSec + 0.04) {
+          const offset = clamp(ttsSec - pl.startSec, 0, Math.max(0, pl.endSec - pl.startSec));
+          return round2(pl.outStart + offset);
+        }
+      }
+      const last = placements[placements.length - 1];
+      if (ttsSec > last.endSec) {
+        return round2(last.outEnd + (ttsSec - last.endSec));
+      }
+      return round2(placements[0].outStart + Math.max(0, ttsSec - placements[0].startSec));
+    }
+    return round2(params.narratorStartEstSec + Math.max(0, ttsSec));
+  };
+
+  const splitTextPhraseOnDistinctFeatures = (
+    phrase: string,
+    baseZone: PhotoZone,
+  ): Array<{ text: string; zone: PhotoZone; featureKey: string | null; preferredTags: PhotoShotTag[] }> => {
+    const tokens = phrase.trim().split(/\s+/).filter(Boolean);
+    if (tokens.length >= 3) {
+      for (let k = 1; k < tokens.length - 1; k++) {
+        const cleanTok = tokens[k].replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "").toLowerCase();
+        if (cleanTok === "и" || cleanTok === "плюс" || cleanTok === "както" || cleanTok === "също") {
+          const prevClean = tokens[k - 1].replace(/[^\p{L}\p{N}]/gu, "").toLowerCase();
+          if (/^(?:сто|двеста|триста|четиристотин|петстотин|хиляда|хиляди|\d+)$/iu.test(prevClean)) {
+            continue;
+          }
+          const leftText = tokens.slice(0, k).join(" ");
+          const rightText = tokens.slice(k).join(" ");
+          const leftFeat = detectVisualFeatureFromText(leftText, baseZone);
+          const rightFeat = detectVisualFeatureFromText(rightText, leftFeat.zone);
+          if (
+            leftFeat.featureKey !== null &&
+            rightFeat.featureKey !== null &&
+            leftFeat.featureKey !== rightFeat.featureKey
+          ) {
+            return [
+              {
+                text: leftText,
+                zone: leftFeat.zone,
+                featureKey: leftFeat.featureKey,
+                preferredTags: leftFeat.preferredTags,
+              },
+              ...splitTextPhraseOnDistinctFeatures(rightText, leftFeat.zone),
+            ];
+          }
+        }
+      }
+    }
+    const feat = detectVisualFeatureFromText(phrase, baseZone);
+    return [
+      {
+        text: phrase,
+        zone: feat.zone,
+        featureKey: feat.featureKey,
+        preferredTags: feat.preferredTags,
+      },
+    ];
+  };
+
+  const rawSlots: SpokenDirectorVisualSlot[] = [];
+
+  // Path A: Exact synthesized TTS `timedSegments` + `wordTimings`
+  if (params.timedSegments && params.timedSegments.length > 0) {
+    const allWords = params.wordTimings || [];
+    for (const seg of params.timedSegments) {
+      const sStart = seg.startSec ?? 0;
+      const sEnd = Math.max(sStart + 0.4, seg.endSec ?? sStart + 3.0);
+      const segWords = allWords.filter((w) => w.segmentId === seg.id);
+
+      if (segWords.length >= 2) {
+        interface WordGroup {
+          startTts: number;
+          endTts: number;
+          words: WordTiming[];
+          zone: PhotoZone;
+        }
+        const punctGroups: WordGroup[] = [];
+        let cur: WordTiming[] = [];
+        for (let wi = 0; wi < segWords.length; wi++) {
+          const w = segWords[wi];
+          cur.push(w);
+          const endsPhrase = /[.!?…—–,;:]$/.test(w.word.trim());
+          const isLast = wi === segWords.length - 1;
+          if (isLast || endsPhrase) {
+            const gStart = punctGroups.length === 0 ? sStart : punctGroups[punctGroups.length - 1].endTts;
+            const gEnd = isLast
+              ? sEnd
+              : Math.min(sEnd, (w.end + (segWords[wi + 1]?.start ?? w.end)) * 0.5);
+            punctGroups.push({
+              startTts: gStart,
+              endTts: Math.max(gStart + 0.2, gEnd),
+              words: [...cur],
+              zone: seg.zone,
+            });
+            cur = [];
+          }
+        }
+
+        const splitWordGroup = (g: WordGroup): SpokenDirectorVisualSlot[] => {
+          if (g.words.length >= 3) {
+            for (let k = 1; k < g.words.length - 1; k++) {
+              const cleanTok = g.words[k].word
+                .replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "")
+                .toLowerCase();
+              if (cleanTok === "и" || cleanTok === "плюс" || cleanTok === "както" || cleanTok === "също") {
+                const prevClean = g.words[k - 1].word.replace(/[^\p{L}\p{N}]/gu, "").toLowerCase();
+                if (/^(?:сто|двеста|триста|четиристотин|петстотин|хиляда|хиляди|\d+)$/iu.test(prevClean)) {
+                  continue;
+                }
+                const leftW = g.words.slice(0, k);
+                const rightW = g.words.slice(k);
+                const leftText = leftW.map((x) => x.word).join(" ");
+                const rightText = rightW.map((x) => x.word).join(" ");
+                const leftFeat = detectVisualFeatureFromText(leftText, g.zone);
+                const rightFeat = detectVisualFeatureFromText(rightText, leftFeat.zone);
+                if (
+                  leftFeat.featureKey !== null &&
+                  rightFeat.featureKey !== null &&
+                  leftFeat.featureKey !== rightFeat.featureKey
+                ) {
+                  const splitTts = clamp(
+                    (g.words[k - 1].end + g.words[k].start) * 0.5,
+                    g.startTts + 0.2,
+                    g.endTts - 0.2,
+                  );
+                  return [
+                    {
+                      outStart: mapTtsTimeToOutput(g.startTts),
+                      outEnd: mapTtsTimeToOutput(splitTts),
+                      zone: leftFeat.zone,
+                      featureKey: leftFeat.featureKey,
+                      preferredTags: leftFeat.preferredTags,
+                      text: leftText,
+                    },
+                    ...splitWordGroup({
+                      startTts: splitTts,
+                      endTts: g.endTts,
+                      words: rightW,
+                      zone: leftFeat.zone,
+                    }),
+                  ];
+                }
+              }
+            }
+          }
+          const txt = g.words.map((x) => x.word).join(" ");
+          const feat = detectVisualFeatureFromText(txt, g.zone);
+          return [
+            {
+              outStart: mapTtsTimeToOutput(g.startTts),
+              outEnd: mapTtsTimeToOutput(g.endTts),
+              zone: feat.zone,
+              featureKey: feat.featureKey,
+              preferredTags: feat.preferredTags,
+              text: txt,
+            },
+          ];
+        };
+
+        for (const pg of punctGroups) {
+          rawSlots.push(...splitWordGroup(pg));
+        }
+      } else {
+        const subPhrases = seg.text
+          .split(/(?<=[.!?…—–,;:]+)\s+/u)
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .flatMap((p) => splitTextPhraseOnDistinctFeatures(p, seg.zone));
+        const totalChars = Math.max(1, subPhrases.reduce((acc, p) => acc + Math.max(4, p.text.length), 0));
+        let curTts = sStart;
+        const segDur = Math.max(0.4, sEnd - sStart);
+        for (let i = 0; i < subPhrases.length; i++) {
+          const sp = subPhrases[i];
+          const nextTts =
+            i === subPhrases.length - 1
+              ? sEnd
+              : curTts + (segDur * Math.max(4, sp.text.length)) / totalChars;
+          rawSlots.push({
+            outStart: mapTtsTimeToOutput(curTts),
+            outEnd: mapTtsTimeToOutput(nextTts),
+            zone: sp.zone,
+            featureKey: sp.featureKey,
+            preferredTags: sp.preferredTags,
+            text: sp.text,
+          });
+          curTts = nextTts;
+        }
+      }
+    }
+  } else if (params.voiceoverText && params.voiceoverText.trim().length >= 8) {
+    // Path B: Proportional word-weighted clause timing directly from `voiceoverText` (live UI & pre-TTS preview)
+    const paragraphs = params.voiceoverText
+      .split(/\n{2,}/)
+      .map((p) => p.trim())
+      .filter(Boolean);
+    let runningZone: PhotoZone = "exterior";
+    const parsedAtoms: Array<{
+      text: string;
+      zone: PhotoZone;
+      featureKey: string | null;
+      preferredTags: PhotoShotTag[];
+      weight: number;
+    }> = [];
+
+    for (const para of paragraphs) {
+      runningZone = detectZoneFromBulgarianText(para, runningZone);
+      const roughClauses = para
+        .split(/(?<=[.!?…—–,;:]+)\s+/u)
+        .map((c) => c.trim())
+        .filter(Boolean);
+      for (const rc of roughClauses) {
+        const subAtoms = splitTextPhraseOnDistinctFeatures(rc, runningZone);
+        for (const sa of subAtoms) {
+          runningZone = sa.zone;
+          const wordCount = sa.text.split(/\s+/).filter(Boolean).length;
+          parsedAtoms.push({
+            ...sa,
+            weight: Math.max(2.5, wordCount * 1.0 + sa.text.length * 0.08),
+          });
+        }
+      }
+    }
+
+    if (parsedAtoms.length > 0) {
+      const totalWords = params.voiceoverText.trim().split(/\s+/).filter(Boolean).length;
+      const effectiveVoiceDur =
+        params.ttsDurationSec > 0.5 ? params.ttsDurationSec : Math.max(3.5, totalWords * 0.42);
+      const totalWeight = Math.max(1, parsedAtoms.reduce((acc, a) => acc + a.weight, 0));
+      let curTts = 0;
+      for (let i = 0; i < parsedAtoms.length; i++) {
+        const a = parsedAtoms[i];
+        const nextTts =
+          i === parsedAtoms.length - 1
+            ? effectiveVoiceDur
+            : curTts + (effectiveVoiceDur * a.weight) / totalWeight;
+        rawSlots.push({
+          outStart: round2(params.narratorStartEstSec + curTts),
+          outEnd: round2(params.narratorStartEstSec + nextTts),
+          zone: a.zone,
+          featureKey: a.featureKey,
+          preferredTags: a.preferredTags,
+          text: a.text,
+        });
+        curTts = nextTts;
+      }
+    }
+  }
+
+  // Coalesce tiny un-featured filler clauses (< 1.15s) into adjacent clauses of the same zone
+  // while keeping EVERY specific feature clause (`camera_screen`, `head_up`, `wheels`, etc.) intact!
+  const cleaned: SpokenDirectorVisualSlot[] = [];
+  for (let i = 0; i < rawSlots.length; i++) {
+    const s = { ...rawSlots[i] };
+    if (s.outEnd - s.outStart < 0.2) s.outEnd = round2(s.outStart + 0.2);
+    if (
+      s.featureKey === null &&
+      s.outEnd - s.outStart < 1.15 &&
+      i + 1 < rawSlots.length &&
+      rawSlots[i + 1].zone === s.zone
+    ) {
+      rawSlots[i + 1] = {
+        ...rawSlots[i + 1],
+        outStart: s.outStart,
+        text: `${s.text} ${rawSlots[i + 1].text}`.trim(),
+      };
+      continue;
+    }
+    if (
+      cleaned.length > 0 &&
+      s.featureKey === null &&
+      cleaned[cleaned.length - 1].featureKey === null &&
+      cleaned[cleaned.length - 1].zone === s.zone &&
+      s.outEnd - cleaned[cleaned.length - 1].outStart <= 4.2
+    ) {
+      cleaned[cleaned.length - 1].outEnd = Math.max(cleaned[cleaned.length - 1].outEnd, s.outEnd);
+      cleaned[cleaned.length - 1].text = `${cleaned[cleaned.length - 1].text} ${s.text}`.trim();
+      continue;
+    }
+    cleaned.push(s);
+  }
+
+  return cleaned;
+}
+
+/**
+ * Scores how strongly a video clip (including its intra-clip `keyframeVisions` and `detectedInteriorFeaturesBg`)
+ * matches a spoken visual clause (`360° camera`, `Head-Up Display`, `gauges`, `seats`, `wheels`, `interior`, `exterior`).
+ */
+function scoreClipAgainstSpokenSlot(
+  clip: ClipOpticalSummary,
+  slot: SpokenDirectorVisualSlot,
+  usedAnchorSecsOnClip?: ReadonlyArray<number>,
+): {
+  score: number;
+  anchorSec: number | null;
+  matchedZone: PhotoZone;
+  matchedShotTag: PhotoShotTag | undefined;
+} {
+  const clipZone: PhotoZone = clip.zone || inferZoneFromShotTag(clip.shotTag) || "exterior";
+  const clipTag = clip.shotTag;
+  const isAnchorFree = (t: number) =>
+    !usedAnchorSecsOnClip || usedAnchorSecsOnClip.every((u) => Math.abs(u - t) >= 1.05);
+
+  let bestScore = -1e6;
+  let bestAnchor: number | null = null;
+  let bestZone: PhotoZone = clipZone;
+  let bestTag: PhotoShotTag | undefined = clipTag;
+
+  const evaluateCandidate = (
+    candZone: PhotoZone,
+    candTag: PhotoShotTag | undefined,
+    candAnchor: number | null,
+    confWeight: number,
+  ) => {
+    if (candAnchor !== null && !isAnchorFree(candAnchor)) return;
+    let sc = 0;
+    if (slot.featureKey !== null) {
+      const p0 = slot.preferredTags[0];
+      const p1 = slot.preferredTags[1];
+      const p2 = slot.preferredTags[2];
+      const hasMultiKeyframes = Boolean(clip.keyframeVisions && clip.keyframeVisions.length >= 2);
+      if (candTag && candTag === p0) {
+        sc += candAnchor !== null && hasMultiKeyframes ? 190 : candAnchor === null ? 185 : 178;
+      } else if (candTag && p1 && candTag === p1) sc += 62;
+      else if (candTag && p2 && candTag === p2) sc += 26;
+
+      // Also check recognized Bulgarian interior feature strings & exact badge text on the clip
+      if (candAnchor === null) {
+        const textHints = [
+          ...(clip.detectedInteriorFeaturesBg || []),
+          clip.exactBadgeBg || "",
+          clip.shotLabelBg || "",
+          clip.filename || "",
+        ].join(" ");
+        if (textHints.trim()) {
+          const hintFeat = detectVisualFeatureFromText(textHints, candZone);
+          if (hintFeat.featureKey === slot.featureKey) {
+            sc = Math.max(sc, 165);
+          }
+        }
+      }
+
+      sc += candZone === slot.zone ? 36 : -125;
+    } else {
+      // Generic Exterior / Interior / Leasing clause: match zone & save detail close-ups (360°, HUD) for their own spoken clauses!
+      sc += candZone === slot.zone ? 78 : -115;
+      if (candTag) {
+        const prefIdx = slot.preferredTags.indexOf(candTag);
+        if (prefIdx === 0) sc += 32;
+        else if (prefIdx === 1) sc += 22;
+        else if (prefIdx === 2) sc += 14;
+        if (DETAIL_CLOSEUP_SHOT_TAGS.has(candTag) && !slot.isEngineCoverSlot) {
+          sc -= 58;
+        }
+      }
+      if (slot.isEngineCoverSlot && (candTag === "ext_exhaust" || candTag === "ext_rear" || candTag === "ext_front_hero")) {
+        sc += 48;
+      }
+    }
+    sc += confWeight * 6;
+    if (sc > bestScore) {
+      bestScore = sc;
+      bestAnchor = candAnchor;
+      bestZone = candZone;
+      bestTag = candTag;
+    }
+  };
+
+  if (!usedAnchorSecsOnClip || usedAnchorSecsOnClip.length === 0) {
+    evaluateCandidate(clipZone, clipTag, null, clip.zoneConfidence ?? 0.85);
+  }
+  if (!clip.manualZoneOverride && clip.keyframeVisions && clip.keyframeVisions.length > 0) {
+    for (const kf of clip.keyframeVisions) {
+      if (kf.confidence < 0.52) continue;
+      evaluateCandidate(kf.zone, kf.shotTag, kf.tSec, kf.confidence);
+    }
+  }
+
+  return {
+    score: bestScore,
+    anchorSec: bestAnchor,
+    matchedZone: bestZone,
+    matchedShotTag: bestTag,
+  };
+}
+
+/**
  * Builds the guaranteed ALL-CLIPS render timeline.
  *
  * Key invariants enforced by construction:
  * 1. EVERY included clip (`0 .. N-1`) is GUARANTEED to appear in `segments` — ZERO dropped clips!
- * 2. Any clip with human speech (`audioRole === "speech"` or `hasHumanSpeech`) keeps its full
+ * 2. Engine Startup (`"startup"` / `"startup_and_rev"`) ALWAYS starts at `0.00s`, immediately followed by
+ *    Throttle/Gas Rev + Crackles (`"rev"`) at real `1.0x` pitch BEFORE AI Narrator begins!
+ * 3. Any clip with human speech (`audioRole === "speech"` or `hasHumanSpeech`) keeps its full
  *    spoken range at `speed = 1.0` so the person is NEVER cut off or pitch-shifted!
- * 3. Non-speech B-roll clips receive optical quality-guided subwindow selection (`selectBestClipSubwindow`),
- *    crisp rhythmic pacing, 9:16 subject-centered `(cropXRatio, cropYRatio)` framing, and analytical Cinema Speed Ramps.
- * 4. If a car engine sound is enabled, it is cleanly scheduled (intro hook, synced to its source clip,
- *    custom time, or smartest non-speech window) with automatic ducking windows for competing audio.
+ * 4. When `voiceoverText` or synthesized `timedSegments` / `wordTimings` are provided, non-speech B-roll
+ *    clips (and intra-clip recognized keyframes such as 360° Cameras `int_camera_screen` & Head-Up Display `int_hud`)
+ *    are semantically matched AND duration-aligned to the exact timestamps where the narrator speaks about them!
  */
 export function buildAllClipsTimeline(params: {
   clips: ReadonlyArray<ClipOpticalSummary>;
@@ -2289,6 +3054,15 @@ export function buildAllClipsTimeline(params: {
   ttsDurationSec: number;
   outroEnabled: boolean;
   speedRampsEnabled?: boolean;
+  voiceoverText?: string;
+  timedSegments?: ReadonlyArray<ScriptSegment>;
+  wordTimings?: ReadonlyArray<WordTiming>;
+  narratorPlacements?: ReadonlyArray<{
+    startSec: number;
+    endSec: number;
+    outStart: number;
+    outEnd: number;
+  }>;
   aiSuggestions?: ReadonlyArray<{
     clipIndex: number;
     startSec: number;
@@ -2315,7 +3089,7 @@ export function buildAllClipsTimeline(params: {
     };
   }
 
-  // CRITICAL ORDER INVARIANT: Never allow a Throttle/Gas Rev clip ("rev") to play BEFORE an Engine Startup clip ("startup" / "startup_and_rev")!
+  // CRITICAL ORDER INVARIANT: Startup ALWAYS at 0.00s (index 0), Gas Rev + Crackles IMMEDIATELY after (index 1)!
   const enabledClips = enforceStartupBeforeRevClipOrder(rawEnabledClips);
 
   const useSpeedRamps = params.speedRampsEnabled !== false;
@@ -2326,169 +3100,7 @@ export function buildAllClipsTimeline(params: {
     }
   }
 
-  // Build ordered segments guaranteeing 100% of enabled clips are present!
-  const rawSegments: Array<Omit<DirectorCutSegment, "idx" | "outStart" | "outEnd">> = [];
-
-  // Crisp rhythmic B-roll window length based on clip count (tight, punchy cuts on 14-20 clip shoots!)
-  const idealBrollSpanSec =
-    enabledClips.length >= 14
-      ? 1.95
-      : enabledClips.length >= 9
-        ? 2.35
-        : enabledClips.length >= 6
-          ? 2.85
-          : enabledClips.length >= 4
-            ? 3.5
-            : 4.4;
-
-  for (const clip of enabledClips) {
-    const ai = aiByClip.get(clip.clipIndex);
-    const clipIsSpeech =
-      clip.audioRole === "speech" ||
-      (clip.hasHumanSpeech && clip.audioRole !== "car_sound" && params.voiceConfig.preserveAllSpeech);
-    const clipHasEngineEvent =
-      Boolean(clip.engineEventRole && clip.engineEventRole !== "none") && !clipIsSpeech;
-    const clipIsCarSound =
-      clip.audioRole === "car_sound" ||
-      clipHasEngineEvent ||
-      (params.carSoundConfig.enabled &&
-        params.carSoundConfig.sourceMode === "from_clip" &&
-        params.carSoundConfig.sourceClipIndex === clip.clipIndex);
-
-    const userMinStart = clamp(clip.trimStartSec, 0, Math.max(0, clip.duration - 0.4));
-    const userMaxEnd = clamp(
-      clip.trimEndSec > userMinStart + 0.3 ? clip.trimEndSec : clip.duration,
-      userMinStart + 0.3,
-      clip.duration,
-    );
-    const userUntouchedTrim =
-      clip.trimStartSec <= 0.03 && Math.abs(userMaxEnd - clip.duration) <= 0.06;
-    const isAutoManagedTrim = userUntouchedTrim || Boolean(clip.autoTrimApplied);
-
-    let startSec = userMinStart;
-    let endSec = userMaxEnd;
-    let speed = 1.0;
-    let segCropX = clamp(ai?.cropXRatio ?? clip.subjectCenterX, 0.12, 0.88);
-    let segCropY = clamp(clip.subjectCenterY ?? 0.52, 0.24, 0.76);
-
-    if (clipIsSpeech) {
-      // NEVER cut a speaking person off and NEVER speed-shift their voice!
-      if (clip.speechIntervals.length > 0 && params.voiceConfig.preserveAllSpeech) {
-        const firstSpeech = clip.speechIntervals[0].startSec;
-        const lastSpeech = clip.speechIntervals[clip.speechIntervals.length - 1].endSec;
-        startSec = Math.max(userMinStart, Math.min(startSec, Math.max(0, firstSpeech - 0.25)));
-        endSec = Math.min(userMaxEnd, Math.max(endSec, Math.min(clip.duration, lastSpeech + 0.35)));
-      }
-      speed = 1.0;
-    } else if (clipIsCarSound) {
-      // Keep the trimmed car sound window intact at real 1.0x speed so engine pitch stays 100% real!
-      if (
-        params.carSoundConfig.enabled &&
-        params.carSoundConfig.sourceMode === "from_clip" &&
-        params.carSoundConfig.sourceClipIndex === clip.clipIndex
-      ) {
-        startSec = clamp(params.carSoundConfig.trimStartSec, 0, Math.max(0, clip.duration - 0.4));
-        endSec = clamp(
-          params.carSoundConfig.trimEndSec,
-          startSec + 0.5,
-          clip.duration,
-        );
-      } else if (clipHasEngineEvent && clip.optimalStartSec != null && clip.optimalEndSec != null && userUntouchedTrim) {
-        startSec = clamp(clip.optimalStartSec, 0, Math.max(0, clip.duration - 0.4));
-        endSec = clamp(clip.optimalEndSec, startSec + 0.5, clip.duration);
-      }
-      if (clip.qualityTimeline && clip.qualityTimeline.length >= 3) {
-        const refined = selectBestClipSubwindow(clip, Math.max(0.6, endSec - startSec), {
-          ignoreAutoTrimBounds: false,
-        });
-        segCropX = refined.cropXRatio;
-        segCropY = refined.cropYRatio;
-      }
-      speed = 1.0;
-    } else if (ai) {
-      // Non-speech B-roll clip: respect AI's best range within user's trim bounds
-      startSec = clamp(ai.startSec, userMinStart, Math.max(userMinStart, userMaxEnd - 0.6));
-      endSec = clamp(ai.endSec, startSec + 0.6, userMaxEnd);
-      speed = clamp(ai.speed ?? 1.0, 0.85, 1.25);
-    } else if (isAutoManagedTrim) {
-      // Pro-Editor quality-guided B-roll subwindow selector: picks sharpest, steadiest action moment!
-      const bestWin = selectBestClipSubwindow(clip, idealBrollSpanSec, {
-        ignoreAutoTrimBounds: true,
-      });
-      startSec = bestWin.startSec;
-      endSec = bestWin.endSec;
-      segCropX = bestWin.cropXRatio;
-      segCropY = bestWin.cropYRatio;
-      speed = 1.0;
-    } else {
-      // User manually entered custom trimStartSec..trimEndSec: honor their exact trim & refine crop centroid
-      if (clip.qualityTimeline && clip.qualityTimeline.length >= 3) {
-        const refined = selectBestClipSubwindow(clip, userMaxEnd - userMinStart, {
-          ignoreAutoTrimBounds: false,
-        });
-        segCropX = refined.cropXRatio;
-        segCropY = refined.cropYRatio;
-      }
-      speed = 1.0;
-    }
-
-    if (endSec - startSec < 0.4) {
-      startSec = 0;
-      endSec = Math.max(0.4, clip.duration);
-    }
-
-    const keepOriginalAudio =
-      clip.hasAudioTrack &&
-      (clipIsSpeech ||
-        params.voiceConfig.mode === "human_only" ||
-        params.voiceConfig.mode === "smart_human_first" ||
-        clipIsCarSound);
-
-    const engineBadgeBg =
-      clip.engineEventRole === "startup"
-        ? `Клип ${clip.clipIndex + 1} • Запалване`
-        : clip.engineEventRole === "rev"
-          ? `Клип ${clip.clipIndex + 1} • Подаване на газ`
-          : clip.engineEventRole === "startup_and_rev"
-            ? `Клип ${clip.clipIndex + 1} • Запалване + Газ`
-            : `Клип ${clip.clipIndex + 1} • Звук двигател`;
-
-    rawSegments.push({
-      clipIndex: clip.clipIndex,
-      clipId: clip.clipId,
-      startSec: round2(startSec),
-      endSec: round2(endSec),
-      speed: round2(speed),
-      zone: clip.zone || "exterior",
-      shotTag: clip.shotTag,
-      framing: ai?.framing || clip.recommendedFraming,
-      cropXRatio: segCropX,
-      cropYRatio: segCropY,
-      shotLabelBg:
-        ai?.shotLabelBg ||
-        (clipIsSpeech
-          ? `Клип ${clip.clipIndex + 1} • Говор`
-          : clipIsCarSound
-            ? engineBadgeBg
-            : `Клип ${clip.clipIndex + 1}`),
-      overlayCaption: ai?.overlayCaption ?? null,
-      audioRole: clipIsCarSound ? "car_sound" : clipIsSpeech ? "speech" : "broll",
-      engineEventRole: clip.engineEventRole || "none",
-      hasHumanSpeech: clipIsSpeech,
-      keepOriginalAudio,
-      transitionIn:
-        rawSegments.length === 0
-          ? "none"
-          : clipIsSpeech
-            ? "fade"
-            : useSpeedRamps
-              ? "whip_zoom"
-              : "dissolve",
-    });
-  }
-
-  // Compute expected intro engine duration up-front so video body reserves room for:
-  // [0.0s .. engineEnd: ENGINE STARTUP & GAS REV SOLO] -> [engineEnd + 0.22s .. end: AI NARRATOR VOICE]
+  // Helper to compute expected separate carSoundConfig duration
   const calcRawEngineSoundDur = (): number => {
     if (!params.carSoundConfig.enabled || params.carSoundConfig.durationSec <= 0.2) return 0;
     const spStart = params.carSoundConfig.spliceStartupWindow;
@@ -2518,6 +3130,692 @@ export function buildAllClipsTimeline(params: {
     );
     return Math.max(0.5, s1 - s0);
   };
+
+  type RawCutSeg = Omit<DirectorCutSegment, "idx" | "outStart" | "outEnd">;
+  const rawSegments: RawCutSeg[] = [];
+
+  const idealBrollSpanSec =
+    enabledClips.length >= 14
+      ? 1.95
+      : enabledClips.length >= 9
+        ? 2.35
+        : enabledClips.length >= 6
+          ? 2.85
+          : enabledClips.length >= 4
+            ? 3.5
+            : 4.4;
+
+  const isClipSpeech = (clip: ClipOpticalSummary): boolean =>
+    clip.audioRole === "speech" ||
+    (clip.hasHumanSpeech && clip.audioRole !== "car_sound" && params.voiceConfig.preserveAllSpeech);
+
+  const isClipCarSound = (clip: ClipOpticalSummary): boolean => {
+    const speech = isClipSpeech(clip);
+    const hasEngineEvent = Boolean(clip.engineEventRole && clip.engineEventRole !== "none") && !speech;
+    return (
+      clip.audioRole === "car_sound" ||
+      hasEngineEvent ||
+      (params.carSoundConfig.enabled &&
+        params.carSoundConfig.sourceMode === "from_clip" &&
+        params.carSoundConfig.sourceClipIndex === clip.clipIndex)
+    );
+  };
+
+  const buildStandardClipSegments = (
+    clip: ClipOpticalSummary,
+    opts?: {
+      desiredSpanSec?: number;
+      anchorKeyframeSec?: number | null;
+      overrideZone?: PhotoZone;
+      overrideShotTag?: PhotoShotTag;
+      isContinuationCut?: boolean;
+      altCropOffset?: number;
+    },
+  ): RawCutSeg[] => {
+    const ai = aiByClip.get(clip.clipIndex);
+    const clipIsSpeech = !opts?.isContinuationCut && isClipSpeech(clip);
+    const clipHasEngineEvent =
+      !opts?.isContinuationCut &&
+      Boolean(clip.engineEventRole && clip.engineEventRole !== "none") &&
+      !clipIsSpeech;
+    const clipIsCarSound = !opts?.isContinuationCut && isClipCarSound(clip);
+
+    const userMinStart = clamp(clip.trimStartSec, 0, Math.max(0, clip.duration - 0.4));
+    const userMaxEnd = clamp(
+      clip.trimEndSec > userMinStart + 0.3 ? clip.trimEndSec : clip.duration,
+      userMinStart + 0.3,
+      clip.duration,
+    );
+    const userUntouchedTrim =
+      clip.trimStartSec <= 0.03 && Math.abs(userMaxEnd - clip.duration) <= 0.06;
+    const isAutoManagedTrim = userUntouchedTrim || Boolean(clip.autoTrimApplied);
+
+    // Special case: Single video clip containing BOTH Cold Startup AND Throttle Rev separated by idle gap (or reversed!)
+    if (
+      clipIsCarSound &&
+      clip.engineEventRole === "startup_and_rev" &&
+      isAutoManagedTrim &&
+      clip.engineSpliceStartupWindow &&
+      clip.engineSpliceRevWindow &&
+      !(
+        params.carSoundConfig.enabled &&
+        params.carSoundConfig.sourceMode === "from_clip" &&
+        params.carSoundConfig.sourceClipIndex === clip.clipIndex
+      )
+    ) {
+      const stW = clip.engineSpliceStartupWindow;
+      const rvW = clip.engineSpliceRevWindow;
+      if (stW.endSec - stW.startSec >= 0.45 && rvW.endSec - rvW.startSec >= 0.45) {
+        const refined =
+          clip.qualityTimeline && clip.qualityTimeline.length >= 3
+            ? selectBestClipSubwindow(clip, Math.min(clip.duration, 2.5), { ignoreAutoTrimBounds: true })
+            : { cropXRatio: clamp(clip.subjectCenterX, 0.12, 0.88), cropYRatio: clamp(clip.subjectCenterY ?? 0.52, 0.24, 0.76) };
+        const keepAudio = clip.hasAudioTrack;
+        return [
+          {
+            clipIndex: clip.clipIndex,
+            clipId: clip.clipId,
+            startSec: round2(clamp(stW.startSec, 0, Math.max(0, clip.duration - 0.4))),
+            endSec: round2(clamp(stW.endSec, stW.startSec + 0.4, clip.duration)),
+            speed: 1.0,
+            zone: clip.zone || "exterior",
+            shotTag: clip.shotTag,
+            framing: clip.recommendedFraming,
+            cropXRatio: refined.cropXRatio,
+            cropYRatio: refined.cropYRatio,
+            shotLabelBg: `Клип ${clip.clipIndex + 1} • Запалване`,
+            overlayCaption: null,
+            audioRole: "car_sound",
+            engineEventRole: "startup",
+            hasHumanSpeech: false,
+            keepOriginalAudio: keepAudio,
+            transitionIn: rawSegments.length === 0 ? "none" : "fade",
+          },
+          {
+            clipIndex: clip.clipIndex,
+            clipId: clip.clipId,
+            startSec: round2(clamp(rvW.startSec, 0, Math.max(0, clip.duration - 0.4))),
+            endSec: round2(clamp(rvW.endSec, rvW.startSec + 0.4, clip.duration)),
+            speed: 1.0,
+            zone: clip.zone || "exterior",
+            shotTag: clip.shotTag,
+            framing: clip.recommendedFraming,
+            cropXRatio: refined.cropXRatio,
+            cropYRatio: refined.cropYRatio,
+            shotLabelBg: `Клип ${clip.clipIndex + 1} • Подаване на газ`,
+            overlayCaption: null,
+            audioRole: "car_sound",
+            engineEventRole: "rev",
+            hasHumanSpeech: false,
+            keepOriginalAudio: keepAudio,
+            transitionIn: "dissolve",
+          },
+        ];
+      }
+    }
+
+    let startSec = userMinStart;
+    let endSec = userMaxEnd;
+    let speed = 1.0;
+    let segCropX = clamp(ai?.cropXRatio ?? clip.subjectCenterX, 0.12, 0.88);
+    let segCropY = clamp(clip.subjectCenterY ?? 0.52, 0.24, 0.76);
+    const wantSpan = opts?.desiredSpanSec ?? idealBrollSpanSec;
+
+    if (clipIsSpeech) {
+      if (clip.speechIntervals.length > 0 && params.voiceConfig.preserveAllSpeech) {
+        const firstSpeech = clip.speechIntervals[0].startSec;
+        const lastSpeech = clip.speechIntervals[clip.speechIntervals.length - 1].endSec;
+        startSec = Math.max(userMinStart, Math.min(startSec, Math.max(0, firstSpeech - 0.25)));
+        endSec = Math.min(userMaxEnd, Math.max(endSec, Math.min(clip.duration, lastSpeech + 0.35)));
+      }
+      speed = 1.0;
+    } else if (clipIsCarSound) {
+      if (
+        params.carSoundConfig.enabled &&
+        params.carSoundConfig.sourceMode === "from_clip" &&
+        params.carSoundConfig.sourceClipIndex === clip.clipIndex
+      ) {
+        startSec = clamp(params.carSoundConfig.trimStartSec, 0, Math.max(0, clip.duration - 0.4));
+        endSec = clamp(params.carSoundConfig.trimEndSec, startSec + 0.5, clip.duration);
+      } else if (
+        clipHasEngineEvent &&
+        clip.optimalStartSec != null &&
+        clip.optimalEndSec != null &&
+        isAutoManagedTrim
+      ) {
+        startSec = clamp(clip.optimalStartSec, 0, Math.max(0, clip.duration - 0.4));
+        endSec = clamp(clip.optimalEndSec, startSec + 0.5, clip.duration);
+      }
+      if (clip.qualityTimeline && clip.qualityTimeline.length >= 3) {
+        const refined = selectBestClipSubwindow(clip, Math.max(0.6, endSec - startSec), {
+          ignoreAutoTrimBounds: false,
+        });
+        segCropX = refined.cropXRatio;
+        segCropY = refined.cropYRatio;
+      }
+      speed = 1.0;
+    } else if (ai && !opts?.isContinuationCut) {
+      startSec = clamp(ai.startSec, userMinStart, Math.max(userMinStart, userMaxEnd - 0.6));
+      endSec = clamp(ai.endSec, startSec + 0.6, userMaxEnd);
+      speed = clamp(ai.speed ?? 1.0, 0.85, 1.25);
+    } else if (isAutoManagedTrim || opts?.isContinuationCut || opts?.anchorKeyframeSec != null) {
+      const bestWin = selectFeatureMatchedSubwindow(
+        clip,
+        wantSpan,
+        opts?.anchorKeyframeSec,
+        { ignoreAutoTrimBounds: isAutoManagedTrim || Boolean(opts?.isContinuationCut) },
+      );
+      startSec = bestWin.startSec;
+      endSec = bestWin.endSec;
+      segCropX = bestWin.cropXRatio;
+      segCropY = bestWin.cropYRatio;
+      speed = 1.0;
+    } else {
+      if (clip.qualityTimeline && clip.qualityTimeline.length >= 3) {
+        const refined = selectBestClipSubwindow(clip, userMaxEnd - userMinStart, {
+          ignoreAutoTrimBounds: false,
+        });
+        segCropX = refined.cropXRatio;
+        segCropY = refined.cropYRatio;
+      }
+      speed = 1.0;
+    }
+
+    if (opts?.altCropOffset) {
+      segCropX = round2(clamp(segCropX + opts.altCropOffset, 0.15, 0.85));
+    }
+
+    if (endSec - startSec < 0.4) {
+      startSec = 0;
+      endSec = Math.max(0.4, clip.duration);
+    }
+
+    const keepOriginalAudio =
+      !opts?.isContinuationCut &&
+      clip.hasAudioTrack &&
+      (clipIsSpeech ||
+        params.voiceConfig.mode === "human_only" ||
+        params.voiceConfig.mode === "smart_human_first" ||
+        clipIsCarSound);
+
+    const engineBadgeBg =
+      clip.engineEventRole === "startup"
+        ? `Клип ${clip.clipIndex + 1} • Запалване`
+        : clip.engineEventRole === "rev"
+          ? `Клип ${clip.clipIndex + 1} • Подаване на газ`
+          : clip.engineEventRole === "startup_and_rev"
+            ? `Клип ${clip.clipIndex + 1} • Запалване + Газ`
+            : `Клип ${clip.clipIndex + 1} • Звук двигател`;
+
+    const resolvedZone = opts?.overrideZone || clip.zone || "exterior";
+    const resolvedTag = opts?.overrideShotTag || clip.shotTag;
+    const featureLabel =
+      resolvedTag && PHOTO_SHOT_LABELS_BG[resolvedTag]
+        ? `Клип ${clip.clipIndex + 1} • ${PHOTO_SHOT_LABELS_BG[resolvedTag]}`
+        : `Клип ${clip.clipIndex + 1}`;
+
+    return [
+      {
+        clipIndex: clip.clipIndex,
+        clipId: clip.clipId,
+        startSec: round2(startSec),
+        endSec: round2(endSec),
+        speed: round2(speed),
+        zone: resolvedZone,
+        shotTag: resolvedTag,
+        framing: ai?.framing || clip.recommendedFraming,
+        cropXRatio: segCropX,
+        cropYRatio: segCropY,
+        shotLabelBg:
+          ai?.shotLabelBg ||
+          (clipIsSpeech
+            ? `Клип ${clip.clipIndex + 1} • Говор`
+            : clipIsCarSound
+              ? engineBadgeBg
+              : opts?.isContinuationCut
+                ? `${featureLabel} • Детайл`
+                : featureLabel),
+        overlayCaption: ai?.overlayCaption ?? null,
+        audioRole: clipIsCarSound ? "car_sound" : clipIsSpeech ? "speech" : "broll",
+        engineEventRole: opts?.isContinuationCut ? "none" : clip.engineEventRole || "none",
+        hasHumanSpeech: clipIsSpeech,
+        keepOriginalAudio,
+        transitionIn:
+          rawSegments.length === 0
+            ? "none"
+            : clipIsSpeech
+              ? "fade"
+              : useSpeedRamps
+                ? "whip_zoom"
+                : "dissolve",
+        isContinuationCut: opts?.isContinuationCut,
+      },
+    ];
+  };
+
+  // Partition enabled clips into Opening Engine clips, Human Speech clips, and B-roll clips
+  const openingEngineClips: ClipOpticalSummary[] = [];
+  const speechClips: ClipOpticalSummary[] = [];
+  const brollClips: ClipOpticalSummary[] = [];
+
+  for (const clip of enabledClips) {
+    if (isClipSpeech(clip)) {
+      speechClips.push(clip);
+    } else if (isClipCarSound(clip)) {
+      openingEngineClips.push(clip);
+    } else {
+      brollClips.push(clip);
+    }
+  }
+
+  const hasSpokenScriptForSync =
+    params.voiceConfig.mode !== "human_only" &&
+    params.voiceConfig.aiVoiceChoice !== "none" &&
+    (!params.aiSuggestions || params.aiSuggestions.length === 0) &&
+    speechClips.length === 0 &&
+    brollClips.length > 0 &&
+    Boolean(
+      (params.timedSegments && params.timedSegments.length > 0) ||
+        (params.voiceoverText && params.voiceoverText.trim().length >= 8),
+    );
+
+  if (hasSpokenScriptForSync) {
+    // 1. Place Opening Engine Startup (0.00s) -> Gas Rev + Crackles right after at 1.0x pitch!
+    for (const engClip of openingEngineClips) {
+      for (const seg of buildStandardClipSegments(engClip)) {
+        seg.transitionIn = rawSegments.length === 0 ? "none" : seg.transitionIn;
+        rawSegments.push(seg);
+      }
+    }
+
+    const preOpeningEngineDur = !params.carSoundConfig.enabled
+      ? rawSegments.reduce((acc, s) => acc + Math.max(0.4, (s.endSec - s.startSec) / s.speed), 0)
+      : 0;
+    const preRawEngineSoundDur = calcRawEngineSoundDur();
+    const preIsEngineIntro =
+      preRawEngineSoundDur > 0 && params.carSoundConfig.placement === "intro_hook";
+    const preEngineReserve = preIsEngineIntro
+      ? Math.min(6.8, preRawEngineSoundDur) + 0.22
+      : preOpeningEngineDur > 0
+        ? Math.min(6.8, preOpeningEngineDur) + 0.22
+        : 0;
+    const narratorBaseEst = preEngineReserve > 0 ? round2(preEngineReserve) : 0.1;
+
+    const spokenSlots = extractSpokenVisualSlotsForDirector({
+      voiceoverText: params.voiceoverText,
+      timedSegments: params.timedSegments,
+      wordTimings: params.wordTimings,
+      narratorPlacements: params.narratorPlacements,
+      narratorStartEstSec: narratorBaseEst,
+      ttsDurationSec: params.ttsDurationSec,
+    });
+
+    const allSlots: SpokenDirectorVisualSlot[] = [];
+    // If separate carSoundConfig plays at 0.00s and there are NO dedicated engine video clips,
+    // cover [0.00s .. narratorBaseEst] with an exterior/exhaust hero shot before the spoken slots start!
+    const currentVideoCursor = rawSegments.reduce(
+      (acc, s) => acc + Math.max(0.4, (s.endSec - s.startSec) / s.speed),
+      0,
+    );
+    if (narratorBaseEst - currentVideoCursor >= 0.65) {
+      allSlots.push({
+        outStart: round2(currentVideoCursor),
+        outEnd: narratorBaseEst,
+        zone: "exterior",
+        featureKey: null,
+        preferredTags: ["ext_exhaust", "ext_rear", "ext_front_hero", "ext_front_34"],
+        text: "Engine Startup & Rev Intro",
+        isEngineCoverSlot: true,
+      });
+    }
+    allSlots.push(...spokenSlots);
+
+    if (allSlots.length > 0) {
+      interface AssignedClipEntry {
+        clip: ClipOpticalSummary;
+        anchorSec: number | null;
+        zone: PhotoZone;
+        shotTag: PhotoShotTag | undefined;
+        isContinuation: boolean;
+      }
+
+      const slotAssignments: AssignedClipEntry[][] = allSlots.map(() => []);
+      const usedPrimaryClips = new Set<number>();
+      const usedAnchorsByClip = new Map<number, number[]>();
+
+      const recordAnchorUse = (clipIdx: number, anchor: number | null) => {
+        if (anchor === null) return;
+        const arr = usedAnchorsByClip.get(clipIdx) || [];
+        arr.push(anchor);
+        usedAnchorsByClip.set(clipIdx, arr);
+      };
+
+      // Pass A1: Lock exact feature-recognized clips (360° camera, Head-Up Display, wheels, seats, gauges, etc.)
+      // onto their exact spoken feature slots first!
+      const featureCandidates: Array<{
+        slotIdx: number;
+        clip: ClipOpticalSummary;
+        score: number;
+        anchorSec: number | null;
+        matchedZone: PhotoZone;
+        matchedShotTag: PhotoShotTag | undefined;
+      }> = [];
+
+      for (let si = 0; si < allSlots.length; si++) {
+        const sl = allSlots[si];
+        if (!sl.featureKey) continue;
+        for (const cl of brollClips) {
+          const ev = scoreClipAgainstSpokenSlot(cl, sl);
+          if (ev.score >= 115) {
+            featureCandidates.push({
+              slotIdx: si,
+              clip: cl,
+              score: ev.score,
+              anchorSec: ev.anchorSec,
+              matchedZone: ev.matchedZone,
+              matchedShotTag: ev.matchedShotTag,
+            });
+          }
+        }
+      }
+      featureCandidates.sort((a, b) => b.score - a.score);
+
+      for (const cand of featureCandidates) {
+        if (slotAssignments[cand.slotIdx].length > 0) continue;
+        if (usedPrimaryClips.has(cand.clip.clipIndex)) continue;
+        usedPrimaryClips.add(cand.clip.clipIndex);
+        recordAnchorUse(
+          cand.clip.clipIndex,
+          cand.anchorSec ?? (cand.clip.duration * 0.45),
+        );
+        slotAssignments[cand.slotIdx].push({
+          clip: cand.clip,
+          anchorSec: cand.anchorSec,
+          zone: cand.matchedZone,
+          shotTag: cand.matchedShotTag,
+          isContinuation: false,
+        });
+      }
+
+      // Pass A2: Intra-clip multi-feature keyframe slicing!
+      // If a spoken feature slot (e.g. "Head-Up дисплей" or "360-градусови камери") is still unassigned
+      // because a single walkaround clip contains multiple recognized keyframes at different timestamps,
+      // slice that exact keyframe timestamp subwindow for the spoken feature slot!
+      for (let si = 0; si < allSlots.length; si++) {
+        const sl = allSlots[si];
+        if (!sl.featureKey || slotAssignments[si].length > 0) continue;
+        let bestIntra: {
+          clip: ClipOpticalSummary;
+          score: number;
+          anchorSec: number;
+          matchedZone: PhotoZone;
+          matchedShotTag: PhotoShotTag | undefined;
+        } | null = null;
+
+        for (const cl of brollClips) {
+          if (cl.duration < 2.2 || !cl.keyframeVisions || cl.keyframeVisions.length < 2) continue;
+          const usedAnchors = usedAnchorsByClip.get(cl.clipIndex) || [];
+          const ev = scoreClipAgainstSpokenSlot(cl, sl, usedAnchors);
+          if (ev.score >= 135 && ev.anchorSec !== null) {
+            if (!bestIntra || ev.score > bestIntra.score) {
+              bestIntra = {
+                clip: cl,
+                score: ev.score,
+                anchorSec: ev.anchorSec,
+                matchedZone: ev.matchedZone,
+                matchedShotTag: ev.matchedShotTag,
+              };
+            }
+          }
+        }
+
+        if (bestIntra) {
+          const alreadyPrimary = usedPrimaryClips.has(bestIntra.clip.clipIndex);
+          usedPrimaryClips.add(bestIntra.clip.clipIndex);
+          recordAnchorUse(bestIntra.clip.clipIndex, bestIntra.anchorSec);
+          slotAssignments[si].push({
+            clip: bestIntra.clip,
+            anchorSec: bestIntra.anchorSec,
+            zone: bestIntra.matchedZone,
+            shotTag: bestIntra.matchedShotTag,
+            isContinuation: alreadyPrimary,
+          });
+        }
+      }
+
+      // Pass B: Place ALL remaining unused B-roll clips into their matching Exterior / Interior slots
+      // in natural cinematic order (`SHOT_TAG_ORDER_PRIORITY`) so ZERO clips are ever dropped!
+      const remainingBroll = brollClips
+        .filter((c) => !usedPrimaryClips.has(c.clipIndex))
+        .sort((a, b) => {
+          const pa = (a.shotTag && SHOT_TAG_ORDER_PRIORITY[a.shotTag]) || 15;
+          const pb = (b.shotTag && SHOT_TAG_ORDER_PRIORITY[b.shotTag]) || 15;
+          if (pa !== pb) return pa - pb;
+          return a.clipIndex - b.clipIndex;
+        });
+
+      for (const cl of remainingBroll) {
+        // Prefer an empty slot matching the clip's zone
+        let bestSlot = -1;
+        let bestScore = -1e9;
+        for (let si = 0; si < allSlots.length; si++) {
+          if (slotAssignments[si].length > 0) continue;
+          const ev = scoreClipAgainstSpokenSlot(cl, allSlots[si]);
+          if (ev.score > bestScore) {
+            bestScore = ev.score;
+            bestSlot = si;
+          }
+        }
+
+        if (bestSlot >= 0 && bestScore > -40) {
+          const ev = scoreClipAgainstSpokenSlot(cl, allSlots[bestSlot]);
+          usedPrimaryClips.add(cl.clipIndex);
+          recordAnchorUse(cl.clipIndex, ev.anchorSec);
+          slotAssignments[bestSlot].push({
+            clip: cl,
+            anchorSec: ev.anchorSec,
+            zone: ev.matchedZone,
+            shotTag: ev.matchedShotTag,
+            isContinuation: false,
+          });
+        } else {
+          // All matching-zone slots already have >=1 clip: subdivide the longest slot in the clip's zone
+          // (or overall longest non-feature slot) so 100% of uploaded clips play in their right zone!
+          const clZone: PhotoZone = cl.zone || inferZoneFromShotTag(cl.shotTag) || "exterior";
+          let bestShareSlot = 0;
+          let bestShareMetric = -1e9;
+          for (let si = 0; si < allSlots.length; si++) {
+            const sl = allSlots[si];
+            const slotDur = Math.max(0.4, sl.outEnd - sl.outStart);
+            const count = slotAssignments[si].length + 1;
+            const zoneBonus = sl.zone === clZone ? 100 : cl.isMixedWalkaround ? 40 : -80;
+            const genericBonus = sl.featureKey === null ? 18 : 0;
+            const metric = zoneBonus + genericBonus + (slotDur / count) * 12;
+            if (metric > bestShareMetric) {
+              bestShareMetric = metric;
+              bestShareSlot = si;
+            }
+          }
+          const ev = scoreClipAgainstSpokenSlot(cl, allSlots[bestShareSlot]);
+          usedPrimaryClips.add(cl.clipIndex);
+          slotAssignments[bestShareSlot].push({
+            clip: cl,
+            anchorSec: ev.anchorSec,
+            zone: clZone,
+            shotTag: cl.shotTag,
+            isContinuation: false,
+          });
+        }
+      }
+
+      // Pass C: Coalesce any still-empty slots into adjacent same-zone slots (or fill with zone-matched B-roll)
+      // so every spoken section stays locked to its exact timeline timestamps!
+      interface ConsolidatedSlot {
+        outStart: number;
+        outEnd: number;
+        zone: PhotoZone;
+        featureKey: string | null;
+        preferredTags: PhotoShotTag[];
+        entries: AssignedClipEntry[];
+      }
+      const consolidated: ConsolidatedSlot[] = [];
+      for (let si = 0; si < allSlots.length; si++) {
+        const sl = allSlots[si];
+        const entries = slotAssignments[si];
+        if (
+          entries.length === 0 &&
+          consolidated.length > 0 &&
+          consolidated[consolidated.length - 1].zone === sl.zone
+        ) {
+          // Extend previous same-zone slot to cover this unassigned same-zone clause smoothly
+          consolidated[consolidated.length - 1].outEnd = Math.max(
+            consolidated[consolidated.length - 1].outEnd,
+            sl.outEnd,
+          );
+          continue;
+        }
+        if (
+          consolidated.length > 0 &&
+          consolidated[consolidated.length - 1].entries.length === 0 &&
+          consolidated[consolidated.length - 1].zone === sl.zone
+        ) {
+          const prev = consolidated[consolidated.length - 1];
+          prev.outEnd = Math.max(prev.outEnd, sl.outEnd);
+          prev.featureKey = sl.featureKey ?? prev.featureKey;
+          prev.preferredTags = sl.preferredTags;
+          prev.entries.push(...entries);
+          continue;
+        }
+        consolidated.push({
+          outStart: sl.outStart,
+          outEnd: sl.outEnd,
+          zone: sl.zone,
+          featureKey: sl.featureKey,
+          preferredTags: sl.preferredTags,
+          entries: [...entries],
+        });
+      }
+
+      let continuationCounter = 0;
+      const pickZoneFallbackClip = (targetZone: PhotoZone, prefTags: PhotoShotTag[]): {
+        clip: ClipOpticalSummary;
+        anchorSec: number | null;
+        shotTag: PhotoShotTag | undefined;
+      } => {
+        const dummySlot: SpokenDirectorVisualSlot = {
+          outStart: 0,
+          outEnd: 2,
+          zone: targetZone,
+          featureKey: null,
+          preferredTags: prefTags,
+          text: "",
+        };
+        let bestClip = brollClips[0];
+        let bestEv = scoreClipAgainstSpokenSlot(bestClip, dummySlot);
+        for (let i = 1; i < brollClips.length; i++) {
+          const ev = scoreClipAgainstSpokenSlot(brollClips[i], dummySlot);
+          if (ev.score > bestEv.score) {
+            bestEv = ev;
+            bestClip = brollClips[i];
+          }
+        }
+        return {
+          clip: bestClip,
+          anchorSec: bestEv.anchorSec,
+          shotTag: bestEv.matchedShotTag,
+        };
+      };
+
+      // Emit exact duration-fitted segments for every consolidated spoken slot!
+      for (let ci = 0; ci < consolidated.length; ci++) {
+        const cSlot = consolidated[ci];
+        let slotTargetDur = Math.max(0.55, cSlot.outEnd - cSlot.outStart);
+        // Add 0.42s breathing tail on the very last spoken slot so voiceover finishes cleanly before outro
+        if (ci === consolidated.length - 1) {
+          slotTargetDur += 0.42;
+        }
+
+        if (cSlot.entries.length === 0) {
+          const fb = pickZoneFallbackClip(cSlot.zone, cSlot.preferredTags);
+          cSlot.entries.push({
+            clip: fb.clip,
+            anchorSec: fb.anchorSec,
+            zone: cSlot.zone,
+            shotTag: fb.shotTag,
+            isContinuation: usedPrimaryClips.has(fb.clip.clipIndex),
+          });
+          usedPrimaryClips.add(fb.clip.clipIndex);
+        }
+
+        const perEntryDur = slotTargetDur / cSlot.entries.length;
+        for (const entry of cSlot.entries) {
+          const desiredSrcSpan = clamp(perEntryDur, 0.85, Math.max(0.85, entry.clip.duration - 0.15));
+          const built = buildStandardClipSegments(entry.clip, {
+            desiredSpanSec: desiredSrcSpan,
+            anchorKeyframeSec: entry.anchorSec,
+            overrideZone: entry.zone,
+            overrideShotTag: entry.shotTag,
+            isContinuationCut: entry.isContinuation,
+            altCropOffset: entry.isContinuation
+              ? continuationCounter++ % 2 === 0
+                ? 0.06
+                : -0.06
+              : 0,
+          });
+
+          let entryAllocatedOut = 0;
+          for (const seg of built) {
+            const rawSpan = Math.max(0.4, seg.endSec - seg.startSec);
+            // Fit output duration of `seg` to `perEntryDur` within smooth B-roll speed bounds [0.74x .. 1.24x]
+            const fittedSpeed = clamp(rawSpan / Math.max(0.45, perEntryDur), 0.74, 1.24);
+            seg.speed = round2(fittedSpeed);
+            seg.transitionIn = rawSegments.length === 0 ? "none" : seg.transitionIn;
+            rawSegments.push(seg);
+            entryAllocatedOut += rawSpan / seg.speed;
+          }
+
+          // If `perEntryDur` is still longer than `entryAllocatedOut + 0.38s` (e.g. short 2s clip covering 5.5s Exterior intro),
+          // pad the remaining seconds in THIS exact zone before advancing to the next spoken feature/zone!
+          let rem = perEntryDur - entryAllocatedOut;
+          let padGuard = 0;
+          const sameZonePool = brollClips.filter(
+            (c) => (c.zone || inferZoneFromShotTag(c.shotTag) || "exterior") === cSlot.zone,
+          );
+          const padPool = sameZonePool.length > 0 ? sameZonePool : brollClips;
+          while (rem > 0.42 && padGuard < 6 && padPool.length > 0) {
+            const padClip = padPool[(continuationCounter + padGuard) % padPool.length];
+            const wantSrc = clamp(rem * 0.86, 0.7, Math.max(0.7, padClip.duration - 0.15));
+            const padSegs = buildStandardClipSegments(padClip, {
+              desiredSpanSec: wantSrc,
+              overrideZone: cSlot.zone,
+              isContinuationCut: true,
+              altCropOffset: (continuationCounter + padGuard) % 2 === 0 ? 0.07 : -0.07,
+            });
+            for (const pSeg of padSegs) {
+              const pSpan = Math.max(0.4, pSeg.endSec - pSeg.startSec);
+              pSeg.speed = round2(clamp(pSpan / Math.max(0.42, rem), 0.74, 1.18));
+              pSeg.transitionIn = rawSegments.length === 0 ? "none" : pSeg.transitionIn;
+              rawSegments.push(pSeg);
+              rem -= pSpan / pSeg.speed;
+            }
+            padGuard++;
+            continuationCounter++;
+          }
+        }
+      }
+    }
+  }
+
+  // Fallback sequential layout when no voiceover script is active (or manual AI suggestions / human vlog clips exist)
+  if (rawSegments.length === 0) {
+    for (const clip of enabledClips) {
+      const segs = buildStandardClipSegments(clip);
+      for (const s of segs) {
+        s.transitionIn = rawSegments.length === 0 ? "none" : s.transitionIn;
+        rawSegments.push(s);
+      }
+    }
+  }
 
   // If no separate carSoundConfig is enabled, check whether the opening clip(s) starting at 0.0s
   // are dedicated Engine Startup / Gas Rev video clips so they also play crystal-clear FIRST before AI Narrator!
@@ -2893,11 +4191,17 @@ export interface VideoFrameSpatialStats {
   darkCabinShadowRatio: number; // 0..1 fraction of frame in deep cabin shadow (< 46 luma)
   centerScreenGlowRatio: number; // 0..1 bright neutral/blue infotainment screen or gauge cluster pixels inside dark surround
   meanSaturation: number;
+  camera360SplitGuideRatio?: number; // 0..1 yellow/green/red parking trajectory lines + split bird's-eye screen signature
+  hudProjectionRatio?: number; // 0..1 bright cyan/green/white floating HUD digits projected onto upper windshield zone
+  sunroofSkyApertureRatio?: number; // 0..1 bright sky rectangle framed by dark headliner pillars on left/right
+  gaugesClusterGlowRatio?: number; // 0..1 driver-side illuminated digital gauge cluster glow
 }
 
 /**
  * Fast (< 2ms) deterministic optical + filename classifier distinguishing Exterior vs Interior
- * car video frames, providing an instant zero-latency baseline before neural CLIP / Gemini Vision runs.
+ * car video frames AND specific parts (Head-Up Display, 360° camera, digital gauges, sunroof,
+ * seats, multimedia, wheels, headlights, exhaust), providing an instant zero-latency baseline
+ * before neural CLIP / Gemini Vision runs.
  */
 export function classifyVideoFrameOpticalInterior(
   stats: VideoFrameSpatialStats,
@@ -2910,33 +4214,30 @@ export function classifyVideoFrameOpticalInterior(
 } {
   const fn = filenameHint.toLowerCase();
 
-  // Explicit filename cues if present (e.g. "clip2_interior.mp4", "salon.mov", "volan.mp4", "exterior.mp4")
+  // Explicit filename cues if present (e.g. "clip2_interior.mp4", "hud.mov", "360_cam.mp4", "exterior.mp4")
   const fnInterior =
-    /(?:interior|int_|inside|cabin|salon|салон|интериор|волан|volan|tablo|табло|sedalk|седалк|cockpit|screen|екран)/i.test(
+    /(?:interior|int_|inside|cabin|salon|салон|интериор|волан|volan|tablo|табло|sedalk|седалк|cockpit|screen|екран|hud|head[-_ ]?up|хед[-_ ]?ъп|360|камер|camera|sunroof|панорам|kilometrazh|километраж|burmester|harman|bose)/i.test(
       fn,
     );
   const fnExterior =
-    /(?:exterior|ext_|outside|outdoor|екстериор|външ|front|rear|side|profile|wheel|джант|фар|двигател|exhaust)/i.test(
+    /(?:exterior|ext_|outside|outdoor|екстериор|външ|front|rear|side|profile|wheel|джант|фар|headlight|taillight|двигател|exhaust|ауспух)/i.test(
       fn,
     );
 
-  // Compute optical interior probability from spatial luminance & sky/headliner geometry:
-  // Outdoor car shots almost always have bright sky/daylight in top 24% (topBandLuma >> midBandLuma)
-  // and blue/cyan sky pixels; indoor cabin shots have darker headliner/pillars, high dark shadow enclosure,
-  // and lower mean saturation (black/grey/brown leather, carbon, plastic trim).
   let intScore = 0.44;
 
-  if (stats.topSkyBlueRatio > 0.18 && stats.topBandLuma > 130) {
+  if ((stats.sunroofSkyApertureRatio ?? 0) >= 0.14 && stats.darkCabinShadowRatio > 0.26) {
+    // Bright panoramic glass aperture framed by dark interior headliner pillars
+    intScore += 0.24;
+  } else if (stats.topSkyBlueRatio > 0.18 && stats.topBandLuma > 130) {
     intScore -= 0.32;
   } else if (stats.topSkyBlueRatio < 0.05 && stats.topBandLuma < 96) {
     intScore += 0.16;
   }
 
   if (stats.topBandLuma < stats.midBandLuma - 6) {
-    // Dark car roof headliner above brighter side-window/dashboard center -> classic cabin signature
     intScore += 0.16;
-  } else if (stats.topBandLuma > stats.midBandLuma + 14) {
-    // Sky/overcast clouds brighter than car body -> outdoor exterior signature
+  } else if (stats.topBandLuma > stats.midBandLuma + 14 && (stats.hudProjectionRatio ?? 0) < 0.016) {
     intScore -= 0.18;
   }
 
@@ -2947,16 +4248,20 @@ export function classifyVideoFrameOpticalInterior(
   }
 
   if (stats.meanSaturation < 45 && stats.darkCabinShadowRatio > 0.32) {
-    // Low-saturation charcoal/black leather & dashboard plastics
     intScore += 0.08;
   }
 
-  if (stats.centerScreenGlowRatio > 0.045 && stats.darkCabinShadowRatio > 0.3) {
-    intScore += 0.15;
+  if (
+    (stats.centerScreenGlowRatio > 0.045 ||
+      (stats.camera360SplitGuideRatio ?? 0) >= 0.02 ||
+      (stats.hudProjectionRatio ?? 0) >= 0.018 ||
+      (stats.gaugesClusterGlowRatio ?? 0) >= 0.05) &&
+    stats.darkCabinShadowRatio > 0.24
+  ) {
+    intScore += 0.18;
   }
 
-  // Clamp pure optical score so explicit filename cues (if present) always resolve cleanly
-  intScore = clamp(intScore, 0.14, 0.84);
+  intScore = clamp(intScore, 0.14, 0.86);
   if (fnInterior && !fnExterior) intScore += 0.42;
   if (fnExterior && !fnInterior) intScore -= 0.42;
 
@@ -2966,9 +4271,36 @@ export function classifyVideoFrameOpticalInterior(
 
   let shotTag: PhotoShotTag;
   if (zone === "interior") {
-    if (/(?:sedalk|седалк|seat)/i.test(fn)) {
+    if (
+      /(?:hud|head[-_ ]?up|хед[-_ ]?ъп|проекц)/i.test(fn) ||
+      ((stats.hudProjectionRatio ?? 0) >= 0.02 && stats.darkCabinShadowRatio >= 0.24)
+    ) {
+      shotTag = "int_hud";
+    } else if (
+      /(?:360|surround|bird|camera|камер|парктроник|parktronic)/i.test(fn) ||
+      (stats.camera360SplitGuideRatio ?? 0) >= 0.022
+    ) {
+      shotTag = "int_camera_screen";
+    } else if (
+      /(?:sunroof|panoram|панорам|шибедах)/i.test(fn) ||
+      (stats.sunroofSkyApertureRatio ?? 0) >= 0.14
+    ) {
+      shotTag = "int_sunroof";
+    } else if (/(?:burmester|bose|harman|bowers|audio|speaker|озвуч)/i.test(fn)) {
+      shotTag = "int_audio";
+    } else if (/(?:trunk|bagazh|багаж)/i.test(fn)) {
+      shotTag = "int_trunk";
+    } else if (/(?:sedalk|седалк|seat)/i.test(fn)) {
       shotTag = /(?:rear|задн)/i.test(fn) ? "int_rear_seats" : "int_front_seats";
-    } else if (/(?:screen|екран|мултимед|display|navi)/i.test(fn) || stats.centerScreenGlowRatio > 0.07) {
+    } else if (
+      /(?:gauge|kilometrazh|километраж|virtual|тахометър)/i.test(fn) ||
+      ((stats.gaugesClusterGlowRatio ?? 0) >= 0.058 && stats.centerScreenGlowRatio < 0.065)
+    ) {
+      shotTag = "int_gauges";
+    } else if (
+      /(?:screen|екран|мултимед|display|navi)/i.test(fn) ||
+      stats.centerScreenGlowRatio > 0.07
+    ) {
       shotTag = "int_screen_console";
     } else if (stats.botBandLuma > stats.topBandLuma + 12 && stats.darkCabinShadowRatio > 0.42) {
       shotTag = "int_front_seats";
@@ -2978,7 +4310,13 @@ export function classifyVideoFrameOpticalInterior(
   } else {
     if (/(?:wheel|джант|rim|tire)/i.test(fn)) {
       shotTag = "ext_wheel";
-    } else if (/(?:rear|задн|back|exhaust|ауспух)/i.test(fn)) {
+    } else if (/(?:headlight|far|фар|laser|matrix)/i.test(fn)) {
+      shotTag = "ext_headlight";
+    } else if (/(?:taillight|стоп)/i.test(fn)) {
+      shotTag = "ext_taillight";
+    } else if (/(?:exhaust|auspuh|ауспух|diffuser|дифузьор)/i.test(fn)) {
+      shotTag = "ext_exhaust";
+    } else if (/(?:rear|задн|back)/i.test(fn)) {
       shotTag = "ext_rear";
     } else if (/(?:side|профил|profile)/i.test(fn)) {
       shotTag = "ext_side_profile";
@@ -3326,24 +4664,26 @@ const SHOT_TAG_ORDER_PRIORITY: Partial<Record<PhotoShotTag, number>> = {
   ext_roof: 12,
   ext_detail: 13,
   int_cockpit: 20,
-  int_gauges: 21,
-  int_screen_console: 22,
-  int_camera_screen: 23,
-  int_gear_climate: 24,
-  int_front_seats: 25,
-  int_door_panel: 26,
-  int_audio: 27,
-  int_sunroof: 28,
-  int_rear_seats: 29,
-  int_trunk: 30,
-  int_detail: 31,
+  int_hud: 21,
+  int_gauges: 22,
+  int_screen_console: 23,
+  int_camera_screen: 24,
+  int_gear_climate: 25,
+  int_front_seats: 26,
+  int_door_panel: 27,
+  int_audio: 28,
+  int_sunroof: 29,
+  int_rear_seats: 30,
+  int_trunk: 31,
+  int_detail: 32,
 };
 
 /**
  * Orders all uploaded video clips into a natural cinematic automotive walkaround:
+ * 0. Opening Engine Startup (`0.00s`) -> Throttle/Gas Rev + Crackles (`enforceStartupBeforeRevClipOrder`)
  * 1. Exterior clips (Front -> Profile -> Rear -> Wheels/Engine)
  * 2. Continuous Exterior -> Interior walkaround transition clips
- * 3. Interior cabin clips (Steering & Cockpit -> Multimedia -> Seats -> Rear/Trunk)
+ * 3. Interior cabin clips (Steering & Cockpit -> HUD -> Multimedia/360° -> Seats -> Rear/Trunk)
  * Preserves 100% of clips without dropping a single one!
  */
 export function sortClipsExteriorThenInterior<
@@ -3353,6 +4693,12 @@ export function sortClipsExteriorThenInterior<
   >,
 >(clips: ReadonlyArray<T>): T[] {
   const sortedByZone = [...clips].sort((a, b) => {
+    const engineRank = (role?: ClipEngineEventRole): number =>
+      role === "startup" || role === "startup_and_rev" ? 0 : role === "rev" ? 1 : 2;
+    const ea = engineRank(a.engineEventRole);
+    const eb = engineRank(b.engineEventRole);
+    if (ea !== eb) return ea - eb;
+
     const rankGroup = (c: T): number => {
       const firstZone = c.keyframeVisions?.[0]?.zone || c.zone || "exterior";
       if (c.isMixedWalkaround) {
@@ -3363,12 +4709,6 @@ export function sortClipsExteriorThenInterior<
     const ga = rankGroup(a);
     const gb = rankGroup(b);
     if (ga !== gb) return ga - gb;
-
-    const engineRank = (role?: ClipEngineEventRole): number =>
-      role === "startup" || role === "startup_and_rev" ? 0 : role === "rev" ? 1 : 2;
-    const ea = engineRank(a.engineEventRole);
-    const eb = engineRank(b.engineEventRole);
-    if (ea !== eb && ea < 2 && eb < 2) return ea - eb;
 
     const pa = (a.shotTag && SHOT_TAG_ORDER_PRIORITY[a.shotTag]) || 15;
     const pb = (b.shotTag && SHOT_TAG_ORDER_PRIORITY[b.shotTag]) || 15;
@@ -3398,7 +4738,15 @@ export function buildListingAutoScript(
   fallbackTitle = "",
   fallbackPriceEur = 0,
   recognizedClips?: ReadonlyArray<
-    Pick<ClipOpticalSummary, "included" | "zone" | "shotTag" | "isMixedWalkaround" | "detectedInteriorFeaturesBg">
+    Pick<
+      ClipOpticalSummary,
+      | "included"
+      | "zone"
+      | "shotTag"
+      | "isMixedWalkaround"
+      | "detectedInteriorFeaturesBg"
+      | "keyframeVisions"
+    >
   >,
   prebundledTtsKeys?: ReadonlyArray<string>,
 ): {
@@ -3429,12 +4777,51 @@ export function buildListingAutoScript(
     (c) => c.zone === "interior" || c.isMixedWalkaround,
   );
 
+  const tagToFeatureHintBg = (tag?: PhotoShotTag): string | null => {
+    switch (tag) {
+      case "int_hud":
+        return "Head-Up дисплей";
+      case "int_camera_screen":
+        return "360-градусови камери";
+      case "int_gauges":
+        return "дигитално табло";
+      case "int_screen_console":
+        return "голяма мултимедия с навигация";
+      case "int_front_seats":
+        return "кожен салон";
+      case "int_rear_seats":
+        return "комфортни задни седалки";
+      case "int_sunroof":
+        return "панорамен покрив";
+      case "int_audio":
+        return "премиум озвучаване";
+      default:
+        return null;
+    }
+  };
+
+  const clipRecognizedShotTags = new Set<PhotoShotTag>();
+  const visualInteriorSet = new Set<string>();
+  for (const c of activeClips) {
+    if (c.shotTag) clipRecognizedShotTags.add(c.shotTag);
+    for (const f of c.detectedInteriorFeaturesBg || []) {
+      if (f && f.trim()) visualInteriorSet.add(f.trim());
+    }
+    const hint = tagToFeatureHintBg(c.shotTag);
+    if (hint && (c.zone === "interior" || inferZoneFromShotTag(c.shotTag) === "interior")) {
+      visualInteriorSet.add(hint);
+    }
+    for (const kf of c.keyframeVisions || []) {
+      if (kf.confidence >= 0.55) {
+        clipRecognizedShotTags.add(kf.shotTag);
+        const kfHint = tagToFeatureHintBg(kf.shotTag);
+        if (kfHint && kf.zone === "interior") visualInteriorSet.add(kfHint);
+      }
+    }
+  }
+
   // Collect visual interior features recognized in the videos + interior extras from the listing
-  const visualInteriorFeatures = Array.from(
-    new Set(
-      activeClips.flatMap((c) => c.detectedInteriorFeaturesBg || []).filter(Boolean),
-    ),
-  );
+  const visualInteriorFeatures = Array.from(visualInteriorSet);
   const categorized = categorizeExtras(car?.extras || []);
   const extExtras = categorized.exteriorExtras
     .filter((e) => e.length >= 3 && e.length <= 36)
@@ -3444,20 +4831,46 @@ export function buildListingAutoScript(
       ...visualInteriorFeatures,
       ...categorized.interiorExtras.filter((e) => e.length >= 3 && e.length <= 36),
     ]),
-  ).slice(0, 3);
+  ).slice(0, 4);
 
   let vo = "";
   if (car) {
-    // 1:1 Photo Studio parity: use `buildBulgarianScriptWithMeta(car, "dynamic_reel")` so the 3 natural
-    // presenter paragraphs match `./static-data/cars/<carId>.json` (`staticBundle.tts`) byte-for-byte!
+    // 1:1 Photo Studio parity when no clip-specific recognized tags are injected, while prioritizing
+    // recognized clip features (e.g. 360° camera, Head-Up Display) when video clips are present!
     const hasSplitExtras =
       (Array.isArray(car.exteriorExtras) && car.exteriorExtras.length > 0) ||
       (Array.isArray(car.interiorExtras) && car.interiorExtras.length > 0);
+    const baseExtExtras = hasSplitExtras ? car.exteriorExtras || [] : categorized.exteriorExtras;
+    const baseIntExtras = hasSplitExtras ? car.interiorExtras || [] : categorized.interiorExtras;
+
+    const mergedIntExtras =
+      visualInteriorFeatures.length > 0
+        ? Array.from(new Set([...visualInteriorFeatures, ...baseIntExtras]))
+        : baseIntExtras;
+
+    const syntheticClipPhotos: ClassifiedPhoto[] = Array.from(clipRecognizedShotTags).map(
+      (tag, idx) => ({
+        id: `clip_tag_${idx}`,
+        index: idx,
+        url: "",
+        zone: inferZoneFromShotTag(tag) || "exterior",
+        zoneConfidence: 0.95,
+        zoneReason: "clip_vision",
+        shotTag: tag,
+        environment: "outdoor_daylight",
+        outdoorScore: 0.9,
+        environmentReason: "clip_vision",
+      }),
+    );
+
     const scriptCar = {
       ...car,
-      exteriorExtras: hasSplitExtras ? car.exteriorExtras || [] : categorized.exteriorExtras,
-      interiorExtras: hasSplitExtras ? car.interiorExtras || [] : categorized.interiorExtras,
-      photos: car.photos || [],
+      exteriorExtras: baseExtExtras,
+      interiorExtras: mergedIntExtras,
+      photos:
+        syntheticClipPhotos.length > 0
+          ? [...syntheticClipPhotos, ...(car.photos || [])]
+          : car.photos || [],
     };
     const { segments } = buildBulgarianScriptWithMeta(scriptCar, "dynamic_reel");
     const validPrebundled = (prebundledTtsKeys || [])
@@ -3487,7 +4900,17 @@ export function buildListingAutoScript(
           if (hit) return hit;
         } else if (idx === 1 && s.zone === "interior") {
           const hit = validPrebundled.find((k) => isInteriorKey(k) && !isClosingCtaKey(k));
-          if (hit) return hit;
+          if (hit) {
+            const mustKeepFreshFeatures = visualInteriorFeatures.some((vf) => {
+              const vfKey = detectVisualFeatureFromText(vf, "interior").featureKey;
+              return (
+                (vfKey === "camera_screen" || vfKey === "head_up") &&
+                detectVisualFeatureFromText(hit, "interior").featureKey !== vfKey &&
+                !/360|камер|head[\-\s]?up|\bhud\b|хед[\-\s]?ъп/iu.test(hit)
+              );
+            });
+            if (!mustKeepFreshFeatures) return hit;
+          }
         } else if (idx === segments.length - 1) {
           const hit = validPrebundled.find(
             (k) =>

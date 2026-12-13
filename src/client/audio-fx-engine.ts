@@ -13,6 +13,7 @@
  */
 
 import {
+  applyTransientProtectedEngineCleaner,
   buildExpandedAudioShotsFromClipTimeline,
   DEFAULT_CLIP_BACKGROUND_AUDIO_CONFIG,
   type CarSoundConfig,
@@ -23,6 +24,7 @@ import {
   type UnifiedRenderTimeline,
   type VoiceMixConfig,
 } from "../shared/clip-director-engine";
+export { applyTransientProtectedEngineCleaner };
 import {
   analyzeVideoAtmosphereForAudio,
   synthesizeHalalStudioAtmosphereStereo,
@@ -786,15 +788,13 @@ export async function processCarEngineSoundBuffer(
   const isCrystalPreset =
     config.preset === "iphone_16_pro_crystal" || config.preset === "raw_denoised";
 
-  // Step 1: Ultra-gentle noise floor cleanup (capped at 4.5 dB on iPhone 16 Pro Crystal so V8 idle NEVER pumps!)
-  if (config.noiseCleanup > 0.04) {
-    applySmoothNoiseExpander(
-      sliced,
-      config.noiseCleanup,
-      0.16,
-      isCrystalPreset ? 1.75 : 2.5,
-      isCrystalPreset ? 4.5 : 10,
-    );
+  // Step 1: Transient-protected crackle-safe denoiser (cleans wind/hiss while preserving 100% of exhaust crackles & V8 idle!)
+  if (config.noiseCleanup > 0.02) {
+    const chList: Float32Array[] = [];
+    for (let c = 0; c < sliced.numberOfChannels; c++) {
+      chList.push(sliced.getChannelData(c));
+    }
+    applyTransientProtectedEngineCleaner(chList, sliced.sampleRate, config.noiseCleanup);
   }
 
   const tune =
@@ -806,16 +806,16 @@ export async function processCarEngineSoundBuffer(
   const src = off.createBufferSource();
   src.buffer = sliced;
 
-  // Sub-infrasonic DC/wind filter (single phase-clean 12dB/oct Butterworth on Crystal preset to preserve 45-95Hz V8 pulse!)
+  // Sub-infrasonic wind-buffet filter (40Hz clean Butterworth kills mic wind thumps while preserving 48-110Hz V8 pulse!)
   const hpf1 = off.createBiquadFilter();
   hpf1.type = "highpass";
-  hpf1.frequency.value = tune.hpfHz;
+  hpf1.frequency.value = Math.max(38, tune.hpfHz);
   hpf1.Q.value = 0.707;
 
   const hpf2 = isCrystalPreset ? null : off.createBiquadFilter();
   if (hpf2) {
     hpf2.type = "highpass";
-    hpf2.frequency.value = tune.hpfHz;
+    hpf2.frequency.value = Math.max(38, tune.hpfHz);
     hpf2.Q.value = 0.707;
   }
 
@@ -830,11 +830,12 @@ export async function processCarEngineSoundBuffer(
   bassEq.Q.value = 0.95;
   bassEq.gain.value = tune.bassGain * bassScale;
 
+  // Clean out 295-340Hz boxy bumper/asphalt mud so engine tone sounds tight and clean
   const mudEq = off.createBiquadFilter();
   mudEq.type = "peaking";
   mudEq.frequency.value = tune.mudFreq;
-  mudEq.Q.value = 1.25;
-  mudEq.gain.value = tune.mudGain;
+  mudEq.Q.value = 1.3;
+  mudEq.gain.value = Math.min(-1.9, tune.mudGain);
 
   const barkEq = off.createBiquadFilter();
   barkEq.type = "peaking";
@@ -842,17 +843,24 @@ export async function processCarEngineSoundBuffer(
   barkEq.Q.value = 1.05;
   barkEq.gain.value = tune.barkGain * clarityScale;
 
+  // Dedicated 4.85 kHz Exhaust Overrun Crackle & Pop snap presence filter (makes crackles crystal-clear without white hiss!)
+  const crackleSnapEq = off.createBiquadFilter();
+  crackleSnapEq.type = "peaking";
+  crackleSnapEq.frequency.value = 4850;
+  crackleSnapEq.Q.value = 1.15;
+  crackleSnapEq.gain.value = (config.preset === "sport_crackle" ? 3.2 : 2.1) * clarityScale;
+
   const crispEq = off.createBiquadFilter();
   crispEq.type = "highshelf";
   crispEq.frequency.value = tune.crispFreq;
-  crispEq.gain.value = tune.crispGain * clarityScale;
+  crispEq.gain.value = tune.crispGain * clarityScale * 0.85;
 
-  // Transparent crest compressor (preserves crisp starter crank & exhaust crackle transients!)
+  // Slow-attack transparent crest compressor (28ms attack lets starter clicks & exhaust crackles punch 100% uncompressed!)
   const comp = off.createDynamicsCompressor();
-  comp.threshold.value = isCrystalPreset ? -14 : -17;
+  comp.threshold.value = isCrystalPreset ? -13.5 : -16.5;
   comp.knee.value = 10;
   comp.ratio.value = tune.compRatio;
-  comp.attack.value = tune.compAttack;
+  comp.attack.value = Math.max(0.024, tune.compAttack);
   comp.release.value = 0.13;
 
   src.connect(hpf1);
@@ -865,7 +873,8 @@ export async function processCarEngineSoundBuffer(
   lpf.connect(bassEq);
   bassEq.connect(mudEq);
   mudEq.connect(barkEq);
-  barkEq.connect(crispEq);
+  barkEq.connect(crackleSnapEq);
+  crackleSnapEq.connect(crispEq);
 
   // Completely bypass nonlinear WaveShaper distortion on crystal-clear presets (`satDrive <= 0.005`)!
   if (tune.satDrive > 0.005) {
@@ -901,8 +910,8 @@ export async function processCarEngineSoundBuffer(
   src.start(0);
   const rendered = await off.startRendering();
 
-  // Final crystal-clear punch normalization (-11.8 dBFS RMS, 0.92 true peak) + smooth de-click ramps
-  normalizeAndDeclick(rendered, -11.8, 0.92, 0.045, 0.15);
+  // Tight 18ms de-click fade-in so 0.00s cold-start ignition crank hits immediately, + clean 95ms tail fade-out
+  normalizeAndDeclick(rendered, -11.6, 0.93, 0.018, 0.095);
   return rendered;
 }
 

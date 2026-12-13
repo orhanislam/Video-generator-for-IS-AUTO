@@ -182,6 +182,7 @@ const QUICK_SHOT_TAG_OPTIONS: Array<{ tag: PhotoShotTag; label: string }> = [
   { tag: "ext_engine", label: "☀ Екстериор • Двигател" },
   { tag: "ext_exhaust", label: "☀ Екстериор • Ауспуси и дифузьор" },
   { tag: "int_cockpit", label: "🛋️ Интериор • Волан и табло" },
+  { tag: "int_hud", label: "🛋️ Интериор • Head-Up Дисплей (HUD)" },
   { tag: "int_gauges", label: "🛋️ Интериор • Дигитално табло / Уреди" },
   { tag: "int_screen_console", label: "🛋️ Интериор • Мултимедия и екран" },
   { tag: "int_camera_screen", label: "🛋️ Интериор • Камера 360° / Парктроник" },
@@ -808,7 +809,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     return words > 0 ? Math.max(2.5, Math.round((words / 2.45) * 10) / 10) : 0;
   }, [voiceConfig.mode, voiceConfig.aiVoiceChoice, voiceoverText]);
 
-  // Live reactive unified timeline (GUARANTEES 100% of enabled clips!)
+  // Live reactive unified timeline (GUARANTEES 100% of enabled clips & semantic voiceover shot sync!)
   const timeline = useMemo(
     () =>
       buildAllClipsTimeline({
@@ -818,8 +819,9 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         ttsDurationSec: estTtsDur,
         outroEnabled,
         speedRampsEnabled,
+        voiceoverText,
       }),
-    [clips, voiceConfig, carSoundConfig, estTtsDur, outroEnabled, speedRampsEnabled],
+    [clips, voiceConfig, carSoundConfig, estTtsDur, outroEnabled, speedRampsEnabled, voiceoverText],
   );
 
   // Live Frame- & Atmosphere-Aware Audio Plan + Synchronized Foley SFX Cues
@@ -1136,8 +1138,48 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         }
       }
 
-      // Upgrade Exterior/Interior recognition via Neural CLIP Vision ONLY on desktop (mobile uses zero-RAM optical vision to prevent iOS Safari tab reloads!)
-      if (!isMobileConstrainedBrowser()) {
+      // Auto-upgrade Exterior/Interior/360°/HUD shot recognition in the background:
+      // - When Gemini API key is configured, run lightweight Gemini Vision (works on both iPhone & desktop with zero WASM RAM!)
+      // - Otherwise on desktop, run local Neural CLIP Vision WASM
+      const cleanGemKey = (settings.geminiApiKey || "").trim();
+      if (cleanGemKey.length >= 12 && !cleanGemKey.includes("••••")) {
+        void (async () => {
+          setVisionBusy(true);
+          try {
+            const res = await autoIdentifyCarAndInteriorFromClips(merged, inventory, cleanGemKey);
+            if (res.matches.length > 0) {
+              setAutoMatches(res.matches);
+              setAutoMatchStatus(res.detectedSummaryBg);
+            }
+            if (Object.keys(res.clipVisionPatches).length > 0) {
+              let patchedList: LoadedDirectorClip[] = [];
+              setClips((prev) => {
+                patchedList = enforceStartupBeforeRevClipOrder(
+                  prev.map((c) => {
+                    const p = res.clipVisionPatches[c.clipIndex];
+                    return p && !c.manualZoneOverride ? { ...c, ...p } : c;
+                  }),
+                ).map((c, idx) => ({ ...c, clipIndex: idx }));
+                return patchedList;
+              });
+              if (patchedList.length > 0) {
+                const refreshed = buildListingAutoScript(
+                  selectedCar,
+                  customTitle,
+                  customPriceEur,
+                  patchedList,
+                  prebundledKeys,
+                );
+                setVoiceoverText(refreshed.voiceoverText);
+                setSocialCaption(refreshed.socialCaptionBg);
+                setHashtags(refreshed.hashtags);
+              }
+            }
+          } finally {
+            setVisionBusy(false);
+          }
+        })();
+      } else if (!isMobileConstrainedBrowser()) {
         void runBackgroundClipNeuralVision(newlyLoaded);
       }
     }

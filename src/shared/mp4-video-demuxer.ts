@@ -687,11 +687,23 @@ export class WebCodecsSegmentVideoReader {
   private decoderFlushedAtEos = false;
 
   private currentTargetUs = 0;
+  private activeTolUs = 12_000;
   private hasPaintedAnyFrame = false;
   private lastPaintedPtsUs = -1;
   private bestReadyFrame: { ptsUs: number; frame: VideoFrame } | null = null;
   private futureFrames: Array<{ ptsUs: number; frame: VideoFrame }> = [];
   private frameArrivalWaiters: Array<() => void> = [];
+
+  // Lightweight 2D canvas pair for silky sub-frame slow-motion interpolation (< 0.96x)
+  // without holding ANY extra hardware VideoFrame GPU handles!
+  private floorCanvas: HTMLCanvasElement | null = null;
+  private floorCtx: CanvasRenderingContext2D | null = null;
+  private floorPtsUs = -1;
+  private ceilCanvas: HTMLCanvasElement | null = null;
+  private ceilCtx: CanvasRenderingContext2D | null = null;
+  private ceilPtsUs = -1;
+  private tinyProbeCanvas: HTMLCanvasElement | null = null;
+  private tinyProbeCtx: CanvasRenderingContext2D | null = null;
 
   private constructor(
     sourceBlob: Blob,
@@ -708,6 +720,7 @@ export class WebCodecsSegmentVideoReader {
     this.width = track.displayWidth;
     this.height = track.displayHeight;
     this.frameToleranceUs = Math.max(12_000, Math.round(track.meanSampleDurationUs * 0.62));
+    this.activeTolUs = this.frameToleranceUs;
   }
 
   static async tryCreate(
@@ -830,7 +843,7 @@ export class WebCodecsSegmentVideoReader {
       const dec = new VideoDecoder({
         output: (vf) => {
           const ptsUs = vf.timestamp;
-          const tolUs = this.frameToleranceUs;
+          const tolUs = this.activeTolUs;
 
           if (ptsUs <= this.currentTargetUs + tolUs) {
             if (!this.bestReadyFrame || ptsUs >= this.bestReadyFrame.ptsUs) {
@@ -872,8 +885,7 @@ export class WebCodecsSegmentVideoReader {
     }
   }
 
-  private promoteFutureFramesForTarget(targetUs: number): void {
-    const tolUs = this.frameToleranceUs;
+  private promoteFutureFramesForTarget(targetUs: number, tolUs = this.activeTolUs): void {
     while (this.futureFrames.length > 0 && this.futureFrames[0].ptsUs <= targetUs + tolUs) {
       const next = this.futureFrames.shift()!;
       if (!this.bestReadyFrame || next.ptsUs >= this.bestReadyFrame.ptsUs) {
@@ -891,15 +903,21 @@ export class WebCodecsSegmentVideoReader {
     }
   }
 
-  private findTargetSampleInfo(targetUs: number): {
+  private findTargetSampleInfo(
+    targetUs: number,
+    tolUs = this.frameToleranceUs,
+  ): {
     targetSamplePtsUs: number;
     requiredDecodeIdx: number;
+    nextCeilingPtsUs: number | null;
+    requiredCeilingDecodeIdx: number;
   } {
     const { samples, minPtsUs } = this.track;
-    const tolUs = this.frameToleranceUs;
     let bestPtsUs = minPtsUs;
     let maxDecodeIdx = 0;
     let foundAny = false;
+    let nextCeilingPtsUs: number | null = null;
+    let ceilingSampleIdx = -1;
 
     for (let i = 0; i < samples.length; i++) {
       const s = samples[i];
@@ -911,6 +929,9 @@ export class WebCodecsSegmentVideoReader {
         if (i > maxDecodeIdx) {
           maxDecodeIdx = i;
         }
+      } else if (nextCeilingPtsUs === null || s.ptsUs < nextCeilingPtsUs) {
+        nextCeilingPtsUs = s.ptsUs;
+        ceilingSampleIdx = i;
       }
     }
 
@@ -924,12 +945,25 @@ export class WebCodecsSegmentVideoReader {
       return {
         targetSamplePtsUs: samples[earliestIdx].ptsUs,
         requiredDecodeIdx: earliestIdx,
+        nextCeilingPtsUs,
+        requiredCeilingDecodeIdx: Math.max(earliestIdx, ceilingSampleIdx),
       };
+    }
+
+    let requiredCeilingDecodeIdx = Math.max(maxDecodeIdx, ceilingSampleIdx);
+    if (nextCeilingPtsUs !== null) {
+      for (let i = 0; i < samples.length; i++) {
+        if (samples[i].ptsUs <= nextCeilingPtsUs + 2_000 && i > requiredCeilingDecodeIdx) {
+          requiredCeilingDecodeIdx = i;
+        }
+      }
     }
 
     return {
       targetSamplePtsUs: bestPtsUs,
       requiredDecodeIdx: maxDecodeIdx,
+      nextCeilingPtsUs,
+      requiredCeilingDecodeIdx,
     };
   }
 
@@ -946,29 +980,149 @@ export class WebCodecsSegmentVideoReader {
     return chosenKeyIdx;
   }
 
-  private paintVideoFrameUpright(vf: VideoFrame, ptsUs: number): void {
-    const { ctx, width, height } = this;
+  private drawVideoFrameUprightToCtx(targetCtx: CanvasRenderingContext2D, vf: VideoFrame): void {
+    const { width, height } = this;
     const rot = this.track.rotationDeg;
-    ctx.save();
-    ctx.clearRect(0, 0, width, height);
+    targetCtx.save();
+    targetCtx.clearRect(0, 0, width, height);
     if (rot === 90) {
-      ctx.translate(width, 0);
-      ctx.rotate(Math.PI / 2);
-      ctx.drawImage(vf, 0, 0, height, width);
+      targetCtx.translate(width, 0);
+      targetCtx.rotate(Math.PI / 2);
+      targetCtx.drawImage(vf, 0, 0, height, width);
     } else if (rot === 180) {
-      ctx.translate(width, height);
-      ctx.rotate(Math.PI);
-      ctx.drawImage(vf, 0, 0, width, height);
+      targetCtx.translate(width, height);
+      targetCtx.rotate(Math.PI);
+      targetCtx.drawImage(vf, 0, 0, width, height);
     } else if (rot === 270) {
-      ctx.translate(0, height);
-      ctx.rotate(-Math.PI / 2);
-      ctx.drawImage(vf, 0, 0, height, width);
+      targetCtx.translate(0, height);
+      targetCtx.rotate(-Math.PI / 2);
+      targetCtx.drawImage(vf, 0, 0, height, width);
     } else {
-      ctx.drawImage(vf, 0, 0, width, height);
+      targetCtx.drawImage(vf, 0, 0, width, height);
     }
-    ctx.restore();
+    targetCtx.restore();
+  }
+
+  private ensureBlendCanvases(): boolean {
+    if (typeof document === "undefined") return false;
+    if (!this.floorCanvas || !this.floorCtx) {
+      this.floorCanvas = document.createElement("canvas");
+      this.floorCanvas.width = this.width;
+      this.floorCanvas.height = this.height;
+      this.floorCtx = this.floorCanvas.getContext("2d");
+    }
+    if (!this.ceilCanvas || !this.ceilCtx) {
+      this.ceilCanvas = document.createElement("canvas");
+      this.ceilCanvas.width = this.width;
+      this.ceilCanvas.height = this.height;
+      this.ceilCtx = this.ceilCanvas.getContext("2d");
+    }
+    return Boolean(this.floorCanvas && this.floorCtx && this.ceilCanvas && this.ceilCtx);
+  }
+
+  private isSceneCutBetweenFloorAndCeil(): boolean {
+    if (!this.floorCanvas || !this.ceilCanvas || typeof document === "undefined") return false;
+    try {
+      if (!this.tinyProbeCanvas || !this.tinyProbeCtx) {
+        this.tinyProbeCanvas = document.createElement("canvas");
+        this.tinyProbeCanvas.width = 16;
+        this.tinyProbeCanvas.height = 8;
+        this.tinyProbeCtx = this.tinyProbeCanvas.getContext("2d", { willReadFrequently: true });
+      }
+      if (!this.tinyProbeCtx) return false;
+      this.tinyProbeCtx.clearRect(0, 0, 16, 8);
+      this.tinyProbeCtx.drawImage(this.floorCanvas, 0, 0, 8, 8);
+      this.tinyProbeCtx.drawImage(this.ceilCanvas, 8, 0, 8, 8);
+      const rgba = this.tinyProbeCtx.getImageData(0, 0, 16, 8).data;
+      let diffSum = 0;
+      for (let y = 0; y < 8; y++) {
+        for (let x = 0; x < 8; x++) {
+          const iA = (y * 16 + x) * 4;
+          const iB = (y * 16 + (x + 8)) * 4;
+          const lA = 0.2126 * rgba[iA] + 0.7152 * rgba[iA + 1] + 0.0722 * rgba[iA + 2];
+          const lB = 0.2126 * rgba[iB] + 0.7152 * rgba[iB + 1] + 0.0722 * rgba[iB + 2];
+          diffSum += Math.abs(lA - lB);
+        }
+      }
+      return diffSum / 64 > 44;
+    } catch {
+      return false;
+    }
+  }
+
+  private paintVideoFrameUpright(vf: VideoFrame, ptsUs: number): void {
+    // If ceilCanvas already cached this exact PTS on the prior slow-mo step, O(1)-swap it into floorCanvas!
+    if (this.ceilCanvas && this.ceilCtx && Math.abs(this.ceilPtsUs - ptsUs) <= 1_500) {
+      const tmpC = this.floorCanvas;
+      const tmpCtx = this.floorCtx;
+      this.floorCanvas = this.ceilCanvas;
+      this.floorCtx = this.ceilCtx;
+      this.floorPtsUs = ptsUs;
+      this.ceilCanvas = tmpC;
+      this.ceilCtx = tmpCtx;
+      this.ceilPtsUs = -1;
+      this.ctx.clearRect(0, 0, this.width, this.height);
+      this.ctx.drawImage(this.floorCanvas, 0, 0, this.width, this.height);
+    } else {
+      this.drawVideoFrameUprightToCtx(this.ctx, vf);
+      if (this.floorCtx) {
+        this.floorCtx.clearRect(0, 0, this.width, this.height);
+        this.floorCtx.drawImage(this.canvas, 0, 0, this.width, this.height);
+        this.floorPtsUs = ptsUs;
+      }
+    }
     this.hasPaintedAnyFrame = true;
     this.lastPaintedPtsUs = ptsUs;
+  }
+
+  private maybeApplySlowMoSubframeBlend(targetUs: number, instantaneousVelocity: number): void {
+    if (instantaneousVelocity >= 0.96 || this.futureFrames.length === 0) return;
+    const nextFuture = this.futureFrames[0];
+    const spanUs = nextFuture.ptsUs - this.lastPaintedPtsUs;
+    if (
+      this.lastPaintedPtsUs < 0 ||
+      targetUs <= this.lastPaintedPtsUs + 1_500 ||
+      targetUs >= nextFuture.ptsUs - 1_000 ||
+      spanUs <= 4_000 ||
+      spanUs > 90_000
+    ) {
+      return;
+    }
+    if (!this.ensureBlendCanvases() || !this.floorCanvas || !this.floorCtx || !this.ceilCanvas || !this.ceilCtx) {
+      return;
+    }
+    if (this.floorPtsUs !== this.lastPaintedPtsUs) {
+      this.floorCtx.clearRect(0, 0, this.width, this.height);
+      this.floorCtx.drawImage(this.canvas, 0, 0, this.width, this.height);
+      this.floorPtsUs = this.lastPaintedPtsUs;
+    }
+    if (Math.abs(this.ceilPtsUs - nextFuture.ptsUs) > 1_500) {
+      try {
+        this.drawVideoFrameUprightToCtx(this.ceilCtx, nextFuture.frame);
+        this.ceilPtsUs = nextFuture.ptsUs;
+      } catch {
+        return;
+      }
+    }
+    if (this.isSceneCutBetweenFloorAndCeil()) {
+      return;
+    }
+
+    const rawFrac = Math.max(0, Math.min(1, (targetUs - this.floorPtsUs) / Math.max(1, spanUs)));
+    const smoothFrac = 0.55 * rawFrac + 0.45 * (rawFrac * rawFrac * (3 - 2 * rawFrac));
+    const slowMoWeight = Math.max(0, Math.min(1, (0.96 - instantaneousVelocity) / 0.16));
+    const nearestSnap = rawFrac >= 0.5 ? 1 : 0;
+    const alpha = nearestSnap + (smoothFrac - nearestSnap) * slowMoWeight;
+
+    this.ctx.save();
+    this.ctx.clearRect(0, 0, this.width, this.height);
+    this.ctx.globalAlpha = 1;
+    this.ctx.drawImage(this.floorCanvas, 0, 0, this.width, this.height);
+    if (alpha > 0.015) {
+      this.ctx.globalAlpha = Math.min(1, alpha);
+      this.ctx.drawImage(this.ceilCanvas, 0, 0, this.width, this.height);
+    }
+    this.ctx.restore();
   }
 
   private commitReadyFrameIfPresent(allowEarliestFutureFallback: boolean): boolean {
@@ -1004,6 +1158,8 @@ export class WebCodecsSegmentVideoReader {
       } catch {}
     }
     this.futureFrames.length = 0;
+    this.floorPtsUs = -1;
+    this.ceilPtsUs = -1;
   }
 
   private async initAndSeekTo(startSec: number): Promise<boolean> {
@@ -1033,51 +1189,39 @@ export class WebCodecsSegmentVideoReader {
 
   /**
    * Advances forward (or re-seeks on a backward continuation cut) to `targetSec` and paints the
-   * exact decoded video frame onto `this.canvas`.
+   * exact decoded video frame (with silky sub-frame temporal blending during `< 0.96x` slow-mo!)
+   * onto `this.canvas`.
    */
-  async decodeForwardTo(targetSec: number): Promise<boolean> {
+  async decodeForwardTo(targetSec: number, instantaneousVelocity = 1.0): Promise<boolean> {
     if (this.decoderError || !this.decoder || this.decoder.state !== "configured") {
       return false;
     }
 
     const { samples, minPtsUs, maxPtsUs } = this.track;
     const targetUs = Math.max(minPtsUs, Math.min(maxPtsUs, Math.round(targetSec * 1_000_000)));
-    const tolUs = this.frameToleranceUs;
+    const wantSlowMoBlend = instantaneousVelocity < 0.96 && targetUs < maxPtsUs - 3_000;
+    const tolUs = wantSlowMoBlend ? 2_000 : this.frameToleranceUs;
+    this.activeTolUs = tolUs;
 
     // Reset to preceding IDR keyframe if a continuation cut jumped backward
-    if (this.lastPaintedPtsUs >= 0 && targetUs + tolUs < this.lastPaintedPtsUs) {
+    if (this.lastPaintedPtsUs >= 0 && targetUs + this.frameToleranceUs < this.lastPaintedPtsUs) {
       this.clearAllBufferedFrames();
       this.lastPaintedPtsUs = -1;
       this.hasPaintedAnyFrame = false;
       if (!this.createAndConfigureDecoder()) return false;
-      const { requiredDecodeIdx: backReqIdx } = this.findTargetSampleInfo(targetUs);
+      const { requiredDecodeIdx: backReqIdx } = this.findTargetSampleInfo(targetUs, tolUs);
       this.nextDecodeIdx = this.findKeyframeBeforeDecodeIdx(backReqIdx, targetUs);
     }
 
     this.currentTargetUs = targetUs;
-    this.promoteFutureFramesForTarget(targetUs);
+    this.promoteFutureFramesForTarget(targetUs, tolUs);
 
-    const { targetSamplePtsUs, requiredDecodeIdx } = this.findTargetSampleInfo(targetUs);
-
-    // Fast path (0.74x slow-mo): if the exact source frame for `targetSec` is ALREADY painted on `this.canvas`, reuse it!
-    if (
-      this.hasPaintedAnyFrame &&
-      !this.bestReadyFrame &&
-      this.lastPaintedPtsUs >= targetSamplePtsUs - 2_000 &&
-      this.lastPaintedPtsUs <= targetUs + tolUs
-    ) {
-      return true;
-    }
-
-    // If `futureFrames` already promoted the exact target frame into `bestReadyFrame`, paint immediately!
-    if (this.bestReadyFrame && this.bestReadyFrame.ptsUs >= targetSamplePtsUs - 2_000) {
-      return this.commitReadyFrameIfPresent(false);
-    }
-
-    // Feed compressed samples up to `requiredDecodeIdx + lookahead` in small micro-batches so `output(vf)`
-    // runs continuously and closes obsolete frames without ever filling the 16-frame hardware VideoFrame pool!
-    const initialGoalIdx = Math.min(samples.length, requiredDecodeIdx + 6);
-    const maxLookaheadIdx = Math.min(samples.length, requiredDecodeIdx + 24);
+    const {
+      targetSamplePtsUs,
+      requiredDecodeIdx,
+      nextCeilingPtsUs,
+      requiredCeilingDecodeIdx,
+    } = this.findTargetSampleInfo(targetUs, tolUs);
 
     const feedOneSample = async (): Promise<boolean> => {
       if (
@@ -1109,6 +1253,64 @@ export class WebCodecsSegmentVideoReader {
       }
     };
 
+    const ensureCeilingFutureFrameForSlowMo = async (): Promise<void> => {
+      if (!wantSlowMoBlend || nextCeilingPtsUs === null) return;
+      if (this.futureFrames.length > 0 && this.futureFrames[0].ptsUs <= nextCeilingPtsUs + 2_500) {
+        return;
+      }
+      const ceilGoalIdx = Math.min(samples.length, requiredCeilingDecodeIdx + 4);
+      while (
+        this.nextDecodeIdx < ceilGoalIdx &&
+        (this.futureFrames.length === 0 || this.futureFrames[0].ptsUs > nextCeilingPtsUs + 2_500) &&
+        !this.decoderError &&
+        this.decoder &&
+        this.decoder.state === "configured"
+      ) {
+        for (let k = 0; k < 2 && this.nextDecodeIdx < ceilGoalIdx; k++) {
+          const fed = await feedOneSample();
+          if (!fed) break;
+        }
+        if (this.decoder && this.decoder.decodeQueueSize > 2) {
+          await this.waitForDecodeQueueBelow(1, 50);
+        } else {
+          await this.waitForNextFrameOrTimeout(10);
+        }
+        this.promoteFutureFramesForTarget(targetUs, tolUs);
+      }
+    };
+
+    // Fast path: if the floor source frame for `targetSec` is ALREADY painted on `this.canvas`, reuse (or sub-frame blend) it!
+    if (
+      this.hasPaintedAnyFrame &&
+      !this.bestReadyFrame &&
+      this.lastPaintedPtsUs >= targetSamplePtsUs - 2_000 &&
+      this.lastPaintedPtsUs <= targetUs + tolUs
+    ) {
+      if (wantSlowMoBlend) {
+        await ensureCeilingFutureFrameForSlowMo();
+        this.maybeApplySlowMoSubframeBlend(targetUs, instantaneousVelocity);
+      }
+      return true;
+    }
+
+    // If `futureFrames` already promoted the exact target frame into `bestReadyFrame`, paint immediately!
+    if (this.bestReadyFrame && this.bestReadyFrame.ptsUs >= targetSamplePtsUs - 2_000) {
+      const committed = this.commitReadyFrameIfPresent(false);
+      if (committed && wantSlowMoBlend) {
+        await ensureCeilingFutureFrameForSlowMo();
+        this.maybeApplySlowMoSubframeBlend(targetUs, instantaneousVelocity);
+      }
+      return committed;
+    }
+
+    // Feed compressed samples up to `requiredDecodeIdx + lookahead` in small micro-batches so `output(vf)`
+    // runs continuously and closes obsolete frames without ever filling the 16-frame hardware VideoFrame pool!
+    const baseReqIdx = wantSlowMoBlend
+      ? Math.max(requiredDecodeIdx, requiredCeilingDecodeIdx)
+      : requiredDecodeIdx;
+    const initialGoalIdx = Math.min(samples.length, baseReqIdx + 6);
+    const maxLookaheadIdx = Math.min(samples.length, baseReqIdx + 24);
+
     // Phase 1: Decode forward from current cursor to `initialGoalIdx` in batches of 4 samples
     while (this.nextDecodeIdx < initialGoalIdx) {
       if (this.decoderError || !this.decoder || this.decoder.state !== "configured") break;
@@ -1123,9 +1325,14 @@ export class WebCodecsSegmentVideoReader {
       } else {
         await yieldMacrotask();
       }
-      this.promoteFutureFramesForTarget(targetUs);
+      this.promoteFutureFramesForTarget(targetUs, tolUs);
       if (this.bestReadyFrame && this.bestReadyFrame.ptsUs >= targetSamplePtsUs - 2_000) {
-        return this.commitReadyFrameIfPresent(false);
+        const committed = this.commitReadyFrameIfPresent(false);
+        if (committed && wantSlowMoBlend) {
+          await ensureCeilingFutureFrameForSlowMo();
+          this.maybeApplySlowMoSubframeBlend(targetUs, instantaneousVelocity);
+        }
+        return committed;
       }
     }
 
@@ -1146,7 +1353,7 @@ export class WebCodecsSegmentVideoReader {
       } else {
         await this.waitForNextFrameOrTimeout(14);
       }
-      this.promoteFutureFramesForTarget(targetUs);
+      this.promoteFutureFramesForTarget(targetUs, tolUs);
     }
 
     // Phase 3: End-of-track DPB flush (runs at most ONCE when `nextDecodeIdx === samples.length` so tail frames emit)
@@ -1165,7 +1372,7 @@ export class WebCodecsSegmentVideoReader {
           new Promise<void>((r) => globalThis.setTimeout(r, 450)),
         ]);
       } catch {}
-      this.promoteFutureFramesForTarget(targetUs);
+      this.promoteFutureFramesForTarget(targetUs, tolUs);
     }
 
     // Final brief wait if hardware decoder is finishing the last queued packet
@@ -1182,11 +1389,15 @@ export class WebCodecsSegmentVideoReader {
         !this.decoderError
       ) {
         await this.waitForNextFrameOrTimeout(16);
-        this.promoteFutureFramesForTarget(targetUs);
+        this.promoteFutureFramesForTarget(targetUs, tolUs);
       }
     }
 
     if (this.commitReadyFrameIfPresent(!this.hasPaintedAnyFrame)) {
+      if (wantSlowMoBlend) {
+        await ensureCeilingFutureFrameForSlowMo();
+        this.maybeApplySlowMoSubframeBlend(targetUs, instantaneousVelocity);
+      }
       return true;
     }
 
@@ -1195,6 +1406,9 @@ export class WebCodecsSegmentVideoReader {
       return false;
     }
     if (this.hasPaintedAnyFrame && targetUs - this.lastPaintedPtsUs <= 350_000) {
+      if (wantSlowMoBlend) {
+        this.maybeApplySlowMoSubframeBlend(targetUs, instantaneousVelocity);
+      }
       return true;
     }
     return false;
@@ -1219,5 +1433,23 @@ export class WebCodecsSegmentVideoReader {
     this.readWindowStart = -1;
     this.canvas.width = 1;
     this.canvas.height = 1;
+    if (this.floorCanvas) {
+      this.floorCanvas.width = 1;
+      this.floorCanvas.height = 1;
+      this.floorCanvas = null;
+      this.floorCtx = null;
+    }
+    if (this.ceilCanvas) {
+      this.ceilCanvas.width = 1;
+      this.ceilCanvas.height = 1;
+      this.ceilCanvas = null;
+      this.ceilCtx = null;
+    }
+    if (this.tinyProbeCanvas) {
+      this.tinyProbeCanvas.width = 1;
+      this.tinyProbeCanvas.height = 1;
+      this.tinyProbeCanvas = null;
+      this.tinyProbeCtx = null;
+    }
   }
 }

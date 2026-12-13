@@ -361,6 +361,15 @@ function measureFramePixelsAndSpatialZones(img: ImageData): {
   let darkCabinCnt = 0;
   let centerScreenGlowCnt = 0;
   let centerCnt = 0;
+  let camera360GuideCnt = 0;
+  let hudProjCnt = 0;
+  let hudZoneCnt = 0;
+  let sunroofCenterBrightCnt = 0;
+  let sunroofCenterCnt = 0;
+  let sidePillarLumaSum = 0;
+  let sidePillarCnt = 0;
+  let gaugesGlowCnt = 0;
+  let gaugesZoneCnt = 0;
 
   // 8x6 coarse block luminance signature for inter-frame camera motion / shake measurement
   const gridCols = 8;
@@ -369,9 +378,14 @@ function measureFramePixelsAndSpatialZones(img: ImageData): {
   const gridCounts = new Uint32Array(gridCols * gridRows);
 
   for (let y = 0, p = 0; y < height; y++) {
-    const inCenterY = y >= height * 0.22 && y <= height * 0.68;
+    const yn = y / Math.max(1, height);
+    const inCenterY = yn >= 0.22 && yn <= 0.68;
+    const inHudY = yn >= 0.28 && yn <= 0.56;
+    const inSunroofY = yn >= 0.05 && yn <= 0.44;
+    const inGaugesY = yn >= 0.36 && yn <= 0.72;
     const gr = Math.min(gridRows - 1, Math.floor((y * gridRows) / Math.max(1, height)));
     for (let x = 0; x < width; x++, p++) {
+      const xn = x / Math.max(1, width);
       const i = p * 4;
       const r = data[i];
       const g = data[i + 1];
@@ -408,10 +422,47 @@ function measureFramePixelsAndSpatialZones(img: ImageData): {
         botCnt++;
       }
 
-      if (inCenterY && x >= width * 0.22 && x <= width * 0.78) {
+      if (inCenterY && xn >= 0.2 && xn <= 0.8) {
         centerCnt++;
-        if (lum > 145 && (b > r + 12 || sat > 75)) {
+        if (lum > 140 && (b > r + 12 || sat > 72)) {
           centerScreenGlowCnt++;
+        }
+        // 360° camera / parktronic trajectory guide lines (vivid green, yellow/amber, red, or cyan bird's-eye overlay)
+        const isGreenGuide = g > 135 && g > r + 28 && g > b + 22;
+        const isYellowGuide = r > 165 && g > 135 && b < 92 && sat > 95;
+        const isRedGuide = r > 165 && r > g + 52 && r > b + 52;
+        const isCyanGuide = b > 145 && g > 135 && b > r + 32 && g > r + 22;
+        if (isGreenGuide || isYellowGuide || isRedGuide || isCyanGuide) {
+          camera360GuideCnt++;
+        }
+      }
+
+      if (inHudY && xn >= 0.26 && xn <= 0.74) {
+        hudZoneCnt++;
+        // Glowing HUD projection digits (cyan/green/white/amber floating above dark dashboard cowl)
+        const isEmissiveHud =
+          (lum > 175 && (g > r + 14 || b > r + 14)) ||
+          (lum > 205 && sat < 42) ||
+          (r > 195 && g > 125 && b < 85);
+        if (isEmissiveHud) {
+          hudProjCnt++;
+        }
+      }
+
+      if (inSunroofY) {
+        if (xn >= 0.22 && xn <= 0.78) {
+          sunroofCenterCnt++;
+          if (lum > 160) sunroofCenterBrightCnt++;
+        } else if (xn <= 0.14 || xn >= 0.86) {
+          sidePillarLumaSum += lum;
+          sidePillarCnt++;
+        }
+      }
+
+      if (inGaugesY && xn >= 0.22 && xn <= 0.78) {
+        gaugesZoneCnt++;
+        if (lum > 135 && sat > 55) {
+          gaugesGlowCnt++;
         }
       }
     }
@@ -483,6 +534,9 @@ function measureFramePixelsAndSpatialZones(img: ImageData): {
   }
 
   const meanSat = sumSat / total;
+  const sidePillarMean = sidePillarCnt > 0 ? sidePillarLumaSum / sidePillarCnt : 120;
+  const sunroofAperture =
+    sidePillarMean < 68 ? sunroofCenterBrightCnt / Math.max(1, sunroofCenterCnt) : 0;
 
   return {
     luma: meanL,
@@ -505,6 +559,10 @@ function measureFramePixelsAndSpatialZones(img: ImageData): {
       darkCabinShadowRatio: darkCabinCnt / total,
       centerScreenGlowRatio: centerScreenGlowCnt / Math.max(1, centerCnt),
       meanSaturation: meanSat,
+      camera360SplitGuideRatio: camera360GuideCnt / Math.max(1, centerCnt),
+      hudProjectionRatio: hudProjCnt / Math.max(1, hudZoneCnt),
+      sunroofSkyApertureRatio: sunroofAperture,
+      gaugesClusterGlowRatio: gaugesGlowCnt / Math.max(1, gaugesZoneCnt),
     },
   };
 }
@@ -562,21 +620,31 @@ function buildNormalizedQualityTimeline(
 function mapInteriorTagToFeatureBg(tag: PhotoShotTag): string | null {
   switch (tag) {
     case "int_cockpit":
-      return "Мултифункционален волан и кокпит";
+      return "мултифункционален волан и кокпит";
     case "int_gauges":
-      return "Дигитално табло";
+      return "дигитално табло";
+    case "int_hud":
+      return "Head-Up дисплей";
     case "int_screen_console":
-      return "Мултимедия и навигация";
+      return "мултимедия и навигация";
     case "int_camera_screen":
-      return "360° Камера / Парктроник";
+      return "360-градусови камери";
+    case "int_gear_climate":
+      return "автоматична скоростна кутия";
+    case "int_climate":
+      return "многозонов климатроник";
     case "int_front_seats":
-      return "Кожен салон и комфортни седалки";
+      return "кожен салон и комфортни седалки";
     case "int_rear_seats":
-      return "Просторен заден салон";
+      return "просторен заден салон";
+    case "int_door_panel":
+      return "памет на седалките";
     case "int_sunroof":
-      return "Панорамен покрив";
+      return "панорамен покрив";
     case "int_audio":
-      return "Премиум аудио система";
+      return "премиум аудио система";
+    case "int_trunk":
+      return "просторен багажник";
     default:
       return null;
   }
@@ -719,12 +787,15 @@ export async function analyzeUploadedClip(
         confidence: optVis.confidence,
       });
 
-      // Save 3 representative keyframes (start, mid, end) ONLY on desktop where CLIP WASM may run
-      if (!isMobile && (i === 0 || i === Math.floor(sampleCount / 2) || i === sampleCount - 1)) {
-        keyframeAssets.push({
-          tSec: tRounded,
-          dataUrl: workCanvas.toDataURL("image/jpeg", 0.72),
-        });
+      // Save up to 6 evenly spaced keyframes on desktop so neural CLIP can detect mid-clip pans (360° camera, HUD, gauges, seats)
+      const kfStride = Math.max(1, Math.floor((sampleCount - 1) / 5));
+      if (!isMobile && keyframeAssets.length < 6 && (i % kfStride === 0 || i === sampleCount - 1)) {
+        if (!keyframeAssets.some((k) => Math.abs(k.tSec - tRounded) < 0.18)) {
+          keyframeAssets.push({
+            tSec: tRounded,
+            dataUrl: workCanvas.toDataURL("image/jpeg", 0.72),
+          });
+        }
       }
 
       // Draw up to 6 evenly spaced timestamped frames into the 3x2 contact sheet
@@ -764,7 +835,7 @@ export async function analyzeUploadedClip(
   const avg = (a: number[]) => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : 0);
   const med = (a: number[]) => {
     if (!a.length) return 0;
-    const s = [...a].sort((x, y) => x - y);
+    const s = [...a].sort((x, b) => x - b);
     return s[Math.floor(s.length / 2)];
   };
 
@@ -800,6 +871,8 @@ export async function analyzeUploadedClip(
           revSec: null,
           recommendedStartSec: 0,
           recommendedEndSec: cleanDur,
+          spliceStartupWindow: null,
+          spliceRevWindow: null,
         };
   const hasEngineEvent = engineEvent.engineEventRole !== "none";
 
@@ -833,8 +906,17 @@ export async function analyzeUploadedClip(
 
   const recommendedFraming: "smart_crop" | "blur_bg" = "smart_crop";
 
-  const detectedFeat =
-    visionSummary.zone === "interior" ? mapInteriorTagToFeatureBg(visionSummary.shotTag) : null;
+  const detectedInteriorSet = new Set<string>();
+  if (visionSummary.zone === "interior") {
+    const primaryFeat = mapInteriorTagToFeatureBg(visionSummary.shotTag);
+    if (primaryFeat) detectedInteriorSet.add(primaryFeat);
+  }
+  for (const kf of heuristicKeyframes) {
+    if (kf.zone === "interior" && kf.confidence >= 0.54) {
+      const kfFeat = mapInteriorTagToFeatureBg(kf.shotTag);
+      if (kfFeat) detectedInteriorSet.add(kfFeat);
+    }
+  }
 
   const retainPcmInIdleRam =
     (!isMobile && file.size <= 12 * 1024 * 1024) ||
@@ -890,11 +972,13 @@ export async function analyzeUploadedClip(
     isMixedWalkaround: visionSummary.isMixedWalkaround,
     walkaroundTransitionSec: visionSummary.walkaroundTransitionSec,
     keyframeVisions: heuristicKeyframes,
-    detectedInteriorFeaturesBg: detectedFeat ? [detectedFeat] : [],
+    detectedInteriorFeaturesBg: Array.from(detectedInteriorSet),
     manualZoneOverride: false,
     engineEventRole: engineEvent.engineEventRole,
     engineStartupSec: engineEvent.startupSec,
     engineRevSec: engineEvent.revSec,
+    engineSpliceStartupWindow: engineEvent.spliceStartupWindow ?? null,
+    engineSpliceRevWindow: engineEvent.spliceRevWindow ?? null,
   };
 }
 
@@ -1003,11 +1087,11 @@ export async function reanalyzeClipOptimalTrim(
 
 /**
  * Tier-2 Zero-Key Neural Vision Classifier (`Xenova/clip-vit-base-patch32` in WebAssembly):
- * Classifies beginning/middle/end keyframes of every uploaded video clip into:
+ * Classifies up to 6 keyframes of every uploaded video clip into:
  * - Exterior vs Interior (`ЕКСТЕРИОР` vs `ИНТЕРИОР`)
- * - Exact interior/exterior part (`Волан и табло`, `Мултимедия и екран`, `Предни седалки`,
- *   `Задни седалки`, `Панорама`, `Преден 3/4 изглед`, `Страничен профил`, `Задна част`, `Джанта`, etc.)
- * - Multi-scene walkaround transitions (`ЕКСТЕРИОР → ИНТЕРИОР`)!
+ * - Exact interior/exterior part (`Head-Up дисплей`, `360° камера`, `Волан и табло`, `Мултимедия и екран`,
+ *   `Предни седалки`, `Задни седалки`, `Панорама`, `Аудио`, `Джанта`, `Фарове`, etc.)
+ * - Multi-scene walkaround transitions (`ЕКСТЕРИОР → ИНТЕРИОР`) and intra-clip feature timestamps!
  */
 export async function refineClipWithNeuralClipVision(
   clip: LoadedDirectorClip,
@@ -1017,10 +1101,10 @@ export async function refineClipWithNeuralClipVision(
   if (!classifier) return null;
 
   const binExt = "exterior video frame of a car seen from outside showing car body, headlights, wheels, or street";
-  const binInt = "interior video frame inside a car cabin showing steering wheel, dashboard, display screen, or seats";
+  const binInt = "interior video frame inside a car cabin showing steering wheel, dashboard, display screen, head-up projection, or seats";
 
-  const extFeatLabels = CLIP_EXT_FEATURE_DEFS.slice(0, 8);
-  const intFeatLabels = CLIP_INT_FEATURE_DEFS.slice(0, 9);
+  const extFeatLabels = CLIP_EXT_FEATURE_DEFS;
+  const intFeatLabels = CLIP_INT_FEATURE_DEFS;
 
   const neuralKeyframes: ClipKeyframeVision[] = [];
   const interiorFeaturesSet = new Set<string>(clip.detectedInteriorFeaturesBg || []);
@@ -1154,9 +1238,22 @@ export async function autoIdentifyCarAndInteriorFromClips(
     const parts: Array<Record<string, unknown>> = [
       {
         text: `Ти си главен автомобилен експерт на Автокъща IS AUTO Варна.
-Разгледай контактните листове с времеви маркери от качените видео клипове и изпълни 2 задачи:
+Разгледай 3x2 контактните листове с точни времеви маркери (в секунди, горе вляво на всяко квадратче) от качените видео клипове и изпълни 2 задачи:
 1. Разпознай автомобила (марка, модел, поколение, цвят) и намери ТОЧНИЯ car_id от каталога с активни обяви на IS AUTO Варна.
-2. За ВСЕКИ видео клип разпознай дали показва ЕКСТЕРИОР (exterior) или ИНТЕРИОР/САЛОН (interior), точния shot_tag (избери от: ${allowedShotTags}), точен кратък български етикет exact_badge_bg (напр. "ИНТЕРИОР • ВОЛАН И ДИГИТАЛНО ТАБЛО", "ИНТЕРИОР • КОЖЕН САЛОН", "ИНТЕРИОР • МУЛТИМЕДИЯ И КАМЕРА", "ЕКСТЕРИОР • ПРЕДЕН 3/4 ИЗГЛЕД", "ЕКСТЕРИОР • АЛУМИНИЕВИ ДЖАНТИ"), дали в самия клип камерата преминава отвън навътре (is_walkaround: true + transition_sec), и списък на видимите екстри в интериора (interior_features_bg).
+2. За ВСЕКИ видео клип разпознай:
+   - дали показва ЕКСТЕРИОР (exterior) или ИНТЕРИОР/САЛОН (interior)
+   - точния основен shot_tag (избери от: ${allowedShotTags}) — обръщай специално внимание на:
+     * "int_camera_screen" когато на централния екран се вижда 360-градусова камера отгоре (bird's-eye surround view) или камера за паркиране с цветни линии
+     * "int_hud" когато се вижда Head-Up Display проекция със скорост/навигация върху предното стъкло пред водача
+     * "int_gauges" за дигитално табло / километраж зад волана
+     * "int_screen_console" за мултимедия / навигация / CarPlay без камера
+     * "int_front_seats" / "int_rear_seats" за кожен салон и седалки
+     * "int_sunroof" за панорамен покрив / шибедах отвътре
+     * "int_audio" за премиум озвучаване (Burmester / Harman Kardon / Bose)
+     * "ext_wheel", "ext_headlight", "ext_exhaust", "ext_engine", "ext_front_34", "ext_rear_34", "ext_side_profile"
+   - точен кратък български етикет exact_badge_bg (напр. "ИНТЕРИОР • HEAD-UP ДИСПЛЕЙ", "ИНТЕРИОР • КАМЕРА / 360°", "ИНТЕРИОР • ВОЛАН И ТАБЛО", "ИНТЕРИОР • КОЖЕН САЛОН", "ЕКСТЕРИОР • ДЖАНТА")
+   - дали в самия клип камерата преминава между различни зони или детайли (is_walkaround: true/false + transition_sec) и ТОЧНИТЕ keyframes по секунди от контактния лист (keyframes: [{ "t_sec": 1.2, "zone": "interior", "shot_tag": "int_camera_screen", "exact_badge_bg": "ИНТЕРИОР • КАМЕРА / 360°" }])
+   - списък на видимите екстри в интериора (interior_features_bg, напр. ["360-градусови камери", "Head-Up дисплей", "кожен салон"]).
 
 КАТАЛОГ ОБЯВИ IS AUTO ВАРНА:
 ${JSON.stringify(catalogCompact)}
@@ -1177,14 +1274,17 @@ ${JSON.stringify(catalogCompact)}
       "exact_badge_bg": "ЕКСТЕРИОР • ПРЕДЕН 3/4 ИЗГЛЕД",
       "is_walkaround": false,
       "transition_sec": null,
-      "interior_features_bg": []
+      "interior_features_bg": [],
+      "keyframes": [
+        { "t_sec": 0.2, "zone": "exterior", "shot_tag": "ext_front_34", "exact_badge_bg": "ЕКСТЕРИОР • ПРЕДЕН 3/4 ИЗГЛЕД" }
+      ]
     }
   ]
 }`,
       },
     ];
 
-    clips.slice(0, 8).forEach((clip) => {
+    clips.slice(0, 16).forEach((clip) => {
       if (clip.contactSheetB64) {
         parts.push({
           text: `Клип clip_index=${clip.clipIndex} (${clip.filename}, ${clip.duration}s):`,
@@ -1275,19 +1375,52 @@ ${JSON.stringify(catalogCompact)}
             validTag,
             typeof item?.exact_badge_bg === "string" ? item.exact_badge_bg : undefined,
           );
-          const isWalk = Boolean(item?.is_walkaround);
-          const transSec =
+          let isWalk = Boolean(item?.is_walkaround);
+          let transSec =
             isWalk && Number.isFinite(Number(item?.transition_sec))
               ? Number(item.transition_sec)
               : null;
 
-          // Update keyframe visions if Gemini detected a walkaround transition
+          // Parse explicit per-tile keyframes if Gemini Vision returned intra-clip shot timestamps
           let updatedKeyframes = targetClip.keyframeVisions;
-          if (isWalk && transSec !== null && targetClip.keyframeVisions?.length) {
+          const parsedKfs: ClipKeyframeVision[] = [];
+          if (Array.isArray(item?.keyframes)) {
+            for (const rawKf of item.keyframes) {
+              const kt = Number(rawKf?.t_sec);
+              if (!Number.isFinite(kt) || kt < 0 || kt > targetClip.duration + 0.5) continue;
+              const kRawTag = String(rawKf?.shot_tag || "") as PhotoShotTag;
+              const kTag: PhotoShotTag = VALID_PHOTO_SHOT_TAGS.has(kRawTag) ? kRawTag : validTag;
+              const kZone: PhotoZone =
+                rawKf?.zone === "interior" || rawKf?.zone === "exterior"
+                  ? rawKf.zone
+                  : inferZoneFromShotTag(kTag) || zone;
+              parsedKfs.push({
+                tSec: Math.round(Math.min(targetClip.duration, kt) * 100) / 100,
+                zone: kZone,
+                shotTag: kTag,
+                exactBadgeBg: formatShortZoneBadge(
+                  kZone,
+                  kTag,
+                  typeof rawKf?.exact_badge_bg === "string" ? rawKf.exact_badge_bg : undefined,
+                ),
+                confidence: 0.97,
+              });
+            }
+          }
+
+          if (parsedKfs.length >= 2) {
+            parsedKfs.sort((a, b) => a.tSec - b.tSec);
+            updatedKeyframes = parsedKfs;
+            const kfSummary = summarizeClipKeyframesVision(parsedKfs);
+            if (kfSummary.isMixedWalkaround) {
+              isWalk = true;
+              if (transSec === null) transSec = kfSummary.walkaroundTransitionSec;
+            }
+          } else if (isWalk && transSec !== null && targetClip.keyframeVisions?.length) {
             const startZone: PhotoZone = zone === "interior" ? "exterior" : "interior";
             const endZone: PhotoZone = zone;
             updatedKeyframes = targetClip.keyframeVisions.map((kf) => {
-              const z = kf.tSec < transSec ? startZone : endZone;
+              const z = kf.tSec < transSec! ? startZone : endZone;
               const st: PhotoShotTag =
                 z === zone ? validTag : z === "interior" ? "int_cockpit" : "ext_front_34";
               return {
@@ -1308,6 +1441,22 @@ ${JSON.stringify(catalogCompact)}
             }));
           }
 
+          const featSet = new Set<string>(
+            Array.isArray(item?.interior_features_bg)
+              ? item.interior_features_bg.map((s: any) => String(s).trim()).filter(Boolean)
+              : targetClip.detectedInteriorFeaturesBg || [],
+          );
+          if (zone === "interior") {
+            const mapped = mapInteriorTagToFeatureBg(validTag);
+            if (mapped) featSet.add(mapped);
+          }
+          for (const kf of updatedKeyframes || []) {
+            if (kf.zone === "interior") {
+              const mapped = mapInteriorTagToFeatureBg(kf.shotTag);
+              if (mapped) featSet.add(mapped);
+            }
+          }
+
           clipVisionPatches[idx] = {
             zone,
             zoneConfidence: 0.97,
@@ -1318,9 +1467,7 @@ ${JSON.stringify(catalogCompact)}
             isMixedWalkaround: isWalk,
             walkaroundTransitionSec: transSec,
             keyframeVisions: updatedKeyframes,
-            detectedInteriorFeaturesBg: Array.isArray(item?.interior_features_bg)
-              ? item.interior_features_bg.map((s: any) => String(s).trim()).filter(Boolean).slice(0, 6)
-              : targetClip.detectedInteriorFeaturesBg || [],
+            detectedInteriorFeaturesBg: Array.from(featSet).slice(0, 8),
           };
         }
       }
