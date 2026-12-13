@@ -183,6 +183,7 @@ export function extractOrBuildAacAudioSpecificConfig(
  */
 export function createAudioChunkSanitizer(opts: {
   container: "mp4" | "webm";
+  audioCodec?: "aac" | "opus";
   sampleRate: number;
   channels: number;
 }) {
@@ -192,13 +193,13 @@ export function createAudioChunkSanitizer(opts: {
   let nextFallbackPtsUs = 0;
   let emittedCodecPrivate = false;
 
-  const defaultSamples = opts.container === "mp4" ? 1024 : 960;
+  const isOpus = opts.audioCodec === "opus" || opts.container === "webm";
+  const defaultSamples = isOpus ? 960 : 1024;
   const fallbackDurUs = Math.max(1, Math.round((defaultSamples / opts.sampleRate) * 1_000_000));
 
   return {
     sanitize(input: RawEncodedAudioChunkInput): SanitizedAudioChunk {
-      const data =
-        opts.container === "mp4" ? stripAdtsHeaderIfPresent(input.data) : input.data;
+      const data = !isOpus ? stripAdtsHeaderIfPresent(input.data) : input.data;
       if (data.byteLength === 0) {
         throw new Error("Encoded audio payload is empty after framing check.");
       }
@@ -237,10 +238,10 @@ export function createAudioChunkSanitizer(opts: {
       const chunkType: "key" | "delta" = input.type === "delta" ? "delta" : "key";
 
       const rawDesc = toUint8ArrayView(input.meta?.decoderConfig?.description);
-      const codecName = opts.container === "mp4" ? "mp4a.40.2" : "opus";
+      const codecName = isOpus ? "opus" : "mp4a.40.2";
       let meta: SanitizedAudioChunk["meta"] = undefined;
 
-      if (opts.container === "mp4") {
+      if (!isOpus) {
         if ((rawDesc && rawDesc.byteLength >= 2) || !emittedCodecPrivate) {
           const cleanAsc = extractOrBuildAacAudioSpecificConfig(
             rawDesc,
@@ -258,7 +259,7 @@ export function createAudioChunkSanitizer(opts: {
           emittedCodecPrivate = true;
         }
       } else {
-        if (rawDesc && rawDesc.byteLength >= 2) {
+        if (rawDesc && rawDesc.byteLength >= 18) {
           meta = {
             decoderConfig: {
               codec: codecName,
@@ -610,11 +611,11 @@ export function hasMp4NonEmptyEsdsAudioConfig(mp4Bytes: Uint8Array): boolean {
 }
 
 /**
- * Verifies both MP4 H.264 (`avc1` + `avcC` v1) and AAC (`mp4a` + valid `esds`) headers.
+ * Verifies both MP4 H.264 (`avc1` + `avcC` v1) and AAC (`mp4a` + valid `esds`) or Opus (`Opus` + `dOps`) headers.
  */
 export function hasMp4ValidVideoAndAudioConfigs(
   mp4Bytes: Uint8Array,
-  opts: { hasVideo: boolean; hasAudio: boolean },
+  opts: { hasVideo: boolean; hasAudio: boolean; audioCodec?: "aac" | "opus" },
 ): boolean {
   if (opts.hasVideo) {
     const avc1Idx = findAsciiSequence(mp4Bytes, "avc1");
@@ -631,8 +632,15 @@ export function hasMp4ValidVideoAndAudioConfigs(
       return false;
     }
   }
-  if (opts.hasAudio && !hasMp4NonEmptyEsdsAudioConfig(mp4Bytes)) {
-    return false;
+  if (opts.hasAudio) {
+    if (opts.audioCodec === "opus") {
+      const opusIdx = findAsciiSequence(mp4Bytes, "Opus");
+      if (opusIdx < 0) return false;
+      const dOpsIdx = findAsciiSequence(mp4Bytes, "dOps", opusIdx);
+      if (dOpsIdx < 4) return false;
+    } else if (!hasMp4NonEmptyEsdsAudioConfig(mp4Bytes)) {
+      return false;
+    }
   }
   return true;
 }

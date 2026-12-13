@@ -70,6 +70,7 @@ import {
   loadEncodedRenderSegments,
   saveEncodedRenderSegment,
 } from "./rendered-videos-store";
+import { probeFileActuallyReadable } from "./clip-session-store";
 
 const W = 1080;
 const H = 1920;
@@ -1185,6 +1186,7 @@ export async function seekFastForRender(
 
     let done = false;
     let dataTid: ReturnType<typeof globalThis.setTimeout> | number = 0;
+    let settleCheckTid: ReturnType<typeof globalThis.setTimeout> | number = 0;
 
     const finalize = (seekSucceeded: boolean) => {
       if (done) return;
@@ -1196,22 +1198,22 @@ export async function seekFastForRender(
       abortSignal?.removeEventListener("abort", onErrorOrAbort);
       globalThis.clearTimeout(tid);
       globalThis.clearTimeout(dataTid);
+      globalThis.clearTimeout(settleCheckTid);
 
       if (
-        isCutBoundary &&
         seekSucceeded &&
         typeof requestAnimationFrame === "function" &&
         typeof document !== "undefined" &&
         document.visibilityState === "visible"
       ) {
-        // Yield 1 compositing tick on cut boundaries when visible, guarded by a 24ms timer
+        // Yield 1 bounded compositing tick when visible so GPU video texture materializes before drawImage
         let rafSettled = false;
         const rafGuard = globalThis.setTimeout(() => {
           if (!rafSettled) {
             rafSettled = true;
             resolve(seekSucceeded);
           }
-        }, 24);
+        }, 18);
         requestAnimationFrame(() => {
           if (!rafSettled) {
             rafSettled = true;
@@ -1250,9 +1252,17 @@ export async function seekFastForRender(
 
     try {
       video.currentTime = clamped;
-      if (!video.seeking && video.readyState >= 2) {
-        finalize(true);
-      }
+      // Wait 22ms before checking `!video.seeking` so async browser media pipelines have flipped `seeking = true`
+      settleCheckTid = globalThis.setTimeout(() => {
+        if (
+          !done &&
+          !video.seeking &&
+          video.readyState >= 2 &&
+          Math.abs(video.currentTime - clamped) < 0.025
+        ) {
+          finalize(true);
+        }
+      }, 22);
     } catch {
       finalize(false);
     }
@@ -2298,6 +2308,28 @@ function preparePcmChannelsForAacConfig(
   return { ch0, ch1, length: ch0.length };
 }
 
+export async function selectOptimalOpusEncoderConfig(): Promise<AudioEncoderConfig | null> {
+  if (typeof AudioEncoder === "undefined" || typeof AudioData === "undefined") {
+    return null;
+  }
+  for (const numberOfChannels of [2, 1]) {
+    for (const bitrate of [192_000, 128_000]) {
+      if (numberOfChannels === 1 && bitrate > 128_000) continue;
+      const cfg: AudioEncoderConfig = {
+        codec: "opus",
+        sampleRate: 48000,
+        numberOfChannels,
+        bitrate,
+      };
+      const sup = await AudioEncoder.isConfigSupported(cfg).catch(() => ({ supported: false }));
+      if (sup.supported) {
+        return cfg;
+      }
+    }
+  }
+  return null;
+}
+
 interface ParallelHardwareAacCaptureHandle {
   finishAndExtract: () => Promise<ExtractedRawAacTrack | null>;
   cancel: () => void;
@@ -2306,7 +2338,7 @@ interface ParallelHardwareAacCaptureHandle {
 /**
  * On older iOS 16.4 / 17 Safari builds where `VideoEncoder` is available without WebCodecs `AudioEncoder`,
  * captures `masterAudio` into hardware AAC in parallel using the tap-unlocked `keepAliveSession` `AudioContext`
- * + `MediaRecorder("audio/mp4")`, then extracts raw ISO-BMFF AAC access units for `Mp4Muxer`.
+ * + `MediaRecorder("audio/mp4;codecs=mp4a.40.2")`, then extracts raw ISO-BMFF AAC access units for `Mp4Muxer`.
  */
 async function startParallelHardwareAacCapture(
   masterAudio: AudioBuffer,
@@ -2314,10 +2346,11 @@ async function startParallelHardwareAacCapture(
   abortSignal?: AbortSignal,
 ): Promise<ParallelHardwareAacCaptureHandle | null> {
   if (typeof MediaRecorder === "undefined") return null;
+  // Strictly require explicit `mp4a.40.2` AAC support (bare "video/mp4" on Chromium records Opus instead of AAC!)
   const audioMime = [
     "audio/mp4;codecs=mp4a.40.2",
-    "audio/mp4",
-    "video/mp4",
+    "video/mp4;codecs=avc1.42E01E,mp4a.40.2",
+    "video/mp4;codecs=avc1.42E02A,mp4a.40.2",
   ].find((m) => {
     try {
       return MediaRecorder.isTypeSupported(m);
@@ -2427,8 +2460,8 @@ export async function tryRenderWebCodecsMp4(
   if (!chosenVideoConfig) return null;
   const chosenCodec = chosenVideoConfig.codec;
 
-  const chosenAudioConfig = masterAudio ? await selectOptimalAacEncoderConfig() : null;
-  const useWebCodecsAudio = Boolean(chosenAudioConfig && masterAudio);
+  let chosenAudioConfig = masterAudio ? await selectOptimalAacEncoderConfig() : null;
+  let muxerAudioCodec: "aac" | "opus" = "aac";
 
   const { timeline, clips } = input;
   const totalFrames = Math.max(FPS, Math.ceil(timeline.totalDurationSec * FPS));
@@ -2454,25 +2487,34 @@ export async function tryRenderWebCodecsMp4(
   );
   const startFrame = hasValidPartialResume ? resumedProgress!.nextStartFrame : 0;
 
-  // If masterAudio exists but WebCodecs AudioEncoder is unavailable (e.g. iOS 16.4/17 Safari),
-  // NEVER silently strip the car engine sound & narrator! Capture hardware AAC in parallel via unlocked keep-alive AudioContext,
-  // or yield cleanly to our deadlock-proof MediaRecorder fallback when a live unlocked AudioContext is active.
+  // Audio codec hierarchy:
+  // 1) WebCodecs `mp4a.40.2` AAC (iOS 17+/18 Safari, macOS Safari/Chrome, Windows Chrome/Edge, Android)
+  // 2) Parallel hardware AAC capture via explicit `audio/mp4;codecs=mp4a.40.2` (older iOS 16.4 Safari)
+  // 3) WebCodecs `opus` in ISO-BMFF MP4 (`Opus`/`dOps`, for Linux/Chromium builds without OS proprietary AAC)
   let parallelAacCapture: ParallelHardwareAacCaptureHandle | null = null;
-  if (masterAudio && !useWebCodecsAudio && !hasValidPartialResume) {
+  if (masterAudio && !chosenAudioConfig && !hasValidPartialResume) {
     parallelAacCapture = await startParallelHardwareAacCapture(
       masterAudio,
       input.keepAliveSession,
       input.abortSignal,
     );
-    if (!parallelAacCapture) {
-      const unlockedCtx = input.keepAliveSession?.getUnlockedAudioContext();
-      if (
-        unlockedCtx &&
-        unlockedCtx.state === "running" &&
-        typeof MediaRecorder !== "undefined"
-      ) {
-        return null;
-      }
+  }
+  if (masterAudio && !chosenAudioConfig && !parallelAacCapture) {
+    const opusConfig = await selectOptimalOpusEncoderConfig();
+    if (opusConfig) {
+      chosenAudioConfig = opusConfig;
+      muxerAudioCodec = "opus";
+    }
+  }
+  const useWebCodecsAudio = Boolean(chosenAudioConfig && masterAudio);
+  if (masterAudio && !useWebCodecsAudio && !parallelAacCapture && !hasValidPartialResume) {
+    const unlockedCtx = input.keepAliveSession?.getUnlockedAudioContext();
+    if (
+      unlockedCtx &&
+      unlockedCtx.state === "running" &&
+      typeof MediaRecorder !== "undefined"
+    ) {
+      return null;
     }
   }
 
@@ -2485,11 +2527,11 @@ export async function tryRenderWebCodecsMp4(
     ? null
     : new Mp4Muxer({
         target,
-        video: { codec: "avc", width: W, height: H },
+        video: { codec: "avc", width: W, height: H, frameRate: FPS },
         ...(useWebCodecsAudio
           ? {
               audio: {
-                codec: "aac",
+                codec: muxerAudioCodec,
                 numberOfChannels: audioChannels,
                 sampleRate: audioSampleRate,
               },
@@ -2539,6 +2581,7 @@ export async function tryRenderWebCodecsMp4(
 
   const audioSanitizer = createAudioChunkSanitizer({
     container: "mp4",
+    audioCodec: muxerAudioCodec,
     sampleRate: audioSampleRate,
     channels: audioChannels,
   });
@@ -2696,7 +2739,7 @@ export async function tryRenderWebCodecsMp4(
   const audioCh0 = preparedPcm ? preparedPcm.ch0 : null;
   const audioCh1 = preparedPcm ? preparedPcm.ch1 : null;
   const totalAudioSamples = preparedPcm ? preparedPcm.length : 0;
-  const audioChunkFrames = 1024;
+  const audioChunkFrames = muxerAudioCodec === "opus" ? 960 : 1024;
   let audioCursor = 0;
 
   const encodeNextPcmSlice = (n: number) => {
@@ -3094,7 +3137,13 @@ export async function tryRenderWebCodecsMp4(
       finalMp4Bytes = new Uint8Array(target.buffer);
     }
 
-    if (!hasMp4ValidVideoAndAudioConfigs(finalMp4Bytes, { hasVideo: true, hasAudio: expectAudioInMp4 })) {
+    if (
+      !hasMp4ValidVideoAndAudioConfigs(finalMp4Bytes, {
+        hasVideo: true,
+        hasAudio: expectAudioInMp4,
+        audioCodec: deferMuxUntilAudioExtracted ? "aac" : muxerAudioCodec,
+      })
+    ) {
       return null;
     }
 
@@ -3549,6 +3598,17 @@ export async function renderUnifiedClipVideo(
   };
 
   try {
+    // Verify all included source clip files contain readable video bytes (prevents detached legacy iOS temp files from rendering as static photos!)
+    for (const clip of input.clips) {
+      if (!clip.included) continue;
+      const readable = await probeFileActuallyReadable(clip.file);
+      if (!readable) {
+        throw new Error(
+          `Запазеният видео файл „${clip.filename}“ е бил изчистен от временния кеш на браузъра преди обновяването. Моля, изберете видео клиповете отново еднократно — новият формат вече запазва пълните видео байтове!`,
+        );
+      }
+    }
+
     // Pre-prime Clip 1's `<video>` decoder BEFORE async TTS network calls so Frame 0 is already decoded!
     primeFirstClipVideoDecoderForRender(input.clips, input.timeline);
 

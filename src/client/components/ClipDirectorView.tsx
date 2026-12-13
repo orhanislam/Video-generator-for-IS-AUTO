@@ -490,8 +490,19 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         }
 
         const targetRestoreCarId = pendingCp?.selectedCarId ?? saved.selectedCarId;
-        if (saved.clips.length > 0 || saved.carSoundFile || latestSavedVideo || pendingCp) {
+        if (
+          saved.clips.length > 0 ||
+          saved.expiredClipNames?.length ||
+          saved.carSoundFile ||
+          latestSavedVideo ||
+          pendingCp
+        ) {
           onAutoRestoreInline?.(targetRestoreCarId);
+        }
+        if (saved.expiredClipNames && saved.expiredClipNames.length > 0) {
+          setRenderError(
+            `⚠️ Браузърът (iOS Safari) беше изчистил временния видео файл за ${saved.expiredClipNames.length} стар запазен клип преди обновяването. Изберете видео клиповете отново еднократно — новият формат вече запазва пълните видео байтове завинаги!`,
+          );
         }
 
         let hydratedClips = saved.clips;
