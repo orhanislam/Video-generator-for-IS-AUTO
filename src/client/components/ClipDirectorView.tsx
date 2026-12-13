@@ -150,6 +150,10 @@ interface ClipDirectorViewProps {
   onAutoRestoreInline?: (restoredCarId: string | null) => void;
   onJobCompleted?: (job: RenderedVideoJob) => void;
   onRenderProgressNotify?: (progress: LiveClipRenderProgress | null) => void;
+  resetStudioSignal?: number;
+  readyDownloadsCount?: number;
+  onClearAllDownloads?: () => Promise<void>;
+  onDeleteJob?: (jobId: string) => Promise<void>;
 }
 
 const PRESET_ORDER: ColorGradePresetId[] = [
@@ -338,6 +342,10 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   onAutoRestoreInline,
   onJobCompleted,
   onRenderProgressNotify,
+  resetStudioSignal = 0,
+  readyDownloadsCount = 0,
+  onClearAllDownloads,
+  onDeleteJob,
 }) => {
   // Listing picker & auto-match state
   const [listingSearch, setListingSearch] = useState("");
@@ -352,6 +360,11 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
 
   // Uploaded clips state (ALL clips included by default + Exterior/Interior recognized!)
   const [clips, setClips] = useState<LoadedDirectorClip[]>([]);
+  const clipsRef = useRef<LoadedDirectorClip[]>([]);
+  useEffect(() => {
+    clipsRef.current = clips;
+  }, [clips]);
+  const analysisAbortGenRef = useRef(0);
   const [analyzingMsg, setAnalyzingMsg] = useState("");
   const [visionBusy, setVisionBusy] = useState(false);
   const [smartTrimBusy, setSmartTrimBusy] = useState(false);
@@ -686,7 +699,8 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
 
         // Sequentially upgrade legacy (< v5) restored clips so already-saved clips get sharp heroCanvas,
         // accurate 360°/HUD optical zone tags, and 0.00s cold-start engine event recognition without re-uploading!
-        if (!cancelled && !pendingCp && saved.needsVisionAndAudioUpgrade && hydratedClips.length > 0) {
+        if (!cancelled && saved.needsVisionAndAudioUpgrade && hydratedClips.length > 0) {
+          const upgradeGen = analysisAbortGenRef.current;
           const sourceSoundClipId =
             effectiveSoundCfg?.enabled &&
             effectiveSoundCfg.sourceMode === "from_clip" &&
@@ -696,7 +710,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
 
           const refreshedList: LoadedDirectorClip[] = [];
           for (let idx = 0; idx < hydratedClips.length; idx++) {
-            if (cancelled) break;
+            if (cancelled || analysisAbortGenRef.current !== upgradeGen) break;
             const c = hydratedClips[idx];
             setAnalyzingMsg(
               `Обновявам анализа на запазен клип ${idx + 1}/${hydratedClips.length} (${c.filename})...`,
@@ -706,7 +720,11 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
           }
           setAnalyzingMsg("");
 
-          if (!cancelled && refreshedList.length === hydratedClips.length) {
+          if (
+            !cancelled &&
+            analysisAbortGenRef.current === upgradeGen &&
+            refreshedList.length === hydratedClips.length
+          ) {
             hydratedClips = enforceStartupBeforeRevClipOrder(refreshedList).map((c, idx) => ({
               ...c,
               clipIndex: idx,
@@ -1099,13 +1117,14 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
 
   // Background Neural CLIP Vision refinement on newly uploaded clips (zero API key needed!)
   const runBackgroundClipNeuralVision = async (targetClips: LoadedDirectorClip[]) => {
+    const myGen = analysisAbortGenRef.current;
     setVisionBusy(true);
     try {
       let latestList: LoadedDirectorClip[] | null = null;
       for (const clip of targetClips) {
-        if (renderAbortRef.current) break;
+        if (renderAbortRef.current || analysisAbortGenRef.current !== myGen) break;
         const patch = await refineClipWithNeuralClipVision(clip);
-        if (renderAbortRef.current) break;
+        if (renderAbortRef.current || analysisAbortGenRef.current !== myGen) break;
         if (patch) {
           setClips((prev) => {
             const next = prev.map((c) =>
@@ -1116,7 +1135,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
           });
         }
       }
-      if (latestList && !renderAbortRef.current) {
+      if (latestList && !renderAbortRef.current && analysisAbortGenRef.current === myGen) {
         const staticBundle = selectedCar
           ? await loadStaticCarBundle(selectedCar.id).catch(() => null)
           : null;
@@ -1140,6 +1159,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   // Handle uploading multiple video clips AND/OR car engine audio files (MPEG-4, M4A, MP3, WAV, extensionless iOS files)
   const handleAddClips = async (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
+    const myGen = analysisAbortGenRef.current;
     setRenderError("");
     const allFiles = Array.from(fileList);
 
@@ -1149,6 +1169,13 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     let skippedStaticCount = 0;
 
     for (const file of allFiles) {
+      if (analysisAbortGenRef.current !== myGen) {
+        for (const c of newlyLoaded) {
+          releaseVideoElementDecoder(c.videoEl, c.objectUrl);
+        }
+        setAnalyzingMsg("");
+        return;
+      }
       // Skip non-media static files (PDFs, screenshots, photos) if user opened unfiltered iOS picker
       if (
         file.type.startsWith("image/") ||
@@ -1176,8 +1203,20 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
           startIdx + newlyLoaded.length,
           (msg) => setAnalyzingMsg(msg),
         );
+        if (analysisAbortGenRef.current !== myGen) {
+          releaseVideoElementDecoder(analyzed.videoEl, analyzed.objectUrl);
+          for (const c of newlyLoaded) {
+            releaseVideoElementDecoder(c.videoEl, c.objectUrl);
+          }
+          setAnalyzingMsg("");
+          return;
+        }
         newlyLoaded.push(analyzed);
       } catch (err: any) {
+        if (analysisAbortGenRef.current !== myGen) {
+          setAnalyzingMsg("");
+          return;
+        }
         const isAudioOnly =
           err?.code === "AUDIO_ONLY_MEDIA_FILE" ||
           String(err?.message || "").includes("AUDIO_ONLY_MEDIA_FILE");
@@ -1191,6 +1230,12 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     }
 
     setAnalyzingMsg("");
+    if (analysisAbortGenRef.current !== myGen) {
+      for (const c of newlyLoaded) {
+        releaseVideoElementDecoder(c.videoEl, c.objectUrl);
+      }
+      return;
+    }
     if (newlyLoaded.length === 0 && loadedAudioCount === 0 && skippedStaticCount > 0) {
       setRenderError(
         "Изберете видео клип (.mp4, .mov) или аудио файл със звук на двигателя (MPEG-4, M4A, MP3, WAV).",
@@ -1460,36 +1505,62 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   };
 
   const handleClearAllClips = () => {
+    analysisAbortGenRef.current += 1;
     stopAudioAudition();
-    for (const c of clips) {
+    for (const c of clipsRef.current) {
       releaseVideoElementDecoder(c.videoEl, c.objectUrl);
     }
     setClips([]);
     setPreviewClipIdx(0);
-    setRenderResult(null);
+    setAnalyzingMsg("");
+    setSmartTrimBusy(false);
+    setVisionBusy(false);
+    setManualResumeCheckpoint(null);
+    setPendingAutoResumePayload(null);
     setRenderError("");
+    void clearPendingRenderCheckpoint("clip_director");
     if (!carSoundFile) {
       void clearClipStudioSessionInIdb();
+    } else {
+      void saveClipStudioSessionToIdb({
+        selectedCarId: selectedCar?.id || null,
+        customTitle,
+        customPriceEur,
+        clips: [],
+        carSoundFile,
+        carSoundConfig:
+          carSoundConfig.sourceMode === "from_clip"
+            ? { ...carSoundConfig, sourceClipIndex: null, enabled: false }
+            : carSoundConfig,
+        colorGrade,
+        voiceConfig,
+        backgroundAudioConfig,
+      });
     }
   };
 
   // Smart 1-click optical & motion-steadiness auto-trimming across all uploaded B-roll clips!
   const handleSmartAutoTrimAllClips = async () => {
     if (!clips.length || smartTrimBusy) return;
+    const myGen = analysisAbortGenRef.current;
     setSmartTrimBusy(true);
     const targetSpan =
       clips.length >= 14 ? 1.95 : clips.length >= 9 ? 2.35 : clips.length >= 6 ? 2.85 : 3.5;
     try {
       const updated: LoadedDirectorClip[] = [];
       for (let i = 0; i < clips.length; i++) {
+        if (analysisAbortGenRef.current !== myGen) return;
         const c = clips[i];
         setAnalyzingMsg(
           `✂️ Изрязвам най-острия и стабилен момент в Клип ${i + 1} / ${clips.length} (${c.filename})...`,
         );
         const patch = await reanalyzeClipOptimalTrim(c, targetSpan);
+        if (analysisAbortGenRef.current !== myGen) return;
         updated.push({ ...c, ...patch, clipIndex: i });
       }
-      setClips(updated);
+      if (analysisAbortGenRef.current === myGen) {
+        setClips(updated);
+      }
     } finally {
       setAnalyzingMsg("");
       setSmartTrimBusy(false);
@@ -1726,11 +1797,133 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     setPipSupported(false);
     setIsServerDetachedRender(false);
     setManualResumeCheckpoint(null);
+    setPendingAutoResumePayload(null);
     await clearPendingRenderCheckpoint("clip_director");
     setRendering(false);
     setIsAutoResumedRender(false);
+    setRenderPct(0);
+    setRenderStage("");
     onRenderProgressNotify?.(null);
+    setCarSoundNotice("⏹️ Рендирането беше анулирано.");
   };
+
+  const handleResetEntireClipStudio = async (opts?: { silentNotice?: boolean }) => {
+    analysisAbortGenRef.current += 1;
+    renderAbortRef.current?.abort();
+    renderAbortRef.current = null;
+    activeKeepAliveRef.current?.release();
+    activeKeepAliveRef.current = null;
+    stopAudioAudition();
+    setAuditionState("idle");
+    setVoiceAuditionState("idle");
+    if (atmosPreviewAudioRef.current) {
+      try {
+        atmosPreviewAudioRef.current.pause();
+      } catch {}
+      atmosPreviewAudioRef.current = null;
+    }
+    if (atmosPreviewUrlRef.current) {
+      try {
+        URL.revokeObjectURL(atmosPreviewUrlRef.current);
+      } catch {}
+      atmosPreviewUrlRef.current = null;
+    }
+    setAtmosPreviewPlaying(false);
+
+    for (const c of clipsRef.current) {
+      releaseVideoElementDecoder(c.videoEl, c.objectUrl);
+    }
+    clipsRef.current = [];
+    setClips([]);
+    setPreviewClipIdx(0);
+    setCarSoundFile(null);
+    setCarSoundRawBuffer(null);
+    setCarSoundLoading(false);
+    setCarSoundConfig(DEFAULT_CAR_SOUND_CONFIG);
+    setColorGrade(DEFAULT_COLOR_GRADE_CONFIG);
+    setVoiceConfig({
+      ...DEFAULT_VOICE_MIX_CONFIG,
+      aiVoiceChoice: resolveDefaultAiVoiceFromSettings(settings),
+    });
+    setBackgroundAudioConfig({
+      ...DEFAULT_CLIP_BACKGROUND_AUDIO_CONFIG,
+      sfxEnabled: settings.branding.halalSfxEnabled !== false,
+      ambienceMode: settings.branding.halalAmbienceMode === "none" ? "none" : "auto",
+      level: settings.branding.halalAmbienceLevel || "subtle",
+    });
+    setAnalyzingMsg("");
+    setVisionBusy(false);
+    setSmartTrimBusy(false);
+    setMatchingCar(false);
+    setAutoMatches([]);
+    setAutoMatchStatus("");
+    setManualResumeCheckpoint(null);
+    setPendingAutoResumePayload(null);
+    setPipActive(false);
+    setPipSupported(false);
+    setIsServerDetachedRender(false);
+    setIsAutoResumedRender(false);
+    setRendering(false);
+    setRenderPct(0);
+    setRenderStage("");
+    setRenderError("");
+    setRenderResult(null);
+    onRenderProgressNotify?.(null);
+
+    const cleanAuto = buildListingAutoScript(
+      selectedCar,
+      selectedCar?.title || "",
+      selectedCar?.priceEur || 0,
+      [],
+    );
+    setCustomTitle(selectedCar?.title || "");
+    setCustomPriceEur(selectedCar?.priceEur || 0);
+    setVoiceoverText(cleanAuto.voiceoverText);
+    setSocialCaption(cleanAuto.socialCaptionBg);
+    setHashtags(cleanAuto.hashtags);
+
+    await Promise.all([
+      clearClipStudioSessionInIdb(),
+      clearPendingRenderCheckpoint("clip_director"),
+    ]);
+
+    if (!opts?.silentNotice) {
+      setCarSoundNotice(
+        "✅ Видео Студиото е анулирано и нулирано напълно (клипове, звук, активен рендер и кеш са изчистени).",
+      );
+    }
+  };
+
+  const handleDeleteCurrentRenderedVideo = async () => {
+    const cur = renderResult;
+    setRenderResult(null);
+    if (cur?.jobId && onDeleteJob) {
+      await onDeleteJob(cur.jobId);
+    } else if (cur?.url && cur.url.startsWith("blob:")) {
+      try {
+        URL.revokeObjectURL(cur.url);
+      } catch {}
+    }
+    setCarSoundNotice("🗑️ Готовото видео беше анулирано и изтрито от устройството.");
+  };
+
+  const handleCancelAllDownloadsFromClipStudio = async () => {
+    if (rendering || manualResumeCheckpoint) {
+      await handleCancelRender();
+    }
+    setRenderResult(null);
+    if (onClearAllDownloads) {
+      await onClearAllDownloads();
+    }
+    setCarSoundNotice(
+      "✅ Всички изтегляния и запазени готови видеа бяха анулирани и изчистени от устройството.",
+    );
+  };
+
+  useEffect(() => {
+    if (!resetStudioSignal) return;
+    void handleResetEntireClipStudio({ silentNotice: true });
+  }, [resetStudioSignal]);
 
   const runClipRenderWithPersistence = async (override?: {
     isAutoResume?: boolean;
@@ -2212,6 +2405,31 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
             <span className="spec-chip" style={{ color: "var(--status-amber)", fontWeight: 700 }}>
               <Gauge size={13} /> Звук двигател FX
             </span>
+          )}
+          <button
+            id="btn-reset-clip-studio-top"
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={() => void handleResetEntireClipStudio()}
+            title="Анулира текущия рендер/анализ и изчиства качените клипове, звука на двигателя и кеша на Видео Студиото"
+          >
+            <RotateCcw size={13} /> Анулирай Студиото
+          </button>
+          {(Boolean(renderResult) || readyDownloadsCount > 0 || rendering) && (
+            <button
+              id="btn-clear-downloads-top"
+              type="button"
+              className="btn btn-ghost btn-sm"
+              style={{
+                borderColor: "rgba(239, 68, 68, 0.5)",
+                color: "#fca5a5",
+              }}
+              onClick={() => void handleCancelAllDownloadsFromClipStudio()}
+              title="Анулира и изтрива всички запазени готови видеа и изтегляния от устройството"
+            >
+              <Trash2 size={13} /> Анулирай Изтеглянията
+              {readyDownloadsCount > 0 ? ` (${readyDownloadsCount})` : ""}
+            </button>
           )}
           {embeddedInInventory && onCollapseInline && (
             <button
@@ -4137,6 +4355,23 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                       </button>
                     </div>
                   </div>
+                  <button
+                    id="btn-abort-clip-render"
+                    type="button"
+                    className="btn btn-secondary"
+                    style={{
+                      width: "100%",
+                      justifyContent: "center",
+                      padding: "10px 14px",
+                      borderColor: "rgba(239, 68, 68, 0.7)",
+                      background: "rgba(239, 68, 68, 0.18)",
+                      color: "#fecaca",
+                      fontWeight: 800,
+                    }}
+                    onClick={() => void handleCancelRender()}
+                  >
+                    <Square size={14} /> ✕ АНУЛИРАЙ РЕНДИРАНЕТО
+                  </button>
                   <div
                     style={{
                       fontSize: 11.5,
@@ -4150,6 +4385,37 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                   </div>
                 </div>
               )}
+
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                <button
+                  id="btn-reset-clip-studio"
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  style={{ flex: 1, justifyContent: "center" }}
+                  onClick={() => void handleResetEntireClipStudio()}
+                  title="Анулира текущия рендер/анализ и изчиства качените клипове, звука на двигателя и кеша на Видео Студиото"
+                >
+                  <RotateCcw size={13} /> Анулирай Студиото
+                </button>
+                <button
+                  id="btn-clear-downloads-studio"
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  style={{
+                    flex: 1,
+                    justifyContent: "center",
+                    borderColor: "rgba(239, 68, 68, 0.45)",
+                    color:
+                      renderResult || readyDownloadsCount > 0 ? "#fca5a5" : undefined,
+                  }}
+                  disabled={!renderResult && readyDownloadsCount === 0 && !rendering}
+                  onClick={() => void handleCancelAllDownloadsFromClipStudio()}
+                  title="Анулира и изтрива всички запазени готови видеа и изтегляния от устройството"
+                >
+                  <Trash2 size={13} /> Анулирай Изтеглянията
+                  {readyDownloadsCount > 0 ? ` (${readyDownloadsCount})` : ""}
+                </button>
+              </div>
 
               {renderResult && (
                 <div className="rendered-output-box">
@@ -4195,6 +4461,21 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                     style={{ width: "100%", justifyContent: "center" }}
                   >
                     <Download size={16} /> Изтегли 1080×1920 {renderResult.ext.toUpperCase()}
+                  </button>
+
+                  <button
+                    id="btn-delete-rendered-clip-video"
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    style={{
+                      width: "100%",
+                      justifyContent: "center",
+                      borderColor: "rgba(239, 68, 68, 0.45)",
+                      color: "#fca5a5",
+                    }}
+                    onClick={() => void handleDeleteCurrentRenderedVideo()}
+                  >
+                    <Trash2 size={13} /> Анулирай / Изтрий това видео
                   </button>
 
                   {socialCaption && (

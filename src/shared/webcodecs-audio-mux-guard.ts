@@ -53,6 +53,10 @@ export interface SanitizedVideoChunk {
   data: Uint8Array;
   type: "key" | "delta";
   timestampUs: number;
+  /** True un-clamped presentation timestamp relative to frame 0 (preserves B-frame PTS reordering for MP4 `ctts`). */
+  rawPresentationTimestampUs?: number;
+  /** Non-negative composition time offset (`PTS - DTS` in microseconds) for ISO-BMFF `ctts` v0. */
+  compositionTimeOffsetUs?: number;
   durationUs: number;
   meta?: {
     decoderConfig?: {
@@ -389,14 +393,133 @@ export function areByteArraysEqual(
   return true;
 }
 
+export function extractSpsPpsFromAvcC(
+  avcC: Uint8Array,
+): { spsList: Uint8Array[]; ppsList: Uint8Array[] } | null {
+  if (!avcC || avcC.byteLength < 8 || avcC[0] !== 1) return null;
+  const view = new DataView(avcC.buffer, avcC.byteOffset, avcC.byteLength);
+  const numSps = avcC[5] & 0x1f;
+  let pos = 6;
+  const spsList: Uint8Array[] = [];
+  for (let i = 0; i < numSps; i++) {
+    if (pos + 2 > avcC.byteLength) return null;
+    const len = view.getUint16(pos, false);
+    pos += 2;
+    if (len === 0 || pos + len > avcC.byteLength) return null;
+    spsList.push(avcC.slice(pos, pos + len));
+    pos += len;
+  }
+  if (pos + 1 > avcC.byteLength) return null;
+  const numPps = avcC[pos];
+  pos += 1;
+  const ppsList: Uint8Array[] = [];
+  for (let i = 0; i < numPps; i++) {
+    if (pos + 2 > avcC.byteLength) return null;
+    const len = view.getUint16(pos, false);
+    pos += 2;
+    if (len === 0 || pos + len > avcC.byteLength) return null;
+    ppsList.push(avcC.slice(pos, pos + len));
+    pos += len;
+  }
+  return spsList.length > 0 && ppsList.length > 0 ? { spsList, ppsList } : null;
+}
+
+function avccPayloadHasSpsPps(buf: Uint8Array): boolean {
+  if (buf.byteLength < 8) return false;
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  let off = 0;
+  let hasSps = false;
+  let hasPps = false;
+  while (off + 5 <= buf.byteLength) {
+    const len = view.getUint32(off, false);
+    if (len === 0 || off + 4 + len > buf.byteLength) break;
+    const nalType = buf[off + 4] & 0x1f;
+    if (nalType === 7) hasSps = true;
+    else if (nalType === 8) hasPps = true;
+    if (hasSps && hasPps) return true;
+    off += 4 + len;
+  }
+  return false;
+}
+
+function prependAvccPrefix(prefix: Uint8Array, payload: Uint8Array): Uint8Array {
+  const out = new Uint8Array(prefix.byteLength + payload.byteLength);
+  out.set(prefix, 0);
+  out.set(payload, prefix.byteLength);
+  return out;
+}
+
+/**
+ * Computes exact ISO-BMFF presentation timestamps (`muxPtsUs`) and non-negative `ctts` v0
+ * composition time offsets (`muxCtsOffsetUs = PTS - DTS >= 0`) across an entire encoded H.264 stream.
+ *
+ * Why this is critical on iPhone Safari (`VTCompressionSession` + `AVSampleBufferDisplayLayer`):
+ * - When iOS WebKit selects Main/High H.264 profile (or ignores Baseline reorder hints), hardware
+ *   `VTCompressionSession` emits B-frames in decode order (`PTS = 0, 66667, 33333, 100000...`).
+ * - Clamping B-frame PTS upward without `ctts` (especially with `timescale = 30`) produces `stts`
+ *   `sample_delta = 0` and mismatched H.264 `pic_order_cnt`, causing iOS Safari `<video>` to freeze
+ *   the picture on Frame 1 while the AAC audio track continues playing!
+ * - Shifting `PTS` by `ptsLeadUs = max(0, -min(PTS - DTS))` keeps `DTS` 100% uniform & monotonic
+ *   (`0, 33333, 66667...`) AND keeps every `ctts` v0 unsigned offset `>= 0` while preserving exact B-frame POC order.
+ */
+export function finalizeMp4VideoChunksForMuxer(
+  chunks: ReadonlyArray<SanitizedVideoChunk>,
+  fps: number,
+): Array<SanitizedVideoChunk & { muxPtsUs: number; muxCtsOffsetUs: number }> {
+  if (chunks.length === 0) return [];
+  const safeFps = Math.max(1, fps);
+  const truePts = chunks.map((c) => c.rawPresentationTimestampUs ?? c.timestampUs);
+
+  let hasOutOfOrderBFrames = false;
+  for (let i = 1; i < truePts.length; i++) {
+    if (truePts[i] <= truePts[i - 1]) {
+      hasOutOfOrderBFrames = true;
+      break;
+    }
+  }
+
+  if (!hasOutOfOrderBFrames) {
+    let lastPts = -1;
+    return chunks.map((c, i) => {
+      const muxPtsUs = i === 0 ? 0 : Math.max(lastPts + 1000, truePts[i]);
+      lastPts = muxPtsUs;
+      return {
+        ...c,
+        muxPtsUs,
+        muxCtsOffsetUs: 0,
+      };
+    });
+  }
+
+  const dtsList = chunks.map((_, i) => Math.round((i * 1_000_000) / safeFps));
+  let minOffsetUs = 0;
+  for (let i = 0; i < chunks.length; i++) {
+    const diff = truePts[i] - dtsList[i];
+    if (diff < minOffsetUs) {
+      minOffsetUs = diff;
+    }
+  }
+  const ptsLeadUs = minOffsetUs < 0 ? -minOffsetUs : 0;
+
+  return chunks.map((c, i) => {
+    const muxPtsUs = truePts[i] + ptsLeadUs;
+    const muxCtsOffsetUs = Math.max(0, muxPtsUs - dtsList[i]);
+    return {
+      ...c,
+      muxPtsUs,
+      muxCtsOffsetUs,
+    };
+  });
+}
+
 /**
  * Normalizes WebCodecs VideoEncoder outputs against cross-platform hardware quirks:
  * - Non-zero / negative initial timestamps & nullable duration
  * - Annex-B H.264 start codes emitted by hardware drivers ignoring `avc: { format: "avc" }`
  * - Missing `avcC` description (synthesized automatically from Annex-B SPS + PPS NALUs, including High-Profile 4-byte ext)
+ * - In-band SPS/PPS injection if hardware `VTCompressionSession` emits updated `avcC` on mid-stream IDR keyframes
  * - Invalid `rgb`/`gbr` or `null` canvas `colorSpace` fields (rewritten to `bt709` for `yuv420p`)
- * - Strictly increasing PTS so `mp4-muxer` NEVER writes 0-duration `stts` entries that freeze iOS Safari `<video>`
- * - Seamless mid-timeline continuation from persisted per-clip H.264 segments (`resumeState`)
+ * - Preserves true `rawPresentationTimestampUs` so `finalizeMp4VideoChunksForMuxer` emits exact `ctts` B-frame offsets
  */
 export function createVideoChunkSanitizer(opts: {
   container: "mp4" | "webm";
@@ -456,18 +579,19 @@ export function createVideoChunkSanitizer(opts: {
         firstRawPtsUs = rawTs ?? 0;
       }
 
-      let timestampUs: number;
+      let rawPresentationTimestampUs: number;
       if (chunkIndex === 0) {
-        timestampUs = 0;
+        rawPresentationTimestampUs = 0;
       } else if (rawTs !== null) {
-        timestampUs = Math.max(0, Math.round(rawTs - firstRawPtsUs));
+        rawPresentationTimestampUs = Math.max(0, Math.round(rawTs - firstRawPtsUs));
       } else {
-        timestampUs = nextFallbackPtsUs;
+        rawPresentationTimestampUs = Math.round(chunkIndex * fallbackDurUs);
       }
 
+      let timestampUs = rawPresentationTimestampUs;
       if (lastEmittedPtsUs >= 0 && timestampUs <= lastEmittedPtsUs && chunkIndex > 0) {
-        // Guarantee strictly monotonic PTS (> lastEmittedPtsUs) so mp4-muxer never emits a 0-delta stts entry!
-        timestampUs = lastEmittedPtsUs + Math.max(1, Math.min(1000, Math.round(fallbackDurUs * 0.1)));
+        // Fallback monotonic PTS for single-pass WebM/direct callers (MP4 muxing uses finalizeMp4VideoChunksForMuxer!)
+        timestampUs = lastEmittedPtsUs + Math.max(1000, Math.min(4000, Math.round(fallbackDurUs * 0.1)));
       }
 
       const chunkType: "key" | "delta" =
@@ -510,8 +634,28 @@ export function createVideoChunkSanitizer(opts: {
           throw new Error("Missing H.264 avcC decoderConfig after first video chunk.");
         }
 
-        // Only emit decoderConfig once on track initialization when resuming from pre-saved chunks
-        if ((!emittedDecoderConfig || (!opts.resumeState && Boolean(input.meta?.decoderConfig))) && cachedAvcC) {
+        // If hardware VTCompressionSession changed SPS/PPS on a subsequent IDR keyframe, inject updated SPS/PPS in-band
+        // while keeping `stsd`'s `avcC` locked to Chunk 0!
+        if (
+          chunkIndex > 0 &&
+          chunkType === "key" &&
+          cachedAvcC &&
+          latestObservedAvcC &&
+          !areByteArraysEqual(latestObservedAvcC, cachedAvcC) &&
+          !avccPayloadHasSpsPps(data)
+        ) {
+          const parsedParams = extractSpsPpsFromAvcC(latestObservedAvcC);
+          if (parsedParams) {
+            const prefix = encodeNalusToAvcc([
+              ...parsedParams.spsList,
+              ...parsedParams.ppsList,
+            ]);
+            data = prependAvccPrefix(prefix, data);
+          }
+        }
+
+        // Emit decoderConfig strictly ONCE so mp4-muxer's `stsd` avcC never mutates mid-stream
+        if (!emittedDecoderConfig && cachedAvcC) {
           meta = {
             decoderConfig: {
               codec: input.meta?.decoderConfig?.codec || opts.codec,
@@ -552,6 +696,7 @@ export function createVideoChunkSanitizer(opts: {
         data,
         type: chunkType,
         timestampUs,
+        rawPresentationTimestampUs,
         durationUs,
         meta,
       };

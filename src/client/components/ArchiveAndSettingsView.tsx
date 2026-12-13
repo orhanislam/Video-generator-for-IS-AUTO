@@ -4,6 +4,7 @@ import {
   Download,
   Film,
   Image as ImageIcon,
+  RotateCcw,
   Save,
   Send,
   Settings,
@@ -23,6 +24,8 @@ interface ArchiveAndSettingsViewProps {
   onSaveSettings: (patch: Partial<StudioSettings>) => Promise<void>;
   onPublishJob: (jobId: string) => Promise<void>;
   onDeleteJob?: (jobId: string) => Promise<void>;
+  onClearAllJobs?: () => Promise<void>;
+  onResetVideoStudio?: () => Promise<void>;
 }
 
 export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
@@ -31,11 +34,15 @@ export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
   onSaveSettings,
   onPublishJob,
   onDeleteJob,
+  onClearAllJobs,
+  onResetVideoStudio,
 }) => {
   const [form, setForm] = useState<StudioSettings>(settings);
   const [saving, setSaving] = useState(false);
   const [publishingId, setPublishingId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [clearingAll, setClearingAll] = useState(false);
+  const [resettingStudio, setResettingStudio] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [msg, setMsg] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
@@ -80,6 +87,40 @@ export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
     }
   };
 
+  const handleClearAll = async () => {
+    if (!onClearAllJobs) return;
+    setClearingAll(true);
+    setMsg(null);
+    try {
+      await onClearAllJobs();
+      setMsg({
+        type: "success",
+        text: "Всички изтегляния и запазени готови видеа бяха анулирани и изтрити от устройството.",
+      });
+    } catch (err: any) {
+      setMsg({ type: "error", text: err?.message || "Грешка при изчистване на изтеглянията." });
+    } finally {
+      setClearingAll(false);
+    }
+  };
+
+  const handleResetStudio = async () => {
+    if (!onResetVideoStudio) return;
+    setResettingStudio(true);
+    setMsg(null);
+    try {
+      await onResetVideoStudio();
+      setMsg({
+        type: "success",
+        text: "Видео Студиото (качени клипове, звук, активен рендер и кеш) беше анулирано и нулирано напълно.",
+      });
+    } catch (err: any) {
+      setMsg({ type: "error", text: err?.message || "Грешка при нулиране на Видео Студиото." });
+    } finally {
+      setResettingStudio(false);
+    }
+  };
+
   const copyCaption = (job: RenderedVideoJob) => {
     navigator.clipboard?.writeText(job.caption || job.carTitle);
     setCopiedId(job.id);
@@ -92,7 +133,16 @@ export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
 
       {/* Rendered Videos Archive */}
       <div className="panel">
-        <div className="panel-header">
+        <div
+          className="panel-header"
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            flexWrap: "wrap",
+            gap: 12,
+          }}
+        >
           <div>
             <h2>
               <Film size={17} style={{ verticalAlign: "text-bottom", marginRight: 7 }} />
@@ -101,6 +151,38 @@ export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
             <p>
               Всички рендирани 1080p MP4 реклами (от Клип Рендер, Фото Студио и Автопилот) — запазват се автоматично на устройството дори след затваряне на браузъра
             </p>
+          </div>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            {onResetVideoStudio && (
+              <button
+                id="btn-archive-reset-studio"
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={resettingStudio}
+                onClick={() => void handleResetStudio()}
+              >
+                <RotateCcw size={14} />{" "}
+                {resettingStudio ? "Нулиране..." : "Анулирай Видео Студиото"}
+              </button>
+            )}
+            {onClearAllJobs && (
+              <button
+                id="btn-archive-clear-all-downloads"
+                type="button"
+                className="btn btn-ghost btn-sm"
+                style={{
+                  borderColor: "rgba(239, 68, 68, 0.45)",
+                  color: jobs.length > 0 ? "#fca5a5" : undefined,
+                }}
+                disabled={clearingAll || jobs.length === 0}
+                onClick={() => void handleClearAll()}
+              >
+                <Trash2 size={14} />{" "}
+                {clearingAll
+                  ? "Изчистване..."
+                  : `Анулирай всички изтегляния (${jobs.length})`}
+              </button>
+            )}
           </div>
         </div>
         <div className="panel-body">

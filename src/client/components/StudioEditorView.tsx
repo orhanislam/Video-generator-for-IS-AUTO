@@ -11,9 +11,11 @@ import {
   Image as ImageIcon,
   Pencil,
   Plus,
+  RotateCcw,
   Send,
   Shuffle,
   Sparkles,
+  Square,
   Tag,
   Trash2,
   Volume2,
@@ -51,6 +53,7 @@ import {
   formatPriceEurBg,
 } from "../../shared/price-tracker";
 import { studioApi, type ClientCarListing, type ClientCarPhoto } from "../api";
+import { clearPendingRenderCheckpoint } from "../rendered-videos-store";
 import { downloadMediaSafely } from "../video-download";
 
 const LS_STUDIO_RECENT_HOOKS = "isauto_studio_recent_hooks_v1";
@@ -84,6 +87,11 @@ interface StudioEditorViewProps {
   onJobCompleted: (job: RenderedVideoJob) => void;
   onSettingsSaved: (settings: StudioSettings) => void;
   onPublishJob: (jobId: string) => Promise<void>;
+  resetStudioSignal?: number;
+  readyDownloadsCount?: number;
+  onClearAllDownloads?: () => Promise<void>;
+  onResetVideoStudio?: () => Promise<void>;
+  onDeleteJob?: (jobId: string) => Promise<void>;
 }
 
 export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
@@ -97,6 +105,11 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
   onJobCompleted,
   onSettingsSaved,
   onPublishJob,
+  resetStudioSignal = 0,
+  readyDownloadsCount = 0,
+  onClearAllDownloads,
+  onResetVideoStudio,
+  onDeleteJob,
 }) => {
   const initialScript = car ? buildBulgarianScriptWithMeta(car, "dynamic_reel") : null;
   const [segments, setSegments] = useState<ScriptSegment[]>(() => initialScript?.segments || []);
@@ -138,10 +151,32 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
   );
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const renderAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     setActiveJob(latestJobForCar);
   }, [latestJobForCar]);
+
+  useEffect(() => {
+    if (!resetStudioSignal) return;
+    renderAbortRef.current?.abort();
+    renderAbortRef.current = null;
+    void clearPendingRenderCheckpoint("photo_studio");
+    setRendering(false);
+    setRenderStatusMsg("");
+    setAudioPreviewUrl(null);
+    if (car) {
+      const built = buildBulgarianScriptWithMeta(car, "dynamic_reel");
+      setActivePreset("dynamic_reel");
+      setSegments(built.segments);
+      setActiveHookMeta(built.hookMeta);
+    }
+    setBranding(settings.branding);
+    setFeedback({
+      type: "success",
+      text: "Видео Студиото е анулирано и нулирано успешно.",
+    });
+  }, [resetStudioSignal]);
 
   useEffect(() => {
     if (!rendering || typeof window === "undefined") return;
@@ -498,7 +533,18 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     }
   };
 
+  const handleCancelPhotoRender = async () => {
+    renderAbortRef.current?.abort();
+    renderAbortRef.current = null;
+    await clearPendingRenderCheckpoint("photo_studio");
+    setRendering(false);
+    setRenderStatusMsg("");
+    setFeedback({ type: "info", text: "Рендирането беше анулирано." });
+  };
+
   const handleRenderVideo = async () => {
+    const abortCtrl = new AbortController();
+    renderAbortRef.current = abortCtrl;
     setRendering(true);
     setFeedback(null);
     setRenderStatusMsg(
@@ -539,6 +585,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
         (pct, stage) => {
           setRenderStatusMsg(`${stage} (${pct}%)`);
         },
+        abortCtrl.signal,
       );
       setActiveJob(res.job);
       setSegments(res.job.segments);
@@ -548,9 +595,16 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
         text: `Готово! Рендирано ${res.job.aspectRatio} HD видео (${res.job.durationSec.toFixed(1)} сек.) с ${res.job.ttsEngineUsed}.`,
       });
     } catch (err: any) {
-      setFeedback({ type: "error", text: err.message });
+      if (err?.message === "RENDER_ABORTED" || err?.name === "AbortError" || abortCtrl.signal.aborted) {
+        setFeedback({ type: "info", text: "Рендирането беше анулирано." });
+      } else {
+        setFeedback({ type: "error", text: err.message });
+      }
     } finally {
       window.clearInterval(poll);
+      if (renderAbortRef.current === abortCtrl) {
+        renderAbortRef.current = null;
+      }
       setRendering(false);
       setRenderStatusMsg("");
     }
@@ -1259,6 +1313,31 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                       ? "Качване към Upload-Post..."
                       : "Качи сега (Upload-Post API)"}
                 </button>
+
+                {onDeleteJob && (
+                  <button
+                    id="btn-delete-active-photo-video"
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    style={{
+                      width: "100%",
+                      justifyContent: "center",
+                      borderColor: "rgba(239, 68, 68, 0.4)",
+                      color: "#fca5a5",
+                    }}
+                    onClick={() => {
+                      const targetId = activeJob.id;
+                      setActiveJob(null);
+                      void onDeleteJob(targetId);
+                      setFeedback({
+                        type: "info",
+                        text: "Готовото видео беше анулирано и изтрито от устройството.",
+                      });
+                    }}
+                  >
+                    <Trash2 size={13} /> Анулирай / Изтрий това видео
+                  </button>
+                )}
               </div>
             )}
 
@@ -1628,6 +1707,68 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
               <Film size={17} />
               {rendering ? "Рендиране в ход..." : "Рендирай 1080p HD Видео + Корица"}
             </button>
+
+            {rendering && (
+              <button
+                id="btn-cancel-photo-render"
+                type="button"
+                className="btn btn-secondary"
+                style={{
+                  width: "100%",
+                  justifyContent: "center",
+                  borderColor: "rgba(239, 68, 68, 0.65)",
+                  background: "rgba(239, 68, 68, 0.16)",
+                  color: "#fecaca",
+                  fontWeight: 800,
+                }}
+                onClick={() => void handleCancelPhotoRender()}
+              >
+                <Square size={14} /> ✕ АНУЛИРАЙ РЕНДИРАНЕТО
+              </button>
+            )}
+
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <button
+                id="btn-reset-photo-studio"
+                type="button"
+                className="btn btn-ghost btn-sm"
+                style={{ flex: 1, justifyContent: "center" }}
+                onClick={() => {
+                  if (onResetVideoStudio) {
+                    void onResetVideoStudio();
+                  } else {
+                    void handleCancelPhotoRender();
+                  }
+                }}
+                title="Спира активния рендер и нулира настройките и кеша на Видео Студиото"
+              >
+                <RotateCcw size={13} /> Анулирай Студиото
+              </button>
+
+              {onClearAllDownloads && (
+                <button
+                  id="btn-clear-photo-downloads"
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  style={{
+                    flex: 1,
+                    justifyContent: "center",
+                    borderColor: "rgba(239, 68, 68, 0.42)",
+                    color:
+                      activeJob || readyDownloadsCount > 0 ? "#fca5a5" : undefined,
+                  }}
+                  disabled={!activeJob && readyDownloadsCount === 0 && !rendering}
+                  onClick={() => {
+                    setActiveJob(null);
+                    void onClearAllDownloads();
+                  }}
+                  title="Изтрива и анулира всички готови видеа и изтегляния от устройството"
+                >
+                  <Trash2 size={13} /> Анулирай Изтеглянията
+                  {readyDownloadsCount > 0 ? ` (${readyDownloadsCount})` : ""}
+                </button>
+              )}
+            </div>
           </div>
         </div>
       </aside>

@@ -285,12 +285,14 @@ export const studioApi = {
   renderVideo: async (
     payload: RenderRequest,
     onProgress?: (pct: number, stage: string) => void,
+    abortSignal?: AbortSignal,
   ) =>
     (await detectMode()) === "static_cloud"
-      ? serverlessStudioApi.renderVideo(payload, onProgress)
+      ? serverlessStudioApi.renderVideo(payload, onProgress, abortSignal)
       : requestJson<{ ok: boolean; job: RenderedVideoJob }>("/api/render", {
           method: "POST",
           body: JSON.stringify(payload),
+          signal: abortSignal,
         }),
 
   getJobs: async () => {
@@ -315,6 +317,22 @@ export const studioApi = {
     );
     const jobs = await mergeJobsWithPersistedVault(res.jobs || []);
     return { ok: true, jobs };
+  },
+
+  clearAllJobs: async () => {
+    if ((await detectMode()) === "static_cloud") {
+      return serverlessStudioApi.clearAllJobs();
+    }
+    const existing = await requestJson<{ ok: boolean; jobs: RenderedVideoJob[] }>("/api/jobs").catch(
+      () => ({ ok: true, jobs: [] as RenderedVideoJob[] }),
+    );
+    await serverlessStudioApi.clearAllJobs();
+    for (const j of existing.jobs || []) {
+      await requestJson(`/api/jobs/${encodeURIComponent(j.id)}`, { method: "DELETE" }).catch(
+        () => {},
+      );
+    }
+    return { ok: true, jobs: [] as RenderedVideoJob[] };
   },
 
   publishJob: async (

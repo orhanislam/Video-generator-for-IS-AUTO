@@ -38,6 +38,7 @@ import {
   areByteArraysEqual,
   createAudioChunkSanitizer,
   createVideoChunkSanitizer,
+  finalizeMp4VideoChunksForMuxer,
   hasMp4ValidVideoAndAudioConfigs,
   type SanitizedVideoChunk,
 } from "../shared/webcodecs-audio-mux-guard";
@@ -74,6 +75,7 @@ import {
   saveEncodedRenderSegment,
 } from "./rendered-videos-store";
 import { probeFileActuallyReadable } from "./clip-session-store";
+import { isIosOrIpadOsDevice } from "./video-download";
 
 const W = 1080;
 const H = 1920;
@@ -1162,11 +1164,51 @@ export function probeSourceHasVisiblePixels(
 }
 
 const gestureBlessedVideoShells: HTMLVideoElement[] = [];
+let cachedTinyUnlockMp4Url = "";
+
+function getOrCreateTinyUnlockMp4BlobUrl(): string {
+  if (cachedTinyUnlockMp4Url) return cachedTinyUnlockMp4Url;
+  if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return "";
+  try {
+    const t = new ArrayBufferTarget();
+    const m = new Mp4Muxer({
+      target: t,
+      video: { codec: "avc", width: 16, height: 16 },
+      fastStart: "in-memory",
+    });
+    const sps = new Uint8Array([0x67, 0x42, 0xc0, 0x0a, 0xd9, 0x0f, 0x04, 0x4f, 0xcb, 0x80]);
+    const pps = new Uint8Array([0x68, 0xce, 0x38, 0x80]);
+    const idr = new Uint8Array([0x00, 0x00, 0x00, 0x05, 0x65, 0x88, 0x84, 0x00, 0x10]);
+    const avcC = new Uint8Array(11 + sps.length + pps.length);
+    avcC.set([1, sps[1], sps[2], sps[3], 0xff, 0xe1, 0, sps.length], 0);
+    avcC.set(sps, 8);
+    avcC[8 + sps.length] = 1;
+    avcC[9 + sps.length] = 0;
+    avcC[10 + sps.length] = pps.length;
+    avcC.set(pps, 11 + sps.length);
+    m.addVideoChunkRaw(idr, "key", 0, 33333, {
+      decoderConfig: {
+        codec: "avc1.42c00a",
+        codedWidth: 16,
+        codedHeight: 16,
+        description: avcC,
+      },
+    } as any);
+    m.finalize();
+    cachedTinyUnlockMp4Url = URL.createObjectURL(new Blob([t.buffer], { type: "video/mp4" }));
+    return cachedTinyUnlockMp4Url;
+  } catch {
+    return "";
+  }
+}
 
 function takeBlessedOrCleanDecoderVideoElement(): HTMLVideoElement {
   while (gestureBlessedVideoShells.length > 0) {
     const shell = gestureBlessedVideoShells.shift()!;
-    if (!shell.error && !shell.src) {
+    if (!shell.error) {
+      try {
+        shell.pause();
+      } catch {}
       const host = ensureOffscreenVideoHost();
       if (host && shell.parentElement !== host) {
         host.appendChild(shell);
@@ -1179,9 +1221,9 @@ function takeBlessedOrCleanDecoderVideoElement(): HTMLVideoElement {
 
 /**
  * Synchronously mounts & gesture-blesses Clip 1's `<video>` hardware decoder AND pre-blesses
- * lightweight empty `<video muted playsInline>` shells for Clips 2..N inside the user's tap gesture
- * BEFORE async TTS synthesis runs (0 bytes of 4K RAM for Clips 2..N, while unlocking iOS WebKit
- * per-element user-gesture play permissions across the entire multi-clip timeline!).
+ * lightweight `<video muted playsInline>` shells for Clips 2..N using a 200-byte valid 1-frame MP4
+ * inside the user's tap gesture BEFORE async TTS synthesis runs (0 bytes of 4K RAM for Clips 2..N,
+ * while permanently clearing iOS WebKit `RequireUserGestureForVideoRateChange` across all clips!).
  */
 export function primeFirstClipVideoDecoderForRender(
   clips: LoadedDirectorClip[],
@@ -1233,13 +1275,17 @@ export function primeFirstClipVideoDecoderForRender(
       }
     });
 
-    // Pre-bless empty <video> shells for Clips 2..N inside the same synchronous user tap (zero video src loaded = zero RAM!)
+    // Pre-bless <video> shells for Clips 2..N inside the same synchronous user tap using a valid 1-frame MP4!
+    const unlockUrl = getOrCreateTinyUnlockMp4BlobUrl();
     const extraCount = Math.min(
       16,
       Math.max(0, clips.filter((c) => c.included).length - 1),
     );
     while (gestureBlessedVideoShells.length < extraCount) {
       const shell = createCleanDecoderVideoElement();
+      if (unlockUrl) {
+        shell.src = unlockUrl;
+      }
       try {
         const p = shell.play();
         if (p && typeof p.then === "function") {
@@ -1290,11 +1336,9 @@ function waitForInFlightSeekToSettle(
  *
  * Key iOS WebKit fixes:
  * 1. NEVER assigns a new `video.currentTime` on top of an already in-flight `video.seeking === true` GOP decode!
- *    Previously, dropping timeout to 95ms on 4K60 HEVC clips aborted every in-flight AVPlayer GOP decode before
- *    even 1 frame finished, freezing the entire clip on Frame 0 / `heroCanvas`. Waiting for an in-flight seek to
- *    land first guarantees AVFoundation always materializes real moving frames!
- * 2. Assigning `video.currentTime = X` when `video.currentTime === X` is a silent NO-OP in WebKit. On cut boundaries,
- *    always apply a 2ms micro-delta when `|currentTime - clamped| < 1.5ms` so AVFoundation decodes a fresh CVPixelBuffer.
+ * 2. Assigning `video.currentTime = X` in WebKit updates `video.currentTime` synchronously in JS before
+ *    `AVPlayer` finishes seeking in the GPU Process — NEVER short-circuit at 22ms based on `|video.currentTime - clamped| < 0.025`
+ *    when `beforeSeekTime` actually changed; always wait for the real `seeked` signal!
  */
 export async function seekFastForRender(
   video: HTMLVideoElement,
@@ -1317,17 +1361,18 @@ export async function seekFastForRender(
       return;
     }
 
+    const beforeSeekTime = video.currentTime;
     const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 1;
     let clamped = Math.max(0, Math.min(t, Math.max(0, dur - 0.04)));
     // Sub-frame 4ms threshold ensures 0.74x slow-motion decodes every unique 30fps/60fps source frame smoothly!
-    if (!isCutBoundary && Math.abs(video.currentTime - clamped) < 0.004 && video.readyState >= 2) {
+    if (!isCutBoundary && Math.abs(beforeSeekTime - clamped) < 0.004 && video.readyState >= 2) {
       resolve(true);
       return;
     }
 
-    if (clamped === 0 && video.currentTime === 0 && (isCutBoundary || video.readyState < 2)) {
+    if (clamped === 0 && beforeSeekTime === 0 && (isCutBoundary || video.readyState < 2)) {
       clamped = Math.min(0.001, Math.max(0, dur - 0.01));
-    } else if (isCutBoundary && Math.abs(video.currentTime - clamped) < 0.0015) {
+    } else if (isCutBoundary && Math.abs(beforeSeekTime - clamped) < 0.0015) {
       const upper = Math.max(0.002, dur - 0.04);
       clamped = clamped + 0.002 <= upper ? clamped + 0.002 : Math.max(0.001, clamped - 0.002);
     }
@@ -1400,17 +1445,15 @@ export async function seekFastForRender(
 
     try {
       video.currentTime = clamped;
-      // Wait 22ms before checking `!video.seeking` so async browser media pipelines have flipped `seeking = true`
-      settleCheckTid = globalThis.setTimeout(() => {
-        if (
-          !done &&
-          !video.seeking &&
-          video.readyState >= 2 &&
-          Math.abs(video.currentTime - clamped) < 0.025
-        ) {
-          finalize(true);
-        }
-      }, 22);
+      // Only fall back to silent-no-op completion if after 75ms the browser never entered `seeking`
+      // because `beforeSeekTime` was already essentially equal to `clamped`!
+      if (Math.abs(beforeSeekTime - clamped) < 0.004) {
+        settleCheckTid = globalThis.setTimeout(() => {
+          if (!done && !video.seeking && video.readyState >= 2) {
+            finalize(true);
+          }
+        }, 75);
+      }
     } catch {
       finalize(false);
     }
@@ -2024,7 +2067,7 @@ async function captureAndDrawGradedVideoFrame(params: {
           });
         } else if (srcT - prevSig.srcT >= 0.15) {
           const lumaDelta = computeLumaSigMeanDelta(sig, prevSig.sig);
-          if (lumaDelta < 0.35 && prevSig.stagnantCount < 3) {
+          if (lumaDelta < 0.35 && prevSig.stagnantCount < 60) {
             await advanceVideoForwardViaPlay(clip.videoEl, srcT, abortSignal);
             const postSig = measureTinyVideoLumaSignature(clip.videoEl) || sig;
             safetyState.lastLumaSigByClip.set(clip.clipIndex, {
@@ -2665,11 +2708,13 @@ export async function tryRenderWebCodecsMp4(
   const audioChannels = chosenAudioConfig?.numberOfChannels || 2;
 
   const target = new ArrayBufferTarget();
+  // Omit `frameRate` so mp4-muxer uses high-precision 57600 Hz timescale instead of 30 Hz
+  // (preventing 0-delta `stts` entries when Apple VTCompressionSession emits B-frame timestamps!).
   const muxer = deferMuxUntilAudioExtracted
     ? null
     : new Mp4Muxer({
         target,
-        video: { codec: "avc", width: W, height: H, frameRate: FPS },
+        video: { codec: "avc", width: W, height: H },
         ...(useWebCodecsAudio
           ? {
               audio: {
@@ -2683,21 +2728,11 @@ export async function tryRenderWebCodecsMp4(
         firstTimestampBehavior: "offset",
       });
 
-  const deferredVideoChunks: SanitizedVideoChunk[] = [];
+  const collectedVideoChunks: SanitizedVideoChunk[] = [];
   let encodedVideoChunks = 0;
   if (hasValidPartialResume && resumedProgress) {
     for (const savedChunk of resumedProgress.chunks) {
-      if (muxer) {
-        muxer.addVideoChunkRaw(
-          savedChunk.data,
-          savedChunk.type,
-          savedChunk.timestampUs,
-          savedChunk.durationUs,
-          savedChunk.meta as any,
-        );
-      } else {
-        deferredVideoChunks.push(savedChunk);
-      }
+      collectedVideoChunks.push(savedChunk);
       encodedVideoChunks++;
     }
   }
@@ -2752,29 +2787,22 @@ export async function tryRenderWebCodecsMp4(
           }
           verifiedResumedAvcC = true;
         }
-        if (muxer) {
-          muxer.addVideoChunkRaw(
-            clean.data,
-            clean.type,
-            clean.timestampUs,
-            clean.durationUs,
-            clean.meta as any,
-          );
-        } else {
-          deferredVideoChunks.push({
-            data: new Uint8Array(clean.data),
-            type: clean.type,
-            timestampUs: clean.timestampUs,
-            durationUs: clean.durationUs,
-            meta: clean.meta,
-          });
-        }
+        const storedChunk: SanitizedVideoChunk = {
+          data: new Uint8Array(clean.data),
+          type: clean.type,
+          timestampUs: clean.timestampUs,
+          rawPresentationTimestampUs: clean.rawPresentationTimestampUs,
+          durationUs: clean.durationUs,
+          meta: clean.meta,
+        };
+        collectedVideoChunks.push(storedChunk);
         if (input.checkpointId) {
           pendingSegmentChunks.push({
-            data: new Uint8Array(clean.data),
-            type: clean.type,
-            timestampUs: clean.timestampUs,
-            durationUs: clean.durationUs,
+            data: storedChunk.data,
+            type: storedChunk.type,
+            timestampUs: storedChunk.timestampUs,
+            rawPresentationTimestampUs: storedChunk.rawPresentationTimestampUs,
+            durationUs: storedChunk.durationUs,
           });
         }
         encodedVideoChunks++;
@@ -3004,8 +3032,12 @@ export async function tryRenderWebCodecsMp4(
           activeHydratedClip = clip;
 
           // Tier 1: Direct forward-GOP WebCodecs VideoDecoder (zero HTMLVideoElement seek thrashing!)
+          // On iOS/iPadOS WebKit, 10-bit Dolby Vision / HLG `.MOV` clips use native tone-mapped AVPlayer forward streaming below.
+          const isIosEngine = isIosOrIpadOsDevice();
           if (!webCodecsUnsupportedClipIds.has(clip.clipId)) {
-            activeWebCodecsReader = await WebCodecsSegmentVideoReader.tryCreate(clip.file, srcT);
+            activeWebCodecsReader = await WebCodecsSegmentVideoReader.tryCreate(clip.file, srcT, {
+              skipHdrDolbyVision: isIosEngine,
+            });
             if (!activeWebCodecsReader) {
               webCodecsUnsupportedClipIds.add(clip.clipId);
             } else {
@@ -3031,8 +3063,14 @@ export async function tryRenderWebCodecsMp4(
           }
         } else {
           const slowCount = safetyState.consecutiveSlowSeeksByClip.get(clip.clipIndex) || 0;
-          if (!isCutBoundary && slowCount >= 2 && srcT > clip.videoEl.currentTime) {
-            // Switch stubborn 4K60 HEVC GOPs to smooth forward hardware playback instead of canceling seeks!
+          const forwardDelta = srcT - clip.videoEl.currentTime;
+          const preferContinuousForwardPlay =
+            !isCutBoundary &&
+            forwardDelta > 0.004 &&
+            forwardDelta <= 0.9 &&
+            (isIosOrIpadOsDevice() || slowCount >= 1);
+          if (preferContinuousForwardPlay) {
+            // Stream sequential forward hardware playback on iOS AVPlayer / 4K60 HEVC GOPs without rewinding to IDR!
             const playOk = await advanceVideoForwardViaPlay(clip.videoEl, srcT, input.abortSignal);
             if (!playOk) {
               await seekFastForRender(clip.videoEl, srcT, false, input.abortSignal, 900);
@@ -3222,6 +3260,7 @@ export async function tryRenderWebCodecsMp4(
       return null;
     }
 
+    const finalizedVideoChunks = finalizeMp4VideoChunksForMuxer(collectedVideoChunks, FPS);
     let finalMp4Bytes: Uint8Array;
     let expectAudioInMp4 = useWebCodecsAudio;
 
@@ -3244,13 +3283,14 @@ export async function tryRenderWebCodecsMp4(
         fastStart: "in-memory",
         firstTimestampBehavior: "offset",
       });
-      for (const vc of deferredVideoChunks) {
+      for (const vc of finalizedVideoChunks) {
         deferredMuxer.addVideoChunkRaw(
           vc.data,
           vc.type,
-          vc.timestampUs,
+          vc.muxPtsUs,
           vc.durationUs,
           vc.meta as any,
+          vc.muxCtsOffsetUs,
         );
       }
       const frameDurUs = Math.max(1, Math.round((1024 / extractedAac.sampleRate) * 1_000_000));
@@ -3278,6 +3318,16 @@ export async function tryRenderWebCodecsMp4(
       deferredMuxer.finalize();
       finalMp4Bytes = new Uint8Array(deferredTarget.buffer);
     } else {
+      for (const vc of finalizedVideoChunks) {
+        muxer!.addVideoChunkRaw(
+          vc.data,
+          vc.type,
+          vc.muxPtsUs,
+          vc.durationUs,
+          vc.meta as any,
+          vc.muxCtsOffsetUs,
+        );
+      }
       muxer!.finalize();
       finalMp4Bytes = new Uint8Array(target.buffer);
     }
@@ -3901,9 +3951,17 @@ export async function renderUnifiedClipVideo(
     );
     const clipAudioMap = new Map<number, AudioBuffer>();
     for (const c of input.clips) {
+      if (input.abortSignal?.aborted) {
+        clipAudioMap.clear();
+        throw new Error("RENDER_ABORTED");
+      }
       if (!neededAudioClipIndices.has(c.clipIndex)) continue;
       const ab = await ensureClipAudioBuffer(c);
       if (ab) clipAudioMap.set(c.clipIndex, ab);
+    }
+    if (input.abortSignal?.aborted) {
+      clipAudioMap.clear();
+      throw new Error("RENDER_ABORTED");
     }
 
     const masterAudio = await mixMasterTimelineAudio({

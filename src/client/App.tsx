@@ -10,7 +10,9 @@ import {
   FolderKanban,
   Play,
   Radar,
+  RotateCcw,
   Tag,
+  Trash2,
 } from "lucide-react";
 import type {
   AutopilotConfig,
@@ -26,6 +28,7 @@ import {
   type PrintedPriceMarker,
 } from "../shared/price-tracker";
 import { studioApi, type ClientCarListing } from "./api";
+import { clearClipStudioSessionInIdb } from "./clip-session-store";
 import { ArchiveAndSettingsView } from "./components/ArchiveAndSettingsView";
 import { AutopilotView } from "./components/AutopilotView";
 import {
@@ -131,9 +134,24 @@ export const App: React.FC = () => {
     useState<PendingPhotoRenderCheckpoint | null>(null);
   const [quickVideoPreviewOpen, setQuickVideoPreviewOpen] = useState(false);
   const [dismissedReadyJobId, setDismissedReadyJobId] = useState<string | null>(null);
+  const [studioResetNonce, setStudioResetNonce] = useState(0);
+  const [globalNotice, setGlobalNotice] = useState("");
 
   const lastWatcherCheckedRef = useRef<number | undefined>(undefined);
   const photoResumeCheckedRef = useRef(false);
+  const photoResumeAbortRef = useRef<AbortController | null>(null);
+  const noticeTimerRef = useRef<number | null>(null);
+
+  const showTemporaryNotice = (text: string) => {
+    setGlobalNotice(text);
+    if (noticeTimerRef.current !== null) {
+      window.clearTimeout(noticeTimerRef.current);
+    }
+    noticeTimerRef.current = window.setTimeout(() => {
+      setGlobalNotice("");
+      noticeTimerRef.current = null;
+    }, 4500);
+  };
 
   const showEmbeddedClipDirector =
     (activeTab === "inventory" && inlineRendererOpen) ||
@@ -176,7 +194,17 @@ export const App: React.FC = () => {
     void loadBootstrap();
   }, []);
 
+  const handleCancelPhotoResumeRender = () => {
+    photoResumeAbortRef.current?.abort();
+    photoResumeAbortRef.current = null;
+    setManualPhotoCheckpoint(null);
+    setPhotoResumeProgress(null);
+    void clearPendingRenderCheckpoint("photo_studio");
+  };
+
   const executePhotoCheckpointResume = async (cp: PendingPhotoRenderCheckpoint) => {
+    const abortCtrl = new AbortController();
+    photoResumeAbortRef.current = abortCtrl;
     setManualPhotoCheckpoint(null);
     setPhotoResumeProgress({
       active: true,
@@ -185,20 +213,33 @@ export const App: React.FC = () => {
       title: cp.carTitle || "IS AUTO Варна",
     });
     try {
-      const res = await studioApi.renderVideo(cp.request, (pct, stage) => {
-        setPhotoResumeProgress({
-          active: true,
-          pct,
-          stage,
-          title: cp.carTitle || "IS AUTO Варна",
-        });
-      });
+      const res = await studioApi.renderVideo(
+        cp.request,
+        (pct, stage) => {
+          setPhotoResumeProgress({
+            active: true,
+            pct,
+            stage,
+            title: cp.carTitle || "IS AUTO Варна",
+          });
+        },
+        abortCtrl.signal,
+      );
       setJobs((prev) => [res.job, ...prev.filter((j) => j.id !== res.job.id)]);
       setDismissedReadyJobId(null);
       setQuickVideoPreviewOpen(true);
     } catch (err: any) {
-      setGlobalError(err?.message || "Грешка при довършване на прекъснатото видео.");
+      if (
+        err?.message !== "RENDER_ABORTED" &&
+        err?.name !== "AbortError" &&
+        !abortCtrl.signal.aborted
+      ) {
+        setGlobalError(err?.message || "Грешка при довършване на прекъснатото видео.");
+      }
     } finally {
+      if (photoResumeAbortRef.current === abortCtrl) {
+        photoResumeAbortRef.current = null;
+      }
       setPhotoResumeProgress(null);
     }
   };
@@ -416,6 +457,38 @@ export const App: React.FC = () => {
     if (quickVideoPreviewOpen) {
       setQuickVideoPreviewOpen(false);
     }
+    showTemporaryNotice("🗑️ Готовото видео беше анулирано и изтрито от устройството.");
+  };
+
+  const handleClearAllDownloads = async () => {
+    setGlobalError("");
+    photoResumeAbortRef.current?.abort();
+    photoResumeAbortRef.current = null;
+    clipRenderProgress?.onCancel?.();
+    setPhotoResumeProgress(null);
+    setManualPhotoCheckpoint(null);
+    setQuickVideoPreviewOpen(false);
+    setDismissedReadyJobId(null);
+    const res = await studioApi.clearAllJobs();
+    setJobs(res.jobs);
+    showTemporaryNotice("✅ Всички изтегляния и запазени готови видеа са анулирани и изчистени.");
+  };
+
+  const handleResetEntireVideoStudio = async () => {
+    setGlobalError("");
+    photoResumeAbortRef.current?.abort();
+    photoResumeAbortRef.current = null;
+    clipRenderProgress?.onCancel?.();
+    setPhotoResumeProgress(null);
+    setManualPhotoCheckpoint(null);
+    setClipRenderProgress(null);
+    await Promise.all([
+      clearClipStudioSessionInIdb(),
+      clearPendingRenderCheckpoint("clip_director"),
+      clearPendingRenderCheckpoint("photo_studio"),
+    ]);
+    setStudioResetNonce((n) => n + 1);
+    showTemporaryNotice("✅ Видео Студиото беше анулирано и нулирано напълно.");
   };
 
   const persistPrintedMap = (next: Record<string, PrintedPriceMarker>) => {
@@ -494,7 +567,7 @@ export const App: React.FC = () => {
         canTogglePip: false,
         pipActive: false,
         onTogglePip: undefined as (() => void) | undefined,
-        onCancel: undefined as (() => void) | undefined,
+        onCancel: handleCancelPhotoResumeRender,
       };
     }
     if (
@@ -639,6 +712,7 @@ export const App: React.FC = () => {
 
       <main className="studio-main">
         {globalError && <div className="alert-banner error no-print">{globalError}</div>}
+        {globalNotice && <div className="alert-banner success no-print">{globalNotice}</div>}
 
         {loading || !settings || !autopilot ? (
           <div className="panel" style={{ padding: 48, textAlign: "center", color: "var(--text-secondary)" }}>
@@ -649,6 +723,7 @@ export const App: React.FC = () => {
             {/* Live Auto-Resumed / Background Render Progress Banner */}
             {activeTopRenderBanner && (
               <div
+                id="active-background-render-banner"
                 className="panel no-print"
                 style={{
                   marginBottom: 16,
@@ -688,11 +763,18 @@ export const App: React.FC = () => {
                     )}
                     {activeTopRenderBanner.onCancel && (
                       <button
+                        id="btn-banner-cancel-render"
                         type="button"
-                        className="btn btn-ghost btn-sm"
+                        className="btn btn-secondary btn-sm"
+                        style={{
+                          borderColor: "rgba(239, 68, 68, 0.65)",
+                          background: "rgba(239, 68, 68, 0.16)",
+                          color: "#fecaca",
+                          fontWeight: 700,
+                        }}
                         onClick={activeTopRenderBanner.onCancel}
                       >
-                        ✕ Спри
+                        ✕ Анулирай рендера
                       </button>
                     )}
                   </div>
@@ -746,7 +828,7 @@ export const App: React.FC = () => {
                       void clearPendingRenderCheckpoint("photo_studio");
                     }}
                   >
-                    Откажи
+                    ✕ Анулирай
                   </button>
                 </div>
               </div>
@@ -879,6 +961,44 @@ export const App: React.FC = () => {
                       )}
 
                       <button
+                        id="btn-banner-delete-ready-video"
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        style={{
+                          borderColor: "rgba(239, 68, 68, 0.42)",
+                          color: "#fca5a5",
+                        }}
+                        onClick={() => void handleDeleteJob(latestReadyVideoJob.id)}
+                        title="Изтрий това готово видео от устройството"
+                      >
+                        <Trash2 size={14} /> Изтрий видеото
+                      </button>
+
+                      <button
+                        id="btn-banner-clear-all-downloads"
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        style={{
+                          borderColor: "rgba(239, 68, 68, 0.55)",
+                          color: "#fecaca",
+                        }}
+                        onClick={() => void handleClearAllDownloads()}
+                        title="Анулирай и изчисти всички запазени готови видеа и изтегляния"
+                      >
+                        ✕ Анулирай изтеглянията ({readyVideoJobs.length})
+                      </button>
+
+                      <button
+                        id="btn-banner-reset-studio"
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={() => void handleResetEntireVideoStudio()}
+                        title="Анулирай и нулирай напълно Видео Студиото (клипове, звук, рендери и кеш)"
+                      >
+                        <RotateCcw size={14} /> Анулирай Студиото
+                      </button>
+
+                      <button
                         type="button"
                         className="btn btn-ghost btn-sm"
                         onClick={() => setActiveTab("archive")}
@@ -984,6 +1104,10 @@ export const App: React.FC = () => {
                   setDismissedReadyJobId(null);
                 }}
                 onRenderProgressNotify={setClipRenderProgress}
+                resetStudioSignal={studioResetNonce}
+                readyDownloadsCount={readyVideoJobs.length}
+                onClearAllDownloads={handleClearAllDownloads}
+                onDeleteJob={handleDeleteJob}
               />
             </div>
 
@@ -1035,6 +1159,11 @@ export const App: React.FC = () => {
                   }}
                   onSettingsSaved={(s) => setSettings(s)}
                   onPublishJob={handlePublishJob}
+                  resetStudioSignal={studioResetNonce}
+                  readyDownloadsCount={readyVideoJobs.length}
+                  onClearAllDownloads={handleClearAllDownloads}
+                  onResetVideoStudio={handleResetEntireVideoStudio}
+                  onDeleteJob={handleDeleteJob}
                 />
               ) : null
             ) : activeTab === "autopilot" ? (
@@ -1073,6 +1202,8 @@ export const App: React.FC = () => {
                 }}
                 onPublishJob={handlePublishJob}
                 onDeleteJob={handleDeleteJob}
+                onClearAllJobs={handleClearAllDownloads}
+                onResetVideoStudio={handleResetEntireVideoStudio}
               />
             )}
           </>

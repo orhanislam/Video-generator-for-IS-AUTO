@@ -28,7 +28,9 @@ import {
 import {
   createAudioChunkSanitizer,
   createVideoChunkSanitizer,
+  finalizeMp4VideoChunksForMuxer,
   hasMp4ValidVideoAndAudioConfigs,
+  type SanitizedVideoChunk,
 } from "../shared/webcodecs-audio-mux-guard";
 import { calculateCarLeasingQuote } from "../shared/leasing-calculator";
 import {
@@ -1162,6 +1164,7 @@ async function encodeBrowserVideoWithWebCodecs(params: {
   branding: RenderRequest["branding"];
   aspectRatio: RenderRequest["aspectRatio"];
   framingMode: RenderRequest["framingMode"];
+  abortSignal?: AbortSignal;
   onProgress?: (pct: number, stage: string) => void;
 }): Promise<Blob | null> {
   if (
@@ -1187,6 +1190,7 @@ async function encodeBrowserVideoWithWebCodecs(params: {
     branding,
     aspectRatio,
     framingMode,
+    abortSignal,
     onProgress,
   } = params;
   const exactDurationSec = totalFrames / fps;
@@ -1243,13 +1247,14 @@ async function encodeBrowserVideoWithWebCodecs(params: {
 
     if (opts.container === "mp4") {
       const target = new Mp4ArrayBufferTarget();
+      // Omit `frameRate` so mp4-muxer uses high-precision 57600 Hz timescale instead of 30 Hz
+      // (which previously rounded sub-frame intervals to 0-delta stts entries on iOS Safari!).
       const muxer = new Mp4Muxer({
         target,
         video: {
           codec: "avc",
           width: W,
           height: H,
-          frameRate: fps,
         },
         audio: {
           codec: "aac",
@@ -1259,6 +1264,7 @@ async function encodeBrowserVideoWithWebCodecs(params: {
         fastStart: "in-memory",
         firstTimestampBehavior: "offset",
       });
+      const collectedMp4VideoChunks: SanitizedVideoChunk[] = [];
       addSanitizedVideoChunk = (chunk, meta) => {
         const rawBytes = new Uint8Array(chunk.byteLength);
         chunk.copyTo(rawBytes);
@@ -1269,13 +1275,7 @@ async function encodeBrowserVideoWithWebCodecs(params: {
           duration: chunk.duration,
           meta: meta as any,
         });
-        muxer.addVideoChunkRaw(
-          sanitized.data,
-          sanitized.type,
-          sanitized.timestampUs,
-          sanitized.durationUs,
-          sanitized.meta as any,
-        );
+        collectedMp4VideoChunks.push(sanitized);
       };
       addSanitizedAudioChunk = (chunk, meta) => {
         const rawBytes = new Uint8Array(chunk.byteLength);
@@ -1313,6 +1313,17 @@ async function encodeBrowserVideoWithWebCodecs(params: {
         return sanitized.data.byteLength;
       };
       finalizeAndGetBuffer = () => {
+        const normalizedVideo = finalizeMp4VideoChunksForMuxer(collectedMp4VideoChunks, fps);
+        for (const vc of normalizedVideo) {
+          muxer.addVideoChunkRaw(
+            vc.data,
+            vc.type,
+            vc.muxPtsUs,
+            vc.durationUs,
+            vc.meta as any,
+            vc.muxCtsOffsetUs,
+          );
+        }
         muxer.finalize();
         return target.buffer;
       };
@@ -1433,6 +1444,7 @@ async function encodeBrowserVideoWithWebCodecs(params: {
       let audioCursor = 0;
 
       for (let f = 0; f < totalFrames; f++) {
+        if (abortSignal?.aborted) throw new Error("RENDER_ABORTED");
         if (encoderError) throw encoderError;
         const t = f / fps;
         renderBrowserFrame({
@@ -1544,7 +1556,8 @@ async function encodeBrowserVideoWithWebCodecs(params: {
       }
 
       return candidateBlob;
-    } catch {
+    } catch (err: any) {
+      if (err?.message === "RENDER_ABORTED") throw err;
       return null;
     } finally {
       try {
@@ -1715,9 +1728,11 @@ export async function renderCarVideoInBrowser(params: {
   elevenLabsKey?: string;
   elevenLabsVoiceId?: string;
   caption: string;
+  abortSignal?: AbortSignal;
   onProgress?: (pct: number, stage: string) => void;
 }): Promise<{ job: RenderedVideoJob; videoBlob: Blob; coverBlob: Blob }> {
-  const { car, req, caption } = params;
+  const { car, req, caption, abortSignal } = params;
+  if (abortSignal?.aborted) throw new Error("RENDER_ABORTED");
   const W = req.aspectRatio === "9:16" ? 1080 : 1920;
   const H = req.aspectRatio === "9:16" ? 1920 : 1080;
   const syncedSegments = assignSynchronizedPhotosToSegments(car, req.segments);
@@ -1778,6 +1793,7 @@ export async function renderCarVideoInBrowser(params: {
       elevenLabsVoiceId: req.voiceName || params.elevenLabsVoiceId,
       audioCtx: audioCtx || undefined,
     });
+    if (abortSignal?.aborted) throw new Error("RENDER_ABORTED");
 
     const FPS = 30;
     const totalFrames = Math.max(1, Math.round(unifiedMasterBuffer.duration * FPS));
@@ -1802,6 +1818,7 @@ export async function renderCarVideoInBrowser(params: {
     const activePhotos = car.photos.filter((p) => !p.excluded);
     const slideMap = new Map<string, LoadedBrowserSlide>();
     for (const p of activePhotos) {
+      if (abortSignal?.aborted) throw new Error("RENDER_ABORTED");
       try {
         const img = await loadHtmlImage(p.localPreviewUrl || p.url);
         slideMap.set(p.id, { photo: p, img });
@@ -1870,6 +1887,7 @@ export async function renderCarVideoInBrowser(params: {
     const coverBlob: Blob = await new Promise((resolve) =>
       canvas.toBlob((b) => resolve(b || new Blob()), "image/jpeg", 0.92),
     );
+    if (abortSignal?.aborted) throw new Error("RENDER_ABORTED");
 
     if (audioCtx && audioCtx.state !== "running") {
       await resumeAudioContextWithTimeout(audioCtx, 160);
@@ -1905,8 +1923,10 @@ export async function renderCarVideoInBrowser(params: {
       branding: req.branding,
       aspectRatio: req.aspectRatio,
       framingMode: req.framingMode,
+      abortSignal,
       onProgress: params.onProgress,
     });
+    if (abortSignal?.aborted) throw new Error("RENDER_ABORTED");
 
     if (!videoBlob) {
       if (!audioCtx) {
@@ -1977,6 +1997,11 @@ export async function renderCarVideoInBrowser(params: {
 
       await new Promise<void>((resolve) => {
         const timer = window.setInterval(() => {
+          if (abortSignal?.aborted) {
+            window.clearInterval(timer);
+            resolve();
+            return;
+          }
           if (liveAudioCtx.state === "suspended") {
             void liveAudioCtx.resume().catch(() => {});
           }
@@ -2027,6 +2052,18 @@ export async function renderCarVideoInBrowser(params: {
         }, 16);
       });
 
+      if (abortSignal?.aborted) {
+        try {
+          src?.stop();
+        } catch {}
+        await stopMediaRecorderSafely(recorder, {
+          streamsToStop: [combined, videoStream, dest?.stream],
+          abortSignal,
+          timeoutMs: 300,
+        });
+        throw new Error("RENDER_ABORTED");
+      }
+
       // Render clean closing frame & stop MediaRecorder safely without WebKit AVAssetWriter hang
       renderBrowserFrame({
         ctx,
@@ -2046,6 +2083,7 @@ export async function renderCarVideoInBrowser(params: {
       } catch {}
       await stopMediaRecorderSafely(recorder, {
         streamsToStop: [combined, videoStream, dest?.stream],
+        abortSignal,
         timeoutMs: 2200,
       });
       const cleanMime = chosenMime.includes("mp4")

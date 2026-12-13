@@ -42,6 +42,7 @@ import {
   renderCarVideoInBrowser,
 } from "./browser-video-renderer";
 import {
+  clearAllPersistedRenderedVideosAndCheckpoints,
   clearPendingRenderCheckpoint,
   deletePersistedRenderedVideo,
   getPersistedRenderedVideoById,
@@ -746,11 +747,14 @@ export const serverlessStudioApi = {
   async renderVideo(
     payload: RenderRequest,
     onProgress?: (pct: number, stage: string) => void,
+    abortSignal?: AbortSignal,
   ) {
+    if (abortSignal?.aborted) throw new Error("RENDER_ABORTED");
     const [boot, bundle] = await Promise.all([
       this.bootstrap(),
       loadStaticCarBundle(payload.carId),
     ]);
+    if (abortSignal?.aborted) throw new Error("RENDER_ABORTED");
     const rawCar = boot.inventory.find((c) => c.id === payload.carId);
     if (!rawCar) throw new Error("Избраният автомобил не е намерен.");
 
@@ -788,6 +792,7 @@ export const serverlessStudioApi = {
         elevenLabsKey: boot.settings.elevenLabsApiKey,
         elevenLabsVoiceId: boot.settings.elevenLabsVoiceId,
         caption: buildCaption(car),
+        abortSignal,
         onProgress: (pct, stage) => {
           onProgress?.(pct, stage);
           const now = Date.now();
@@ -800,6 +805,11 @@ export const serverlessStudioApi = {
     } catch (err) {
       await clearPendingRenderCheckpoint("photo_studio");
       throw err;
+    }
+
+    if (abortSignal?.aborted) {
+      await clearPendingRenderCheckpoint("photo_studio");
+      throw new Error("RENDER_ABORTED");
     }
 
     const hydrated = await saveRenderedVideoToVault({
@@ -867,6 +877,13 @@ export const serverlessStudioApi = {
     writeLs(LS_JOBS, nextRaw);
     const merged = await mergeJobsWithPersistedVault(nextRaw);
     return { ok: true, jobs: merged };
+  },
+
+  async clearAllJobs() {
+    inMemoryBlobs.clear();
+    await clearAllPersistedRenderedVideosAndCheckpoints();
+    writeLs(LS_JOBS, []);
+    return { ok: true, jobs: [] as RenderedVideoJob[] };
   },
 
   async getJobs() {

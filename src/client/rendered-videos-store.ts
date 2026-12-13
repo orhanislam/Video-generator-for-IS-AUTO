@@ -27,6 +27,7 @@ const STORE_CHECKPOINTS = "pending_renders";
 const STORE_ENCODED_SEGMENTS = "pending_render_segments";
 
 export const MAX_STORED_VIDEOS = 12;
+export const CURRENT_MUX_ENGINE_VERSION = 2;
 const MAX_CHECKPOINT_AGE_MS = 12 * 60 * 60 * 1000; // 12 hours
 const MAX_AUTO_RESUME_ATTEMPTS = 2;
 
@@ -67,6 +68,7 @@ export interface HydratedRenderedVideo extends PersistedRenderedVideoRecord {
 export interface PendingClipRenderCheckpoint {
   kind: "clip_director";
   checkpointId: string;
+  muxEngineVersion?: number;
   startedAt: number;
   updatedAt: number;
   lastPct: number;
@@ -94,6 +96,7 @@ export interface PendingClipRenderCheckpoint {
 export interface PendingPhotoRenderCheckpoint {
   kind: "photo_studio";
   checkpointId: string;
+  muxEngineVersion?: number;
   startedAt: number;
   updatedAt: number;
   lastPct: number;
@@ -113,12 +116,14 @@ export interface PersistedEncodedVideoChunk {
   data: ArrayBuffer;
   type: "key" | "delta";
   timestampUs: number;
+  rawPresentationTimestampUs?: number;
   durationUs: number;
 }
 
 export interface PersistedEncodedSegmentRecord {
   id: string;
   checkpointId: string;
+  muxEngineVersion?: number;
   segmentOrder: number;
   startFrame: number;
   endFrameExclusive: number;
@@ -749,6 +754,52 @@ export async function deletePersistedRenderedVideo(jobId: string): Promise<void>
 }
 
 /**
+ * Completely wipes ALL saved rendered videos ("изтеглянията"), cover thumbnails, pending auto-resume
+ * checkpoints, and partial H.264 segments from both memory and IndexedDB (`isauto_rendered_videos_vault_v1`).
+ */
+export async function clearAllPersistedRenderedVideosAndCheckpoints(): Promise<void> {
+  for (const id of Array.from(objectUrlCache.keys())) {
+    revokeCachedObjectUrls(id, true);
+  }
+  fallbackVideosStore.clear();
+  fallbackCheckpointStore.clear();
+  fallbackEncodedSegmentsStore.clear();
+
+  const db = await openVaultDb();
+  if (!db) return;
+  try {
+    const stores = [STORE_VIDEOS, STORE_CHECKPOINTS, STORE_ENCODED_SEGMENTS].filter((s) =>
+      db.objectStoreNames.contains(s),
+    );
+    if (stores.length === 0) return;
+    await new Promise<void>((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (!done) {
+          done = true;
+          globalThis.clearTimeout(tid);
+          resolve();
+        }
+      };
+      const tid = globalThis.setTimeout(finish, 4500);
+      try {
+        const tx = db.transaction(stores, "readwrite");
+        for (const s of stores) {
+          tx.objectStore(s).clear();
+        }
+        tx.oncomplete = finish;
+        tx.onerror = finish;
+        tx.onabort = finish;
+      } catch {
+        finish();
+      }
+    });
+  } finally {
+    db.close();
+  }
+}
+
+/**
  * Merges persisted IndexedDB video blobs (`videoUrl`, `coverUrl`) into a list of `RenderedVideoJob`s,
  * AND includes any persisted videos (e.g. from `ClipDirectorView`) that were not yet in `localStorage` jobs.
  */
@@ -798,7 +849,11 @@ export async function mergeJobsWithPersistedVault(
 export async function savePendingRenderCheckpoint(
   checkpoint: PendingRenderCheckpoint,
 ): Promise<void> {
-  fallbackCheckpointStore.set(checkpoint.kind, checkpoint);
+  const stamped: PendingRenderCheckpoint = {
+    ...checkpoint,
+    muxEngineVersion: checkpoint.muxEngineVersion ?? CURRENT_MUX_ENGINE_VERSION,
+  };
+  fallbackCheckpointStore.set(stamped.kind, stamped);
   const db = await openVaultDb();
   if (!db) return;
   try {
@@ -814,7 +869,7 @@ export async function savePendingRenderCheckpoint(
       const tid = globalThis.setTimeout(finish, 3000);
       try {
         const tx = db.transaction(STORE_CHECKPOINTS, "readwrite");
-        tx.objectStore(STORE_CHECKPOINTS).put(checkpoint, checkpoint.kind);
+        tx.objectStore(STORE_CHECKPOINTS).put(stamped, stamped.kind);
         tx.oncomplete = finish;
         tx.onerror = finish;
         tx.onabort = finish;
@@ -931,6 +986,7 @@ export async function saveEncodedRenderSegment(params: {
     data: c.data.buffer.slice(c.data.byteOffset, c.data.byteOffset + c.data.byteLength) as ArrayBuffer,
     type: c.type,
     timestampUs: c.timestampUs,
+    rawPresentationTimestampUs: c.rawPresentationTimestampUs,
     durationUs: c.durationUs,
   }));
   const avcCAb =
@@ -948,6 +1004,7 @@ export async function saveEncodedRenderSegment(params: {
   const record: PersistedEncodedSegmentRecord = {
     id: `${params.checkpointId}::seg_${params.segmentOrder}`,
     checkpointId: params.checkpointId,
+    muxEngineVersion: CURRENT_MUX_ENGINE_VERSION,
     segmentOrder: params.segmentOrder,
     startFrame: params.startFrame,
     endFrameExclusive: params.endFrameExclusive,
@@ -1034,10 +1091,19 @@ export async function loadEncodedRenderSegments(params: {
 
   const byId = new Map<string, PersistedEncodedSegmentRecord>();
   for (const r of records) {
-    if (r?.checkpointId === params.checkpointId) byId.set(r.id, r);
+    if (
+      r?.checkpointId === params.checkpointId &&
+      (r.muxEngineVersion ?? 1) >= CURRENT_MUX_ENGINE_VERSION
+    ) {
+      byId.set(r.id, r);
+    }
   }
   for (const r of fallbackEncodedSegmentsStore.values()) {
-    if (r.checkpointId === params.checkpointId && !byId.has(r.id)) {
+    if (
+      r.checkpointId === params.checkpointId &&
+      (r.muxEngineVersion ?? 1) >= CURRENT_MUX_ENGINE_VERSION &&
+      !byId.has(r.id)
+    ) {
       byId.set(r.id, r);
     }
   }
@@ -1089,6 +1155,7 @@ export async function loadEncodedRenderSegments(params: {
         data: new Uint8Array(ch.data),
         type: ch.type,
         timestampUs: ch.timestampUs,
+        rawPresentationTimestampUs: ch.rawPresentationTimestampUs,
         durationUs: ch.durationUs,
         ...(isGlobalFirstChunk
           ? {
@@ -1204,7 +1271,12 @@ export async function loadPendingRenderCheckpoint<K extends RenderSourceKind>(
   }
   if (!raw || raw.kind !== kind) return null;
 
-  if (!raw.startedAt || Date.now() - raw.startedAt > MAX_CHECKPOINT_AGE_MS) {
+  // Discard stale pre-v2 mux checkpoints automatically so pre-fix frozen segments never resurrect on iOS Safari!
+  if (
+    !raw.startedAt ||
+    Date.now() - raw.startedAt > MAX_CHECKPOINT_AGE_MS ||
+    (!raw.cloudJobId && (raw.muxEngineVersion ?? 1) < CURRENT_MUX_ENGINE_VERSION)
+  ) {
     await clearPendingRenderCheckpoint(kind);
     return null;
   }

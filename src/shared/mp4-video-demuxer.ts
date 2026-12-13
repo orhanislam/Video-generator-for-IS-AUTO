@@ -684,6 +684,8 @@ export class WebCodecsSegmentVideoReader {
   private decoder: VideoDecoder | null = null;
   private decoderError: Error | null = null;
   private nextDecodeIdx = 0;
+  private activeGopKeyframeIdx = 0;
+  private activeGopKeyframePtsUs = 0;
   private decoderFlushedAtEos = false;
   private inFlightDecodes = 0;
   private lastOutputAt = 0;
@@ -1021,6 +1023,26 @@ export class WebCodecsSegmentVideoReader {
     this.futureFrames.length = 0;
   }
 
+  private verifyCanvasHasPaintedOpaquePixels(): boolean {
+    if (typeof (this.ctx as any).getImageData !== "function") {
+      return true;
+    }
+    try {
+      const cx = Math.max(0, Math.min(this.width - 1, Math.floor(this.width * 0.5) - 2));
+      const cy = Math.max(0, Math.min(this.height - 1, Math.floor(this.height * 0.5) - 2));
+      const pw = Math.max(1, Math.min(4, this.width - cx));
+      const ph = Math.max(1, Math.min(4, this.height - cy));
+      const data = this.ctx.getImageData(cx, cy, pw, ph).data;
+      let maxAlpha = 0;
+      for (let i = 3; i < data.length; i += 4) {
+        if (data[i] > maxAlpha) maxAlpha = data[i];
+      }
+      return maxAlpha >= 8;
+    } catch {
+      return true;
+    }
+  }
+
   private async initAndSeekTo(startSec: number): Promise<boolean> {
     if (!this.createAndConfigureDecoder()) return false;
     const clampedUs = Math.max(
@@ -1028,8 +1050,32 @@ export class WebCodecsSegmentVideoReader {
       Math.min(this.track.maxPtsUs, Math.round(startSec * 1_000_000)),
     );
     const { requiredDecodeIdx } = this.findTargetSampleInfo(clampedUs);
-    this.nextDecodeIdx = this.findKeyframeBeforeDecodeIdx(requiredDecodeIdx, clampedUs);
-    return this.decodeForwardTo(startSec);
+    const chosenKeyIdx = this.findKeyframeBeforeDecodeIdx(requiredDecodeIdx, clampedUs);
+    this.nextDecodeIdx = chosenKeyIdx;
+    this.activeGopKeyframeIdx = chosenKeyIdx;
+    this.activeGopKeyframePtsUs = this.track.samples[chosenKeyIdx]?.ptsUs ?? 0;
+
+    let ok = await this.decodeForwardTo(startSec);
+
+    // Open-GOP CRA HEVC fallback: if an iPhone `.MOV` CRA sync sample (> 0) had inter-GOP references,
+    // step back one keyframe (or to IDR 0) and retry cleanly!
+    if (!ok && chosenKeyIdx > 0) {
+      const keys = this.track.keyframeDecodeIndices;
+      const pos = keys.indexOf(chosenKeyIdx);
+      const fallbackKeyIdx = pos > 0 ? keys[pos - 1] : 0;
+      this.clearAllBufferedFrames();
+      this.lastPaintedPtsUs = -1;
+      this.hasPaintedAnyFrame = false;
+      if (this.createAndConfigureDecoder()) {
+        this.nextDecodeIdx = fallbackKeyIdx;
+        this.activeGopKeyframeIdx = fallbackKeyIdx;
+        this.activeGopKeyframePtsUs = this.track.samples[fallbackKeyIdx]?.ptsUs ?? 0;
+        ok = await this.decodeForwardTo(startSec);
+      }
+    }
+
+    if (!ok) return false;
+    return this.verifyCanvasHasPaintedOpaquePixels();
   }
 
   private async waitForDecodeQueueBelow(targetQueue: number, timeoutMs: number): Promise<void> {
@@ -1047,9 +1093,8 @@ export class WebCodecsSegmentVideoReader {
   }
 
   /**
-   * Advances forward (or re-seeks on a backward continuation cut) to `targetSec` and paints the
-   * exact razor-sharp native decoded video frame onto `this.canvas` (zero ghosting blur, constant
-   * tolerance so slow-mo transitions never drop B-frames from `futureFrames`!).
+   * Advances forward (or re-seeks on a backward/multi-GOP jump) to `targetSec` and paints the
+   * exact razor-sharp native decoded video frame onto `this.canvas`.
    */
   async decodeForwardTo(targetSec: number, _instantaneousVelocity = 1.0): Promise<boolean> {
     if (this.decoderError || !this.decoder || this.decoder.state !== "configured") {
@@ -1067,7 +1112,10 @@ export class WebCodecsSegmentVideoReader {
       this.hasPaintedAnyFrame = false;
       if (!this.createAndConfigureDecoder()) return false;
       const { requiredDecodeIdx: backReqIdx } = this.findTargetSampleInfo(targetUs);
-      this.nextDecodeIdx = this.findKeyframeBeforeDecodeIdx(backReqIdx, targetUs);
+      const backKeyIdx = this.findKeyframeBeforeDecodeIdx(backReqIdx, targetUs);
+      this.nextDecodeIdx = backKeyIdx;
+      this.activeGopKeyframeIdx = backKeyIdx;
+      this.activeGopKeyframePtsUs = samples[backKeyIdx]?.ptsUs ?? 0;
     }
 
     this.currentTargetUs = targetUs;
@@ -1091,7 +1139,37 @@ export class WebCodecsSegmentVideoReader {
       return true;
     }
 
+    // Forward multi-GOP jump optimization: if two segments from the same clip jump forward across a keyframe,
+    // seek directly to the intermediate keyframe instead of decoding 100+ unused intermediate 4K frames!
+    if (requiredDecodeIdx - this.nextDecodeIdx > 18) {
+      const jumpKeyIdx = this.findKeyframeBeforeDecodeIdx(requiredDecodeIdx, targetUs);
+      if (jumpKeyIdx > this.nextDecodeIdx + 12) {
+        this.clearAllBufferedFrames();
+        if (!this.createAndConfigureDecoder()) return false;
+        this.nextDecodeIdx = jumpKeyIdx;
+        this.activeGopKeyframeIdx = jumpKeyIdx;
+        this.activeGopKeyframePtsUs = samples[jumpKeyIdx]?.ptsUs ?? 0;
+      }
+    }
+
+    const startCursorIdx = this.nextDecodeIdx;
+    const framesToPreRoll = Math.max(1, requiredDecodeIdx - startCursorIdx + 1);
+    let fedCountThisCall = 0;
+
     const feedOneSample = async (): Promise<boolean> => {
+      // Skip Open-GOP leading RASL B-frames (`ptsUs < activeGopKeyframePtsUs`) after a mid-stream CRA seek
+      // so Apple VTDecompressionSession never aborts on missing previous-GOP references!
+      if (this.activeGopKeyframeIdx > 0) {
+        while (
+          this.nextDecodeIdx < samples.length &&
+          this.nextDecodeIdx > this.activeGopKeyframeIdx &&
+          !samples[this.nextDecodeIdx].isKeyframe &&
+          samples[this.nextDecodeIdx].ptsUs < this.activeGopKeyframePtsUs
+        ) {
+          this.nextDecodeIdx++;
+        }
+      }
+
       if (
         this.nextDecodeIdx >= samples.length ||
         this.decoderError ||
@@ -1101,6 +1179,10 @@ export class WebCodecsSegmentVideoReader {
         return false;
       }
       const s = samples[this.nextDecodeIdx];
+      if (s.isKeyframe) {
+        this.activeGopKeyframeIdx = this.nextDecodeIdx;
+        this.activeGopKeyframePtsUs = s.ptsUs;
+      }
       const payload = await this.readSamplePayload(s.offset, s.size);
       if (!payload || !this.decoder || this.decoder.state !== "configured" || this.decoderError) {
         return false;
@@ -1115,6 +1197,7 @@ export class WebCodecsSegmentVideoReader {
         this.decoder.decode(chunk);
         this.inFlightDecodes++;
         this.nextDecodeIdx++;
+        fedCountThisCall++;
         return true;
       } catch {
         this.decoderError = new Error("WEBCODECS_DECODE_CHUNK_FAILED");
@@ -1133,7 +1216,7 @@ export class WebCodecsSegmentVideoReader {
         !this.decoderError &&
         this.decoder &&
         this.decoder.state === "configured" &&
-        (this.inFlightDecodes > 0 || this.decoder.decodeQueueSize > 0)
+        (fedCountThisCall > 0 || this.inFlightDecodes > 0 || this.decoder.decodeQueueSize > 0)
       ) {
         const now = Date.now();
         if (now >= totalDeadline) break;
@@ -1149,12 +1232,12 @@ export class WebCodecsSegmentVideoReader {
     const initialGoalIdx = Math.min(samples.length, requiredDecodeIdx + 9);
     const maxLookaheadIdx = Math.min(samples.length, requiredDecodeIdx + 18);
 
-    // Phase 1: Decode forward from current cursor to `initialGoalIdx` in micro-batches of 4 samples,
-    // backpressuring when `inFlightDecodes >= 12` or `futureFrames >= 8` so async Mojo IPC never floods or overflows!
+    // Phase 1: Decode forward from current cursor to `initialGoalIdx` in micro-batches of 4 samples.
+    // Backpressure strictly on `decodeQueueSize > 6` (not `inFlightDecodes`, which can drift on skipped SEI/RASL packets).
     while (this.nextDecodeIdx < initialGoalIdx) {
       if (this.decoderError || !this.decoder || this.decoder.state !== "configured") break;
       if (this.futureFrames.length >= 8 && this.nextDecodeIdx > requiredDecodeIdx) {
-        await drainInFlightUntilTarget(60, 10);
+        await drainInFlightUntilTarget(120, 65);
         break;
       }
       let batchCount = 0;
@@ -1167,17 +1250,8 @@ export class WebCodecsSegmentVideoReader {
         if (!fed) break;
         batchCount++;
       }
-      if (this.decoder && (this.decoder.decodeQueueSize > 4 || this.inFlightDecodes >= 12)) {
-        const backpressureDeadline = Date.now() + 90;
-        while (
-          this.decoder &&
-          this.decoder.state === "configured" &&
-          !this.decoderError &&
-          (this.decoder.decodeQueueSize > 2 || this.inFlightDecodes > 7) &&
-          Date.now() < backpressureDeadline
-        ) {
-          await this.waitForNextFrameOrTimeout(8);
-        }
+      if (this.decoder && this.decoder.decodeQueueSize > 6) {
+        await this.waitForDecodeQueueBelow(3, 95);
       } else {
         await yieldMacrotask();
       }
@@ -1187,8 +1261,11 @@ export class WebCodecsSegmentVideoReader {
       }
     }
 
-    // Drain any in-flight Mojo IPC frames from Phase 1 (critical on mid-GOP seeks like 0.00s -> 1.32s = 40 frames!)
-    await drainInFlightUntilTarget(380, 10);
+    // Drain in-flight hardware GPU/VideoToolbox frames from Phase 1:
+    // Scale budget dynamically with `framesToPreRoll` so 60-120 frame 4K60 iPhone GOP pre-rolls NEVER time out early!
+    const phase1TotalMs = Math.min(2800, Math.max(420, 260 + framesToPreRoll * 22));
+    const phase1IdleMs = framesToPreRoll > 6 ? 280 : 110;
+    await drainInFlightUntilTarget(phase1TotalMs, phase1IdleMs);
     if (this.bestReadyFrame && this.bestReadyFrame.ptsUs >= targetSamplePtsUs - 2_000) {
       return this.commitReadyFrameIfPresent(false);
     }
@@ -1207,7 +1284,7 @@ export class WebCodecsSegmentVideoReader {
         const fed = await feedOneSample();
         if (!fed) break;
       }
-      await drainInFlightUntilTarget(75, 10);
+      await drainInFlightUntilTarget(160, 95);
     }
 
     // Phase 3: End-of-track DPB flush (runs at most ONCE when `nextDecodeIdx === samples.length` so tail frames emit)
@@ -1223,7 +1300,7 @@ export class WebCodecsSegmentVideoReader {
       try {
         await Promise.race([
           this.decoder.flush(),
-          new Promise<void>((r) => globalThis.setTimeout(r, 450)),
+          new Promise<void>((r) => globalThis.setTimeout(r, 550)),
         ]);
       } catch {}
       this.inFlightDecodes = 0;
@@ -1231,7 +1308,7 @@ export class WebCodecsSegmentVideoReader {
     }
 
     // Final IPC drain if decoded frames are still streaming back from the media thread
-    await drainInFlightUntilTarget(320, 120);
+    await drainInFlightUntilTarget(380, 140);
 
     if (this.commitReadyFrameIfPresent(!this.hasPaintedAnyFrame)) {
       return true;
