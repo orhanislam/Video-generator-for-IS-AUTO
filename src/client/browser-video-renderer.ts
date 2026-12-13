@@ -1572,23 +1572,25 @@ async function encodeBrowserVideoWithWebCodecs(params: {
   }
 
   if (supportedAacConfigs.length > 0) {
+    // Prioritize Constrained Baseline Level 5.0 / 4.2 FIRST so Apple VTCompressionSession disables B-frames
+    // (`AllowFrameReordering = false`), preventing out-of-order B-frame PTS freezes in iOS Safari `<video>`!
     const h264Codecs = [
-      "avc1.64002a",
-      "avc1.640032",
-      "avc1.640033",
-      "avc1.640029",
-      "avc1.4d402a",
-      "avc1.4d4032",
-      "avc1.4d4029",
-      "avc1.42e02a",
-      "avc1.42002a",
       "avc1.42e032",
       "avc1.420032",
+      "avc1.42e02a",
+      "avc1.42002a",
       "avc1.42e033",
       "avc1.42e029",
       "avc1.420029",
-      "avc1.640028",
+      "avc1.4d4032",
+      "avc1.4d402a",
+      "avc1.4d4029",
+      "avc1.640032",
+      "avc1.64002a",
+      "avc1.640033",
+      "avc1.640029",
       "avc1.42e028",
+      "avc1.640028",
     ];
     const supportedH264Configs: VideoEncoderConfig[] = [];
     for (const videoBitrate of [16_000_000, 10_000_000]) {

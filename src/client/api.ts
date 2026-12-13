@@ -62,8 +62,7 @@ async function detectMode(): Promise<"node_server" | "static_cloud"> {
   if (runtimeMode !== "unknown") return runtimeMode;
   if (
     typeof window !== "undefined" &&
-    (window.location.hostname.endsWith(".github.io") ||
-      window.location.hostname.endsWith(".hf.space"))
+    window.location.hostname.endsWith(".github.io")
   ) {
     runtimeMode = "static_cloud";
     return runtimeMode;

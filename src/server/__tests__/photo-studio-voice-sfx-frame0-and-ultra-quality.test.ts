@@ -432,8 +432,8 @@ async function runTests() {
 
     const ultraVideo = await selectOptimalH264EncoderConfig(1080, 1920, 30, 28.5);
     assert.ok(ultraVideo);
-    assert.equal(ultraVideo.codec, "avc1.64002a", "Must select H.264 High Profile CABAC first");
-    assert.equal(ultraVideo.bitrate, 20_000_000, "Must encode <=40s Reels at 20.0 Mbps Ultra Cinema bitrate");
+    assert.equal(ultraVideo.codec, "avc1.42e032", "Must select 0-B-frame Constrained Baseline Level 5.0 first so iOS Safari never freezes on B-frame PTS disorder");
+    assert.equal(ultraVideo.bitrate, 16_000_000, "Must encode <=40s Reels at 16.0 Mbps Cinema bitrate");
     assert.equal(ultraVideo.latencyMode, "realtime");
 
     const ultraAudio = await selectOptimalAacEncoderConfig();
@@ -441,7 +441,7 @@ async function runTests() {
     assert.equal(ultraAudio.bitrate, 256_000, "Must select 256 kbps studio AAC bitrate first");
     assert.equal(ultraAudio.sampleRate, 48000);
     assert.equal(ultraAudio.numberOfChannels, 2);
-    console.log("   ✔ 20 Mbps H.264 High Profile + 256 kbps 48kHz Stereo AAC verified!");
+    console.log("   ✔ 16 Mbps 0-B-frame H.264 Level 5.0 + 256 kbps 48kHz Stereo AAC verified!");
   } finally {
     if (prevVE === undefined) delete (globalThis as any).VideoEncoder;
     else (globalThis as any).VideoEncoder = prevVE;

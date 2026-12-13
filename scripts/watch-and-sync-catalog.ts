@@ -1,11 +1,11 @@
 #!/usr/bin/env npx tsx
 /**
- * 24/7 Continuous Paginated "БЕЗ ШАТРА" Catalog Watcher & Native GitHub Pages (+ Cloud Mirror) Sync CLI.
+ * 24/7 Continuous Paginated "БЕЗ ШАТРА" Catalog Watcher & 100% Native GitHub Pages Sync CLI.
  *
  * Usage:
  *   npx tsx scripts/watch-and-sync-catalog.ts                                    # Incremental check across ALL pages for new & updated БЕЗ ШАТРА cars
  *   npx tsx scripts/watch-and-sync-catalog.ts --full                             # Full rescan across ALL pages (1..31+) for all БЕЗ ШАТРА cars
- *   npx tsx scripts/watch-and-sync-catalog.ts --hydrate-from-cloud --deploy-github --deploy
+ *   npx tsx scripts/watch-and-sync-catalog.ts --hydrate-from-cloud --deploy-github
  */
 import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
@@ -26,8 +26,6 @@ import {
 const execFileAsync = promisify(execFile);
 const DEFAULT_GITHUB_PAGES_BASE =
   process.env.GITHUB_PAGES_URL || "https://orhanislam.github.io/Video-generator-for-IS-AUTO";
-const DEFAULT_HF_STATIC_BASE =
-  process.env.HF_STATIC_SPACE_URL || "https://orhanislam-is-auto-varna-studio.static.hf.space";
 
 async function tryLoadJsonFromLocalOrUrls(
   localPath: string | null,
@@ -65,10 +63,7 @@ async function hydrateFromCloudIfMissing(seedDir: string | null): Promise<void> 
 
   const loaded = await tryLoadJsonFromLocalOrUrls(
     seedDir ? path.join(seedDir, "static-data", "bootstrap.json") : null,
-    [
-      `${DEFAULT_GITHUB_PAGES_BASE.replace(/\/+$/, "")}/static-data/bootstrap.json`,
-      `${DEFAULT_HF_STATIC_BASE.replace(/\/+$/, "")}/static-data/bootstrap.json`,
-    ],
+    [`${DEFAULT_GITHUB_PAGES_BASE.replace(/\/+$/, "")}/static-data/bootstrap.json`],
   );
   if (Array.isArray(loaded?.data?.inventory) && loaded.data.inventory.length > 0) {
     const cloudCars = loaded.data.inventory;
@@ -97,10 +92,7 @@ async function hydrateFromCloudIfMissing(seedDir: string | null): Promise<void> 
   const existingScreenedCount = Object.keys(watcher.screenedListings || {}).length;
   const loadedWs = await tryLoadJsonFromLocalOrUrls(
     seedDir ? path.join(seedDir, "static-data", "watcher-state.json") : null,
-    [
-      `${DEFAULT_GITHUB_PAGES_BASE.replace(/\/+$/, "")}/static-data/watcher-state.json`,
-      `${DEFAULT_HF_STATIC_BASE.replace(/\/+$/, "")}/static-data/watcher-state.json`,
-    ],
+    [`${DEFAULT_GITHUB_PAGES_BASE.replace(/\/+$/, "")}/static-data/watcher-state.json`],
   );
   if (loadedWs?.data && typeof loadedWs.data === "object" && loadedWs.data.screenedListings) {
     const cloudScreened = loadedWs.data.screenedListings || {};
@@ -125,13 +117,10 @@ async function main() {
   const isFull = process.argv.includes("--full");
   const isPricesOnly = process.argv.includes("--sync-prices-only");
   const resetUnverified = process.argv.includes("--reset-unverified-prices");
-  const shouldDeployHf = process.argv.includes("--deploy");
   const shouldDeployGithub =
-    process.argv.includes("--deploy-github") ||
-    (shouldDeployHf && process.env.GITHUB_ACTIONS === "true");
+    process.argv.includes("--deploy-github") || process.argv.includes("--deploy");
   const forceDeploy = process.argv.includes("--force-deploy");
-  const shouldHydrate =
-    process.argv.includes("--hydrate-from-cloud") || process.argv.includes("--hydrate-from-hf");
+  const shouldHydrate = process.argv.includes("--hydrate-from-cloud");
   const seedArg = process.argv.find((a) => a.startsWith("--seed-dir="));
   const seedDir = seedArg ? path.resolve(process.cwd(), seedArg.slice("--seed-dir=".length).trim()) : null;
 
@@ -159,14 +148,6 @@ async function main() {
       const ghArgs = ["scripts/deploy-github-pages.mjs", "--incremental", "--only-data", "--skip-tts"];
       if (seedDir) ghArgs.push(`--seed-dir=${seedDir}`);
       const { stdout, stderr } = await execFileAsync("node", ghArgs, {
-        maxBuffer: 25 * 1024 * 1024,
-      });
-      if (stdout) console.log(stdout);
-      if (stderr) console.error(stderr);
-    }
-    if (shouldDeployHf && (process.env.HF_TOKEN || "").trim()) {
-      const deployArgs = ["scripts/deploy-hf-space.mjs", "--incremental", "--only-data", "--skip-tts"];
-      const { stdout, stderr } = await execFileAsync("node", deployArgs, {
         maxBuffer: 25 * 1024 * 1024,
       });
       if (stdout) console.log(stdout);
@@ -228,7 +209,7 @@ async function main() {
     ]),
   );
 
-  // 1. Deploy directly to GitHub Pages (`gh-pages` branch -> https://orhanislam.github.io/Video-generator-for-IS-AUTO/)
+  // Deploy directly & exclusively to GitHub Pages (`gh-pages` branch -> https://orhanislam.github.io/Video-generator-for-IS-AUTO/)
   if (shouldDeployGithub) {
     const ghArgs = ["scripts/deploy-github-pages.mjs", "--incremental", "--only-data"];
     if (seedDir) ghArgs.push(`--seed-dir=${seedDir}`);
@@ -243,34 +224,6 @@ async function main() {
     });
     if (stdout) console.log(stdout);
     if (stderr) console.error(stderr);
-  }
-
-  // 2. Optionally also mirror to Hugging Face Static Space if HF_TOKEN is configured
-  if (shouldDeployHf) {
-    const token = (process.env.HF_TOKEN || "").trim();
-    if (!token) {
-      console.log("[watch-sync] HF_TOKEN not set; skipping optional Hugging Face mirror sync.");
-    } else if (changedCarIds.length === 0 && !forceDeploy && !isFull) {
-      console.log(
-        "[watch-sync] No newly imported cars or price changes; updating watcher & listing dates on HF mirror...",
-      );
-      await execFileAsync(
-        "node",
-        ["scripts/deploy-hf-space.mjs", "--incremental", "--only-data", "--skip-tts"],
-        { maxBuffer: 25 * 1024 * 1024 },
-      );
-    } else {
-      const deployArgs = ["scripts/deploy-hf-space.mjs", "--incremental", "--only-data"];
-      if (!isFull && changedCarIds.length > 0) {
-        deployArgs.push(`--changed-car-ids=${changedCarIds.join(",")}`);
-      }
-      console.log("[watch-sync] Syncing updated БЕЗ ШАТРА catalog & prices to HF mirror...");
-      const { stdout, stderr } = await execFileAsync("node", deployArgs, {
-        maxBuffer: 25 * 1024 * 1024,
-      });
-      if (stdout) console.log(stdout);
-      if (stderr) console.error(stderr);
-    }
   }
 
   await fs.mkdir(DATA_DIR, { recursive: true });

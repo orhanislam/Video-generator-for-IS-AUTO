@@ -18,8 +18,6 @@ const execFileAsync = promisify(execFile);
 
 const DEFAULT_GITHUB_PAGES_BASE =
   process.env.GITHUB_PAGES_URL || "https://orhanislam.github.io/Video-generator-for-IS-AUTO";
-const DEFAULT_HF_FALLBACK_BASE =
-  process.env.HF_STATIC_SPACE_URL || "https://orhanislam-is-auto-varna-studio.static.hf.space";
 
 async function pathExists(p) {
   try {
@@ -89,11 +87,11 @@ async function hydrateRemoteCarBundlesIfNeeded(activeCars, staticCarsDir, seedCa
   if (missingCars.length === 0) return;
 
   console.log(
-    `[gh-pages] Hydrating ${missingCars.length} pre-built car photo/TTS bundles from cloud cache...`,
+    `[gh-pages] Hydrating ${missingCars.length} pre-built car photo/TTS bundles from GitHub Pages cache...`,
   );
   let idx = 0;
   let hydratedCount = 0;
-  const bases = [DEFAULT_GITHUB_PAGES_BASE, DEFAULT_HF_FALLBACK_BASE];
+  const bases = [DEFAULT_GITHUB_PAGES_BASE];
 
   const workers = Array.from({ length: Math.min(12, missingCars.length) }, async () => {
     while (true) {

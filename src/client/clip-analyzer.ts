@@ -12,6 +12,7 @@
  */
 
 import {
+  classifyClipEngineAudioEvent,
   classifyVideoFrameOpticalInterior,
   computePerClipAutoMatch,
   detectSpeechIntervalsFromSamples,
@@ -112,17 +113,17 @@ export function ensureOffscreenVideoHost(): HTMLElement | null {
   if (typeof document === "undefined" || !document.body) return null;
   let host = document.getElementById("is-auto-video-decode-host");
   // CRITICAL FOR iOS SAFARI & LOW POWER MODE:
-  // Keep the 2x2px decode container INSIDE the viewport (left:0; bottom:0) rather than left:-9999px!
-  // WebKit's viewport intersection observer suspends hardware VideoToolbox CVPixelBuffer decoding
-  // and leaves programmatic `video.play()` promises pending forever on offscreen (-9999px) videos.
+  // Keep an 8x8px decode container INSIDE the viewport (left:0; bottom:0) rather than left:-9999px or <=2px!
+  // WebKit's viewport & tracking-pixel observer suspends hardware VideoToolbox CVPixelBuffer updates
+  // and throttles `requestVideoFrameCallback` on offscreen (-9999px) or tiny <=2px videos.
   const inViewportCss =
-    "position:fixed;left:0;bottom:0;width:2px;height:2px;opacity:0.01;pointer-events:none;overflow:hidden;z-index:0;";
+    "position:fixed;left:0;bottom:0;width:8px;height:8px;opacity:0.015;pointer-events:none;overflow:hidden;z-index:0;";
   if (!host) {
     host = document.createElement("div");
     host.id = "is-auto-video-decode-host";
     host.style.cssText = inViewportCss;
     document.body.appendChild(host);
-  } else if (host.style.left === "-9999px") {
+  } else if (host.style.left === "-9999px" || host.style.width === "2px") {
     host.style.cssText = inViewportCss;
   }
   return host;
@@ -789,8 +790,20 @@ export async function analyzeUploadedClip(
     ? detectSpeechIntervalsFromSamples(decodedAudio.monoSamples, decodedAudio.sampleRate)
     : { hasHumanSpeech: false, speechRatio: 0, peakAudioDb: -90, intervals: [] };
 
-  // Compute Pro-Editor optimal subwindow cut right on upload for non-speech B-roll clips!
   const cleanDur = Math.round(duration * 100) / 100;
+  const engineEvent =
+    decodedAudio && !vad.hasHumanSpeech
+      ? classifyClipEngineAudioEvent(decodedAudio.monoSamples, decodedAudio.sampleRate, file.name)
+      : {
+          engineEventRole: "none" as const,
+          startupSec: null,
+          revSec: null,
+          recommendedStartSec: 0,
+          recommendedEndSec: cleanDur,
+        };
+  const hasEngineEvent = engineEvent.engineEventRole !== "none";
+
+  // Compute Pro-Editor optimal subwindow cut right on upload for non-speech B-roll clips!
   const defaultPreviewSpan = Math.min(cleanDur, Math.max(2.1, Math.min(3.4, cleanDur * 0.56)));
   const bestSub = selectBestClipSubwindow(
     {
@@ -806,6 +819,8 @@ export async function analyzeUploadedClip(
     { ignoreAutoTrimBounds: true },
   );
   const applySmartAutoTrim = !vad.hasHumanSpeech && cleanDur >= 2.4;
+  const optStart = hasEngineEvent ? engineEvent.recommendedStartSec : bestSub.startSec;
+  const optEnd = hasEngineEvent ? engineEvent.recommendedEndSec : bestSub.endSec;
 
   const thumbCanvas = document.createElement("canvas");
   thumbCanvas.width = 240;
@@ -821,7 +836,9 @@ export async function analyzeUploadedClip(
   const detectedFeat =
     visionSummary.zone === "interior" ? mapInteriorTagToFeatureBg(visionSummary.shotTag) : null;
 
-  const retainPcmInIdleRam = !isMobile && file.size <= 12 * 1024 * 1024;
+  const retainPcmInIdleRam =
+    (!isMobile && file.size <= 12 * 1024 * 1024) ||
+    (hasEngineEvent && (decodedAudio?.durationSec ?? 0) <= 25);
 
   return {
     clipIndex,
@@ -856,13 +873,13 @@ export async function analyzeUploadedClip(
     speechRatio: vad.speechRatio,
     speechIntervals: vad.intervals,
     peakAudioDb: vad.peakAudioDb,
-    audioRole: vad.hasHumanSpeech ? "speech" : "broll",
+    audioRole: vad.hasHumanSpeech ? "speech" : hasEngineEvent ? "car_sound" : "broll",
     included: true,
-    trimStartSec: applySmartAutoTrim ? bestSub.startSec : 0,
-    trimEndSec: applySmartAutoTrim ? bestSub.endSec : cleanDur,
+    trimStartSec: applySmartAutoTrim ? optStart : 0,
+    trimEndSec: applySmartAutoTrim ? optEnd : cleanDur,
     qualityTimeline,
-    optimalStartSec: bestSub.startSec,
-    optimalEndSec: bestSub.endSec,
+    optimalStartSec: optStart,
+    optimalEndSec: optEnd,
     autoTrimApplied: applySmartAutoTrim,
     zone: visionSummary.zone,
     zoneConfidence: visionSummary.zoneConfidence,
@@ -875,6 +892,9 @@ export async function analyzeUploadedClip(
     keyframeVisions: heuristicKeyframes,
     detectedInteriorFeaturesBg: detectedFeat ? [detectedFeat] : [],
     manualZoneOverride: false,
+    engineEventRole: engineEvent.engineEventRole,
+    engineStartupSec: engineEvent.startupSec,
+    engineRevSec: engineEvent.revSec,
   };
 }
 

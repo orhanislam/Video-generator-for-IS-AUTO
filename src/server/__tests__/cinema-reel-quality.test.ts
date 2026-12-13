@@ -212,15 +212,15 @@ async function testNative4kOpticalCropAnd14MbpsEncoder(): Promise<void> {
   };
   const reelCfg = await selectOptimalH264EncoderConfig(1080, 1920, 30, 26.0);
   assert.ok(reelCfg);
-  assert.equal(reelCfg.bitrate, 20_000_000, "Standard 26s Reel must encode at ultra-crisp 20.0 Mbps");
+  assert.equal(reelCfg.bitrate, 16_000_000, "Standard 26s Reel must encode at crisp 16.0 Mbps");
   assert.equal(reelCfg.latencyMode, "realtime", "Must keep realtime latencyMode for iOS VideoToolbox stability");
-  assert.equal(reelCfg.codec, "avc1.64002a");
+  assert.equal(reelCfg.codec, "avc1.42e032");
 
   const marathonCfg = await selectOptimalH264EncoderConfig(1080, 1920, 30, 103.5);
   assert.ok(marathonCfg);
   assert.equal(marathonCfg.bitrate, 5_500_000, "103.5s 17-clip marathon must keep Jetsam-safe 5.5 Mbps");
 
-  console.log("   ✔ Native 1215x2160 4K optical crop & 20.0 Mbps High Profile H.264 encoder config verified!");
+  console.log("   ✔ Native 1215x2160 4K optical crop & 16.0 Mbps 0-B-frame Level 5.0 H.264 encoder config verified!");
 }
 
 function testAnalyticalSpeedRampsAndGimbalMotion(): void {

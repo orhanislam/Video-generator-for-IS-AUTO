@@ -49,10 +49,10 @@ async function testPortrait1080x1920IosH264Level50Selection() {
       chosen,
       "selectOptimalH264EncoderConfig must NOT return null on iOS portrait 1080x1920!",
     );
-    assert.equal(chosen.codec, "avc1.640032", "Must select High Profile Level 5.0 with realtime latencyMode");
+    assert.equal(chosen.codec, "avc1.42e032", "Must select 0-B-frame Constrained Baseline Level 5.0 with realtime latencyMode");
     assert.equal(chosen.latencyMode, "realtime", "Must keep latencyMode='realtime' on iOS");
-    assert.equal(chosen.bitrate, 15_000_000, "43.9s timeline must use 15.0 Mbps Ultra Cinema bitrate");
-    console.log("   ✔ Portrait 1080x1920 selected avc1.640032 (realtime, 15.0 Mbps) on iOS WebKit.");
+    assert.equal(chosen.bitrate, 12_500_000, "43.9s timeline must use 12.5 Mbps iOS-safe Cinema bitrate");
+    console.log("   ✔ Portrait 1080x1920 selected avc1.42e032 (realtime, 12.5 Mbps) on iOS WebKit.");
   } finally {
     if (prevVideoEncoder === undefined) delete (globalThis as any).VideoEncoder;
     else (globalThis as any).VideoEncoder = prevVideoEncoder;

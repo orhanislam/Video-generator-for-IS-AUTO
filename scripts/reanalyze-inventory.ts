@@ -15,7 +15,8 @@ import { categorizeExtras } from "../src/shared/script-sync.js";
 import { calculateCarLeasingQuote } from "../src/shared/leasing-calculator.js";
 import type { CarListing, ClassifiedPhoto } from "../src/shared/types.js";
 
-const HF_REPO = process.env.HF_SPACE_REPO || "OrhanIslam/is-auto-varna-studio";
+const DEFAULT_GITHUB_PAGES_BASE =
+  process.env.GITHUB_PAGES_URL || "https://orhanislam.github.io/Video-generator-for-IS-AUTO";
 
 function decodeDataUrlToBuffer(dataUrl?: string): Buffer | null {
   if (!dataUrl || !dataUrl.startsWith("data:")) return null;
@@ -28,15 +29,12 @@ function decodeDataUrlToBuffer(dataUrl?: string): Buffer | null {
   }
 }
 
-async function fetchHfCarBundle(
+async function fetchGitHubPagesCarBundle(
   carId: string,
-  hfToken: string,
 ): Promise<{ photos: Record<string, string>; tts: Record<string, any> } | null> {
-  const url = `https://huggingface.co/spaces/${HF_REPO}/resolve/main/static-data/cars/${encodeURIComponent(carId)}.json`;
-  const headers: Record<string, string> = {};
-  if (hfToken) headers.Authorization = `Bearer ${hfToken}`;
+  const url = `${DEFAULT_GITHUB_PAGES_BASE.replace(/\/+$/, "")}/static-data/cars/${encodeURIComponent(carId)}.json`;
   try {
-    const res = await fetch(url, { headers, signal: AbortSignal.timeout(20_000) });
+    const res = await fetch(url, { signal: AbortSignal.timeout(20_000) });
     if (!res.ok) return null;
     const raw = (await res.json()) as any;
     if (raw && typeof raw === "object" && ("photos" in raw || "tts" in raw)) {
@@ -69,7 +67,6 @@ function sortPhotosWalkaround(photos: ClassifiedPhoto[]): ClassifiedPhoto[] {
 async function runGeminiExactPass(inventory: CarListing[]): Promise<void> {
   await ensureDataDirs();
   const geminiKey = (process.env.GEMINI_API_KEY || "").trim();
-  const hfToken = (process.env.HF_TOKEN || "").trim();
   if (!geminiKey) {
     throw new Error("GEMINI_API_KEY is required for --gemini-exact mode.");
   }
@@ -90,7 +87,7 @@ async function runGeminiExactPass(inventory: CarListing[]): Promise<void> {
     `[reanalyze:gemini-exact] Processing ${targetIndices.length}/${inventory.length} cars (concurrency=${concurrency})...`,
   );
 
-  // Also cache downloaded TTS packs from HF so subsequent deploys keep them warm
+  // Also cache downloaded TTS packs from GitHub Pages so subsequent deploys keep them warm
   const ttsPacksFile = path.join(DATA_DIR, "cache", "car-tts-packs.json");
   let existingTtsPacks: Record<string, any> = {};
   try {
@@ -111,10 +108,10 @@ async function runGeminiExactPass(inventory: CarListing[]): Promise<void> {
       const entries: Array<{ id: string; buffer: Buffer }> = [];
       let bundle: { photos: Record<string, string>; tts: Record<string, any> } | null = null;
 
-      // Try local cache first; if missing, fetch the car's HF static bundle
+      // Try local cache first; if missing, fetch the car's GitHub Pages static bundle
       const needsBundle = car.photos.some((p) => !p.localCachePath);
       if (needsBundle) {
-        bundle = await fetchHfCarBundle(car.id, hfToken);
+        bundle = await fetchGitHubPagesCarBundle(car.id);
         if (bundle && Object.keys(bundle.tts || {}).length > 0 && !existingTtsPacks[car.id]) {
           existingTtsPacks[car.id] = bundle.tts;
         }

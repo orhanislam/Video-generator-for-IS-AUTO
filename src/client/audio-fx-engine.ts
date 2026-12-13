@@ -355,6 +355,7 @@ function applySmoothNoiseExpander(
   amount: number, // 0..1
   floorPercentile = 0.22,
   ratio = 2.8,
+  maxReductionDb = 14,
 ): void {
   if (amount <= 0.02 || buffer.length < 512) return;
   const sr = buffer.sampleRate;
@@ -378,7 +379,7 @@ function applySmoothNoiseExpander(
   const sorted = Array.from(rmsArr).sort((a, b) => a - b);
   const noiseEst = Math.max(0.0018, sorted[Math.floor(sorted.length * floorPercentile)] || 0.002);
   const threshold = noiseEst * (1.75 + amount * 0.9);
-  const maxAttenGain = Math.pow(10, (-14 * amount) / 20); // up to -14 dB reduction in silence
+  const maxAttenGain = Math.pow(10, (-maxReductionDb * amount) / 20);
 
   // Smooth per-frame gain envelope (fast 15ms attack, silky 140ms release)
   const attackCoeff = Math.exp(-0.025 / 0.015);
@@ -622,78 +623,94 @@ const CAR_SOUND_PRESET_TUNING: Record<
     compAttack: number;
   }
 > = {
+  iphone_16_pro_crystal: {
+    hpfHz: 32,
+    lpfHz: 19800,
+    bassFreq: 86,
+    bassGain: 1.8,
+    mudFreq: 295,
+    mudGain: -1.5,
+    barkFreq: 2550,
+    barkGain: 1.6,
+    crispFreq: 9600,
+    crispGain: 1.8,
+    satDrive: 0.0,
+    reverbWet: 0.0,
+    compRatio: 1.85,
+    compAttack: 0.022,
+  },
   clean_studio: {
-    hpfHz: 48,
-    lpfHz: 9600,
-    bassFreq: 92,
-    bassGain: 4.2,
-    mudFreq: 340,
-    mudGain: -3.2,
-    barkFreq: 2250,
-    barkGain: 3.4,
-    crispFreq: 5400,
-    crispGain: 2.0,
-    satDrive: 0.2,
-    reverbWet: 0.08,
-    compRatio: 4.5,
-    compAttack: 0.006,
-  },
-  amg_deep_bass: {
-    hpfHz: 42,
-    lpfHz: 8800,
-    bassFreq: 78,
-    bassGain: 6.2,
-    mudFreq: 380,
-    mudGain: -3.8,
-    barkFreq: 1950,
-    barkGain: 2.8,
-    crispFreq: 4800,
-    crispGain: 1.5,
-    satDrive: 0.3,
-    reverbWet: 0.12,
-    compRatio: 5.0,
-    compAttack: 0.008,
-  },
-  sport_crackle: {
-    hpfHz: 54,
-    lpfHz: 11200,
-    bassFreq: 105,
+    hpfHz: 38,
+    lpfHz: 18500,
+    bassFreq: 90,
     bassGain: 3.2,
     mudFreq: 320,
-    mudGain: -2.8,
-    barkFreq: 2750,
-    barkGain: 4.8,
-    crispFreq: 6200,
-    crispGain: 3.2,
-    satDrive: 0.24,
-    reverbWet: 0.09,
-    compRatio: 4.0,
-    compAttack: 0.004,
-  },
-  raw_denoised: {
-    hpfHz: 56,
-    lpfHz: 10500,
-    bassFreq: 95,
-    bassGain: 1.2,
-    mudFreq: 350,
-    mudGain: -1.4,
-    barkFreq: 2300,
-    barkGain: 1.0,
-    crispFreq: 5500,
-    crispGain: 0.6,
+    mudGain: -2.4,
+    barkFreq: 2350,
+    barkGain: 2.6,
+    crispFreq: 7800,
+    crispGain: 1.8,
     satDrive: 0.04,
     reverbWet: 0.0,
-    compRatio: 2.8,
+    compRatio: 2.4,
+    compAttack: 0.016,
+  },
+  amg_deep_bass: {
+    hpfHz: 38,
+    lpfHz: 16500,
+    bassFreq: 78,
+    bassGain: 5.4,
+    mudFreq: 360,
+    mudGain: -3.2,
+    barkFreq: 2050,
+    barkGain: 2.4,
+    crispFreq: 6800,
+    crispGain: 1.5,
+    satDrive: 0.16,
+    reverbWet: 0.04,
+    compRatio: 3.6,
+    compAttack: 0.012,
+  },
+  sport_crackle: {
+    hpfHz: 46,
+    lpfHz: 18800,
+    bassFreq: 102,
+    bassGain: 2.8,
+    mudFreq: 315,
+    mudGain: -2.2,
+    barkFreq: 2800,
+    barkGain: 3.8,
+    crispFreq: 8200,
+    crispGain: 2.8,
+    satDrive: 0.12,
+    reverbWet: 0.02,
+    compRatio: 3.0,
     compAttack: 0.01,
+  },
+  raw_denoised: {
+    hpfHz: 34,
+    lpfHz: 19500,
+    bassFreq: 92,
+    bassGain: 0.8,
+    mudFreq: 310,
+    mudGain: -1.0,
+    barkFreq: 2400,
+    barkGain: 0.8,
+    crispFreq: 9000,
+    crispGain: 0.8,
+    satDrive: 0.0,
+    reverbWet: 0.0,
+    compRatio: 1.8,
+    compAttack: 0.02,
   },
 };
 
 /**
  * Processes an uploaded or extracted car engine/exhaust sound through a studio automotive DSP chain:
- * - Kills phone wind clipping & street hiss
- * - Sculpts rich deep exhaust growl + clean crackle clarity
- * - Adds gentle analog harmonic weight + subtle studio depth
- * - Normalizes & limits cleanly for punchy playback on phones and social feeds
+ * - Preserves full 48kHz True Stereo iPhone 16 Pro Max 4-mic clarity (32 Hz – 19.8 kHz)
+ * - Gently removes sub-32Hz wind buffeting without dulling V8/V6 cylinder pressure or overrun crackles
+ * - Bypasses nonlinear distortion & artificial room reverb completely on crystal/clean presets
+ * - Normalizes & limits cleanly for punchy, transparent playback on iPhone speakers and social feeds
  */
 async function spliceTwoAudioSlicesCrossfade(
   rawBuffer: AudioBuffer,
@@ -702,7 +719,7 @@ async function spliceTwoAudioSlicesCrossfade(
   crossfadeSec = 0.13,
 ): Promise<AudioBuffer> {
   const [bufA, bufB] = await Promise.all([
-    sliceAudioBuffer(rawBuffer, winA.startSec, winA.endSec, MASTER_SAMPLE_RATE),
+    sliceAudioBuffer(rawBuffer, winA.startSec, winB.startSec !== winA.startSec ? winA.endSec : winA.endSec, MASTER_SAMPLE_RATE),
     sliceAudioBuffer(rawBuffer, winB.startSec, winB.endSec, MASTER_SAMPLE_RATE),
   ]);
   const chCount = Math.max(bufA.numberOfChannels, bufB.numberOfChannels, 1);
@@ -766,13 +783,22 @@ export async function processCarEngineSoundBuffer(
   config: CarSoundConfig,
 ): Promise<AudioBuffer> {
   const sliced = await extractRawSplicedCarSoundBuffer(rawBuffer, config);
+  const isCrystalPreset =
+    config.preset === "iphone_16_pro_crystal" || config.preset === "raw_denoised";
 
-  // Step 1: De-wind & broadband noise floor cleaner before compression/saturation
+  // Step 1: Ultra-gentle noise floor cleanup (capped at 4.5 dB on iPhone 16 Pro Crystal so V8 idle NEVER pumps!)
   if (config.noiseCleanup > 0.04) {
-    applySmoothNoiseExpander(sliced, config.noiseCleanup, 0.2, 3.1);
+    applySmoothNoiseExpander(
+      sliced,
+      config.noiseCleanup,
+      0.16,
+      isCrystalPreset ? 1.75 : 2.5,
+      isCrystalPreset ? 4.5 : 10,
+    );
   }
 
-  const tune = CAR_SOUND_PRESET_TUNING[config.preset] || CAR_SOUND_PRESET_TUNING.clean_studio;
+  const tune =
+    CAR_SOUND_PRESET_TUNING[config.preset] || CAR_SOUND_PRESET_TUNING.iphone_16_pro_crystal;
   const bassScale = 0.4 + config.bassGrowl * 1.1;
   const clarityScale = 0.4 + config.clarityBoost * 1.1;
 
@@ -780,38 +806,40 @@ export async function processCarEngineSoundBuffer(
   const src = off.createBufferSource();
   src.buffer = sliced;
 
-  // Cascaded 24dB/oct sub-rumble wind filter (removes mic wind overload without losing 60-95Hz exhaust growl)
+  // Sub-infrasonic DC/wind filter (single phase-clean 12dB/oct Butterworth on Crystal preset to preserve 45-95Hz V8 pulse!)
   const hpf1 = off.createBiquadFilter();
   hpf1.type = "highpass";
   hpf1.frequency.value = tune.hpfHz;
   hpf1.Q.value = 0.707;
 
-  const hpf2 = off.createBiquadFilter();
-  hpf2.type = "highpass";
-  hpf2.frequency.value = tune.hpfHz;
-  hpf2.Q.value = 0.707;
+  const hpf2 = isCrystalPreset ? null : off.createBiquadFilter();
+  if (hpf2) {
+    hpf2.type = "highpass";
+    hpf2.frequency.value = tune.hpfHz;
+    hpf2.Q.value = 0.707;
+  }
 
   const lpf = off.createBiquadFilter();
   lpf.type = "lowpass";
   lpf.frequency.value = tune.lpfHz;
-  lpf.Q.value = 0.72;
+  lpf.Q.value = 0.707;
 
   const bassEq = off.createBiquadFilter();
   bassEq.type = "peaking";
   bassEq.frequency.value = tune.bassFreq;
-  bassEq.Q.value = 1.05;
+  bassEq.Q.value = 0.95;
   bassEq.gain.value = tune.bassGain * bassScale;
 
   const mudEq = off.createBiquadFilter();
   mudEq.type = "peaking";
   mudEq.frequency.value = tune.mudFreq;
-  mudEq.Q.value = 1.3;
+  mudEq.Q.value = 1.25;
   mudEq.gain.value = tune.mudGain;
 
   const barkEq = off.createBiquadFilter();
   barkEq.type = "peaking";
   barkEq.frequency.value = tune.barkFreq;
-  barkEq.Q.value = 1.15;
+  barkEq.Q.value = 1.05;
   barkEq.gain.value = tune.barkGain * clarityScale;
 
   const crispEq = off.createBiquadFilter();
@@ -819,30 +847,38 @@ export async function processCarEngineSoundBuffer(
   crispEq.frequency.value = tune.crispFreq;
   crispEq.gain.value = tune.crispGain * clarityScale;
 
-  // Warm analog saturation shaper
-  const shaper = off.createWaveShaper();
-  shaper.curve = buildWarmSaturationCurve(tune.satDrive * (0.5 + config.bassGrowl * 0.7));
-  shaper.oversample = "2x";
-
-  // Tight punch compressor
+  // Transparent crest compressor (preserves crisp starter crank & exhaust crackle transients!)
   const comp = off.createDynamicsCompressor();
-  comp.threshold.value = -18;
-  comp.knee.value = 8;
+  comp.threshold.value = isCrystalPreset ? -14 : -17;
+  comp.knee.value = 10;
   comp.ratio.value = tune.compRatio;
   comp.attack.value = tune.compAttack;
-  comp.release.value = 0.11;
+  comp.release.value = 0.13;
 
   src.connect(hpf1);
-  hpf1.connect(hpf2);
-  hpf2.connect(lpf);
+  if (hpf2) {
+    hpf1.connect(hpf2);
+    hpf2.connect(lpf);
+  } else {
+    hpf1.connect(lpf);
+  }
   lpf.connect(bassEq);
   bassEq.connect(mudEq);
   mudEq.connect(barkEq);
   barkEq.connect(crispEq);
-  crispEq.connect(shaper);
-  shaper.connect(comp);
 
-  // Parallel dry + subtle studio room reverb (high-passed at 350Hz so low-end stays razor tight!)
+  // Completely bypass nonlinear WaveShaper distortion on crystal-clear presets (`satDrive <= 0.005`)!
+  if (tune.satDrive > 0.005) {
+    const shaper = off.createWaveShaper();
+    shaper.curve = buildWarmSaturationCurve(tune.satDrive * (0.5 + config.bassGrowl * 0.7));
+    shaper.oversample = "2x";
+    crispEq.connect(shaper);
+    shaper.connect(comp);
+  } else {
+    crispEq.connect(comp);
+  }
+
+  // Direct dry signal path (zero synthetic noise-convolver reverb unless explicitly chosen!)
   const dryGain = off.createGain();
   dryGain.gain.value = 1.0 - tune.reverbWet * 0.25;
   comp.connect(dryGain);
@@ -865,8 +901,8 @@ export async function processCarEngineSoundBuffer(
   src.start(0);
   const rendered = await off.startRendering();
 
-  // Final punch normalization + smooth 60ms fade-in & 180ms fade-out
-  normalizeAndDeclick(rendered, -12.5, 0.92, 0.06, 0.18);
+  // Final crystal-clear punch normalization (-11.8 dBFS RMS, 0.92 true peak) + smooth de-click ramps
+  normalizeAndDeclick(rendered, -11.8, 0.92, 0.045, 0.15);
   return rendered;
 }
 
@@ -923,9 +959,10 @@ export async function playAudioBufferAudition(
 /**
  * Mixes ALL audio tracks into a broadcast-mastered stereo 48kHz AudioBuffer for MP4 export:
  * 1. Cleaned original human voice from every speaking clip (at 100% clarity, never muted!)
- * 2. Subtle natural ambient audio from non-speech clips (smoothly ducked under narrator/engine)
- * 3. Studio-processed Car Engine/Exhaust Sound embedded at its scheduled timeline window
- * 4. Optional Bulgarian AI Narrator (Borislav/Kalina/Gemini) with automatic sidechain ducking
+ * 2. Crystal-clear 48kHz True Stereo Car Engine Startup & Gas Rev clips (`audioRole === "car_sound"` / `engineEventRole`)
+ * 3. Subtle natural ambient audio from non-speech B-roll clips (smoothly ducked under narrator/engine)
+ * 4. Studio-processed Car Engine/Exhaust Sound embedded at its scheduled timeline window
+ * 5. Optional Bulgarian AI Narrator (Borislav/Kalina/Gemini) with automatic sidechain ducking
  *    whenever the human speaker or car engine rev plays!
  */
 export async function mixMasterTimelineAudio(params: {
@@ -957,15 +994,27 @@ export async function mixMasterTimelineAudio(params: {
   };
 
   const expandedAudioShots = buildExpandedAudioShotsFromClipTimeline(timeline, params.clipsMeta);
-  const activeEngineWindow =
-    timeline.carSoundSchedule && carSoundRawBuffer && carSoundConfig.enabled
-      ? [
-          {
-            startSec: timeline.carSoundSchedule.outStart,
-            endSec: timeline.carSoundSchedule.outEnd,
-          },
-        ]
-      : [];
+  const activeEngineWindow: Array<{ startSec: number; endSec: number }> = [];
+  if (timeline.carSoundSchedule && carSoundRawBuffer && carSoundConfig.enabled) {
+    activeEngineWindow.push({
+      startSec: timeline.carSoundSchedule.outStart,
+      endSec: timeline.carSoundSchedule.outEnd,
+    });
+  }
+  for (const seg of timeline.segments) {
+    if (
+      timeline.carSoundSchedule &&
+      timeline.carSoundSchedule.replacesClipIndex === seg.clipIndex
+    ) {
+      continue;
+    }
+    if (
+      (seg.audioRole === "car_sound" || (seg.engineEventRole && seg.engineEventRole !== "none")) &&
+      clipAudioMap.has(seg.clipIndex)
+    ) {
+      activeEngineWindow.push({ startSec: seg.outStart, endSec: seg.outEnd });
+    }
+  }
 
   const atmosphere = analyzeVideoAtmosphereForAudio({
     requestedMode: bgCfg.ambienceMode,
@@ -976,7 +1025,7 @@ export async function mixMasterTimelineAudio(params: {
     temperatureOffset: params.colorGrade?.temperatureOffset,
     contextText: params.contextText,
     hasEngineIntro: Boolean(
-      activeEngineWindow.length > 0 && activeEngineWindow[0].startSec < 0.38,
+      activeEngineWindow.some((w) => w.startSec < 0.38),
     ),
     hasHumanSpeech: timeline.speechWindows.length > 0,
   });
@@ -992,7 +1041,7 @@ export async function mixMasterTimelineAudio(params: {
       voiceConfig.aiVoiceChoice !== "none",
   );
 
-  // 1. Place EVERY clip's audio (human voice cleaned at 100%, B-roll wind-filtered & coordinated with studio ambience)
+  // 1. Place EVERY clip's audio (human voice cleaned at 100%, engine startup/rev clips mastered at 48kHz crystal clarity, B-roll wind-filtered)
   for (const seg of timeline.segments) {
     // If processed car sound replaces this clip's raw noisy audio, skip the raw track here
     if (
@@ -1034,6 +1083,59 @@ export async function mixMasterTimelineAudio(params: {
       for (let i = 0; i < copyLen; i++) {
         voiceRefPcm[dst0 + i] += vData[i] * voiceGainVal;
       }
+      hasAnyAudio = true;
+    } else if (
+      seg.audioRole === "car_sound" ||
+      (seg.engineEventRole && seg.engineEventRole !== "none")
+    ) {
+      // Dedicated Engine Startup / Gas Rev video clip -> master at full 48kHz True Stereo iPhone 16 Pro Max clarity!
+      params.onProgress?.(
+        `Кристална 48kHz обработка на двигателя в Клип ${seg.clipIndex + 1}...`,
+      );
+      const cleanClipEngine = await processCarEngineSoundBuffer(rawClipBuf, {
+        ...carSoundConfig,
+        preset: carSoundConfig.preset || "iphone_16_pro_crystal",
+        trimStartSec: seg.startSec,
+        trimEndSec: seg.endSec,
+        spliceStartupWindow: null,
+        spliceRevWindow: null,
+      });
+      const engNode = master.createBufferSource();
+      engNode.buffer = cleanClipEngine;
+      const engGain = master.createGain();
+      const baseVol = Math.max(0.35, Math.min(1.4, carSoundConfig.volume || 1.0));
+      engGain.gain.setValueAtTime(baseVol, seg.outStart);
+
+      // Duck smoothly if an explicit carSoundSchedule overlaps or if human speech speaks over it
+      if (
+        timeline.carSoundSchedule &&
+        carSoundConfig.enabled &&
+        timeline.carSoundSchedule.outStart < seg.outEnd &&
+        timeline.carSoundSchedule.outEnd > seg.outStart
+      ) {
+        const dStart = Math.max(seg.outStart, timeline.carSoundSchedule.outStart);
+        const dEnd = Math.min(seg.outEnd, timeline.carSoundSchedule.outEnd);
+        engGain.gain.setTargetAtTime(0.02, dStart, 0.03);
+        if (dEnd < seg.outEnd - 0.05) {
+          engGain.gain.setTargetAtTime(baseVol, dEnd, 0.12);
+        }
+      }
+      for (const sw of timeline.speechWindows) {
+        if (sw.outStart < seg.outEnd && sw.outEnd > seg.outStart) {
+          const duckStart = Math.max(seg.outStart, sw.outStart - 0.1);
+          const duckEnd = Math.min(seg.outEnd, sw.outEnd + 0.1);
+          engGain.gain.setTargetAtTime(baseVol * 0.22, duckStart, 0.06);
+          engGain.gain.setTargetAtTime(baseVol, duckEnd, 0.12);
+        }
+      }
+
+      engNode.connect(engGain);
+      engGain.connect(master.destination);
+      engNode.start(
+        seg.outStart,
+        0,
+        Math.min(cleanClipEngine.duration, Math.max(0.1, seg.outEnd - seg.outStart)),
+      );
       hasAnyAudio = true;
     } else if (seg.audioRole === "broll") {
       // Strip low-frequency phone-mic wind buffeting & high tire hiss; when clean studio ambience bed is active,

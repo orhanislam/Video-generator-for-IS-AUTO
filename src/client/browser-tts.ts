@@ -279,124 +279,70 @@ async function getBulgarianPiperSession(): Promise<{ predict: (text: string) => 
 }
 
 /**
- * Live Dynamic Cloud BorislavNeural Synthesizer for Browser Static Mode (Zero API key!)
- * - Retries up to 3 attempts so transient Gradio hiccups never drop to offline Piper Dimitar
- * - Applies pure SM7B EQ (`skipCompressor: true`) matching prebundled `staticBundle.tts` 1:1
+ * Local Node Server BorislavNeural Synthesizer (100% GitHub-only architecture):
+ * - On GitHub Pages (`*.github.io`), returns `null` immediately in 0ms so pre-packaged GitHub Pages
+ *   `static-data/cars/<carId>.json` BorislavNeural packs (or direct Gemini/ElevenLabs/WASM Piper) run
+ *   without ever waiting on external third-party Gradio queues or expiring iOS Safari video gestures!
+ * - On local/self-hosted Node server (`./api/tts/preview`), synthesizes directly via local Edge-TTS.
  */
 async function callLiveCloudBorislavNeuralInBrowser(
   spokenText: string,
   femaleVoice = false,
 ): Promise<{ wavBuffer: ArrayBuffer; durationSec: number; label: string } | null> {
-  const voiceOption = femaleVoice
-    ? "bg-BG-KalinaNeural - bg-BG (Female)"
-    : "bg-BG-BorislavNeural - bg-BG (Male)";
+  if (
+    typeof window === "undefined" ||
+    window.location.hostname.endsWith(".github.io")
+  ) {
+    return null;
+  }
+
+  const voiceName = femaleVoice ? "bg-BG-KalinaNeural" : "bg-BG-BorislavNeural";
   const label = femaleVoice
     ? "Вграден БГ Глас — Калина Neural (Без ключ)"
     : "Вграден БГ Глас — Борислав Neural (Без ключ)";
-  const cacheKey = `borislav_live_sm7b_v2::${voiceOption}::${spokenText}`;
+  const cacheKey = `borislav_local_sm7b_v3::${voiceName}::${spokenText}`;
   const cached = memorySynthesisCache.get(cacheKey);
   if (cached) {
     return { wavBuffer: cached.arrayBuffer, durationSec: cached.durationSec, label: cached.label };
   }
 
-  const base = "https://innoai-edge-tts-text-to-speech.hf.space";
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 24_000);
-    try {
-      const postRes = await fetch(`${base}/gradio_api/call/tts_interface`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        signal: controller.signal,
-        body: JSON.stringify({
-          data: [spokenText, voiceOption, femaleVoice ? -2 : -5, femaleVoice ? 0 : -2],
-        }),
-      });
-      if (!postRes.ok) {
-        if (attempt < 2) {
-          await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
-          continue;
-        }
-        return null;
-      }
-      const { event_id } = await postRes.json();
-      if (!event_id) {
-        if (attempt < 2) {
-          await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
-          continue;
-        }
-        return null;
-      }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8_000);
+  try {
+    const res = await fetch("./api/tts/preview", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: controller.signal,
+      body: JSON.stringify({
+        text: spokenText,
+        engine: "google_free",
+        voiceName,
+      }),
+    });
+    if (!res.ok) return null;
+    const ct = res.headers.get("content-type") || "";
+    if (!ct.includes("application/json")) return null;
+    const data = await res.json();
+    if (!data?.ok || !data?.audioDataUrl) return null;
 
-      const sseRes = await fetch(`${base}/gradio_api/call/tts_interface/${event_id}`, {
-        signal: controller.signal,
-      });
-      if (!sseRes.ok) {
-        if (attempt < 2) {
-          await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
-          continue;
-        }
-        return null;
-      }
-      const sseTxt = await sseRes.text();
-      const dataLine = sseTxt.split("\n").find((l) => l.startsWith("data: "));
-      if (!dataLine) {
-        if (attempt < 2) {
-          await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
-          continue;
-        }
-        return null;
-      }
+    const mp3Buffer = dataUrlToArrayBuffer(String(data.audioDataUrl));
+    if (mp3Buffer.byteLength < 800) return null;
 
-      const arr = JSON.parse(dataLine.slice(6));
-      const audioUrl =
-        arr?.[0]?.url || (arr?.[0]?.path ? `${base}/gradio_api/file=${arr[0].path}` : null);
-      if (!audioUrl) {
-        if (attempt < 2) {
-          await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
-          continue;
-        }
-        return null;
-      }
-
-      const mp3Res = await fetch(audioUrl, { signal: controller.signal });
-      if (!mp3Res.ok) {
-        if (attempt < 2) {
-          await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
-          continue;
-        }
-        return null;
-      }
-      const mp3Buffer = await mp3Res.arrayBuffer();
-      if (mp3Buffer.byteLength < 800) {
-        if (attempt < 2) {
-          await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
-          continue;
-        }
-        return null;
-      }
-
-      const mastered = await masterAudioArrayBufferWithShureSm7b(mp3Buffer, {
-        skipCompressor: true,
-      });
-      memorySynthesisCache.set(cacheKey, {
-        arrayBuffer: mastered.wavBuffer,
-        mime: "audio/wav",
-        label,
-        durationSec: mastered.durationSec,
-      });
-      return { wavBuffer: mastered.wavBuffer, durationSec: mastered.durationSec, label };
-    } catch {
-      if (attempt < 2) {
-        await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
-        continue;
-      }
-      return null;
-    } finally {
-      clearTimeout(timer);
-    }
+    const mastered = await masterAudioArrayBufferWithShureSm7b(mp3Buffer, {
+      skipCompressor: true,
+    });
+    memorySynthesisCache.set(cacheKey, {
+      arrayBuffer: mastered.wavBuffer,
+      mime: "audio/wav",
+      label,
+      durationSec: mastered.durationSec,
+    });
+    return { wavBuffer: mastered.wavBuffer, durationSec: mastered.durationSec, label };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
   }
-  return null;
 }
 
 /**

@@ -14,8 +14,7 @@
     "watch:sync": "tsx scripts/watch-and-sync-catalog.ts",
     "watch:sync:github": "tsx scripts/watch-and-sync-catalog.ts --hydrate-from-cloud --deploy-github",
     "watch:full": "tsx scripts/watch-and-sync-catalog.ts --full",
-    "deploy:github": "node scripts/deploy-github-pages.mjs",
-    "deploy:hf": "node scripts/deploy-hf-space.mjs"
+    "deploy:github": "node scripts/deploy-github-pages.mjs"
   },
   "dependencies": {
     "@huggingface/transformers": "^4.3.2",

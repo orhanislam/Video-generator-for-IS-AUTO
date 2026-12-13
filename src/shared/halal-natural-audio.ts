@@ -1308,7 +1308,7 @@ export function synthesizeHalalStudioAtmosphereStereo(params: {
     totalSamples,
     sampleRate,
     params.engineWindows,
-    0.2,
+    0.0,
   );
 
   let hasOutput = false;

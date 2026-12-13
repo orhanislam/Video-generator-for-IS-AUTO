@@ -331,12 +331,17 @@ function splitAnnexBNalus(buf: Uint8Array): Uint8Array[] {
   return nalus;
 }
 
-function buildAvcDecoderConfigRecord(sps: Uint8Array, pps: Uint8Array): Uint8Array {
-  const out = new Uint8Array(11 + sps.byteLength + pps.byteLength);
+const HIGH_PROFILE_IDC_SET = new Set([100, 110, 122, 244, 44, 83, 86, 118, 128, 138]);
+
+export function buildAvcDecoderConfigRecord(sps: Uint8Array, pps: Uint8Array): Uint8Array {
+  const profileIdc = sps[1] ?? 66;
+  const needsHighProfileExt = HIGH_PROFILE_IDC_SET.has(profileIdc);
+  const extBytes = needsHighProfileExt ? 4 : 0;
+  const out = new Uint8Array(11 + sps.byteLength + pps.byteLength + extBytes);
   out[0] = 1; // configurationVersion
-  out[1] = sps[1]; // AVCProfileIndication
-  out[2] = sps[2]; // profile_compatibility
-  out[3] = sps[3]; // AVCLevelIndication
+  out[1] = profileIdc; // AVCProfileIndication
+  out[2] = sps[2] ?? 0; // profile_compatibility
+  out[3] = sps[3] ?? 0x2a; // AVCLevelIndication
   out[4] = 0xff; // lengthSizeMinusOne = 3 (4-byte lengths)
   out[5] = 0xe1; // numOfSequenceParameterSets = 1
   out[6] = (sps.byteLength >> 8) & 0xff;
@@ -347,6 +352,14 @@ function buildAvcDecoderConfigRecord(sps: Uint8Array, pps: Uint8Array): Uint8Arr
   out[ppsOff + 1] = (pps.byteLength >> 8) & 0xff;
   out[ppsOff + 2] = pps.byteLength & 0xff;
   out.set(pps, ppsOff + 3);
+  if (needsHighProfileExt) {
+    // ISO/IEC 14496-15 §5.2.4.1.1 mandatory High Profile extension (4:2:0 chroma, 8-bit luma/chroma, 0 SPS ext)
+    const extOff = ppsOff + 3 + pps.byteLength;
+    out[extOff] = 0xfd; // 111111 + chroma_format=1 (4:2:0)
+    out[extOff + 1] = 0xf8; // 11111 + bit_depth_luma_minus8=0
+    out[extOff + 2] = 0xf8; // 11111 + bit_depth_chroma_minus8=0
+    out[extOff + 3] = 0x00; // numOfSequenceParameterSetExt=0
+  }
   return out;
 }
 
@@ -379,8 +392,9 @@ export function areByteArraysEqual(
  * Normalizes WebCodecs VideoEncoder outputs against cross-platform hardware quirks:
  * - Non-zero / negative initial timestamps & nullable duration
  * - Annex-B H.264 start codes emitted by hardware drivers ignoring `avc: { format: "avc" }`
- * - Missing `avcC` description (synthesized automatically from Annex-B SPS + PPS NALUs)
+ * - Missing `avcC` description (synthesized automatically from Annex-B SPS + PPS NALUs, including High-Profile 4-byte ext)
  * - Invalid `rgb`/`gbr` or `null` canvas `colorSpace` fields (rewritten to `bt709` for `yuv420p`)
+ * - Strictly increasing PTS so `mp4-muxer` NEVER writes 0-duration `stts` entries that freeze iOS Safari `<video>`
  * - Seamless mid-timeline continuation from persisted per-clip H.264 segments (`resumeState`)
  */
 export function createVideoChunkSanitizer(opts: {
@@ -450,8 +464,9 @@ export function createVideoChunkSanitizer(opts: {
         timestampUs = nextFallbackPtsUs;
       }
 
-      if (lastEmittedPtsUs >= 0 && timestampUs < lastEmittedPtsUs) {
-        timestampUs = lastEmittedPtsUs;
+      if (lastEmittedPtsUs >= 0 && timestampUs <= lastEmittedPtsUs && chunkIndex > 0) {
+        // Guarantee strictly monotonic PTS (> lastEmittedPtsUs) so mp4-muxer never emits a 0-delta stts entry!
+        timestampUs = lastEmittedPtsUs + Math.max(1, Math.min(1000, Math.round(fallbackDurUs * 0.1)));
       }
 
       const chunkType: "key" | "delta" =

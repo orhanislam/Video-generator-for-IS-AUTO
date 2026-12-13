@@ -38,6 +38,7 @@ import {
   DEFAULT_CLIP_BACKGROUND_AUDIO_CONFIG,
   DEFAULT_COLOR_GRADE_CONFIG,
   DEFAULT_VOICE_MIX_CONFIG,
+  enforceStartupBeforeRevClipOrder,
   matchCarListingsFromHints,
   resolveEffectiveColorGrade,
   selectBestClipSubwindow,
@@ -161,6 +162,11 @@ const PRESET_ORDER: ColorGradePresetId[] = [
 ];
 
 const CAR_SOUND_PRESETS: Array<{ id: CarSoundPresetId; label: string; desc: string }> = [
+  {
+    id: "iphone_16_pro_crystal",
+    label: "iPhone 16 Pro Max • Кристален 48kHz",
+    desc: "100% реален True Stereo звук (32Hz–19.8kHz) без заглушаване и реверб",
+  },
   { id: "clean_studio", label: "Чист Студиен", desc: "Без вятър, плътен тон и кристален рев" },
   { id: "amg_deep_bass", label: "AMG / V8 Бас", desc: "Дълбок нисък гръм и топъл аналогов обем" },
   { id: "sport_crackle", label: "Спорт / Crackle", desc: "Остри пукоти, висока динамика и атака" },
@@ -1065,14 +1071,43 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     }
 
     if (newlyLoaded.length > 0) {
-      const merged = [...clips, ...newlyLoaded].map((c, idx) => ({ ...c, clipIndex: idx }));
+      const merged = enforceStartupBeforeRevClipOrder([...clips, ...newlyLoaded]).map((c, idx) => ({
+        ...c,
+        clipIndex: idx,
+      }));
       setClips(merged);
       if (clips.length === 0) {
         setPreviewClipIdx(0);
       }
 
-      // Refresh script to reflect recognized interior clips
-      const auto = buildListingAutoScript(selectedCar, customTitle, customPriceEur, merged);
+      // If a single uploaded clip contains BOTH gas rev AND startup in reversed raw order (gas recorded before ignition),
+      // auto-attach it through the Engine Startup -> Gas Rev splicer so ignition plays FIRST and throttle rev SECOND!
+      if (!carSoundConfig.enabled && !carSoundRawBuffer) {
+        const reversedCombinedClip = merged.find(
+          (c) =>
+            c.engineEventRole === "startup_and_rev" &&
+            c.audioBuffer &&
+            c.engineStartupSec != null &&
+            c.engineRevSec != null &&
+            c.engineRevSec < c.engineStartupSec,
+        );
+        if (reversedCombinedClip) {
+          handleUseClipAsCarSound(reversedCombinedClip);
+        }
+      }
+
+      // Refresh script to reflect recognized interior clips while preserving 100% GitHub Pages prebundled TTS parity!
+      const staticBundle = selectedCar
+        ? await loadStaticCarBundle(selectedCar.id).catch(() => null)
+        : null;
+      const prebundledKeys = staticBundle?.tts ? Object.keys(staticBundle.tts) : undefined;
+      const auto = buildListingAutoScript(
+        selectedCar,
+        customTitle,
+        customPriceEur,
+        merged,
+        prebundledKeys,
+      );
       setVoiceoverText(auto.voiceoverText);
       setSocialCaption(auto.socialCaptionBg);
       setHashtags(auto.hashtags);
@@ -1115,10 +1150,12 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
 
       let updatedClips = clips;
       if (Object.keys(res.clipVisionPatches).length > 0) {
-        updatedClips = clips.map((c) => {
-          const patch = res.clipVisionPatches[c.clipIndex];
-          return patch && !c.manualZoneOverride ? { ...c, ...patch } : c;
-        });
+        updatedClips = enforceStartupBeforeRevClipOrder(
+          clips.map((c) => {
+            const patch = res.clipVisionPatches[c.clipIndex];
+            return patch && !c.manualZoneOverride ? { ...c, ...patch } : c;
+          }),
+        ).map((c, idx) => ({ ...c, clipIndex: idx }));
         setClips(updatedClips);
       }
 
@@ -1131,7 +1168,17 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         }
       }
 
-      const auto = buildListingAutoScript(matchedCar, customTitle, customPriceEur, updatedClips);
+      const staticBundle = matchedCar
+        ? await loadStaticCarBundle(matchedCar.id).catch(() => null)
+        : null;
+      const prebundledKeys = staticBundle?.tts ? Object.keys(staticBundle.tts) : undefined;
+      const auto = buildListingAutoScript(
+        matchedCar,
+        customTitle,
+        customPriceEur,
+        updatedClips,
+        prebundledKeys,
+      );
       setVoiceoverText(auto.voiceoverText);
       setSocialCaption(auto.socialCaptionBg);
       setHashtags(auto.hashtags);
@@ -2426,6 +2473,18 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                                   <Mic size={11} /> Говор (
                                   {clip.speechIntervals[0]?.startSec.toFixed(1)}s–
                                   {clip.speechIntervals[clip.speechIntervals.length - 1]?.endSec.toFixed(1)}s)
+                                </span>
+                              ) : clip.engineEventRole === "startup" ? (
+                                <span className="clip-speech-pill" title="Открито запалване на двигателя (автоматично се поставя преди подаване на газ)">
+                                  🔑 Запалване (48kHz)
+                                </span>
+                              ) : clip.engineEventRole === "rev" ? (
+                                <span className="clip-speech-pill" title="Открито подаване на газ (автоматично се поставя след запалване)">
+                                  🔥 Подаване на газ (48kHz)
+                                </span>
+                              ) : clip.engineEventRole === "startup_and_rev" ? (
+                                <span className="clip-speech-pill" title="Открити запалване и подаване на газ (подредени: 1. Запалване → 2. Газ)">
+                                  🔑+🔥 Запалване → Газ (48kHz)
                                 </span>
                               ) : clip.hasAudioTrack ? (
                                 <span className="clip-audio-pill">🔊 Аудио</span>
@@ -3932,17 +3991,17 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                   </div>
 
                   <video
+                    key={renderResult.url}
                     src={renderResult.url}
                     controls
                     playsInline
                     preload="auto"
                     poster={renderResult.coverUrl || activePreviewClip?.thumbDataUrl}
-                    onLoadedData={(e) => {
-                      try {
-                        if (e.currentTarget.currentTime === 0) {
-                          e.currentTarget.currentTime = 0.04;
-                        }
-                      } catch {}
+                    onLoadedMetadata={(e) => {
+                      e.currentTarget.muted = false;
+                      if (e.currentTarget.volume === 0) {
+                        e.currentTarget.volume = 1;
+                      }
                     }}
                     className="rendered-vertical-player"
                   />

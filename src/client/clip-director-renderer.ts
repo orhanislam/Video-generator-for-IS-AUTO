@@ -31,6 +31,7 @@ import {
   extractRawAacFramesFromMp4Buffer,
   type ExtractedRawAacTrack,
 } from "../shared/mp4-aac-extractor";
+import { WebCodecsSegmentVideoReader } from "../shared/mp4-video-demuxer";
 import { calculateCarLeasingQuote } from "../shared/leasing-calculator";
 import type { PhotoZone, ScriptSegment, TtsEngineType, WordTiming } from "../shared/types";
 import {
@@ -1011,9 +1012,27 @@ export function probeSourceHasVisiblePixels(
   }
 }
 
+const gestureBlessedVideoShells: HTMLVideoElement[] = [];
+
+function takeBlessedOrCleanDecoderVideoElement(): HTMLVideoElement {
+  while (gestureBlessedVideoShells.length > 0) {
+    const shell = gestureBlessedVideoShells.shift()!;
+    if (!shell.error && !shell.src) {
+      const host = ensureOffscreenVideoHost();
+      if (host && shell.parentElement !== host) {
+        host.appendChild(shell);
+      }
+      return shell;
+    }
+  }
+  return createCleanDecoderVideoElement();
+}
+
 /**
- * Synchronously mounts & gesture-blesses Clip 1's `<video>` hardware decoder inside the user's tap gesture
- * BEFORE async TTS network synthesis runs, so iOS Safari VideoToolbox already has Frame 0 decoded and ready!
+ * Synchronously mounts & gesture-blesses Clip 1's `<video>` hardware decoder AND pre-blesses
+ * lightweight empty `<video muted playsInline>` shells for Clips 2..N inside the user's tap gesture
+ * BEFORE async TTS synthesis runs (0 bytes of 4K RAM for Clips 2..N, while unlocking iOS WebKit
+ * per-element user-gesture play permissions across the entire multi-clip timeline!).
  */
 export function primeFirstClipVideoDecoderForRender(
   clips: LoadedDirectorClip[],
@@ -1056,7 +1075,7 @@ export function primeFirstClipVideoDecoderForRender(
     } else {
       v.addEventListener("loadedmetadata", onLoadedMeta, { once: true });
     }
-    // Bless the <video> element with user-gesture activation immediately (non-blocking bounded micro-play)
+    // Bless Clip 1's <video> element with user-gesture activation immediately (non-blocking bounded micro-play)
     void playVideoWithTimeout(v, 220).then((played) => {
       if (played) {
         try {
@@ -1064,29 +1083,85 @@ export function primeFirstClipVideoDecoderForRender(
         } catch {}
       }
     });
+
+    // Pre-bless empty <video> shells for Clips 2..N inside the same synchronous user tap (zero video src loaded = zero RAM!)
+    const extraCount = Math.min(
+      16,
+      Math.max(0, clips.filter((c) => c.included).length - 1),
+    );
+    while (gestureBlessedVideoShells.length < extraCount) {
+      const shell = createCleanDecoderVideoElement();
+      try {
+        const p = shell.play();
+        if (p && typeof p.then === "function") {
+          p.then(
+            () => {
+              try {
+                shell.pause();
+              } catch {}
+            },
+            () => {},
+          );
+        }
+      } catch {}
+      gestureBlessedVideoShells.push(shell);
+    }
   } catch {
     // Non-fatal pre-prime optimization
   }
 }
 
+function waitForInFlightSeekToSettle(
+  video: HTMLVideoElement,
+  abortSignal?: AbortSignal,
+  maxWaitMs = 650,
+): Promise<void> {
+  if (!video.seeking || abortSignal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      globalThis.clearTimeout(tid);
+      video.removeEventListener("seeked", done);
+      video.removeEventListener("error", done);
+      abortSignal?.removeEventListener("abort", done);
+      resolve();
+    };
+    const tid = globalThis.setTimeout(done, maxWaitMs);
+    video.addEventListener("seeked", done, { once: true });
+    video.addEventListener("error", done, { once: true });
+    abortSignal?.addEventListener("abort", done, { once: true });
+  });
+}
+
 /**
- * Deadlock-proof frame seek for iOS Safari / Low Power Mode / Chrome WebCodecs rendering.
+ * Deadlock-proof, NON-CANCELING frame seek for iOS Safari / Low Power Mode / Chrome WebCodecs rendering.
  * Returns `true` when `seeked` completed cleanly with readyState >= 2, or `false` if bounded timeout fired.
  *
  * Key iOS WebKit fixes:
- * 1. Assigning `video.currentTime = X` when `video.currentTime === X` (whether `0` or a pre-nudged `startSec`)
- *    is a silent NO-OP in WebKit (`seeking` stays false and `seeked` never fires). On cut boundaries, always
- *    apply a 2ms micro-delta when `|currentTime - clamped| < 1.5ms` so AVFoundation decodes a fresh CVPixelBuffer!
- * 2. Honors `abortSignal` immediately and caps intra-clip sequential step timeouts (`280ms` default,
- *    or `95ms` circuit-breaker on stubborn GOPs) so a single slow clip can NEVER stall a multi-clip render.
+ * 1. NEVER assigns a new `video.currentTime` on top of an already in-flight `video.seeking === true` GOP decode!
+ *    Previously, dropping timeout to 95ms on 4K60 HEVC clips aborted every in-flight AVPlayer GOP decode before
+ *    even 1 frame finished, freezing the entire clip on Frame 0 / `heroCanvas`. Waiting for an in-flight seek to
+ *    land first guarantees AVFoundation always materializes real moving frames!
+ * 2. Assigning `video.currentTime = X` when `video.currentTime === X` is a silent NO-OP in WebKit. On cut boundaries,
+ *    always apply a 2ms micro-delta when `|currentTime - clamped| < 1.5ms` so AVFoundation decodes a fresh CVPixelBuffer.
  */
-export function seekFastForRender(
+export async function seekFastForRender(
   video: HTMLVideoElement,
   t: number,
   isCutBoundary = false,
   abortSignal?: AbortSignal,
   maxWaitMs?: number,
 ): Promise<boolean> {
+  if (abortSignal?.aborted) return false;
+
+  // CRITICAL: If a previous 4K60 HEVC GOP seek is still finishing in iOS GPU Process, let it finish instead of aborting it!
+  if (video.seeking && !isCutBoundary) {
+    await waitForInFlightSeekToSettle(video, abortSignal, 650);
+    if (abortSignal?.aborted) return false;
+  }
+
   return new Promise((resolve) => {
     if (abortSignal?.aborted) {
       resolve(false);
@@ -1163,11 +1238,11 @@ export function seekFastForRender(
       } else {
         video.addEventListener("loadeddata", onDataReady, { once: true });
         video.addEventListener("canplay", onDataReady, { once: true });
-        dataTid = globalThis.setTimeout(() => finalize(video.readyState >= 2), 180);
+        dataTid = globalThis.setTimeout(() => finalize(video.readyState >= 2), 220);
       }
     };
 
-    const timeoutMs = maxWaitMs ?? (isCutBoundary ? 1100 : 280);
+    const timeoutMs = maxWaitMs ?? (isCutBoundary ? 1200 : 850);
     const tid = globalThis.setTimeout(() => finalize(false), timeoutMs);
     video.addEventListener("seeked", onSeeked, { once: true });
     video.addEventListener("error", onErrorOrAbort, { once: true });
@@ -1185,15 +1260,84 @@ export function seekFastForRender(
 }
 
 /**
+ * Advances an HTMLVideoElement forward to `targetSec` via continuous hardware playback (`video.play()`)
+ * when random-access `currentTime` seeking stalls on a 4K60 10-bit Dolby Vision / HEVC GOP!
+ * Hardware VideoToolbox streams sequential forward playback at 60+ fps without rewinding to the IDR keyframe.
+ */
+async function advanceVideoForwardViaPlay(
+  video: HTMLVideoElement,
+  targetSec: number,
+  abortSignal?: AbortSignal,
+): Promise<boolean> {
+  if (abortSignal?.aborted) return false;
+  const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 1;
+  const clampedTarget = Math.max(0, Math.min(targetSec, Math.max(0, dur - 0.03)));
+  const delta = clampedTarget - video.currentTime;
+  if (delta <= 0.006) return true;
+  if (delta > 1.4) {
+    return seekFastForRender(video, clampedTarget, false, abortSignal, 900);
+  }
+
+  try {
+    video.playbackRate = delta > 0.14 ? 2.0 : 1.15;
+  } catch {}
+
+  const played = await playVideoWithTimeout(video, 240);
+  if (!played) {
+    try {
+      video.playbackRate = 1.0;
+    } catch {}
+    return false;
+  }
+
+  const maxWaitMs = Math.min(520, Math.max(55, Math.ceil((delta / Math.max(1, video.playbackRate || 1)) * 1000) + 95));
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      globalThis.clearTimeout(tid);
+      globalThis.clearInterval(pollId);
+      abortSignal?.removeEventListener("abort", finish);
+      resolve();
+    };
+    const tid = globalThis.setTimeout(finish, maxWaitMs);
+    const pollId = globalThis.setInterval(() => {
+      if (video.currentTime >= clampedTarget - 0.012 || video.ended) {
+        finish();
+      }
+    }, 8);
+    abortSignal?.addEventListener("abort", finish, { once: true });
+
+    const anyV = video as HTMLVideoElement & {
+      requestVideoFrameCallback?: (cb: () => void) => number;
+    };
+    if (
+      typeof document !== "undefined" &&
+      document.visibilityState === "visible" &&
+      typeof anyV.requestVideoFrameCallback === "function"
+    ) {
+      const stepRvfc = () => {
+        if (settled) return;
+        if (video.currentTime >= clampedTarget - 0.012 || video.ended) {
+          finish();
+        } else {
+          anyV.requestVideoFrameCallback!(stepRvfc);
+        }
+      };
+      anyV.requestVideoFrameCallback(stepRvfc);
+    }
+  });
+
+  try {
+    video.pause();
+    video.playbackRate = 1.0;
+  } catch {}
+  return video.readyState >= 2;
+}
+
+/**
  * Wakes a single clip's `<video>` hardware VideoToolbox decoder on-demand (1 active 4K decoder at a time).
- *
- * Deadlock-proof guarantees on iOS Safari (including Low Power Mode at <=20% battery):
- * 1. Allocates a fresh `<video>` element inside the in-viewport 2x2px host whenever waking a released clip
- *    so WebKit never wedges a previously-emptied `MediaPlayerPrivateAVFoundationObjC` instance.
- * 2. Nudges `currentTime` to `0.001s` (distinct from mid-clip `targetStartSec`) on `loadedmetadata` (`readyState === 1`)
- *    so iOS Low Power Mode decodes IDR frame 0 immediately AND the subsequent seek to `targetStartSec` is always a real delta seek.
- * 3. Verifies visible car pixels directly on `<video>` and performs bounded micro-play + progressive GOP micro-step seek
- *    so opening frames (`f = 0`) never paint blank `#07090e`.
  */
 export async function wakeSingleVideoDecoderOnIos(
   clip: LoadedDirectorClip,
@@ -1206,7 +1350,7 @@ export async function wakeSingleVideoDecoderOnIos(
   const needsFreshVideo = !v || Boolean(v.error) || !v.src || v.readyState === 0;
   if (needsFreshVideo) {
     releaseVideoElementDecoder(v, clip.objectUrl);
-    v = createCleanDecoderVideoElement();
+    v = takeBlessedOrCleanDecoderVideoElement();
     clip.videoEl = v;
     const freshUrl = URL.createObjectURL(clip.file);
     clip.objectUrl = freshUrl;
@@ -1439,7 +1583,41 @@ interface ClipFrameSafetyState {
   lastGoodCanvasByClip: Map<number, HTMLCanvasElement>;
   reprimeCountByClip: Map<number, number>;
   consecutiveSlowSeeksByClip: Map<number, number>;
+  lastLumaSigByClip: Map<number, { srcT: number; sig: Float32Array; stagnantCount: number }>;
   gpuBlackoutDetected: boolean;
+}
+
+function measureTinyVideoLumaSignature(source: CanvasImageSource): Float32Array | null {
+  try {
+    const curDoc = typeof document !== "undefined" ? document : null;
+    if (!sharedProbeCanvas || !sharedProbeCtx || sharedProbeDoc !== curDoc) {
+      if (!curDoc) return null;
+      sharedProbeCanvas = curDoc.createElement("canvas");
+      sharedProbeCanvas.width = 16;
+      sharedProbeCanvas.height = 16;
+      sharedProbeCtx = sharedProbeCanvas.getContext("2d", { willReadFrequently: true });
+      sharedProbeDoc = curDoc;
+    }
+    if (!sharedProbeCtx) return null;
+    sharedProbeCtx.clearRect(0, 0, 8, 8);
+    sharedProbeCtx.drawImage(source, 0, 0, 8, 8);
+    const data = sharedProbeCtx.getImageData(0, 0, 8, 8).data;
+    const out = new Float32Array(64);
+    for (let i = 0, p = 0; i < data.length && p < 64; i += 4, p++) {
+      out[p] = 0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2];
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+function computeLumaSigMeanDelta(a: Float32Array, b: Float32Array): number {
+  const n = Math.min(a.length, b.length);
+  if (n === 0) return 0;
+  let sum = 0;
+  for (let i = 0; i < n; i++) sum += Math.abs(a[i] - b[i]);
+  return sum / n;
 }
 
 function createClipFrameSafetyState(clips: LoadedDirectorClip[]): ClipFrameSafetyState {
@@ -1493,6 +1671,7 @@ function createClipFrameSafetyState(clips: LoadedDirectorClip[]): ClipFrameSafet
     lastGoodCanvasByClip,
     reprimeCountByClip: new Map(),
     consecutiveSlowSeeksByClip: new Map(),
+    lastLumaSigByClip: new Map(),
     gpuBlackoutDetected: false,
   };
 }
@@ -1612,6 +1791,7 @@ async function captureAndDrawGradedVideoFrame(params: {
   stageCtx: CanvasRenderingContext2D;
   safetyState: ClipFrameSafetyState;
   verifyGpuOutput: boolean;
+  decodedFrameCanvas?: HTMLCanvasElement | null;
   isNewSegmentBoundary?: boolean;
   alreadyWokenThisFrame?: boolean;
   abortSignal?: AbortSignal;
@@ -1629,6 +1809,7 @@ async function captureAndDrawGradedVideoFrame(params: {
     stageCanvas,
     safetyState,
     verifyGpuOutput,
+    decodedFrameCanvas = null,
     isNewSegmentBoundary = false,
     abortSignal,
   } = params;
@@ -1646,30 +1827,79 @@ async function captureAndDrawGradedVideoFrame(params: {
     rawClipCanvas.height = H;
   }
 
-  // Step 1: Probe `<video>` DIRECTLY on a transparent canvas BEFORE painting onto `#07090e` stage!
-  // Previously probing `rawClipCanvas` after `fillStyle = "#07090e"` saw B=14 >= 4 and falsely returned `true`
-  // even when `<video>` had painted zero pixels, overwriting `lastGoodCanvasByClip` with `#07090e` black!
-  let videoHasPixels = probeSourceHasVisiblePixels(clip.videoEl, clip.meanLuma);
-  if (!videoHasPixels && !abortSignal?.aborted) {
-    const attempts = safetyState.reprimeCountByClip.get(clip.clipIndex) || 0;
-    if (attempts < 2) {
-      safetyState.reprimeCountByClip.set(clip.clipIndex, attempts + 1);
-      await wakeSingleVideoDecoderOnIos(clip, srcT, abortSignal);
-      videoHasPixels = probeSourceHasVisiblePixels(clip.videoEl, clip.meanLuma);
+  let activeSource: CanvasImageSource = clip.videoEl;
+  let sourceVw = clip.videoEl.videoWidth || clip.width || W;
+  let sourceVh = clip.videoEl.videoHeight || clip.height || H;
+  let videoHasPixels = false;
+
+  // Tier 1: Direct WebCodecs VideoDecoder upright canvas (100% deterministic forward GOP frames!)
+  if (
+    decodedFrameCanvas &&
+    decodedFrameCanvas.width > 8 &&
+    decodedFrameCanvas.height > 8 &&
+    probeSourceHasVisiblePixels(decodedFrameCanvas, clip.meanLuma)
+  ) {
+    activeSource = decodedFrameCanvas;
+    sourceVw = decodedFrameCanvas.width;
+    sourceVh = decodedFrameCanvas.height;
+    videoHasPixels = true;
+  } else {
+    // Tier 2: Probe `<video>` DIRECTLY on a transparent canvas BEFORE painting onto `#07090e` stage!
+    videoHasPixels = probeSourceHasVisiblePixels(clip.videoEl, clip.meanLuma);
+    if (!videoHasPixels && !abortSignal?.aborted) {
+      const attempts = safetyState.reprimeCountByClip.get(clip.clipIndex) || 0;
+      if (attempts < 3) {
+        safetyState.reprimeCountByClip.set(clip.clipIndex, attempts + 1);
+        await wakeSingleVideoDecoderOnIos(clip, srcT, abortSignal);
+        videoHasPixels = probeSourceHasVisiblePixels(clip.videoEl, clip.meanLuma);
+      }
+    }
+
+    // Stagnant CVPixelBuffer motion check on HTMLVideoElement: if srcT advanced >= 0.16s while pixels stayed 100% identical,
+    // kick forward hardware playback (`advanceVideoForwardViaPlay`) so 4K60 Dolby Vision GOPs never freeze on 1 frame!
+    if (videoHasPixels && !abortSignal?.aborted) {
+      const sig = measureTinyVideoLumaSignature(clip.videoEl);
+      if (sig) {
+        const prevSig = safetyState.lastLumaSigByClip.get(clip.clipIndex);
+        if (!prevSig || srcT < prevSig.srcT) {
+          safetyState.lastLumaSigByClip.set(clip.clipIndex, {
+            srcT,
+            sig,
+            stagnantCount: 0,
+          });
+        } else if (srcT - prevSig.srcT >= 0.15) {
+          const lumaDelta = computeLumaSigMeanDelta(sig, prevSig.sig);
+          if (lumaDelta < 0.35 && prevSig.stagnantCount < 3) {
+            await advanceVideoForwardViaPlay(clip.videoEl, srcT, abortSignal);
+            const postSig = measureTinyVideoLumaSignature(clip.videoEl) || sig;
+            safetyState.lastLumaSigByClip.set(clip.clipIndex, {
+              srcT,
+              sig: postSig,
+              stagnantCount: prevSig.stagnantCount + 1,
+            });
+          } else {
+            safetyState.lastLumaSigByClip.set(clip.clipIndex, {
+              srcT,
+              sig,
+              stagnantCount: 0,
+            });
+          }
+        }
+      }
+      sourceVw = clip.videoEl.videoWidth || clip.width || W;
+      sourceVh = clip.videoEl.videoHeight || clip.height || H;
     }
   }
 
   let hasPixels = false;
   rawClipCtx.clearRect(0, 0, W, H);
   if (videoHasPixels) {
-    const vw = clip.videoEl.videoWidth || clip.width || W;
-    const vh = clip.videoEl.videoHeight || clip.height || H;
     try {
       drawSourceInto1080x1920Stage(
         rawClipCtx,
-        clip.videoEl,
-        vw,
-        vh,
+        activeSource,
+        sourceVw,
+        sourceVh,
         framing,
         cropX,
         cropY,
@@ -1883,13 +2113,12 @@ function canvasToBlobWithTimeout(
 }
 
 /**
- * Selects an iOS VideoToolbox & desktop Chrome/Edge Ultra-Quality Cinema H.264 `VideoEncoderConfig`.
- * - Prioritizes H.264 **High Profile** (`avc1.6400xx` — CABAC + 8x8 DCT spatial transforms for razor-sharp
- *   automotive paint, grille mesh & leather texture) -> Main Profile -> Constrained Baseline, ALWAYS paired with
- *   `latencyMode: "realtime"` FIRST so Apple `VTCompressionSession` disables B-frame lookahead reordering
- *   (`AllowFrameReordering = false`), keeping 100% deadlock-free iOS stability with maximum visual fidelity!
- * - Includes H.264 Level 5.0 (`0x32`) & Level 5.1 (`0x33`) alongside Level 4.2/4.1/4.0 so iOS Safari WebKit
- *   validators that enforce `height <= 1088` on Level 4.x accept vertical `1080×1920` (`height = 1920`) cleanly!
+ * Selects an iOS VideoToolbox & desktop Chrome/Edge 100% B-Frame-Free Cinema H.264 `VideoEncoderConfig`.
+ * - Prioritizes **Constrained Baseline Level 5.0 / 4.2** (`avc1.42e032`, `avc1.42e02a`) paired with
+ *   `latencyMode: "realtime"` FIRST! Constrained Baseline hardware-guarantees **0 B-frames**
+ *   (`AllowFrameReordering = false`, strictly monotonic `PTS === DTS`), preventing the iOS Safari `<video>`
+ *   player freeze where High Profile B-frame PTS reordering halts `VTDecompressionSession` while audio keeps playing!
+ * - High-definition 16.0 Mbps bitrate (0.257 bpp at 1080x1920 30fps) preserves razor-sharp 4K supersampled detail.
  */
 export async function selectOptimalH264EncoderConfig(
   width: number,
@@ -1899,51 +2128,47 @@ export async function selectOptimalH264EncoderConfig(
 ): Promise<VideoEncoderConfig | null> {
   if (typeof VideoEncoder === "undefined") return null;
 
-  // Ultra-High-Definition 20.0 Mbps (0.322 bpp) for <=40s Reels preserves 4K supersampled detail on speed ramps,
-  // scaling down smoothly on 95s+ 17-clip marathon renders to preserve iOS Jetsam RAM safety.
   const primaryBitrate =
     totalDurationSec > 95
       ? 5_500_000
       : totalDurationSec > 60
-        ? 11_000_000
+        ? 9_500_000
         : totalDurationSec > 40
-          ? 15_000_000
-          : 20_000_000;
+          ? 12_500_000
+          : 16_000_000;
 
   const candidateBitrates = Array.from(
     new Set([
       primaryBitrate,
-      Math.min(primaryBitrate, 14_500_000),
-      Math.min(primaryBitrate, 8_500_000),
+      Math.min(primaryBitrate, 12_000_000),
+      Math.min(primaryBitrate, 8_000_000),
       4_500_000,
     ]),
   );
 
+  // Level 5.0 (0x32) Constrained Baseline FIRST (natively supports portrait 1080x1920 where height=1920 > 1088),
+  // followed by Level 4.2 (0x2a) Constrained Baseline, then Level 5.1 / 4.1, then Main/High fallbacks.
   const candidateCodecs = [
-    // Level 4.2 (0x2a): High Profile -> Main Profile -> Constrained Baseline
-    "avc1.64002a",
-    "avc1.4d402a",
-    "avc1.4d002a",
-    "avc1.42e02a",
-    "avc1.42002a",
-    // Level 5.0 (0x32) & Level 5.1 (0x33) for iOS WebKit portrait 1080x1920 (height 1920 > 1088 Level 4.x check!)
-    "avc1.640032",
-    "avc1.4d4032",
-    "avc1.4d0032",
     "avc1.42e032",
     "avc1.420032",
-    "avc1.640033",
-    "avc1.4d4033",
-    "avc1.4d0033",
+    "avc1.42e02a",
+    "avc1.42002a",
     "avc1.42e033",
     "avc1.420033",
-    // Level 4.1 (0x29) & Level 4.0 (0x28) fallbacks
-    "avc1.640029",
-    "avc1.4d4029",
     "avc1.42e029",
     "avc1.420029",
-    "avc1.640028",
+    "avc1.4d4032",
+    "avc1.4d0032",
+    "avc1.4d402a",
+    "avc1.4d002a",
+    "avc1.4d4033",
+    "avc1.4d4029",
+    "avc1.640032",
+    "avc1.64002a",
+    "avc1.640033",
+    "avc1.640029",
     "avc1.42e028",
+    "avc1.640028",
   ];
 
   // Pass 1: strictly prefer `latencyMode: "realtime"` (zero B-frame reorder queue stall on iOS Safari!)
@@ -2428,11 +2653,25 @@ export async function tryRenderWebCodecsMp4(
   let prevLogicalSegOrder = -1;
   let currentSegStartFrame = startFrame;
   let activeHydratedClip: LoadedDirectorClip | null = null;
+  let activeWebCodecsReader: WebCodecsSegmentVideoReader | null = null;
+  const webCodecsUnsupportedClipIds = new Set<string>();
   let coverBlob: Blob | undefined = hasValidPartialResume ? resumedProgress?.coverBlob : undefined;
   const coverTargetFrame = Math.min(
     startFrame + 10,
     Math.max(startFrame, totalFrames - 1),
   );
+
+  const releaseActiveClipDecoders = () => {
+    if (activeWebCodecsReader) {
+      activeWebCodecsReader.close();
+      activeWebCodecsReader = null;
+    }
+    if (activeHydratedClip) {
+      releaseVideoElementDecoder(activeHydratedClip.videoEl, activeHydratedClip.objectUrl);
+      activeHydratedClip.objectUrl = "";
+      activeHydratedClip = null;
+    }
+  };
 
   const resolveLogicalSegmentOrder = (frameIdx: number): number => {
     const frameSec = frameIdx / FPS;
@@ -2540,11 +2779,7 @@ export async function tryRenderWebCodecsMp4(
       let activeClipNumber = totalSegs;
 
       if (input.outroEnabled && timeline.outroDurationSec > 0 && t >= timeline.bodyDurationSec) {
-        if (activeHydratedClip) {
-          releaseVideoElementDecoder(activeHydratedClip.videoEl, activeHydratedClip.objectUrl);
-          activeHydratedClip.objectUrl = "";
-          activeHydratedClip = null;
-        }
+        releaseActiveClipDecoders();
         drawOutroCard(
           ctx,
           input.selectedCar,
@@ -2569,6 +2804,7 @@ export async function tryRenderWebCodecsMp4(
         const srcT = ramp.srcT;
 
         let wokeNewDecoderThisFrame = false;
+        let decodedFrameCanvas: HTMLCanvasElement | null = null;
 
         // Stream 1 hardware video decoder at a time on iOS Safari so 5-20 4K clips NEVER exceed Jetsam RAM!
         if (!activeHydratedClip || activeHydratedClip.clipId !== clip.clipId) {
@@ -2579,32 +2815,67 @@ export async function tryRenderWebCodecsMp4(
           );
           lastProgressUiAt = Date.now();
 
-          if (activeHydratedClip) {
-            releaseVideoElementDecoder(activeHydratedClip.videoEl, activeHydratedClip.objectUrl);
-            activeHydratedClip.objectUrl = "";
-          }
-          await wakeSingleVideoDecoderOnIos(clip, srcT, input.abortSignal);
+          releaseActiveClipDecoders();
           activeHydratedClip = clip;
-          wokeNewDecoderThisFrame = true;
+
+          // Tier 1: Direct forward-GOP WebCodecs VideoDecoder (zero HTMLVideoElement seek thrashing!)
+          if (!webCodecsUnsupportedClipIds.has(clip.clipId)) {
+            activeWebCodecsReader = await WebCodecsSegmentVideoReader.tryCreate(clip.file, srcT);
+            if (!activeWebCodecsReader) {
+              webCodecsUnsupportedClipIds.add(clip.clipId);
+            } else {
+              decodedFrameCanvas = activeWebCodecsReader.canvas;
+            }
+          }
+
+          // Tier 2: Non-canceling HTMLVideoElement decoder (handles 10-bit Dolby Vision HDR tone-mapping natively!)
+          if (!activeWebCodecsReader) {
+            await wakeSingleVideoDecoderOnIos(clip, srcT, input.abortSignal);
+            wokeNewDecoderThisFrame = true;
+          }
+        } else if (activeWebCodecsReader) {
+          const ok = await activeWebCodecsReader.decodeForwardTo(srcT);
+          if (ok) {
+            decodedFrameCanvas = activeWebCodecsReader.canvas;
+          } else {
+            activeWebCodecsReader.close();
+            activeWebCodecsReader = null;
+            webCodecsUnsupportedClipIds.add(clip.clipId);
+            await wakeSingleVideoDecoderOnIos(clip, srcT, input.abortSignal);
+            wokeNewDecoderThisFrame = true;
+          }
         } else {
           const slowCount = safetyState.consecutiveSlowSeeksByClip.get(clip.clipIndex) || 0;
-          const adaptiveMaxWait = isCutBoundary ? 1100 : slowCount >= 3 ? 95 : 280;
-          const seekOk = await seekFastForRender(
-            clip.videoEl,
-            srcT,
-            isCutBoundary,
-            input.abortSignal,
-            adaptiveMaxWait,
-          );
-          if (seekOk) {
-            if (slowCount > 0) safetyState.consecutiveSlowSeeksByClip.set(clip.clipIndex, 0);
+          if (!isCutBoundary && slowCount >= 2 && srcT > clip.videoEl.currentTime) {
+            // Switch stubborn 4K60 HEVC GOPs to smooth forward hardware playback instead of canceling seeks!
+            const playOk = await advanceVideoForwardViaPlay(clip.videoEl, srcT, input.abortSignal);
+            if (!playOk) {
+              await seekFastForRender(clip.videoEl, srcT, false, input.abortSignal, 900);
+            }
           } else {
-            safetyState.consecutiveSlowSeeksByClip.set(clip.clipIndex, slowCount + 1);
+            const t0Seek = Date.now();
+            const seekOk = await seekFastForRender(
+              clip.videoEl,
+              srcT,
+              isCutBoundary,
+              input.abortSignal,
+              isCutBoundary ? 1200 : 850,
+            );
+            const seekElapsed = Date.now() - t0Seek;
+            if (seekOk && seekElapsed < 360) {
+              if (slowCount > 0) safetyState.consecutiveSlowSeeksByClip.set(clip.clipIndex, 0);
+            } else {
+              safetyState.consecutiveSlowSeeksByClip.set(clip.clipIndex, slowCount + 1);
+            }
           }
         }
 
-        const vw = clip.videoEl.videoWidth || clip.width || W;
-        const vh = clip.videoEl.videoHeight || clip.height || H;
+        const vw = decodedFrameCanvas
+          ? decodedFrameCanvas.width
+          : clip.videoEl.videoWidth || clip.width || W;
+        const vh = decodedFrameCanvas
+          ? decodedFrameCanvas.height
+          : clip.videoEl.videoHeight || clip.height || H;
         const pose = computeGimbalCameraPose(seg, ramp.normalizedProgress, ramp.whipIntensity, vw > vh);
 
         const activeVision = resolveClipActiveVisionAtTime(clip, srcT);
@@ -2623,6 +2894,7 @@ export async function tryRenderWebCodecsMp4(
           stageCtx,
           safetyState,
           verifyGpuOutput: f === startFrame || isCutBoundary || f % 45 === 0,
+          decodedFrameCanvas,
           isNewSegmentBoundary: isCutBoundary && seg.idx > 0 && f > startFrame,
           alreadyWokenThisFrame: wokeNewDecoderThisFrame,
           abortSignal: input.abortSignal,
@@ -2746,11 +3018,7 @@ export async function tryRenderWebCodecsMp4(
       }
     }
 
-    if (activeHydratedClip) {
-      releaseVideoElementDecoder(activeHydratedClip.videoEl, activeHydratedClip.objectUrl);
-      activeHydratedClip.objectUrl = "";
-      activeHydratedClip = null;
-    }
+    releaseActiveClipDecoders();
 
     input.onProgress?.(96, "Финализирам H.264 видео + AAC аудио в MP4...");
     if (aEnc) {
@@ -2844,11 +3112,7 @@ export async function tryRenderWebCodecsMp4(
     parallelAacCapture = null;
     if (err?.message === "RESUMED_AVCC_MISMATCH" && allowResumeFromSegments && input.checkpointId) {
       safeCloseEncoders();
-      if (activeHydratedClip) {
-        releaseVideoElementDecoder(activeHydratedClip.videoEl, activeHydratedClip.objectUrl);
-        activeHydratedClip.objectUrl = "";
-        activeHydratedClip = null;
-      }
+      releaseActiveClipDecoders();
       await clearEncodedRenderSegments(input.checkpointId).catch(() => {});
       return tryRenderWebCodecsMp4(input, masterAudio, cues, gpuGrader, false);
     }
@@ -2856,10 +3120,7 @@ export async function tryRenderWebCodecsMp4(
   } finally {
     parallelAacCapture?.cancel();
     safeCloseEncoders();
-    if (activeHydratedClip) {
-      releaseVideoElementDecoder(activeHydratedClip.videoEl, activeHydratedClip.objectUrl);
-      activeHydratedClip.objectUrl = "";
-    }
+    releaseActiveClipDecoders();
   }
 }
 
@@ -2943,21 +3204,22 @@ export async function renderFallbackMediaRecorder(
     }
   }
 
+  // Prioritize Constrained Baseline Level 5.0 / 4.2 / 3.0 FIRST so MediaRecorder also avoids High Profile B-frame freezes
   const mimeCandidates = hasLiveAudioTrack
     ? [
-        "video/mp4;codecs=avc1.64002A,mp4a.40.2",
-        "video/mp4;codecs=avc1.640032,mp4a.40.2",
-        "video/mp4;codecs=avc1.4D402A,mp4a.40.2",
+        "video/mp4;codecs=avc1.42E032,mp4a.40.2",
+        "video/mp4;codecs=avc1.42E02A,mp4a.40.2",
         "video/mp4;codecs=avc1.42E01E,mp4a.40.2",
+        "video/mp4;codecs=avc1.4D402A,mp4a.40.2",
         "video/mp4",
         "video/webm;codecs=vp9,opus",
         "video/webm",
       ]
     : [
-        "video/mp4;codecs=avc1.64002A",
-        "video/mp4;codecs=avc1.640032",
-        "video/mp4;codecs=avc1.4D402A",
+        "video/mp4;codecs=avc1.42E032",
+        "video/mp4;codecs=avc1.42E02A",
         "video/mp4;codecs=avc1.42E01E",
+        "video/mp4;codecs=avc1.4D402A",
         "video/mp4",
         "video/webm;codecs=vp9",
         "video/webm",
@@ -2972,10 +3234,10 @@ export async function renderFallbackMediaRecorder(
     input.timeline.totalDurationSec > 95
       ? 5_500_000
       : input.timeline.totalDurationSec > 60
-        ? 11_000_000
+        ? 9_500_000
         : input.timeline.totalDurationSec > 40
-          ? 15_000_000
-          : 20_000_000;
+          ? 12_500_000
+          : 16_000_000;
 
   const recorder = new MediaRecorder(stream, {
     ...(mime ? { mimeType: mime } : {}),
@@ -3137,7 +3399,7 @@ export async function renderFallbackMediaRecorder(
           activeHydratedClip = clip;
           wokeNewDecoderThisFrame = true;
         } else {
-          await seekFastForRender(clip.videoEl, srcT, isCutBoundary, input.abortSignal, 260);
+          await seekFastForRender(clip.videoEl, srcT, isCutBoundary, input.abortSignal, 850);
         }
 
         const vw = clip.videoEl.videoWidth || clip.width || W;

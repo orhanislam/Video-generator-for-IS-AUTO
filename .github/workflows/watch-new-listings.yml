@@ -30,7 +30,6 @@ jobs:
       TZ: Europe/Sofia
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-      HF_TOKEN: ${{ secrets.HF_TOKEN }}
       MOBILE_BG_PROXY_URL: ${{ secrets.MOBILE_BG_PROXY_URL }}
     steps:
       - name: Checkout main repository
@@ -74,7 +73,7 @@ jobs:
       - name: Scan ALL pages (new cars + СЪС шатра -> БЕЗ шатра updates) & deploy to GitHub Pages
         run: |
           if [ "${{ inputs.full_rescan }}" = "true" ]; then
-            npx tsx scripts/watch-and-sync-catalog.ts --hydrate-from-cloud --seed-dir=.gh-pages-seed --full --deploy-github --deploy
+            npx tsx scripts/watch-and-sync-catalog.ts --hydrate-from-cloud --seed-dir=.gh-pages-seed --full --deploy-github
           else
-            npx tsx scripts/watch-and-sync-catalog.ts --hydrate-from-cloud --seed-dir=.gh-pages-seed --deploy-github --deploy
+            npx tsx scripts/watch-and-sync-catalog.ts --hydrate-from-cloud --seed-dir=.gh-pages-seed --deploy-github
           fi

@@ -1449,15 +1449,27 @@ async function executeServerClipRenderPipeline(
       timeline,
       manifest.clipsMeta,
     );
-    const activeEngineWindow =
-      timeline.carSoundSchedule && manifest.carSoundConfig.enabled
-        ? [
-            {
-              startSec: timeline.carSoundSchedule.outStart,
-              endSec: timeline.carSoundSchedule.outEnd,
-            },
-          ]
-        : [];
+    const activeEngineWindow: Array<{ startSec: number; endSec: number }> = [];
+    if (timeline.carSoundSchedule && manifest.carSoundConfig.enabled) {
+      activeEngineWindow.push({
+        startSec: timeline.carSoundSchedule.outStart,
+        endSec: timeline.carSoundSchedule.outEnd,
+      });
+    }
+    for (const seg of timeline.segments) {
+      if (
+        timeline.carSoundSchedule &&
+        timeline.carSoundSchedule.replacesClipIndex === seg.clipIndex
+      ) {
+        continue;
+      }
+      if (
+        seg.audioRole === "car_sound" ||
+        (seg.engineEventRole && seg.engineEventRole !== "none")
+      ) {
+        activeEngineWindow.push({ startSec: seg.outStart, endSec: seg.outEnd });
+      }
+    }
 
     const atmosphere = analyzeVideoAtmosphereForAudio({
       requestedMode: bgCfg.ambienceMode,
@@ -1474,12 +1486,21 @@ async function executeServerClipRenderPipeline(
         .filter(Boolean)
         .join(" "),
       hasEngineIntro: Boolean(
-        activeEngineWindow.length > 0 && activeEngineWindow[0].startSec < 0.38,
+        activeEngineWindow.some((w) => w.startSec < 0.38),
       ),
       hasHumanSpeech: timeline.speechWindows.length > 0,
     });
     const hasCleanAmbienceBed =
       atmosphere.resolvedExteriorMode !== "none" && bgCfg.cleanBrollUnderAmbience !== false;
+
+    const resolveServerEnginePresetEq = (preset?: string): string =>
+      preset === "iphone_16_pro_crystal" || preset === "raw_denoised" || !preset
+        ? "highpass=f=32,equalizer=f=86:t=q:w=1.0:g=1.6,equalizer=f=295:t=q:w=1.25:g=-1.4,equalizer=f=2550:t=q:w=1.05:g=1.6,treble=g=1.8:f=9600"
+        : preset === "amg_deep_bass"
+          ? "highpass=f=38,equalizer=f=82:t=q:w=1.0:g=4.8,equalizer=f=340:t=q:w=1.3:g=-2.8,equalizer=f=2200:t=q:w=1.1:g=2.4"
+          : preset === "sport_crackle"
+            ? "highpass=f=46,equalizer=f=105:t=q:w=1.1:g=2.8,equalizer=f=2900:t=q:w=1.0:g=3.8,treble=g=2.4:f=8200"
+            : "highpass=f=38,equalizer=f=95:t=q:w=1.0:g=2.8,equalizer=f=310:t=q:w=1.3:g=-2.2,equalizer=f=2450:t=q:w=1.1:g=2.4,treble=g=1.6:f=8000";
 
     const addMonoIntoStereoAt = (
       mono: Float32Array,
@@ -1537,6 +1558,27 @@ async function executeServerClipRenderPipeline(
           const g = manifest.voiceConfig.mode === "ai_narrator_lead" ? 0.55 : 0.95;
           addMonoIntoStereoAt(cleanVoice, seg.outStart, outDur, g, true);
         }
+      } else if (
+        seg.audioRole === "car_sound" ||
+        (seg.engineEventRole && seg.engineEventRole !== "none")
+      ) {
+        const engClipPcm = await decodeSliceToMono48kWithFfmpeg({
+          inputPath: clipPath,
+          startSec: seg.startSec,
+          durationSec: srcDur,
+          afChain: resolveServerEnginePresetEq(manifest.carSoundConfig.preset),
+          tmpDir: stagingDir,
+          tag: `clip_eng_${seg.idx}`,
+        });
+        if (engClipPcm && engClipPcm.length > 0) {
+          let peak = 0.001;
+          for (let i = 0; i < engClipPcm.length; i++) {
+            const a = Math.abs(engClipPcm[i]);
+            if (a > peak) peak = a;
+          }
+          const vol = Math.max(0.35, Math.min(1.35, manifest.carSoundConfig.volume || 1.0)) * (0.82 / peak);
+          addMonoIntoStereoAt(engClipPcm, seg.outStart, outDur, Math.min(2.8, vol));
+        }
       } else if (seg.audioRole === "broll") {
         const broll = await decodeSliceToMono48kWithFfmpeg({
           inputPath: clipPath,
@@ -1571,12 +1613,7 @@ async function executeServerClipRenderPipeline(
 
       if (soundPath) {
         const sched = timeline.carSoundSchedule;
-        const presetEq =
-          manifest.carSoundConfig.preset === "amg_deep_bass"
-            ? "highpass=f=42,equalizer=f=95:t=q:w=1.0:g=5.0,equalizer=f=320:t=q:w=1.3:g=-3.0,equalizer=f=2400:t=q:w=1.1:g=2.5"
-            : manifest.carSoundConfig.preset === "sport_crackle"
-              ? "highpass=f=50,equalizer=f=110:t=q:w=1.1:g=3.2,equalizer=f=3100:t=q:w=1.0:g=4.6"
-              : "highpass=f=46,equalizer=f=105:t=q:w=1.0:g=3.6,equalizer=f=300:t=q:w=1.3:g=-2.6,equalizer=f=2600:t=q:w=1.1:g=2.8";
+        const presetEq = resolveServerEnginePresetEq(manifest.carSoundConfig.preset);
 
         let enginePcm: Float32Array | null = null;
         if (sched.spliceStartupWindow && sched.spliceRevWindow) {
@@ -1631,7 +1668,7 @@ async function executeServerClipRenderPipeline(
             const a = Math.abs(enginePcm[i]);
             if (a > peak) peak = a;
           }
-          const vol = Math.max(0.25, Math.min(1.35, manifest.carSoundConfig.volume)) * (0.78 / peak);
+          const vol = Math.max(0.25, Math.min(1.35, manifest.carSoundConfig.volume)) * (0.82 / peak);
           addMonoIntoStereoAt(
             enginePcm,
             sched.outStart,
