@@ -121,6 +121,7 @@ export interface ClipDirectorRenderInput {
   dealerPhone?: string;
   dealerAddress?: string;
   geminiApiKey?: string;
+  geminiVoiceName?: string;
   elevenLabsApiKey?: string;
   elevenLabsVoiceId?: string;
   prebundledTtsMap?: Record<string, PrebundledTtsEntry>;
@@ -155,6 +156,7 @@ export async function synthesizeOptionalNarratorTts(
   choice: AiVoiceChoice,
   geminiApiKey?: string,
   extra?: {
+    geminiVoiceName?: string;
     elevenLabsApiKey?: string;
     elevenLabsVoiceId?: string;
     prebundledTtsMap?: Record<string, PrebundledTtsEntry>;
@@ -181,6 +183,7 @@ export async function synthesizeOptionalNarratorTts(
     voiceChoice: choice,
     prebundledTtsMap: extra?.prebundledTtsMap,
     geminiKey: geminiApiKey,
+    geminiVoiceName: extra?.geminiVoiceName,
     elevenLabsKey: extra?.elevenLabsApiKey,
     elevenLabsVoiceId: extra?.elevenLabsVoiceId,
   });
@@ -1240,34 +1243,51 @@ export function computeGimbalCameraPose(
   const p = Math.max(0, Math.min(1, rampProgress));
   const easedP = 0.62 * p + 0.38 * smoothstep01(p);
   const dir = seg.idx % 2 === 0 ? 1 : -1;
+  const anchorY = Math.max(
+    0.22,
+    Math.min(0.78, Number.isFinite(seg.cropYRatio) ? (seg.cropYRatio as number) : 0.52),
+  );
 
   if (seg.hasHumanSpeech) {
     return {
       cropX: Math.max(0, Math.min(1, seg.cropXRatio)),
-      cropY: 0.5,
-      zoomFactor: 1.006 + easedP * 0.014,
+      cropY: anchorY,
+      zoomFactor: isHorizontal ? 1.004 + easedP * 0.01 : 1.006 + easedP * 0.014,
     };
   }
 
-  const panSpan = isHorizontal ? (seg.isContinuationCut ? 0.085 : 0.135) : 0.032;
+  // Horizontal 16:9 clips already crop horizontally to 9:16 (31.6% width), so keep zoom ultra-clean
+  // (1.00..1.03x) to preserve 100% of vertical car height (wheels + roofline) while smoothly tracking horizontally!
+  const panSpan = isHorizontal ? (seg.isContinuationCut ? 0.072 : 0.112) : 0.026;
   const cropX = Math.max(
-    isHorizontal ? 0.06 : 0,
-    Math.min(isHorizontal ? 0.94 : 1, seg.cropXRatio + dir * (easedP - 0.5) * 2 * panSpan),
+    isHorizontal ? 0.04 : 0,
+    Math.min(isHorizontal ? 0.96 : 1, seg.cropXRatio + dir * (easedP - 0.5) * 2 * panSpan),
   );
-  const cropY = Math.max(0.18, Math.min(0.82, 0.5 + (0.5 - easedP) * 0.024));
+  const tiltSpan = isHorizontal ? 0.012 : 0.022;
+  const cropY = Math.max(0.18, Math.min(0.82, anchorY + (0.5 - easedP) * 2 * tiltSpan));
 
   let baseZoom: number;
-  if (seg.isContinuationCut) {
-    baseZoom = 1.075 + easedP * 0.048;
-  } else if (seg.idx % 3 === 1) {
-    // Smooth pull-out hero reveal (`1.066 -> 1.016`)
-    baseZoom = 1.066 - easedP * 0.05;
-  } else {
-    // Smooth push-in showcase (`1.016 -> 1.066`)
-    baseZoom = 1.016 + easedP * 0.05;
+  if (isHorizontal) {
+    if (seg.isContinuationCut) {
+      baseZoom = 1.03 + easedP * 0.024;
+    } else if (seg.idx % 3 === 1) {
+      baseZoom = 1.028 - easedP * 0.024;
+    } else {
+      baseZoom = 1.004 + easedP * 0.024;
+    }
+    const zoomFactor = baseZoom + Math.max(0, Math.min(1, whipIntensity)) * 0.018;
+    return { cropX, cropY, zoomFactor };
   }
 
-  const zoomFactor = baseZoom + Math.max(0, Math.min(1, whipIntensity)) * 0.038;
+  if (seg.isContinuationCut) {
+    baseZoom = 1.055 + easedP * 0.038;
+  } else if (seg.idx % 3 === 1) {
+    baseZoom = 1.052 - easedP * 0.04;
+  } else {
+    baseZoom = 1.012 + easedP * 0.04;
+  }
+
+  const zoomFactor = baseZoom + Math.max(0, Math.min(1, whipIntensity)) * 0.03;
   return { cropX, cropY, zoomFactor };
 }
 
@@ -1314,7 +1334,7 @@ function createClipFrameSafetyState(clips: LoadedDirectorClip[]): ClipFrameSafet
           c.heroCanvas.width,
           c.heroCanvas.height,
           c.subjectCenterX ?? 0.5,
-          0.5,
+          c.subjectCenterY ?? 0.52,
           1.0,
         );
         seedCtx.imageSmoothingEnabled = true;
@@ -3074,6 +3094,7 @@ export async function renderUnifiedClipVideo(
         input.voiceConfig.aiVoiceChoice,
         input.geminiApiKey,
         {
+          geminiVoiceName: input.geminiVoiceName,
           elevenLabsApiKey: input.elevenLabsApiKey,
           elevenLabsVoiceId: input.elevenLabsVoiceId,
           prebundledTtsMap: input.prebundledTtsMap,

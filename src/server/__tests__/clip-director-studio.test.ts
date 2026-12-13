@@ -260,7 +260,10 @@ function testCarListingAutoMatcherAndScript() {
   assert.equal(byCyrillicQuery[0]?.carId, "isauto_812");
 
   const script = buildListingAutoScript(mockInventory[0]);
-  assert.ok(script.voiceoverText.includes("74 900 €") || script.voiceoverText.includes("74 900 €"));
+  assert.ok(
+    /74[\s\u00a0]900\s*(?:€|евро)/i.test(script.voiceoverText),
+    `Expected spoken price 74 900 евро/€ in "${script.voiceoverText}"`,
+  );
   assert.ok(script.socialCaptionBg.includes("Бизнес парк сграда Б6"));
   console.log("   ✔ Listing matcher matches Latin/Cyrillic filenames & queries + generates real script.");
 }

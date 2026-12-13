@@ -16,10 +16,12 @@ import {
   computePerClipAutoMatch,
   detectSpeechIntervalsFromSamples,
   matchCarListingsFromHints,
+  selectBestClipSubwindow,
   summarizeClipKeyframesVision,
   type CarListingMatch,
   type ClipKeyframeVision,
   type ClipOpticalSummary,
+  type ClipQualitySample,
   type VideoFrameSpatialStats,
 } from "../shared/clip-director-engine";
 import { resolveLatestGeminiModels } from "../shared/gemini-model-resolver";
@@ -329,7 +331,9 @@ function measureFramePixelsAndSpatialZones(img: ImageData): {
   warmth: number;
   sharpness: number;
   centerX: number;
+  centerY: number;
   widthRatio: number;
+  gridLuma: Float32Array;
   spatial: VideoFrameSpatialStats;
 } {
   const { width, height, data } = img;
@@ -357,8 +361,15 @@ function measureFramePixelsAndSpatialZones(img: ImageData): {
   let centerScreenGlowCnt = 0;
   let centerCnt = 0;
 
+  // 8x6 coarse block luminance signature for inter-frame camera motion / shake measurement
+  const gridCols = 8;
+  const gridRows = 6;
+  const gridSums = new Float64Array(gridCols * gridRows);
+  const gridCounts = new Uint32Array(gridCols * gridRows);
+
   for (let y = 0, p = 0; y < height; y++) {
     const inCenterY = y >= height * 0.22 && y <= height * 0.68;
+    const gr = Math.min(gridRows - 1, Math.floor((y * gridRows) / Math.max(1, height)));
     for (let x = 0; x < width; x++, p++) {
       const i = p * 4;
       const r = data[i];
@@ -367,6 +378,11 @@ function measureFramePixelsAndSpatialZones(img: ImageData): {
       const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
       lumas[p] = lum;
       sumL += lum;
+
+      const gc = Math.min(gridCols - 1, Math.floor((x * gridCols) / Math.max(1, width)));
+      const gi = gr * gridCols + gc;
+      gridSums[gi] += lum;
+      gridCounts[gi]++;
 
       const mx = r > g ? (r > b ? r : b) : g > b ? g : b;
       const mn = r < g ? (r < b ? r : b) : g < b ? g : b;
@@ -400,6 +416,11 @@ function measureFramePixelsAndSpatialZones(img: ImageData): {
     }
   }
 
+  const gridLuma = new Float32Array(gridCols * gridRows);
+  for (let k = 0; k < gridLuma.length; k++) {
+    gridLuma[k] = gridCounts[k] > 0 ? gridSums[k] / gridCounts[k] : 0;
+  }
+
   const meanL = sumL / total;
   let varSum = 0;
   const sortedL: number[] = [];
@@ -410,10 +431,12 @@ function measureFramePixelsAndSpatialZones(img: ImageData): {
   }
   sortedL.sort((a, b) => a - b);
 
-  // Edge energy for sharpness + horizontal car center estimation
+  // Edge energy for sharpness + 2D horizontal/vertical car centroid estimation
   let sharpSum = 0;
   const colWeights = new Float64Array(width);
+  const rowWeights = new Float64Array(height);
   let totalWeight = 0;
+  let totalRowWeight = 0;
   for (let y = 1; y < height - 1; y += 2) {
     const row = y * width;
     for (let x = 1; x < width - 1; x += 2) {
@@ -421,9 +444,13 @@ function measureFramePixelsAndSpatialZones(img: ImageData): {
       const gy = Math.abs(lumas[row + x + width] - lumas[row + x - width]);
       const e = gx + gy;
       sharpSum += e;
-      if (y >= height * 0.2 && y <= height * 0.85) {
+      if (y >= height * 0.18 && y <= height * 0.88) {
         colWeights[x] += e;
         totalWeight += e;
+      }
+      if (x >= width * 0.14 && x <= width * 0.86 && y >= height * 0.14 && y <= height * 0.9) {
+        rowWeights[y] += e;
+        totalRowWeight += e;
       }
     }
   }
@@ -441,8 +468,17 @@ function measureFramePixelsAndSpatialZones(img: ImageData): {
       if (accum >= totalWeight * 0.15 && p15 === 0.2) p15 = x / width;
       if (accum >= totalWeight * 0.85 && p85 === 0.8) p85 = x / width;
     }
-    centerX = Math.max(0.18, Math.min(0.82, weightedSum / totalWeight));
+    centerX = Math.max(0.16, Math.min(0.84, weightedSum / totalWeight));
     widthRatio = Math.max(0.25, Math.min(0.95, p85 - p15));
+  }
+
+  let centerY = 0.52;
+  if (totalRowWeight > 1) {
+    let weightedRowSum = 0;
+    for (let y = 0; y < height; y++) {
+      weightedRowSum += (y / height) * rowWeights[y];
+    }
+    centerY = Math.max(0.3, Math.min(0.74, weightedRowSum / totalRowWeight));
   }
 
   const meanSat = sumSat / total;
@@ -456,7 +492,9 @@ function measureFramePixelsAndSpatialZones(img: ImageData): {
     warmth: sumWarm / total,
     sharpness: sharpSum / Math.max(1, (width * height) / 4),
     centerX,
+    centerY,
     widthRatio,
+    gridLuma,
     spatial: {
       meanLuma: meanL,
       topBandLuma: topLumaSum / Math.max(1, topCnt),
@@ -468,6 +506,56 @@ function measureFramePixelsAndSpatialZones(img: ImageData): {
       meanSaturation: meanSat,
     },
   };
+}
+
+function computeBlockMotionScore(prevGrid: Float32Array | null, curGrid: Float32Array): number {
+  if (!prevGrid || prevGrid.length !== curGrid.length || curGrid.length === 0) return 0.06;
+  let diffSum = 0;
+  for (let i = 0; i < curGrid.length; i++) {
+    diffSum += Math.abs(curGrid[i] - prevGrid[i]);
+  }
+  return Math.round(((diffSum / curGrid.length) / 255) * 1000) / 1000;
+}
+
+function buildNormalizedQualityTimeline(
+  rawSamples: Array<{
+    tSec: number;
+    sharpness: number;
+    luma: number;
+    std: number;
+    motionScore: number;
+    centerX: number;
+    centerY: number;
+  }>,
+): ClipQualitySample[] {
+  if (!rawSamples.length) return [];
+  const maxSharp = Math.max(8, ...rawSamples.map((s) => s.sharpness));
+  return rawSamples.map((s, idx) => {
+    const sharpNorm = Math.min(1, s.sharpness / maxSharp);
+    const expPenalty =
+      s.luma < 26
+        ? ((26 - s.luma) / 26) * 0.45
+        : s.luma > 236
+          ? ((s.luma - 236) / 20) * 0.4
+          : Math.abs(s.luma - 126) / 380;
+    const contrastBonus = Math.min(0.12, (s.std / 55) * 0.12);
+    // Smooth inter-frame motion (averaged with next sample if present)
+    const nextMotion = idx + 1 < rawSamples.length ? rawSamples[idx + 1].motionScore : s.motionScore;
+    const effMotion = idx === 0 ? nextMotion : (s.motionScore + nextMotion) * 0.5;
+    const shakePenalty = effMotion > 0.24 ? Math.min(0.42, (effMotion - 0.24) * 1.5) : 0;
+    const score = Math.max(
+      0.05,
+      Math.min(1, sharpNorm * 0.78 + 0.22 + contrastBonus - expPenalty - shakePenalty),
+    );
+    return {
+      tSec: s.tSec,
+      score: Math.round(score * 1000) / 1000,
+      sharpness: Math.round(s.sharpness * 10) / 10,
+      motionScore: Math.round(effMotion * 1000) / 1000,
+      centerX: Math.round(s.centerX * 1000) / 1000,
+      centerY: Math.round(s.centerY * 1000) / 1000,
+    };
+  });
 }
 
 function mapInteriorTagToFeatureBg(tag: PhotoShotTag): string | null {
@@ -495,10 +583,11 @@ function mapInteriorTagToFeatureBg(tag: PhotoShotTag): string | null {
 
 /**
  * Fully analyzes a single uploaded video clip:
- * 1. Optical metrics + auto exposure/WB match offsets
- * 2. Instant Tier-1 multi-keyframe Exterior vs Interior + walkaround transition detection
- * 3. Hero preview canvas + timestamped contact sheet + 3 keyframe thumbnails for CLIP/Gemini Vision
- * 4. Full original audio track decode + human speech Voice Activity Detection (VAD)
+ * 1. Multi-point (8–10 samples) optical sharpness, camera-shake & 2D subject centroid (`qualityTimeline`)
+ * 2. Automatic Pro-Editor B-roll optimal subwindow cut (`optimalStartSec..optimalEndSec`) removing shaky head/tail
+ * 3. Instant Tier-1 multi-keyframe Exterior vs Interior + walkaround transition detection
+ * 4. Hero preview canvas + timestamped contact sheet + 3 keyframe thumbnails for CLIP/Gemini Vision
+ * 5. Full original audio track decode + human speech Voice Activity Detection (VAD)
  */
 export async function ensureClipAudioBuffer(clip: LoadedDirectorClip): Promise<AudioBuffer | null> {
   if (clip.audioBuffer) return clip.audioBuffer;
@@ -513,7 +602,7 @@ export async function analyzeUploadedClip(
   onStatus?: (msg: string) => void,
 ): Promise<LoadedDirectorClip> {
   const isMobile = isMobileConstrainedBrowser();
-  onStatus?.(`Анализирам видео и интериор/екстериор: Клип ${clipIndex + 1} (${file.name})...`);
+  onStatus?.(`Анализирам най-добрите кадри и интериор/екстериор: Клип ${clipIndex + 1} (${file.name})...`);
 
   // Step 1: Decode video keyframes FIRST (sequentially, never in parallel with file.arrayBuffer()!)
   const { video, url } = await loadVideoElementFromFile(file);
@@ -531,7 +620,7 @@ export async function analyzeUploadedClip(
   const orientation: "vertical" | "horizontal" | "square" =
     h > w * 1.05 ? "vertical" : w > h * 1.05 ? "horizontal" : "square";
 
-  const sampleCount = isMobile ? 4 : 6;
+  const sampleCount = duration < 1.8 ? 4 : isMobile ? 8 : 10;
   const sw = 224;
   const sh = Math.max(126, Math.round((sw * h) / Math.max(1, w)));
   const workCanvas = document.createElement("canvas");
@@ -539,7 +628,7 @@ export async function analyzeUploadedClip(
   workCanvas.height = sh;
   const wctx = workCanvas.getContext("2d", { willReadFrequently: true })!;
 
-  // Timestamped contact sheet for Gemini Vision video + interior analysis
+  // Timestamped 3x2 contact sheet for Gemini Vision video + interior analysis
   const tileW = isMobile ? 180 : 240;
   const tileH = isMobile ? 118 : 156;
   const sheet = document.createElement("canvas");
@@ -565,14 +654,27 @@ export async function analyzeUploadedClip(
   const warms: number[] = [];
   const sharps: number[] = [];
   const cxs: number[] = [];
+  const cys: number[] = [];
   const wrs: number[] = [];
+  const rawQualitySamples: Array<{
+    tSec: number;
+    sharpness: number;
+    luma: number;
+    std: number;
+    motionScore: number;
+    centerX: number;
+    centerY: number;
+  }> = [];
 
   const heuristicKeyframes: ClipKeyframeVision[] = [];
   const keyframeAssets: SampledKeyframeAsset[] = [];
 
   let bestHeroScore = -1e9;
-  const startT = Math.min(0.25, duration * 0.08);
-  const endT = Math.max(startT + 0.1, duration - Math.min(0.25, duration * 0.08));
+  let prevGridLuma: Float32Array | null = null;
+  let sheetTileIdx = 0;
+  const sheetStride = Math.max(1, Math.floor(sampleCount / 6));
+  const startT = Math.min(0.18, duration * 0.04);
+  const endT = Math.max(startT + 0.1, duration - Math.min(0.18, duration * 0.04));
 
   try {
     for (let i = 0; i < sampleCount; i++) {
@@ -581,6 +683,9 @@ export async function analyzeUploadedClip(
       await seekVideoPrecise(video, t);
       wctx.drawImage(video, 0, 0, sw, sh);
       const fm = measureFramePixelsAndSpatialZones(wctx.getImageData(0, 0, sw, sh));
+      const motionScore = computeBlockMotionScore(prevGridLuma, fm.gridLuma);
+      prevGridLuma = fm.gridLuma;
+
       lumas.push(fm.luma);
       stds.push(fm.std);
       p5s.push(fm.p5);
@@ -589,7 +694,17 @@ export async function analyzeUploadedClip(
       warms.push(fm.warmth);
       sharps.push(fm.sharpness);
       cxs.push(fm.centerX);
+      cys.push(fm.centerY);
       wrs.push(fm.widthRatio);
+      rawQualitySamples.push({
+        tSec: tRounded,
+        sharpness: fm.sharpness,
+        luma: fm.luma,
+        std: fm.std,
+        motionScore,
+        centerX: fm.centerX,
+        centerY: fm.centerY,
+      });
 
       // Tier-1 instant optical Exterior vs Interior classification on this frame
       const optVis = classifyVideoFrameOpticalInterior(fm.spatial, file.name);
@@ -609,23 +724,27 @@ export async function analyzeUploadedClip(
         });
       }
 
-      // Draw timestamped frame into contact sheet
-      const r = Math.floor(i / 3);
-      const c = i % 3;
-      const x0 = 4 + c * (tileW + 4);
-      const y0 = 4 + r * (tileH + 4);
-      const fit = Math.min(tileW / w, tileH / h);
-      const dw = Math.round(w * fit);
-      const dh = Math.round(h * fit);
-      sctx.drawImage(video, x0 + Math.floor((tileW - dw) / 2), y0 + Math.floor((tileH - dh) / 2), dw, dh);
+      // Draw up to 6 evenly spaced timestamped frames into the 3x2 contact sheet
+      if (sheetTileIdx < 6 && (i % sheetStride === 0 || i === sampleCount - 1)) {
+        const r = Math.floor(sheetTileIdx / 3);
+        const c = sheetTileIdx % 3;
+        sheetTileIdx++;
+        const x0 = 4 + c * (tileW + 4);
+        const y0 = 4 + r * (tileH + 4);
+        const fit = Math.min(tileW / w, tileH / h);
+        const dw = Math.round(w * fit);
+        const dh = Math.round(h * fit);
+        sctx.drawImage(video, x0 + Math.floor((tileW - dw) / 2), y0 + Math.floor((tileH - dh) / 2), dw, dh);
 
-      sctx.fillStyle = "rgba(10,12,16,0.85)";
-      sctx.fillRect(x0 + 4, y0 + 4, 68, 18);
-      sctx.fillStyle = "#ffffff";
-      sctx.font = "700 11px sans-serif";
-      sctx.fillText(`${tRounded.toFixed(1)}s`, x0 + 9, y0 + 17);
+        sctx.fillStyle = "rgba(10,12,16,0.85)";
+        sctx.fillRect(x0 + 4, y0 + 4, 68, 18);
+        sctx.fillStyle = "#ffffff";
+        sctx.font = "700 11px sans-serif";
+        sctx.fillText(`${tRounded.toFixed(1)}s`, x0 + 9, y0 + 17);
+      }
 
-      const score = fm.sharpness - Math.abs(fm.luma - 128) * 0.45;
+      const shakePenalty = motionScore > 0.24 ? (motionScore - 0.24) * 38 : 0;
+      const score = fm.sharpness - Math.abs(fm.luma - 128) * 0.42 - shakePenalty;
       if (score > bestHeroScore) {
         bestHeroScore = score;
         hctx.drawImage(video, 0, 0, heroCanvas.width, heroCanvas.height);
@@ -633,7 +752,6 @@ export async function analyzeUploadedClip(
     }
   } finally {
     // CRITICAL FOR iOS SAFARI: Immediately release the 4K VideoToolbox hardware decoder & IOSurface pool!
-    // During scrolling/editing, 0 hardware video decoders stay open; renderer wakes 1 clip at a time on-demand!
     releaseVideoElementDecoder(video, url);
   }
 
@@ -647,11 +765,13 @@ export async function analyzeUploadedClip(
     return s[Math.floor(s.length / 2)];
   };
 
+  const qualityTimeline = buildNormalizedQualityTimeline(rawQualitySamples);
   const meanLuma = Math.round(avg(lumas) * 10) / 10;
   const p5Luma = Math.round(avg(p5s) * 10) / 10;
   const p95Luma = Math.round(avg(p95s) * 10) / 10;
   const warmthBias = Math.round(avg(warms) * 10) / 10;
-  const subjectCenterX = Math.round(med(cxs) * 1000) / 1000;
+  const rawCenterX = Math.round(med(cxs) * 1000) / 1000;
+  const rawCenterY = Math.round(med(cys) * 1000) / 1000;
   const subjectWidthRatio = Math.round(med(wrs) * 1000) / 1000;
 
   const autoMatch = computePerClipAutoMatch({
@@ -667,6 +787,24 @@ export async function analyzeUploadedClip(
     ? detectSpeechIntervalsFromSamples(decodedAudio.monoSamples, decodedAudio.sampleRate)
     : { hasHumanSpeech: false, speechRatio: 0, peakAudioDb: -90, intervals: [] };
 
+  // Compute Pro-Editor optimal subwindow cut right on upload for non-speech B-roll clips!
+  const cleanDur = Math.round(duration * 100) / 100;
+  const defaultPreviewSpan = Math.min(cleanDur, Math.max(2.1, Math.min(3.4, cleanDur * 0.56)));
+  const bestSub = selectBestClipSubwindow(
+    {
+      duration: cleanDur,
+      trimStartSec: 0,
+      trimEndSec: cleanDur,
+      subjectCenterX: rawCenterX,
+      subjectCenterY: rawCenterY,
+      qualityTimeline,
+      autoTrimApplied: true,
+    },
+    defaultPreviewSpan,
+    { ignoreAutoTrimBounds: true },
+  );
+  const applySmartAutoTrim = !vad.hasHumanSpeech && cleanDur >= 2.4;
+
   const thumbCanvas = document.createElement("canvas");
   thumbCanvas.width = 240;
   thumbCanvas.height = 150;
@@ -676,14 +814,11 @@ export async function analyzeUploadedClip(
   const th = heroCanvas.height * tScale;
   tctx.drawImage(heroCanvas, (240 - tw) / 2, (150 - th) / 2, tw, th);
 
-  // Always default to full-screen 9:16 cinema vertical framing (smooth gimbal pan on horizontal clips, ZERO blurry letterbox bars!)
   const recommendedFraming: "smart_crop" | "blur_bg" = "smart_crop";
 
   const detectedFeat =
     visionSummary.zone === "interior" ? mapInteriorTagToFeatureBg(visionSummary.shotTag) : null;
 
-  // On mobile or large files (> 12 MB), do NOT retain uncompressed 48kHz stereo PCM while scrolling;
-  // ensureClipAudioBuffer() lazily decodes 1 clip at a time during final render!
   const retainPcmInIdleRam = !isMobile && file.size <= 12 * 1024 * 1024;
 
   return {
@@ -698,7 +833,7 @@ export async function analyzeUploadedClip(
     contactSheetB64: sheet.toDataURL("image/jpeg", 0.68).split(",")[1] || "",
     keyframeAssets,
     audioBuffer: retainPcmInIdleRam ? decodedAudio?.buffer || null : null,
-    duration: Math.round(duration * 100) / 100,
+    duration: cleanDur,
     width: w,
     height: h,
     orientation,
@@ -709,7 +844,8 @@ export async function analyzeUploadedClip(
     meanSaturation: Math.round(avg(sats) * 10) / 10,
     warmthBias,
     sharpnessScore: Math.round(med(sharps) * 10) / 10,
-    subjectCenterX,
+    subjectCenterX: bestSub.cropXRatio,
+    subjectCenterY: bestSub.cropYRatio,
     subjectWidthRatio,
     recommendedFraming,
     ...autoMatch,
@@ -720,8 +856,12 @@ export async function analyzeUploadedClip(
     peakAudioDb: vad.peakAudioDb,
     audioRole: vad.hasHumanSpeech ? "speech" : "broll",
     included: true,
-    trimStartSec: 0,
-    trimEndSec: Math.round(duration * 100) / 100,
+    trimStartSec: applySmartAutoTrim ? bestSub.startSec : 0,
+    trimEndSec: applySmartAutoTrim ? bestSub.endSec : cleanDur,
+    qualityTimeline,
+    optimalStartSec: bestSub.startSec,
+    optimalEndSec: bestSub.endSec,
+    autoTrimApplied: applySmartAutoTrim,
     zone: visionSummary.zone,
     zoneConfidence: visionSummary.zoneConfidence,
     shotTag: visionSummary.shotTag,
@@ -733,6 +873,109 @@ export async function analyzeUploadedClip(
     keyframeVisions: heuristicKeyframes,
     detectedInteriorFeaturesBg: detectedFeat ? [detectedFeat] : [],
     manualZoneOverride: false,
+  };
+}
+
+/**
+ * Re-analyzes an already-loaded or IndexedDB-restored clip's 8–10 frames sequentially (1 active decoder at a time,
+ * immediately releasing IOSurfaces!) to populate `qualityTimeline`, `subjectCenterX`, `subjectCenterY`,
+ * and apply the sharpest, steadiest B-roll subwindow cut (`trimStartSec..trimEndSec`).
+ */
+export async function reanalyzeClipOptimalTrim(
+  clip: LoadedDirectorClip,
+  targetSpanSec = 2.25,
+): Promise<Partial<LoadedDirectorClip>> {
+  const isMobile = isMobileConstrainedBrowser();
+  const isSpeech = clip.audioRole === "speech" || clip.hasHumanSpeech;
+  if (isSpeech || clip.audioRole === "car_sound") {
+    return {};
+  }
+
+  let qualityTimeline = clip.qualityTimeline;
+  let cx = clip.subjectCenterX ?? 0.5;
+  let cy = clip.subjectCenterY ?? 0.52;
+
+  if (!qualityTimeline || qualityTimeline.length < 4) {
+    try {
+      const { video, url } = await loadVideoElementFromFile(clip.file);
+      const w = video.videoWidth || clip.width || 1080;
+      const h = video.videoHeight || clip.height || 1920;
+      const dur = Math.max(0.5, Number.isFinite(video.duration) ? video.duration : clip.duration);
+      const sampleCount = dur < 1.8 ? 4 : isMobile ? 8 : 10;
+      const sw = 224;
+      const sh = Math.max(126, Math.round((sw * h) / Math.max(1, w)));
+      const workCanvas = document.createElement("canvas");
+      workCanvas.width = sw;
+      workCanvas.height = sh;
+      const wctx = workCanvas.getContext("2d", { willReadFrequently: true })!;
+
+      const rawSamples: Array<{
+        tSec: number;
+        sharpness: number;
+        luma: number;
+        std: number;
+        motionScore: number;
+        centerX: number;
+        centerY: number;
+      }> = [];
+      let prevGrid: Float32Array | null = null;
+      const startT = Math.min(0.18, dur * 0.04);
+      const endT = Math.max(startT + 0.1, dur - Math.min(0.18, dur * 0.04));
+
+      try {
+        for (let i = 0; i < sampleCount; i++) {
+          const t = startT + ((endT - startT) * i) / Math.max(1, sampleCount - 1);
+          const tRounded = Math.round(t * 100) / 100;
+          await seekVideoPrecise(video, t);
+          wctx.drawImage(video, 0, 0, sw, sh);
+          const fm = measureFramePixelsAndSpatialZones(wctx.getImageData(0, 0, sw, sh));
+          const motionScore = computeBlockMotionScore(prevGrid, fm.gridLuma);
+          prevGrid = fm.gridLuma;
+          rawSamples.push({
+            tSec: tRounded,
+            sharpness: fm.sharpness,
+            luma: fm.luma,
+            std: fm.std,
+            motionScore,
+            centerX: fm.centerX,
+            centerY: fm.centerY,
+          });
+        }
+      } finally {
+        releaseVideoElementDecoder(video, url);
+      }
+
+      if (rawSamples.length >= 3) {
+        qualityTimeline = buildNormalizedQualityTimeline(rawSamples);
+      }
+    } catch {
+      // Fall back to existing summary metrics gracefully
+    }
+  }
+
+  const best = selectBestClipSubwindow(
+    {
+      duration: clip.duration,
+      trimStartSec: 0,
+      trimEndSec: clip.duration,
+      subjectCenterX: cx,
+      subjectCenterY: cy,
+      qualityTimeline,
+      autoTrimApplied: true,
+    },
+    targetSpanSec,
+    { ignoreAutoTrimBounds: true },
+  );
+
+  return {
+    qualityTimeline,
+    subjectCenterX: best.cropXRatio,
+    subjectCenterY: best.cropYRatio,
+    optimalStartSec: best.startSec,
+    optimalEndSec: best.endSec,
+    trimStartSec: clip.duration >= 2.2 ? best.startSec : 0,
+    trimEndSec: clip.duration >= 2.2 ? best.endSec : clip.duration,
+    autoTrimApplied: clip.duration >= 2.2,
   };
 }
 

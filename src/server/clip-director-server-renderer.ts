@@ -283,7 +283,30 @@ export function startDetachedServerClipRenderJob(params: {
 }
 
 function splitServerVoiceoverIntoSegments(rawText: string): ScriptSegment[] {
-  const clean = String(rawText || "").replace(/\s+/g, " ").trim();
+  const rawInput = String(rawText || "").trim();
+  if (!rawInput) return [];
+
+  const inferZone = (s: string): "interior" | "exterior" =>
+    /интериор|салон|волан|седалк|табло|екран|навигац|панорам/iu.test(s)
+      ? "interior"
+      : "exterior";
+
+  const explicitParagraphs = rawInput
+    .split(/\r?\n\s*\r?\n+/u)
+    .map((p) => p.replace(/\s+/g, " ").trim())
+    .filter((p) => p.length > 0);
+  if (explicitParagraphs.length >= 2 && explicitParagraphs.every((p) => p.length <= 420)) {
+    return explicitParagraphs.map((para, idx) => ({
+      id: `cd_srv_seg_${idx}`,
+      order: idx,
+      label: `Сцена ${idx + 1}`,
+      zone: inferZone(para),
+      text: para,
+      assignedPhotoIds: [],
+    }));
+  }
+
+  const clean = rawInput.replace(/\s+/g, " ").trim();
   if (!clean) return [];
 
   const DOT_GUARD = "\uE000";
@@ -314,14 +337,37 @@ function splitServerVoiceoverIntoSegments(rawText: string): ScriptSegment[] {
     .map((s) => s.replaceAll(DOT_GUARD, ".").trim())
     .filter((s) => s.length > 0);
   const sentences = rawSentences.length > 0 ? rawSentences : [clean];
-  return sentences.map((sentence, idx) => ({
+
+  const finalUnits: Array<{ text: string; zone: "interior" | "exterior" }> = [];
+  if (sentences.length >= 5) {
+    for (const s of sentences) {
+      const z = inferZone(s);
+      const prev = finalUnits[finalUnits.length - 1];
+      if (
+        prev &&
+        prev.zone === z &&
+        !prev.text.includes(". ") &&
+        !prev.text.includes("! ") &&
+        !prev.text.includes("? ") &&
+        prev.text.length + 1 + s.length <= 225
+      ) {
+        prev.text = `${prev.text} ${s}`;
+      } else {
+        finalUnits.push({ text: s, zone: z });
+      }
+    }
+  } else {
+    for (const s of sentences) {
+      finalUnits.push({ text: s, zone: inferZone(s) });
+    }
+  }
+
+  return finalUnits.map((unit, idx) => ({
     id: `cd_srv_seg_${idx}`,
     order: idx,
     label: `Фраза ${idx + 1}`,
-    zone: /интериор|салон|волан|седалк|табло|екран|навигац|панорам/iu.test(sentence)
-      ? "interior"
-      : "exterior",
-    text: sentence,
+    zone: unit.zone,
+    text: unit.text,
     assignedPhotoIds: [],
   }));
 }
@@ -1118,8 +1164,10 @@ function buildFfmpegGradeFilter(
   cropXRatio = 0.5,
   framing: "smart_crop" | "blur_bg" = "smart_crop",
   isHorizontal = false,
+  cropYRatio = 0.52,
 ): string {
   const cx = Math.max(0, Math.min(1, Number.isFinite(cropXRatio) ? cropXRatio : 0.5));
+  const cy = Math.max(0.15, Math.min(0.85, Number.isFinite(cropYRatio) ? cropYRatio : 0.52));
   const filters: string[] = [];
 
   if (framing === "blur_bg" && isHorizontal) {
@@ -1133,10 +1181,10 @@ function buildFfmpegGradeFilter(
     );
   }
 
-  // Direct 9:16 optical crop from native 4K/1080p frame preserving subjectCenterX
+  // Direct 9:16 optical crop from native 4K/1080p frame preserving subjectCenterX & subjectCenterY
   filters.push(
     `scale=${W}:${H}:force_original_aspect_ratio=increase:flags=lanczos`,
-    `crop=${W}:${H}:(in_w-${W})*${cx.toFixed(3)}:(in_h-${H})/2`,
+    `crop=${W}:${H}:(in_w-${W})*${cx.toFixed(3)}:(in_h-${H})*${cy.toFixed(3)}`,
   );
   const gradePart = buildGradeOnlyFilter(grade);
   if (gradePart) filters.push(gradePart);
@@ -1568,6 +1616,7 @@ async function executeServerClipRenderPipeline(
         seg.cropXRatio,
         seg.framing,
         isHorizontal,
+        seg.cropYRatio ?? clipMeta?.subjectCenterY ?? 0.52,
       );
 
       const segMp4 = path.join(stagingDir, `norm_seg_${String(i).padStart(3, "0")}.mp4`);

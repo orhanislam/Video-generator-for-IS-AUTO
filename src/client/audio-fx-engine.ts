@@ -731,24 +731,33 @@ async function spliceTwoAudioSlicesCrossfade(
   return out;
 }
 
-export async function processCarEngineSoundBuffer(
+export async function extractRawSplicedCarSoundBuffer(
   rawBuffer: AudioBuffer,
   config: CarSoundConfig,
 ): Promise<AudioBuffer> {
   const spStart = config.spliceStartupWindow;
   const spRev = config.spliceRevWindow;
-  const sliced =
+  if (
     spStart &&
     spRev &&
     spStart.endSec > spStart.startSec + 0.2 &&
     spRev.endSec > spRev.startSec + 0.2
-      ? await spliceTwoAudioSlicesCrossfade(rawBuffer, spStart, spRev, 0.13)
-      : await sliceAudioBuffer(
-          rawBuffer,
-          config.trimStartSec,
-          config.trimEndSec > config.trimStartSec + 0.2 ? config.trimEndSec : rawBuffer.duration,
-          MASTER_SAMPLE_RATE,
-        );
+  ) {
+    return spliceTwoAudioSlicesCrossfade(rawBuffer, spStart, spRev, 0.14);
+  }
+  return sliceAudioBuffer(
+    rawBuffer,
+    config.trimStartSec,
+    config.trimEndSec > config.trimStartSec + 0.2 ? config.trimEndSec : rawBuffer.duration,
+    MASTER_SAMPLE_RATE,
+  );
+}
+
+export async function processCarEngineSoundBuffer(
+  rawBuffer: AudioBuffer,
+  config: CarSoundConfig,
+): Promise<AudioBuffer> {
+  const sliced = await extractRawSplicedCarSoundBuffer(rawBuffer, config);
 
   // Step 1: De-wind & broadband noise floor cleaner before compression/saturation
   if (config.noiseCleanup > 0.04) {

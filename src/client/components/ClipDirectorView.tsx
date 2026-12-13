@@ -16,6 +16,7 @@ import {
   Pencil,
   Play,
   RotateCcw,
+  Scissors,
   Search,
   Sliders,
   Sparkles,
@@ -36,6 +37,7 @@ import {
   DEFAULT_VOICE_MIX_CONFIG,
   matchCarListingsFromHints,
   resolveEffectiveColorGrade,
+  selectBestClipSubwindow,
   sortClipsExteriorThenInterior,
   type AiVoiceChoice,
   type CarListingMatch,
@@ -63,15 +65,18 @@ import type {
 import { studioApi, type ClientCarListing } from "../api";
 import {
   decodeMediaAudioFromFile,
+  extractRawSplicedCarSoundBuffer,
   playAudioBufferAudition,
   processCarEngineSoundBuffer,
   stopAudioAudition,
 } from "../audio-fx-engine";
+import { synthesizeClipDirectorStudioNarration } from "../browser-tts";
 import {
   analyzeUploadedClip,
   autoIdentifyCarAndInteriorFromClips,
   ensureClipAudioBuffer,
   isMobileConstrainedBrowser,
+  reanalyzeClipOptimalTrim,
   refineClipWithNeuralClipVision,
   releaseVideoElementDecoder,
   type LoadedDirectorClip,
@@ -283,6 +288,26 @@ function drawWaveformCanvas(
   }
 }
 
+function resolveDefaultAiVoiceFromSettings(settings: StudioSettings): AiVoiceChoice {
+  const hasGem = Boolean(
+    settings.geminiApiKey &&
+      settings.geminiApiKey.trim().length >= 12 &&
+      !settings.geminiApiKey.includes("••••"),
+  );
+  const hasEl = Boolean(
+    settings.elevenLabsApiKey &&
+      settings.elevenLabsApiKey.trim().length >= 12 &&
+      !settings.elevenLabsApiKey.includes("••••"),
+  );
+  if (settings.ttsEngine === "gemini_studio" && hasGem) {
+    return settings.geminiVoiceName === "Aoede" ? "gemini_female" : "gemini_male";
+  }
+  if (settings.ttsEngine === "elevenlabs" && hasEl) {
+    return "elevenlabs_adam";
+  }
+  return "borislav";
+}
+
 export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   selectedCar,
   inventory,
@@ -309,6 +334,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   const [clips, setClips] = useState<LoadedDirectorClip[]>([]);
   const [analyzingMsg, setAnalyzingMsg] = useState("");
   const [visionBusy, setVisionBusy] = useState(false);
+  const [smartTrimBusy, setSmartTrimBusy] = useState(false);
   const [previewClipIdx, setPreviewClipIdx] = useState(0);
   const sessionHydratedRef = useRef(false);
   const skipNextAutoScriptSyncRef = useRef(false);
@@ -320,9 +346,15 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   const gradePreviewCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const sharedGraderRef = useRef<WebGlColorGrader | null>(null);
 
-  // Human Voice & AI Narrator state
-  const [voiceConfig, setVoiceConfig] = useState<VoiceMixConfig>(DEFAULT_VOICE_MIX_CONFIG);
+  // Human Voice & AI Narrator state (defaults to Photo Studio's configured natural voice!)
+  const [voiceConfig, setVoiceConfig] = useState<VoiceMixConfig>(() => ({
+    ...DEFAULT_VOICE_MIX_CONFIG,
+    aiVoiceChoice: resolveDefaultAiVoiceFromSettings(settings),
+  }));
   const [voiceoverText, setVoiceoverText] = useState("");
+  const [voiceAuditionState, setVoiceAuditionState] = useState<
+    "idle" | "synthesizing" | "playing"
+  >("idle");
   const [socialCaption, setSocialCaption] = useState("");
   const [hashtags, setHashtags] = useState<string[]>(["#isauto", "#isautovarna", "#варна"]);
 
@@ -408,7 +440,6 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         }
 
         if (!saved) {
-          // If a detached server/cloud render job is already running in the cloud, reconnect to it even without local clips!
           if (pendingCp?.cloudJobId) {
             onAutoRestoreInline?.(pendingCp.selectedCarId || null);
             setPendingAutoResumePayload({
@@ -431,20 +462,60 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         if (saved.clips.length > 0 || saved.carSoundFile || latestSavedVideo || pendingCp) {
           onAutoRestoreInline?.(targetRestoreCarId);
         }
+
+        let hydratedClips = saved.clips;
         if (saved.clips.length > 0) {
-          setClips(saved.clips);
+          if (!pendingCp) {
+            const targetSpan =
+              saved.clips.length >= 14
+                ? 1.95
+                : saved.clips.length >= 9
+                  ? 2.35
+                  : saved.clips.length >= 6
+                    ? 2.85
+                    : 3.5;
+            hydratedClips = saved.clips.map((c) => {
+              const untouched =
+                c.trimStartSec <= 0.03 && Math.abs((c.trimEndSec || c.duration) - c.duration) <= 0.06;
+              if (
+                !c.hasHumanSpeech &&
+                c.audioRole === "broll" &&
+                c.duration >= 2.4 &&
+                (untouched || c.autoTrimApplied)
+              ) {
+                const sub = selectBestClipSubwindow(c, targetSpan, {
+                  ignoreAutoTrimBounds: true,
+                });
+                return {
+                  ...c,
+                  trimStartSec: sub.startSec,
+                  trimEndSec: sub.endSec,
+                  optimalStartSec: sub.startSec,
+                  optimalEndSec: sub.endSec,
+                  subjectCenterX: sub.cropXRatio,
+                  subjectCenterY: sub.cropYRatio,
+                  autoTrimApplied: true,
+                };
+              }
+              return c;
+            });
+          }
+          setClips(hydratedClips);
           setPreviewClipIdx(0);
         }
 
         if (pendingCp) {
-          skipNextAutoScriptSyncRef.current = true;
+          const isLegacyFlatVo = (pendingCp.voiceoverText || "").trim().startsWith("Вижте отблизо ");
+          if (!isLegacyFlatVo) {
+            skipNextAutoScriptSyncRef.current = true;
+            setVoiceoverText(pendingCp.voiceoverText || "");
+          }
           setColorGrade(pendingCp.colorGrade || saved.colorGrade);
           setVoiceConfig(pendingCp.voiceConfig || saved.voiceConfig);
           if (pendingCp.customTitle) setCustomTitle(pendingCp.customTitle);
           else if (saved.customTitle) setCustomTitle(saved.customTitle);
           if (pendingCp.customPriceEur > 0) setCustomPriceEur(pendingCp.customPriceEur);
           else if (saved.customPriceEur > 0) setCustomPriceEur(saved.customPriceEur);
-          setVoiceoverText(pendingCp.voiceoverText || "");
           setSocialCaption(pendingCp.socialCaption || "");
           if (pendingCp.hashtags?.length) setHashtags(pendingCp.hashtags);
           setBrandingEnabled(pendingCp.brandingEnabled);
@@ -462,7 +533,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         }
 
         let restoredSoundBuffer: AudioBuffer | null = null;
-        const effectiveSoundCfg = pendingCp?.carSoundConfig || saved.carSoundConfig;
+        let effectiveSoundCfg = pendingCp?.carSoundConfig || saved.carSoundConfig;
         if (saved.carSoundFile) {
           setCarSoundFile(saved.carSoundFile);
           setCarSoundConfig(effectiveSoundCfg);
@@ -472,9 +543,38 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
           if (!cancelled && decoded) {
             restoredSoundBuffer = decoded.buffer;
             setCarSoundRawBuffer(decoded.buffer);
+
+            // Auto-upgrade cached engine sound analysis with 4-band Startup + Peak-Anchored Best Gas Rev splicer!
+            const hadTruncatedSplice =
+              effectiveSoundCfg.spliceRevWindow != null &&
+              effectiveSoundCfg.detectedPeakGasSec != null &&
+              effectiveSoundCfg.spliceRevWindow.endSec < effectiveSoundCfg.detectedPeakGasSec;
+            if (!pendingCp || hadTruncatedSplice || !effectiveSoundCfg.analysisSummaryBg?.includes("Най-добра газ")) {
+              const freshAnalysis = analyzeEngineStartupAndRevs(
+                decoded.monoSamples,
+                decoded.sampleRate,
+                5.6,
+              );
+              effectiveSoundCfg = {
+                ...effectiveSoundCfg,
+                durationSec: Math.round(decoded.durationSec * 100) / 100,
+                trimStartSec: freshAnalysis.recommendedTrimStartSec,
+                trimEndSec: freshAnalysis.recommendedTrimEndSec,
+                detectedStartupSec: freshAnalysis.startupSec,
+                detectedIgnitionPeakSec: freshAnalysis.ignitionPeakSec,
+                detectedFirstGasSec:
+                  freshAnalysis.selectedGasStartSec ?? freshAnalysis.firstGasSec,
+                detectedPeakGasSec: freshAnalysis.peakGasSec,
+                detectedRevs: freshAnalysis.revMoments,
+                analysisSummaryBg: freshAnalysis.summaryBg,
+                spliceStartupWindow: freshAnalysis.spliceStartupWindow,
+                spliceRevWindow: freshAnalysis.spliceRevWindow,
+              };
+              setCarSoundConfig(effectiveSoundCfg);
+            }
             if (effectiveSoundCfg.analysisSummaryBg) {
               setCarSoundNotice(
-                `✅ Възстановен звук „${effectiveSoundCfg.filename}“: ${effectiveSoundCfg.analysisSummaryBg}`,
+                `✅ Звук „${effectiveSoundCfg.filename}“: ${effectiveSoundCfg.analysisSummaryBg}`,
               );
             }
           }
@@ -482,11 +582,11 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
           effectiveSoundCfg?.enabled &&
           effectiveSoundCfg.sourceMode === "from_clip" &&
           effectiveSoundCfg.sourceClipIndex !== null &&
-          saved.clips[effectiveSoundCfg.sourceClipIndex]
+          hydratedClips[effectiveSoundCfg.sourceClipIndex]
         ) {
           setCarSoundConfig(effectiveSoundCfg);
           const clipBuf = await ensureClipAudioBuffer(
-            saved.clips[effectiveSoundCfg.sourceClipIndex],
+            hydratedClips[effectiveSoundCfg.sourceClipIndex],
           );
           if (!cancelled && clipBuf) {
             restoredSoundBuffer = clipBuf;
@@ -495,17 +595,23 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         }
 
         if (!cancelled && pendingCp) {
-          const hasIncludedClips = saved.clips.some((c) => c.included);
+          const hasIncludedClips = hydratedClips.some((c) => c.included);
           if (!hasIncludedClips && !pendingCp.cloudJobId) {
             await clearPendingRenderCheckpoint("clip_director");
           } else if (canAutoResumeCheckpoint(pendingCp)) {
             setPendingAutoResumePayload({
-              checkpoint: pendingCp,
-              clips: saved.clips,
+              checkpoint: {
+                ...pendingCp,
+                carSoundConfig: effectiveSoundCfg,
+              },
+              clips: hydratedClips,
               carSoundRawBuffer: restoredSoundBuffer,
             });
           } else {
-            setManualResumeCheckpoint(pendingCp);
+            setManualResumeCheckpoint({
+              ...pendingCp,
+              carSoundConfig: effectiveSoundCfg,
+            });
           }
         }
       } finally {
@@ -957,6 +1063,101 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     }
   };
 
+  // Smart 1-click optical & motion-steadiness auto-trimming across all uploaded B-roll clips!
+  const handleSmartAutoTrimAllClips = async () => {
+    if (!clips.length || smartTrimBusy) return;
+    setSmartTrimBusy(true);
+    const targetSpan =
+      clips.length >= 14 ? 1.95 : clips.length >= 9 ? 2.35 : clips.length >= 6 ? 2.85 : 3.5;
+    try {
+      const updated: LoadedDirectorClip[] = [];
+      for (let i = 0; i < clips.length; i++) {
+        const c = clips[i];
+        setAnalyzingMsg(
+          `✂️ Изрязвам най-острия и стабилен момент в Клип ${i + 1} / ${clips.length} (${c.filename})...`,
+        );
+        const patch = await reanalyzeClipOptimalTrim(c, targetSpan);
+        updated.push({ ...c, ...patch, clipIndex: i });
+      }
+      setClips(updated);
+    } finally {
+      setAnalyzingMsg("");
+      setSmartTrimBusy(false);
+    }
+  };
+
+  // Audition Photo-Studio-grade Bulgarian AI Narrator right inside Panel 4!
+  const handleAuditionNarratorVoice = async () => {
+    if (voiceAuditionState !== "idle") {
+      stopAudioAudition();
+      setVoiceAuditionState("idle");
+      return;
+    }
+    const text = voiceoverText.trim();
+    if (!text || voiceConfig.aiVoiceChoice === "none") return;
+    stopAudioAudition();
+    setAuditionState("idle");
+    setVoiceAuditionState("synthesizing");
+    try {
+      const staticBundle = selectedCar
+        ? await loadStaticCarBundle(selectedCar.id).catch(() => null)
+        : null;
+      const res = await synthesizeClipDirectorStudioNarration({
+        text,
+        voiceChoice: voiceConfig.aiVoiceChoice,
+        prebundledTtsMap: staticBundle?.tts,
+        geminiKey: settings.geminiApiKey,
+        geminiVoiceName: settings.geminiVoiceName,
+        elevenLabsKey: settings.elevenLabsApiKey,
+        elevenLabsVoiceId: settings.elevenLabsVoiceId,
+      });
+      if (!res.audioBuffer) {
+        setVoiceAuditionState("idle");
+        return;
+      }
+      setVoiceAuditionState("playing");
+      await playAudioBufferAudition(res.audioBuffer, 0, res.audioBuffer.duration, () =>
+        setVoiceAuditionState("idle"),
+      );
+    } catch (err: any) {
+      setVoiceAuditionState("idle");
+      setRenderError(err?.message || "Грешка при синтеза на гласа.");
+    }
+  };
+
+  // Re-analyze already-loaded Car Engine Sound buffer for optimal Startup + Best Throttle Gas Rev splice
+  const handleReanalyzeCarSound = () => {
+    if (!carSoundRawBuffer) return;
+    stopAudioAudition();
+    setAuditionState("idle");
+    const chCount = Math.max(1, carSoundRawBuffer.numberOfChannels);
+    const len = carSoundRawBuffer.length;
+    const mono = new Float32Array(len);
+    for (let ch = 0; ch < chCount; ch++) {
+      const data = carSoundRawBuffer.getChannelData(ch);
+      const scale = 1 / chCount;
+      for (let i = 0; i < len; i++) mono[i] += data[i] * scale;
+    }
+    const analysis = analyzeEngineStartupAndRevs(mono, carSoundRawBuffer.sampleRate, 5.6);
+    setCarSoundConfig((prev) => ({
+      ...prev,
+      enabled: true,
+      durationSec: Math.round(carSoundRawBuffer.duration * 100) / 100,
+      trimStartSec: analysis.recommendedTrimStartSec,
+      trimEndSec: analysis.recommendedTrimEndSec,
+      placement: "intro_hook",
+      detectedStartupSec: analysis.startupSec,
+      detectedIgnitionPeakSec: analysis.ignitionPeakSec,
+      detectedFirstGasSec: analysis.selectedGasStartSec ?? analysis.firstGasSec,
+      detectedPeakGasSec: analysis.peakGasSec,
+      detectedRevs: analysis.revMoments,
+      analysisSummaryBg: analysis.summaryBg,
+      spliceStartupWindow: analysis.spliceStartupWindow,
+      spliceRevWindow: analysis.spliceRevWindow,
+    }));
+    setCarSoundNotice(`✅ Преанализиран и изрязан двигател: ${analysis.summaryBg}!`);
+  };
+
   // Load dedicated Car Engine / Exhaust Sound file (MPEG-4, M4A, MP4, MOV, MP3, WAV, Voice Memos, extensionless iOS downloads)
   const handleUploadCarSound = async (
     file: File | null,
@@ -982,7 +1183,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
       const analysis = analyzeEngineStartupAndRevs(
         decoded.monoSamples,
         decoded.sampleRate,
-        5.2,
+        5.6,
       );
       setCarSoundFile(file);
       setCarSoundRawBuffer(decoded.buffer);
@@ -998,7 +1199,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         placement: "intro_hook",
         detectedStartupSec: analysis.startupSec,
         detectedIgnitionPeakSec: analysis.ignitionPeakSec,
-        detectedFirstGasSec: analysis.firstGasSec,
+        detectedFirstGasSec: analysis.selectedGasStartSec ?? analysis.firstGasSec,
         detectedPeakGasSec: analysis.peakGasSec,
         detectedRevs: analysis.revMoments,
         analysisSummaryBg: analysis.summaryBg,
@@ -1029,7 +1230,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
       const analysis = analyzeEngineStartupAndRevs(
         mono,
         audioBuf.sampleRate,
-        5.2,
+        5.6,
       );
       setCarSoundFile(null);
       setCarSoundRawBuffer(audioBuf);
@@ -1045,7 +1246,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         placement: "intro_hook",
         detectedStartupSec: analysis.startupSec,
         detectedIgnitionPeakSec: analysis.ignitionPeakSec,
-        detectedFirstGasSec: analysis.firstGasSec,
+        detectedFirstGasSec: analysis.selectedGasStartSec ?? analysis.firstGasSec,
         detectedPeakGasSec: analysis.peakGasSec,
         detectedRevs: analysis.revMoments,
         analysisSummaryBg: analysis.summaryBg,
@@ -1061,7 +1262,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     }
   };
 
-  // Audition Raw vs FX-Processed Car Engine Sound right inside the UI!
+  // Audition Raw Spliced Highlight vs FX-Processed Car Engine Sound right inside the UI!
   const handleAuditionCarSound = async (mode: "raw" | "fx") => {
     if (!carSoundRawBuffer) return;
     if (auditionState === mode) {
@@ -1070,14 +1271,17 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
       return;
     }
     stopAudioAudition();
+    setVoiceAuditionState("idle");
     if (mode === "raw") {
       setAuditionState("raw");
-      await playAudioBufferAudition(
-        carSoundRawBuffer,
-        carSoundConfig.trimStartSec,
-        carSoundConfig.trimEndSec,
-        () => setAuditionState("idle"),
-      );
+      try {
+        const rawSliced = await extractRawSplicedCarSoundBuffer(carSoundRawBuffer, carSoundConfig);
+        await playAudioBufferAudition(rawSliced, 0, rawSliced.duration, () =>
+          setAuditionState("idle"),
+        );
+      } catch {
+        setAuditionState("idle");
+      }
     } else {
       setAuditionState("processing");
       try {
@@ -1374,6 +1578,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
           dealerPhone: settings.branding.phone,
           dealerAddress: settings.branding.cityAndAddress,
           geminiApiKey: settings.geminiApiKey,
+          geminiVoiceName: settings.geminiVoiceName,
           elevenLabsApiKey: settings.elevenLabsApiKey,
           elevenLabsVoiceId: settings.elevenLabsVoiceId,
           prebundledTtsMap: staticBundle?.tts,
@@ -1822,6 +2027,19 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                     <Trash2 size={14} /> Изчисти ({clips.length})
                   </button>
                 )}
+                {clips.length > 0 && (
+                  <button
+                    id="btn-smart-trim-all-clips"
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={smartTrimBusy}
+                    onClick={() => void handleSmartAutoTrimAllClips()}
+                    title="Анализира остротата, стабилността и позицията на колата във всеки клип и изрязва най-добрите моменти без треперене"
+                  >
+                    <Scissors size={14} />{" "}
+                    {smartTrimBusy ? "Изрязвам..." : "Авто-изрежи най-добрите моменти"}
+                  </button>
+                )}
                 {clips.length >= 2 && (
                   <button
                     id="btn-sort-ext-to-int"
@@ -2078,6 +2296,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                                         0,
                                         Math.min(clip.trimEndSec - 0.3, Number(e.target.value) || 0),
                                       ),
+                                      autoTrimApplied: false,
                                     })
                                   }
                                 />
@@ -2097,6 +2316,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                                         clip.trimStartSec + 0.3,
                                         Math.min(clip.duration, Number(e.target.value) || clip.duration),
                                       ),
+                                      autoTrimApplied: false,
                                     })
                                   }
                                 />
@@ -2470,7 +2690,35 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                         <option value="none">Без AI диктор</option>
                       </select>
                     </label>
-                    <div className="form-field" style={{ justifyContent: "flex-end" }}>
+                    <div
+                      className="form-field"
+                      style={{
+                        justifyContent: "flex-end",
+                        flexDirection: "row",
+                        alignItems: "flex-end",
+                        gap: 8,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <button
+                        id="btn-audition-narrator"
+                        type="button"
+                        className={`btn btn-sm ${voiceAuditionState === "playing" ? "btn-primary" : "btn-secondary"}`}
+                        disabled={
+                          voiceAuditionState === "synthesizing" ||
+                          voiceConfig.aiVoiceChoice === "none" ||
+                          !voiceoverText.trim()
+                        }
+                        onClick={() => void handleAuditionNarratorVoice()}
+                        title="Чуй естествения български глас от Фото Студиото преди рендиране"
+                      >
+                        {voiceAuditionState === "playing" ? <Square size={13} /> : <Volume2 size={13} />}{" "}
+                        {voiceAuditionState === "synthesizing"
+                          ? "Синтезирам..."
+                          : voiceAuditionState === "playing"
+                            ? "Спри гласа"
+                            : "Чуй БГ диктора"}
+                      </button>
                       <button
                         type="button"
                         className="btn btn-secondary btn-sm"
@@ -2494,7 +2742,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                     <span>Текст за БГ диктора & субтитрите</span>
                     <textarea
                       className="form-textarea"
-                      rows={3}
+                      rows={4}
                       value={voiceoverText}
                       onChange={(e) => setVoiceoverText(e.target.value)}
                       placeholder="Сценарият се попълва автоматично от избраната обява и разпознатия интериор..."
@@ -2606,7 +2854,16 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                       <strong>Вгради звука: {carSoundConfig.filename}</strong>
                     </label>
 
-                    <div style={{ display: "flex", gap: 8 }}>
+                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                      <button
+                        id="btn-reanalyze-car-sound"
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={handleReanalyzeCarSound}
+                        title="Намира автоматично най-добрия старт на двигателя + най-силното подаване на газ и изрязва празния ход между тях"
+                      >
+                        <Scissors size={13} /> Авто-изрежи Старт + Газ
+                      </button>
                       <button
                         id="btn-audition-raw"
                         type="button"
@@ -2614,7 +2871,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                         onClick={() => void handleAuditionCarSound("raw")}
                       >
                         {auditionState === "raw" ? <Square size={13} /> : <Play size={13} />}
-                        Чуй ПРЕДИ (оригинал)
+                        Чуй ПРЕДИ (изрязан)
                       </button>
                       <button
                         id="btn-audition-fx"
