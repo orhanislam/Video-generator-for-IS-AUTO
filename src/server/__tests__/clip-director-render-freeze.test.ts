@@ -350,8 +350,8 @@ async function testWebCodecsRealtimeH264AndQueueWatchdogs() {
   const chosenLong = await selectOptimalH264EncoderConfig(1080, 1920, 30, 103.5);
   assert.ok(chosenLong, "Expected optimal H.264 config for 103.5s 17-clip timeline");
   assert.equal(chosenLong.latencyMode, "realtime", "Must enforce latencyMode='realtime' to disable B-frame stalls");
-  assert.equal(chosenLong.codec, "avc1.42e02a", "Must prefer B-frame-free Constrained Baseline first");
-  assert.equal(chosenLong.bitrate, 4_500_000, "103.5s timeline must use Jetsam-safe 4.5 Mbps adaptive bitrate");
+  assert.equal(chosenLong.codec, "avc1.64002a", "Must prefer High Profile CABAC with realtime B-frame-free mode first");
+  assert.equal(chosenLong.bitrate, 5_500_000, "103.5s timeline must use Jetsam-safe 5.5 Mbps adaptive bitrate");
 
   // Test wedged VideoEncoder queue (encodeQueueSize stuck at 9 forever) -> must NOT spin forever!
   const wedgedEncoder = {

@@ -119,9 +119,9 @@ export interface VideoAtmosphereAnalysis {
 
 export const DEFAULT_HALAL_AUDIO_CONFIG: HalalAudioConfig = {
   sfxEnabled: true,
-  sfxLevel: "subtle",
+  sfxLevel: "medium",
   ambienceMode: "outdoor_breeze",
-  ambienceLevel: "subtle",
+  ambienceLevel: "medium",
   dynamicZoneCrossfade: true,
 };
 
@@ -138,9 +138,9 @@ export function resolveHalalAudioConfig(
       : DEFAULT_HALAL_AUDIO_CONFIG.ambienceMode;
 
   const sfxLevel: HalalAudioLevel =
-    branding?.halalSfxLevel === "medium" ? "medium" : "subtle";
+    branding?.halalSfxLevel === "subtle" ? "subtle" : "medium";
   const ambienceLevel: HalalAudioLevel =
-    branding?.halalAmbienceLevel === "medium" ? "medium" : "subtle";
+    branding?.halalAmbienceLevel === "subtle" ? "subtle" : "medium";
 
   return {
     sfxEnabled: branding?.halalSfxEnabled !== false,
@@ -447,9 +447,9 @@ export function buildHalalSfxCuesFromShots(
     const clampedT = Math.max(0.02, Math.min(totalDurationSec - 0.18, Number(timeSec.toFixed(3))));
     let scale = baseScale;
     if (isWindowOverlapping(clampedT, engineWindows, 0.05)) {
-      scale *= 0.24;
+      scale *= 0.28;
     } else if (isWindowOverlapping(clampedT, speechWindows, 0.04)) {
-      scale *= 0.58;
+      scale *= 0.72;
     }
     cues.push({
       timeSec: clampedT,
@@ -469,7 +469,7 @@ export function buildHalalSfxCuesFromShots(
         firstShot.shotTag && INTERIOR_SEAT_TAG_RE.test(firstShot.shotTag)
           ? "leather_brush"
           : "intro_shutter";
-      pushCue(0.03, openKind, openKind === "intro_shutter" ? 0.72 : 0.85);
+      pushCue(0.03, openKind, openKind === "intro_shutter" ? 0.85 : 0.92);
     } else {
       pushCue(0.03, "intro_shutter", 1.0);
     }
@@ -487,7 +487,7 @@ export function buildHalalSfxCuesFromShots(
 
     if (prev.zone === "exterior" && curr.zone === "interior") {
       // Entering trunk vs entering luxury passenger cabin
-      if (t - lastCueSec >= 0.72) {
+      if (t - lastCueSec >= 0.62) {
         const isTrunk = Boolean(curr.shotTag && /int_trunk/i.test(curr.shotTag));
         pushCue(
           Math.max(0.24, t - 0.05),
@@ -497,53 +497,53 @@ export function buildHalalSfxCuesFromShots(
       }
     } else if (prev.zone === "interior" && curr.zone === "exterior") {
       // Stepping back outside to exterior / road presence
-      if (t - lastCueSec >= 0.88) {
+      if (t - lastCueSec >= 0.68) {
         pushCue(
           Math.max(0.25, t - (isWhip ? 0.05 : 0.06)),
           isWhip ? "whip_air_whoosh" : "air_whoosh",
-          isWhip ? 0.95 : 1.0,
+          1.0,
         );
       }
     } else if (curr.isContinuationCut && prev.zone === curr.zone) {
       // Continuation crop cut of the same clip: only accent intentional whip-zoom punch-ins
-      if (isWhip && t - lastCueSec >= 1.55) {
-        pushCue(Math.max(0.25, t - 0.045), "whip_air_whoosh", 0.72);
+      if (isWhip && t - lastCueSec >= 1.15) {
+        pushCue(Math.max(0.25, t - 0.045), "whip_air_whoosh", 0.82);
       }
     } else if (curr.zone === "interior" && prev.zone === "interior") {
       // Cabin-to-cabin shot progression: tailor foley to exact interior part!
-      const minGap = isWhip ? 1.25 : 1.45;
+      const minGap = isWhip ? 0.82 : 0.96;
       if (t - lastCueSec >= minGap) {
         if (curr.shotTag && /int_trunk/i.test(curr.shotTag)) {
-          pushCue(Math.max(0.25, t - 0.04), "trunk_hatch_close", 0.85);
+          pushCue(Math.max(0.25, t - 0.04), "trunk_hatch_close", 0.92);
         } else if (curr.shotTag && INTERIOR_SEAT_TAG_RE.test(curr.shotTag)) {
-          pushCue(Math.max(0.25, t - 0.03), "leather_brush", 0.95);
+          pushCue(Math.max(0.25, t - 0.03), "leather_brush", 0.98);
         } else if (curr.shotTag && INTERIOR_TECH_TAG_RE.test(curr.shotTag)) {
-          pushCue(Math.max(0.25, t - 0.012), "latch_click", 0.95);
+          pushCue(Math.max(0.25, t - 0.012), "latch_click", 0.98);
         } else if (isWhip) {
-          pushCue(Math.max(0.25, t - 0.045), "air_whoosh", 0.72);
+          pushCue(Math.max(0.25, t - 0.045), "air_whoosh", 0.84);
         } else {
-          pushCue(Math.max(0.25, t - 0.025), "leather_brush", 0.78);
+          pushCue(Math.max(0.25, t - 0.025), "leather_brush", 0.88);
         }
       }
     } else {
       // Exterior-to-exterior shot progression
-      const minGap = isWhip ? 1.32 : 1.72;
+      const minGap = isWhip ? 0.85 : 1.04;
       if (t - lastCueSec >= minGap) {
         const isCloseUp = Boolean(
           curr.shotTag && EXTERIOR_CLOSEUP_TAG_RE.test(curr.shotTag),
         );
         if (isWhip) {
-          pushCue(Math.max(0.25, t - 0.05), "whip_air_whoosh", 0.92);
+          pushCue(Math.max(0.25, t - 0.05), "whip_air_whoosh", 0.96);
         } else if (isCloseUp) {
           const isStaticMacro =
             typeof curr.motionScore === "number" && curr.motionScore < 0.052;
           pushCue(
             Math.max(0.25, t - 0.015),
             isStaticMacro ? "intro_shutter" : "latch_click",
-            isStaticMacro ? 0.62 : 0.92,
+            isStaticMacro ? 0.78 : 0.95,
           );
         } else {
-          pushCue(Math.max(0.25, t - 0.06), "air_whoosh", 0.95);
+          pushCue(Math.max(0.25, t - 0.06), "air_whoosh", 0.96);
         }
       }
     }
@@ -680,7 +680,9 @@ function generateNaturalAmbienceBed(params: {
   let dropHp = 0;
   let dropLp = 0;
 
-  const baseHpHz = mode === "gentle_rain" ? 150 : tone === "stealth_moody" ? 54 : 62;
+  let airLp = 0;
+
+  const baseHpHz = mode === "gentle_rain" ? 150 : tone === "stealth_moody" ? 58 : 68;
   const hpCoeff = Math.exp((-2 * Math.PI * baseHpHz) / sampleRate);
   const gustRate = 1 / (sampleRate * 1.4);
   const walkRate = 1 / (sampleRate * 0.9);
@@ -690,13 +692,13 @@ function generateNaturalAmbienceBed(params: {
       ? Math.round(params.outroStartSec * sampleRate)
       : lengthSamples;
 
-  // Spectral contour presets matched to optical visual atmosphere
+  // Spectral contour presets matched to optical visual atmosphere (audible on phone speakers & headphones)
   const breezeBaseHz =
-    tone === "golden_warm" ? 355 : tone === "stealth_moody" ? 295 : 435;
+    tone === "golden_warm" ? 510 : tone === "stealth_moody" ? 420 : 620;
   const breezeSpanHz =
-    tone === "golden_warm" ? 370 : tone === "stealth_moody" ? 280 : 490;
+    tone === "golden_warm" ? 640 : tone === "stealth_moody" ? 490 : 780;
   const breezeGustDepth =
-    tone === "stealth_moody" ? 1.15 : tone === "golden_warm" ? 1.55 : 1.9;
+    tone === "stealth_moody" ? 1.15 : tone === "golden_warm" ? 1.55 : 1.85;
 
   for (let i = 0; i < lengthSamples; i++) {
     const white = rand();
@@ -720,63 +722,70 @@ function generateNaturalAmbienceBed(params: {
     let sample = 0;
 
     if (mode === "outdoor_breeze") {
-      // Outside: open-air breeze shaped to daylight/sunset/moody tone.
-      // Inside cabin (intMix -> 1): wind gusts disappear behind closed car glass into warm quiet cabin_air!
-      const extCutHz = Math.max(190, Math.min(840, breezeBaseHz + cutoffWalk * breezeSpanHz));
-      const intCutHz = Math.max(185, Math.min(460, 305 + cutoffWalk * 190));
+      // Outside: open-air breeze shaped to daylight/sunset/moody tone with gentle upper-air breath (350..2200 Hz).
+      // Inside cabin (intMix -> 1): upper wind breath disappears behind double-glazed glass into quiet cabin_air!
+      const extCutHz = Math.max(300, Math.min(1650, breezeBaseHz + cutoffWalk * breezeSpanHz));
+      const intCutHz = Math.max(200, Math.min(470, 315 + cutoffWalk * 185));
       const cutHz = extCutHz * (1 - intMix) + intCutHz * intMix;
 
-      const extGust = Math.max(0.55, Math.min(1.45, 0.95 + gustSmooth * breezeGustDepth));
+      const extGust = Math.max(0.58, Math.min(1.45, 0.96 + gustSmooth * breezeGustDepth));
       const gustMod = extGust * (1 - intMix) + 0.96 * intMix;
-      const zoneInsulation = 1.0 - intMix * 0.28;
+      const zoneInsulation = 1.0 - intMix * 0.3;
 
       const a = 1 - Math.exp((-2 * Math.PI * cutHz) / sampleRate);
       lp1 += a * (pink - lp1);
       lp2 += a * (lp1 - lp2);
 
-      const hpOut = hpCoeff * (hpPrevOut + lp2 - hpPrevIn);
-      hpPrevIn = lp2;
+      const upperAirCutHz = Math.min(2350, extCutHz * 1.55);
+      const aAir = 1 - Math.exp((-2 * Math.PI * upperAirCutHz) / sampleRate);
+      const airSrc = pink * 0.85 + white * 0.045;
+      airLp += aAir * (airSrc - airLp);
+      const blendedBreeze = lp2 * 0.78 + airLp * (0.34 * (1 - intMix * 0.9));
+
+      const hpOut = hpCoeff * (hpPrevOut + blendedBreeze - hpPrevIn);
+      hpPrevIn = blendedBreeze;
       hpPrevOut = hpOut;
       sample = hpOut * gustMod * 1.45 * zoneInsulation;
     } else if (mode === "gentle_rain") {
       // Outside: soft calm natural rain bed + sparse water micro-droplets.
       // Inside cabin (intMix -> 1): rain becomes muffled (< 580 Hz) through insulated windshield glass!
-      const extCutHz = Math.max(1800, Math.min(3400, 2500 + cutoffWalk * 900));
-      const intCutHz = Math.max(360, Math.min(680, 510 + cutoffWalk * 180));
+      const extCutHz = Math.max(1950, Math.min(3650, 2650 + cutoffWalk * 950));
+      const intCutHz = Math.max(350, Math.min(660, 500 + cutoffWalk * 175));
       const cutHz = extCutHz * (1 - intMix) + intCutHz * intMix;
 
       const a = 1 - Math.exp((-2 * Math.PI * cutHz) / sampleRate);
-      const bed = pink * (0.8 + intMix * 0.14) + white * (0.08 * (1 - intMix * 0.85));
+      const bed = pink * (0.8 + intMix * 0.14) + white * (0.09 * (1 - intMix * 0.86));
       lp1 += a * (bed - lp1);
       lp2 += a * (lp1 - lp2);
-      const filteredRain = lp1 * (1 - intMix * 0.65) + lp2 * (intMix * 0.65);
+      const filteredRain = lp1 * (1 - intMix * 0.68) + lp2 * (intMix * 0.68);
 
       const hpOut = hpCoeff * (hpPrevOut + filteredRain - hpPrevIn);
       hpPrevIn = filteredRain;
       hpPrevOut = hpOut;
 
-      // Occasional tiny soft droplet impulse (muted by 82% when inside closed cabin)
-      if (Math.abs(rand()) > 0.99965) {
-        dropEnv = Math.min(1, dropEnv + 0.35 + Math.abs(rand()) * 0.35);
+      // Occasional tiny soft droplet impulse (muted by 84% when inside closed cabin)
+      if (Math.abs(rand()) > 0.9996) {
+        dropEnv = Math.min(1, dropEnv + 0.36 + Math.abs(rand()) * 0.36);
       }
       dropEnv *= Math.exp(-1 / (sampleRate * 0.0032));
       const dWhite = rand() * dropEnv;
       dropLp += 0.28 * (dWhite - dropLp);
       dropHp = 0.84 * (dropHp + dropLp - dWhite * 0.15);
 
-      const dropMix = 0.22 * (1 - intMix * 0.82);
+      const dropMix = 0.24 * (1 - intMix * 0.84);
       const rainSwell = Math.max(0.82, Math.min(1.18, 1.0 + gustSmooth * 0.8 * (1 - intMix * 0.5)));
-      const cabinInsulation = 1.0 - intMix * 0.24;
+      const cabinInsulation = 1.0 - intMix * 0.25;
       sample = (hpOut * 0.82 + dropHp * dropMix) * rainSwell * cabinInsulation;
     } else {
-      // "cabin_air": ultra-smooth warm natural luxury cabin / showroom air texture (75..520 Hz)
-      const baseCabinHz = tone === "stealth_moody" ? 285 : 340;
-      const cutHz = Math.max(185, Math.min(540, baseCabinHz + cutoffWalk * 250));
+      // "cabin_air": smooth warm natural luxury cabin / showroom air texture (80..860 Hz)
+      const baseCabinHz = tone === "stealth_moody" ? 360 : 445;
+      const cutHz = Math.max(240, Math.min(860, baseCabinHz + cutoffWalk * 290));
       const a = 1 - Math.exp((-2 * Math.PI * cutHz) / sampleRate);
       lp1 += a * (pink - lp1);
       lp2 += a * (lp1 - lp2);
-      const hpOut = hpCoeff * (hpPrevOut + lp2 - hpPrevIn);
-      hpPrevIn = lp2;
+      const cabinBlended = lp2 * 0.8 + lp1 * 0.24;
+      const hpOut = hpCoeff * (hpPrevOut + cabinBlended - hpPrevIn);
+      hpPrevIn = cabinBlended;
       hpPrevOut = hpOut;
       sample = hpOut * 1.35;
     }
@@ -794,21 +803,44 @@ function generateNaturalAmbienceBed(params: {
     out[i] = sample * edgeGain;
   }
 
-  // Normalize bed RMS to a consistent reference (-20 dBFS RMS before user level gain)
+  // Normalize bed RMS to a consistent audible reference (-17.7 dBFS RMS before user level gain)
   let sumSq = 0;
   for (let i = 0; i < out.length; i++) sumSq += out[i] * out[i];
   const rms = Math.sqrt(sumSq / Math.max(1, out.length));
   if (rms > 1e-6) {
-    const scale = 0.1 / rms;
+    const scale = 0.13 / rms;
     for (let i = 0; i < out.length; i++) out[i] *= scale;
   }
 
   return out;
 }
 
+function stampNormalizedAperiodicImpulse(
+  target: Float32Array,
+  startSample: number,
+  impulse: Float32Array,
+  targetPeak: number,
+): void {
+  if (targetPeak <= 0 || impulse.length === 0) return;
+  let rawPeak = 0;
+  for (let i = 0; i < impulse.length; i++) {
+    const a = Math.abs(impulse[i]);
+    if (a > rawPeak) rawPeak = a;
+  }
+  if (rawPeak <= 1e-7) return;
+  const scale = targetPeak / rawPeak;
+  for (let i = 0; i < impulse.length; i++) {
+    const idx = startSample + i;
+    if (idx < 0 || idx >= target.length) continue;
+    target[idx] += impulse[i] * scale;
+  }
+}
+
 /**
  * Adds a single pure non-musical natural foley SFX directly into `target` at `startSample`.
  * 100% aperiodic noise + physical damping envelopes — ZERO sinusoidal or pitched oscillators!
+ * Each physical impulse is peak-calibrated so `gain = 1.0` delivers `0.80..0.92` true peak
+ * with clear mid-band presence on both smartphone speakers and studio headphones.
  */
 export function stampHalalFoleySfx(
   target: Float32Array,
@@ -818,235 +850,258 @@ export function stampHalalFoleySfx(
   gain: number,
   seed: number,
 ): void {
+  if (gain <= 0) return;
   const rand = createNoisePrng(seed);
 
   if (kind === "intro_shutter") {
-    // Crisp authentic DSLR mechanical shutter (mirror flip + curtain tap, 55ms, zero pitch)
-    const durSamples = Math.round(sampleRate * 0.055);
-    const secondOffset = Math.round(sampleRate * 0.017);
+    // Crisp authentic DSLR mechanical shutter (mirror flip + curtain tap, 62ms, zero pitch)
+    const durSamples = Math.round(sampleRate * 0.062);
+    const secondOffset = Math.round(sampleRate * 0.018);
+    const imp = new Float32Array(durSamples);
     let lp1 = 0;
     let hp1 = 0;
     let prevIn = 0;
-    const hpA = Math.exp((-2 * Math.PI * 1150) / sampleRate);
-    const lpA = 1 - Math.exp((-2 * Math.PI * 4600) / sampleRate);
+    const hpA = Math.exp((-2 * Math.PI * 820) / sampleRate);
+    const lpA = 1 - Math.exp((-2 * Math.PI * 4800) / sampleRate);
 
     for (let i = 0; i < durSamples; i++) {
-      const idx = startSample + i;
-      if (idx < 0 || idx >= target.length) continue;
-
       const t1 = i / sampleRate;
-      const env1 = Math.min(1, t1 / 0.0014) * Math.exp(-t1 / 0.0065);
+      const env1 = Math.min(1, t1 / 0.0014) * Math.exp(-t1 / 0.0072);
       let env2 = 0;
       if (i >= secondOffset) {
         const t2 = (i - secondOffset) / sampleRate;
-        env2 = Math.min(1, t2 / 0.0011) * Math.exp(-t2 / 0.0052) * 0.78;
+        env2 = Math.min(1, t2 / 0.0011) * Math.exp(-t2 / 0.0058) * 0.82;
       }
 
       const raw = rand() * (env1 + env2);
       lp1 += lpA * (raw - lp1);
       hp1 = hpA * (hp1 + lp1 - prevIn);
       prevIn = lp1;
-      target[idx] += hp1 * gain * 0.55;
+      imp[i] = hp1;
     }
+    stampNormalizedAperiodicImpulse(target, startSample, imp, 0.88 * gain);
     return;
   }
 
   if (kind === "car_door_close") {
-    // Solid damped luxury car door close (low-frequency air thud + brief double latch click, 175ms)
+    // Solid damped luxury car door close (low-frequency air thud + mid-door panel body + brief double latch, 185ms)
     // Purely aperiodic filtered noise — ZERO sine oscillator / ZERO tonal sub-drop!
-    const durSamples = Math.round(sampleRate * 0.175);
-    const latch1At = Math.round(sampleRate * 0.012);
-    const latch2At = Math.round(sampleRate * 0.032);
+    const durSamples = Math.round(sampleRate * 0.185);
+    const latch1At = Math.round(sampleRate * 0.011);
+    const latch2At = Math.round(sampleRate * 0.031);
+    const imp = new Float32Array(durSamples);
 
     let thudLp1 = 0;
     let thudLp2 = 0;
     let thudHp = 0;
     let thudPrev = 0;
-    const thudLpA = 1 - Math.exp((-2 * Math.PI * 145) / sampleRate);
-    const thudHpA = Math.exp((-2 * Math.PI * 42) / sampleRate);
+    const thudLpA = 1 - Math.exp((-2 * Math.PI * 165) / sampleRate);
+    const thudHpA = Math.exp((-2 * Math.PI * 44) / sampleRate);
+
+    let bodyLp = 0;
+    let bodyHp = 0;
+    let bodyPrev = 0;
+    const bodyLpA = 1 - Math.exp((-2 * Math.PI * 520) / sampleRate);
+    const bodyHpA = Math.exp((-2 * Math.PI * 155) / sampleRate);
 
     let clickLp = 0;
     let clickHp = 0;
     let clickPrev = 0;
-    const clickLpA = 1 - Math.exp((-2 * Math.PI * 3400) / sampleRate);
-    const clickHpA = Math.exp((-2 * Math.PI * 1350) / sampleRate);
+    const clickLpA = 1 - Math.exp((-2 * Math.PI * 3600) / sampleRate);
+    const clickHpA = Math.exp((-2 * Math.PI * 1200) / sampleRate);
 
     for (let i = 0; i < durSamples; i++) {
-      const idx = startSample + i;
-      if (idx < 0 || idx >= target.length) continue;
-
       const t = i / sampleRate;
-      const thudEnv = Math.min(1, t / 0.006) * Math.exp(-t / 0.038);
+      const thudEnv = Math.min(1, t / 0.006) * Math.exp(-t / 0.04);
       const nThud = rand() * thudEnv;
       thudLp1 += thudLpA * (nThud - thudLp1);
       thudLp2 += thudLpA * (thudLp1 - thudLp2);
       thudHp = thudHpA * (thudHp + thudLp2 - thudPrev);
       thudPrev = thudLp2;
 
+      const bodyEnv = Math.min(1, t / 0.0035) * Math.exp(-t / 0.024);
+      const nBody = rand() * bodyEnv;
+      bodyLp += bodyLpA * (nBody - bodyLp);
+      bodyHp = bodyHpA * (bodyHp + bodyLp - bodyPrev);
+      bodyPrev = bodyLp;
+
       let clickEnv = 0;
       if (i >= latch1At) {
         const tc1 = (i - latch1At) / sampleRate;
-        clickEnv += Math.min(1, tc1 / 0.001) * Math.exp(-tc1 / 0.0045) * 0.52;
+        clickEnv += Math.min(1, tc1 / 0.001) * Math.exp(-tc1 / 0.005) * 0.58;
       }
       if (i >= latch2At) {
         const tc2 = (i - latch2At) / sampleRate;
-        clickEnv += Math.min(1, tc2 / 0.001) * Math.exp(-tc2 / 0.0055) * 0.36;
+        clickEnv += Math.min(1, tc2 / 0.001) * Math.exp(-tc2 / 0.006) * 0.42;
       }
       const nClick = rand() * clickEnv;
       clickLp += clickLpA * (nClick - clickLp);
       clickHp = clickHpA * (clickHp + clickLp - clickPrev);
       clickPrev = clickLp;
 
-      target[idx] += (thudHp * 2.7 + clickHp * 0.42) * gain;
+      imp[i] = thudHp * 2.2 + bodyHp * 1.15 + clickHp * 0.65;
     }
+    stampNormalizedAperiodicImpulse(target, startSample, imp, 0.92 * gain);
     return;
   }
 
   if (kind === "trunk_hatch_close") {
-    // Deeper damped SUV/sedan trunk tailgate seal + soft mechanical latch lock (205ms, zero pitch)
-    const durSamples = Math.round(sampleRate * 0.205);
-    const latchAt = Math.round(sampleRate * 0.026);
+    // Deeper damped SUV/sedan trunk tailgate seal + mid-body thump + mechanical latch lock (210ms, zero pitch)
+    const durSamples = Math.round(sampleRate * 0.21);
+    const latchAt = Math.round(sampleRate * 0.025);
+    const imp = new Float32Array(durSamples);
 
     let thudLp1 = 0;
     let thudLp2 = 0;
     let thudHp = 0;
     let thudPrev = 0;
-    const thudLpA = 1 - Math.exp((-2 * Math.PI * 122) / sampleRate);
+    const thudLpA = 1 - Math.exp((-2 * Math.PI * 140) / sampleRate);
     const thudHpA = Math.exp((-2 * Math.PI * 38) / sampleRate);
+
+    let bodyLp = 0;
+    let bodyHp = 0;
+    let bodyPrev = 0;
+    const bodyLpA = 1 - Math.exp((-2 * Math.PI * 450) / sampleRate);
+    const bodyHpA = Math.exp((-2 * Math.PI * 140) / sampleRate);
 
     let latchLp = 0;
     let latchHp = 0;
     let latchPrev = 0;
-    const latchLpA = 1 - Math.exp((-2 * Math.PI * 2800) / sampleRate);
-    const latchHpA = Math.exp((-2 * Math.PI * 1100) / sampleRate);
+    const latchLpA = 1 - Math.exp((-2 * Math.PI * 3000) / sampleRate);
+    const latchHpA = Math.exp((-2 * Math.PI * 980) / sampleRate);
 
     for (let i = 0; i < durSamples; i++) {
-      const idx = startSample + i;
-      if (idx < 0 || idx >= target.length) continue;
       const t = i / sampleRate;
 
-      const airSealEnv = Math.min(1, t / 0.009) * Math.exp(-t / 0.048);
+      const airSealEnv = Math.min(1, t / 0.008) * Math.exp(-t / 0.048);
       const nThud = rand() * airSealEnv;
       thudLp1 += thudLpA * (nThud - thudLp1);
       thudLp2 += thudLpA * (thudLp1 - thudLp2);
       thudHp = thudHpA * (thudHp + thudLp2 - thudPrev);
       thudPrev = thudLp2;
 
+      const bodyEnv = Math.min(1, t / 0.0045) * Math.exp(-t / 0.028);
+      const nBody = rand() * bodyEnv;
+      bodyLp += bodyLpA * (nBody - bodyLp);
+      bodyHp = bodyHpA * (bodyHp + bodyLp - bodyPrev);
+      bodyPrev = bodyLp;
+
       let latchEnv = 0;
       if (i >= latchAt) {
         const tl = (i - latchAt) / sampleRate;
-        latchEnv = Math.min(1, tl / 0.0012) * Math.exp(-tl / 0.0062) * 0.56;
+        latchEnv = Math.min(1, tl / 0.0012) * Math.exp(-tl / 0.0068) * 0.62;
       }
       const nLatch = rand() * latchEnv;
       latchLp += latchLpA * (nLatch - latchLp);
       latchHp = latchHpA * (latchHp + latchLp - latchPrev);
       latchPrev = latchLp;
 
-      target[idx] += (thudHp * 2.55 + latchHp * 0.4) * gain;
+      imp[i] = thudHp * 2.15 + bodyHp * 1.1 + latchHp * 0.6;
     }
+    stampNormalizedAperiodicImpulse(target, startSample, imp, 0.9 * gain);
     return;
   }
 
   if (kind === "latch_click") {
-    // Whisper-soft tactile luxury switchgear / console mechanical click (28ms)
-    const durSamples = Math.round(sampleRate * 0.03);
+    // Crisp tactile luxury switchgear / console mechanical click (34ms)
+    const durSamples = Math.round(sampleRate * 0.034);
+    const imp = new Float32Array(durSamples);
     let lp = 0;
     let hp = 0;
     let prev = 0;
-    const lpA = 1 - Math.exp((-2 * Math.PI * 3900) / sampleRate);
-    const hpA = Math.exp((-2 * Math.PI * 1500) / sampleRate);
+    const lpA = 1 - Math.exp((-2 * Math.PI * 4200) / sampleRate);
+    const hpA = Math.exp((-2 * Math.PI * 1150) / sampleRate);
 
     for (let i = 0; i < durSamples; i++) {
-      const idx = startSample + i;
-      if (idx < 0 || idx >= target.length) continue;
       const t = i / sampleRate;
-      const env = Math.min(1, t / 0.0012) * Math.exp(-t / 0.0055);
+      const env = Math.min(1, t / 0.0012) * Math.exp(-t / 0.0062);
       const n = rand() * env;
       lp += lpA * (n - lp);
       hp = hpA * (hp + lp - prev);
       prev = lp;
-      target[idx] += hp * gain * 0.36;
+      imp[i] = hp;
     }
+    stampNormalizedAperiodicImpulse(target, startSample, imp, 0.8 * gain);
     return;
   }
 
   if (kind === "leather_brush") {
-    // Soft luxury Nappa leather / Alcantara cabin seat brush settle (115ms, warm aperiodic friction)
-    const durSamples = Math.round(sampleRate * 0.115);
+    // Soft luxury Nappa leather / Alcantara cabin seat brush settle (125ms, warm aperiodic friction)
+    const durSamples = Math.round(sampleRate * 0.125);
+    const imp = new Float32Array(durSamples);
     let lp1 = 0;
     let lp2 = 0;
     let hp = 0;
     let prev = 0;
-    const hpA = Math.exp((-2 * Math.PI * 460) / sampleRate);
-    const lpA = 1 - Math.exp((-2 * Math.PI * 2350) / sampleRate);
+    const hpA = Math.exp((-2 * Math.PI * 380) / sampleRate);
+    const lpA = 1 - Math.exp((-2 * Math.PI * 2750) / sampleRate);
 
     for (let i = 0; i < durSamples; i++) {
-      const idx = startSample + i;
-      if (idx < 0 || idx >= target.length) continue;
       const u = i / Math.max(1, durSamples - 1);
       // Fast gentle onset (first 22%), silky organic decay
-      const env = Math.pow(Math.sin(Math.PI * Math.pow(u, 0.72)), 1.6);
+      const env = Math.pow(Math.sin(Math.PI * Math.pow(u, 0.72)), 1.55);
       const n = rand() * env;
       lp1 += lpA * (n - lp1);
       lp2 += lpA * (lp1 - lp2);
       hp = hpA * (hp + lp2 - prev);
       prev = lp2;
-      target[idx] += hp * gain * 0.42;
+      imp[i] = hp;
     }
+    stampNormalizedAperiodicImpulse(target, startSample, imp, 0.8 * gain);
     return;
   }
 
   if (kind === "whip_air_whoosh") {
-    // Dynamic cinema speed-ramp whip air rush (145ms, punchy velocity peak, non-resonant 2-pole air filter)
-    const durSamples = Math.round(sampleRate * 0.145);
+    // Dynamic cinema speed-ramp whip air rush (155ms, punchy velocity peak, non-resonant 2-pole air filter)
+    const durSamples = Math.round(sampleRate * 0.155);
+    const imp = new Float32Array(durSamples);
     let lp1 = 0;
     let lp2 = 0;
     let hp = 0;
     let prev = 0;
-    const hpA = Math.exp((-2 * Math.PI * 280) / sampleRate);
+    const hpA = Math.exp((-2 * Math.PI * 235) / sampleRate);
 
     for (let i = 0; i < durSamples; i++) {
-      const idx = startSample + i;
-      if (idx < 0 || idx >= target.length) continue;
       const u = i / Math.max(1, durSamples - 1);
       // Asymmetric velocity curve peaking around 34% of the whip transition
       const skewed = Math.sin(Math.PI * Math.pow(u, 0.68));
       const env = skewed * skewed;
-      const cutHz = 340 + 1850 * env;
+      const cutHz = 360 + 2200 * env;
       const lpA = 1 - Math.exp((-2 * Math.PI * cutHz) / sampleRate);
       const n = rand() * env;
       lp1 += lpA * (n - lp1);
       lp2 += lpA * (lp1 - lp2);
       hp = hpA * (hp + lp2 - prev);
       prev = lp2;
-      target[idx] += hp * gain * 0.54;
+      imp[i] = hp;
     }
+    stampNormalizedAperiodicImpulse(target, startSample, imp, 0.88 * gain);
     return;
   }
 
-  // "air_whoosh": soft unpitched natural air breath (190ms, non-resonant broad envelope)
-  const durSamples = Math.round(sampleRate * 0.19);
+  // "air_whoosh": smooth unpitched natural air breath (195ms, non-resonant broad envelope)
+  const durSamples = Math.round(sampleRate * 0.195);
+  const imp = new Float32Array(durSamples);
   let lp1 = 0;
   let lp2 = 0;
   let hp = 0;
   let prev = 0;
-  const hpA = Math.exp((-2 * Math.PI * 240) / sampleRate);
+  const hpA = Math.exp((-2 * Math.PI * 205) / sampleRate);
 
   for (let i = 0; i < durSamples; i++) {
-    const idx = startSample + i;
-    if (idx < 0 || idx >= target.length) continue;
     const u = i / Math.max(1, durSamples - 1);
     const bell = Math.sin(Math.PI * u);
     const env = bell * bell;
-    const cutHz = 360 + 1150 * env;
+    const cutHz = 380 + 1480 * env;
     const lpA = 1 - Math.exp((-2 * Math.PI * cutHz) / sampleRate);
     const n = rand() * env;
     lp1 += lpA * (n - lp1);
     lp2 += lpA * (lp1 - lp2);
     hp = hpA * (hp + lp2 - prev);
     prev = lp2;
-    target[idx] += hp * gain * 0.48;
+    imp[i] = hp;
   }
+  stampNormalizedAperiodicImpulse(target, startSample, imp, 0.84 * gain);
 }
 
 /**
@@ -1156,9 +1211,9 @@ export function mixHalalNaturalAudioIntoNarration(params: {
       dynamicZoneCrossfade: atmosphere.dynamicZoneCrossfade,
       seed,
     });
-    const baseAmbGain = cfg.ambienceLevel === "medium" ? 0.52 : 0.3;
+    const baseAmbGain = cfg.ambienceLevel === "medium" ? 0.66 : 0.44;
     for (let i = 0; i < out.length; i++) {
-      const duck = 1 - voiceEnv[i] * 0.34;
+      const duck = 1 - voiceEnv[i] * 0.3;
       out[i] += bed[i] * baseAmbGain * duck;
     }
   }
@@ -1167,7 +1222,7 @@ export function mixHalalNaturalAudioIntoNarration(params: {
   if (cfg.sfxEnabled) {
     const sfxLayer = new Float32Array(voicePcm.length);
     const cues = buildHalalSfxCuesFromShots(shots, totalDurationSec);
-    const baseSfxGain = cfg.sfxLevel === "medium" ? 0.34 : 0.21;
+    const baseSfxGain = cfg.sfxLevel === "medium" ? 0.54 : 0.38;
 
     for (let i = 0; i < cues.length; i++) {
       const cue = cues[i];
@@ -1186,7 +1241,7 @@ export function mixHalalNaturalAudioIntoNarration(params: {
     }
 
     for (let i = 0; i < out.length; i++) {
-      const duck = 1 - voiceEnv[i] * 0.25;
+      const duck = 1 - voiceEnv[i] * 0.18;
       out[i] += sfxLayer[i] * duck;
     }
   }
@@ -1253,14 +1308,14 @@ export function synthesizeHalalStudioAtmosphereStereo(params: {
     totalSamples,
     sampleRate,
     params.engineWindows,
-    0.18,
+    0.2,
   );
 
   let hasOutput = false;
 
   // 1. Mid/Side Mono-Compatible Stereo Natural Atmosphere Bed
-  // L = Mid * 0.92 + Side * 0.22, R = Mid * 0.92 - Side * 0.22
-  // When collapsed to mono on phone speakers: (L + R)/2 = Mid * 0.92 (100% zero phase cancellation!)
+  // L = Mid * 0.96 + Side * 0.24, R = Mid * 0.96 - Side * 0.24
+  // When collapsed to mono on phone speakers: (L + R)/2 = Mid * 0.96 (100% zero phase cancellation!)
   if (atmosphere.resolvedExteriorMode !== "none") {
     const midBed = generateNaturalAmbienceBed({
       lengthSamples: totalSamples,
@@ -1283,14 +1338,14 @@ export function synthesizeHalalStudioAtmosphereStereo(params: {
       seed: (seed ^ 0x6a09e667) >>> 0,
     });
 
-    const baseAmbGain = params.level === "medium" ? 0.48 : 0.28;
+    const baseAmbGain = params.level === "medium" ? 0.66 : 0.44;
     for (let i = 0; i < totalSamples; i++) {
       const vEnv = voiceEnv && i < voiceEnv.length ? voiceEnv[i] : 0;
-      const vDuck = 1 - vEnv * 0.38;
+      const vDuck = 1 - vEnv * 0.32;
       const eDuck = engineDuck ? engineDuck[i] : 1.0;
       const g = baseAmbGain * vDuck * eDuck;
-      const m = midBed[i] * 0.92 * g;
-      const s = sideBed[i] * 0.22 * g;
+      const m = midBed[i] * 0.96 * g;
+      const s = sideBed[i] * 0.24 * g;
       left[i] += m + s;
       right[i] += m - s;
     }
@@ -1309,7 +1364,7 @@ export function synthesizeHalalStudioAtmosphereStereo(params: {
     if (cues.length > 0) {
       const sfxL = new Float32Array(totalSamples);
       const sfxR = new Float32Array(totalSamples);
-      const baseSfxGain = params.level === "medium" ? 0.35 : 0.22;
+      const baseSfxGain = params.level === "medium" ? 0.54 : 0.38;
 
       for (let i = 0; i < cues.length; i++) {
         const cue = cues[i];
@@ -1332,7 +1387,7 @@ export function synthesizeHalalStudioAtmosphereStereo(params: {
           const dst = startSample + k;
           if (dst >= totalSamples) break;
           const vEnv = voiceEnv && dst < voiceEnv.length ? voiceEnv[dst] : 0;
-          const vDuck = 1 - vEnv * 0.26;
+          const vDuck = 1 - vEnv * 0.18;
           const s = tmpMono[k] * vDuck;
           sfxL[dst] += s * gL;
           sfxR[dst] += s * gR;
@@ -1411,8 +1466,8 @@ export function buildHalalAudioPreviewWav(
     seed: 0x15a07001,
   });
 
-  // Gentle preview boost (+5 dB) so subtle ambience & foley are easy to evaluate standalone without narration
-  const boost = 1.75;
+  // Gentle preview boost so standalone ambience & foley audition matches full broadcast loudness
+  const boost = 1.22;
   const numBytes = mixed.length * 2;
   const buf = new ArrayBuffer(44 + numBytes);
   const view = new DataView(buf);

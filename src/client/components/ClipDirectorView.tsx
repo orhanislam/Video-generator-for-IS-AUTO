@@ -93,6 +93,7 @@ import {
   type LoadedDirectorClip,
 } from "../clip-analyzer";
 import {
+  primeFirstClipVideoDecoderForRender,
   renderUnifiedClipVideo,
   type ClipDirectorRenderResult,
 } from "../clip-director-renderer";
@@ -694,6 +695,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
       skipNextAutoScriptSyncRef.current = false;
       return;
     }
+    let cancelled = false;
     if (selectedCar) {
       setCustomTitle(selectedCar.title);
       setCustomPriceEur(selectedCar.priceEur || 0);
@@ -701,7 +703,22 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
       setVoiceoverText(auto.voiceoverText);
       setSocialCaption(auto.socialCaptionBg);
       setHashtags(auto.hashtags);
+
+      void loadStaticCarBundle(selectedCar.id)
+        .then((bundle) => {
+          if (cancelled || !bundle?.tts) return;
+          const ttsKeys = Object.keys(bundle.tts);
+          if (ttsKeys.length === 0) return;
+          const aligned = buildListingAutoScript(selectedCar, "", 0, clips, ttsKeys);
+          if (aligned.voiceoverText && aligned.voiceoverText !== auto.voiceoverText) {
+            setVoiceoverText((prev) => (prev === auto.voiceoverText ? aligned.voiceoverText : prev));
+          }
+        })
+        .catch(() => {});
     }
+    return () => {
+      cancelled = true;
+    };
   }, [selectedCar?.id, clips.length]);
 
   // Dispose WebGL preview grader & audio audition on unmount
@@ -1283,7 +1300,10 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
       const res = await synthesizeClipDirectorStudioNarration({
         text,
         voiceChoice: voiceConfig.aiVoiceChoice,
+        photoStudioEngine: settings.ttsEngine,
         prebundledTtsMap: staticBundle?.tts,
+        googleCloudKey: settings.googleCloudTtsApiKey,
+        googleCloudVoiceName: settings.googleCloudVoiceName,
         geminiKey: settings.geminiApiKey,
         geminiVoiceName: settings.geminiVoiceName,
         elevenLabsKey: settings.elevenLabsApiKey,
@@ -1769,6 +1789,9 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
           halalSfxEnabled: effBgAudioCfg.sfxEnabled,
           dealerPhone: settings.branding.phone,
           dealerAddress: settings.branding.cityAndAddress,
+          photoStudioTtsEngine: settings.ttsEngine,
+          googleCloudApiKey: settings.googleCloudTtsApiKey,
+          googleCloudVoiceName: settings.googleCloudVoiceName,
           geminiApiKey: settings.geminiApiKey,
           geminiVoiceName: settings.geminiVoiceName,
           elevenLabsApiKey: settings.elevenLabsApiKey,
@@ -1888,8 +1911,9 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     }
   };
 
-  // Execute full 1080x1920 Unified Studio Render — unlock iOS background keep-alive SYNCHRONOUSLY inside user tap!
+  // Execute full 1080x1920 Unified Studio Render — unlock iOS background keep-alive & Clip 1 video decoder SYNCHRONOUSLY inside user tap!
   const handleStartRender = async () => {
+    primeFirstClipVideoDecoderForRender(clips, timeline);
     const preUnlockedKeepAlive = startIosBackgroundRenderKeepAlive(
       customTitle || selectedCar?.title || "IS AUTO Варна",
     );
@@ -2874,6 +2898,17 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                           }))
                         }
                       >
+                        <option value="photo_studio">
+                          Същият глас като при снимките (
+                          {settings.ttsEngine === "gemini_studio"
+                            ? `Gemini • ${settings.geminiVoiceName || "Charon"}`
+                            : settings.ttsEngine === "elevenlabs"
+                              ? "ElevenLabs • Adam"
+                              : settings.ttsEngine === "google_cloud"
+                                ? "Google Cloud БГ"
+                                : "Борислав Neural"}{" "}
+                          • 1:1)
+                        </option>
                         <option value="borislav">Борислав Neural (SM7B Studio Master • БГ мъжки)</option>
                         <option value="kalina">Калина Neural (SM7B Studio Master • БГ женски)</option>
                         <option value="gemini_male">Gemini Студио (Charon • с ключ)</option>
@@ -2915,15 +2950,21 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                         type="button"
                         className="btn btn-secondary btn-sm"
                         onClick={() => {
-                          const gen = buildListingAutoScript(
-                            selectedCar,
-                            customTitle,
-                            customPriceEur,
-                            clips,
-                          );
-                          setVoiceoverText(gen.voiceoverText);
-                          setSocialCaption(gen.socialCaptionBg);
-                          setHashtags(gen.hashtags);
+                          void (async () => {
+                            const bundle = selectedCar
+                              ? await loadStaticCarBundle(selectedCar.id).catch(() => null)
+                              : null;
+                            const gen = buildListingAutoScript(
+                              selectedCar,
+                              customTitle,
+                              customPriceEur,
+                              clips,
+                              bundle?.tts ? Object.keys(bundle.tts) : undefined,
+                            );
+                            setVoiceoverText(gen.voiceoverText);
+                            setSocialCaption(gen.socialCaptionBg);
+                            setHashtags(gen.hashtags);
+                          })();
                         }}
                       >
                         <Sparkles size={13} /> Обнови текста (Обява + Интериор)

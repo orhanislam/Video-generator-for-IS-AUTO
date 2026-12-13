@@ -1225,7 +1225,7 @@ export async function mixMasterTimelineAudio(params: {
         const aNode = master.createBufferSource();
         aNode.buffer = atmosBuf;
         const aGain = master.createGain();
-        aGain.gain.value = 0.92;
+        aGain.gain.value = 1.0;
         aNode.connect(aGain);
         aGain.connect(master.destination);
         aNode.start(0);

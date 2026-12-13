@@ -1,4 +1,3 @@
-import { PATH_MAP, TtsSession } from "@mintplex-labs/piper-tts-web";
 import {
   alignAcousticPcmToSpokenTokens,
   alignExternalSpokenTimingsToExpected,
@@ -15,6 +14,7 @@ import {
   normalizeBulgarianCarTextForStudioTts,
   splitSpokenTextForGeminiTts,
 } from "../shared/bulgarian-tts-normalizer";
+import type { AiVoiceChoice } from "../shared/clip-director-engine";
 import { resolveLatestGeminiModels } from "../shared/gemini-model-resolver";
 import type { ScriptSegment, TtsEngineType, WordTiming } from "../shared/types";
 import {
@@ -22,10 +22,8 @@ import {
   decodeAudioBufferGestureFree,
 } from "./ios-background-keepalive";
 
-// Register offline WASM backup Bulgarian neural voice (Dimitar) from huggingface.co/rhasspy/piper-voices
+// Offline WASM backup Bulgarian neural voice (Dimitar) from huggingface.co/rhasspy/piper-voices (lazy-loaded on demand)
 const BG_PIPER_VOICE_ID = "bg_BG-dimitar-medium";
-(PATH_MAP as Record<string, string>)[BG_PIPER_VOICE_ID] =
-  "../../../../rhasspy/piper-voices/resolve/main/bg/bg_BG/dimitar/medium/bg_BG-dimitar-medium.onnx";
 
 // Default ElevenLabs Multilingual v2 voice from islamicreelsupdated ("Adam" — deep realistic studio male)
 export const DEFAULT_ELEVENLABS_VOICE_ID = "pNInz6obpgDQGcFmaJgB";
@@ -142,7 +140,7 @@ function readWavDurationFast(ab: ArrayBuffer): number | null {
  */
 async function masterAudioArrayBufferWithShureSm7b(
   rawArrayBuffer: ArrayBuffer,
-  options?: { skipTrim?: boolean },
+  options?: { skipTrim?: boolean; skipCompressor?: boolean },
 ): Promise<{
   wavBuffer: ArrayBuffer;
   durationSec: number;
@@ -179,18 +177,23 @@ async function masterAudioArrayBufferWithShureSm7b(
   presence.Q.value = 1.2;
   presence.gain.value = 1.4;
 
-  const comp = offline.createDynamicsCompressor();
-  comp.threshold.value = -18;
-  comp.knee.value = 12;
-  comp.ratio.value = 2.4;
-  comp.attack.value = 0.005;
-  comp.release.value = 0.12;
-
   src.connect(hp);
   hp.connect(lowWarmth);
   lowWarmth.connect(presence);
-  presence.connect(comp);
-  comp.connect(offline.destination);
+
+  if (options?.skipCompressor) {
+    // 1:1 exact match with scripts/build-static-tts-pack.ts (`sm7bEqOnly`) so live & prebundled Borislav share identical timbre
+    presence.connect(offline.destination);
+  } else {
+    const comp = offline.createDynamicsCompressor();
+    comp.threshold.value = -18;
+    comp.knee.value = 12;
+    comp.ratio.value = 2.4;
+    comp.attack.value = 0.005;
+    comp.release.value = 0.12;
+    presence.connect(comp);
+    comp.connect(offline.destination);
+  }
   src.start(0);
 
   const rendered = await offline.startRendering();
@@ -227,7 +230,8 @@ async function masterAudioArrayBufferWithShureSm7b(
     const a = Math.abs(trimmed[i]);
     if (a > peak) peak = a;
   }
-  const gain = Math.min(2.6, 0.891 / peak);
+  const maxGain = options?.skipCompressor ? 1.85 : 2.6;
+  const gain = Math.min(maxGain, 0.891 / peak);
   const normalized = new Float32Array(trimmed.length);
   for (let i = 0; i < trimmed.length; i++) {
     normalized[i] = trimmed[i] * gain;
@@ -238,7 +242,7 @@ async function masterAudioArrayBufferWithShureSm7b(
   return { wavBuffer, durationSec, trimStartSec };
 }
 
-let piperSessionPromise: Promise<TtsSession> | null = null;
+let piperSessionPromise: Promise<{ predict: (text: string) => Promise<Blob> }> | null = null;
 const memorySynthesisCache = new Map<
   string,
   {
@@ -250,18 +254,23 @@ const memorySynthesisCache = new Map<
   }
 >();
 
-async function getBulgarianPiperSession(): Promise<TtsSession> {
+async function getBulgarianPiperSession(): Promise<{ predict: (text: string) => Promise<Blob> }> {
   if (!piperSessionPromise) {
-    piperSessionPromise = TtsSession.create({
-      voiceId: BG_PIPER_VOICE_ID as any,
-      wasmPaths: {
-        onnxWasm: "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/",
-        piperData:
-          "https://cdn.jsdelivr.net/npm/@diffusionstudio/piper-wasm@1.0.0/build/piper_phonemize.data",
-        piperWasm:
-          "https://cdn.jsdelivr.net/npm/@diffusionstudio/piper-wasm@1.0.0/build/piper_phonemize.wasm",
-      },
-    }).catch((err) => {
+    piperSessionPromise = (async () => {
+      const { PATH_MAP, TtsSession } = await import("@mintplex-labs/piper-tts-web");
+      (PATH_MAP as Record<string, string>)[BG_PIPER_VOICE_ID] =
+        "../../../../rhasspy/piper-voices/resolve/main/bg/bg_BG/dimitar/medium/bg_BG-dimitar-medium.onnx";
+      return TtsSession.create({
+        voiceId: BG_PIPER_VOICE_ID as any,
+        wasmPaths: {
+          onnxWasm: "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/",
+          piperData:
+            "https://cdn.jsdelivr.net/npm/@diffusionstudio/piper-wasm@1.0.0/build/piper_phonemize.data",
+          piperWasm:
+            "https://cdn.jsdelivr.net/npm/@diffusionstudio/piper-wasm@1.0.0/build/piper_phonemize.wasm",
+        },
+      });
+    })().catch((err) => {
       piperSessionPromise = null;
       throw err;
     });
@@ -271,6 +280,8 @@ async function getBulgarianPiperSession(): Promise<TtsSession> {
 
 /**
  * Live Dynamic Cloud BorislavNeural Synthesizer for Browser Static Mode (Zero API key!)
+ * - Retries up to 3 attempts so transient Gradio hiccups never drop to offline Piper Dimitar
+ * - Applies pure SM7B EQ (`skipCompressor: true`) matching prebundled `staticBundle.tts` 1:1
  */
 async function callLiveCloudBorislavNeuralInBrowser(
   spokenText: string,
@@ -282,59 +293,110 @@ async function callLiveCloudBorislavNeuralInBrowser(
   const label = femaleVoice
     ? "Вграден БГ Глас — Калина Neural (Без ключ)"
     : "Вграден БГ Глас — Борислав Neural (Без ключ)";
-  const cacheKey = `borislav_live_sm7b::${voiceOption}::${spokenText}`;
+  const cacheKey = `borislav_live_sm7b_v2::${voiceOption}::${spokenText}`;
   const cached = memorySynthesisCache.get(cacheKey);
   if (cached) {
     return { wavBuffer: cached.arrayBuffer, durationSec: cached.durationSec, label: cached.label };
   }
 
   const base = "https://innoai-edge-tts-text-to-speech.hf.space";
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 18_000);
-  try {
-    const postRes = await fetch(`${base}/gradio_api/call/tts_interface`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      signal: controller.signal,
-      body: JSON.stringify({
-        data: [spokenText, voiceOption, femaleVoice ? -2 : -5, femaleVoice ? 0 : -2],
-      }),
-    });
-    if (!postRes.ok) return null;
-    const { event_id } = await postRes.json();
-    if (!event_id) return null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 24_000);
+    try {
+      const postRes = await fetch(`${base}/gradio_api/call/tts_interface`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
+        body: JSON.stringify({
+          data: [spokenText, voiceOption, femaleVoice ? -2 : -5, femaleVoice ? 0 : -2],
+        }),
+      });
+      if (!postRes.ok) {
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+          continue;
+        }
+        return null;
+      }
+      const { event_id } = await postRes.json();
+      if (!event_id) {
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+          continue;
+        }
+        return null;
+      }
 
-    const sseRes = await fetch(`${base}/gradio_api/call/tts_interface/${event_id}`, {
-      signal: controller.signal,
-    });
-    if (!sseRes.ok) return null;
-    const sseTxt = await sseRes.text();
-    const dataLine = sseTxt.split("\n").find((l) => l.startsWith("data: "));
-    if (!dataLine) return null;
+      const sseRes = await fetch(`${base}/gradio_api/call/tts_interface/${event_id}`, {
+        signal: controller.signal,
+      });
+      if (!sseRes.ok) {
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+          continue;
+        }
+        return null;
+      }
+      const sseTxt = await sseRes.text();
+      const dataLine = sseTxt.split("\n").find((l) => l.startsWith("data: "));
+      if (!dataLine) {
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+          continue;
+        }
+        return null;
+      }
 
-    const arr = JSON.parse(dataLine.slice(6));
-    const audioUrl =
-      arr?.[0]?.url || (arr?.[0]?.path ? `${base}/gradio_api/file=${arr[0].path}` : null);
-    if (!audioUrl) return null;
+      const arr = JSON.parse(dataLine.slice(6));
+      const audioUrl =
+        arr?.[0]?.url || (arr?.[0]?.path ? `${base}/gradio_api/file=${arr[0].path}` : null);
+      if (!audioUrl) {
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+          continue;
+        }
+        return null;
+      }
 
-    const mp3Res = await fetch(audioUrl, { signal: controller.signal });
-    if (!mp3Res.ok) return null;
-    const mp3Buffer = await mp3Res.arrayBuffer();
-    if (mp3Buffer.byteLength < 800) return null;
+      const mp3Res = await fetch(audioUrl, { signal: controller.signal });
+      if (!mp3Res.ok) {
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+          continue;
+        }
+        return null;
+      }
+      const mp3Buffer = await mp3Res.arrayBuffer();
+      if (mp3Buffer.byteLength < 800) {
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+          continue;
+        }
+        return null;
+      }
 
-    const mastered = await masterAudioArrayBufferWithShureSm7b(mp3Buffer);
-    memorySynthesisCache.set(cacheKey, {
-      arrayBuffer: mastered.wavBuffer,
-      mime: "audio/wav",
-      label,
-      durationSec: mastered.durationSec,
-    });
-    return { wavBuffer: mastered.wavBuffer, durationSec: mastered.durationSec, label };
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
+      const mastered = await masterAudioArrayBufferWithShureSm7b(mp3Buffer, {
+        skipCompressor: true,
+      });
+      memorySynthesisCache.set(cacheKey, {
+        arrayBuffer: mastered.wavBuffer,
+        mime: "audio/wav",
+        label,
+        durationSec: mastered.durationSec,
+      });
+      return { wavBuffer: mastered.wavBuffer, durationSec: mastered.durationSec, label };
+    } catch {
+      if (attempt < 2) {
+        await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+        continue;
+      }
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
   }
+  return null;
 }
 
 /**
@@ -878,6 +940,7 @@ export async function synthesizeSampleLockedBrowserTimeline(params: {
   femaleVoice?: boolean;
   prebundledTtsMap?: Record<string, PrebundledTtsEntry>;
   googleCloudKey?: string;
+  googleCloudVoiceName?: string;
   geminiKey?: string;
   geminiVoiceName?: string;
   elevenLabsKey?: string;
@@ -1010,6 +1073,7 @@ export async function synthesizeSampleLockedBrowserTimeline(params: {
         femaleVoice: params.femaleVoice,
         prebundledTtsMap: params.femaleVoice ? undefined : params.prebundledTtsMap,
         googleCloudKey: params.googleCloudKey,
+        googleCloudVoiceName: params.googleCloudVoiceName || params.voiceName,
         geminiKey: params.geminiKey,
         geminiVoiceName: params.voiceName || params.geminiVoiceName,
         elevenLabsKey: params.elevenLabsKey,
@@ -1169,6 +1233,7 @@ export async function synthesizeBrowserBulgarianAudio(params: {
   femaleVoice?: boolean;
   prebundledTtsMap?: Record<string, PrebundledTtsEntry>;
   googleCloudKey?: string;
+  googleCloudVoiceName?: string;
   geminiKey?: string;
   geminiVoiceName?: string;
   elevenLabsKey?: string;
@@ -1220,7 +1285,11 @@ export async function synthesizeBrowserBulgarianAudio(params: {
     if (!cloudKey || cloudKey.includes("••••")) {
       throw new Error("Моля, поставете Вашия Google Cloud Text-to-Speech API ключ.");
     }
-    const cacheKey = `google_cloud_sm7b::${spoken}`;
+    const cloudVoice =
+      params.googleCloudVoiceName && /^bg-BG-(?:Standard|Wavenet|Neural2)-/i.test(params.googleCloudVoiceName)
+        ? params.googleCloudVoiceName
+        : "bg-BG-Standard-A";
+    const cacheKey = `google_cloud_sm7b::${cloudVoice}::${spoken}`;
     const mem = memorySynthesisCache.get(cacheKey);
     if (mem) {
       return {
@@ -1238,7 +1307,7 @@ export async function synthesizeBrowserBulgarianAudio(params: {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           input: { text: spoken },
-          voice: { languageCode: "bg-BG", name: "bg-BG-Standard-A" },
+          voice: { languageCode: "bg-BG", name: cloudVoice },
           audioConfig: { audioEncoding: "MP3", speakingRate: 1.04 },
         }),
       },
@@ -1255,7 +1324,7 @@ export async function synthesizeBrowserBulgarianAudio(params: {
     }
     const mp3Ab = dataUrlToArrayBuffer(json.audioContent);
     const mastered = await masterAudioArrayBufferWithShureSm7b(mp3Ab);
-    const label = "Google Cloud TTS (bg-BG • SM7B Master)";
+    const label = `Google Cloud TTS (${cloudVoice} • SM7B Master)`;
     memorySynthesisCache.set(cacheKey, {
       arrayBuffer: mastered.wavBuffer,
       mime: "audio/wav",
@@ -1552,8 +1621,11 @@ export function splitVoiceoverTextIntoStudioSegments(
  */
 export async function synthesizeClipDirectorStudioNarration(params: {
   text: string;
-  voiceChoice: "borislav" | "kalina" | "gemini_male" | "gemini_female" | "elevenlabs_adam" | "none";
+  voiceChoice: AiVoiceChoice;
+  photoStudioEngine?: TtsEngineType;
   prebundledTtsMap?: Record<string, PrebundledTtsEntry>;
+  googleCloudKey?: string;
+  googleCloudVoiceName?: string;
   geminiKey?: string;
   geminiVoiceName?: string;
   elevenLabsKey?: string;
@@ -1565,10 +1637,11 @@ export async function synthesizeClipDirectorStudioNarration(params: {
   wordTimings: WordTiming[];
   timedSegments: ScriptSegment[];
 }> {
-  const isFemale = params.voiceChoice === "kalina" || params.voiceChoice === "gemini_female";
+  const isExplicitFemale =
+    params.voiceChoice === "kalina" || params.voiceChoice === "gemini_female";
   const segments = splitVoiceoverTextIntoStudioSegments(
     params.text,
-    isFemale ? undefined : params.prebundledTtsMap,
+    isExplicitFemale ? undefined : params.prebundledTtsMap,
   );
   if (segments.length === 0 || params.voiceChoice === "none") {
     return {
@@ -1597,13 +1670,21 @@ export async function synthesizeClipDirectorStudioNarration(params: {
 
   const cleanGemKey = (params.geminiKey || "").trim();
   const cleanElKey = (params.elevenLabsKey || "").trim();
+  const cleanCloudKey = (params.googleCloudKey || "").trim();
   const hasGemKey = cleanGemKey.length >= 12 && !cleanGemKey.includes("••••");
   const hasElKey = cleanElKey.length >= 12 && !cleanElKey.includes("••••");
-  const resolvedGeminiVoice = isFemale
-    ? "Aoede"
-    : params.geminiVoiceName && params.geminiVoiceName !== "Aoede"
-      ? params.geminiVoiceName
-      : "Charon";
+  const hasCloudKey = cleanCloudKey.length >= 12 && !cleanCloudKey.includes("••••");
+  const hasAnyCloudApiKey = hasGemKey || hasElKey || hasCloudKey;
+
+  const exactStudioGeminiVoice = (params.geminiVoiceName || "").trim() || "Charon";
+  const resolvedGeminiVoice =
+    params.voiceChoice === "photo_studio"
+      ? exactStudioGeminiVoice
+      : isExplicitFemale
+        ? "Aoede"
+        : exactStudioGeminiVoice !== "Aoede" && exactStudioGeminiVoice !== "Kore"
+          ? exactStudioGeminiVoice
+          : "Charon";
 
   interface CandidatePlan {
     engine: TtsEngineType;
@@ -1613,8 +1694,55 @@ export async function synthesizeClipDirectorStudioNarration(params: {
   }
 
   const plans: CandidatePlan[] = [];
-  if (params.voiceChoice === "elevenlabs_adam" && hasElKey) {
-    plans.push({
+  const pushUniquePlan = (plan: CandidatePlan) => {
+    if (
+      !plans.some(
+        (p) =>
+          p.engine === plan.engine &&
+          Boolean(p.femaleVoice) === Boolean(plan.femaleVoice) &&
+          Boolean(p.allowOfflinePiperFallback) === Boolean(plan.allowOfflinePiperFallback),
+      )
+    ) {
+      plans.push(plan);
+    }
+  };
+
+  if (params.voiceChoice === "photo_studio") {
+    // 1:1 Identical Voice Engine & Voice ID as Photo Studio (`StudioEditorView` / `renderCarVideoInBrowser`)
+    const preferredEngine: TtsEngineType =
+      params.photoStudioEngine ||
+      (hasGemKey
+        ? "gemini_studio"
+        : hasElKey
+          ? "elevenlabs"
+          : hasCloudKey
+            ? "google_cloud"
+            : "google_free");
+
+    if (preferredEngine === "gemini_studio" && hasGemKey) {
+      pushUniquePlan({
+        engine: "gemini_studio",
+        voiceName: exactStudioGeminiVoice,
+      });
+    } else if (preferredEngine === "elevenlabs" && hasElKey) {
+      pushUniquePlan({
+        engine: "elevenlabs",
+        voiceName: params.elevenLabsVoiceId || DEFAULT_ELEVENLABS_VOICE_ID,
+      });
+    } else if (preferredEngine === "google_cloud" && hasCloudKey) {
+      pushUniquePlan({
+        engine: "google_cloud",
+        voiceName: params.googleCloudVoiceName || "bg-BG-Standard-A",
+      });
+    } else {
+      pushUniquePlan({
+        engine: "google_free",
+        femaleVoice: false,
+        allowOfflinePiperFallback: !hasAnyCloudApiKey,
+      });
+    }
+  } else if (params.voiceChoice === "elevenlabs_adam" && hasElKey) {
+    pushUniquePlan({
       engine: "elevenlabs",
       voiceName: params.elevenLabsVoiceId || DEFAULT_ELEVENLABS_VOICE_ID,
     });
@@ -1622,41 +1750,47 @@ export async function synthesizeClipDirectorStudioNarration(params: {
     (params.voiceChoice === "gemini_male" || params.voiceChoice === "gemini_female") &&
     hasGemKey
   ) {
-    plans.push({
+    pushUniquePlan({
       engine: "gemini_studio",
       voiceName: resolvedGeminiVoice,
-      femaleVoice: isFemale,
+      femaleVoice: isExplicitFemale,
     });
   }
 
-  // Photo Studio's signature Shure-SM7B-mastered BorislavNeural / KalinaNeural:
-  // If user also has Gemini Studio or ElevenLabs configured, try those high-naturalness cloud voices
+  // Photo Studio's signature Shure-SM7B-mastered BorislavNeural / KalinaNeural fallback:
+  // If user also has Gemini Studio / ElevenLabs / Google Cloud configured, try those high-naturalness cloud voices
   // BEFORE ever dropping down to offline WASM Piper (`bg_BG-dimitar-medium`)!
-  plans.push({
+  pushUniquePlan({
     engine: "google_free",
-    femaleVoice: isFemale,
-    allowOfflinePiperFallback: !(hasGemKey || hasElKey),
+    femaleVoice: isExplicitFemale,
+    allowOfflinePiperFallback: !hasAnyCloudApiKey,
   });
 
-  if (hasGemKey && !plans.some((p) => p.engine === "gemini_studio")) {
-    plans.push({
+  if (hasGemKey) {
+    pushUniquePlan({
       engine: "gemini_studio",
       voiceName: resolvedGeminiVoice,
-      femaleVoice: isFemale,
+      femaleVoice: isExplicitFemale,
     });
   }
-  if (hasElKey && !plans.some((p) => p.engine === "elevenlabs")) {
-    plans.push({
+  if (hasElKey) {
+    pushUniquePlan({
       engine: "elevenlabs",
       voiceName: params.elevenLabsVoiceId || DEFAULT_ELEVENLABS_VOICE_ID,
     });
   }
+  if (hasCloudKey) {
+    pushUniquePlan({
+      engine: "google_cloud",
+      voiceName: params.googleCloudVoiceName || "bg-BG-Standard-A",
+    });
+  }
 
-  if (hasGemKey || hasElKey) {
+  if (hasAnyCloudApiKey) {
     // Final offline safety net if all cloud engines were unreachable
-    plans.push({
+    pushUniquePlan({
       engine: "google_free",
-      femaleVoice: isFemale,
+      femaleVoice: isExplicitFemale,
       allowOfflinePiperFallback: true,
     });
   }
@@ -1669,6 +1803,8 @@ export async function synthesizeClipDirectorStudioNarration(params: {
         voiceName: plan.voiceName,
         femaleVoice: plan.femaleVoice,
         prebundledTtsMap: plan.femaleVoice ? undefined : params.prebundledTtsMap,
+        googleCloudKey: cleanCloudKey,
+        googleCloudVoiceName: params.googleCloudVoiceName,
         geminiKey: cleanGemKey,
         geminiVoiceName: plan.voiceName || resolvedGeminiVoice,
         elevenLabsKey: cleanElKey,

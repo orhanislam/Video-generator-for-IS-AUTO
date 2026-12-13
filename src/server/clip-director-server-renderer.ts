@@ -111,7 +111,11 @@ export interface ServerClipRenderManifest {
   halalSfxEnabled?: boolean;
   dealerPhone?: string;
   dealerAddress?: string;
+  photoStudioTtsEngine?: TtsEngineType;
+  googleCloudApiKey?: string;
+  googleCloudVoiceName?: string;
   geminiApiKey?: string;
+  geminiVoiceName?: string;
   elevenLabsApiKey?: string;
   elevenLabsVoiceId?: string;
 }
@@ -1183,7 +1187,7 @@ function buildFfmpegGradeFilter(
     return (
       `split=2[bg][fg];` +
       `[bg]scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H},boxblur=24:2,eq=brightness=-0.18[bgb];` +
-      `[fg]scale=${W}:1360:force_original_aspect_ratio=decrease[fgs];` +
+      `[fg]scale=${W}:1360:force_original_aspect_ratio=decrease:flags=lanczos[fgs];` +
       `[bgb][fgs]overlay=(W-w)/2:(H-h)/2${eqChain ? `,${eqChain}` : ""}`
     );
   }
@@ -1274,26 +1278,64 @@ async function executeServerClipRenderPipeline(
         const choice = manifest.voiceConfig.aiVoiceChoice;
         const gemKey = (manifest.geminiApiKey || settings.geminiApiKey || "").trim();
         const elKey = (manifest.elevenLabsApiKey || settings.elevenLabsApiKey || "").trim();
+        const cloudKey = (
+          manifest.googleCloudApiKey ||
+          settings.googleCloudTtsApiKey ||
+          ""
+        ).trim();
+        const hasGem = Boolean(gemKey && !gemKey.includes("••••"));
+        const hasEl = Boolean(elKey && !elKey.includes("••••"));
+        const hasCloud = Boolean(cloudKey && !cloudKey.includes("••••"));
+
         let engine: TtsEngineType = "google_free";
-        if (choice === "elevenlabs_adam" && elKey && !elKey.includes("••••")) {
+        if (choice === "photo_studio") {
+          const studioEngine =
+            manifest.photoStudioTtsEngine ||
+            settings.ttsEngine ||
+            (hasGem
+              ? "gemini_studio"
+              : hasEl
+                ? "elevenlabs"
+                : hasCloud
+                  ? "google_cloud"
+                  : "google_free");
+          if (studioEngine === "gemini_studio" && hasGem) engine = "gemini_studio";
+          else if (studioEngine === "elevenlabs" && hasEl) engine = "elevenlabs";
+          else if (studioEngine === "google_cloud" && hasCloud) engine = "google_cloud";
+          else engine = "google_free";
+        } else if (choice === "elevenlabs_adam" && hasEl) {
           engine = "elevenlabs";
-        } else if (
-          (choice === "gemini_male" || choice === "gemini_female") &&
-          gemKey &&
-          !gemKey.includes("••••")
-        ) {
+        } else if ((choice === "gemini_male" || choice === "gemini_female") && hasGem) {
           engine = "gemini_studio";
         }
 
         const isFemale = choice === "kalina" || choice === "gemini_female";
+        const studioGemVoice =
+          (manifest.geminiVoiceName || settings.geminiVoiceName || "").trim() || "Charon";
+        const resolvedGemVoice =
+          choice === "photo_studio"
+            ? studioGemVoice
+            : isFemale
+              ? "Aoede"
+              : studioGemVoice !== "Aoede" && studioGemVoice !== "Kore"
+                ? studioGemVoice
+                : "Charon";
+        const resolvedCloudVoice =
+          engine === "google_cloud"
+            ? manifest.googleCloudVoiceName || settings.googleCloudVoiceName || "bg-BG-Standard-A"
+            : isFemale
+              ? "bg-BG-KalinaNeural"
+              : "bg-BG-BorislavNeural";
+
         const masterTtsMp3 = path.join(stagingDir, "narrator_master.mp3");
         try {
           const synth = await synthesizeSegmentedNarration({
             segments: voiceSegments,
             engine,
-            googleCloudVoiceName: isFemale ? "bg-BG-KalinaNeural" : "bg-BG-BorislavNeural",
+            googleCloudApiKey: cloudKey,
+            googleCloudVoiceName: resolvedCloudVoice,
             geminiApiKey: gemKey,
-            geminiVoiceName: isFemale ? "Aoede" : "Charon",
+            geminiVoiceName: resolvedGemVoice,
             elevenLabsApiKey: elKey,
             elevenLabsVoiceId:
               manifest.elevenLabsVoiceId || settings.elevenLabsVoiceId || "pNInz6obpgDQGcFmaJgB",
@@ -1634,8 +1676,8 @@ async function executeServerClipRenderPipeline(
       });
       if (atmosStereo.hasOutput) {
         for (let i = 0; i < totalAudioSamples; i++) {
-          mixLeft[i] += atmosStereo.left[i] * 0.9;
-          mixRight[i] += atmosStereo.right[i] * 0.9;
+          mixLeft[i] += atmosStereo.left[i];
+          mixRight[i] += atmosStereo.right[i];
         }
       }
     }
@@ -1719,7 +1761,7 @@ async function executeServerClipRenderPipeline(
         "-preset",
         "ultrafast",
         "-crf",
-        "15",
+        "13",
         "-pix_fmt",
         "yuv420p",
         segMp4,
@@ -1753,7 +1795,7 @@ async function executeServerClipRenderPipeline(
           "-preset",
           "ultrafast",
           "-crf",
-          "16",
+          "14",
           "-pix_fmt",
           "yuv420p",
           outroMp4,
@@ -1780,7 +1822,7 @@ async function executeServerClipRenderPipeline(
 
     updateState({
       progress: 70,
-      stageMessage: "Вграждане на TikTok Safe-Zone субтитри, брандинг и 192kbps AAC звук...",
+      stageMessage: "Вграждане на TikTok Safe-Zone субтитри, брандинг и 256kbps Cinema AAC звук...",
     });
 
     await new Promise<void>((resolve, reject) => {
@@ -1819,17 +1861,17 @@ async function executeServerClipRenderPipeline(
           "-c:v",
           "libx264",
           "-preset",
-          "veryfast",
+          "fast",
           "-crf",
-          "19",
+          "15",
           "-profile:v",
           "high",
           "-level",
-          "4.1",
+          "5.0",
           "-c:a",
           "aac",
           "-b:a",
-          "192k",
+          "256k",
           "-ar",
           String(MASTER_SAMPLE_RATE),
           "-movflags",

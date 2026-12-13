@@ -32,7 +32,7 @@ import {
   type ExtractedRawAacTrack,
 } from "../shared/mp4-aac-extractor";
 import { calculateCarLeasingQuote } from "../shared/leasing-calculator";
-import type { PhotoZone, ScriptSegment, WordTiming } from "../shared/types";
+import type { PhotoZone, ScriptSegment, TtsEngineType, WordTiming } from "../shared/types";
 import {
   areByteArraysEqual,
   createAudioChunkSanitizer,
@@ -122,6 +122,9 @@ export interface ClipDirectorRenderInput {
   halalSfxEnabled?: boolean;
   dealerPhone?: string;
   dealerAddress?: string;
+  photoStudioTtsEngine?: TtsEngineType;
+  googleCloudApiKey?: string;
+  googleCloudVoiceName?: string;
   geminiApiKey?: string;
   geminiVoiceName?: string;
   elevenLabsApiKey?: string;
@@ -158,6 +161,9 @@ export async function synthesizeOptionalNarratorTts(
   choice: AiVoiceChoice,
   geminiApiKey?: string,
   extra?: {
+    photoStudioTtsEngine?: TtsEngineType;
+    googleCloudApiKey?: string;
+    googleCloudVoiceName?: string;
     geminiVoiceName?: string;
     elevenLabsApiKey?: string;
     elevenLabsVoiceId?: string;
@@ -183,7 +189,10 @@ export async function synthesizeOptionalNarratorTts(
   return synthesizeClipDirectorStudioNarration({
     text,
     voiceChoice: choice,
+    photoStudioEngine: extra?.photoStudioTtsEngine,
     prebundledTtsMap: extra?.prebundledTtsMap,
+    googleCloudKey: extra?.googleCloudApiKey,
+    googleCloudVoiceName: extra?.googleCloudVoiceName,
     geminiKey: geminiApiKey,
     geminiVoiceName: extra?.geminiVoiceName,
     elevenLabsKey: extra?.elevenLabsApiKey,
@@ -927,39 +936,136 @@ function getFastAmbientBlurCanvas(): { canvas: HTMLCanvasElement; ctx: CanvasRen
 
 let sharedProbeCanvas: HTMLCanvasElement | null = null;
 let sharedProbeCtx: CanvasRenderingContext2D | null = null;
+let sharedProbeDoc: Document | null = null;
 
 /**
- * Ultra-fast (<0.02ms) 12x12 pixel readback check verifying that a `<video>` or WebGL `<canvas>`
- * actually painted visible car pixels (preventing iOS Safari purged CVPixelBuffer / 10-bit HDR WebGL blackouts).
+ * Ultra-fast (<0.03ms) 16x16 pixel readback check verifying that a `<video>` or `<canvas>`
+ * actually painted visible car pixels (preventing iOS Safari purged CVPixelBuffer / 10-bit HDR WebGL blackouts
+ * AND rejecting `#07090e` stage backdrops where `<video>` painted zero pixels!).
  */
-function probeSourceHasVisiblePixels(
+export function probeSourceHasVisiblePixels(
   source: CanvasImageSource,
   expectedClipMeanLuma = 40,
+  options?: { rejectStageBackdrop?: boolean },
 ): boolean {
   try {
-    if (!sharedProbeCanvas || !sharedProbeCtx) {
-      sharedProbeCanvas = document.createElement("canvas");
-      sharedProbeCanvas.width = 12;
-      sharedProbeCanvas.height = 12;
+    const maybeVideo = source as unknown as {
+      readyState?: number;
+      videoWidth?: number;
+      videoHeight?: number;
+    };
+    if (
+      typeof maybeVideo === "object" &&
+      maybeVideo !== null &&
+      typeof maybeVideo.readyState === "number"
+    ) {
+      if (maybeVideo.readyState < 2) return false;
+      if (
+        typeof maybeVideo.videoWidth === "number" &&
+        typeof maybeVideo.videoHeight === "number" &&
+        (maybeVideo.videoWidth <= 0 || maybeVideo.videoHeight <= 0)
+      ) {
+        return false;
+      }
+    }
+
+    const curDoc = typeof document !== "undefined" ? document : null;
+    if (!sharedProbeCanvas || !sharedProbeCtx || sharedProbeDoc !== curDoc) {
+      if (!curDoc) return false;
+      sharedProbeCanvas = curDoc.createElement("canvas");
+      sharedProbeCanvas.width = 16;
+      sharedProbeCanvas.height = 16;
       sharedProbeCtx = sharedProbeCanvas.getContext("2d", { willReadFrequently: true });
+      sharedProbeDoc = curDoc;
     }
     if (!sharedProbeCtx) return true;
-    sharedProbeCtx.clearRect(0, 0, 12, 12);
-    sharedProbeCtx.drawImage(source, 0, 0, 12, 12);
-    const data = sharedProbeCtx.getImageData(0, 0, 12, 12).data;
+    const pw = sharedProbeCanvas.width || 16;
+    const ph = sharedProbeCanvas.height || 16;
+    sharedProbeCtx.clearRect(0, 0, pw, ph);
+    sharedProbeCtx.drawImage(source, 0, 0, pw, ph);
+    const data = sharedProbeCtx.getImageData(0, 0, pw, ph).data;
     let maxAlpha = 0;
     let maxRgb = 0;
+    let maxDistFromBackdrop = 0;
     for (let i = 0; i < data.length; i += 4) {
+      const r = data[i];
+      const g = data[i + 1];
+      const b = data[i + 2];
       const a = data[i + 3];
       if (a > maxAlpha) maxAlpha = a;
-      const m = Math.max(data[i], data[i + 1], data[i + 2]);
+      const m = r > g ? (r > b ? r : b) : g > b ? g : b;
       if (m > maxRgb) maxRgb = m;
+      // Stage backdrop color is #07090e -> RGB(7, 9, 14)
+      const dist = Math.max(Math.abs(r - 7), Math.abs(g - 9), Math.abs(b - 14));
+      if (dist > maxDistFromBackdrop) maxDistFromBackdrop = dist;
     }
     if (maxAlpha < 16) return false; // Unpopulated / transparent video surface
-    if (expectedClipMeanLuma > 7 && maxRgb < 4) return false; // Solid black (0,0,0) surface on a non-black clip
+    if (expectedClipMeanLuma > 7 && maxRgb < 5) return false; // Solid black (0,0,0) surface on a non-black clip
+    if (options?.rejectStageBackdrop && expectedClipMeanLuma > 10 && maxDistFromBackdrop <= 4) {
+      // Uniform #07090e stage fill -> video element painted zero visible pixels onto the stage!
+      return false;
+    }
     return true;
   } catch {
     return false;
+  }
+}
+
+/**
+ * Synchronously mounts & gesture-blesses Clip 1's `<video>` hardware decoder inside the user's tap gesture
+ * BEFORE async TTS network synthesis runs, so iOS Safari VideoToolbox already has Frame 0 decoded and ready!
+ */
+export function primeFirstClipVideoDecoderForRender(
+  clips: LoadedDirectorClip[],
+  timeline?: Pick<UnifiedRenderTimeline, "segments"> | null,
+): void {
+  if (typeof document === "undefined" || !clips || clips.length === 0) return;
+  const firstSeg = timeline?.segments?.[0];
+  const firstClip =
+    (firstSeg ? clips.find((c) => c.clipIndex === firstSeg.clipIndex) : null) ||
+    clips.find((c) => c.included) ||
+    null;
+  if (!firstClip || !firstClip.file) return;
+
+  try {
+    let v = firstClip.videoEl;
+    const needsFresh = !v || Boolean(v.error) || !v.src || v.readyState === 0;
+    if (needsFresh) {
+      releaseVideoElementDecoder(v, firstClip.objectUrl);
+      v = createCleanDecoderVideoElement();
+      firstClip.videoEl = v;
+      const freshUrl = URL.createObjectURL(firstClip.file);
+      firstClip.objectUrl = freshUrl;
+      v.src = freshUrl;
+      try {
+        v.load();
+      } catch {}
+    }
+    const targetT = Math.max(0.001, firstSeg ? firstSeg.startSec : firstClip.trimStartSec || 0.001);
+    const onLoadedMeta = () => {
+      try {
+        const dur =
+          Number.isFinite(v.duration) && v.duration > 0
+            ? v.duration
+            : Math.max(1, firstClip.duration || 1);
+        v.currentTime = Math.max(0.001, Math.min(targetT, Math.max(0.001, dur - 0.04)));
+      } catch {}
+    };
+    if (v.readyState >= 1) {
+      onLoadedMeta();
+    } else {
+      v.addEventListener("loadedmetadata", onLoadedMeta, { once: true });
+    }
+    // Bless the <video> element with user-gesture activation immediately (non-blocking bounded micro-play)
+    void playVideoWithTimeout(v, 220).then((played) => {
+      if (played) {
+        try {
+          v.pause();
+        } catch {}
+      }
+    });
+  } catch {
+    // Non-fatal pre-prime optimization
   }
 }
 
@@ -968,9 +1074,9 @@ function probeSourceHasVisiblePixels(
  * Returns `true` when `seeked` completed cleanly with readyState >= 2, or `false` if bounded timeout fired.
  *
  * Key iOS WebKit fixes:
- * 1. Assigning `video.currentTime = 0` when `video.currentTime === 0` at `readyState < 2` (which happens
- *    on newly woken clips with `startSec === 0`, e.g. Clip K2 in Low Power Mode!) is a silent NO-OP in WebKit
- *    (`seeking` stays false and `seeked` never fires). Nudging to `0.001s` forces AVFoundation to decode frame 0!
+ * 1. Assigning `video.currentTime = X` when `video.currentTime === X` (whether `0` or a pre-nudged `startSec`)
+ *    is a silent NO-OP in WebKit (`seeking` stays false and `seeked` never fires). On cut boundaries, always
+ *    apply a 2ms micro-delta when `|currentTime - clamped| < 1.5ms` so AVFoundation decodes a fresh CVPixelBuffer!
  * 2. Honors `abortSignal` immediately and caps intra-clip sequential step timeouts (`280ms` default,
  *    or `95ms` circuit-breaker on stubborn GOPs) so a single slow clip can NEVER stall a multi-clip render.
  */
@@ -997,6 +1103,9 @@ export function seekFastForRender(
 
     if (clamped === 0 && video.currentTime === 0 && (isCutBoundary || video.readyState < 2)) {
       clamped = Math.min(0.001, Math.max(0, dur - 0.01));
+    } else if (isCutBoundary && Math.abs(video.currentTime - clamped) < 0.0015) {
+      const upper = Math.max(0.002, dur - 0.04);
+      clamped = clamped + 0.002 <= upper ? clamped + 0.002 : Math.max(0.001, clamped - 0.002);
     }
 
     let done = false;
@@ -1081,10 +1190,10 @@ export function seekFastForRender(
  * Deadlock-proof guarantees on iOS Safari (including Low Power Mode at <=20% battery):
  * 1. Allocates a fresh `<video>` element inside the in-viewport 2x2px host whenever waking a released clip
  *    so WebKit never wedges a previously-emptied `MediaPlayerPrivateAVFoundationObjC` instance.
- * 2. Nudges `currentTime > 0` immediately on `loadedmetadata` (`readyState === 1`) so iOS Low Power Mode
- *    decodes the first `CVPixelBuffer` in ~30ms instead of stalling at `HAVE_METADATA`.
- * 3. Bounds fallback `v.play()` strictly via `playVideoWithTimeout(v, 320)` — NEVER awaits an unbounded
- *    `play()` Promise (which hangs forever on iOS Safari once transient user-gesture activation expires).
+ * 2. Nudges `currentTime` to `0.001s` (distinct from mid-clip `targetStartSec`) on `loadedmetadata` (`readyState === 1`)
+ *    so iOS Low Power Mode decodes IDR frame 0 immediately AND the subsequent seek to `targetStartSec` is always a real delta seek.
+ * 3. Verifies visible car pixels directly on `<video>` and performs bounded micro-play + progressive GOP micro-step seek
+ *    so opening frames (`f = 0`) never paint blank `#07090e`.
  */
 export async function wakeSingleVideoDecoderOnIos(
   clip: LoadedDirectorClip,
@@ -1116,6 +1225,12 @@ export async function wakeSingleVideoDecoderOnIos(
     v.setAttribute("webkit-playsinline", "true");
   }
 
+  if (v.readyState >= 2 && Math.abs(v.currentTime - targetStartSec) < 0.025) {
+    if (probeSourceHasVisiblePixels(v, clip.meanLuma)) {
+      return;
+    }
+  }
+
   if (v.readyState < 2) {
     await new Promise<void>((res) => {
       let settled = false;
@@ -1135,14 +1250,22 @@ export async function wakeSingleVideoDecoderOnIos(
           done();
           return;
         }
-        // In iOS Low Power Mode, loadedmetadata stops at readyState=1 until currentTime is nudged > 0!
+        // In iOS Low Power Mode, loadedmetadata stops at readyState=1 until currentTime is nudged > 0.
+        // Nudge to 0.001s (IDR keyframe 0) rather than targetStartSec so subsequent seekFastForRender(targetStartSec)
+        // is guaranteed to execute a full delta seek and fire `seeked`!
         try {
-          const dur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : Math.max(1, clip.duration || 1);
-          const nudgeT = Math.max(0.001, Math.min(targetStartSec, Math.max(0.001, dur - 0.04)));
+          const dur =
+            Number.isFinite(v.duration) && v.duration > 0
+              ? v.duration
+              : Math.max(1, clip.duration || 1);
+          const nudgeT =
+            targetStartSec > 0.03
+              ? 0.001
+              : Math.max(0.001, Math.min(targetStartSec || 0.001, Math.max(0.001, dur - 0.04)));
           v.currentTime = nudgeT;
         } catch {}
       };
-      const tid = globalThis.setTimeout(done, 1400);
+      const tid = globalThis.setTimeout(done, 1600);
       v.addEventListener("loadedmetadata", onMeta, { once: true });
       v.addEventListener("loadeddata", done, { once: true });
       v.addEventListener("canplay", done, { once: true });
@@ -1158,20 +1281,20 @@ export async function wakeSingleVideoDecoderOnIos(
 
   if (abortSignal?.aborted) return;
 
-  await seekFastForRender(v, targetStartSec, true, abortSignal, 1100);
+  await seekFastForRender(v, targetStartSec, true, abortSignal, 1200);
   if (abortSignal?.aborted || probeSourceHasVisiblePixels(v, clip.meanLuma)) {
     return;
   }
 
-  // Hardware surface was purged by iOS Safari while paused -> bounded micro-play wakes VideoToolbox CVPixelBuffer!
-  const played = await playVideoWithTimeout(v, 320);
+  // Hardware surface was purged or mid-GOP HEVC frame not yet materialized -> bounded micro-play wakes VideoToolbox CVPixelBuffer!
+  const played = await playVideoWithTimeout(v, 280);
   if (played && !abortSignal?.aborted) {
     await new Promise<void>((res) => {
       const anyV = v as HTMLVideoElement & {
         requestVideoFrameCallback?: (cb: () => void) => number;
       };
       const isVisible = typeof document !== "undefined" && document.visibilityState === "visible";
-      const tid = globalThis.setTimeout(res, isVisible ? 140 : 35);
+      const tid = globalThis.setTimeout(res, isVisible ? 130 : 35);
       if (isVisible && typeof anyV.requestVideoFrameCallback === "function") {
         anyV.requestVideoFrameCallback(() => {
           globalThis.clearTimeout(tid);
@@ -1188,9 +1311,20 @@ export async function wakeSingleVideoDecoderOnIos(
     } catch {}
   }
 
-  if (!abortSignal?.aborted) {
-    await seekFastForRender(v, targetStartSec, true, abortSignal, 700);
+  if (abortSignal?.aborted) return;
+  await seekFastForRender(v, targetStartSec, true, abortSignal, 550);
+  if (abortSignal?.aborted || probeSourceHasVisiblePixels(v, clip.meanLuma)) {
+    return;
   }
+
+  // Final progressive GOP micro-step nudge (+35ms / -35ms) to force stubborn 4K HEVC B/P-frame materialization
+  const dur =
+    Number.isFinite(v.duration) && v.duration > 0 ? v.duration : Math.max(1, clip.duration || 1);
+  const altT =
+    targetStartSec + 0.04 < dur - 0.04
+      ? targetStartSec + 0.036
+      : Math.max(0.005, targetStartSec - 0.036);
+  await seekFastForRender(v, altT, true, abortSignal, 260);
 }
 
 /**
@@ -1496,7 +1630,6 @@ async function captureAndDrawGradedVideoFrame(params: {
     safetyState,
     verifyGpuOutput,
     isNewSegmentBoundary = false,
-    alreadyWokenThisFrame = false,
     abortSignal,
   } = params;
 
@@ -1507,46 +1640,46 @@ async function captureAndDrawGradedVideoFrame(params: {
     safetyState.hasPrevSegmentExitFrame = true;
   }
 
-  const vw = clip.videoEl.videoWidth || clip.width || W;
-  const vh = clip.videoEl.videoHeight || clip.height || H;
-
   const { rawClipCanvas, rawClipCtx } = safetyState;
   if (rawClipCanvas.width !== W || rawClipCanvas.height !== H) {
     rawClipCanvas.width = W;
     rawClipCanvas.height = H;
   }
 
-  // Step 1: Crop directly from native 4K/1080p HTMLVideoElement onto full 1080x1920 8-bit sRGB rawClipCanvas!
-  // CoreGraphics / Skia tone-maps iPhone 10-bit Dolby Vision / HLG HEVC & supersamples 4K -> 1080x1920 in one pass.
-  rawClipCtx.clearRect(0, 0, W, H);
-  try {
-    drawSourceInto1080x1920Stage(rawClipCtx, clip.videoEl, vw, vh, framing, cropX, cropY, zoomFactor);
-  } catch {
-    // Handled by visibility probe below
-  }
-
-  let hasPixels = probeSourceHasVisiblePixels(rawClipCanvas, clip.meanLuma);
-  if (!hasPixels && !alreadyWokenThisFrame && !abortSignal?.aborted) {
+  // Step 1: Probe `<video>` DIRECTLY on a transparent canvas BEFORE painting onto `#07090e` stage!
+  // Previously probing `rawClipCanvas` after `fillStyle = "#07090e"` saw B=14 >= 4 and falsely returned `true`
+  // even when `<video>` had painted zero pixels, overwriting `lastGoodCanvasByClip` with `#07090e` black!
+  let videoHasPixels = probeSourceHasVisiblePixels(clip.videoEl, clip.meanLuma);
+  if (!videoHasPixels && !abortSignal?.aborted) {
     const attempts = safetyState.reprimeCountByClip.get(clip.clipIndex) || 0;
-    if (attempts < 1) {
+    if (attempts < 2) {
       safetyState.reprimeCountByClip.set(clip.clipIndex, attempts + 1);
       await wakeSingleVideoDecoderOnIos(clip, srcT, abortSignal);
-      const freshVw = clip.videoEl.videoWidth || clip.width || W;
-      const freshVh = clip.videoEl.videoHeight || clip.height || H;
-      rawClipCtx.clearRect(0, 0, W, H);
-      try {
-        drawSourceInto1080x1920Stage(
-          rawClipCtx,
-          clip.videoEl,
-          freshVw,
-          freshVh,
-          framing,
-          cropX,
-          cropY,
-          zoomFactor,
-        );
-      } catch {}
-      hasPixels = probeSourceHasVisiblePixels(rawClipCanvas, clip.meanLuma);
+      videoHasPixels = probeSourceHasVisiblePixels(clip.videoEl, clip.meanLuma);
+    }
+  }
+
+  let hasPixels = false;
+  rawClipCtx.clearRect(0, 0, W, H);
+  if (videoHasPixels) {
+    const vw = clip.videoEl.videoWidth || clip.width || W;
+    const vh = clip.videoEl.videoHeight || clip.height || H;
+    try {
+      drawSourceInto1080x1920Stage(
+        rawClipCtx,
+        clip.videoEl,
+        vw,
+        vh,
+        framing,
+        cropX,
+        cropY,
+        zoomFactor,
+      );
+      hasPixels = probeSourceHasVisiblePixels(rawClipCanvas, clip.meanLuma, {
+        rejectStageBackdrop: true,
+      });
+    } catch {
+      hasPixels = false;
     }
   }
 
@@ -1560,7 +1693,7 @@ async function captureAndDrawGradedVideoFrame(params: {
     }
     cacheCanvas.getContext("2d")?.drawImage(rawClipCanvas, 0, 0, W, H);
   } else {
-    // Shield against any dropped GOP frame: hold last valid 1080x1920 frame (or heroCanvas) — NEVER black!
+    // Shield against any unprimed opening or dropped GOP frame: hold crisp 1080x1920 frame (or heroCanvas) — NEVER black!
     const fallback = safetyState.lastGoodCanvasByClip.get(clip.clipIndex);
     if (fallback && fallback.width > 0 && fallback.height > 0) {
       rawClipCtx.drawImage(fallback, 0, 0, W, H);
@@ -1584,7 +1717,10 @@ async function captureAndDrawGradedVideoFrame(params: {
     gpuGrader.resize(W, H);
     const graded = gpuGrader.grade(rawClipCanvas, W, H, gradeUniforms, -1);
     if (graded) {
-      if (verifyGpuOutput && !probeSourceHasVisiblePixels(graded, clip.meanLuma)) {
+      if (
+        verifyGpuOutput &&
+        !probeSourceHasVisiblePixels(graded, clip.meanLuma, { rejectStageBackdrop: true })
+      ) {
         safetyState.gpuBlackoutDetected = true;
       } else {
         ctx.drawImage(graded, 0, 0, W, H);
@@ -1747,10 +1883,11 @@ function canvasToBlobWithTimeout(
 }
 
 /**
- * Selects an iOS VideoToolbox & desktop Chrome/Edge safe H.264 `VideoEncoderConfig`.
- * - Prioritizes Constrained Baseline / Main with `latencyMode: "realtime"` FIRST so Apple `VTCompressionSession`
- *   disables B-frame lookahead reordering (`AllowFrameReordering = false`), eliminating both hardware pool
- *   contention with 4K HEVC `<video>` decoders and out-of-order B-frame PTS jitter.
+ * Selects an iOS VideoToolbox & desktop Chrome/Edge Ultra-Quality Cinema H.264 `VideoEncoderConfig`.
+ * - Prioritizes H.264 **High Profile** (`avc1.6400xx` — CABAC + 8x8 DCT spatial transforms for razor-sharp
+ *   automotive paint, grille mesh & leather texture) -> Main Profile -> Constrained Baseline, ALWAYS paired with
+ *   `latencyMode: "realtime"` FIRST so Apple `VTCompressionSession` disables B-frame lookahead reordering
+ *   (`AllowFrameReordering = false`), keeping 100% deadlock-free iOS stability with maximum visual fidelity!
  * - Includes H.264 Level 5.0 (`0x32`) & Level 5.1 (`0x33`) alongside Level 4.2/4.1/4.0 so iOS Safari WebKit
  *   validators that enforce `height <= 1088` on Level 4.x accept vertical `1080×1920` (`height = 1920`) cleanly!
  */
@@ -1762,44 +1899,51 @@ export async function selectOptimalH264EncoderConfig(
 ): Promise<VideoEncoderConfig | null> {
   if (typeof VideoEncoder === "undefined") return null;
 
-  // High-definition 14.5 Mbps (0.233 bpp) for 15-38s Reels eliminates H.264 macroblock mosquito blur on speed ramps,
-  // while scaling down cleanly to 4.5 Mbps on 95s+ 17-clip marathon renders to preserve iOS Jetsam RAM safety.
+  // Ultra-High-Definition 20.0 Mbps (0.322 bpp) for <=40s Reels preserves 4K supersampled detail on speed ramps,
+  // scaling down smoothly on 95s+ 17-clip marathon renders to preserve iOS Jetsam RAM safety.
   const primaryBitrate =
     totalDurationSec > 95
-      ? 4_500_000
+      ? 5_500_000
       : totalDurationSec > 60
-        ? 8_800_000
-        : totalDurationSec > 38
-          ? 11_800_000
-          : 14_500_000;
+        ? 11_000_000
+        : totalDurationSec > 40
+          ? 15_000_000
+          : 20_000_000;
 
   const candidateBitrates = Array.from(
-    new Set([primaryBitrate, Math.min(primaryBitrate, 8_000_000), 4_500_000]),
+    new Set([
+      primaryBitrate,
+      Math.min(primaryBitrate, 14_500_000),
+      Math.min(primaryBitrate, 8_500_000),
+      4_500_000,
+    ]),
   );
 
   const candidateCodecs = [
-    "avc1.42e02a",
-    "avc1.42002a",
+    // Level 4.2 (0x2a): High Profile -> Main Profile -> Constrained Baseline
+    "avc1.64002a",
     "avc1.4d402a",
     "avc1.4d002a",
-    "avc1.64002a",
+    "avc1.42e02a",
+    "avc1.42002a",
     // Level 5.0 (0x32) & Level 5.1 (0x33) for iOS WebKit portrait 1080x1920 (height 1920 > 1088 Level 4.x check!)
-    "avc1.42e032",
-    "avc1.420032",
+    "avc1.640032",
     "avc1.4d4032",
     "avc1.4d0032",
-    "avc1.640032",
-    "avc1.42e033",
-    "avc1.420033",
+    "avc1.42e032",
+    "avc1.420032",
+    "avc1.640033",
     "avc1.4d4033",
     "avc1.4d0033",
-    "avc1.640033",
+    "avc1.42e033",
+    "avc1.420033",
+    // Level 4.1 (0x29) & Level 4.0 (0x28) fallbacks
+    "avc1.640029",
+    "avc1.4d4029",
     "avc1.42e029",
     "avc1.420029",
-    "avc1.4d4029",
-    "avc1.640029",
-    "avc1.42e028",
     "avc1.640028",
+    "avc1.42e028",
   ];
 
   // Pass 1: strictly prefer `latencyMode: "realtime"` (zero B-frame reorder queue stall on iOS Safari!)
@@ -1850,7 +1994,7 @@ export async function selectOptimalAacEncoderConfig(): Promise<AudioEncoderConfi
   if (typeof AudioEncoder === "undefined" || typeof AudioData === "undefined") {
     return null;
   }
-  const bitrates = [192_000, 128_000, 96_000];
+  const bitrates = [256_000, 192_000, 128_000, 96_000];
   const sampleRates = [MASTER_SAMPLE_RATE, 44100];
   const channelCounts = [2, 1];
 
@@ -2801,12 +2945,18 @@ export async function renderFallbackMediaRecorder(
 
   const mimeCandidates = hasLiveAudioTrack
     ? [
+        "video/mp4;codecs=avc1.64002A,mp4a.40.2",
+        "video/mp4;codecs=avc1.640032,mp4a.40.2",
+        "video/mp4;codecs=avc1.4D402A,mp4a.40.2",
         "video/mp4;codecs=avc1.42E01E,mp4a.40.2",
         "video/mp4",
         "video/webm;codecs=vp9,opus",
         "video/webm",
       ]
     : [
+        "video/mp4;codecs=avc1.64002A",
+        "video/mp4;codecs=avc1.640032",
+        "video/mp4;codecs=avc1.4D402A",
         "video/mp4;codecs=avc1.42E01E",
         "video/mp4",
         "video/webm;codecs=vp9",
@@ -2820,29 +2970,22 @@ export async function renderFallbackMediaRecorder(
 
   const bitrate =
     input.timeline.totalDurationSec > 95
-      ? 4_500_000
+      ? 5_500_000
       : input.timeline.totalDurationSec > 60
-        ? 8_800_000
-        : input.timeline.totalDurationSec > 38
-          ? 11_800_000
-          : 14_500_000;
+        ? 11_000_000
+        : input.timeline.totalDurationSec > 40
+          ? 15_000_000
+          : 20_000_000;
 
   const recorder = new MediaRecorder(stream, {
     ...(mime ? { mimeType: mime } : {}),
     videoBitsPerSecond: bitrate,
-    ...(hasLiveAudioTrack ? { audioBitsPerSecond: 192_000 } : {}),
+    ...(hasLiveAudioTrack ? { audioBitsPerSecond: 256_000 } : {}),
   });
   const chunks: Blob[] = [];
   recorder.ondataavailable = (e) => {
     if (e.data?.size) chunks.push(e.data);
   };
-
-  recorder.start(250);
-  if (audioSrc && hasLiveAudioTrack) {
-    try {
-      audioSrc.start(0);
-    } catch {}
-  }
 
   const { timeline, clips } = input;
   const phone = input.dealerPhone || IS_AUTO_DEALER.phone;
@@ -2852,7 +2995,6 @@ export async function renderFallbackMediaRecorder(
   let activeHydratedClip: LoadedDirectorClip | null = null;
   let frameCounter = 0;
   let coverBlob: Blob | undefined;
-  const startWall = performance.now();
 
   const cleanupAudioNodes = () => {
     try {
@@ -2868,6 +3010,80 @@ export async function renderFallbackMediaRecorder(
       void audioCtx.close().catch(() => {});
     }
   };
+
+  // Pre-wake Clip 1 and paint Frame t=0 onto `canvas` BEFORE starting MediaRecorder & audio playback!
+  // Otherwise MediaRecorder records 0.8s-1.8s of blank `#07090e` canvas while Clip 1's 4K decoder initializes.
+  if (timeline.segments.length > 0 && clips.length > 0 && !input.abortSignal?.aborted) {
+    const firstSeg = timeline.segments[0];
+    const firstClip = clips.find((c) => c.clipIndex === firstSeg.clipIndex) || clips[0];
+    const firstRamp = evaluateCinemaSpeedRamp(firstSeg, 0);
+    await wakeSingleVideoDecoderOnIos(firstClip, firstRamp.srcT, input.abortSignal);
+    activeHydratedClip = firstClip;
+    prevSegIdx = firstSeg.idx;
+
+    const vw0 = firstClip.videoEl.videoWidth || firstClip.width || W;
+    const vh0 = firstClip.videoEl.videoHeight || firstClip.height || H;
+    const pose0 = computeGimbalCameraPose(
+      firstSeg,
+      firstRamp.normalizedProgress,
+      firstRamp.whipIntensity,
+      vw0 > vh0,
+    );
+    const activeVision0 = resolveClipActiveVisionAtTime(firstClip, firstRamp.srcT);
+    const gradeUniforms0 = resolveEffectiveColorGrade(input.colorGrade, firstClip, activeVision0.zone);
+    await captureAndDrawGradedVideoFrame({
+      ctx,
+      clip: firstClip,
+      srcT: firstRamp.srcT,
+      framing: firstSeg.framing,
+      cropX: pose0.cropX,
+      cropY: pose0.cropY,
+      zoomFactor: pose0.zoomFactor,
+      gradeUniforms: gradeUniforms0,
+      gpuGrader,
+      stageCanvas,
+      stageCtx,
+      safetyState,
+      verifyGpuOutput: true,
+      isNewSegmentBoundary: false,
+      abortSignal: input.abortSignal,
+    });
+    if (input.brandingEnabled) {
+      drawBrandingOverlay(
+        ctx,
+        input.selectedCar,
+        input.customTitle,
+        input.customPriceEur,
+        input.zoneIndicatorEnabled !== false ? activeVision0 : null,
+        0,
+        timeline.bodyDurationSec,
+      );
+    }
+    if (
+      timeline.carSoundSchedule &&
+      input.carSoundConfig.showEngineBadge &&
+      timeline.carSoundSchedule.outStart <= 0 &&
+      timeline.carSoundSchedule.outEnd >= 0
+    ) {
+      const badgeState0 = resolveEngineBadgeState(
+        input.carSoundConfig,
+        timeline.carSoundSchedule,
+        0,
+      );
+      drawEngineSoundBadge(ctx, 0, 1, badgeState0.text, badgeState0.isGasPhase);
+    }
+    if (input.subtitlesEnabled && cues.length > 0) {
+      drawSubtitleAtTime(ctx, cues, 0);
+    }
+  }
+
+  recorder.start(250);
+  if (audioSrc && hasLiveAudioTrack) {
+    try {
+      audioSrc.start(0);
+    } catch {}
+  }
+  const startWall = performance.now();
 
   try {
     while (true) {
@@ -3071,6 +3287,9 @@ export async function renderUnifiedClipVideo(
   };
 
   try {
+    // Pre-prime Clip 1's `<video>` decoder BEFORE async TTS network calls so Frame 0 is already decoded!
+    primeFirstClipVideoDecoderForRender(input.clips, input.timeline);
+
     if (typeof document !== "undefined" && document.fonts && document.fonts.ready) {
       await awaitWithTimeout(document.fonts.ready, 400, undefined);
     }
@@ -3096,6 +3315,9 @@ export async function renderUnifiedClipVideo(
         input.voiceConfig.aiVoiceChoice,
         input.geminiApiKey,
         {
+          photoStudioTtsEngine: input.photoStudioTtsEngine,
+          googleCloudApiKey: input.googleCloudApiKey,
+          googleCloudVoiceName: input.googleCloudVoiceName,
           geminiVoiceName: input.geminiVoiceName,
           elevenLabsApiKey: input.elevenLabsApiKey,
           elevenLabsVoiceId: input.elevenLabsVoiceId,
@@ -3269,6 +3491,12 @@ export async function renderUnifiedClipVideo(
       ttsLabel: ttsResult.label,
     };
   } finally {
+    for (const c of input.clips) {
+      if (c.objectUrl) {
+        releaseVideoElementDecoder(c.videoEl, c.objectUrl);
+        c.objectUrl = "";
+      }
+    }
     if (ownsKeepAlive) {
       keepAlive.release();
     }

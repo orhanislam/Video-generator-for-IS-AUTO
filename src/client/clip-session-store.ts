@@ -90,10 +90,40 @@ function openSessionDb(timeoutMs = 3500): Promise<IDBDatabase | null> {
 function canvasToCompactJpeg(canvas: HTMLCanvasElement, fallbackUrl: string): string {
   try {
     if (canvas && canvas.width > 0 && canvas.height > 0) {
-      return canvas.toDataURL("image/jpeg", 0.86);
+      return canvas.toDataURL("image/jpeg", 0.92);
     }
   } catch {}
   return fallbackUrl;
+}
+
+export function migrateLegacyClipSessionAudioAndVoice(
+  schemaVersion: number | undefined,
+  voiceConfig: VoiceMixConfig,
+  backgroundAudioConfig?: ClipBackgroundAudioConfig,
+): {
+  voiceConfig: VoiceMixConfig;
+  backgroundAudioConfig?: ClipBackgroundAudioConfig;
+} {
+  if ((schemaVersion ?? 1) >= 3) {
+    return { voiceConfig, backgroundAudioConfig };
+  }
+  const migratedVoice: VoiceMixConfig =
+    voiceConfig && (!voiceConfig.aiVoiceChoice || voiceConfig.aiVoiceChoice === "borislav")
+      ? { ...voiceConfig, aiVoiceChoice: "photo_studio" }
+      : voiceConfig;
+  const migratedBg: ClipBackgroundAudioConfig | undefined = backgroundAudioConfig
+    ? {
+        ...backgroundAudioConfig,
+        level:
+          !backgroundAudioConfig.level || backgroundAudioConfig.level === "subtle"
+            ? "medium"
+            : backgroundAudioConfig.level,
+      }
+    : undefined;
+  return {
+    voiceConfig: migratedVoice,
+    backgroundAudioConfig: migratedBg,
+  };
 }
 
 function loadCanvasFromDataUrl(dataUrl: string, fallbackW = 360, fallbackH = 640): Promise<HTMLCanvasElement> {
@@ -183,7 +213,7 @@ export async function saveClipStudioSessionToIdb(params: {
     });
 
     const record: PersistedClipStudioSession = {
-      schemaVersion: 2,
+      schemaVersion: 3,
       savedAt: Date.now(),
       selectedCarId: params.selectedCarId,
       customTitle: params.customTitle,
@@ -274,8 +304,8 @@ export async function restoreClipStudioSessionFromIdb(): Promise<{
       if (!item?.file) continue;
       const heroCanvas = await loadCanvasFromDataUrl(
         item.heroDataUrl || item.thumbDataUrl,
-        item.orientation === "horizontal" ? 960 : 540,
-        item.orientation === "horizontal" ? 540 : 960,
+        item.orientation === "horizontal" ? 1440 : 810,
+        item.orientation === "horizontal" ? 810 : 1440,
       );
       const dummyVideo = document.createElement("video");
       dummyVideo.muted = true;
@@ -303,6 +333,12 @@ export async function restoreClipStudioSessionFromIdb(): Promise<{
       return null;
     }
 
+    const migrated = migrateLegacyClipSessionAudioAndVoice(
+      raw.schemaVersion,
+      raw.voiceConfig,
+      raw.backgroundAudioConfig,
+    );
+
     return {
       selectedCarId: raw.selectedCarId,
       customTitle: raw.customTitle || "",
@@ -311,8 +347,8 @@ export async function restoreClipStudioSessionFromIdb(): Promise<{
       carSoundFile: raw.carSoundFile || null,
       carSoundConfig: raw.carSoundConfig,
       colorGrade: raw.colorGrade,
-      voiceConfig: raw.voiceConfig,
-      backgroundAudioConfig: raw.backgroundAudioConfig,
+      voiceConfig: migrated.voiceConfig,
+      backgroundAudioConfig: migrated.backgroundAudioConfig,
     };
   } catch {
     return null;

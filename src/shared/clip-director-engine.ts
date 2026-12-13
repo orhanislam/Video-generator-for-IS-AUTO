@@ -319,6 +319,7 @@ export interface ClipOpticalSummary {
 
 export type VoiceMixMode = "smart_human_first" | "human_only" | "ai_narrator_lead";
 export type AiVoiceChoice =
+  | "photo_studio"
   | "borislav"
   | "kalina"
   | "gemini_male"
@@ -339,7 +340,7 @@ export interface VoiceMixConfig {
 
 export const DEFAULT_VOICE_MIX_CONFIG: VoiceMixConfig = {
   mode: "smart_human_first",
-  aiVoiceChoice: "borislav",
+  aiVoiceChoice: "photo_studio",
   voiceBoost: 1.18,
   noiseReduction: 0.65,
   clarityEq: true,
@@ -442,7 +443,7 @@ export const DEFAULT_CLIP_BACKGROUND_AUDIO_CONFIG: ClipBackgroundAudioConfig = {
   sfxEnabled: true,
   ambienceMode: "auto",
   dynamicZoneCrossfade: true,
-  level: "subtle",
+  level: "medium",
   cleanBrollUnderAmbience: true,
 };
 
@@ -3016,6 +3017,7 @@ export function buildListingAutoScript(
   recognizedClips?: ReadonlyArray<
     Pick<ClipOpticalSummary, "included" | "zone" | "shotTag" | "isMixedWalkaround" | "detectedInteriorFeaturesBg">
   >,
+  prebundledTtsKeys?: ReadonlyArray<string>,
 ): {
   onScreenTitle: string;
   onScreenSubtitle: string;
@@ -3075,10 +3077,47 @@ export function buildListingAutoScript(
       photos: car.photos || [],
     };
     const { segments } = buildBulgarianScriptWithMeta(scriptCar, "dynamic_reel");
-    vo = segments
-      .map((s) => s.text.trim())
-      .filter(Boolean)
-      .join("\n\n");
+    const validPrebundled = (prebundledTtsKeys || [])
+      .map((k) => String(k || "").trim().replace(/\s+/g, " "))
+      .filter((k) => k.length >= 16);
+    const prebundledSet = new Set(validPrebundled);
+
+    const alignedTexts = segments
+      .map((s, idx) => {
+        const cleanSeg = s.text.trim().replace(/\s+/g, " ");
+        if (!cleanSeg || validPrebundled.length === 0 || prebundledSet.has(cleanSeg)) {
+          return cleanSeg;
+        }
+        const isInteriorKey = (k: string) => /^(?:В интериора|Влизаме вътре|Вътре в салона)/iu.test(k);
+        const isClosingCtaKey = (k: string) =>
+          /(?:Бизнес Парк,\s*сграда Б\s*6|Под капака и на пътя|Предлага се с гъвкав лизинг)/iu.test(k);
+
+        if (idx === 0) {
+          const firstSentencePrefix = cleanSeg.split(/[.!?]/)[0]?.slice(0, 24) || "";
+          const hit =
+            (firstSentencePrefix.length >= 10
+              ? validPrebundled.find(
+                  (k) => !isInteriorKey(k) && !isClosingCtaKey(k) && k.startsWith(firstSentencePrefix),
+                )
+              : undefined) ||
+            validPrebundled.find((k) => !isInteriorKey(k) && !isClosingCtaKey(k));
+          if (hit) return hit;
+        } else if (idx === 1 && s.zone === "interior") {
+          const hit = validPrebundled.find((k) => isInteriorKey(k) && !isClosingCtaKey(k));
+          if (hit) return hit;
+        } else if (idx === segments.length - 1) {
+          const hit = validPrebundled.find(
+            (k) =>
+              isClosingCtaKey(k) &&
+              (!quote.hasPrice || k.includes(quote.spokenOfferSentence)),
+          );
+          if (hit) return hit;
+        }
+        return cleanSeg;
+      })
+      .filter(Boolean);
+
+    vo = alignedTexts.join("\n\n");
   } else {
     const p1Parts = [`Погледнете отблизо този ${cleanTitle} в Автокъща ИС АУТО Варна!`];
     if (extExtras.length > 0) {

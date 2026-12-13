@@ -423,7 +423,23 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
 
   const persistPendingInlineApiKeyIfPresent = async () => {
     const trimmed = apiKeyDraft.trim();
-    if (!trimmed) return;
+    if (!trimmed) {
+      if (
+        ttsEngine !== settings.ttsEngine ||
+        geminiVoiceName !== (settings.geminiVoiceName || "Charon") ||
+        elevenLabsVoiceId !== (settings.elevenLabsVoiceId || "pNInz6obpgDQGcFmaJgB")
+      ) {
+        try {
+          const res = await studioApi.saveSettings({
+            ttsEngine,
+            geminiVoiceName,
+            elevenLabsVoiceId,
+          });
+          onSettingsSaved(res.settings);
+        } catch {}
+      }
+      return;
+    }
     const patch =
       ttsEngine === "gemini_studio"
         ? { geminiApiKey: trimmed, geminiVoiceName, ttsEngine }

@@ -638,13 +638,15 @@ export async function analyzeUploadedClip(
   sctx.fillStyle = "#0b0d12";
   sctx.fillRect(0, 0, sheet.width, sheet.height);
 
-  // Hero frame for real-time WebGL Before/After Color Grading preview & crisp HD safety fallback
-  const heroMax = isMobile ? 960 : 1080;
+  // Hero frame for real-time WebGL Before/After Color Grading preview & razor-sharp Full HD safety fallback
+  const heroMax = isMobile ? 1440 : 1920;
   const hScale = Math.min(1, heroMax / Math.max(w, h));
   const heroCanvas = document.createElement("canvas");
   heroCanvas.width = Math.max(180, Math.round(w * hScale));
   heroCanvas.height = Math.max(180, Math.round(h * hScale));
   const hctx = heroCanvas.getContext("2d")!;
+  hctx.imageSmoothingEnabled = true;
+  hctx.imageSmoothingQuality = "high";
 
   const lumas: number[] = [];
   const stds: number[] = [];

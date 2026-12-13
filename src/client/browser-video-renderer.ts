@@ -220,6 +220,8 @@ function drawUncroppedCinemaPhotoCard(
   ctx.save();
   drawRoundedRect(ctx, dx, dy, drawW, drawH, 24);
   ctx.clip();
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
   ctx.drawImage(img, dx, dy, drawW, drawH);
   ctx.restore();
 
@@ -1548,60 +1550,66 @@ async function encodeBrowserVideoWithWebCodecs(params: {
     { channels: 1, rate: 44100, withAacFormat: false },
   ];
   const supportedAacConfigs: Array<{ config: AudioEncoderConfig; channels: 1 | 2; rate: number }> = [];
-  for (const cand of aacCandidates) {
-    const baseConfig: AudioEncoderConfig = {
-      codec: "mp4a.40.2",
-      numberOfChannels: cand.channels,
-      sampleRate: cand.rate,
-      bitrate: 128_000,
-    };
-    const cfg = cand.withAacFormat
-      ? ({ ...baseConfig, aac: { format: "aac" } } as AudioEncoderConfig)
-      : baseConfig;
-    try {
-      const res = await AudioEncoder.isConfigSupported(cfg);
-      if (res.supported) {
-        supportedAacConfigs.push({ config: cfg, channels: cand.channels, rate: cand.rate });
-      }
-    } catch {}
+  for (const aacBitrate of [192_000, 128_000]) {
+    for (const cand of aacCandidates) {
+      const baseConfig: AudioEncoderConfig = {
+        codec: "mp4a.40.2",
+        numberOfChannels: cand.channels,
+        sampleRate: cand.rate,
+        bitrate: aacBitrate,
+      };
+      const cfg = cand.withAacFormat
+        ? ({ ...baseConfig, aac: { format: "aac" } } as AudioEncoderConfig)
+        : baseConfig;
+      try {
+        const res = await AudioEncoder.isConfigSupported(cfg);
+        if (res.supported) {
+          supportedAacConfigs.push({ config: cfg, channels: cand.channels, rate: cand.rate });
+        }
+      } catch {}
+    }
+    if (supportedAacConfigs.length > 0) break;
   }
 
   if (supportedAacConfigs.length > 0) {
     const h264Codecs = [
-      "avc1.42e029",
-      "avc1.420029",
+      "avc1.64002a",
+      "avc1.640032",
+      "avc1.640033",
+      "avc1.640029",
+      "avc1.4d402a",
+      "avc1.4d4032",
+      "avc1.4d4029",
       "avc1.42e02a",
       "avc1.42002a",
       "avc1.42e032",
       "avc1.420032",
-      "avc1.4d4032",
-      "avc1.640032",
       "avc1.42e033",
-      "avc1.640033",
-      "avc1.4d4029",
-      "avc1.4d402a",
-      "avc1.640029",
-      "avc1.64002a",
-      "avc1.42e028",
+      "avc1.42e029",
+      "avc1.420029",
       "avc1.640028",
+      "avc1.42e028",
     ];
     const supportedH264Configs: VideoEncoderConfig[] = [];
-    for (const codec of h264Codecs) {
-      const videoConfig: VideoEncoderConfig = {
-        codec,
-        width: W,
-        height: H,
-        bitrate: 8_000_000,
-        framerate: fps,
-        latencyMode: "realtime",
-        avc: { format: "avc" },
-      };
-      try {
-        const res = await VideoEncoder.isConfigSupported(videoConfig);
-        if (res.supported) {
-          supportedH264Configs.push(videoConfig);
-        }
-      } catch {}
+    for (const videoBitrate of [16_000_000, 10_000_000]) {
+      for (const codec of h264Codecs) {
+        const videoConfig: VideoEncoderConfig = {
+          codec,
+          width: W,
+          height: H,
+          bitrate: videoBitrate,
+          framerate: fps,
+          latencyMode: "realtime",
+          avc: { format: "avc" },
+        };
+        try {
+          const res = await VideoEncoder.isConfigSupported(videoConfig);
+          if (res.supported) {
+            supportedH264Configs.push(videoConfig);
+          }
+        } catch {}
+      }
+      if (supportedH264Configs.length > 0) break;
     }
 
     for (const aacEntry of supportedAacConfigs) {
