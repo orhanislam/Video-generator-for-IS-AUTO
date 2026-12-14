@@ -5332,7 +5332,17 @@ export function buildListingAutoScript(
           ? [...syntheticClipPhotos, ...(car.photos || [])]
           : car.photos || [],
     };
-    const { segments } = buildBulgarianScriptWithMeta(scriptCar, "dynamic_reel");
+    // Ordered tags of what the clips actually show → mixed into the seed so each video gets unique wording
+    const orderedClipTags: PhotoShotTag[] = [];
+    for (const c of activeClips) {
+      if (c.shotTag) orderedClipTags.push(c.shotTag);
+      for (const kf of c.keyframeVisions || []) {
+        if (kf.confidence >= 0.55) orderedClipTags.push(kf.shotTag);
+      }
+    }
+    const { segments } = buildBulgarianScriptWithMeta(scriptCar, "dynamic_reel", {
+      clipShotTags: orderedClipTags,
+    });
     // Reject any legacy cached prebundled TTS keys containing forbidden "металическа боя" / "металик боя"
     const validPrebundled = (prebundledTtsKeys || [])
       .map((k) => String(k || "").trim().replace(/\s+/g, " "))

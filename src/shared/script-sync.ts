@@ -9,7 +9,17 @@ import type {
 } from "./types.js";
 import { resolveGeminiTextModelsForChoice } from "./gemini-model-resolver.js";
 import { calculateCarLeasingQuote } from "./leasing-calculator.js";
-import { DETAIL_CLOSEUP_SHOT_TAGS } from "./photo-shot-tags.js";
+import { DETAIL_CLOSEUP_SHOT_TAGS, PHOTO_SHOT_LABELS_BG } from "./photo-shot-tags.js";
+import {
+  buildClipDetailMentionsBg,
+  buildClipSignature,
+  cleanDescriptionForPrompt,
+  ensureSentenceEnd,
+  extractListingFacts,
+  getFactConnectorsBg,
+  lowerFirstIfPlainWord,
+  pickListingFactsForScenes,
+} from "./listing-facts.js";
 
 export type ScriptStylePreset = "dynamic_reel" | "luxury_review" | "leasing_offer";
 
@@ -1209,6 +1219,12 @@ export interface ScriptVariationOptions {
   avoidHookIds?: string[];
   /** When true, generates a fresh randomized variation every call while avoiding recent hooks. */
   randomize?: boolean;
+  /**
+   * Ordered shot tags actually present in the uploaded clips/photos. Used (a) to mix the clip
+   * content into the seed so every video gets its own wording and (b) to mention details that are
+   * really visible on screen.
+   */
+  clipShotTags?: ReadonlyArray<PhotoShotTag>;
 }
 
 export const CREATIVE_HOOK_ANGLES_BG = [
@@ -1544,9 +1560,22 @@ export function buildBulgarianScriptWithMeta(
         : hashStringToUint32(String(options.variantSeed))
       : options?.randomize
         ? ((Date.now() ^ Math.floor(Math.random() * 0xffffffff)) >>> 0)
-        : hashStringToUint32(`${car.id || car.title}::${preset}`);
+        : hashStringToUint32(
+            `${car.id || car.title}::${preset}::${String(car.description || "").trim().slice(0, 600)}::${buildClipSignature(
+              options?.clipShotTags || [],
+            )}`,
+          );
 
   const rng = makeSeededRng(seed);
+  // Facts mined from the ad description (service history, owner, condition, mechanics...)
+  const pickedFacts = pickListingFactsForScenes(extractListingFacts(car.description, 10), rng);
+  const factConnectors = getFactConnectorsBg();
+  const renderFact = (text: string): string => {
+    const connector = factConnectors[Math.floor(rng() * factConnectors.length)];
+    return ensureSentenceEnd(
+      rng() < 0.6 ? `${connector}${lowerFirstIfPlainWord(text)}` : text,
+    );
+  };
 
   // Defensively re-categorize both exterior & interior arrays so zero leaks happen even on older cached data
   const cleanCat = categorizeExtras([
@@ -1629,7 +1658,14 @@ export function buildBulgarianScriptWithMeta(
   const extPackPhrase =
     extHighlights.length > 0 ? extBridgeFn(extHighlights.slice(0, 3).join(", ")) : extFallback;
 
-  const seg1Text = `${chosenHook.render(hookCtx)}${extPackPhrase}`;
+  const clipDetailMentions = buildClipDetailMentionsBg(options?.clipShotTags || [], 3);
+  const clipDetailPhrase =
+    clipDetailMentions.length >= 2
+      ? ` Вижте отблизо ${clipDetailMentions.join(", ").replace(/, ([^,]*)$/, " и $1")}.`
+      : "";
+  const extFactPhrase = pickedFacts.exterior ? ` ${renderFact(pickedFacts.exterior.text)}` : "";
+
+  const seg1Text = `${chosenHook.render(hookCtx)}${extPackPhrase}${extFactPhrase || clipDetailPhrase}`;
 
   const defaultIntFallback =
     "комфортен салон, мултифункционален волан, климатроник и богата мултимедийна система";
@@ -1637,10 +1673,12 @@ export function buildBulgarianScriptWithMeta(
     intHighlights.length > 0 ? intHighlights.slice(0, 4).join(", ") : defaultIntFallback;
 
   // Only include a description highlight in Segment 2 if it genuinely speaks about the interior!
-  const interiorDescNote = descHighlights.find(
-    (line) =>
-      line.length <= 105 && detectZoneFromBulgarianText(line, "exterior") === "interior",
-  );
+  const interiorDescNote = pickedFacts.interior
+    ? renderFact(pickedFacts.interior.text)
+    : descHighlights.find(
+        (line) =>
+          line.length <= 105 && detectZoneFromBulgarianText(line, "exterior") === "interior",
+      );
   const extraDescNote = interiorDescNote ? ` ${interiorDescNote}` : "";
 
   const intOpeningFn =
@@ -1663,7 +1701,16 @@ export function buildBulgarianScriptWithMeta(
   const priceSentence = quote.spokenOfferSentence;
   const ctaSentence = CTA_TEMPLATES[Math.floor(rng() * CTA_TEMPLATES.length)];
 
-  const seg3Text = `${specsSentence} ${priceSentence} ${ctaSentence}`;
+  const closingFactsPhrase = pickedFacts.closing
+    .slice(0, preset === "leasing_offer" ? 1 : 2)
+    .map((f) => renderFact(f.text))
+    .join(" ");
+
+  const seg3Text = `${specsSentence}${
+    closingFactsPhrase
+      ? ` ${sanitizeSpokenBulgarianScriptCopy(closingFactsPhrase, resolveExactSpokenCarColorBg(car))}`
+      : ""
+  } ${priceSentence} ${ctaSentence}`;
 
   const exactColorForSanitize = resolveExactSpokenCarColorBg(car);
   const rawSegments: ScriptSegment[] = [
@@ -1783,8 +1830,16 @@ export function buildGeminiBulgarianScriptPrompt(
   angleBg: string,
   previousHookText?: string,
   extraRecognizedInteriorFeaturesBg?: ReadonlyArray<string>,
+  recognizedClipShotsBg?: ReadonlyArray<string>,
 ): string {
   const quote = calculateCarLeasingQuote(car);
+  const listingFacts = extractListingFacts(car.description, 8);
+  const cleanDescription = cleanDescriptionForPrompt(car.description, 1400);
+  const clipShotsLine =
+    recognizedClipShotsBg && recognizedClipShotsBg.length > 0
+      ? recognizedClipShotsBg.join(" → ")
+      : "";
+  const uniqueNonce = Math.random().toString(36).slice(2, 8).toUpperCase();
   const cleanCat = categorizeExtras([
     ...(car.exteriorExtras || []),
     ...(car.interiorExtras || []),
@@ -1808,7 +1863,7 @@ export function buildGeminiBulgarianScriptPrompt(
     : "";
 
   return `Ти си главен автомобилен водещ и копирайтър за вирусни видео реклами (TikTok/Reels/Shorts) на Автокъща ИС АУТО Варна.
-Напиши кратък, естествен и въздействащ рекламен сценарий на чист книжовен говорим български език (общо 55-80 думи, около 20-26 секунди) САМО по реалните данни на автомобила:
+Напиши кратък, естествен и въздействащ рекламен сценарий на чист книжовен говорим български език (общо 65-90 думи, около 24-30 секунди) САМО по реалните данни на автомобила:
 Автомобил: ${cleanBrandModel} (пълно заглавие: ${car.title})
 Точен цвят: ${exactColor || car.specs.color || "не е посочен"}
 Цена: ${quote.priceBadgeText} (${quote.vatStatusLabel})
@@ -1816,7 +1871,13 @@ export function buildGeminiBulgarianScriptPrompt(
 Година: ${car.specs.year || ""}, Гориво: ${car.specs.fuel}, Мощност: ${car.specs.powerHp || ""} конски сили, Скоростна кутия: ${car.specs.transmission}, Пробег: ${car.specs.mileageKm || ""} километра
 Ключови външни екстри (екстериор): ${cleanExtFeatures.join(", ") || "спортен силует и оригинални джанти"}
 Ключови вътрешни екстри (интериор): ${cleanIntFeatures.join(", ") || "комфортен салон, мултиволан и мултимедия"}
-Описание от обявата: ${car.description.slice(0, 500)}
+Пълно описание от обявата (ИЗТОЧНИК НА УНИКАЛНИ ФАКТИ):
+"""
+${cleanDescription || "(няма описание)"}
+"""
+Готови факти от описанието, които можеш да използваш (парафразирай ги естествено): ${listingFacts.map((f) => `„${f.text}“`).join("; ") || "няма"}
+Кадри в качените видеа/снимки, В РЕД НА ПОКАЗВАНЕ (текстът трябва да следва тази последователност и да говори само за това, което зрителят вижда): ${clipShotsLine || "не са разпознати — следвай външна визия → интериор → двигател и цена"}
+Код за уникалност на този вариант: ${uniqueNonce}
 Стил: ${preset}
 ЗАДЪЛЖИТЕЛЕН УНИКАЛЕН HOOK ЪГЪЛ ЗА ТОЗИ ВАРИАНТ: ${angleBg}${avoidClause}
 
@@ -1826,6 +1887,9 @@ export function buildGeminiBulgarianScriptPrompt(
   { "label": "Интериор и екстри вътре", "zone": "interior", "text": "..." },
   { "label": "Двигател, лизинг и ИС АУТО Варна", "zone": "exterior", "text": "..." }
 ]
+ПРАВИЛА ЗА УНИКАЛНОСТ:
+0а) Текстът ТРЯБВА да е уникален за ТОЗИ автомобил и ТОВА видео: включи поне 2 конкретни факта от описанието на обявата (напр. сервизна история, собственик, състояние, направени ремонти/подмени, специфично оборудване) и споменавай детайли само от списъка с кадри. Не копирай описанието дословно — преразкажи го като водещ.
+0б) НЕ измисляй факти, които не са в данните или описанието. Не използвай шаблонни фрази, общи за всички коли; всяко изречение трябва да носи информация за конкретния автомобил.
 СТРОГИ ПРАВИЛА ЗА ЕЗИКА И ОЗВУЧАВАНЕТО (TTS):
 1) ЧИСТ БЪЛГАРСКИ БЕЗ РУСИЗМИ: Пиши САМО на автентичен съвременен български език! КАТЕГОРИЧНА ЗАБРАНА за руски думи и русизми („металическа боя“, „металик боя“, „плътно боядисване“, „подогрев“, „сидения“, „комплектация“, „коробка передач“, „диски“, мек знак „ь“), сурови кодове или съкращения като „мет.“, „HuD“, „Dist.“, „Пано.“, „Обдух.“. Казвай директно ТОЧНИЯ ЦВЯТ естествено (напр. „в ${exactColor || "черен металик"}“).
 2) ОБЯСНЯВАЙ ЯСНО КОЕ КОЕ Е: Не изреждай сухи съкращения едно до друго — назовавай ясно всяка екстра на естествен български (напр. „премиум озвучаване Burmester“, „дистроник адаптивен автопилот“, „Head-Up дисплей на предното стъкло“, „360-градусови камери“, „обдухване и подгрев на седалките“, „задвижване 4Matic на четирите колела“, „оригинален M пакет“).
@@ -1859,6 +1923,8 @@ export async function generateBulgarianScriptWithGeminiChoice(params: {
   preset?: ScriptStylePreset;
   previousHookText?: string;
   recognizedInteriorFeaturesBg?: ReadonlyArray<string>;
+  /** Ordered Bulgarian shot labels of what the uploaded clips show (defaults to the car's photo tags). */
+  recognizedClipShotsBg?: ReadonlyArray<string>;
   throwOnError?: boolean;
 }): Promise<{
   segments: ScriptSegment[];
@@ -1891,6 +1957,16 @@ export async function generateBulgarianScriptWithGeminiChoice(params: {
     angleBg,
     params.previousHookText,
     params.recognizedInteriorFeaturesBg,
+    params.recognizedClipShotsBg && params.recognizedClipShotsBg.length > 0
+      ? params.recognizedClipShotsBg
+      : Array.from(
+          new Set(
+            (params.car.photos || [])
+              .filter((p) => !p.excluded && p.shotTag)
+              .map((p) => PHOTO_SHOT_LABELS_BG[p.shotTag as PhotoShotTag])
+              .filter(Boolean),
+          ),
+        ).slice(0, 18),
   );
 
   const models = await resolveGeminiTextModelsForChoice(cleanKey, pref);
@@ -1909,7 +1985,7 @@ export async function generateBulgarianScriptWithGeminiChoice(params: {
             contents: [{ parts: [{ text: prompt }] }],
             generationConfig: {
               responseMimeType: "application/json",
-              temperature: 0.85,
+              temperature: 0.95,
             },
           }),
           signal: controller.signal,

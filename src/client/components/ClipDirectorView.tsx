@@ -33,6 +33,7 @@ import {
   Wand2,
   Wind,
 } from "lucide-react";
+import { buildClipShotLabelsBg } from "../../shared/listing-facts.js";
 import {
   analyzeEngineStartupAndRevs,
   buildAllClipsTimeline,
@@ -2257,6 +2258,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
           preset: chosenStyle,
           previousHookText: splitVoiceoverIntoThreeScenes(voiceoverText)[0],
           recognizedInteriorFeaturesBg: allDetectedInteriorFeatures,
+          recognizedClipShotsBg: buildClipShotLabelsBg(clips),
           throwOnError: true,
         });
         if (generated) {
