@@ -54,7 +54,7 @@ export function buildNarrationCacheKey(parts: {
   hasGoogleCloudKey?: boolean;
 }): string {
   const normText = String(parts.text || "").replace(/\s+/g, " ").trim();
-  return `tts_v2::${fnv1a(
+  return `tts_v3_pure_bg::${fnv1a(
     [
       normText,
       parts.voiceChoice,

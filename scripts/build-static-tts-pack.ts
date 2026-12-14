@@ -35,7 +35,7 @@ async function synthesizeStudioBorislavPackClip(
   const spoken = buildSingleTextDisplayToSpokenMap(rawText).unifiedSpokenText;
   const hash = crypto
     .createHash("sha1")
-    .update(`borislav_v5::${spoken}`)
+    .update(`borislav_pure_bg_v6::${spoken}`)
     .digest("hex")
     .slice(0, 22);
   const cachedMp3 = path.join(cacheDir, `${hash}.mp3`);
@@ -77,8 +77,8 @@ async function synthesizeStudioBorislavPackClip(
           txtPath,
           "--voice",
           "bg-BG-BorislavNeural",
-          "--rate=-5%",
-          "--pitch=-2Hz",
+          "--rate=-2%",
+          "--pitch=-1Hz",
           "--write-media",
           rawMp3,
           "--write-json",

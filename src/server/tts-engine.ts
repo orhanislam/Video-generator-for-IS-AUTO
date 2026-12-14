@@ -15,7 +15,10 @@ import {
   trimAndCalibrateSpeechPcm,
   type RawSpokenWordTiming,
 } from "../shared/acoustic-subtitle-aligner.js";
-import { resolveLatestGeminiModels } from "../shared/gemini-model-resolver.js";
+import {
+  buildGeminiBulgarianTtsRequestBody,
+  resolveLatestGeminiModels,
+} from "../shared/gemini-model-resolver.js";
 import { splitSpokenTextForGeminiTts } from "../shared/bulgarian-tts-normalizer.js";
 import {
   normalizeBulgarianCarTextForTts,
@@ -170,8 +173,8 @@ async function synthesizeWithBorislavNeuralTts(
           txtFile,
           "--voice",
           voice,
-          "--rate=-5%",
-          "--pitch=-2Hz",
+          "--rate=-2%",
+          "--pitch=-1Hz",
           "--write-media",
           rawMp3,
           "--write-json",
@@ -187,8 +190,8 @@ async function synthesizeWithBorislavNeuralTts(
           "edge_tts",
           "--voice",
           voice,
-          "--rate=-5%",
-          "--pitch=-2Hz",
+          "--rate=-2%",
+          "--pitch=-1Hz",
           "--file",
           txtFile,
           "--write-media",
@@ -435,6 +438,8 @@ async function synthesizeGeminiServerChunk(
   let lastErr = "Google AI Studio (Gemini) TTS недостъпен";
 
   for (const model of models) {
+    let includeSpeechMetadata = true;
+    let includeLanguageCode = true;
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         const res = await fetch(
@@ -442,17 +447,15 @@ async function synthesizeGeminiServerChunk(
           {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              contents: [{ parts: [{ text: chunkText }] }],
-              generationConfig: {
-                responseModalities: ["AUDIO"],
-                speechConfig: {
-                  voiceConfig: {
-                    prebuiltVoiceConfig: { voiceName: voiceName || "Charon" },
-                  },
-                },
-              },
-            }),
+            body: JSON.stringify(
+              buildGeminiBulgarianTtsRequestBody({
+                model,
+                text: chunkText,
+                voiceName: voiceName || "Charon",
+                includeLanguageCode,
+                includeSpeechMetadata,
+              }),
+            ),
             signal: AbortSignal.timeout(50_000),
           },
         );
@@ -465,6 +468,22 @@ async function synthesizeGeminiServerChunk(
             throw new Error(
               "Невалиден Google AI Studio API ключ. Проверете дали ключът (AIzaSy...) е копиран изцяло от aistudio.google.com.",
             );
+          }
+          if (
+            res.status === 400 &&
+            includeSpeechMetadata &&
+            /speech[_\s]?metadata|Unknown name/i.test(apiMsg)
+          ) {
+            includeSpeechMetadata = false;
+            continue;
+          }
+          if (
+            res.status === 400 &&
+            includeLanguageCode &&
+            /language[_\s]?code/i.test(apiMsg)
+          ) {
+            includeLanguageCode = false;
+            continue;
           }
           if (res.status === 403) {
             throw new Error(`Google AI Studio отказа достъп (403): ${apiMsg}`);
@@ -651,6 +670,20 @@ function splitForElevenLabsServer(txt: string, maxChars = 360): string[] {
   return chunks.length > 0 ? chunks : [txt];
 }
 
+const SERVER_ELEVENLABS_BG_CANDIDATES: ReadonlyArray<Record<string, unknown>> = [
+  {
+    model_id: "eleven_turbo_v2_5",
+    language_code: "bg",
+    voice_settings: { stability: 0.55, similarity_boost: 0.8 },
+  },
+  {
+    model_id: "eleven_multilingual_v2",
+    previous_text:
+      "Автокъща в град Варна, България представя този автомобил на чист книжовен български език.",
+    voice_settings: { stability: 0.55, similarity_boost: 0.8 },
+  },
+];
+
 async function synthesizeSingleElevenLabsServerChunk(params: {
   chunkText: string;
   apiKey: string;
@@ -661,69 +694,73 @@ async function synthesizeSingleElevenLabsServerChunk(params: {
   let chunkBuf: Buffer | null = null;
   let chunkWords: RawSpokenWordTiming[] = [];
 
-  const wtRes = await fetch(
-    `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(chosenVoice)}/with-timestamps`,
-    {
-      method: "POST",
-      headers: {
-        "xi-api-key": params.apiKey,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        text: params.chunkText,
-        model_id: "eleven_multilingual_v2",
-        voice_settings: {
-          stability: 0.5,
-          similarity_boost: 0.8,
-        },
-      }),
-      signal: AbortSignal.timeout(45_000),
-    },
-  );
-
-  if (wtRes.ok) {
-    const wtJson: any = await wtRes.json().catch(() => null);
-    if (wtJson?.audio_base64) {
-      chunkBuf = Buffer.from(wtJson.audio_base64, "base64");
-      if (wtJson.alignment) {
-        chunkWords = parseElevenLabsCharacterAlignment(wtJson.alignment, 0);
-      }
-    }
-  } else if (wtRes.status === 401 || wtRes.status === 403 || wtRes.status === 429) {
-    const errJson: any = await wtRes.json().catch(() => null);
-    const detail =
-      errJson?.detail?.message || errJson?.detail || errJson?.message || `HTTP ${wtRes.status}`;
-    throw new Error(`ElevenLabs TTS грешка: ${detail}`);
-  }
-
-  if (!chunkBuf) {
-    const res = await fetch(
-      `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(chosenVoice)}`,
+  for (const modelCfg of SERVER_ELEVENLABS_BG_CANDIDATES) {
+    const wtRes = await fetch(
+      `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(chosenVoice)}/with-timestamps`,
       {
         method: "POST",
         headers: {
           "xi-api-key": params.apiKey,
           "Content-Type": "application/json",
-          Accept: "audio/mpeg",
         },
         body: JSON.stringify({
           text: params.chunkText,
-          model_id: "eleven_multilingual_v2",
-          voice_settings: {
-            stability: 0.5,
-            similarity_boost: 0.8,
-          },
+          ...modelCfg,
         }),
         signal: AbortSignal.timeout(45_000),
       },
     );
-    if (!res.ok) {
-      const errJson: any = await res.json().catch(() => null);
+
+    if (wtRes.ok) {
+      const wtJson: any = await wtRes.json().catch(() => null);
+      if (wtJson?.audio_base64) {
+        chunkBuf = Buffer.from(wtJson.audio_base64, "base64");
+        if (wtJson.alignment) {
+          chunkWords = parseElevenLabsCharacterAlignment(wtJson.alignment, 0);
+        }
+        break;
+      }
+    } else if (wtRes.status === 401 || wtRes.status === 403 || wtRes.status === 429) {
+      const errJson: any = await wtRes.json().catch(() => null);
       const detail =
-        errJson?.detail?.message || errJson?.detail || errJson?.message || `HTTP ${res.status}`;
+        errJson?.detail?.message || errJson?.detail || errJson?.message || `HTTP ${wtRes.status}`;
       throw new Error(`ElevenLabs TTS грешка: ${detail}`);
     }
-    chunkBuf = Buffer.from(await res.arrayBuffer());
+  }
+
+  if (!chunkBuf) {
+    let lastDetail = "Неуспешен отговор от ElevenLabs.";
+    for (const modelCfg of SERVER_ELEVENLABS_BG_CANDIDATES) {
+      const res = await fetch(
+        `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(chosenVoice)}`,
+        {
+          method: "POST",
+          headers: {
+            "xi-api-key": params.apiKey,
+            "Content-Type": "application/json",
+            Accept: "audio/mpeg",
+          },
+          body: JSON.stringify({
+            text: params.chunkText,
+            ...modelCfg,
+          }),
+          signal: AbortSignal.timeout(45_000),
+        },
+      );
+      if (res.ok) {
+        chunkBuf = Buffer.from(await res.arrayBuffer());
+        break;
+      }
+      const errJson: any = await res.json().catch(() => null);
+      lastDetail =
+        errJson?.detail?.message || errJson?.detail || errJson?.message || `HTTP ${res.status}`;
+      if (res.status === 401 || res.status === 403 || res.status === 429) {
+        throw new Error(`ElevenLabs TTS грешка: ${lastDetail}`);
+      }
+    }
+    if (!chunkBuf) {
+      throw new Error(`ElevenLabs TTS грешка: ${lastDetail}`);
+    }
   }
 
   if (chunkBuf.length < 1000) {

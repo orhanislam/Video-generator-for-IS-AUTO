@@ -46,9 +46,64 @@ const catalogCache = new Map<string, CachedModelCatalog>();
 
 export const FALLBACK_GEMINI_TTS_MODELS = [
   "gemini-3.8-flash-tts",
+  "gemini-3.1-flash-tts-preview",
+  "gemini-3.8-flash-lite-tts",
   "gemini-2.5-flash-preview-tts",
   "gemini-2.5-pro-preview-tts",
 ];
+
+/**
+ * Explicit native Sofia Standard Bulgarian delivery style for Gemini 3.8+ TTS `speechMetadata.style`.
+ * Lives strictly in structured `speechMetadata` (never inside `text`), preventing any Russian vowel
+ * reduction (akanie `о -> а`), Russian consonant palatalization before `е`/`и`, or East-Slavic cadence.
+ */
+export const GEMINI_PURE_BULGARIAN_SPEECH_STYLE =
+  "Роден българин, професионален български телевизионен и рекламен диктор от София. " +
+  "Чист книжовен български език и автентично българско произношение: ясно отворено българско О без руско акане, " +
+  "твърди български съгласни пред Е и И без руско омекотяване, чисто българско Ъ и естествена българска интонация, " +
+  "без абсолютно никакъв руски или чужд акцент.";
+
+export function supportsGeminiSpeechMetadata(modelId: string): boolean {
+  const m = String(modelId || "")
+    .replace(/^models\//, "")
+    .match(/gemini-(\d+)(?:\.(\d+))?/i);
+  if (!m) return false;
+  const major = Number(m[1] || 0);
+  const minor = Number(m[2] || 0);
+  return major > 3 || (major === 3 && minor >= 8);
+}
+
+export function buildGeminiBulgarianTtsRequestBody(params: {
+  model: string;
+  text: string;
+  voiceName: string;
+  includeLanguageCode?: boolean;
+  includeSpeechMetadata?: boolean;
+}): Record<string, unknown> {
+  const useMeta =
+    params.includeSpeechMetadata !== false && supportsGeminiSpeechMetadata(params.model);
+  const useLang = params.includeLanguageCode !== false;
+
+  const part: Record<string, unknown> = { text: params.text };
+  if (useMeta) {
+    part.speechMetadata = { style: GEMINI_PURE_BULGARIAN_SPEECH_STYLE };
+  }
+
+  const speechConfig: Record<string, unknown> = {
+    ...(useLang ? { languageCode: "bg-BG" } : {}),
+    voiceConfig: {
+      prebuiltVoiceConfig: { voiceName: params.voiceName || "Charon" },
+    },
+  };
+
+  return {
+    contents: [{ parts: [part] }],
+    generationConfig: {
+      responseModalities: ["AUDIO"],
+      speechConfig,
+    },
+  };
+}
 
 export const FALLBACK_GEMINI_PRO_TEXT_MODELS = [
   "gemini-2.5-pro",
@@ -65,15 +120,15 @@ export const FALLBACK_GEMINI_CHAT_MODELS = [
   "gemini-2.5-flash",
 ];
 
-function extractModelVersionScore(modelId: string): number {
+function extractModelVersionScore(modelId: string, surface?: GeminiModelSurface): number {
   const m = modelId.match(/gemini-(\d+)(?:\.(\d+))?/i);
   const base = !m
     ? modelId.includes("latest")
       ? 2.9
       : 1.0
     : Number(m[1] || 0) + Number(m[2] || 0) * 0.1;
-  // Deprioritize lightweight "lite" variants below full Flash/Pro models of the same generation
-  const litePenalty = /\blite\b/i.test(modelId) ? -0.45 : 0;
+  // For TTS, full Flash models (132 languages + full regional accent fidelity) must outrank 103-language Lite variants
+  const litePenalty = /\blite\b/i.test(modelId) ? (surface === "tts" ? -0.85 : -0.45) : 0;
   // Prefer stable release IDs slightly over dated exp/preview snapshots of the same version
   const expPenalty = /\bexp\b/i.test(modelId) ? -0.08 : /\bpreview\b/i.test(modelId) ? -0.03 : 0;
   return base + litePenalty + expPenalty;
@@ -92,13 +147,14 @@ export function rankGeminiModels(
 
   if (surface === "tts") {
     const tts = clean.filter((n) => /tts/i.test(n));
-    // Prefer fast/free-tier Flash TTS models first, then Pro TTS models as backup
+    // Prefer full-fidelity Flash TTS models (gemini-3.8-flash-tts, gemini-3.1-flash-tts-preview) first for pure Bulgarian accent,
+    // followed by Flash-Lite TTS, then Pro TTS backup
     const flashFirst = tts
       .filter((n) => !/\bpro\b|\bultra\b/i.test(n))
-      .sort((a, b) => extractModelVersionScore(b) - extractModelVersionScore(a));
+      .sort((a, b) => extractModelVersionScore(b, "tts") - extractModelVersionScore(a, "tts"));
     const proBackup = tts
       .filter((n) => /\bpro\b|\bultra\b/i.test(n))
-      .sort((a, b) => extractModelVersionScore(b) - extractModelVersionScore(a));
+      .sort((a, b) => extractModelVersionScore(b, "tts") - extractModelVersionScore(a, "tts"));
     return Array.from(new Set([...flashFirst, ...proBackup, ...FALLBACK_GEMINI_TTS_MODELS]));
   }
 

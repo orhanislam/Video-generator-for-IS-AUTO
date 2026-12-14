@@ -15,7 +15,10 @@ import {
   splitSpokenTextForGeminiTts,
 } from "../shared/bulgarian-tts-normalizer";
 import type { AiVoiceChoice } from "../shared/clip-director-engine";
-import { resolveLatestGeminiModels } from "../shared/gemini-model-resolver";
+import {
+  buildGeminiBulgarianTtsRequestBody,
+  resolveLatestGeminiModels,
+} from "../shared/gemini-model-resolver";
 import type { ScriptSegment, TtsEngineType, WordTiming } from "../shared/types";
 import {
   createGestureFreeAudioBuffer,
@@ -335,7 +338,7 @@ async function callLiveCloudBorislavNeuralInBrowser(
   const label = femaleVoice
     ? "Вграден БГ Глас — Калина Neural (Без ключ)"
     : "Вграден БГ Глас — Борислав Neural (Без ключ)";
-  const cacheKey = `borislav_local_sm7b_v3::${voiceName}::${spokenText}`;
+  const cacheKey = `borislav_local_sm7b_bg_v4::${voiceName}::${spokenText}`;
   const cached = memorySynthesisCache.get(cacheKey);
   if (cached) {
     return { wavBuffer: cached.arrayBuffer, durationSec: cached.durationSec, label: cached.label };
@@ -382,7 +385,9 @@ async function callLiveCloudBorislavNeuralInBrowser(
 
 /**
  * 1. PRIMARY STUDIO VOICE FROM ISLAMICREELS (`gemini-tts.ts`):
- * Google AI Studio / Gemini TTS (`Charon` by default) + Shure SM7B Broadcast Mastering.
+ * Google AI Studio / Gemini TTS (`Charon` by default) + explicit `languageCode: "bg-BG"`
+ * + native Sofia Standard Bulgarian `speechMetadata.style` (eliminates Russian akanie & palatalization)
+ * + Shure SM7B Broadcast Mastering.
  */
 async function fetchSingleGeminiTtsChunkWav(params: {
   chunkText: string;
@@ -391,7 +396,7 @@ async function fetchSingleGeminiTtsChunkWav(params: {
   ttsModels: string[];
 }): Promise<{ wavBuffer: ArrayBuffer; modelUsed: string }> {
   const { chunkText, apiKey, voice, ttsModels } = params;
-  const chunkCacheKey = `gemini_chunk_v2::${voice}::${chunkText}`;
+  const chunkCacheKey = `gemini_chunk_bg_v3::${voice}::${chunkText}`;
   const cached = memorySynthesisCache.get(chunkCacheKey);
   if (cached) {
     return { wavBuffer: cached.arrayBuffer, modelUsed: cached.label };
@@ -400,6 +405,8 @@ async function fetchSingleGeminiTtsChunkWav(params: {
   let lastErrorDetail = "Няма отговор от Google AI Studio TTS.";
 
   for (const model of ttsModels) {
+    let includeSpeechMetadata = true;
+    let includeLanguageCode = true;
     for (let attempt = 0; attempt < 3; attempt++) {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 50_000);
@@ -410,17 +417,15 @@ async function fetchSingleGeminiTtsChunkWav(params: {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             signal: controller.signal,
-            body: JSON.stringify({
-              contents: [{ parts: [{ text: chunkText }] }],
-              generationConfig: {
-                responseModalities: ["AUDIO"],
-                speechConfig: {
-                  voiceConfig: {
-                    prebuiltVoiceConfig: { voiceName: voice },
-                  },
-                },
-              },
-            }),
+            body: JSON.stringify(
+              buildGeminiBulgarianTtsRequestBody({
+                model,
+                text: chunkText,
+                voiceName: voice,
+                includeLanguageCode,
+                includeSpeechMetadata,
+              }),
+            ),
           },
         );
 
@@ -433,6 +438,22 @@ async function fetchSingleGeminiTtsChunkWav(params: {
             throw new Error(
               "Невалиден Google AI Studio API ключ. Проверете дали ключът (AIzaSy...) е копиран изцяло.",
             );
+          }
+          if (
+            res.status === 400 &&
+            includeSpeechMetadata &&
+            /speech[_\s]?metadata|Unknown name/i.test(apiMsg)
+          ) {
+            includeSpeechMetadata = false;
+            continue;
+          }
+          if (
+            res.status === 400 &&
+            includeLanguageCode &&
+            /language[_\s]?code/i.test(apiMsg)
+          ) {
+            includeLanguageCode = false;
+            continue;
           }
           if (res.status === 403) {
             throw new Error(`Google AI Studio отказа достъп (403): ${apiMsg}`);
@@ -570,7 +591,7 @@ async function callGoogleAiStudioGeminiTts(params: {
   }
 
   const voice = params.voiceName?.trim() || "Charon";
-  const cacheKey = `gemini_studio_sm7b_v2::${voice}::${params.spokenText}`;
+  const cacheKey = `gemini_studio_sm7b_bg_v3::${voice}::${params.spokenText}`;
   const cached = memorySynthesisCache.get(cacheKey);
   if (cached) {
     return {
@@ -683,6 +704,20 @@ function splitForElevenLabs(txt: string, maxChars = 360): string[] {
   return chunks.length > 0 ? chunks : [txt];
 }
 
+const ELEVENLABS_BULGARIAN_CANDIDATE_CONFIGS: ReadonlyArray<Record<string, unknown>> = [
+  {
+    model_id: "eleven_turbo_v2_5",
+    language_code: "bg",
+    voice_settings: { stability: 0.55, similarity_boost: 0.8 },
+  },
+  {
+    model_id: "eleven_multilingual_v2",
+    previous_text:
+      "Автокъща в град Варна, България представя този автомобил на чист книжовен български език.",
+    voice_settings: { stability: 0.55, similarity_boost: 0.8 },
+  },
+];
+
 async function fetchSingleElevenLabsChunkAudio(params: {
   chunkText: string;
   apiKey: string;
@@ -692,81 +727,85 @@ async function fetchSingleElevenLabsChunkAudio(params: {
   let mp3Ab: ArrayBuffer | null = null;
   let rawWords: RawSpokenWordTiming[] = [];
 
-  const wtRes = await fetch(
-    `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}/with-timestamps`,
-    {
-      method: "POST",
-      headers: {
-        "xi-api-key": apiKey,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        text: chunkText,
-        model_id: "eleven_multilingual_v2",
-        voice_settings: {
-          stability: 0.5,
-          similarity_boost: 0.8,
-        },
-      }),
-    },
-  );
-
-  if (wtRes.ok) {
-    const wtJson = await wtRes.json().catch(() => null);
-    if (wtJson?.audio_base64) {
-      const rawBytes = base64ToUint8Array(wtJson.audio_base64);
-      mp3Ab = rawBytes.buffer.slice(
-        rawBytes.byteOffset,
-        rawBytes.byteOffset + rawBytes.byteLength,
-      ) as ArrayBuffer;
-      if (wtJson.alignment) {
-        rawWords = parseElevenLabsCharacterAlignment(wtJson.alignment, 0);
-      }
-    }
-  } else if (wtRes.status === 401 || wtRes.status === 403 || wtRes.status === 429) {
-    const errJson = await wtRes.json().catch(() => null);
-    const detail =
-      errJson?.detail?.message || errJson?.detail || errJson?.message || `HTTP ${wtRes.status}`;
-    throw new Error(`ElevenLabs TTS грешка: ${detail}`);
-  }
-
-  if (!mp3Ab) {
-    const res = await fetch(
-      `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}`,
+  for (const modelCfg of ELEVENLABS_BULGARIAN_CANDIDATE_CONFIGS) {
+    const wtRes = await fetch(
+      `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}/with-timestamps`,
       {
         method: "POST",
         headers: {
           "xi-api-key": apiKey,
           "Content-Type": "application/json",
-          Accept: "audio/mpeg",
         },
         body: JSON.stringify({
           text: chunkText,
-          model_id: "eleven_multilingual_v2",
-          voice_settings: {
-            stability: 0.5,
-            similarity_boost: 0.8,
-          },
+          ...modelCfg,
         }),
       },
     );
 
-    if (!res.ok) {
-      const errJson = await res.json().catch(() => null);
+    if (wtRes.ok) {
+      const wtJson = await wtRes.json().catch(() => null);
+      if (wtJson?.audio_base64) {
+        const rawBytes = base64ToUint8Array(wtJson.audio_base64);
+        mp3Ab = rawBytes.buffer.slice(
+          rawBytes.byteOffset,
+          rawBytes.byteOffset + rawBytes.byteLength,
+        ) as ArrayBuffer;
+        if (wtJson.alignment) {
+          rawWords = parseElevenLabsCharacterAlignment(wtJson.alignment, 0);
+        }
+        break;
+      }
+    } else if (wtRes.status === 401 || wtRes.status === 403 || wtRes.status === 429) {
+      const errJson = await wtRes.json().catch(() => null);
       const detail =
-        errJson?.detail?.message || errJson?.detail || errJson?.message || `HTTP ${res.status}`;
+        errJson?.detail?.message || errJson?.detail || errJson?.message || `HTTP ${wtRes.status}`;
       throw new Error(`ElevenLabs TTS грешка: ${detail}`);
     }
-    mp3Ab = await res.arrayBuffer();
+  }
+
+  if (!mp3Ab) {
+    let lastDetail = "Неуспешен отговор от ElevenLabs.";
+    for (const modelCfg of ELEVENLABS_BULGARIAN_CANDIDATE_CONFIGS) {
+      const res = await fetch(
+        `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}`,
+        {
+          method: "POST",
+          headers: {
+            "xi-api-key": apiKey,
+            "Content-Type": "application/json",
+            Accept: "audio/mpeg",
+          },
+          body: JSON.stringify({
+            text: chunkText,
+            ...modelCfg,
+          }),
+        },
+      );
+
+      if (res.ok) {
+        mp3Ab = await res.arrayBuffer();
+        break;
+      }
+      const errJson = await res.json().catch(() => null);
+      lastDetail =
+        errJson?.detail?.message || errJson?.detail || errJson?.message || `HTTP ${res.status}`;
+      if (res.status === 401 || res.status === 403 || res.status === 429) {
+        throw new Error(`ElevenLabs TTS грешка: ${lastDetail}`);
+      }
+    }
+    if (!mp3Ab) {
+      throw new Error(`ElevenLabs TTS грешка: ${lastDetail}`);
+    }
   }
 
   return { mp3Ab, rawWords };
 }
 
 /**
- * 2. ELEVENLABS MULTILINGUAL V2 STUDIO VOICE FROM ISLAMICREELS (`tts.functions.ts` line 283):
- * Voice `pNInz6obpgDQGcFmaJgB` ("Adam" — deep realistic male), `eleven_multilingual_v2`,
- * `stability: 0.5, similarity_boost: 0.8` + `/with-timestamps` native alignment + Shure SM7B Broadcast Mastering.
+ * 2. ELEVENLABS STUDIO VOICE FROM ISLAMICREELS (`tts.functions.ts` line 283):
+ * Voice `pNInz6obpgDQGcFmaJgB` ("Adam" — deep realistic male), explicit Bulgarian `language_code: "bg"`
+ * (`eleven_turbo_v2_5` -> Bulgarian-conditioned `eleven_multilingual_v2` fallback) + `/with-timestamps` + Shure SM7B Mastering.
  */
 async function callElevenLabsStudioTts(params: {
   spokenText: string;
@@ -786,7 +825,7 @@ async function callElevenLabsStudioTts(params: {
   }
 
   const voiceId = params.voiceId?.trim() || DEFAULT_ELEVENLABS_VOICE_ID;
-  const cacheKey = `elevenlabs_sm7b_wt::${voiceId}::${params.spokenText}`;
+  const cacheKey = `elevenlabs_sm7b_bg_v3::${voiceId}::${params.spokenText}`;
   const cached = memorySynthesisCache.get(cacheKey);
   if (cached) {
     return {

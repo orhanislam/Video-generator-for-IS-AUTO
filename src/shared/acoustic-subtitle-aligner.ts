@@ -252,7 +252,11 @@ function expandDisplayTokenToSpoken(
     if (/^(?:к\.?\s*с\.?|конски)[.,;:!?…]*$/i.test(nextNoPunct)) {
       return `${integerToBulgarianWords(numVal, "feminine")}${punct}`;
     }
-    if (/^(?:км\.?|куб\.?\s*см\.?|кубика|лв\.?|лева|kwh)[.,;:!?…]*$/i.test(nextNoPunct)) {
+    if (
+      /^(?:км\.?|километра|километър|куб\.?\s*см\.?|кубика|лв\.?|лева|kwh|kw)[.,;:!?…]*$/i.test(
+        nextNoPunct,
+      )
+    ) {
       return `${integerToBulgarianWords(numVal, "masculine")}${punct}`;
     }
     if (/^(?:€|eur|евро)[.,;:!?…]*$/i.test(nextNoPunct)) {
@@ -270,11 +274,13 @@ function expandDisplayTokenToSpoken(
     const prevNum = Number(prevClean.replace(/[^\d]/g, ""));
     return prevNum === 1 ? `процент${punct}` : `процента${punct}`;
   }
-  if (/^&$/i.test(core)) return `енд${punct}`;
+  if (/^(?:&|&amp;)$/i.test(core)) return `енд${punct}`;
+  if (/^\/$/.test(core) && prevClean && nextClean) return "и";
   if (/^ддс$/iu.test(core)) return `Де Де Се${punct}`;
   if (/^(?:€|eur)$/i.test(core)) return `евро${punct}`;
   if (/^лв\.?$/i.test(core)) return `лева${punct}`;
   if (/^kwh$/i.test(core)) return `киловатчаса${punct}`;
+  if (/^kw$/i.test(core)) return `киловата${punct}`;
   if (/^г\.?$/i.test(core) && prevClean && /^\d{4}$/.test(prevClean)) {
     return `година${punct}`;
   }
