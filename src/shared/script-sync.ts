@@ -290,11 +290,24 @@ export function detectVisualFeatureFromText(
   const low = String(text || "").toLowerCase();
 
   // Exterior specific visual features
-  if (/джант|гуми|runflat|цола|спирачн|керамик/i.test(low)) {
+  if (/джант|алуфелг|гуми|колел|runflat|цола|инча|спирачн|керамик/i.test(low)) {
     return {
       featureKey: "wheels",
       zone: "exterior",
       preferredTags: ["ext_wheel", "ext_side_profile", "ext_front_34", "ext_front_hero"],
+    };
+  }
+  // Horsepower / performance wording → the CLOSEST-UP shot among ALL uploaded clips
+  // (engine bay first, then exhaust / grille / headlight / gauges ... see `rankClipCloseness`).
+  if (
+    /конски\s+сили|конска\s+сила|(?<![\p{L}\p{N}])к\.?\s?с\.?(?![\p{L}\p{N}])|(?<![\p{L}\p{N}])(?:hp|bhp|ps|nm|kw)(?![\p{L}\p{N}])|мощност|мощен\s+двигател|нютон|въртящ\s+момент|ускорение|0\s*[-–]\s*100|киловат/iu.test(
+      low,
+    )
+  ) {
+    return {
+      featureKey: "power",
+      zone: "exterior",
+      preferredTags: ["ext_engine", "ext_exhaust", "ext_grille", "ext_headlight"],
     };
   }
   if (
@@ -367,7 +380,7 @@ export function detectVisualFeatureFromText(
 
   // Interior specific visual features (ordered most-specific first so Head-Up & 360° Cameras win deterministically!)
   if (
-    /head[\-\s]?up|\bhud\b|хед[\-\s]?ъп|проекци\w*\s+на\s+(?:предното\s+)?стъкло/i.test(low)
+    /head[\-\s]?up|\bhud\b|хед[\-\s]?ъп|хедъп|(?:проекци\w*|дисплей\w*)\s+(?:на|върху|по)\s+(?:предното\s+|челното\s+)?стъкло/i.test(low)
   ) {
     return {
       featureKey: "head_up",
@@ -376,7 +389,7 @@ export function detectVisualFeatureFromText(
     };
   }
   if (
-    /360|триста\s+и\s+шестдесет|камер[аи]|surround\s*view|bird'?s?[\-\s]*eye/i.test(low)
+    /(?<!\d)360(?!\d)|триста\s+и\s+шестдесет|камер[аи]|surround\s*view|bird'?s?[\-\s]*eye|птичи\s+поглед|кръгова\s+видимост|кръгов\w*\s+обзор/i.test(low)
   ) {
     return {
       featureKey: "camera_screen",

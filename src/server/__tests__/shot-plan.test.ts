@@ -8,6 +8,8 @@ import {
 import {
   assignClipToShotRow,
   buildAutoShotPlan,
+  evaluateShotRowMatch,
+  formatShotPlanAsText,
   isShotPlanInSync,
   joinShotPlanText,
   moveShotPlanRow,
@@ -149,8 +151,68 @@ function testEveryClipStillPlays() {
   console.log("   ✔ plan order respected.");
 }
 
+function testSpokenFeatureMatching() {
+  console.log("5. Spoken feature ↔ matching clip (HUD, 360°, wheels, horsepower = closest-up)...");
+  const mc = [
+    makeClip(0, { zone: "exterior", shotTag: "ext_front_34", subjectWidthRatio: 0.7 }),
+    makeClip(1, { zone: "exterior", shotTag: "ext_side_profile", subjectWidthRatio: 0.8 }),
+    makeClip(2, { zone: "exterior", shotTag: "ext_wheel", subjectWidthRatio: 0.95 }),
+    makeClip(3, { zone: "exterior", shotTag: "ext_headlight", subjectWidthRatio: 0.97 }),
+    makeClip(4, { zone: "interior", shotTag: "int_cockpit", subjectWidthRatio: 0.6 }),
+    makeClip(5, { zone: "interior", shotTag: "int_hud", subjectWidthRatio: 0.9 }),
+    makeClip(6, { zone: "interior", shotTag: "int_camera_screen", subjectWidthRatio: 0.9 }),
+  ];
+  const text =
+    "Представяме ви този автомобил. Двигателят развива 286 конски сили. " +
+    "Колата е обута на 19 цола джанти. Вътре има Head-Up дисплей. " +
+    "Системата за 360 градуса улеснява паркирането.";
+  const rows = buildAutoShotPlan({
+    clips: mc,
+    voiceConfig: DEFAULT_VOICE_MIX_CONFIG,
+    carSoundConfig: DEFAULT_CAR_SOUND_CONFIG,
+    ttsDurationSec: 22,
+    outroEnabled: false,
+    voiceoverText: text,
+  });
+  const tagOf = (re: RegExp) => {
+    const row = rows.find((r) => re.test(r.text));
+    assert.ok(row, `row for ${re}`);
+    return mc.find((c) => c.clipId === row!.clipIds[0])!.shotTag;
+  };
+  assert.equal(tagOf(/джанти/), "ext_wheel", "wheels spoken → wheel clip");
+  assert.equal(tagOf(/Head-Up/), "int_hud", "head-up spoken → HUD clip");
+  assert.equal(tagOf(/360/), "int_camera_screen", "360 spoken → 360° camera clip");
+  assert.equal(tagOf(/конски сили/), "ext_headlight", "horsepower → closest-up remaining shot");
+  assert.ok(
+    ["ext_front_34", "ext_side_profile"].includes(tagOf(/Представяме/) as string),
+    "generic intro stays on an exterior shot (never an interior cockpit)",
+  );
+  for (const r of rows) {
+    assert.notEqual(evaluateShotRowMatch(r, mc).status, "mismatch", `row "${r.text}" matches its clip`);
+  }
+  // A deliberately wrong clip is flagged
+  const wrong = evaluateShotRowMatch(
+    { text: "Вътре има Head-Up дисплей.", clipIds: ["clip_0"], zone: "interior" },
+    mc,
+  );
+  assert.equal(wrong.status, "mismatch");
+  // Horsepower on a wide shot is flagged; on the closest shot it is accepted
+  assert.equal(
+    evaluateShotRowMatch({ text: "286 конски сили.", clipIds: ["clip_1"] }, mc).status,
+    "mismatch",
+  );
+  assert.equal(
+    evaluateShotRowMatch({ text: "286 конски сили.", clipIds: ["clip_3"] }, mc).status,
+    "match",
+  );
+  const exported = formatShotPlanAsText(rows, mc);
+  assert.ok(/\[Кадър 1 — /.test(exported) && exported.includes("Head-Up"), "plain-text export");
+  console.log("   ✔ every spoken feature gets its own clip; mismatches are flagged.");
+}
+
 testAutoPlanCoversWholeScript();
 testUserForcedPlanWins();
 testReorderAndEditText();
 testEveryClipStillPlays();
+testSpokenFeatureMatching();
 console.log("\nAll shot-plan tests passed.");

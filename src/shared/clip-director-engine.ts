@@ -2938,7 +2938,9 @@ function extractSpokenVisualSlotsForDirector(params: {
     }> = [];
 
     for (const para of paragraphs) {
-      runningZone = detectZoneFromBulgarianText(para, runningZone);
+      // NOTE: the zone is decided PER CLAUSE below (detectVisualFeatureFromText falls back to the running
+      // zone). Deciding it for the whole paragraph made a generic opening sentence inherit the dominant
+      // zone of the entire script (e.g. an intro line got an interior cockpit shot).
       const roughClauses = para
         .split(/(?<=[.!?…—–,;:]+)\s+/u)
         .map((c) => c.trim())
@@ -3018,6 +3020,36 @@ function extractSpokenVisualSlotsForDirector(params: {
 }
 
 /**
+ * How "close-up" a shot is (0..1) — used when the narrator talks about horsepower: the tightest
+ * detail shot of ALL clips is shown. Detail tags rank by how tight they typically are; wide
+ * full-car / cabin shots fall back to the measured subject width (bigger subject = closer).
+ */
+const CLOSENESS_BY_TAG: Partial<Record<PhotoShotTag, number>> = {
+  ext_engine: 1.0,
+  ext_exhaust: 0.92,
+  ext_grille: 0.88,
+  ext_headlight: 0.86,
+  ext_wheel: 0.84,
+  int_gauges: 0.8,
+  ext_detail: 0.78,
+  int_detail: 0.76,
+  ext_taillight: 0.74,
+  int_hud: 0.7,
+  int_camera_screen: 0.66,
+  ext_mirror: 0.64,
+  int_key_fob: 0.62,
+};
+
+export function rankClipCloseness(tag: PhotoShotTag | undefined, subjectWidthRatio?: number): number {
+  const w = clamp(Number.isFinite(subjectWidthRatio) ? (subjectWidthRatio as number) : 0.6, 0, 1);
+  if (tag && CLOSENESS_BY_TAG[tag] !== undefined) {
+    return clamp((CLOSENESS_BY_TAG[tag] as number) + (w - 0.65) * 0.1, 0, 1);
+  }
+  if (tag && DETAIL_CLOSEUP_SHOT_TAGS.has(tag)) return clamp(0.58 + (w - 0.65) * 0.1, 0, 1);
+  return clamp(0.12 + w * 0.4, 0, 0.55);
+}
+
+/**
  * Scores how strongly a video clip (including its intra-clip `keyframeVisions` and `detectedInteriorFeaturesBg`)
  * matches a spoken visual clause (`360° camera`, `Head-Up Display`, `gauges`, `seats`, `wheels`, `interior`, `exterior`).
  */
@@ -3075,7 +3107,15 @@ function scoreClipAgainstSpokenSlot(
         }
       }
 
-      sc += candZone === slot.zone ? 36 : -125;
+      if (slot.featureKey === "power") {
+        // Horsepower is spoken → show the CLOSEST-UP shot of ALL clips (any zone), but never steal a clip
+        // whose own exact tag is needed by another spoken feature (those score 178+ and win first).
+        if (!(candTag && candTag === p0)) {
+          sc = Math.max(sc, 100 + rankClipCloseness(candTag, clip.subjectWidthRatio) * 70);
+        }
+      } else {
+        sc += candZone === slot.zone ? 36 : -125;
+      }
     } else {
       // Generic Exterior / Interior / Leasing clause: match zone & save detail close-ups (360°, HUD) for their own spoken clauses!
       sc += candZone === slot.zone ? 78 : -115;

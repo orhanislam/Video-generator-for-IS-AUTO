@@ -8,9 +8,11 @@
  */
 import {
   buildAllClipsTimeline,
+  rankClipCloseness,
   type ClipOpticalSummary,
   type DirectorShotPlanRow,
 } from "./clip-director-engine";
+import { detectVisualFeatureFromText } from "./script-sync";
 import { PHOTO_SHOT_LABELS_BG } from "./photo-shot-tags";
 import type { PhotoShotTag, PhotoZone } from "./types";
 
@@ -120,4 +122,81 @@ export function pruneShotPlan(
   existingClipIds: ReadonlySet<string>,
 ): ShotPlanRow[] {
   return rows.map((r) => ({ ...r, clipIds: r.clipIds.filter((id) => existingClipIds.has(id)) }));
+}
+
+/** Bulgarian names of the spoken features recognised in the narration text. */
+export const SPOKEN_FEATURE_LABELS_BG: Record<string, string> = {
+  wheels: "Джанти",
+  headlights: "Фарове",
+  mirrors: "Огледала",
+  roof: "Панорамен покрив",
+  sunroof_interior: "Панорама отвътре",
+  power: "Конски сили (най-близък кадър)",
+  engine: "Двигател",
+  rear_ext: "Задна част",
+  side_profile: "Профил",
+  head_up: "Head-Up дисплей",
+  camera_screen: "360° камери",
+  gauges: "Километраж и уреди",
+  cockpit: "Волан и табло",
+  screen_media: "Мултимедия",
+  climate: "Климатроник",
+  gear_climate: "Скоростен лост",
+  rear_seats: "Задни седалки",
+  front_seats: "Седалки",
+  door_audio_memory: "Озвучаване",
+  trunk: "Багажник",
+};
+
+export interface ShotRowMatch {
+  /** match = clip shows what is spoken; mismatch = it does not; generic = no specific feature spoken. */
+  status: "match" | "mismatch" | "generic";
+  /** What the text talks about (Bulgarian), when a specific feature is recognised. */
+  spokenBg?: string;
+  /** What the main clip was recognised as (Bulgarian). */
+  clipBg?: string;
+}
+
+type MatchClip = Pick<ClipOpticalSummary, "clipId" | "shotTag" | "zone" | "subjectWidthRatio" | "included">;
+
+/**
+ * Verifies, for one plan row, that the main clip really shows what the text says
+ * (e.g. "Head-Up дисплей" ↔ HUD clip, "джанти" ↔ wheel clip, "конски сили" ↔ the closest-up clip of all).
+ */
+export function evaluateShotRowMatch(
+  row: Pick<ShotPlanRow, "text" | "clipIds" | "zone">,
+  allClips: ReadonlyArray<MatchClip>,
+): ShotRowMatch {
+  const main = allClips.find((c) => c.clipId === row.clipIds[0]);
+  const clipBg = main?.shotTag ? PHOTO_SHOT_LABELS_BG[main.shotTag] : undefined;
+  const feat = detectVisualFeatureFromText(row.text, row.zone ?? "exterior");
+  if (!feat.featureKey) return { status: "generic", clipBg };
+  const spokenBg = SPOKEN_FEATURE_LABELS_BG[feat.featureKey] ?? feat.featureKey;
+  if (!main) return { status: "mismatch", spokenBg, clipBg };
+
+  if (feat.featureKey === "power") {
+    const included = allClips.filter((c) => c.included !== false);
+    const best = Math.max(...included.map((c) => rankClipCloseness(c.shotTag, c.subjectWidthRatio)), 0);
+    const mine = rankClipCloseness(main.shotTag, main.subjectWidthRatio);
+    return { status: mine >= best - 0.03 ? "match" : "mismatch", spokenBg, clipBg };
+  }
+  const tag = main.shotTag;
+  const ok = Boolean(tag && feat.preferredTags.slice(0, 2).includes(tag));
+  return { status: ok ? "match" : "mismatch", spokenBg, clipBg };
+}
+
+/** Plain-text export of the whole plan so the user can copy / edit the narration shot by shot. */
+export function formatShotPlanAsText(
+  rows: ReadonlyArray<ShotPlanRow>,
+  clips: ReadonlyArray<Pick<ClipOpticalSummary, "clipId" | "clipIndex" | "shotTag">>,
+): string {
+  return rows
+    .map((r, i) => {
+      const main = clips.find((c) => c.clipId === r.clipIds[0]);
+      const label = main
+        ? `Клип ${main.clipIndex + 1}${main.shotTag ? ` • ${PHOTO_SHOT_LABELS_BG[main.shotTag]}` : ""}`
+        : "без клип";
+      return `[Кадър ${i + 1} — ${label}]\n${r.text.replace(/\s+/g, " ").trim()}`;
+    })
+    .join("\n\n");
 }

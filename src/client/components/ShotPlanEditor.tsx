@@ -1,6 +1,16 @@
-import { ArrowDown, ArrowUp, Clapperboard, RotateCcw, Sparkles, TriangleAlert } from "lucide-react";
+import {
+  ArrowDown,
+  ArrowUp,
+  CircleCheck,
+  Clapperboard,
+  Copy,
+  RotateCcw,
+  Sparkles,
+  TriangleAlert,
+} from "lucide-react";
+import { useState } from "react";
 import { PHOTO_SHOT_LABELS_BG } from "../../shared/photo-shot-tags";
-import type { ShotPlanRow } from "../../shared/shot-plan";
+import { evaluateShotRowMatch, formatShotPlanAsText, type ShotPlanRow } from "../../shared/shot-plan";
 import type { LoadedDirectorClip } from "../clip-analyzer";
 
 interface ShotPlanEditorProps {
@@ -39,6 +49,16 @@ export function ShotPlanEditor(props: ShotPlanEditorProps) {
   const clipById = new Map(clips.map((c) => [c.clipId, c] as const));
   const selectable = clips.filter((c) => c.included);
   let cumulative = 0;
+  const [copied, setCopied] = useState(false);
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(formatShotPlanAsText(rows, clips));
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      /* clipboard unavailable — text stays editable below */
+    }
+  };
 
   return (
     <div
@@ -68,6 +88,16 @@ export function ShotPlanEditor(props: ShotPlanEditorProps) {
             ({rows.length} кадъра)
           </span>
         </strong>
+        <button
+          type="button"
+          id="btn-shot-plan-copy"
+          className="btn btn-ghost btn-sm"
+          style={{ padding: "3px 8px", fontSize: 11.5 }}
+          onClick={() => void handleCopy()}
+          title="Копира целия текст, подреден по кадри"
+        >
+          <Copy size={12} /> {copied ? "Копирано ✓" : "Копирай текста"}
+        </button>
         <button
           type="button"
           id="btn-shot-plan-rebuild"
@@ -131,6 +161,7 @@ export function ShotPlanEditor(props: ShotPlanEditorProps) {
             .filter((c): c is LoadedDirectorClip => Boolean(c));
           const main = rowClips[0];
           const edited = row.text.trim() !== row.autoText.trim();
+          const match = evaluateShotRowMatch(row, clips);
           return (
             <div
               key={row.id}
@@ -218,6 +249,22 @@ export function ShotPlanEditor(props: ShotPlanEditorProps) {
                     </option>
                   ))}
                 </select>
+                {match.status !== "generic" && (
+                  <span
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 4,
+                      fontSize: 11,
+                      color: match.status === "match" ? "hsl(150, 65%, 55%)" : "hsl(35, 95%, 62%)",
+                    }}
+                  >
+                    {match.status === "match" ? <CircleCheck size={12} /> : <TriangleAlert size={12} />}
+                    {match.status === "match"
+                      ? `Съвпада: ${match.spokenBg}`
+                      : `Текстът е за „${match.spokenBg}“, а клипът е ${match.clipBg ?? "неразпознат"} — смени клипа`}
+                  </span>
+                )}
                 <textarea
                   className="form-textarea"
                   rows={2}
