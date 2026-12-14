@@ -105,6 +105,8 @@ function main() {
   assert.ok(prompt.includes(labels[0]) && prompt.includes(labels[1]), "prompt must list clip shots");
   assert.ok(!/0899 266 666|www\.isauto/.test(prompt.split("ПРАВИЛА ЗА УНИКАЛНОСТ")[0].split("Пълно описание")[1] || ""));
   assert.ok(/уникален/i.test(prompt));
+  assert.ok(/БМВ/.test(prompt) && /забранени/.test(prompt), "prompt must forbid cyrillic brand names");
+  assert.ok(/не прехвърляй факт/i.test(prompt), "prompt must forbid mixing facts between items");
 
   console.log("✅ unique-narration-from-description-and-clips: all assertions passed");
 }

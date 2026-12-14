@@ -1,4 +1,5 @@
-import type { CarListing, GeminiTextModelChoice, ScriptSegment } from "../shared/types.js";
+import type { CarListing, GeminiTextModelChoice, PhotoShotTag, ScriptSegment } from "../shared/types.js";
+import { shotTagsToLabelsBg } from "../shared/listing-facts.js";
 import { calculateCarLeasingQuote } from "../shared/leasing-calculator.js";
 import {
   assignSynchronizedPhotosToSegments,
@@ -46,6 +47,7 @@ export async function generateSynchronizedBulgarianScriptWithMeta(
     avoidHookIds?: string[];
     previousHookText?: string;
     randomize?: boolean;
+    clipShotTags?: PhotoShotTag[];
   },
 ): Promise<{
   segments: ScriptSegment[];
@@ -69,6 +71,9 @@ export async function generateSynchronizedBulgarianScriptWithMeta(
         modelChoice: options?.geminiTextModel || "auto_pro",
         preset,
         previousHookText: options?.previousHookText,
+        recognizedClipShotsBg: options?.clipShotTags?.length
+          ? shotTagsToLabelsBg(options.clipShotTags)
+          : undefined,
       });
       if (llmRes && llmRes.segments.length >= 2) {
         rememberServerHookId(llmRes.hookMeta.hookId);
@@ -87,6 +92,7 @@ export async function generateSynchronizedBulgarianScriptWithMeta(
     variantSeed: options?.variantSeed,
     avoidHookIds: mergedAvoid,
     randomize: options?.randomize !== false,
+    clipShotTags: options?.clipShotTags,
   });
   rememberServerHookId(built.hookMeta.hookId);
   return {
@@ -106,6 +112,7 @@ export async function generateSynchronizedBulgarianScript(
     avoidHookIds?: string[];
     previousHookText?: string;
     randomize?: boolean;
+    clipShotTags?: PhotoShotTag[];
   },
 ): Promise<ScriptSegment[]> {
   const res = await generateSynchronizedBulgarianScriptWithMeta(car, options);

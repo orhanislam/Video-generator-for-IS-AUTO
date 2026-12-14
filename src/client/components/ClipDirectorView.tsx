@@ -33,7 +33,7 @@ import {
   Wand2,
   Wind,
 } from "lucide-react";
-import { buildClipShotLabelsBg } from "../../shared/listing-facts.js";
+import { buildClipShotLabelsBg, collectClipShotTags } from "../../shared/listing-facts.js";
 import {
   analyzeEngineStartupAndRevs,
   buildAllClipsTimeline,
@@ -2273,6 +2273,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
           randomize: true,
           previousHookText: splitVoiceoverIntoThreeScenes(voiceoverText)[0],
           geminiTextModel: chosenModel,
+          clipShotTags: collectClipShotTags(clips),
         });
         modelUsed = (res.hookMeta?.modelUsed || chosenModel) as GeminiTextModelChoice;
         nextSegmentsText = (res.segments || [])

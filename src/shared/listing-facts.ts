@@ -218,7 +218,35 @@ export function buildClipSignature(
   return `${tags.filter(Boolean).join(">")}#${tags.length}${extra ? `#${extra}` : ""}`;
 }
 
+/** Ordered shot tags (clip-level + confident keyframes) of the included clips. */
+export function collectClipShotTags(
+  clips: ReadonlyArray<{
+    included?: boolean;
+    shotTag?: PhotoShotTag;
+    keyframeVisions?: ReadonlyArray<{ shotTag: PhotoShotTag; confidence?: number }>;
+  }>,
+): PhotoShotTag[] {
+  const out: PhotoShotTag[] = [];
+  for (const c of clips) {
+    if (c.included === false) continue;
+    if (c.shotTag) out.push(c.shotTag);
+    for (const kf of c.keyframeVisions || []) {
+      if ((kf.confidence ?? 1) >= 0.55) out.push(kf.shotTag);
+    }
+  }
+  return out;
+}
+
 /** Ordered, de-duplicated Bulgarian shot labels for the AI prompt ("what the viewer sees, in order"). */
+export function shotTagsToLabelsBg(tags: ReadonlyArray<PhotoShotTag | string>, max = 18): string[] {
+  const out: string[] = [];
+  for (const t of tags) {
+    const l = PHOTO_SHOT_LABELS_BG[t as PhotoShotTag];
+    if (l && !out.includes(l)) out.push(l);
+  }
+  return out.slice(0, max);
+}
+
 export function buildClipShotLabelsBg(
   clips: ReadonlyArray<{
     included?: boolean;

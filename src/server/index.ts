@@ -512,6 +512,7 @@ app.post("/api/script/generate", async (req, res) => {
       previousHookText,
       randomize,
       geminiTextModel,
+      clipShotTags,
     } = req.body as {
       carId: string;
       preset?: ScriptStylePreset;
@@ -520,6 +521,7 @@ app.post("/api/script/generate", async (req, res) => {
       previousHookText?: string;
       randomize?: boolean;
       geminiTextModel?: string;
+      clipShotTags?: PhotoShotTag[];
     };
     const inventory = await readInventory();
     const car = inventory.find((c) => c.id === carId);
@@ -536,6 +538,7 @@ app.post("/api/script/generate", async (req, res) => {
       avoidHookIds: Array.isArray(avoidHookIds) ? avoidHookIds : undefined,
       previousHookText: typeof previousHookText === "string" ? previousHookText : undefined,
       randomize: randomize !== false,
+      clipShotTags: Array.isArray(clipShotTags) ? clipShotTags : undefined,
     });
     res.json({
       ok: true,

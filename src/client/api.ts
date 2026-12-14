@@ -243,6 +243,7 @@ export const studioApi = {
       previousHookText?: string;
       randomize?: boolean;
       geminiTextModel?: string;
+      clipShotTags?: import("../shared/types").PhotoShotTag[];
     },
   ) =>
     (await detectMode()) === "static_cloud"

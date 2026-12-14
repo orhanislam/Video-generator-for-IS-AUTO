@@ -15,6 +15,7 @@ import type {
   UploadPostMode,
 } from "../shared/types";
 import type { PrebundledTtsEntry } from "../shared/acoustic-subtitle-aligner";
+import { shotTagsToLabelsBg } from "../shared/listing-facts";
 import { resolveLatestGeminiModels } from "../shared/gemini-model-resolver";
 import { calculateCarLeasingQuote } from "../shared/leasing-calculator";
 import { evaluateCarPriceFreshness } from "../shared/price-tracker";
@@ -600,6 +601,7 @@ export const serverlessStudioApi = {
       previousHookText?: string;
       randomize?: boolean;
       geminiTextModel?: string;
+      clipShotTags?: PhotoShotTag[];
     },
   ): Promise<{
     ok: boolean;
@@ -626,6 +628,9 @@ export const serverlessStudioApi = {
         modelChoice: chosenModel,
         preset: style,
         previousHookText: options?.previousHookText,
+        recognizedClipShotsBg: options?.clipShotTags?.length
+          ? shotTagsToLabelsBg(options.clipShotTags)
+          : undefined,
       });
       if (llmRes && llmRes.segments.length >= 2) {
         return {
@@ -641,6 +646,7 @@ export const serverlessStudioApi = {
       variantSeed: options?.variantSeed,
       avoidHookIds: mergedAvoid,
       randomize: options?.randomize !== false,
+      clipShotTags: options?.clipShotTags,
     });
     const nextRecent = [...mergedAvoid, built.hookMeta.hookId].slice(-10);
     writeLs(LS_RECENT_HOOKS, nextRecent);
