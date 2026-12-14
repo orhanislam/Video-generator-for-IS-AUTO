@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Bot,
+  Camera,
   Car,
   CheckCircle2,
   Clapperboard,
@@ -38,6 +39,7 @@ import {
   type LiveClipUploadProgress,
 } from "./components/ClipDirectorView";
 import { InventoryView } from "./components/InventoryView";
+import { PhotoStudioView } from "./components/PhotoStudioView";
 import { PriceChangesView } from "./components/PriceChangesView";
 import { StudioEditorView } from "./components/StudioEditorView";
 import {
@@ -55,7 +57,7 @@ import {
 } from "./github-cloud-render-client";
 import { downloadMediaSafely } from "./video-download";
 
-type StudioTab = "inventory" | "prices" | "studio" | "autopilot" | "archive";
+type StudioTab = "inventory" | "prices" | "photo_studio" | "studio" | "autopilot" | "archive";
 
 const LS_PRINTED_PRICES = "isauto_price_printed_v1";
 
@@ -102,7 +104,16 @@ const SofiaClockChip: React.FC<{ initialTime: string }> = React.memo(({ initialT
 });
 
 export const App: React.FC = () => {
-  const [activeTab, setActiveTab] = useState<StudioTab>("inventory");
+  const [activeTab, setActiveTab] = useState<StudioTab>(() => {
+    if (typeof window !== "undefined") {
+      const q = new URLSearchParams(window.location.search).get("tab");
+      const h = window.location.hash.replace(/^#/, "");
+      if (q === "photos" || q === "photo_studio" || h === "photo-studio" || h === "photos") {
+        return "photo_studio";
+      }
+    }
+    return "inventory";
+  });
   const [inlineRendererOpen, setInlineRendererOpen] = useState(false);
   const [studioSourceMode, setStudioSourceMode] = useState<"video_clips" | "listing_photos">(
     "video_clips",
@@ -757,6 +768,17 @@ export const App: React.FC = () => {
           </button>
 
           <button
+            id="nav-photo-studio"
+            type="button"
+            className={`nav-tab ${activeTab === "photo_studio" ? "active" : ""}`}
+            onClick={() => setActiveTab("photo_studio")}
+            title="AI Фото Студио — Автоматично маскиране (Кола/Небе/Път), Pro Color Grading и HD/ZIP изтегляне"
+          >
+            <Camera size={16} />
+            Фото Студио
+          </button>
+
+          <button
             id="nav-studio"
             type="button"
             className={`nav-tab ${activeTab === "studio" ? "active" : ""}`}
@@ -1028,6 +1050,7 @@ export const App: React.FC = () => {
 
             {/* Always-Visible Ready Rendered Video Quick-Access Banner (survives browser close & reopen!) */}
             {activeTab !== "archive" &&
+              activeTab !== "photo_studio" &&
               latestReadyVideoJob &&
               latestReadyVideoJob.id !== dismissedReadyJobId && (
                 <div
@@ -1305,7 +1328,12 @@ export const App: React.FC = () => {
               />
             </div>
 
-            {activeTab === "inventory" ? (
+            {/* Persistent Photo Studio instance so uploaded & graded car photos survive tab switches */}
+            <div style={{ display: activeTab === "photo_studio" ? "block" : "none" }}>
+              <PhotoStudioView selectedCar={selectedCar} onNotify={showTemporaryNotice} />
+            </div>
+
+            {activeTab === "photo_studio" ? null : activeTab === "inventory" ? (
               <InventoryView
                 inventory={inventory}
                 diagnostics={diagnostics}

@@ -2837,3 +2837,627 @@ a {
     grid-template-columns: 1fr;
   }
 }
+
+/* ==========================================================================
+   IS AUTO Varna — Pro Automotive Photo Studio (AI Masking & Color Grading)
+   ========================================================================== */
+
+.photo-studio-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.photo-studio-topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 18px 22px;
+}
+
+.photo-studio-title-group h2 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.photo-studio-title-group p {
+  margin: 4px 0 0;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.photo-studio-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.photo-studio-dropzone {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 54px 28px;
+  border-radius: var(--radius-xl);
+  background: radial-gradient(
+      circle at 50% 0%,
+      hsla(355, 81%, 54%, 0.10),
+      transparent 62%
+    ),
+    var(--bg-surface);
+  border: 1.5px dashed var(--border-strong);
+  box-shadow: var(--shadow-panel);
+  cursor: pointer;
+  transition: border-color 180ms ease, background 180ms ease, transform 160ms ease;
+}
+
+.photo-studio-dropzone:hover,
+.photo-studio-dropzone.dragging {
+  border-color: var(--brand-crimson);
+  background: radial-gradient(
+      circle at 50% 0%,
+      hsla(355, 81%, 54%, 0.17),
+      transparent 66%
+    ),
+    var(--bg-elevated);
+}
+
+.photo-studio-dropzone-icon {
+  width: 62px;
+  height: 62px;
+  border-radius: 18px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--brand-crimson-soft);
+  color: var(--brand-crimson);
+  border: 1px solid hsla(355, 81%, 54%, 0.35);
+  margin-bottom: 16px;
+}
+
+.photo-studio-dropzone h3 {
+  margin: 0 0 6px;
+  font-size: 20px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+}
+
+.photo-studio-dropzone > p {
+  margin: 0 0 22px;
+  max-width: 580px;
+  color: var(--text-secondary);
+  font-size: 14px;
+}
+
+.photo-studio-pillars {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  width: 100%;
+  max-width: 860px;
+  margin-top: 26px;
+  text-align: left;
+}
+
+.photo-studio-pillar {
+  padding: 13px 15px;
+  border-radius: var(--radius-md);
+  background: hsla(222, 18%, 7%, 0.65);
+  border: 1px solid var(--border-subtle);
+}
+
+.photo-studio-pillar strong {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-primary);
+  margin-bottom: 3px;
+}
+
+.photo-studio-pillar span {
+  display: block;
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+
+.photo-studio-workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 390px;
+  gap: 18px;
+  align-items: start;
+}
+
+.photo-studio-stage-col {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+.photo-studio-stage-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.photo-studio-viewport {
+  position: relative;
+  width: 100%;
+  min-height: 440px;
+  max-height: 680px;
+  background: #06080c;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  user-select: none;
+  touch-action: none;
+}
+
+.photo-studio-canvas-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  max-width: 100%;
+  max-height: 660px;
+}
+
+.photo-studio-main-canvas {
+  display: block;
+  max-width: 100%;
+  max-height: 650px;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+}
+
+.photo-studio-split-line {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: rgba(255, 255, 255, 0.92);
+  box-shadow: 0 0 12px rgba(0, 0, 0, 0.75);
+  pointer-events: none;
+  transform: translateX(-1px);
+}
+
+.photo-studio-split-knob {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  background: rgba(12, 15, 23, 0.92);
+  border: 2px solid #ffffff;
+  color: #ffffff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  font-weight: 800;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.65);
+}
+
+.photo-studio-split-line {
+  z-index: 3;
+}
+
+.photo-studio-split-tag {
+  position: absolute;
+  bottom: 12px;
+  z-index: 3;
+  padding: 4px 10px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  background: rgba(8, 11, 18, 0.82);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: var(--text-primary);
+  backdrop-filter: blur(8px);
+  pointer-events: none;
+}
+
+.photo-studio-split-tag.before {
+  left: 12px;
+}
+
+.photo-studio-split-tag.after {
+  right: 12px;
+  background: hsla(355, 81%, 48%, 0.88);
+  border-color: hsla(355, 81%, 68%, 0.5);
+}
+
+.photo-studio-hud-top {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  right: 12px;
+  z-index: 3;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.photo-studio-hud-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 7px;
+  font-size: 11.5px;
+  font-weight: 700;
+  background: rgba(9, 12, 19, 0.82);
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  color: var(--text-primary);
+  backdrop-filter: blur(10px);
+}
+
+.photo-studio-mask-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 5px 11px;
+  border-radius: 7px;
+  font-size: 11.5px;
+  font-weight: 700;
+  background: rgba(9, 12, 19, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  backdrop-filter: blur(10px);
+}
+
+.photo-studio-mask-dot {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  margin-right: 4px;
+}
+
+.photo-studio-stage-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 13px 18px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.photo-studio-nav-arrow {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(10, 13, 21, 0.78);
+  color: #fff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  backdrop-filter: blur(8px);
+  transition: background 140ms ease, transform 140ms ease;
+  z-index: 4;
+}
+
+.photo-studio-nav-arrow:hover:not(:disabled) {
+  background: rgba(24, 30, 46, 0.94);
+}
+
+.photo-studio-nav-arrow.prev {
+  left: 12px;
+}
+
+.photo-studio-nav-arrow.next {
+  right: 12px;
+}
+
+/* Batch Filmstrip Grid */
+.photo-studio-batch-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
+  gap: 12px;
+}
+
+.photo-batch-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  border: 1.5px solid var(--border-subtle);
+  overflow: hidden;
+  cursor: pointer;
+  transition: border-color 150ms ease, transform 150ms ease;
+}
+
+.photo-batch-card:hover {
+  border-color: var(--border-strong);
+  transform: translateY(-1px);
+}
+
+.photo-batch-card.active {
+  border-color: var(--brand-crimson);
+  box-shadow: 0 0 0 1px hsla(355, 81%, 54%, 0.45);
+}
+
+.photo-batch-thumb-wrap {
+  position: relative;
+  aspect-ratio: 4 / 3;
+  background: #07090e;
+  overflow: hidden;
+}
+
+.photo-batch-thumb-wrap img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.photo-batch-remove {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(8, 10, 16, 0.82);
+  color: var(--text-secondary);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+}
+
+.photo-batch-remove:hover {
+  color: #fecaca;
+  background: rgba(185, 28, 28, 0.86);
+}
+
+.photo-batch-status {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  font-weight: 800;
+  background: rgba(8, 11, 18, 0.85);
+  color: var(--text-primary);
+  backdrop-filter: blur(6px);
+}
+
+.photo-batch-status.ready {
+  background: hsla(154, 68%, 18%, 0.9);
+  color: hsl(154, 76%, 76%);
+  border: 1px solid hsla(154, 64%, 46%, 0.4);
+}
+
+.photo-batch-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 8px 10px;
+}
+
+.photo-batch-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Right Inspector Column */
+.photo-studio-inspector {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  position: sticky;
+  top: 76px;
+}
+
+.photo-inspector-section {
+  padding: 15px 17px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.photo-inspector-section:last-child {
+  border-bottom: none;
+}
+
+.photo-inspector-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 11px;
+}
+
+.photo-inspector-heading h3 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-secondary);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.photo-backdrop-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.photo-backdrop-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  text-align: left;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.photo-backdrop-btn:hover {
+  background: var(--bg-elevated);
+  border-color: var(--border-strong);
+}
+
+.photo-backdrop-btn.active {
+  background: var(--bg-elevated);
+  border-color: var(--brand-crimson);
+  box-shadow: inset 0 0 0 1px hsla(355, 81%, 54%, 0.3);
+}
+
+.photo-backdrop-btn strong {
+  display: block;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.photo-backdrop-btn span {
+  display: block;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.photo-preset-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.photo-preset-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  padding: 10px 11px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  text-align: left;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.photo-preset-btn:hover {
+  background: var(--bg-elevated);
+  border-color: var(--border-strong);
+}
+
+.photo-preset-btn.active {
+  background: var(--bg-elevated);
+  border-color: var(--brand-crimson);
+}
+
+.photo-preset-swatches {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.photo-preset-swatches i {
+  display: block;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+}
+
+.photo-preset-btn strong {
+  font-size: 12.5px;
+  font-weight: 700;
+  line-height: 1.25;
+}
+
+.photo-slider-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+.photo-slider-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.photo-slider-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.photo-slider-label strong {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-primary);
+}
+
+.photo-slider-row input[type="range"] {
+  width: 100%;
+  accent-color: var(--brand-crimson);
+  height: 5px;
+  cursor: pointer;
+}
+
+@media (max-width: 1160px) {
+  .photo-studio-workspace {
+    grid-template-columns: 1fr;
+  }
+  .photo-studio-inspector {
+    position: static;
+  }
+}
+
+@media (max-width: 760px) {
+  .photo-studio-pillars {
+    grid-template-columns: 1fr;
+  }
+  .photo-studio-viewport {
+    min-height: 290px;
+  }
+  .photo-preset-grid {
+    grid-template-columns: 1fr 1fr;
+  }
+}
