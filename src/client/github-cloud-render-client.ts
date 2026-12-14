@@ -573,11 +573,14 @@ export async function pollGitHubCloudRenderJobToCompletion(params: {
   hadHumanSpeechHint?: boolean;
   hadCarSoundHint?: boolean;
   abortSignal?: AbortSignal;
+  maxWaitMs?: number;
   onProgress?: (pct: number, stage: string) => void;
 }): Promise<{ job: RenderedVideoJob; result: ClipDirectorRenderResult }> {
   const { repo, jobId } = params;
   const cleanTok = cleanGitHubToken(params.token);
   const startedPollAt = Date.now();
+  const baseMaxWaitMs = Math.max(12_000, params.maxWaitMs ?? 8 * 60 * 1000);
+  let sawActiveCloudRunner = false;
   let completedRecord: CloudVaultJobRecord | null = null;
   let consecutiveFailures = 0;
 
@@ -606,11 +609,19 @@ export async function pollGitHubCloudRenderJobToCompletion(params: {
       }
     }
 
+    const elapsedMs = Date.now() - startedPollAt;
+    const effectiveMaxWaitMs = sawActiveCloudRunner
+      ? Math.max(baseMaxWaitMs, 10 * 60 * 1000)
+      : baseMaxWaitMs;
+    if (elapsedMs >= effectiveMaxWaitMs) {
+      throw new Error("CLOUD_RENDER_POLL_TIMEOUT");
+    }
+
     // 2. Query GitHub Actions workflow runs for live cloud execution progress & early failure detection
-    const elapsedSec = Math.max(1, Math.round((Date.now() - startedPollAt) / 1000));
+    const elapsedSec = Math.max(1, Math.round(elapsedMs / 1000));
     let stageText =
-      "☁️ 24/7 Облачният сървър рендира на 60 FPS (можете спокойно да затворите Safari / iPhone)...";
-    let estPct = Math.min(92, 22 + Math.round((elapsedSec / (cleanTok ? 105 : 175)) * 68));
+      `☁️ 24/7 Облачният сървър рендира на 60 FPS (${elapsedSec} сек.) — можете спокойно да затворите Safari / iPhone...`;
+    let estPct = Math.min(94, 22 + Math.round((elapsedSec / (cleanTok ? 115 : 195)) * 70));
 
     const shouldProbeRuns = Boolean(cleanTok) || Math.floor(elapsedSec / 4) % 6 === 0;
     if (shouldProbeRuns) {
@@ -634,6 +645,7 @@ export async function pollGitHubCloudRenderJobToCompletion(params: {
             (r) => r.status === "in_progress" || r.status === "queued" || r.status === "waiting",
           );
           if (activeRun) {
+            sawActiveCloudRunner = true;
             if (activeRun.status === "queued" || activeRun.status === "waiting") {
               estPct = Math.max(21, Math.min(30, estPct));
               stageText =
@@ -674,6 +686,7 @@ export async function pollGitHubCloudRenderJobToCompletion(params: {
       } catch (pollErr: any) {
         if (
           pollErr?.message === "RENDER_ABORTED" ||
+          pollErr?.message === "CLOUD_RENDER_POLL_TIMEOUT" ||
           String(pollErr?.message || "").includes("завърши с грешка")
         ) {
           throw pollErr;
@@ -1114,14 +1127,28 @@ export async function submitAndPollGitHubCloudClipRender(params: {
   });
 }
 
-export async function submitDetachedGitHubCloudPhotoRender(params: {
+export function compactCarSnapshotForCloudEnvelope(car: ClientCarListing): CarListing {
+  const { publishedInfo: _pub, priceHistory: _hist, ...restCar } = car as ClientCarListing & {
+    publishedInfo?: unknown;
+  };
+  return {
+    ...restCar,
+    photos: car.photos.map(({ localPreviewUrl: _lp, localCachePath: _lc, ...p }) => ({
+      ...p,
+      url: /^https?:\/\//i.test(p.url) ? p.url : _lp && /^https?:\/\//i.test(_lp) ? _lp : p.url,
+      zoneReason: "",
+      environmentReason: "",
+    })),
+  };
+}
+
+export async function dispatchDetachedGitHubCloudPhotoJob(params: {
   car: ClientCarListing;
   req: RenderRequest;
   settings: StudioSettings;
+  keepalive?: boolean;
   abortSignal?: AbortSignal;
-  onCloudJobDetached?: (cloudJobId: string, repo: string) => Promise<void> | void;
-  onProgress?: (pct: number, stage: string) => void;
-}): Promise<RenderedVideoJob> {
+}): Promise<{ jobId: string; repo: string; token: string; targetFps: 30 | 60 }> {
   const token = cleanGitHubToken(params.settings.githubCloudRenderToken);
   const repo = resolveGitHubCloudRepo(params.settings);
   const targetFps: 30 | 60 =
@@ -1130,15 +1157,7 @@ export async function submitDetachedGitHubCloudPhotoRender(params: {
   const safeCar = String(params.car.id || "car").replace(/[^a-zA-Z0-9_-]+/g, "_").slice(0, 24);
   const jobId = `job_gh_${safeCar}_${nowTs}`;
 
-  params.onProgress?.(10, "☁️ Изпращам обявата и сценария към 24/7 облачния 60 FPS сървър...");
-
-  const cleanCarSnapshot: CarListing = {
-    ...params.car,
-    photos: params.car.photos.map(({ localPreviewUrl: _lp, ...p }) => ({
-      ...p,
-      url: /^https?:\/\//i.test(p.url) ? p.url : _lp && /^https?:\/\//i.test(_lp) ? _lp : p.url,
-    })),
-  };
+  const cleanCarSnapshot = compactCarSnapshotForCloudEnvelope(params.car);
 
   const envelope: GitHubCloudJobEnvelope = {
     version: 1,
@@ -1179,13 +1198,15 @@ export async function submitDetachedGitHubCloudPhotoRender(params: {
     });
   } else {
     const encryptedMsg = await encryptEnvelopeForCloudQueue(envelope, CLOUD_QUEUE_PUBLIC_KEY_B64);
+    const bodyStr = JSON.stringify(encryptedMsg);
 
     const postRes = await fetchWithTimeout(
       `https://ntfy.sh/${CLOUD_QUEUE_NTFY_TOPIC}`,
       {
         method: "POST",
         headers: { "Content-Type": "text/plain;charset=utf-8" },
-        body: JSON.stringify(encryptedMsg),
+        body: bodyStr,
+        ...(params.keepalive && bodyStr.length < 60_000 ? { keepalive: true } : {}),
       },
       12_000,
       params.abortSignal,
@@ -1202,6 +1223,27 @@ export async function submitDetachedGitHubCloudPhotoRender(params: {
     title: params.car.title || "IS AUTO Варна",
     createdAt: nowTs,
   });
+
+  return { jobId, repo, token, targetFps };
+}
+
+export async function submitDetachedGitHubCloudPhotoRender(params: {
+  car: ClientCarListing;
+  req: RenderRequest;
+  settings: StudioSettings;
+  abortSignal?: AbortSignal;
+  maxWaitMs?: number;
+  onCloudJobDetached?: (cloudJobId: string, repo: string) => Promise<void> | void;
+  onProgress?: (pct: number, stage: string) => void;
+}): Promise<RenderedVideoJob> {
+  params.onProgress?.(10, "☁️ Изпращам обявата и сценария към 24/7 облачния 60 FPS сървър...");
+
+  const { jobId, repo, token, targetFps } = await dispatchDetachedGitHubCloudPhotoJob({
+    car: params.car,
+    req: params.req,
+    settings: params.settings,
+    abortSignal: params.abortSignal,
+  });
   await params.onCloudJobDetached?.(jobId, `github:${repo}`);
 
   params.onProgress?.(
@@ -1213,6 +1255,7 @@ export async function submitDetachedGitHubCloudPhotoRender(params: {
     repo,
     token,
     jobId,
+    maxWaitMs: params.maxWaitMs ?? (token ? 180_000 : 210_000),
     abortSignal: params.abortSignal,
     onProgress: params.onProgress,
   });

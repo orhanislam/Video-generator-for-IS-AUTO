@@ -53,8 +53,11 @@ import {
 } from "./rendered-videos-store";
 import { resolveReachableCloudRenderServerInfo } from "./cloud-clip-render-client";
 import {
+  dispatchDetachedGitHubCloudPhotoJob,
   isGitHub24x7CloudRenderConfigured,
+  pollGitHubCloudRenderJobToCompletion,
   submitDetachedGitHubCloudPhotoRender,
+  untrackPendingGitHubCloudJob,
 } from "./github-cloud-render-client";
 
 const BUILD_TAG =
@@ -811,9 +814,29 @@ export const serverlessStudioApi = {
       writeLs(LS_JOBS, lsSafeJobs);
     };
 
-    // ── Tier 1 & Tier 2: Auto-Tiered 24/7 Cloud & GPU Rendering ─────────────
+    const fetchRemoteWithTimeout = async (
+      url: string,
+      init: RequestInit,
+      timeoutMs: number,
+    ): Promise<Response> => {
+      if (abortSignal?.aborted) throw new Error("RENDER_ABORTED");
+      const ctrl = new AbortController();
+      const onParentAbort = () => ctrl.abort();
+      abortSignal?.addEventListener("abort", onParentAbort, { once: true });
+      const tid = globalThis.setTimeout(() => ctrl.abort(), timeoutMs);
+      try {
+        return await fetch(url, { ...init, signal: ctrl.signal });
+      } catch (err: any) {
+        if (abortSignal?.aborted) throw new Error("RENDER_ABORTED");
+        throw err;
+      } finally {
+        globalThis.clearTimeout(tid);
+        abortSignal?.removeEventListener("abort", onParentAbort);
+      }
+    };
+
+    // ── Tier 1: Live Google Colab NVIDIA T4 GPU (`h264_nvenc`) or Custom Cloud Render Server ──
     if (boot.settings.preferCloudRender24x7 !== false) {
-      // Priority 1: Live Google Colab NVIDIA T4 GPU (`h264_nvenc`) or custom Cloud Render Server
       const liveServer = await resolveReachableCloudRenderServerInfo(boot.settings).catch(
         () => null,
       );
@@ -823,15 +846,18 @@ export const serverlessStudioApi = {
             ? `⚡ ${liveServer.gpuName || "NVIDIA GPU"} (${liveServer.videoEncoder})`
             : "☁️ Облачен Сървър";
           onProgress?.(10, `${gpuBadge} — стартирам ${effFps} FPS рендер...`);
-          const res = await fetch(`${liveServer.baseUrl}/api/render`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            signal: abortSignal,
-            body: JSON.stringify({
-              ...reqWithFps,
-              carSnapshot: rawCar,
-            }),
-          });
+          const res = await fetchRemoteWithTimeout(
+            `${liveServer.baseUrl}/api/render`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                ...reqWithFps,
+                carSnapshot: rawCar,
+              }),
+            },
+            180_000,
+          );
           const data: any = await res.json().catch(() => null);
           if (res.ok && data?.ok && data?.job?.videoUrl) {
             onProgress?.(92, `${gpuBadge} — изтеглям готовото ${effFps} FPS MP4 видео...`);
@@ -841,12 +867,20 @@ export const serverlessStudioApi = {
                 : /^https?:\/\//i.test(u)
                   ? u
                   : `${liveServer.baseUrl}${u.startsWith("/") ? "" : "/"}${u}`;
-            const vidRes = await fetch(resolveRemote(data.job.videoUrl), { signal: abortSignal });
+            const vidRes = await fetchRemoteWithTimeout(
+              resolveRemote(data.job.videoUrl),
+              {},
+              45_000,
+            );
             if (!vidRes.ok) throw new Error(`HTTP ${vidRes.status}`);
             const videoBlob = await vidRes.blob();
             let coverBlob: Blob | undefined;
             if (data.job.coverUrl) {
-              coverBlob = await fetch(resolveRemote(data.job.coverUrl), { signal: abortSignal })
+              coverBlob = await fetchRemoteWithTimeout(
+                resolveRemote(data.job.coverUrl),
+                {},
+                15_000,
+              )
                 .then((r) => (r.ok ? r.blob() : undefined))
                 .catch(() => undefined);
             }
@@ -873,124 +907,236 @@ export const serverlessStudioApi = {
             await clearPendingRenderCheckpoint("photo_studio");
             throw new Error("RENDER_ABORTED");
           }
-          // Fall through seamlessly to Priority 2 (24/7 GitHub Cloud) or Priority 3 (Local 60 FPS)
+          // Fall through seamlessly to local 60 FPS WebCodecs / 24/7 GitHub Cloud
         }
       }
+    }
 
-      // Priority 2: 24/7 Always-On GitHub Actions Cloud Render Server (continues when iPhone/Safari is closed)
-      if (isGitHub24x7CloudRenderConfigured(boot.settings)) {
-        let detachedCloudId = "";
-        try {
-          const cloudJob = await submitDetachedGitHubCloudPhotoRender({
-            car,
-            req: reqWithFps,
-            settings: boot.settings,
-            abortSignal,
-            onCloudJobDetached: async (cloudJobId, repoRef) => {
-              detachedCloudId = cloudJobId;
-              await updatePendingRenderCheckpointProgress(
-                "photo_studio",
-                20,
-                `☁️ 24/7 Облачен ${effFps} FPS рендер (продължава и при затворен Safari / iPhone)...`,
-                {
-                  resetAttempts: true,
-                  cloudJobId,
-                  cloudServerUrl: repoRef,
-                },
-              );
+    const cloud24x7Available =
+      boot.settings.preferCloudRender24x7 !== false &&
+      isGitHub24x7CloudRenderConfigured(boot.settings);
+
+    const canRenderLocallyInBrowser =
+      typeof window !== "undefined" &&
+      typeof document !== "undefined" &&
+      (typeof VideoEncoder !== "undefined" || typeof MediaRecorder !== "undefined");
+
+    // ── Tier 2: Instant On-Device 60 FPS WebCodecs Engine (~12s) + On-Close 24/7 Cloud Handover ──
+    if (canRenderLocallyInBrowser) {
+      let lastCheckpointWriteAt = 0;
+      const bgCloudState: {
+        promise: Promise<{ jobId: string; repo: string; token: string }> | null;
+        jobId: string;
+      } = {
+        promise: null,
+        jobId: "",
+      };
+
+      const triggerBackgroundCloudBackupIfHidden = () => {
+        if (!cloud24x7Available || bgCloudState.promise || abortSignal?.aborted) {
+          return;
+        }
+        const pending = dispatchDetachedGitHubCloudPhotoJob({
+          car,
+          req: reqWithFps,
+          settings: boot.settings,
+          keepalive: true,
+        }).then(async (dispatched) => {
+          bgCloudState.jobId = dispatched.jobId;
+          await updatePendingRenderCheckpointProgress(
+            "photo_studio",
+            20,
+            `☁️ 24/7 Облачен ${effFps} FPS рендер (продължава и при затворен Safari / iPhone)...`,
+            {
+              resetAttempts: true,
+              cloudJobId: dispatched.jobId,
+              cloudServerUrl: `github:${dispatched.repo}`,
             },
-            onProgress,
-          });
-          const vaulted = await getPersistedRenderedVideoById(cloudJob.id).catch(() => null);
-          if (vaulted?.videoBlob) {
-            inMemoryBlobs.set(cloudJob.id, {
-              video: vaulted.videoBlob,
-              cover: vaulted.coverBlob || undefined,
-            });
-          }
+          );
+          return dispatched;
+        });
+        bgCloudState.promise = pending;
+        void pending.catch(() => {
+          bgCloudState.promise = null;
+        });
+      };
+
+      const onVisChange = () => {
+        if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+          triggerBackgroundCloudBackupIfHidden();
+        }
+      };
+      const onPageHide = () => {
+        triggerBackgroundCloudBackupIfHidden();
+      };
+
+      if (cloud24x7Available) {
+        document.addEventListener("visibilitychange", onVisChange);
+        window.addEventListener("pagehide", onPageHide);
+        if (document.visibilityState === "hidden") {
+          triggerBackgroundCloudBackupIfHidden();
+        }
+      }
+
+      try {
+        const rendered = await renderCarVideoInBrowser({
+          car,
+          req: reqWithFps,
+          prebundledTtsMap: bundle.tts,
+          googleCloudKey: boot.settings.googleCloudTtsApiKey,
+          geminiKey: boot.settings.geminiApiKey,
+          geminiVoiceName: boot.settings.geminiVoiceName,
+          elevenLabsKey: boot.settings.elevenLabsApiKey,
+          elevenLabsVoiceId: boot.settings.elevenLabsVoiceId,
+          caption: buildCaption(car),
+          abortSignal,
+          onProgress: (pct, stage) => {
+            onProgress?.(pct, stage);
+            const now = Date.now();
+            if (now - lastCheckpointWriteAt > 1800 && !bgCloudState.jobId) {
+              lastCheckpointWriteAt = now;
+              void updatePendingRenderCheckpointProgress("photo_studio", pct, stage);
+            }
+          },
+        });
+
+        if (abortSignal?.aborted) {
+          if (bgCloudState.jobId) untrackPendingGitHubCloudJob(bgCloudState.jobId);
           await clearPendingRenderCheckpoint("photo_studio");
-          persistJobToLocalList(cloudJob);
-          return { ok: true, job: cloudJob };
-        } catch (ghErr: any) {
-          if (abortSignal?.aborted || ghErr?.message === "RENDER_ABORTED") {
+          throw new Error("RENDER_ABORTED");
+        }
+
+        if (bgCloudState.jobId) {
+          untrackPendingGitHubCloudJob(bgCloudState.jobId);
+        }
+
+        const hydrated = await saveRenderedVideoToVault({
+          source: "photo_studio",
+          job: rendered.job,
+          videoBlob: rendered.videoBlob,
+          coverBlob: rendered.coverBlob,
+        });
+        inMemoryBlobs.set(rendered.job.id, {
+          video: hydrated.videoBlob,
+          cover: hydrated.coverBlob || rendered.coverBlob,
+        });
+        if (
+          rendered.job.videoUrl &&
+          rendered.job.videoUrl !== hydrated.videoUrl &&
+          rendered.job.videoUrl.startsWith("blob:")
+        ) {
+          try {
+            URL.revokeObjectURL(rendered.job.videoUrl);
+          } catch {}
+        }
+        if (
+          rendered.job.coverUrl &&
+          rendered.job.coverUrl !== hydrated.coverUrl &&
+          rendered.job.coverUrl.startsWith("blob:")
+        ) {
+          try {
+            URL.revokeObjectURL(rendered.job.coverUrl);
+          } catch {}
+        }
+        await clearPendingRenderCheckpoint("photo_studio");
+        persistJobToLocalList(hydrated.job);
+        return { ok: true, job: hydrated.job };
+      } catch (localErr: any) {
+        if (abortSignal?.aborted || localErr?.message === "RENDER_ABORTED") {
+          if (bgCloudState.jobId) untrackPendingGitHubCloudJob(bgCloudState.jobId);
+          await clearPendingRenderCheckpoint("photo_studio");
+          throw new Error("RENDER_ABORTED");
+        }
+        if (!cloud24x7Available) {
+          await clearPendingRenderCheckpoint("photo_studio");
+          throw localErr;
+        }
+        // Local hardware encoder failed (e.g. backgrounded iOS session): finish seamlessly via 24/7 GitHub Cloud!
+        if (bgCloudState.promise) {
+          try {
+            const dispatched = await bgCloudState.promise;
+            const completed = await pollGitHubCloudRenderJobToCompletion({
+              repo: dispatched.repo,
+              token: dispatched.token,
+              jobId: dispatched.jobId,
+              maxWaitMs: 240_000,
+              abortSignal,
+              onProgress,
+            });
+            const vaulted = await getPersistedRenderedVideoById(completed.job.id).catch(() => null);
+            if (vaulted?.videoBlob) {
+              inMemoryBlobs.set(completed.job.id, {
+                video: vaulted.videoBlob,
+                cover: vaulted.coverBlob || undefined,
+              });
+            }
             await clearPendingRenderCheckpoint("photo_studio");
-            throw new Error("RENDER_ABORTED");
+            persistJobToLocalList(completed.job);
+            return { ok: true, job: completed.job };
+          } catch (bgCloudErr: any) {
+            if (abortSignal?.aborted || bgCloudErr?.message === "RENDER_ABORTED") {
+              await clearPendingRenderCheckpoint("photo_studio");
+              throw new Error("RENDER_ABORTED");
+            }
+            throw bgCloudErr;
           }
-          if (detachedCloudId) {
-            // Job is already running 24/7 in GitHub Cloud — preserve checkpoint so reopening Safari auto-syncs it!
-            throw ghErr;
-          }
-          // If token/network failed before dispatch, fall back cleanly to local 60 FPS WebCodecs
+        }
+      } finally {
+        if (cloud24x7Available) {
+          document.removeEventListener("visibilitychange", onVisChange);
+          window.removeEventListener("pagehide", onPageHide);
         }
       }
     }
 
-    // ── Tier 3: Local Hardware-Accelerated 60 FPS WebCodecs Engine ──────────
-    let lastCheckpointWriteAt = 0;
-    let rendered: Awaited<ReturnType<typeof renderCarVideoInBrowser>>;
-    try {
-      rendered = await renderCarVideoInBrowser({
-        car,
-        req: reqWithFps,
-        prebundledTtsMap: bundle.tts,
-        googleCloudKey: boot.settings.googleCloudTtsApiKey,
-        geminiKey: boot.settings.geminiApiKey,
-        geminiVoiceName: boot.settings.geminiVoiceName,
-        elevenLabsKey: boot.settings.elevenLabsApiKey,
-        elevenLabsVoiceId: boot.settings.elevenLabsVoiceId,
-        caption: buildCaption(car),
-        abortSignal,
-        onProgress: (pct, stage) => {
-          onProgress?.(pct, stage);
-          const now = Date.now();
-          if (now - lastCheckpointWriteAt > 1800) {
-            lastCheckpointWriteAt = now;
-            void updatePendingRenderCheckpointProgress("photo_studio", pct, stage);
-          }
-        },
-      });
-    } catch (err) {
-      await clearPendingRenderCheckpoint("photo_studio");
-      throw err;
+    // ── Tier 3: Detached 24/7 GitHub Actions Cloud Render Fallback ───────────
+    if (cloud24x7Available) {
+      let detachedCloudId = "";
+      try {
+        const cloudJob = await submitDetachedGitHubCloudPhotoRender({
+          car,
+          req: reqWithFps,
+          settings: boot.settings,
+          abortSignal,
+          onCloudJobDetached: async (cloudJobId, repoRef) => {
+            detachedCloudId = cloudJobId;
+            await updatePendingRenderCheckpointProgress(
+              "photo_studio",
+              20,
+              `☁️ 24/7 Облачен ${effFps} FPS рендер (продължава и при затворен Safari / iPhone)...`,
+              {
+                resetAttempts: true,
+                cloudJobId,
+                cloudServerUrl: repoRef,
+              },
+            );
+          },
+          onProgress,
+        });
+        const vaulted = await getPersistedRenderedVideoById(cloudJob.id).catch(() => null);
+        if (vaulted?.videoBlob) {
+          inMemoryBlobs.set(cloudJob.id, {
+            video: vaulted.videoBlob,
+            cover: vaulted.coverBlob || undefined,
+          });
+        }
+        await clearPendingRenderCheckpoint("photo_studio");
+        persistJobToLocalList(cloudJob);
+        return { ok: true, job: cloudJob };
+      } catch (ghErr: any) {
+        if (abortSignal?.aborted || ghErr?.message === "RENDER_ABORTED") {
+          await clearPendingRenderCheckpoint("photo_studio");
+          throw new Error("RENDER_ABORTED");
+        }
+        if (!detachedCloudId) {
+          await clearPendingRenderCheckpoint("photo_studio");
+        }
+        throw ghErr;
+      }
     }
 
-    if (abortSignal?.aborted) {
-      await clearPendingRenderCheckpoint("photo_studio");
-      throw new Error("RENDER_ABORTED");
-    }
-
-    const hydrated = await saveRenderedVideoToVault({
-      source: "photo_studio",
-      job: rendered.job,
-      videoBlob: rendered.videoBlob,
-      coverBlob: rendered.coverBlob,
-    });
-    inMemoryBlobs.set(rendered.job.id, {
-      video: hydrated.videoBlob,
-      cover: hydrated.coverBlob || rendered.coverBlob,
-    });
-    if (
-      rendered.job.videoUrl &&
-      rendered.job.videoUrl !== hydrated.videoUrl &&
-      rendered.job.videoUrl.startsWith("blob:")
-    ) {
-      try {
-        URL.revokeObjectURL(rendered.job.videoUrl);
-      } catch {}
-    }
-    if (
-      rendered.job.coverUrl &&
-      rendered.job.coverUrl !== hydrated.coverUrl &&
-      rendered.job.coverUrl.startsWith("blob:")
-    ) {
-      try {
-        URL.revokeObjectURL(rendered.job.coverUrl);
-      } catch {}
-    }
     await clearPendingRenderCheckpoint("photo_studio");
-
-    persistJobToLocalList(hydrated.job);
-    return { ok: true, job: hydrated.job };
+    throw new Error("Браузърът не поддържа локално видео кодиране и облачният сървър е изключен.");
   },
 
   async recordClientJob(job: RenderedVideoJob) {

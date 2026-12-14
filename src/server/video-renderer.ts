@@ -1080,17 +1080,63 @@ export async function renderCarCommercialVideo(
     const photoMap = new Map<string, ClassifiedPhoto>(activePhotos.map((p) => [p.id, p]));
     const slideCache = new Map<string, PreparedSlide>();
 
+    let ghPagesBundlePhotosPromise: Promise<Record<string, string>> | null = null;
+    const loadGhPagesBundlePhotosFallback = (): Promise<Record<string, string>> => {
+      if (!ghPagesBundlePhotosPromise) {
+        ghPagesBundlePhotosPromise = (async () => {
+          const repo =
+            process.env.GITHUB_REPOSITORY ||
+            settings.githubCloudRenderRepo ||
+            "orhanislam/Video-generator-for-IS-AUTO";
+          try {
+            const res = await fetch(
+              `https://raw.githubusercontent.com/${repo}/gh-pages/static-data/cars/${encodeURIComponent(car.id)}.json`,
+              { signal: AbortSignal.timeout(12_000) },
+            );
+            if (!res.ok) return {};
+            const raw: any = await res.json();
+            return (raw && typeof raw === "object" && raw.photos ? raw.photos : raw) || {};
+          } catch {
+            return {};
+          }
+        })();
+      }
+      return ghPagesBundlePhotosPromise;
+    };
+
+    const decodeDataImageUri = (uri: string): Buffer | null => {
+      const m = /^data:image\/[a-zA-Z0-9.+-]+;base64,(.+)$/i.exec(uri.trim());
+      return m ? Buffer.from(m[1], "base64") : null;
+    };
+
     const preparePhoto = async (photo: ClassifiedPhoto): Promise<PreparedSlide> => {
       const existing = slideCache.get(photo.id);
       if (existing) return existing;
 
       let buf: Buffer;
-      if (photo.localCachePath) {
-        buf = await fs
-          .readFile(photo.localCachePath)
-          .catch(async () => (await fetchAndCachePhoto(photo.url)).buffer);
+      const inlineDataBuf = photo.url ? decodeDataImageUri(photo.url) : null;
+      if (inlineDataBuf) {
+        buf = inlineDataBuf;
       } else {
-        buf = (await fetchAndCachePhoto(photo.url)).buffer;
+        const fetchFromOriginOrBundle = async (): Promise<Buffer> => {
+          try {
+            return (await fetchAndCachePhoto(photo.url)).buffer;
+          } catch (fetchErr) {
+            const bundledMap = await loadGhPagesBundlePhotosFallback();
+            const bundledUri = bundledMap[photo.id];
+            const bundledBuf = typeof bundledUri === "string" ? decodeDataImageUri(bundledUri) : null;
+            if (bundledBuf && bundledBuf.length > 500) {
+              return bundledBuf;
+            }
+            throw fetchErr;
+          }
+        };
+
+        if (photo.localCachePath) {
+          buf = await fs.readFile(photo.localCachePath).catch(fetchFromOriginOrBundle);
+        } else {
+          buf = await fetchFromOriginOrBundle();
+        }
       }
 
       const sharpPng = await sharp(buf)

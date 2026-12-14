@@ -118,11 +118,13 @@ jobs:
               except Exception:
                   pass
 
+          import time
+          now_ts = int(time.time())
           ntfy_url = f"https://ntfy.sh/{topic}/json?poll=1&since=6h"
           pending_ids = []
           with urllib.request.urlopen(urllib.request.Request(ntfy_url, headers={"User-Agent": "is-auto-precheck"}), timeout=12) as r:
               raw_lines = r.read().decode("utf-8", errors="replace").splitlines()
-          for line in raw_lines:
+          for line in reversed(raw_lines):
               line = line.strip()
               if not line:
                   continue
@@ -130,8 +132,26 @@ jobs:
                   outer = json.loads(line)
                   if outer.get("event") and outer.get("event") != "message":
                       continue
-                  msg_str = outer.get("message") if isinstance(outer.get("message"), str) else line
-                  env = json.loads(msg_str)
+                  env = None
+                  msg_str = outer.get("message")
+                  if isinstance(msg_str, str) and msg_str.lstrip().startswith("{"):
+                      env = json.loads(msg_str)
+                  elif not outer.get("event") and outer.get("k") == "p256":
+                      env = outer
+                  else:
+                      att = outer.get("attachment")
+                      att_url = att.get("url") if isinstance(att, dict) else ""
+                      att_exp = int(att.get("expires") or 0) if isinstance(att, dict) else 0
+                      if (
+                          isinstance(att_url, str)
+                          and att_url.startswith("https://ntfy.sh/file/")
+                          and (att_exp <= 0 or att_exp >= now_ts - 5)
+                      ):
+                          with urllib.request.urlopen(
+                              urllib.request.Request(att_url, headers={"User-Agent": "is-auto-precheck"}),
+                              timeout=10,
+                          ) as ar:
+                              env = json.loads(ar.read().decode("utf-8", errors="replace"))
                   if isinstance(env, dict) and env.get("k") == "p256" and env.get("id"):
                       jid = str(env["id"])
                       if jid not in processed and jid not in pending_ids:

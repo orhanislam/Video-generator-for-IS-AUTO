@@ -415,6 +415,79 @@ export async function executeCloudJobEnvelope(params: {
   }
 }
 
+export async function parseNtfyQueueLinesForEncryptedEnvelopes(params: {
+  rawLines: string[];
+  processedIds: ReadonlySet<string>;
+  nowUnixSec?: number;
+  fetchAttachmentText?: (url: string) => Promise<string | null>;
+}): Promise<EncryptedCloudQueueMessage[]> {
+  const nowSec = params.nowUnixSec ?? Math.floor(Date.now() / 1000);
+  const fetchAttachment =
+    params.fetchAttachmentText ??
+    (async (url: string): Promise<string | null> => {
+      try {
+        const res = await fetch(url, {
+          headers: { "User-Agent": "is-auto-24-7-cloud-renderer" },
+          signal: AbortSignal.timeout(10_000),
+        });
+        if (!res.ok) return null;
+        return await res.text();
+      } catch {
+        return null;
+      }
+    });
+
+  const pendingNewestFirst: EncryptedCloudQueueMessage[] = [];
+  const seenInBatch = new Set<string>();
+
+  // Walk newest -> oldest so the user's latest active render attempt is always processed #1
+  for (let i = params.rawLines.length - 1; i >= 0; i--) {
+    const line = params.rawLines[i]?.trim();
+    if (!line) continue;
+    try {
+      const outer = JSON.parse(line);
+      if (outer?.event && outer.event !== "message") continue;
+
+      let env: EncryptedCloudQueueMessage | null = null;
+      if (typeof outer?.message === "string" && outer.message.trim().startsWith("{")) {
+        env = JSON.parse(outer.message.trim()) as EncryptedCloudQueueMessage;
+      } else if (!outer?.event && outer?.k === "p256" && typeof outer?.id === "string") {
+        env = outer as EncryptedCloudQueueMessage;
+      } else if (
+        outer?.attachment &&
+        typeof outer.attachment === "object" &&
+        typeof outer.attachment.url === "string" &&
+        /^https:\/\/ntfy\.sh\/file\/[a-zA-Z0-9._-]+$/i.test(outer.attachment.url)
+      ) {
+        // Payloads > 4 KB (e.g. photo_studio car snapshots & multi-clip manifests) are stored
+        // by ntfy.sh as file attachments with outer.message = "You received a file: attachment.json"
+        const attExpires = Number(outer.attachment.expires || 0);
+        if (attExpires > 0 && attExpires < nowSec - 5) {
+          continue;
+        }
+        const attText = await fetchAttachment(outer.attachment.url);
+        if (attText && attText.trim().startsWith("{")) {
+          env = JSON.parse(attText.trim()) as EncryptedCloudQueueMessage;
+        }
+      }
+
+      if (
+        env &&
+        env.k === "p256" &&
+        typeof env.id === "string" &&
+        env.id &&
+        !params.processedIds.has(env.id) &&
+        !seenInBatch.has(env.id)
+      ) {
+        seenInBatch.add(env.id);
+        pendingNewestFirst.push(env);
+      }
+    } catch {}
+  }
+
+  return pendingNewestFirst;
+}
+
 async function pollAndRenderE2eeQueue(vaultDir: string): Promise<number> {
   const privKeyJwk = (process.env.CLOUD_QUEUE_PRIVATE_KEY_JWK || "").trim();
   if (!privKeyJwk) {
@@ -431,33 +504,16 @@ async function pollAndRenderE2eeQueue(vaultDir: string): Promise<number> {
 
   const res = await fetch(`https://ntfy.sh/${CLOUD_QUEUE_NTFY_TOPIC}/json?poll=1&since=6h`, {
     headers: { "User-Agent": "is-auto-24-7-cloud-renderer" },
+    signal: AbortSignal.timeout(15_000),
   });
   if (!res.ok) {
     throw new Error(`Неуспешно четене на E2EE облачната опашка (HTTP ${res.status}).`);
   }
   const rawLines = (await res.text()).split(/\r?\n/).filter(Boolean);
-  const pendingMessages: EncryptedCloudQueueMessage[] = [];
-  const seenInBatch = new Set<string>();
-
-  for (const line of rawLines) {
-    try {
-      const outer = JSON.parse(line);
-      if (outer?.event && outer.event !== "message") continue;
-      const msgStr = typeof outer?.message === "string" ? outer.message : line;
-      const env = JSON.parse(msgStr) as EncryptedCloudQueueMessage;
-      if (
-        env &&
-        env.k === "p256" &&
-        typeof env.id === "string" &&
-        env.id &&
-        !processedIds.has(env.id) &&
-        !seenInBatch.has(env.id)
-      ) {
-        seenInBatch.add(env.id);
-        pendingMessages.push(env);
-      }
-    } catch {}
-  }
+  const pendingMessages = await parseNtfyQueueLinesForEncryptedEnvelopes({
+    rawLines,
+    processedIds,
+  });
 
   if (pendingMessages.length === 0) {
     console.log("[24/7-cloud-render] Няма нови чакащи задачи в E2EE облачната опашка.");
@@ -469,12 +525,31 @@ async function pollAndRenderE2eeQueue(vaultDir: string): Promise<number> {
   );
 
   let renderedCount = 0;
-  for (const encMsg of pendingMessages.slice(0, 3)) {
+  const renderedPhotoPayloadFingerprints = new Set<string>();
+
+  for (const encMsg of pendingMessages) {
+    if (renderedCount >= 3) break;
     try {
       const envelope = await decryptEnvelopeFromCloudQueue<GitHubCloudJobEnvelope>(
         encMsg,
         privKeyJwk,
       );
+      if (envelope.kind === "photo_studio" && envelope.photoStudioPayload) {
+        const fp = JSON.stringify({
+          carId: envelope.photoStudioPayload.carSnapshot?.id,
+          fps: envelope.targetFps || 60,
+          req: envelope.photoStudioPayload.renderRequest,
+        });
+        if (renderedPhotoPayloadFingerprints.has(fp)) {
+          console.log(
+            `[24/7-cloud-render] Маркирам по-стар дублиран опит ${encMsg.id} като обработен (най-новият вече е рендиран).`,
+          );
+          await recordProcessedQueueId(vaultDir, encMsg.id);
+          continue;
+        }
+        renderedPhotoPayloadFingerprints.add(fp);
+      }
+
       await executeCloudJobEnvelope({
         envelope,
         vaultDir,

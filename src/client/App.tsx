@@ -51,6 +51,7 @@ import {
   pollGitHubCloudRenderJobToCompletion,
   readPendingGitHubCloudJobs,
   syncCompletedGitHubCloudRendersToVault,
+  untrackPendingGitHubCloudJob,
 } from "./github-cloud-render-client";
 import { downloadMediaSafely } from "./video-download";
 
@@ -229,27 +230,45 @@ export const App: React.FC = () => {
       title: cp.carTitle || "IS AUTO Варна",
     });
     try {
-      let finishedJob: RenderedVideoJob;
+      let finishedJob: RenderedVideoJob | null = null;
       if (cp.cloudJobId && cp.cloudServerUrl?.startsWith("github:")) {
         const ghRepo = cp.cloudServerUrl.slice("github:".length) || DEFAULT_GITHUB_CLOUD_REPO;
-        const completed = await pollGitHubCloudRenderJobToCompletion({
-          repo: ghRepo,
-          token: settings?.githubCloudRenderToken,
-          jobId: cp.cloudJobId,
-          abortSignal: abortCtrl.signal,
-          onProgress: (pct, stage) => {
-            setPhotoResumeProgress({
-              active: true,
-              pct,
-              stage,
-              title: cp.carTitle || "IS AUTO Варна",
-            });
-          },
-        });
-        await clearPendingRenderCheckpoint("photo_studio");
-        await studioApi.recordClientJob(completed.job).catch(() => {});
-        finishedJob = completed.job;
-      } else {
+        const checkpointAgeMs = Math.max(
+          0,
+          Date.now() - Number(cp.startedAt || cp.updatedAt || Date.now()),
+        );
+        try {
+          const completed = await pollGitHubCloudRenderJobToCompletion({
+            repo: ghRepo,
+            token: settings?.githubCloudRenderToken,
+            jobId: cp.cloudJobId,
+            maxWaitMs: checkpointAgeMs > 180_000 ? 15_000 : 90_000,
+            abortSignal: abortCtrl.signal,
+            onProgress: (pct, stage) => {
+              setPhotoResumeProgress({
+                active: true,
+                pct,
+                stage,
+                title: cp.carTitle || "IS AUTO Варна",
+              });
+            },
+          });
+          await clearPendingRenderCheckpoint("photo_studio");
+          await studioApi.recordClientJob(completed.job).catch(() => {});
+          finishedJob = completed.job;
+        } catch (cloudResumeErr: any) {
+          if (
+            cloudResumeErr?.message === "RENDER_ABORTED" ||
+            cloudResumeErr?.name === "AbortError" ||
+            abortCtrl.signal.aborted
+          ) {
+            throw cloudResumeErr;
+          }
+          // Cloud queue job timed out or expired — untrack stale cloudJobId and finish immediately at 60 FPS locally!
+          untrackPendingGitHubCloudJob(cp.cloudJobId);
+        }
+      }
+      if (!finishedJob) {
         const res = await studioApi.renderVideo(
           cp.request,
           (pct, stage) => {

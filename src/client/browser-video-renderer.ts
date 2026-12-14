@@ -78,19 +78,110 @@ interface BrowserShot {
   motionPreset: number;
 }
 
-function loadHtmlImage(src: string): Promise<HTMLImageElement> {
+function loadSingleImageWithTimeout(
+  src: string,
+  useCrossOriginAnonymous: boolean,
+  timeoutMs: number,
+): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
+    let settled = false;
     const img = new Image();
-    img.crossOrigin = "anonymous";
-    img.onload = () => resolve(img);
-    img.onerror = () => {
-      // Retry without crossOrigin if external host lacks CORS
-      const img2 = new Image();
-      img2.onload = () => resolve(img2);
-      img2.onerror = (e) => reject(e);
-      img2.src = src;
+    const tid = globalThis.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      img.onload = null;
+      img.onerror = null;
+      reject(new Error("PHOTO_LOAD_TIMEOUT"));
+    }, timeoutMs);
+
+    if (useCrossOriginAnonymous) {
+      img.crossOrigin = "anonymous";
+    }
+    img.onload = () => {
+      if (settled) return;
+      settled = true;
+      globalThis.clearTimeout(tid);
+      resolve(img);
+    };
+    img.onerror = (err) => {
+      if (settled) return;
+      settled = true;
+      globalThis.clearTimeout(tid);
+      reject(err instanceof Error ? err : new Error("PHOTO_LOAD_ERROR"));
     };
     img.src = src;
+  });
+}
+
+async function loadHtmlImage(src: string, timeoutMs = 9000): Promise<HTMLImageElement> {
+  const isInlineOrLocal = /^(data:|blob:)/i.test(src);
+  if (isInlineOrLocal) {
+    return loadSingleImageWithTimeout(src, false, timeoutMs);
+  }
+  try {
+    return await loadSingleImageWithTimeout(src, true, timeoutMs);
+  } catch (firstErr) {
+    // Fallback via CORS fetch -> Blob URL so we never load an untrusted cross-origin image
+    // without CORS (which would taint the <canvas> and stall VideoFrame / toBlob at 92-98%).
+    const ctrl = new AbortController();
+    const tid = globalThis.setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const res = await fetch(src, { mode: "cors", signal: ctrl.signal });
+      if (!res.ok) throw firstErr;
+      const blob = await res.blob();
+      const objUrl = URL.createObjectURL(blob);
+      try {
+        return await loadSingleImageWithTimeout(objUrl, false, timeoutMs);
+      } finally {
+        URL.revokeObjectURL(objUrl);
+      }
+    } finally {
+      globalThis.clearTimeout(tid);
+    }
+  }
+}
+
+export async function flushPhotoEncoderWithTimeout(
+  encoder: { readonly state: string; flush: () => Promise<void> },
+  abortSignal?: AbortSignal,
+  timeoutMs = 6000,
+): Promise<void> {
+  if (encoder.state !== "configured") return;
+  if (abortSignal?.aborted) throw new Error("RENDER_ABORTED");
+
+  await new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      globalThis.clearTimeout(tid);
+      reject(new Error("RENDER_ABORTED"));
+    };
+    const tid = globalThis.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      abortSignal?.removeEventListener("abort", onAbort);
+      reject(new Error("WEBCODECS_ENCODER_FLUSH_TIMEOUT"));
+    }, timeoutMs);
+
+    abortSignal?.addEventListener("abort", onAbort, { once: true });
+
+    encoder
+      .flush()
+      .then(() => {
+        if (settled) return;
+        settled = true;
+        globalThis.clearTimeout(tid);
+        abortSignal?.removeEventListener("abort", onAbort);
+        resolve();
+      })
+      .catch((err) => {
+        if (settled) return;
+        settled = true;
+        globalThis.clearTimeout(tid);
+        abortSignal?.removeEventListener("abort", onAbort);
+        reject(err);
+      });
   });
 }
 
@@ -1219,7 +1310,7 @@ async function verifyEncodedAudioChunksDecodable(
         }),
       );
     }
-    await decoder.flush();
+    await awaitWithTimeout(decoder.flush(), 2500, undefined);
     return !decErr && decodedFrames > 0 && maxPeak > 0.001;
   } catch {
     return false;
@@ -1598,7 +1689,16 @@ async function encodeBrowserVideoWithWebCodecs(params: {
         }
       }
 
-      await Promise.all([videoEncoder.flush(), audioEncoder.flush()]);
+      await Promise.all([
+        flushPhotoEncoderWithTimeout(videoEncoder, abortSignal, 6500).catch((err) => {
+          if (err?.message === "RENDER_ABORTED") throw err;
+          if (videoChunks < Math.max(1, totalFrames - 2)) throw err;
+        }),
+        flushPhotoEncoderWithTimeout(audioEncoder, abortSignal, 4500).catch((err) => {
+          if (err?.message === "RENDER_ABORTED") throw err;
+          if (audioChunks < Math.max(1, Math.floor(exactDurationSec * 10))) throw err;
+        }),
+      ]);
       if (encoderError) throw encoderError;
       if (
         videoChunks < Math.max(1, totalFrames - 2) ||
@@ -1965,8 +2065,12 @@ export async function renderCarVideoInBrowser(params: {
         aspectRatio: req.aspectRatio,
       });
     }
-    const coverBlob: Blob = await new Promise((resolve) =>
-      canvas.toBlob((b) => resolve(b || new Blob()), "image/jpeg", 0.92),
+    const coverBlob: Blob = await awaitWithTimeout(
+      new Promise<Blob>((resolve) =>
+        canvas.toBlob((b) => resolve(b || new Blob()), "image/jpeg", 0.92),
+      ),
+      3000,
+      new Blob(),
     );
     if (abortSignal?.aborted) throw new Error("RENDER_ABORTED");
 

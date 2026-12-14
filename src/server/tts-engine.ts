@@ -1030,6 +1030,7 @@ export async function synthesizeSegmentedNarration(params: {
   elevenLabsApiKey?: string;
   elevenLabsVoiceId?: string;
   outputMasterMp3Path: string;
+  allowFallbackToFree?: boolean;
 }): Promise<{
   timedSegments: ScriptSegment[];
   wordTimings: WordTiming[];
@@ -1049,6 +1050,22 @@ export async function synthesizeSegmentedNarration(params: {
     throw new Error("Сценарият не съдържа думи за озвучаване.");
   }
 
+  const allowFallback = params.allowFallbackToFree !== false;
+  const cleanGeminiKey = params.geminiApiKey?.trim() || "";
+  const cleanElKey = params.elevenLabsApiKey?.trim() || "";
+  const cleanCloudKey = params.googleCloudApiKey?.trim() || "";
+
+  let effectiveEngine: TtsEngineType = params.engine;
+  if (allowFallback) {
+    if (effectiveEngine === "gemini_studio" && !cleanGeminiKey) {
+      effectiveEngine = "google_free";
+    } else if (effectiveEngine === "elevenlabs" && !cleanElKey) {
+      effectiveEngine = "google_free";
+    } else if (effectiveEngine === "google_cloud" && !cleanCloudKey) {
+      effectiveEngine = "google_free";
+    }
+  }
+
   const sampleRate = 44100;
   const masterWavPath = `${params.outputMasterMp3Path}.wav`;
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "isauto_narration_"));
@@ -1063,7 +1080,7 @@ export async function synthesizeSegmentedNarration(params: {
     }
 
     const workItems: ChunkWorkItem[] = [];
-    if (params.engine === "gemini_studio" || params.engine === "elevenlabs") {
+    if (effectiveEngine === "gemini_studio" || effectiveEngine === "elevenlabs") {
       const chunks = splitDisplayMapIntoSynthesisChunks(validSegments, displayMap, 280);
       for (const ch of chunks) {
         workItems.push({
@@ -1093,8 +1110,8 @@ export async function synthesizeSegmentedNarration(params: {
 
     let engineUsedLabel = "Студиен БГ Глас — Борислав Neural (Като в IslamicReels)";
     const geminiModels =
-      params.engine === "gemini_studio" && params.geminiApiKey?.trim()
-        ? await resolveLatestGeminiModels(params.geminiApiKey.trim(), "tts")
+      effectiveEngine === "gemini_studio" && cleanGeminiKey
+        ? await resolveLatestGeminiModels(cleanGeminiKey, "tts")
         : [];
 
     interface TrimmedServerChunk {
@@ -1113,49 +1130,7 @@ export async function synthesizeSegmentedNarration(params: {
       const chunkMp3 = path.join(tmpDir, `chunk_${idx}.mp3`);
       let nativeWords: RawSpokenWordTiming[] | undefined;
 
-      if (params.engine === "elevenlabs") {
-        const cleanElKey = params.elevenLabsApiKey?.trim() || "";
-        if (!cleanElKey) {
-          throw new Error(
-            "Моля, поставете Вашия ELEVENLABS_API_KEY от IslamicReels под избора на глас.",
-          );
-        }
-        const elRes = await synthesizeSingleElevenLabsServerChunk({
-          chunkText: item.spokenText,
-          apiKey: cleanElKey,
-          voiceId: params.elevenLabsVoiceId || "pNInz6obpgDQGcFmaJgB",
-          outMp3Path: chunkMp3,
-        });
-        engineUsedLabel = elRes.engineLabel;
-        nativeWords = elRes.nativeSpokenWords;
-      } else if (params.engine === "gemini_studio") {
-        const cleanGeminiKey = params.geminiApiKey?.trim() || "";
-        if (!cleanGeminiKey) {
-          throw new Error(
-            "Моля, поставете Вашия GEMINI_API_KEY от IslamicReels (aistudio.google.com) под избора на глас.",
-          );
-        }
-        engineUsedLabel = await synthesizeGeminiServerChunk(
-          item.spokenText,
-          cleanGeminiKey,
-          params.geminiVoiceName || "Charon",
-          geminiModels,
-          chunkMp3,
-        );
-      } else if (params.engine === "google_cloud") {
-        const cleanKey = params.googleCloudApiKey?.trim() || "";
-        if (!cleanKey) {
-          throw new Error("Моля, поставете Вашия Google Cloud Text-to-Speech API ключ.");
-        }
-        await synthesizeWithGoogleCloudTts(
-          item.spokenText,
-          cleanKey,
-          params.googleCloudVoiceName || "bg-BG-Standard-A",
-          chunkMp3,
-          true,
-        );
-        engineUsedLabel = `Google Cloud TTS (${params.googleCloudVoiceName || "bg-BG-Standard-A"})`;
-      } else {
+      const synthesizeKeylessFallbackChunk = async () => {
         const res = await synthesizeDefaultKeylessBulgarianStudioVoice(
           item.spokenText,
           chunkMp3,
@@ -1164,6 +1139,67 @@ export async function synthesizeSegmentedNarration(params: {
         );
         engineUsedLabel = res.engineLabel;
         nativeWords = res.nativeSpokenWords;
+      };
+
+      if (effectiveEngine === "elevenlabs") {
+        if (!cleanElKey) {
+          throw new Error(
+            "Моля, поставете Вашия ELEVENLABS_API_KEY от IslamicReels под избора на глас.",
+          );
+        }
+        try {
+          const elRes = await synthesizeSingleElevenLabsServerChunk({
+            chunkText: item.spokenText,
+            apiKey: cleanElKey,
+            voiceId: params.elevenLabsVoiceId || "pNInz6obpgDQGcFmaJgB",
+            outMp3Path: chunkMp3,
+          });
+          engineUsedLabel = elRes.engineLabel;
+          nativeWords = elRes.nativeSpokenWords;
+        } catch (err) {
+          if (!allowFallback) throw err;
+          console.warn("[tts] ElevenLabs chunk failed, falling back to BorislavNeural:", err);
+          await synthesizeKeylessFallbackChunk();
+        }
+      } else if (effectiveEngine === "gemini_studio") {
+        if (!cleanGeminiKey) {
+          throw new Error(
+            "Моля, поставете Вашия GEMINI_API_KEY от IslamicReels (aistudio.google.com) под избора на глас.",
+          );
+        }
+        try {
+          engineUsedLabel = await synthesizeGeminiServerChunk(
+            item.spokenText,
+            cleanGeminiKey,
+            params.geminiVoiceName || "Charon",
+            geminiModels,
+            chunkMp3,
+          );
+        } catch (err) {
+          if (!allowFallback) throw err;
+          console.warn("[tts] Gemini Studio chunk failed, falling back to BorislavNeural:", err);
+          await synthesizeKeylessFallbackChunk();
+        }
+      } else if (effectiveEngine === "google_cloud") {
+        if (!cleanCloudKey) {
+          throw new Error("Моля, поставете Вашия Google Cloud Text-to-Speech API ключ.");
+        }
+        try {
+          await synthesizeWithGoogleCloudTts(
+            item.spokenText,
+            cleanCloudKey,
+            params.googleCloudVoiceName || "bg-BG-Standard-A",
+            chunkMp3,
+            true,
+          );
+          engineUsedLabel = `Google Cloud TTS (${params.googleCloudVoiceName || "bg-BG-Standard-A"})`;
+        } catch (err) {
+          if (!allowFallback) throw err;
+          console.warn("[tts] Google Cloud chunk failed, falling back to BorislavNeural:", err);
+          await synthesizeKeylessFallbackChunk();
+        }
+      } else {
+        await synthesizeKeylessFallbackChunk();
       }
 
       const rawPcm = await decodeAudioFileToFloat32Mono44k(chunkMp3);
