@@ -216,26 +216,132 @@ function parseTkhdRotationDeg(u8: Uint8Array, dv: DataView, tkhd: IsoBox): 0 | 9
   return 0;
 }
 
+interface FragmentedTrackHeaderInfo {
+  trackId: number;
+  codecFourcc: string;
+  webCodecsCodec: string;
+  codedWidth: number;
+  codedHeight: number;
+  displayWidth: number;
+  displayHeight: number;
+  rotationDeg: 0 | 90 | 180 | 270;
+  bitDepthLuma: number;
+  isHdrOrDolbyVision: boolean;
+  description: Uint8Array;
+  timescale: number;
+  mdhdDurationTicks: number;
+  elstMediaTimeTicks: number;
+  elstEmptyDelayTicks: number;
+  trexDefaultDuration: number;
+  trexDefaultSize: number;
+  trexDefaultFlags: number;
+}
+
+function readI64AsNumber(dv: DataView, offset: number): number {
+  const hi = dv.getInt32(offset, false);
+  const lo = dv.getUint32(offset + 4, false);
+  return hi * 4294967296 + lo;
+}
+
+function parseTkhdTrackId(u8: Uint8Array, dv: DataView, tkhd: IsoBox): number {
+  const ver = u8[tkhd.dataStart];
+  const off = tkhd.dataStart + (ver === 1 ? 20 : 12);
+  if (off + 4 > tkhd.end) return 0;
+  return readU32(dv, off);
+}
+
+function parseElstTimingTicks(
+  u8: Uint8Array,
+  dv: DataView,
+  edts: IsoBox | undefined,
+  mvhdTimescale: number,
+  trackTimescale: number,
+): { mediaTimeTicks: number; emptyDelayTicks: number } {
+  if (!edts) return { mediaTimeTicks: 0, emptyDelayTicks: 0 };
+  const elst = listBoxes(u8, dv, edts.dataStart, edts.end).find((b) => b.type === "elst");
+  if (!elst || elst.dataStart + 8 > elst.end) {
+    return { mediaTimeTicks: 0, emptyDelayTicks: 0 };
+  }
+  const ver = u8[elst.dataStart];
+  const count = readU32(dv, elst.dataStart + 4);
+  const entrySize = ver === 1 ? 20 : 12;
+  let emptyDelayTicks = 0;
+  let mediaTimeTicks = 0;
+
+  for (let i = 0; i < count && elst.dataStart + 8 + (i + 1) * entrySize <= elst.end; i++) {
+    const base = elst.dataStart + 8 + i * entrySize;
+    const segDur = ver === 1 ? readU64AsNumber(dv, base) : readU32(dv, base);
+    const mediaTime = ver === 1 ? readI64AsNumber(dv, base + 8) : readI32(dv, base + 4);
+    if (mediaTime === -1) {
+      if (mvhdTimescale > 0 && segDur > 0) {
+        emptyDelayTicks += Math.round((segDur / mvhdTimescale) * trackTimescale);
+      }
+    } else if (mediaTime >= 0) {
+      mediaTimeTicks = mediaTime;
+      break;
+    }
+  }
+  return { mediaTimeTicks, emptyDelayTicks };
+}
+
 /**
  * Parses the `moov` box payload (`moovPayload` starting right at `moov.dataStart`) and selects the primary
  * highest-resolution video track (`avc1`, `avc3`, `hvc1`, `hev1`, `dvh1`, `dvhe`).
+ * Also returns fragmented track header metadata (`fragmentedCandidate`) when `stsz` has 0 samples (`fMP4`).
  */
 function parsePrimaryVideoTrackFromMoovPayload(
   moovPayload: Uint8Array,
   totalFileByteLength: number,
-): DemuxedMp4VideoTrack | null {
+): {
+  track: DemuxedMp4VideoTrack | null;
+  fragmentedCandidate: FragmentedTrackHeaderInfo | null;
+} {
   const dv = new DataView(
     moovPayload.buffer,
     moovPayload.byteOffset,
     moovPayload.byteLength,
   );
   const moovChildren = listBoxes(moovPayload, dv, 0, moovPayload.byteLength);
+
+  let mvhdTimescale = 1000;
+  const mvhd = moovChildren.find((b) => b.type === "mvhd");
+  if (mvhd && mvhd.dataStart + 16 <= mvhd.end) {
+    const mvhdVer = moovPayload[mvhd.dataStart];
+    if (mvhdVer === 1 && mvhd.dataStart + 24 <= mvhd.end) {
+      mvhdTimescale = Math.max(1, readU32(dv, mvhd.dataStart + 20));
+    } else {
+      mvhdTimescale = Math.max(1, readU32(dv, mvhd.dataStart + 12));
+    }
+  }
+
+  const trexByTrackId = new Map<
+    number,
+    { defaultDuration: number; defaultSize: number; defaultFlags: number }
+  >();
+  const mvex = moovChildren.find((b) => b.type === "mvex");
+  if (mvex) {
+    for (const trex of listBoxes(moovPayload, dv, mvex.dataStart, mvex.end).filter(
+      (b) => b.type === "trex",
+    )) {
+      if (trex.dataStart + 24 <= trex.end) {
+        const tid = readU32(dv, trex.dataStart + 4);
+        trexByTrackId.set(tid, {
+          defaultDuration: readU32(dv, trex.dataStart + 12),
+          defaultSize: readU32(dv, trex.dataStart + 16),
+          defaultFlags: readU32(dv, trex.dataStart + 20),
+        });
+      }
+    }
+  }
+
   let bestTrack: DemuxedMp4VideoTrack | null = null;
+  let bestFragmented: FragmentedTrackHeaderInfo | null = null;
 
   for (const trak of moovChildren.filter((b) => b.type === "trak")) {
     const trakBoxes = listBoxes(moovPayload, dv, trak.dataStart, trak.end);
     const tkhd = trakBoxes.find((b) => b.type === "tkhd");
     const rotationDeg = tkhd ? parseTkhdRotationDeg(moovPayload, dv, tkhd) : 0;
+    const trackId = tkhd ? parseTkhdTrackId(moovPayload, dv, tkhd) : 0;
 
     const mdia = trakBoxes.find((b) => b.type === "mdia");
     if (!mdia) continue;
@@ -261,6 +367,10 @@ function parsePrimaryVideoTrackFromMoovPayload(
         mdhdDurationTicks = readU32(dv, mdhd.dataStart + 16);
       }
     }
+
+    const edts = trakBoxes.find((b) => b.type === "edts");
+    const { mediaTimeTicks: elstMediaTimeTicks, emptyDelayTicks: elstEmptyDelayTicks } =
+      parseElstTimingTicks(moovPayload, dv, edts, mvhdTimescale, timescale);
 
     const minf = mdiaBoxes.find((b) => b.type === "minf");
     if (!minf) continue;
@@ -322,13 +432,18 @@ function parsePrimaryVideoTrackFromMoovPayload(
       const hvcC = childBoxes.find((cb) => cb.type === "hvcC");
       if (!hvcC || hvcC.dataStart + 22 > hvcC.end) continue;
       description = moovPayload.slice(hvcC.dataStart, hvcC.end);
-      const fourcc: "hvc1" | "hev1" =
-        vidEntry.type === "hev1" || vidEntry.type === "dvhe" ? "hev1" : "hvc1";
+      // Both `dvh1` and `dvhe` provide an `hvcC` configuration box; WebKit/Chromium require `hvc1.*` when `description` is supplied
+      const fourcc: "hvc1" | "hev1" = vidEntry.type === "hev1" ? "hev1" : "hvc1";
       const parsed = parseHvccCodecInfo(fourcc, description);
       if (!parsed) continue;
       webCodecsCodec = parsed.codecString;
       bitDepthLuma = parsed.bitDepthLuma;
     }
+
+    const swapped = rotationDeg === 90 || rotationDeg === 270;
+    const displayWidth = swapped ? codedHeight : codedWidth;
+    const displayHeight = swapped ? codedWidth : codedHeight;
+    const isHdrOrDolbyVision = hasDolbyVisionBox || hasHdrTransfer || bitDepthLuma > 8;
 
     const stsz = stblBoxes.find((b) => b.type === "stsz");
     const stsc = stblBoxes.find((b) => b.type === "stsc");
@@ -338,14 +453,46 @@ function parsePrimaryVideoTrackFromMoovPayload(
     const ctts = stblBoxes.find((b) => b.type === "ctts");
     const stss = stblBoxes.find((b) => b.type === "stss");
 
-    if (!stsz || !stsc || (!stco && !co64) || !stts || stsz.dataStart + 12 > stsz.end) {
+    const sampleCount =
+      stsz && stsz.dataStart + 12 <= stsz.end ? readU32(dv, stsz.dataStart + 8) : 0;
+
+    if (sampleCount === 0) {
+      const trex = trexByTrackId.get(trackId);
+      const fragCand: FragmentedTrackHeaderInfo = {
+        trackId,
+        codecFourcc: vidEntry.type,
+        webCodecsCodec,
+        codedWidth,
+        codedHeight,
+        displayWidth,
+        displayHeight,
+        rotationDeg,
+        bitDepthLuma,
+        isHdrOrDolbyVision,
+        description,
+        timescale,
+        mdhdDurationTicks,
+        elstMediaTimeTicks,
+        elstEmptyDelayTicks,
+        trexDefaultDuration: trex?.defaultDuration ?? Math.max(1, Math.round(timescale / 30)),
+        trexDefaultSize: trex?.defaultSize ?? 0,
+        trexDefaultFlags: trex?.defaultFlags ?? 0,
+      };
+      if (
+        !bestFragmented ||
+        fragCand.codedWidth * fragCand.codedHeight >
+          bestFragmented.codedWidth * bestFragmented.codedHeight
+      ) {
+        bestFragmented = fragCand;
+      }
+      continue;
+    }
+
+    if (!stsz || !stsc || (!stco && !co64) || !stts || sampleCount < 0 || sampleCount > 240_000) {
       continue;
     }
 
     const defaultSampleSize = readU32(dv, stsz.dataStart + 4);
-    const sampleCount = readU32(dv, stsz.dataStart + 8);
-    if (sampleCount <= 0 || sampleCount > 240_000) continue;
-
     const sampleSizes = new Uint32Array(sampleCount);
     if (defaultSampleSize > 0) {
       sampleSizes.fill(defaultSampleSize);
@@ -434,7 +581,6 @@ function parsePrimaryVideoTrackFromMoovPayload(
 
     // Decode `ctts` (composition time offsets -> PTS = DTS + CTS_offset)
     const ctsOffsets = new Float64Array(writtenSamples);
-    let minPtsTick = 0;
     if (ctts && ctts.dataStart + 8 <= ctts.end) {
       const cttsCount = readU32(dv, ctts.dataStart + 4);
       let cttsCursor = 0;
@@ -450,14 +596,17 @@ function parsePrimaryVideoTrackFromMoovPayload(
         const rawOff = readI32(dv, ctts.dataStart + 12 + i * 8);
         for (let k = 0; k < cnt && cttsCursor < writtenSamples; k++) {
           ctsOffsets[cttsCursor] = rawOff;
-          const ptsTick = dtsTicks[cttsCursor] + rawOff;
-          if (cttsCursor === 0 || ptsTick < minPtsTick) {
-            minPtsTick = ptsTick;
-          }
           cttsCursor++;
         }
       }
     }
+
+    let rawMinPtsTick = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < writtenSamples; i++) {
+      const ptsTick = dtsTicks[i] + ctsOffsets[i];
+      if (ptsTick < rawMinPtsTick) rawMinPtsTick = ptsTick;
+    }
+    if (!Number.isFinite(rawMinPtsTick)) rawMinPtsTick = 0;
 
     // Decode `stss` (sync sample keyframes, 1-based)
     const syncSet = new Set<number>();
@@ -471,7 +620,19 @@ function parsePrimaryVideoTrackFromMoovPayload(
       }
     }
 
-    const ptsShiftTicks = minPtsTick < 0 ? -minPtsTick : 0;
+    // Apply `edts/elst` B-frame composition delay compensation when present, or shift negative QuickTime `ctts` to >= 0
+    let ptsShiftTicks = 0;
+    if (rawMinPtsTick < 0) {
+      ptsShiftTicks = -rawMinPtsTick + elstEmptyDelayTicks;
+    } else if (
+      elstMediaTimeTicks > 0 &&
+      elstMediaTimeTicks <= rawMinPtsTick + timescale * 2
+    ) {
+      ptsShiftTicks = -elstMediaTimeTicks + elstEmptyDelayTicks;
+    } else if (elstEmptyDelayTicks > 0) {
+      ptsShiftTicks = elstEmptyDelayTicks;
+    }
+
     const samples: DemuxedVideoSample[] = [];
     const keyframeDecodeIndices: number[] = [];
     let minPtsUs = Number.POSITIVE_INFINITY;
@@ -509,9 +670,6 @@ function parsePrimaryVideoTrackFromMoovPayload(
 
     if (samples.length === 0) continue;
 
-    const swapped = rotationDeg === 90 || rotationDeg === 270;
-    const displayWidth = swapped ? codedHeight : codedWidth;
-    const displayHeight = swapped ? codedWidth : codedHeight;
     const totalDurSec =
       mdhdDurationTicks > 0
         ? mdhdDurationTicks / timescale
@@ -523,14 +681,14 @@ function parsePrimaryVideoTrackFromMoovPayload(
 
     const candidate: DemuxedMp4VideoTrack = {
       codecFourcc: vidEntry.type,
-      webCodecsCodec: webCodecsCodec,
+      webCodecsCodec,
       codedWidth,
       codedHeight,
       displayWidth,
       displayHeight,
       rotationDeg,
       bitDepthLuma,
-      isHdrOrDolbyVision: hasDolbyVisionBox || hasHdrTransfer || bitDepthLuma > 8,
+      isHdrOrDolbyVision,
       description,
       timescale,
       durationSec: Math.max(0.1, totalDurSec),
@@ -551,7 +709,229 @@ function parsePrimaryVideoTrackFromMoovPayload(
     }
   }
 
-  return bestTrack;
+  return { track: bestTrack, fragmentedCandidate: bestFragmented };
+}
+
+/**
+ * Assembles a `DemuxedMp4VideoTrack` from fragmented MP4 (`moof/traf/trun`) boxes when `moov/stsz` has 0 samples.
+ */
+function buildFragmentedVideoTrackFromMoofs(
+  header: FragmentedTrackHeaderInfo,
+  moofs: Array<{ moofStart: number; moofHeaderSize: number; payload: Uint8Array }>,
+  totalFileByteLength: number,
+): DemuxedMp4VideoTrack | null {
+  const rawSamples: Array<{
+    offset: number;
+    size: number;
+    dtsTicks: number;
+    ctsTicks: number;
+    durTicks: number;
+    isKeyframe: boolean;
+  }> = [];
+
+  let runningDtsTicks = 0;
+
+  for (const moof of moofs) {
+    const u8 = moof.payload;
+    const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    const trafs = listBoxes(u8, dv, 0, u8.byteLength).filter((b) => b.type === "traf");
+
+    for (const traf of trafs) {
+      const trafBoxes = listBoxes(u8, dv, traf.dataStart, traf.end);
+      const tfhd = trafBoxes.find((b) => b.type === "tfhd");
+      if (!tfhd || tfhd.dataStart + 8 > tfhd.end) continue;
+
+      const tfhdFlags = readU32(dv, tfhd.dataStart) & 0xffffff;
+      const trackId = readU32(dv, tfhd.dataStart + 4);
+      if (header.trackId > 0 && trackId !== header.trackId) continue;
+
+      let p = tfhd.dataStart + 8;
+      let baseDataOffset = moof.moofStart;
+      if (tfhdFlags & 0x000001) {
+        if (p + 8 > tfhd.end) continue;
+        baseDataOffset = readU64AsNumber(dv, p);
+        p += 8;
+      }
+      if (tfhdFlags & 0x000002) p += 4;
+      let defaultDur = header.trexDefaultDuration;
+      if ((tfhdFlags & 0x000008) && p + 4 <= tfhd.end) {
+        defaultDur = readU32(dv, p);
+        p += 4;
+      }
+      let defaultSize = header.trexDefaultSize;
+      if ((tfhdFlags & 0x000010) && p + 4 <= tfhd.end) {
+        defaultSize = readU32(dv, p);
+        p += 4;
+      }
+      let defaultFlags = header.trexDefaultFlags;
+      if ((tfhdFlags & 0x000020) && p + 4 <= tfhd.end) {
+        defaultFlags = readU32(dv, p);
+        p += 4;
+      }
+
+      const tfdt = trafBoxes.find((b) => b.type === "tfdt");
+      let curDts = runningDtsTicks;
+      if (tfdt && tfdt.dataStart + 8 <= tfdt.end) {
+        const tfdtVer = u8[tfdt.dataStart];
+        if (tfdtVer === 1 && tfdt.dataStart + 12 <= tfdt.end) {
+          curDts = readU64AsNumber(dv, tfdt.dataStart + 4);
+        } else {
+          curDts = readU32(dv, tfdt.dataStart + 4);
+        }
+      }
+
+      let implicitDataCursor = baseDataOffset;
+      for (const trun of trafBoxes.filter((b) => b.type === "trun")) {
+        if (trun.dataStart + 8 > trun.end) continue;
+        const trunVer = u8[trun.dataStart];
+        const trunFlags = readU32(dv, trun.dataStart) & 0xffffff;
+        const count = readU32(dv, trun.dataStart + 4);
+        if (count <= 0 || rawSamples.length + count > 240_000) continue;
+
+        let tp = trun.dataStart + 8;
+        let dataOff = implicitDataCursor;
+        if (trunFlags & 0x000001) {
+          if (tp + 4 > trun.end) continue;
+          dataOff = baseDataOffset + readI32(dv, tp);
+          tp += 4;
+        }
+        let firstSampleFlags = -1;
+        if (trunFlags & 0x000004) {
+          if (tp + 4 > trun.end) continue;
+          firstSampleFlags = readU32(dv, tp);
+          tp += 4;
+        }
+
+        for (let i = 0; i < count; i++) {
+          let dur = defaultDur;
+          if (trunFlags & 0x000100) {
+            if (tp + 4 > trun.end) break;
+            dur = readU32(dv, tp);
+            tp += 4;
+          }
+          let sz = defaultSize;
+          if (trunFlags & 0x000200) {
+            if (tp + 4 > trun.end) break;
+            sz = readU32(dv, tp);
+            tp += 4;
+          }
+          let sFlags = i === 0 && firstSampleFlags >= 0 ? firstSampleFlags : defaultFlags;
+          if (trunFlags & 0x000400) {
+            if (tp + 4 > trun.end) break;
+            sFlags = readU32(dv, tp);
+            tp += 4;
+          }
+          let cts = 0;
+          if (trunFlags & 0x000800) {
+            if (tp + 4 > trun.end) break;
+            cts = trunVer === 0 ? readU32(dv, tp) : readI32(dv, tp);
+            tp += 4;
+          }
+
+          const isNonSync = (sFlags & 0x00010000) !== 0;
+          const dependsOn = (sFlags >>> 24) & 0x03;
+          const isKey =
+            (rawSamples.length === 0 && i === 0) ||
+            (!isNonSync && (dependsOn === 2 || sFlags === 0));
+
+          const safeDur = dur > 0 ? dur : Math.max(1, Math.round(header.timescale / 30));
+          rawSamples.push({
+            offset: dataOff,
+            size: sz,
+            dtsTicks: curDts,
+            ctsTicks: cts,
+            durTicks: safeDur,
+            isKeyframe: isKey,
+          });
+          dataOff += sz;
+          curDts += safeDur;
+        }
+        implicitDataCursor = dataOff;
+      }
+      runningDtsTicks = curDts;
+    }
+  }
+
+  if (rawSamples.length === 0) return null;
+
+  let rawMinPtsTick = Number.POSITIVE_INFINITY;
+  for (const rs of rawSamples) {
+    const pt = rs.dtsTicks + rs.ctsTicks;
+    if (pt < rawMinPtsTick) rawMinPtsTick = pt;
+  }
+  if (!Number.isFinite(rawMinPtsTick)) rawMinPtsTick = 0;
+
+  let ptsShiftTicks = 0;
+  if (rawMinPtsTick < 0) {
+    ptsShiftTicks = -rawMinPtsTick + header.elstEmptyDelayTicks;
+  } else if (
+    header.elstMediaTimeTicks > 0 &&
+    header.elstMediaTimeTicks <= rawMinPtsTick + header.timescale * 2
+  ) {
+    ptsShiftTicks = -header.elstMediaTimeTicks + header.elstEmptyDelayTicks;
+  }
+
+  const samples: DemuxedVideoSample[] = [];
+  const keyframeDecodeIndices: number[] = [];
+  let minPtsUs = Number.POSITIVE_INFINITY;
+  let maxPtsUs = 0;
+  let sumDurationUs = 0;
+
+  for (const rs of rawSamples) {
+    if (rs.size <= 0 || rs.offset < 0 || rs.offset + rs.size > totalFileByteLength) continue;
+    const decodeIndex = samples.length;
+    const isKey = rs.isKeyframe || decodeIndex === 0;
+    const dtsUs = Math.round((rs.dtsTicks / header.timescale) * 1_000_000);
+    const ptsUs = Math.max(
+      0,
+      Math.round(((rs.dtsTicks + rs.ctsTicks + ptsShiftTicks) / header.timescale) * 1_000_000),
+    );
+    const durationUs = Math.max(1, Math.round((rs.durTicks / header.timescale) * 1_000_000));
+    if (isKey) keyframeDecodeIndices.push(decodeIndex);
+    if (ptsUs < minPtsUs) minPtsUs = ptsUs;
+    if (ptsUs > maxPtsUs) maxPtsUs = ptsUs;
+    sumDurationUs += durationUs;
+    samples.push({
+      decodeIndex,
+      offset: rs.offset,
+      size: rs.size,
+      dtsUs,
+      ptsUs,
+      durationUs,
+      isKeyframe: isKey,
+    });
+  }
+
+  if (samples.length === 0) return null;
+
+  const meanSampleDurationUs = Math.max(
+    4000,
+    Math.round(sumDurationUs / Math.max(1, samples.length)),
+  );
+  const totalDurSec =
+    header.mdhdDurationTicks > 0
+      ? header.mdhdDurationTicks / header.timescale
+      : Math.max((maxPtsUs - (Number.isFinite(minPtsUs) ? minPtsUs : 0) + meanSampleDurationUs) / 1_000_000, runningDtsTicks / header.timescale);
+
+  return {
+    codecFourcc: header.codecFourcc,
+    webCodecsCodec: header.webCodecsCodec,
+    codedWidth: header.codedWidth,
+    codedHeight: header.codedHeight,
+    displayWidth: header.displayWidth,
+    displayHeight: header.displayHeight,
+    rotationDeg: header.rotationDeg,
+    bitDepthLuma: header.bitDepthLuma,
+    isHdrOrDolbyVision: header.isHdrOrDolbyVision,
+    description: header.description,
+    timescale: header.timescale,
+    durationSec: Math.max(0.1, totalDurSec),
+    minPtsUs: Number.isFinite(minPtsUs) ? minPtsUs : 0,
+    maxPtsUs,
+    meanSampleDurationUs,
+    samples,
+    keyframeDecodeIndices: keyframeDecodeIndices.length > 0 ? keyframeDecodeIndices : [0],
+  };
 }
 
 /**
@@ -568,15 +948,34 @@ export function demuxMp4VideoTrack(
   const moov = topBoxes.find((b) => b.type === "moov");
   if (!moov) return null;
 
-  return parsePrimaryVideoTrackFromMoovPayload(
+  const parsed = parsePrimaryVideoTrackFromMoovPayload(
     u8.subarray(moov.dataStart, moov.end),
     u8.byteLength,
   );
+  if (parsed.track) return parsed.track;
+
+  if (parsed.fragmentedCandidate) {
+    const moofs = topBoxes
+      .filter((b) => b.type === "moof")
+      .map((b) => ({
+        moofStart: b.start,
+        moofHeaderSize: b.headerSize,
+        payload: u8.subarray(b.dataStart, b.end),
+      }));
+    if (moofs.length > 0) {
+      return buildFragmentedVideoTrackFromMoofs(
+        parsed.fragmentedCandidate,
+        moofs,
+        u8.byteLength,
+      );
+    }
+  }
+  return null;
 }
 
 /**
- * Disk-sliced ISO-BMFF `moov` demuxer: walks top-level 16-byte box headers via `Blob.slice()`
- * and loads ONLY the `moov` box into RAM (< 500 KB even on 500 MB 4K60 iPhone `.MOV` files!).
+ * Disk-sliced ISO-BMFF `moov` (+ optional `moof`) demuxer: walks top-level 16-byte box headers via `Blob.slice()`
+ * and loads ONLY compact `moov`/`moof` metadata boxes into RAM (< 500 KB even on 500 MB 4K60 iPhone `.MOV` files!).
  */
 export async function demuxMp4VideoTrackFromBlob(
   blob: Blob,
@@ -594,8 +993,14 @@ export async function demuxMp4VideoTrackFromBlob(
   const totalSize = blob.size;
   let pos = 0;
   let guardBoxes = 0;
+  let fragmentedCandidate: FragmentedTrackHeaderInfo | null = null;
+  const collectedMoofs: Array<{
+    moofStart: number;
+    moofHeaderSize: number;
+    payload: Uint8Array;
+  }> = [];
 
-  while (pos + 8 <= totalSize && guardBoxes++ < 128) {
+  while (pos + 8 <= totalSize && guardBoxes++ < 4096) {
     let hdrAb: ArrayBuffer;
     try {
       hdrAb = await blob.slice(pos, Math.min(totalSize, pos + 16)).arrayBuffer();
@@ -635,10 +1040,40 @@ export async function demuxMp4VideoTrackFromBlob(
       } catch {
         return null;
       }
-      return parsePrimaryVideoTrackFromMoovPayload(new Uint8Array(moovAb), totalSize);
+      const parsed = parsePrimaryVideoTrackFromMoovPayload(new Uint8Array(moovAb), totalSize);
+      if (parsed.track) {
+        return parsed.track;
+      }
+      fragmentedCandidate = parsed.fragmentedCandidate;
+      if (!fragmentedCandidate) {
+        return null;
+      }
+    } else if (type === "moof") {
+      const payloadStart = pos + headerSize;
+      const payloadSize = boxEnd - payloadStart;
+      if (payloadSize > 0 && payloadSize <= 4 * 1024 * 1024) {
+        try {
+          const moofAb = await blob.slice(payloadStart, boxEnd).arrayBuffer();
+          collectedMoofs.push({
+            moofStart: pos,
+            moofHeaderSize: headerSize,
+            payload: new Uint8Array(moofAb),
+          });
+        } catch {
+          return null;
+        }
+      }
     }
 
     pos = boxEnd;
+  }
+
+  if (fragmentedCandidate && collectedMoofs.length > 0) {
+    return buildFragmentedVideoTrackFromMoofs(
+      fragmentedCandidate,
+      collectedMoofs,
+      totalSize,
+    );
   }
 
   return null;
@@ -648,7 +1083,14 @@ function yieldMacrotask(): Promise<void> {
   return new Promise((resolve) => {
     if (typeof MessageChannel !== "undefined") {
       const ch = new MessageChannel();
-      ch.port1.onmessage = () => resolve();
+      ch.port1.onmessage = () => {
+        try {
+          ch.port1.close();
+        } catch {}
+        resolve();
+      };
+      (ch.port1 as unknown as { unref?: () => void }).unref?.();
+      (ch.port2 as unknown as { unref?: () => void }).unref?.();
       ch.port2.postMessage(0);
     } else {
       globalThis.setTimeout(resolve, 0);
@@ -761,6 +1203,125 @@ export function stripDolbyVisionRpuNalusFromHevcSample(
   return out;
 }
 
+/**
+ * Checks whether a length-prefixed HEVC sample is an Open-GOP Random Access Skipped Leading (RASL)
+ * slice (`nal_unit_type` = `RASL_N (8)` or `RASL_R (9)`).
+ * Unlike RASL pictures, Random Access Decodable Leading (`RADL_N = 6`, `RADL_R = 7`) pictures do NOT
+ * reference the preceding GOP and MUST be preserved for reference integrity and smooth motion.
+ */
+export function isHevcRaslSample(
+  payload: Uint8Array,
+  naluLengthSize = 4,
+): boolean {
+  const lenSize =
+    naluLengthSize === 1 || naluLengthSize === 2 || naluLengthSize === 4
+      ? naluLengthSize
+      : 4;
+  if (payload.byteLength <= lenSize + 1) return false;
+
+  let pos = 0;
+  while (pos + lenSize < payload.byteLength) {
+    const naluLen =
+      lenSize === 4
+        ? (((payload[pos] << 24) |
+            (payload[pos + 1] << 16) |
+            (payload[pos + 2] << 8) |
+            payload[pos + 3]) >>>
+          0)
+        : lenSize === 2
+          ? (payload[pos] << 8) | payload[pos + 1]
+          : payload[pos];
+    if (naluLen <= 0 || pos + lenSize + naluLen > payload.byteLength) {
+      return false;
+    }
+    const nalType = (payload[pos + lenSize] >> 1) & 0x3f;
+    if (nalType === 8 || nalType === 9) {
+      return true;
+    }
+    pos += lenSize + naluLen;
+  }
+  return false;
+}
+
+/**
+ * Builds an ordered, deduplicated list of `VideoDecoderConfig` candidates for `VideoDecoder.isConfigSupported`,
+ * including `hvc1`/`hev1` aliases, canonical Main 10 fallbacks for iPhone Dolby Vision (`dvh1`/`dvhe`),
+ * and hardware + software acceleration tiers.
+ */
+export function buildWebCodecsDecoderCandidateConfigs(
+  track: DemuxedMp4VideoTrack,
+): VideoDecoderConfig[] {
+  const isHevc = ["hvc1", "hev1", "dvh1", "dvhe"].includes(track.codecFourcc);
+  const codecStrings: string[] = [];
+  const pushCodec = (c: string) => {
+    if (c && !codecStrings.includes(c)) codecStrings.push(c);
+  };
+
+  pushCodec(track.webCodecsCodec);
+  if (isHevc) {
+    if (track.webCodecsCodec.startsWith("hev1.")) {
+      pushCodec(`hvc1.${track.webCodecsCodec.slice(5)}`);
+    } else if (track.webCodecsCodec.startsWith("hvc1.")) {
+      pushCodec(`hev1.${track.webCodecsCodec.slice(5)}`);
+    }
+    if (track.bitDepthLuma >= 10) {
+      pushCodec("hvc1.2.4.L153.B0");
+      pushCodec("hvc1.2.4.L150.90");
+    } else {
+      pushCodec("hvc1.1.6.L150.90");
+    }
+  }
+
+  const configs: VideoDecoderConfig[] = [];
+  const seenKeys = new Set<string>();
+  const addCfg = (cfg: VideoDecoderConfig) => {
+    const key = `${cfg.codec}|${cfg.description ? "desc" : "nodesc"}|${cfg.hardwareAcceleration ?? "default"}`;
+    if (seenKeys.has(key)) return;
+    seenKeys.add(key);
+    configs.push(cfg);
+  };
+
+  for (const codec of codecStrings) {
+    addCfg({
+      codec,
+      codedWidth: track.codedWidth,
+      codedHeight: track.codedHeight,
+      description: track.description,
+      hardwareAcceleration: "prefer-hardware",
+    });
+    addCfg({
+      codec,
+      codedWidth: track.codedWidth,
+      codedHeight: track.codedHeight,
+      description: track.description,
+    });
+    addCfg({
+      codec,
+      codedWidth: track.codedWidth,
+      codedHeight: track.codedHeight,
+      description: track.description,
+      hardwareAcceleration: "prefer-software",
+    });
+  }
+
+  // Fallback without out-of-band description for Annex-B / in-band SPS-PPS streams (`avc3` / `hev1`)
+  for (const codec of codecStrings.slice(0, 2)) {
+    addCfg({
+      codec,
+      codedWidth: track.codedWidth,
+      codedHeight: track.codedHeight,
+    });
+    addCfg({
+      codec,
+      codedWidth: track.codedWidth,
+      codedHeight: track.codedHeight,
+      hardwareAcceleration: "prefer-software",
+    });
+  }
+
+  return configs;
+}
+
 export class WebCodecsSegmentVideoReader {
   readonly canvas: HTMLCanvasElement;
   readonly width: number;
@@ -770,6 +1331,7 @@ export class WebCodecsSegmentVideoReader {
   private readonly track: DemuxedMp4VideoTrack;
   private readonly decoderConfig: VideoDecoderConfig;
   private readonly frameToleranceUs: number;
+  private readonly isHevcTrack: boolean;
   private readonly stripDolbyVisionRpu: boolean;
   private readonly hevcNaluLengthSize: number;
 
@@ -779,8 +1341,13 @@ export class WebCodecsSegmentVideoReader {
   private decoder: VideoDecoder | null = null;
   private decoderError: Error | null = null;
   private nextDecodeIdx = 0;
-  private activeGopKeyframeIdx = 0;
-  private activeGopKeyframePtsUs = 0;
+  /**
+   * Non-zero ONLY immediately after a cold mid-stream keyframe seek (`kIdx > 0`) while leading Open-GOP
+   * HEVC RASL pictures (`ptsUs < coldSeekKeyframePtsUs`) may lack previous-GOP references.
+   * Cleared to `0` as soon as the DPB warms across the next GOP so continuous decoding NEVER drops leading B-frames!
+   */
+  private coldSeekKeyframeIdx = 0;
+  private coldSeekKeyframePtsUs = 0;
   private decoderFlushedAtEos = false;
   private inFlightDecodes = 0;
   private lastOutputAt = 0;
@@ -811,6 +1378,7 @@ export class WebCodecsSegmentVideoReader {
       3_500,
       Math.min(9_500, Math.round(track.meanSampleDurationUs * 0.36)),
     );
+    this.isHevcTrack = ["hvc1", "hev1", "dvh1", "dvhe"].includes(track.codecFourcc);
     const isDvBox = track.codecFourcc === "dvh1" || track.codecFourcc === "dvhe";
     this.stripDolbyVisionRpu =
       isDvBox && (decoderConfig.codec.startsWith("hvc1") || decoderConfig.codec.startsWith("hev1"));
@@ -847,26 +1415,7 @@ export class WebCodecsSegmentVideoReader {
       return null;
     }
 
-    const candidateConfigs: VideoDecoderConfig[] = [
-      {
-        codec: track.webCodecsCodec,
-        codedWidth: track.codedWidth,
-        codedHeight: track.codedHeight,
-        description: track.description,
-        hardwareAcceleration: "prefer-hardware",
-      },
-      {
-        codec: track.webCodecsCodec,
-        codedWidth: track.codedWidth,
-        codedHeight: track.codedHeight,
-        description: track.description,
-      },
-      {
-        codec: track.webCodecsCodec,
-        codedWidth: track.codedWidth,
-        codedHeight: track.codedHeight,
-      },
-    ];
+    const candidateConfigs = buildWebCodecsDecoderCandidateConfigs(track);
 
     let chosenConfig: VideoDecoderConfig | null = null;
     for (const cfg of candidateConfigs) {
@@ -946,6 +1495,15 @@ export class WebCodecsSegmentVideoReader {
     }
   }
 
+  private resetDecoderAtKeyframe(keyIdx: number): boolean {
+    this.clearAllBufferedFrames();
+    if (!this.createAndConfigureDecoder()) return false;
+    this.nextDecodeIdx = keyIdx;
+    this.coldSeekKeyframeIdx = keyIdx;
+    this.coldSeekKeyframePtsUs = this.track.samples[keyIdx]?.ptsUs ?? 0;
+    return true;
+  }
+
   private createAndConfigureDecoder(): boolean {
     this.closeDecoderOnly();
     this.decoderError = null;
@@ -976,9 +1534,10 @@ export class WebCodecsSegmentVideoReader {
           } else {
             this.futureFrames.push({ ptsUs, frame: vf });
             this.futureFrames.sort((a, b) => a.ptsUs - b.ptsUs);
-            // Keep hardware VideoFrame pool strictly below the 16-frame browser ceiling!
-            const maxFuture = 12;
-            while (this.futureFrames.length > maxFuture) {
+            // Input backpressure keeps `futureFrames` <= 14 (below the 16-frame hardware pool ceiling) without
+            // dropping already-decoded B-pyramid frames; keep only a 28-frame emergency leak guard (> max ITU DPB 16).
+            const emergencyMaxFuture = 28;
+            while (this.futureFrames.length > emergencyMaxFuture) {
               const dropped = this.futureFrames.pop()!;
               try {
                 dropped.frame.close();
@@ -1061,10 +1620,13 @@ export class WebCodecsSegmentVideoReader {
     };
   }
 
+  private readonly failedKeyframeIndices = new Set<number>();
+
   private findKeyframeBeforeDecodeIdx(requiredDecodeIdx: number, targetUs: number): number {
     const { samples, keyframeDecodeIndices } = this.track;
     let chosenKeyIdx = keyframeDecodeIndices[0] ?? 0;
     for (const kIdx of keyframeDecodeIndices) {
+      if (this.failedKeyframeIndices.has(kIdx)) continue;
       if (kIdx <= requiredDecodeIdx && samples[kIdx].ptsUs <= targetUs + this.frameToleranceUs) {
         chosenKeyIdx = kIdx;
       } else if (kIdx > requiredDecodeIdx) {
@@ -1072,6 +1634,23 @@ export class WebCodecsSegmentVideoReader {
       }
     }
     return chosenKeyIdx;
+  }
+
+  private buildKeyframeFallbackCascade(primaryKeyIdx: number): number[] {
+    const cascade: number[] = [primaryKeyIdx];
+    if (primaryKeyIdx <= 0) return cascade;
+    const keys = this.track.keyframeDecodeIndices;
+    const pos = keys.indexOf(primaryKeyIdx);
+    if (pos > 0) {
+      for (let step = 1; step <= 2 && pos - step >= 0; step++) {
+        const k = keys[pos - step];
+        if (!cascade.includes(k)) cascade.push(k);
+      }
+    }
+    if (!cascade.includes(0)) {
+      cascade.push(0);
+    }
+    return cascade;
   }
 
   private paintVideoFrameUpright(vf: VideoFrame, ptsUs: number): void {
@@ -1157,38 +1736,32 @@ export class WebCodecsSegmentVideoReader {
   }
 
   private async initAndSeekTo(startSec: number): Promise<boolean> {
-    if (!this.createAndConfigureDecoder()) return false;
     const clampedUs = Math.max(
       this.track.minPtsUs,
       Math.min(this.track.maxPtsUs, Math.round(startSec * 1_000_000)),
     );
     const { requiredDecodeIdx } = this.findTargetSampleInfo(clampedUs);
     const chosenKeyIdx = this.findKeyframeBeforeDecodeIdx(requiredDecodeIdx, clampedUs);
-    this.nextDecodeIdx = chosenKeyIdx;
-    this.activeGopKeyframeIdx = chosenKeyIdx;
-    this.activeGopKeyframePtsUs = this.track.samples[chosenKeyIdx]?.ptsUs ?? 0;
+    const cascadeKeyIndices = this.buildKeyframeFallbackCascade(chosenKeyIdx);
 
-    let ok = await this.decodeForwardTo(startSec);
-
-    // Open-GOP CRA HEVC fallback: if an iPhone `.MOV` CRA sync sample (> 0) had inter-GOP references,
-    // step back one keyframe (or to IDR 0) and retry cleanly!
-    if (!ok && chosenKeyIdx > 0) {
-      const keys = this.track.keyframeDecodeIndices;
-      const pos = keys.indexOf(chosenKeyIdx);
-      const fallbackKeyIdx = pos > 0 ? keys[pos - 1] : 0;
-      this.clearAllBufferedFrames();
+    // Open-GOP CRA HEVC cascade: try `chosenKeyIdx` first; if an Open-GOP sync sample (> 0) fails,
+    // blacklist that broken sync sample, step back through earlier keyframes, and always include guaranteed IDR 0 (`0`)!
+    for (const keyIdx of cascadeKeyIndices) {
       this.lastPaintedPtsUs = -1;
       this.hasPaintedAnyFrame = false;
-      if (this.createAndConfigureDecoder()) {
-        this.nextDecodeIdx = fallbackKeyIdx;
-        this.activeGopKeyframeIdx = fallbackKeyIdx;
-        this.activeGopKeyframePtsUs = this.track.samples[fallbackKeyIdx]?.ptsUs ?? 0;
-        ok = await this.decodeForwardTo(startSec);
+      if (!this.resetDecoderAtKeyframe(keyIdx)) {
+        return false;
+      }
+      const ok = await this.decodeForwardTo(startSec);
+      if (ok && this.verifyCanvasHasPaintedOpaquePixels()) {
+        return true;
+      }
+      if (keyIdx > 0) {
+        this.failedKeyframeIndices.add(keyIdx);
       }
     }
 
-    if (!ok) return false;
-    return this.verifyCanvasHasPaintedOpaquePixels();
+    return false;
   }
 
   private async waitForDecodeQueueBelow(targetQueue: number, timeoutMs: number): Promise<void> {
@@ -1218,17 +1791,13 @@ export class WebCodecsSegmentVideoReader {
     const targetUs = Math.max(minPtsUs, Math.min(maxPtsUs, Math.round(targetSec * 1_000_000)));
     const tolUs = this.frameToleranceUs;
 
-    // Reset to preceding IDR keyframe if a continuation cut jumped backward
+    // Reset to preceding IDR/CRA keyframe if a continuation cut jumped backward
     if (this.lastPaintedPtsUs >= 0 && targetUs + tolUs < this.lastPaintedPtsUs) {
-      this.clearAllBufferedFrames();
       this.lastPaintedPtsUs = -1;
       this.hasPaintedAnyFrame = false;
-      if (!this.createAndConfigureDecoder()) return false;
       const { requiredDecodeIdx: backReqIdx } = this.findTargetSampleInfo(targetUs);
       const backKeyIdx = this.findKeyframeBeforeDecodeIdx(backReqIdx, targetUs);
-      this.nextDecodeIdx = backKeyIdx;
-      this.activeGopKeyframeIdx = backKeyIdx;
-      this.activeGopKeyframePtsUs = samples[backKeyIdx]?.ptsUs ?? 0;
+      if (!this.resetDecoderAtKeyframe(backKeyIdx)) return false;
     }
 
     this.currentTargetUs = targetUs;
@@ -1252,16 +1821,12 @@ export class WebCodecsSegmentVideoReader {
       return true;
     }
 
-    // Forward multi-GOP jump optimization: if two segments from the same clip jump forward across a keyframe,
-    // seek directly to the intermediate keyframe instead of decoding 100+ unused intermediate 4K frames!
-    if (requiredDecodeIdx - this.nextDecodeIdx > 18) {
+    // Forward multi-GOP jump optimization: ONLY when advancing between two segments (`this.hasPaintedAnyFrame === true`),
+    // never overriding `initAndSeekTo`'s explicit fallback cascade keyframe selection!
+    if (this.hasPaintedAnyFrame && requiredDecodeIdx - this.nextDecodeIdx > 24) {
       const jumpKeyIdx = this.findKeyframeBeforeDecodeIdx(requiredDecodeIdx, targetUs);
-      if (jumpKeyIdx > this.nextDecodeIdx + 12) {
-        this.clearAllBufferedFrames();
-        if (!this.createAndConfigureDecoder()) return false;
-        this.nextDecodeIdx = jumpKeyIdx;
-        this.activeGopKeyframeIdx = jumpKeyIdx;
-        this.activeGopKeyframePtsUs = samples[jumpKeyIdx]?.ptsUs ?? 0;
+      if (jumpKeyIdx > this.nextDecodeIdx + 16) {
+        if (!this.resetDecoderAtKeyframe(jumpKeyIdx)) return false;
       }
     }
 
@@ -1270,55 +1835,64 @@ export class WebCodecsSegmentVideoReader {
     let fedCountThisCall = 0;
 
     const feedOneSample = async (): Promise<boolean> => {
-      // Skip Open-GOP leading RASL B-frames (`ptsUs < activeGopKeyframePtsUs`) after a mid-stream CRA seek
-      // so Apple VTDecompressionSession never aborts on missing previous-GOP references!
-      if (this.activeGopKeyframeIdx > 0) {
-        while (
-          this.nextDecodeIdx < samples.length &&
-          this.nextDecodeIdx > this.activeGopKeyframeIdx &&
-          !samples[this.nextDecodeIdx].isKeyframe &&
-          samples[this.nextDecodeIdx].ptsUs < this.activeGopKeyframePtsUs
+      while (this.nextDecodeIdx < samples.length) {
+        if (
+          this.decoderError ||
+          !this.decoder ||
+          this.decoder.state !== "configured"
+        ) {
+          return false;
+        }
+        const s = samples[this.nextDecodeIdx];
+
+        // Once continuous sequential decoding crosses a subsequent keyframe after the initial cold-seek GOP,
+        // the decoder's DPB has full previous-GOP references — clear `coldSeekKeyframeIdx` so NO leading B-frames
+        // are ever skipped at GOP boundaries!
+        if (s.isKeyframe && this.nextDecodeIdx > this.coldSeekKeyframeIdx) {
+          this.coldSeekKeyframeIdx = 0;
+          this.coldSeekKeyframePtsUs = 0;
+        }
+
+        const rawPayload = await this.readSamplePayload(s.offset, s.size);
+        if (!rawPayload || !this.decoder || this.decoder.state !== "configured" || this.decoderError) {
+          return false;
+        }
+
+        // Only right after a cold mid-stream HEVC CRA seek (`coldSeekKeyframeIdx > 0`), skip true RASL
+        // (`nal_unit_type = 8 | 9`) slices while preserving decodable RADL (`6 | 7`) reference frames!
+        if (
+          this.isHevcTrack &&
+          this.coldSeekKeyframeIdx > 0 &&
+          this.nextDecodeIdx > this.coldSeekKeyframeIdx &&
+          !s.isKeyframe &&
+          s.ptsUs < this.coldSeekKeyframePtsUs &&
+          isHevcRaslSample(rawPayload, this.hevcNaluLengthSize)
         ) {
           this.nextDecodeIdx++;
+          continue;
+        }
+
+        const payload = this.stripDolbyVisionRpu
+          ? stripDolbyVisionRpuNalusFromHevcSample(rawPayload, this.hevcNaluLengthSize)
+          : rawPayload;
+        try {
+          const chunk = new EncodedVideoChunk({
+            type: s.isKeyframe ? "key" : "delta",
+            timestamp: s.ptsUs,
+            duration: s.durationUs,
+            data: payload,
+          });
+          this.decoder.decode(chunk);
+          this.inFlightDecodes++;
+          this.nextDecodeIdx++;
+          fedCountThisCall++;
+          return true;
+        } catch {
+          this.decoderError = new Error("WEBCODECS_DECODE_CHUNK_FAILED");
+          return false;
         }
       }
-
-      if (
-        this.nextDecodeIdx >= samples.length ||
-        this.decoderError ||
-        !this.decoder ||
-        this.decoder.state !== "configured"
-      ) {
-        return false;
-      }
-      const s = samples[this.nextDecodeIdx];
-      if (s.isKeyframe) {
-        this.activeGopKeyframeIdx = this.nextDecodeIdx;
-        this.activeGopKeyframePtsUs = s.ptsUs;
-      }
-      const rawPayload = await this.readSamplePayload(s.offset, s.size);
-      if (!rawPayload || !this.decoder || this.decoder.state !== "configured" || this.decoderError) {
-        return false;
-      }
-      const payload = this.stripDolbyVisionRpu
-        ? stripDolbyVisionRpuNalusFromHevcSample(rawPayload, this.hevcNaluLengthSize)
-        : rawPayload;
-      try {
-        const chunk = new EncodedVideoChunk({
-          type: s.isKeyframe ? "key" : "delta",
-          timestamp: s.ptsUs,
-          duration: s.durationUs,
-          data: payload,
-        });
-        this.decoder.decode(chunk);
-        this.inFlightDecodes++;
-        this.nextDecodeIdx++;
-        fedCountThisCall++;
-        return true;
-      } catch {
-        this.decoderError = new Error("WEBCODECS_DECODE_CHUNK_FAILED");
-        return false;
-      }
+      return false;
     };
 
     const drainInFlightUntilTarget = async (
@@ -1345,26 +1919,43 @@ export class WebCodecsSegmentVideoReader {
       }
     };
 
-    const initialGoalIdx = Math.min(samples.length, requiredDecodeIdx + 9);
-    const maxLookaheadIdx = Math.min(samples.length, requiredDecodeIdx + 18);
+    const initialGoalIdx = Math.min(samples.length, requiredDecodeIdx + 3);
+    const maxLookaheadIdx = Math.min(samples.length, requiredDecodeIdx + 17);
 
-    // Phase 1: Decode forward from current cursor to `initialGoalIdx` in micro-batches of 4 samples.
-    // Backpressure strictly on `decodeQueueSize > 6` (not `inFlightDecodes`, which can drift on skipped SEI/RASL packets).
+    // Phase 1: Decode forward from current cursor to `requiredDecodeIdx + 3` in micro-batches of 4 samples.
+    // Stop feeding lookahead (`nextDecodeIdx > requiredDecodeIdx`) early if `futureFrames + decodeQueueSize >= 10`
+    // or as soon as `targetSamplePtsUs` materializes, keeping live hardware `VideoFrame`s well below 16 with ZERO drops!
     while (this.nextDecodeIdx < initialGoalIdx) {
       if (this.decoderError || !this.decoder || this.decoder.state !== "configured") break;
-      if (this.futureFrames.length >= 8 && this.nextDecodeIdx > requiredDecodeIdx) {
-        await drainInFlightUntilTarget(120, 65);
+      const liveLoad = this.futureFrames.length + this.decoder.decodeQueueSize;
+      if (liveLoad >= 10 && this.nextDecodeIdx > requiredDecodeIdx) {
+        await drainInFlightUntilTarget(110, 55);
         break;
       }
       let batchCount = 0;
       while (
         this.nextDecodeIdx < initialGoalIdx &&
         batchCount < 4 &&
-        (this.futureFrames.length < 8 || this.nextDecodeIdx <= requiredDecodeIdx)
+        (this.nextDecodeIdx <= requiredDecodeIdx ||
+          this.futureFrames.length + (this.decoder?.decodeQueueSize ?? 0) < 10)
       ) {
+        if (
+          this.decoder &&
+          this.futureFrames.length + this.decoder.decodeQueueSize >= 13
+        ) {
+          await this.waitForDecodeQueueBelow(2, 80);
+        }
         const fed = await feedOneSample();
         if (!fed) break;
         batchCount++;
+        this.promoteFutureFramesForTarget(targetUs);
+        if (
+          this.nextDecodeIdx > requiredDecodeIdx &&
+          this.bestReadyFrame &&
+          this.bestReadyFrame.ptsUs >= targetSamplePtsUs - 2_000
+        ) {
+          return this.commitReadyFrameIfPresent(false);
+        }
       }
       if (this.decoder && this.decoder.decodeQueueSize > 6) {
         await this.waitForDecodeQueueBelow(3, 95);
@@ -1379,28 +1970,41 @@ export class WebCodecsSegmentVideoReader {
 
     // Drain in-flight hardware GPU/VideoToolbox frames from Phase 1:
     // Scale budget dynamically with `framesToPreRoll` so 60-120 frame 4K60 iPhone GOP pre-rolls NEVER time out early!
-    const phase1TotalMs = Math.min(2800, Math.max(420, 260 + framesToPreRoll * 22));
-    const phase1IdleMs = framesToPreRoll > 6 ? 280 : 110;
+    const phase1TotalMs = Math.min(2800, Math.max(360, 220 + framesToPreRoll * 22));
+    const phase1IdleMs = framesToPreRoll > 6 ? 260 : 95;
     await drainInFlightUntilTarget(phase1TotalMs, phase1IdleMs);
     if (this.bestReadyFrame && this.bestReadyFrame.ptsUs >= targetSamplePtsUs - 2_000) {
       return this.commitReadyFrameIfPresent(false);
     }
 
-    // Phase 2: Bounded B-frame DPB lookahead — feed 2 extra packets at a time (while futureFrames < 9)
-    // until `targetSamplePtsUs` exits the hardware reorder buffer
+    // Phase 2: Bounded B-frame DPB lookahead (supports up to 15-frame B-pyramid GOPs without dropping frames
+    // while keeping `futureFrames + decodeQueueSize < 16`!)
     while (
       (!this.bestReadyFrame || this.bestReadyFrame.ptsUs < targetSamplePtsUs - 2_000) &&
       this.nextDecodeIdx < maxLookaheadIdx &&
-      this.futureFrames.length < 9 &&
+      this.futureFrames.length < 15 &&
       !this.decoderError &&
       this.decoder &&
       this.decoder.state === "configured"
     ) {
-      for (let k = 0; k < 2 && this.nextDecodeIdx < maxLookaheadIdx && this.futureFrames.length < 9; k++) {
+      if (this.futureFrames.length + this.decoder.decodeQueueSize >= 13) {
+        await this.waitForDecodeQueueBelow(1, 80);
+      }
+      for (
+        let k = 0;
+        k < 2 &&
+        this.nextDecodeIdx < maxLookaheadIdx &&
+        this.futureFrames.length < 15 &&
+        this.futureFrames.length + (this.decoder?.decodeQueueSize ?? 0) < 15;
+        k++
+      ) {
         const fed = await feedOneSample();
         if (!fed) break;
       }
-      await drainInFlightUntilTarget(160, 95);
+      await drainInFlightUntilTarget(135, 75);
+      if (this.bestReadyFrame && this.bestReadyFrame.ptsUs >= targetSamplePtsUs - 2_000) {
+        return this.commitReadyFrameIfPresent(false);
+      }
     }
 
     // Phase 3: End-of-track DPB flush (runs at most ONCE when `nextDecodeIdx === samples.length` so tail frames emit)
@@ -1424,10 +2028,22 @@ export class WebCodecsSegmentVideoReader {
     }
 
     // Final IPC drain if decoded frames are still streaming back from the media thread
-    await drainInFlightUntilTarget(380, 140);
+    await drainInFlightUntilTarget(320, 120);
 
     if (this.commitReadyFrameIfPresent(!this.hasPaintedAnyFrame)) {
       return true;
+    }
+
+    // If `targetSamplePtsUs` belonged to a skipped cold-start RASL slice and the immediate next frame is ready
+    // in `futureFrames` within ~1.35 frame durations, promote it cleanly rather than stalling or failing!
+    if (
+      this.futureFrames.length > 0 &&
+      this.futureFrames[0].ptsUs <=
+        targetUs + Math.round(this.track.meanSampleDurationUs * 1.35)
+    ) {
+      if (this.commitReadyFrameIfPresent(true)) {
+        return true;
+      }
     }
 
     if (this.decoderError) {

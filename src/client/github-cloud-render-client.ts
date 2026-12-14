@@ -235,7 +235,7 @@ export async function verifyGitHubCloudRenderAccess(
   };
 }
 
-const MAX_ZERO_TOKEN_NTFY_MEDIA_BYTES = 26 * 1024 * 1024; // 26 MB ceiling for fast Zero-Token E2EE relay (< 6s upload; larger raw 4K batches use direct GitHub/Colab or instant 60 FPS WebCodecs)
+export const MAX_ZERO_TOKEN_NTFY_MEDIA_BYTES = 45 * 1024 * 1024; // 45 MB ceiling for Zero-Token E2EE 24/7 Cloud relay (larger raw 4K batches use direct GitHub/Colab or local 60 FPS WebCodecs)
 
 export async function readBlobSliceWithTimeout(
   blob: Blob,
