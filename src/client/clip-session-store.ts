@@ -20,15 +20,31 @@ import type {
   VoiceMixConfig,
 } from "../shared/clip-director-engine";
 import type { LoadedDirectorClip } from "./clip-analyzer";
+import { yieldUnthrottledRenderTick } from "./ios-background-keepalive";
 
 const DB_NAME = "isauto_clip_director_session_v1";
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const STORE_NAME = "studio_session";
 const BIN_STORE_NAME = "clip_media_binaries";
+const UPLOAD_QUEUE_STORE_NAME = "pending_clip_uploads";
 const ACTIVE_KEY = "active_workspace";
 const CAR_SOUND_BIN_PREFIX = "__car_sound__";
 const BINARY_CHUNK_BYTES = 8 * 1024 * 1024; // 8 MB per ArrayBuffer chunk
 const MAX_SESSION_AGE_MS = 24 * 60 * 60 * 1000; // 24 hours
+
+export type PendingClipUploadKind = "video_or_auto" | "car_sound";
+
+export interface PersistedPendingClipUpload {
+  queueId: string;
+  filename: string;
+  mimeType: string;
+  fileByteLength: number;
+  lastModified: number;
+  kind: PendingClipUploadKind;
+  enqueuedAt: number;
+  stagedAt: number;
+  order: number;
+}
 
 interface PersistedBinaryManifest {
   binaryId: string;
@@ -68,6 +84,9 @@ export interface PersistedClipStudioSession {
 // Tracks binary payloads already committed to `clip_media_binaries` in this browser tab (`binaryId -> byteLength`)
 // so 320ms metadata saves never re-copy video bytes!
 const committedBinarySizes = new Map<string, number>();
+// Tracks queueIds whose chunks are currently being streamed into `clip_media_binaries` so concurrent
+// `saveClipStudioSessionToIdb()` orphan pruning never deletes in-flight upload chunks.
+const inProgressStagingBinaryIds = new Set<string>();
 
 function inferCleanVideoOrAudioMime(rawType: string | undefined, filename: string): string {
   const clean = String(rawType || "").trim();
@@ -150,6 +169,9 @@ function openSessionDb(timeoutMs = 3500): Promise<IDBDatabase | null> {
         }
         if (!db.objectStoreNames.contains(BIN_STORE_NAME)) {
           db.createObjectStore(BIN_STORE_NAME);
+        }
+        if (!db.objectStoreNames.contains(UPLOAD_QUEUE_STORE_NAME)) {
+          db.createObjectStore(UPLOAD_QUEUE_STORE_NAME);
         }
       };
       req.onsuccess = () => {
@@ -296,11 +318,17 @@ async function persistFileAsBinaryChunks(
   db: IDBDatabase,
   binaryId: string,
   file: File,
+  opts?: {
+    abortSignal?: AbortSignal;
+    onProgress?: (bytesDone: number, totalBytes: number) => void;
+  },
 ): Promise<boolean> {
+  if (opts?.abortSignal?.aborted) return false;
   if (!db.objectStoreNames.contains(BIN_STORE_NAME) || !file || file.size < 16) {
     return false;
   }
   if (committedBinarySizes.get(binaryId) === file.size) {
+    opts?.onProgress?.(file.size, file.size);
     return true;
   }
 
@@ -315,6 +343,7 @@ async function persistFileAsBinaryChunks(
     existingManifest.chunkCount > 0
   ) {
     committedBinarySizes.set(binaryId, file.size);
+    opts?.onProgress?.(file.size, file.size);
     return true;
   }
 
@@ -322,6 +351,7 @@ async function persistFileAsBinaryChunks(
   const chunkCount = Math.max(1, Math.ceil(totalBytes / BINARY_CHUNK_BYTES));
 
   for (let idx = 0; idx < chunkCount; idx++) {
+    if (opts?.abortSignal?.aborted) return false;
     const start = idx * BINARY_CHUNK_BYTES;
     const end = Math.min(totalBytes, start + BINARY_CHUNK_BYTES);
     let chunkAb: ArrayBuffer;
@@ -330,12 +360,19 @@ async function persistFileAsBinaryChunks(
     } catch {
       return false;
     }
+    if (opts?.abortSignal?.aborted) return false;
     if (chunkAb.byteLength !== end - start) {
       return false;
     }
     const ok = await idbPut(db, BIN_STORE_NAME, `${binaryId}::chunk_${idx}`, chunkAb);
     if (!ok) return false;
+    opts?.onProgress?.(end, totalBytes);
+    if (chunkCount > 1 && idx + 1 < chunkCount) {
+      await yieldUnthrottledRenderTick(opts?.abortSignal);
+    }
   }
+
+  if (opts?.abortSignal?.aborted) return false;
 
   const manifest: PersistedBinaryManifest = {
     binaryId,
@@ -349,6 +386,7 @@ async function persistFileAsBinaryChunks(
   const manifestOk = await idbPut(db, BIN_STORE_NAME, `${binaryId}::manifest`, manifest);
   if (manifestOk) {
     committedBinarySizes.set(binaryId, totalBytes);
+    opts?.onProgress?.(totalBytes, totalBytes);
   }
   return manifestOk;
 }
@@ -411,6 +449,16 @@ async function pruneOrphanBinaryChunks(
       committedBinarySizes.delete(prefix);
     }
   }
+  if (toDelete.length > 0) {
+    await idbDeleteKeys(db, BIN_STORE_NAME, toDelete);
+  }
+}
+
+async function deleteBinaryChunksForId(db: IDBDatabase, binaryId: string): Promise<void> {
+  committedBinarySizes.delete(binaryId);
+  const allKeys = await idbListKeys(db, BIN_STORE_NAME);
+  const prefix = `${binaryId}::`;
+  const toDelete = allKeys.filter((k) => k.startsWith(prefix));
   if (toDelete.length > 0) {
     await idbDeleteKeys(db, BIN_STORE_NAME, toDelete);
   }
@@ -500,10 +548,17 @@ export async function saveClipStudioSessionToIdb(params: {
   if (!db) return;
 
   try {
-    // If workspace is completely empty, clear stored session & binary chunks so old clips never resurrect unwanted
+    // Always preserve binary chunks belonging to clips currently waiting in `pending_clip_uploads`
+    // or actively streaming into IndexedDB right now!
+    const pendingUploadKeys = await idbListKeys(db, UPLOAD_QUEUE_STORE_NAME);
+
+    // If workspace is completely empty, clear stored session & orphan binary chunks so old clips never resurrect unwanted
     if (params.clips.length === 0 && !params.carSoundFile && !params.carSoundConfig.enabled) {
-      committedBinarySizes.clear();
-      await pruneOrphanBinaryChunks(db, new Set());
+      const keepPending = new Set<string>([...pendingUploadKeys, ...inProgressStagingBinaryIds]);
+      if (keepPending.size === 0) {
+        committedBinarySizes.clear();
+      }
+      await pruneOrphanBinaryChunks(db, keepPending);
       await new Promise<void>((res) => {
         let done = false;
         const finish = () => {
@@ -527,7 +582,7 @@ export async function saveClipStudioSessionToIdb(params: {
       return;
     }
 
-    const activeBinaryIds = new Set<string>();
+    const activeBinaryIds = new Set<string>([...pendingUploadKeys, ...inProgressStagingBinaryIds]);
     const serializedClips: PersistedClipItem[] = [];
 
     for (const c of params.clips) {
@@ -568,6 +623,11 @@ export async function saveClipStudioSessionToIdb(params: {
         params.carSoundFile,
       );
     }
+
+    // Re-read pending queue right before pruning in case new files were staged concurrently while saving!
+    const freshPendingKeys = await idbListKeys(db, UPLOAD_QUEUE_STORE_NAME);
+    for (const qk of freshPendingKeys) activeBinaryIds.add(qk);
+    for (const sid of inProgressStagingBinaryIds) activeBinaryIds.add(sid);
 
     await pruneOrphanBinaryChunks(db, activeBinaryIds);
 
@@ -739,9 +799,14 @@ export async function restoreClipStudioSessionFromIdb(): Promise<{
 
 export async function clearClipStudioSessionInIdb(): Promise<void> {
   committedBinarySizes.clear();
+  inProgressStagingBinaryIds.clear();
   const db = await openSessionDb();
   if (!db) return;
   try {
+    const pendingKeys = await idbListKeys(db, UPLOAD_QUEUE_STORE_NAME);
+    if (pendingKeys.length > 0) {
+      await idbDeleteKeys(db, UPLOAD_QUEUE_STORE_NAME, pendingKeys);
+    }
     await pruneOrphanBinaryChunks(db, new Set());
     await new Promise<void>((res) => {
       let done = false;
@@ -763,6 +828,188 @@ export async function clearClipStudioSessionInIdb(): Promise<void> {
         finish();
       }
     });
+  } catch {
+    // ignore
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Stage a freshly selected video/audio File directly into disk-backed IndexedDB (`clip_media_binaries`
+ * + `pending_clip_uploads`) BEFORE running slow 4K frame seeking & audio decoding.
+ *
+ * Because sequential 8 MB flash writes complete 10–20× faster than video/audio analysis, once this
+ * resolves the clip is permanently locked on disk and automatically resumes even if Safari is closed!
+ */
+export async function stageFileForBackgroundUploadInIdb(params: {
+  queueId: string;
+  file: File;
+  kind: PendingClipUploadKind;
+  order: number;
+  enqueuedAt?: number;
+  abortSignal?: AbortSignal;
+  onProgress?: (bytesDone: number, totalBytes: number) => void;
+}): Promise<PersistedPendingClipUpload | null> {
+  if (params.abortSignal?.aborted || !params.file || params.file.size < 16) {
+    return null;
+  }
+  const db = await openSessionDb();
+  if (!db) return null;
+
+  inProgressStagingBinaryIds.add(params.queueId);
+  try {
+    const ok = await persistFileAsBinaryChunks(db, params.queueId, params.file, {
+      abortSignal: params.abortSignal,
+      onProgress: params.onProgress,
+    });
+    if (!ok || params.abortSignal?.aborted) {
+      await deleteBinaryChunksForId(db, params.queueId).catch(() => {});
+      return null;
+    }
+
+    const entry: PersistedPendingClipUpload = {
+      queueId: params.queueId,
+      filename: params.file.name || `${params.queueId}.mp4`,
+      mimeType: inferCleanVideoOrAudioMime(params.file.type, params.file.name),
+      fileByteLength: params.file.size,
+      lastModified: params.file.lastModified || Date.now(),
+      kind: params.kind,
+      enqueuedAt: params.enqueuedAt || Date.now(),
+      stagedAt: Date.now(),
+      order: params.order,
+    };
+
+    const metaOk = await idbPut(db, UPLOAD_QUEUE_STORE_NAME, params.queueId, entry, 6000);
+    if (!metaOk) {
+      await deleteBinaryChunksForId(db, params.queueId).catch(() => {});
+      return null;
+    }
+    return entry;
+  } catch {
+    return null;
+  } finally {
+    inProgressStagingBinaryIds.delete(params.queueId);
+    db.close();
+  }
+}
+
+/**
+ * Re-hydrates a previously staged File from `clip_media_binaries` (used when Safari detaches
+ * the original `/tmp` File handle while backgrounded, or when resuming after reopening the site).
+ */
+export async function restoreStagedUploadFileFromIdb(
+  queueId: string,
+  fallbackFilename: string,
+): Promise<File | null> {
+  const db = await openSessionDb();
+  if (!db) return null;
+  try {
+    return await restoreFileFromBinaryChunks(db, queueId, fallbackFilename);
+  } catch {
+    return null;
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Loads all staged-but-not-yet-analyzed clips from `pending_clip_uploads` sorted by selection order.
+ * Automatically cleans up expired or incomplete entries left behind by an abrupt crash.
+ */
+export async function loadPendingClipUploadsFromIdb(): Promise<
+  Array<{ entry: PersistedPendingClipUpload; file: File }>
+> {
+  const db = await openSessionDb();
+  if (!db) return [];
+  try {
+    const keys = await idbListKeys(db, UPLOAD_QUEUE_STORE_NAME);
+    if (keys.length === 0) return [];
+
+    const now = Date.now();
+    const staleKeys: string[] = [];
+    const results: Array<{ entry: PersistedPendingClipUpload; file: File }> = [];
+
+    for (const key of keys) {
+      const entry = await idbGet<PersistedPendingClipUpload>(db, UPLOAD_QUEUE_STORE_NAME, key);
+      if (!entry || !entry.queueId || now - (entry.stagedAt || entry.enqueuedAt || 0) > MAX_SESSION_AGE_MS) {
+        staleKeys.push(key);
+        continue;
+      }
+      const hydrated = await restoreFileFromBinaryChunks(db, entry.queueId, entry.filename);
+      if (!hydrated) {
+        staleKeys.push(key);
+        continue;
+      }
+      results.push({ entry, file: hydrated });
+    }
+
+    if (staleKeys.length > 0) {
+      await idbDeleteKeys(db, UPLOAD_QUEUE_STORE_NAME, staleKeys);
+      for (const sk of staleKeys) {
+        await deleteBinaryChunksForId(db, sk).catch(() => {});
+      }
+    }
+
+    results.sort((a, b) => (a.entry.order - b.entry.order) || (a.entry.enqueuedAt - b.entry.enqueuedAt));
+    return results;
+  } catch {
+    return [];
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Marks a pending upload item as completed (removing it from `pending_clip_uploads`).
+ * Keeps its binary chunks in `clip_media_binaries` by default because the clip is now owned by
+ * `studio_session` under the same `clipId === queueId` (0ms duplicate disk copy!).
+ * Pass `{ deleteBinary: true }` when an item failed or was routed to car sound under a separate key.
+ */
+export async function markPendingClipUploadCompletedInIdb(
+  queueId: string,
+  opts?: { deleteBinary?: boolean },
+): Promise<void> {
+  const db = await openSessionDb();
+  if (!db) return;
+  try {
+    await idbDeleteKeys(db, UPLOAD_QUEUE_STORE_NAME, [queueId]);
+    if (opts?.deleteBinary) {
+      await deleteBinaryChunksForId(db, queueId);
+    }
+  } catch {
+    // ignore
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Clears all pending upload queue entries (e.g. when user clicks "Спри качването").
+ * When `deleteOrphanBinaries` is true, frees binary chunks of cancelled pending items while
+ * preserving binaries of already-completed clips in `studio_session`.
+ */
+export async function clearPendingClipUploadsInIdb(opts?: {
+  deleteOrphanBinaries?: boolean;
+}): Promise<void> {
+  const db = await openSessionDb();
+  if (!db) return;
+  try {
+    const pendingKeys = await idbListKeys(db, UPLOAD_QUEUE_STORE_NAME);
+    if (pendingKeys.length > 0) {
+      await idbDeleteKeys(db, UPLOAD_QUEUE_STORE_NAME, pendingKeys);
+    }
+    if (opts?.deleteOrphanBinaries) {
+      const session = await idbGet<PersistedClipStudioSession>(db, STORE_NAME, ACTIVE_KEY);
+      const keepIds = new Set<string>();
+      for (const c of session?.clips || []) {
+        if (c?.clipId) keepIds.add(c.clipId);
+      }
+      if (session?.carSoundSignature) {
+        keepIds.add(session.carSoundSignature);
+      }
+      await pruneOrphanBinaryChunks(db, keepIds);
+    }
   } catch {
     // ignore
   } finally {

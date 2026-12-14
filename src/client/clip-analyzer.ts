@@ -37,6 +37,7 @@ import {
 import type { PhotoShotTag, PhotoZone } from "../shared/types";
 import type { ClientCarListing } from "./api";
 import { decodeMediaAudioFromFile } from "./audio-fx-engine";
+import { yieldUnthrottledRenderTick } from "./ios-background-keepalive";
 
 export interface SampledKeyframeAsset {
   tSec: number;
@@ -725,12 +726,21 @@ export async function analyzeUploadedClip(
   file: File,
   clipIndex: number,
   onStatus?: (msg: string) => void,
+  opts?: { clipId?: string; abortSignal?: AbortSignal },
 ): Promise<LoadedDirectorClip> {
+  if (opts?.abortSignal?.aborted) {
+    throw new Error("UPLOAD_ABORTED");
+  }
   const isMobile = isMobileConstrainedBrowser();
   onStatus?.(`Анализирам най-добрите кадри и интериор/екстериор: Клип ${clipIndex + 1} (${file.name})...`);
 
   // Step 1: Decode video keyframes FIRST (sequentially, never in parallel with file.arrayBuffer()!)
   const { video, url } = await loadVideoElementFromFile(file);
+
+  if (opts?.abortSignal?.aborted) {
+    releaseVideoElementDecoder(video, url);
+    throw new Error("UPLOAD_ABORTED");
+  }
 
   if (!video.videoWidth || !video.videoHeight) {
     releaseVideoElementDecoder(video, url);
@@ -797,6 +807,9 @@ export async function analyzeUploadedClip(
   const keyframeAssets: SampledKeyframeAsset[] = [];
 
   let bestHeroScore = -1e9;
+  let maxFrameLuma = 0;
+  let maxFrameStd = 0;
+  let sampledWhileHidden = false;
   let prevGridLuma: Float32Array | null = null;
   let sheetTileIdx = 0;
   const sheetStride = Math.max(1, Math.floor(sampleCount / 6));
@@ -805,11 +818,22 @@ export async function analyzeUploadedClip(
 
   try {
     for (let i = 0; i < sampleCount; i++) {
+      if (opts?.abortSignal?.aborted) {
+        throw new Error("UPLOAD_ABORTED");
+      }
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") {
+        sampledWhileHidden = true;
+      }
       const t = startT + ((endT - startT) * i) / Math.max(1, sampleCount - 1);
       const tRounded = Math.round(t * 100) / 100;
       await seekVideoPrecise(video, t);
+      if (opts?.abortSignal?.aborted) {
+        throw new Error("UPLOAD_ABORTED");
+      }
       wctx.drawImage(video, 0, 0, sw, sh);
       const fm = measureFramePixelsAndSpatialZones(wctx.getImageData(0, 0, sw, sh));
+      if (fm.luma > maxFrameLuma) maxFrameLuma = fm.luma;
+      if (fm.std > maxFrameStd) maxFrameStd = fm.std;
       const motionScore = computeBlockMotionScore(prevGridLuma, fm.gridLuma);
       prevGridLuma = fm.gridLuma;
 
@@ -879,14 +903,23 @@ export async function analyzeUploadedClip(
         bestHeroScore = score;
         hctx.drawImage(video, 0, 0, heroCanvas.width, heroCanvas.height);
       }
+      await yieldUnthrottledRenderTick(opts?.abortSignal);
     }
   } finally {
     // CRITICAL FOR iOS SAFARI: Immediately release the 4K VideoToolbox hardware decoder & IOSurface pool!
     releaseVideoElementDecoder(video, url);
   }
 
+  if (opts?.abortSignal?.aborted) {
+    throw new Error("UPLOAD_ABORTED");
+  }
+
   // Step 2: Now that 4K video IOSurfaces are 100% freed, run lightweight audio VAD sequentially
   const decodedAudio = await decodeMediaAudioFromFile(file);
+
+  if (opts?.abortSignal?.aborted) {
+    throw new Error("UPLOAD_ABORTED");
+  }
 
   const avg = (a: number[]) => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : 0);
   const med = (a: number[]) => {
@@ -903,6 +936,8 @@ export async function analyzeUploadedClip(
   const rawCenterX = Math.round(med(cxs) * 1000) / 1000;
   const rawCenterY = Math.round(med(cys) * 1000) / 1000;
   const subjectWidthRatio = Math.round(med(wrs) * 1000) / 1000;
+  const needsVisualFrameRefresh =
+    sampledWhileHidden && maxFrameLuma <= 2.5 && maxFrameStd <= 1.5;
 
   const autoMatch = computePerClipAutoMatch({
     meanLuma,
@@ -980,7 +1015,7 @@ export async function analyzeUploadedClip(
 
   return {
     clipIndex,
-    clipId: `clip_${clipIndex}_${Date.now()}`,
+    clipId: opts?.clipId || `clip_${clipIndex}_${Date.now()}`,
     filename: file.name,
     file,
     objectUrl: "",
@@ -1035,6 +1070,7 @@ export async function analyzeUploadedClip(
     engineRevSec: engineEvent.revSec,
     engineSpliceStartupWindow: engineEvent.spliceStartupWindow ?? null,
     engineSpliceRevWindow: engineEvent.spliceRevWindow ?? null,
+    needsVisualFrameRefresh,
   };
 }
 
@@ -1236,6 +1272,20 @@ export async function reanalyzeRestoredClipMetadata(
 
     if (bestHeroScore > -1e8) {
       patch.heroCanvas = heroCanvas;
+      try {
+        const thumbCanvas = document.createElement("canvas");
+        thumbCanvas.width = 240;
+        thumbCanvas.height = 150;
+        const tctx = thumbCanvas.getContext("2d");
+        if (tctx) {
+          const tScale = Math.max(240 / heroCanvas.width, 150 / heroCanvas.height);
+          const tw = heroCanvas.width * tScale;
+          const th = heroCanvas.height * tScale;
+          tctx.drawImage(heroCanvas, (240 - tw) / 2, (150 - th) / 2, tw, th);
+          patch.thumbDataUrl = thumbCanvas.toDataURL("image/jpeg", 0.76);
+        }
+      } catch {}
+      patch.needsVisualFrameRefresh = false;
     }
     const qualityTimeline = buildNormalizedQualityTimeline(rawSamples);
     if (qualityTimeline.length > 0) {

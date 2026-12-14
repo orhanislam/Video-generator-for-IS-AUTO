@@ -82,9 +82,13 @@ import {
   processCarEngineSoundBuffer,
   stopAudioAudition,
 } from "../audio-fx-engine";
+import {
+  BackgroundClipUploadQueue,
+  IDLE_UPLOAD_QUEUE_SNAPSHOT,
+  type ClipUploadQueueSnapshot,
+} from "../background-clip-upload-queue";
 import { synthesizeClipDirectorStudioNarration } from "../browser-tts";
 import {
-  analyzeUploadedClip,
   autoIdentifyCarAndInteriorFromClips,
   ensureClipAudioBuffer,
   isMobileConstrainedBrowser,
@@ -140,6 +144,21 @@ export interface LiveClipRenderProgress {
   onCancel?: () => void;
 }
 
+export interface LiveClipUploadProgress {
+  active: boolean;
+  pct: number;
+  stage: string;
+  totalCount: number;
+  stagedOnDiskCount: number;
+  completedCount: number;
+  allStagedOnDisk: boolean;
+  resumedFromDisk: boolean;
+  canTogglePip: boolean;
+  pipActive: boolean;
+  onTogglePip: () => void;
+  onCancel: () => void;
+}
+
 interface ClipDirectorViewProps {
   selectedCar: ClientCarListing | null;
   inventory: ClientCarListing[];
@@ -150,6 +169,7 @@ interface ClipDirectorViewProps {
   onAutoRestoreInline?: (restoredCarId: string | null) => void;
   onJobCompleted?: (job: RenderedVideoJob) => void;
   onRenderProgressNotify?: (progress: LiveClipRenderProgress | null) => void;
+  onUploadProgressNotify?: (progress: LiveClipUploadProgress | null) => void;
   resetStudioSignal?: number;
   readyDownloadsCount?: number;
   onClearAllDownloads?: () => Promise<void>;
@@ -342,6 +362,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   onAutoRestoreInline,
   onJobCompleted,
   onRenderProgressNotify,
+  onUploadProgressNotify,
   resetStudioSignal = 0,
   readyDownloadsCount = 0,
   onClearAllDownloads,
@@ -357,6 +378,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   // Car title / price (automatically synced from selectedCar, editable)
   const [customTitle, setCustomTitle] = useState(selectedCar?.title || "");
   const [customPriceEur, setCustomPriceEur] = useState(selectedCar?.priceEur || 0);
+  const lastSyncedCarIdRef = useRef<string | null>(selectedCar?.id || null);
 
   // Uploaded clips state (ALL clips included by default + Exterior/Interior recognized!)
   const [clips, setClips] = useState<LoadedDirectorClip[]>([]);
@@ -366,6 +388,10 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   }, [clips]);
   const analysisAbortGenRef = useRef(0);
   const [analyzingMsg, setAnalyzingMsg] = useState("");
+  const [uploadQueueSnap, setUploadQueueSnap] = useState<ClipUploadQueueSnapshot>(
+    IDLE_UPLOAD_QUEUE_SNAPSHOT,
+  );
+  const uploadQueueRef = useRef<BackgroundClipUploadQueue | null>(null);
   const [visionBusy, setVisionBusy] = useState(false);
   const [smartTrimBusy, setSmartTrimBusy] = useState(false);
   const [previewClipIdx, setPreviewClipIdx] = useState(0);
@@ -441,22 +467,63 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   const renderAbortRef = useRef<AbortController | null>(null);
   const activeKeepAliveRef = useRef<BackgroundKeepAliveSession | null>(null);
 
-  // Warn desktop users before accidentally closing a local browser render tab
+  // Live snapshot ref so background upload callbacks always read fresh React state without stale closures
+  const latestStateRef = useRef({
+    selectedCar,
+    inventory,
+    settings,
+    customTitle,
+    customPriceEur,
+    carSoundFile,
+    carSoundConfig,
+    carSoundRawBuffer,
+    colorGrade,
+    voiceConfig,
+    backgroundAudioConfig,
+    onUploadProgressNotify,
+  });
+  latestStateRef.current = {
+    selectedCar,
+    inventory,
+    settings,
+    customTitle,
+    customPriceEur,
+    carSoundFile,
+    carSoundConfig,
+    carSoundRawBuffer,
+    colorGrade,
+    voiceConfig,
+    backgroundAudioConfig,
+    onUploadProgressNotify,
+  };
+
+  // Warn desktop users only when closing during local browser render OR during the brief ~1-2s raw file staging copy.
+  // Once `allStagedOnDisk === true`, all selected clips are locked in IndexedDB so leaving/closing loses ZERO clips!
   useEffect(() => {
-    if (!rendering || isServerDetachedRender || typeof window === "undefined") return;
+    const needsRenderWarn = rendering && !isServerDetachedRender;
+    const needsUploadStagingWarn = uploadQueueSnap.active && !uploadQueueSnap.allStagedOnDisk;
+    if ((!needsRenderWarn && !needsUploadStagingWarn) || typeof window === "undefined") return;
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
       e.preventDefault();
-      e.returnValue =
-        "Видеото се рендира в момента. Завършените клипове са запазени и рендирането ще продължи автоматично.";
+      e.returnValue = needsUploadStagingWarn
+        ? "Избраните клипове се запазват на устройството (1–2 сек.). Изчакайте секунда, за да продължат сами във фон."
+        : "Видеото се рендира в момента. Завършените клипове са запазени и рендирането ще продължи автоматично.";
     };
     window.addEventListener("beforeunload", onBeforeUnload);
     return () => window.removeEventListener("beforeunload", onBeforeUnload);
-  }, [rendering, isServerDetachedRender]);
+  }, [
+    rendering,
+    isServerDetachedRender,
+    uploadQueueSnap.active,
+    uploadQueueSnap.allStagedOnDisk,
+  ]);
 
   // Auto-restore finished video, uploaded clips, engine sound & any interrupted/cloud render from IndexedDB!
   useEffect(() => {
     let cancelled = false;
     void (async () => {
+      let hydratedClipIdsForResume = new Set<string>();
+      let restoredCarIdForResume: string | null = null;
       try {
         const [saved, latestSavedVideo, pendingCp] = await Promise.all([
           restoreClipStudioSessionFromIdb(),
@@ -464,6 +531,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
           loadPendingRenderCheckpoint("clip_director", { incrementAttempt: true }),
         ]);
         if (cancelled) return;
+        restoredCarIdForResume = pendingCp?.selectedCarId ?? null;
 
         if (latestSavedVideo) {
           setRenderResult({
@@ -503,6 +571,8 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
           }
           return;
         }
+        restoredCarIdForResume = pendingCp?.selectedCarId ?? saved.selectedCarId;
+        hydratedClipIdsForResume = new Set((saved.clips || []).map((c) => c.clipId));
 
         const targetRestoreCarId = pendingCp?.selectedCarId ?? saved.selectedCarId;
         if (
@@ -782,6 +852,15 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
       } finally {
         if (!cancelled) {
           sessionHydratedRef.current = true;
+          // Auto-resume any clips that were staged to IndexedDB before Safari/browser closed!
+          void getOrCreateUploadQueue()
+            .resumePersistedUploadsFromIdb(hydratedClipIdsForResume)
+            .then((resumedCount) => {
+              if (!cancelled && resumedCount > 0) {
+                onAutoRestoreInline?.(restoredCarIdForResume);
+              }
+            })
+            .catch(() => {});
         }
       }
     })();
@@ -820,6 +899,8 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   ]);
 
   // Sync car listing data + recognized interior clips into title, price & Bulgarian script
+  // Only overwrite customTitle/customPriceEur when selectedCar.id actually changes so progressive
+  // background clip uploads NEVER clobber user title/price edits!
   useEffect(() => {
     if (skipNextAutoScriptSyncRef.current) {
       skipNextAutoScriptSyncRef.current = false;
@@ -827,8 +908,11 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     }
     let cancelled = false;
     if (selectedCar) {
-      setCustomTitle(selectedCar.title);
-      setCustomPriceEur(selectedCar.priceEur || 0);
+      if (lastSyncedCarIdRef.current !== selectedCar.id) {
+        lastSyncedCarIdRef.current = selectedCar.id;
+        setCustomTitle(selectedCar.title);
+        setCustomPriceEur(selectedCar.priceEur || 0);
+      }
       const auto = buildListingAutoScript(selectedCar, "", 0, clips);
       setVoiceoverText(auto.voiceoverText);
       setSocialCaption(auto.socialCaptionBg);
@@ -845,15 +929,59 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
           }
         })
         .catch(() => {});
+    } else {
+      lastSyncedCarIdRef.current = null;
     }
     return () => {
       cancelled = true;
     };
   }, [selectedCar?.id, clips.length]);
 
-  // Dispose WebGL preview grader & audio audition on unmount
+  // If any clip finished analyzing while iPhone screen was locked and WebKit drew a blank video frame,
+  // silently refresh its crisp thumbnail & optical zone tags the instant the user returns to Safari!
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    let refreshing = false;
+    const refreshLockedClipsIfNeeded = async () => {
+      if (refreshing || document.visibilityState !== "visible") return;
+      const targets = clipsRef.current.filter((c) => c.needsVisualFrameRefresh);
+      if (targets.length === 0) return;
+      refreshing = true;
+      const myGen = analysisAbortGenRef.current;
+      try {
+        for (const clip of targets) {
+          if (analysisAbortGenRef.current !== myGen || document.visibilityState !== "visible") break;
+          const patch = await reanalyzeRestoredClipMetadata(clip);
+          if (analysisAbortGenRef.current !== myGen) break;
+          if (Object.keys(patch).length > 0) {
+            setClips((prev) => {
+              const next = prev.map((c) =>
+                c.clipId === clip.clipId ? { ...c, ...patch, needsVisualFrameRefresh: false } : c,
+              );
+              clipsRef.current = next;
+              return next;
+            });
+          }
+        }
+      } finally {
+        refreshing = false;
+      }
+    };
+    const onVis = () => {
+      if (document.visibilityState === "visible") {
+        void refreshLockedClipsIfNeeded();
+      }
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => document.removeEventListener("visibilitychange", onVis);
+  }, []);
+
+  // Dispose WebGL preview grader, upload queue & audio audition on unmount
   useEffect(() => {
     return () => {
+      uploadQueueRef.current?.dispose();
+      uploadQueueRef.current = null;
+      latestStateRef.current.onUploadProgressNotify?.(null);
       stopAudioAudition();
       if (atmosPreviewAudioRef.current) {
         try {
@@ -1156,157 +1284,160 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     }
   };
 
-  // Handle uploading multiple video clips AND/OR car engine audio files (MPEG-4, M4A, MP3, WAV, extensionless iOS files)
-  const handleAddClips = async (fileList: FileList | null) => {
-    if (!fileList || fileList.length === 0) return;
-    const myGen = analysisAbortGenRef.current;
-    setRenderError("");
-    const allFiles = Array.from(fileList);
+  const handleUploadCarSoundRef = useRef<
+    (file: File | null, opts?: { silentOnFail?: boolean }) => Promise<boolean>
+  >(async () => false);
+  const handleUseClipAsCarSoundRef = useRef<(clip: LoadedDirectorClip) => Promise<void>>(
+    async () => {},
+  );
 
-    const startIdx = clips.length;
-    const newlyLoaded: LoadedDirectorClip[] = [];
-    let loadedAudioCount = 0;
-    let skippedStaticCount = 0;
+  const handleToggleUploadPip = async () => {
+    await uploadQueueRef.current?.togglePictureInPicture();
+  };
 
-    for (const file of allFiles) {
-      if (analysisAbortGenRef.current !== myGen) {
-        for (const c of newlyLoaded) {
-          releaseVideoElementDecoder(c.videoEl, c.objectUrl);
-        }
-        setAnalyzingMsg("");
-        return;
-      }
-      // Skip non-media static files (PDFs, screenshots, photos) if user opened unfiltered iOS picker
-      if (
-        file.type.startsWith("image/") ||
-        file.type === "application/pdf" ||
-        /\.(pdf|png|jpe?g|heic|heif|webp|gif|svg|txt|zip|docx?|xlsx?)$/i.test(file.name)
-      ) {
-        skippedStaticCount++;
-        continue;
-      }
-
-      // Explicit audio MIME or audio extension -> route directly to Car Engine Sound FX!
-      if (
-        file.type.startsWith("audio/") ||
-        /\.(m4a|mp3|wav|aac|ogg|oga|flac|caf|m4r|wma|opus|aiff?)$/i.test(file.name)
-      ) {
-        const ok = await handleUploadCarSound(file);
-        if (ok) loadedAudioCount++;
-        continue;
-      }
-
-      // Video OR extensionless/MPEG-4 container (e.g. iPhone "rs6 sound"): try video first, auto-fallback to Car Engine Sound if audio-only!
-      try {
-        const analyzed = await analyzeUploadedClip(
-          file,
-          startIdx + newlyLoaded.length,
-          (msg) => setAnalyzingMsg(msg),
-        );
-        if (analysisAbortGenRef.current !== myGen) {
-          releaseVideoElementDecoder(analyzed.videoEl, analyzed.objectUrl);
-          for (const c of newlyLoaded) {
-            releaseVideoElementDecoder(c.videoEl, c.objectUrl);
-          }
-          setAnalyzingMsg("");
-          return;
-        }
-        newlyLoaded.push(analyzed);
-      } catch (err: any) {
-        if (analysisAbortGenRef.current !== myGen) {
-          setAnalyzingMsg("");
-          return;
-        }
-        const isAudioOnly =
-          err?.code === "AUDIO_ONLY_MEDIA_FILE" ||
-          String(err?.message || "").includes("AUDIO_ONLY_MEDIA_FILE");
-        const ok = await handleUploadCarSound(file, { silentOnFail: !isAudioOnly });
-        if (ok) {
-          loadedAudioCount++;
-        } else {
-          setRenderError(err?.message || `Грешка при четене на ${file.name}`);
-        }
-      }
-    }
-
+  const handleCancelClipUpload = async () => {
+    analysisAbortGenRef.current += 1;
+    await uploadQueueRef.current?.cancelAll({ deleteOrphanBinaries: true });
     setAnalyzingMsg("");
-    if (analysisAbortGenRef.current !== myGen) {
-      for (const c of newlyLoaded) {
-        releaseVideoElementDecoder(c.videoEl, c.objectUrl);
-      }
-      return;
-    }
-    if (newlyLoaded.length === 0 && loadedAudioCount === 0 && skippedStaticCount > 0) {
-      setRenderError(
-        "Изберете видео клип (.mp4, .mov) или аудио файл със звук на двигателя (MPEG-4, M4A, MP3, WAV).",
-      );
-      return;
-    }
+    setCarSoundNotice("⏹️ Фоновото качване на клиповете беше спряно.");
+  };
 
-    if (newlyLoaded.length > 0) {
-      const merged = enforceStartupBeforeRevClipOrder([...clips, ...newlyLoaded]).map((c, idx) => ({
-        ...c,
-        clipIndex: idx,
-      }));
-      setClips(merged);
-      if (clips.length === 0) {
-        setPreviewClipIdx(0);
-      }
+  function getOrCreateUploadQueue(): BackgroundClipUploadQueue {
+    if (uploadQueueRef.current) return uploadQueueRef.current;
 
-      // If a single uploaded clip contains BOTH gas rev AND startup in reversed raw order (gas recorded before ignition),
-      // auto-attach it through the Engine Startup -> Gas Rev splicer so ignition plays FIRST and throttle rev SECOND!
-      if (!carSoundConfig.enabled && !carSoundRawBuffer) {
-        const reversedCombinedClip = merged.find(
-          (c) =>
-            c.engineEventRole === "startup_and_rev" &&
-            c.audioBuffer &&
-            c.engineStartupSec != null &&
-            c.engineRevSec != null &&
-            c.engineRevSec < c.engineStartupSec,
-        );
-        if (reversedCombinedClip) {
-          handleUseClipAsCarSound(reversedCombinedClip);
+    const queue = new BackgroundClipUploadQueue({
+      getSessionTitle: () =>
+        latestStateRef.current.customTitle ||
+        latestStateRef.current.selectedCar?.title ||
+        "IS AUTO Варна",
+      getCurrentClipCount: () => clipsRef.current.length,
+      onSnapshot: (snap) => {
+        setUploadQueueSnap(snap);
+        setAnalyzingMsg(snap.active ? snap.statusMessage : "");
+        const notify = latestStateRef.current.onUploadProgressNotify;
+        if (!notify) return;
+        if (snap.active) {
+          notify({
+            active: true,
+            pct: snap.overallPct,
+            stage: snap.statusMessage,
+            totalCount: snap.totalCount,
+            stagedOnDiskCount: snap.stagedOnDiskCount,
+            completedCount: snap.completedCount,
+            allStagedOnDisk: snap.allStagedOnDisk,
+            resumedFromDisk: snap.resumedFromDisk,
+            canTogglePip: snap.canTogglePip,
+            pipActive: snap.pipActive,
+            onTogglePip: () => void handleToggleUploadPip(),
+            onCancel: () => void handleCancelClipUpload(),
+          });
+        } else {
+          notify(null);
         }
-      }
-
-      // Refresh script to reflect recognized interior clips while preserving 100% GitHub Pages prebundled TTS parity!
-      const staticBundle = selectedCar
-        ? await loadStaticCarBundle(selectedCar.id).catch(() => null)
-        : null;
-      const prebundledKeys = staticBundle?.tts ? Object.keys(staticBundle.tts) : undefined;
-      const auto = buildListingAutoScript(
-        selectedCar,
-        customTitle,
-        customPriceEur,
-        merged,
-        prebundledKeys,
-      );
-      setVoiceoverText(auto.voiceoverText);
-      setSocialCaption(auto.socialCaptionBg);
-      setHashtags(auto.hashtags);
-
-      // Immediately run fast local filename match against the 155+ live listings if no car chosen yet
-      if (!selectedCar && inventory.length > 0) {
-        const quickMatches = matchCarListingsFromHints(
-          inventory,
-          { filenames: merged.map((c) => c.filename) },
-          5,
+      },
+      onVideoClipReady: async (analyzed) => {
+        const hadNoClips = clipsRef.current.length === 0;
+        const withoutDup = clipsRef.current.filter((c) => c.clipId !== analyzed.clipId);
+        const merged = enforceStartupBeforeRevClipOrder([...withoutDup, analyzed]).map(
+          (c, idx) => ({
+            ...c,
+            clipIndex: idx,
+          }),
         );
-        if (quickMatches.length > 0) {
-          setAutoMatches(quickMatches);
-          setAutoMatchStatus(`Открити ${quickMatches.length} възможни обяви по имената на клиповете.`);
+        clipsRef.current = merged;
+        setClips(merged);
+        if (hadNoClips) {
+          setPreviewClipIdx(0);
         }
-      }
 
-      // Auto-upgrade Exterior/Interior/360°/HUD shot recognition in the background:
-      // - When Gemini API key is configured, run lightweight Gemini Vision (works on both iPhone & desktop with zero WASM RAM!)
-      // - Otherwise on desktop, run local Neural CLIP Vision WASM
-      const cleanGemKey = (settings.geminiApiKey || "").trim();
-      if (cleanGemKey.length >= 12 && !cleanGemKey.includes("••••")) {
-        void (async () => {
+        // Auto-attach a combined reversed (gas-before-ignition) clip to the Engine Startup -> Gas Rev splicer!
+        const st = latestStateRef.current;
+        if (
+          !st.carSoundConfig.enabled &&
+          !st.carSoundRawBuffer &&
+          analyzed.engineEventRole === "startup_and_rev" &&
+          analyzed.audioBuffer &&
+          analyzed.engineStartupSec != null &&
+          analyzed.engineRevSec != null &&
+          analyzed.engineRevSec < analyzed.engineStartupSec
+        ) {
+          const placed = merged.find((c) => c.clipId === analyzed.clipId) || analyzed;
+          void handleUseClipAsCarSoundRef.current(placed);
+        }
+
+        // Write-ahead durability: commit `studio_session` immediately BEFORE removing `pending_clip_uploads`
+        // (0ms binary copy since raw chunks are already committed under `clipId === queueId`!).
+        await saveClipStudioSessionToIdb({
+          selectedCarId: st.selectedCar?.id || null,
+          customTitle: st.customTitle,
+          customPriceEur: st.customPriceEur,
+          clips: merged,
+          carSoundFile: st.carSoundFile,
+          carSoundConfig: st.carSoundConfig,
+          colorGrade: st.colorGrade,
+          voiceConfig: st.voiceConfig,
+          backgroundAudioConfig: st.backgroundAudioConfig,
+        });
+      },
+      onProcessCarSound: (file, opts) => handleUploadCarSoundRef.current(file, opts),
+      onError: (msg) => setRenderError(msg),
+      onBatchFinished: async ({ completedClips, loadedAudioCount, resumedFromDisk }) => {
+        const st = latestStateRef.current;
+        const latestClips = clipsRef.current;
+
+        if (completedClips.length > 0) {
+          setCarSoundNotice(
+            resumedFromDisk
+              ? `✅ Автоматично довършени ${completedClips.length} ${completedClips.length === 1 ? "клип" : "клипа"} от фоновата опашка!`
+              : `✅ Всички ${completedClips.length} ${completedClips.length === 1 ? "клип са качени" : "клипа са качени"} и запазени на устройството!`,
+          );
+        } else if (loadedAudioCount > 0 && resumedFromDisk) {
+          setCarSoundNotice("✅ Звукът на двигателя беше довършен автоматично от фоновата опашка!");
+        }
+
+        if (completedClips.length === 0 || latestClips.length === 0) return;
+
+        // Refresh script to reflect recognized interior clips while preserving 100% GitHub Pages prebundled TTS parity!
+        const staticBundle = st.selectedCar
+          ? await loadStaticCarBundle(st.selectedCar.id).catch(() => null)
+          : null;
+        const prebundledKeys = staticBundle?.tts ? Object.keys(staticBundle.tts) : undefined;
+        const auto = buildListingAutoScript(
+          st.selectedCar,
+          st.customTitle,
+          st.customPriceEur,
+          latestClips,
+          prebundledKeys,
+        );
+        setVoiceoverText(auto.voiceoverText);
+        setSocialCaption(auto.socialCaptionBg);
+        setHashtags(auto.hashtags);
+
+        // Immediately run fast local filename match against the 155+ live listings if no car chosen yet
+        if (!st.selectedCar && st.inventory.length > 0) {
+          const quickMatches = matchCarListingsFromHints(
+            st.inventory,
+            { filenames: latestClips.map((c) => c.filename) },
+            5,
+          );
+          if (quickMatches.length > 0) {
+            setAutoMatches(quickMatches);
+            setAutoMatchStatus(`Открити ${quickMatches.length} възможни обяви по имената на клиповете.`);
+          }
+        }
+
+        // Auto-upgrade Exterior/Interior/360°/HUD shot recognition in the background:
+        const cleanGemKey = (st.settings.geminiApiKey || "").trim();
+        if (cleanGemKey.length >= 12 && !cleanGemKey.includes("••••")) {
+          const myGen = analysisAbortGenRef.current;
           setVisionBusy(true);
           try {
-            const res = await autoIdentifyCarAndInteriorFromClips(merged, inventory, cleanGemKey);
+            const res = await autoIdentifyCarAndInteriorFromClips(
+              latestClips,
+              st.inventory,
+              cleanGemKey,
+            );
+            if (analysisAbortGenRef.current !== myGen) return;
             if (res.matches.length > 0) {
               setAutoMatches(res.matches);
               setAutoMatchStatus(res.detectedSummaryBg);
@@ -1320,13 +1451,15 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                     return p && !c.manualZoneOverride ? { ...c, ...p } : c;
                   }),
                 ).map((c, idx) => ({ ...c, clipIndex: idx }));
+                clipsRef.current = patchedList;
                 return patchedList;
               });
               if (patchedList.length > 0) {
+                const fresh = latestStateRef.current;
                 const refreshed = buildListingAutoScript(
-                  selectedCar,
-                  customTitle,
-                  customPriceEur,
+                  fresh.selectedCar,
+                  fresh.customTitle,
+                  fresh.customPriceEur,
                   patchedList,
                   prebundledKeys,
                 );
@@ -1338,11 +1471,34 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
           } finally {
             setVisionBusy(false);
           }
-        })();
-      } else if (!isMobileConstrainedBrowser()) {
-        void runBackgroundClipNeuralVision(newlyLoaded);
-      }
+        } else if (!isMobileConstrainedBrowser()) {
+          void runBackgroundClipNeuralVision(completedClips);
+        }
+      },
+    });
+
+    uploadQueueRef.current = queue;
+    return queue;
+  }
+
+  // Non-blocking multi-clip & engine-audio upload: immediately enqueues files, unlocks iOS background keep-alive
+  // synchronously inside the picker change gesture, stages raw bytes to IndexedDB first, and analyzes progressively!
+  const handleAddClips = (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    setRenderError("");
+    const result = getOrCreateUploadQueue().enqueueFiles(fileList);
+    if (result.enqueuedCount === 0 && result.skippedStaticCount > 0) {
+      setRenderError(
+        "Изберете видео клип (.mp4, .mov) или аудио файл със звук на двигателя (MPEG-4, M4A, MP3, WAV).",
+      );
     }
+  };
+
+  // Non-blocking dedicated Car Engine Sound upload through the same disk-staged background queue
+  const handleEnqueueCarSound = (file: File | null) => {
+    if (!file) return;
+    setRenderError("");
+    getOrCreateUploadQueue().enqueueFiles([file], { forceKind: "car_sound" });
   };
 
   const handleAutoIdentifyCarAndInterior = async () => {
@@ -1506,10 +1662,12 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
 
   const handleClearAllClips = () => {
     analysisAbortGenRef.current += 1;
+    void uploadQueueRef.current?.cancelAll({ deleteOrphanBinaries: true });
     stopAudioAudition();
     for (const c of clipsRef.current) {
       releaseVideoElementDecoder(c.videoEl, c.objectUrl);
     }
+    clipsRef.current = [];
     setClips([]);
     setPreviewClipIdx(0);
     setAnalyzingMsg("");
@@ -1746,6 +1904,9 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     }
   };
 
+  handleUploadCarSoundRef.current = handleUploadCarSound;
+  handleUseClipAsCarSoundRef.current = handleUseClipAsCarSound;
+
   // Audition Raw Spliced Highlight vs FX-Processed Car Engine Sound right inside the UI!
   const handleAuditionCarSound = async (mode: "raw" | "fx") => {
     if (!carSoundRawBuffer) return;
@@ -1809,6 +1970,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
 
   const handleResetEntireClipStudio = async (opts?: { silentNotice?: boolean }) => {
     analysisAbortGenRef.current += 1;
+    await uploadQueueRef.current?.cancelAll({ deleteOrphanBinaries: true });
     renderAbortRef.current?.abort();
     renderAbortRef.current = null;
     activeKeepAliveRef.current?.release();
@@ -2717,20 +2879,21 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                     type="file"
                     style={{ display: "none" }}
                     onChange={(e) => {
-                      void handleUploadCarSound(e.target.files?.[0] || null);
+                      handleEnqueueCarSound(e.target.files?.[0] || null);
                       e.target.value = "";
                     }}
                   />
                 </label>
                 <label className="btn btn-primary btn-sm" style={{ cursor: "pointer" }}>
-                  <Upload size={14} /> Добави видео клипове
+                  <Upload size={14} />{" "}
+                  {uploadQueueSnap.active ? "Добави още клипове (+)" : "Добави видео клипове"}
                   <input
                     id="clip-files-input"
                     type="file"
                     multiple
                     style={{ display: "none" }}
                     onChange={(e) => {
-                      void handleAddClips(e.target.files);
+                      handleAddClips(e.target.files);
                       e.target.value = "";
                     }}
                   />
@@ -2745,7 +2908,145 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                 </div>
               )}
 
-              {(analyzingMsg || visionBusy) && (
+              {uploadQueueSnap.active && (
+                <div
+                  id="clip-background-upload-panel"
+                  style={{
+                    border: uploadQueueSnap.allStagedOnDisk
+                      ? "1px solid hsla(154, 64%, 44%, 0.55)"
+                      : "1px solid rgba(56, 189, 248, 0.5)",
+                    background: uploadQueueSnap.allStagedOnDisk
+                      ? "linear-gradient(135deg, rgba(16, 185, 129, 0.12), rgba(13, 17, 26, 0.94))"
+                      : "linear-gradient(135deg, rgba(14, 165, 233, 0.12), rgba(15, 23, 42, 0.94))",
+                    borderRadius: 12,
+                    padding: "12px 14px",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 10,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: 10,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0, flex: 1 }}>
+                      <strong
+                        style={{
+                          fontSize: 13,
+                          color: uploadQueueSnap.allStagedOnDisk
+                            ? "var(--status-emerald)"
+                            : "var(--status-sky)",
+                        }}
+                      >
+                        {uploadQueueSnap.allStagedOnDisk
+                          ? `✅ Всички ${uploadQueueSnap.totalCount} файла са запазени — качването продължава само във фон (${uploadQueueSnap.overallPct}%)`
+                          : `💾 Запазвам на устройството (${uploadQueueSnap.stagedOnDiskCount}/${uploadQueueSnap.totalCount}) — ${uploadQueueSnap.overallPct}%`}
+                      </strong>
+                      <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                        {uploadQueueSnap.allStagedOnDisk
+                          ? "Можете спокойно да излезете от сайта, да добавите още клипове или да редактирате настройките. При затваряне на Safari незавършените клипове се довършват сами при следващо отваряне."
+                          : "Изчакайте 1–2 сек. файловете да се заключат на устройството — след това можете спокойно да излезете от сайта или да изберете още клипове."}
+                      </span>
+                    </div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                      {uploadQueueSnap.canTogglePip && (
+                        <button
+                          id="btn-upload-background-pip"
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={() => void handleToggleUploadPip()}
+                          title="Отвори малък плаващ прозорец на iPhone, за да не паузира iOS качването докато сте в друго приложение"
+                        >
+                          <Film size={13} />{" "}
+                          {uploadQueueSnap.pipActive ? "Скрий фонов PiP" : "Фонов PiP режим"}
+                        </button>
+                      )}
+                      <button
+                        id="btn-cancel-clip-upload"
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        style={{
+                          borderColor: "rgba(239, 68, 68, 0.55)",
+                          color: "#fecaca",
+                        }}
+                        onClick={() => void handleCancelClipUpload()}
+                        title="Спри текущата фонова опашка за качване"
+                      >
+                        <Square size={12} /> Спри качването
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="progress-bar-track">
+                    <div
+                      className="progress-bar-fill"
+                      style={{
+                        width: `${Math.max(4, uploadQueueSnap.overallPct)}%`,
+                        background: uploadQueueSnap.allStagedOnDisk
+                          ? "linear-gradient(90deg, #10b981, #34d399)"
+                          : undefined,
+                      }}
+                    />
+                  </div>
+
+                  <div
+                    style={{
+                      display: "flex",
+                      flexWrap: "wrap",
+                      gap: 6,
+                      fontSize: 11.5,
+                    }}
+                  >
+                    {uploadQueueSnap.items.map((item) => {
+                      const badge =
+                        item.status === "completed"
+                          ? "✅ Готов"
+                          : item.status === "failed"
+                            ? "❌ Грешка"
+                            : item.status === "analyzing"
+                              ? "🔍 Анализ..."
+                              : item.status === "staged"
+                                ? "🔒 Запазен"
+                                : item.status === "staging"
+                                  ? `💾 ${item.stagePct}%`
+                                  : "⏳ Опашка";
+                      return (
+                        <span
+                          key={item.queueId}
+                          className="spec-chip"
+                          style={{
+                            borderColor:
+                              item.status === "completed"
+                                ? "hsla(154, 64%, 44%, 0.45)"
+                                : item.status === "analyzing"
+                                  ? "rgba(56, 189, 248, 0.55)"
+                                  : item.stagedOnDisk
+                                    ? "rgba(52, 211, 153, 0.35)"
+                                    : undefined,
+                            color:
+                              item.status === "completed"
+                                ? "var(--status-emerald)"
+                                : item.status === "failed"
+                                  ? "#fca5a5"
+                                  : "var(--text-primary)",
+                          }}
+                          title={`${item.filename} (${item.sizeMb} MB) — ${item.message}`}
+                        >
+                          {item.filename.slice(0, 22)}
+                          {item.filename.length > 22 ? "…" : ""} • {badge}
+                        </span>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {!uploadQueueSnap.active && (analyzingMsg || visionBusy) && (
                 <div className="alert-banner info" style={{ fontSize: 12.5 }}>
                   <Sparkles size={15} />{" "}
                   {analyzingMsg || "CLIP Vision разпознава екстериор и детайли в интериора по кадри..."}
@@ -2784,14 +3085,18 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                     e.preventDefault();
                     e.stopPropagation();
                     if (e.dataTransfer?.files?.length) {
-                      void handleAddClips(e.dataTransfer.files);
+                      handleAddClips(e.dataTransfer.files);
                     }
                   }}
                 >
                   <Upload size={30} style={{ color: "var(--brand-crimson)" }} />
-                  <strong>Пусни всичките си видео клипове и звук на двигателя тук или кликни за избор</strong>
+                  <strong>
+                    {uploadQueueSnap.active
+                      ? "Клиповете се качват във фонов режим — можете да добавите още или да излезете от сайта"
+                      : "Пусни всичките си видео клипове и звук на двигателя тук или кликни за избор"}
+                  </strong>
                   <span>
-                    Поддържа всички видео и аудио файлове (MP4, MOV, MPEG-4 аудио, M4A, MP3, WAV, iPhone Downloads)
+                    Поддържа фоново качване без чакане (MP4, MOV, MPEG-4 аудио, M4A, MP3, WAV, iPhone Downloads)
                   </span>
                   <input
                     id="clip-dropzone-input"
@@ -2799,7 +3104,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                     multiple
                     style={{ display: "none" }}
                     onChange={(e) => {
-                      void handleAddClips(e.target.files);
+                      handleAddClips(e.target.files);
                       e.target.value = "";
                     }}
                   />
@@ -3451,7 +3756,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                   type="file"
                   style={{ display: "none" }}
                   onChange={(e) => {
-                    void handleUploadCarSound(e.target.files?.[0] || null);
+                    handleEnqueueCarSound(e.target.files?.[0] || null);
                     e.target.value = "";
                   }}
                 />
@@ -3501,7 +3806,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                     e.preventDefault();
                     e.stopPropagation();
                     const dropped = e.dataTransfer?.files?.[0] || null;
-                    if (dropped) void handleUploadCarSound(dropped);
+                    if (dropped) handleEnqueueCarSound(dropped);
                   }}
                 >
                   <Volume2 size={24} style={{ color: "var(--status-amber)" }} />
@@ -3514,7 +3819,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                     type="file"
                     style={{ display: "none" }}
                     onChange={(e) => {
-                      void handleUploadCarSound(e.target.files?.[0] || null);
+                      handleEnqueueCarSound(e.target.files?.[0] || null);
                       e.target.value = "";
                     }}
                   />
@@ -4313,8 +4618,26 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                   ? isAutoResumedRender
                     ? `Довършвам видеото... ${renderPct}%`
                     : `Рендирам... ${renderPct}%`
-                  : `Рендирай 1080×1920 MP4 (${includedClipsCount} клипа)`}
+                  : uploadQueueSnap.active && uploadQueueSnap.pendingCount > 0
+                    ? `Рендирай 1080×1920 MP4 (${includedClipsCount} готови, +${uploadQueueSnap.pendingCount} се качват)`
+                    : `Рендирай 1080×1920 MP4 (${includedClipsCount} клипа)`}
               </button>
+
+              {uploadQueueSnap.active && !rendering && (
+                <div
+                  style={{
+                    fontSize: 12,
+                    color: uploadQueueSnap.allStagedOnDisk
+                      ? "var(--status-emerald)"
+                      : "var(--status-sky)",
+                    lineHeight: 1.4,
+                  }}
+                >
+                  {uploadQueueSnap.allStagedOnDisk
+                    ? `✅ ${uploadQueueSnap.stagedOnDiskCount}/${uploadQueueSnap.totalCount} клипа са запазени — качват се сами във фон (${uploadQueueSnap.overallPct}%). Можете да излезете от сайта.`
+                    : `💾 Запазвам ${uploadQueueSnap.stagedOnDiskCount}/${uploadQueueSnap.totalCount} клипа на устройството (${uploadQueueSnap.overallPct}%)...`}
+                </div>
+              )}
 
               {rendering && (
                 <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>

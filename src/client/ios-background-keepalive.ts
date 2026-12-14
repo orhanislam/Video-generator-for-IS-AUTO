@@ -453,12 +453,20 @@ type WebKitPipVideoElement = HTMLVideoElement & {
   webkitSetPresentationMode?: (mode: "picture-in-picture" | "inline") => void;
 };
 
+export interface BackgroundKeepAliveOptions {
+  mode?: "render" | "upload";
+}
+
 /**
- * Starts an iOS-compatible Background Render Keep-Alive session.
- * IMPORTANT: Call `startIosBackgroundRenderKeepAlive(...)` SYNCHRONOUSLY inside the button `onClick` handler
+ * Starts an iOS-compatible Background Keep-Alive session (for rendering OR clip uploading).
+ * IMPORTANT: Call synchronously inside the user tap / file-picker `onChange` handler
  * BEFORE any `await` so iOS Safari grants `AVAudioSession` background playback + PiP capability!
  */
-export function startIosBackgroundRenderKeepAlive(initialTitle: string): BackgroundKeepAliveSession {
+export function startIosBackgroundRenderKeepAlive(
+  initialTitle: string,
+  opts?: BackgroundKeepAliveOptions,
+): BackgroundKeepAliveSession {
+  const mode: "render" | "upload" = opts?.mode === "upload" ? "upload" : "render";
   if (typeof document === "undefined" || typeof window === "undefined") {
     return {
       updateProgress: () => {},
@@ -473,8 +481,11 @@ export function startIosBackgroundRenderKeepAlive(initialTitle: string): Backgro
 
   let released = false;
   let currentTitle = initialTitle || "IS AUTO Варна";
-  let currentPct = 4;
-  let currentStage = "Подготовка за фоново рендиране...";
+  let currentPct = mode === "upload" ? 2 : 4;
+  let currentStage =
+    mode === "upload"
+      ? "Подготовка за фоново качване на клиповете..."
+      : "Подготовка за фоново рендиране...";
 
   // 1. Sub-audible <audio loop> element unlocked synchronously inside user tap!
   let audioEl: HTMLAudioElement | null = null;
@@ -548,13 +559,18 @@ export function startIosBackgroundRenderKeepAlive(initialTitle: string): Backgro
     pipCtx.fillStyle = "#080b12";
     pipCtx.fillRect(0, 0, w, h);
 
-    // Top crimson/emerald accent bar
-    pipCtx.fillStyle = completed ? "#10b981" : "#e62e3d";
+    // Top crimson/sky/emerald accent bar
+    const activeColor = mode === "upload" ? "#0ea5e9" : "#e62e3d";
+    pipCtx.fillStyle = completed ? "#10b981" : activeColor;
     pipCtx.fillRect(0, 0, w, 6);
 
     pipCtx.fillStyle = "#f8fafc";
     pipCtx.font = "800 16px -apple-system, BlinkMacSystemFont, sans-serif";
-    pipCtx.fillText("IS AUTO ВАРНА • ФОНОВ РЕНДЕР", 20, 34);
+    pipCtx.fillText(
+      mode === "upload" ? "IS AUTO ВАРНА • ФОНОВО КАЧВАНЕ" : "IS AUTO ВАРНА • ФОНОВ РЕНДЕР",
+      20,
+      34,
+    );
 
     const shortTitle = (title || "IS AUTO").slice(0, 32);
     pipCtx.fillStyle = "#cbd5e1";
@@ -564,7 +580,11 @@ export function startIosBackgroundRenderKeepAlive(initialTitle: string): Backgro
     // Big percentage readout
     pipCtx.fillStyle = completed ? "#34d399" : "#ffffff";
     pipCtx.font = "900 44px -apple-system, BlinkMacSystemFont, sans-serif";
-    pipCtx.fillText(completed ? "100% ГОТОВО" : `${Math.round(pct)}%`, 20, 114);
+    pipCtx.fillText(
+      completed ? (mode === "upload" ? "100% КАЧЕНИ" : "100% ГОТОВО") : `${Math.round(pct)}%`,
+      20,
+      114,
+    );
 
     // Progress bar track + fill
     const barX = 20;
@@ -573,14 +593,19 @@ export function startIosBackgroundRenderKeepAlive(initialTitle: string): Backgro
     const barH = 14;
     pipCtx.fillStyle = "rgba(255, 255, 255, 0.14)";
     pipCtx.fillRect(barX, barY, barW, barH);
-    pipCtx.fillStyle = completed ? "#10b981" : "#e62e3d";
+    pipCtx.fillStyle = completed ? "#10b981" : activeColor;
     pipCtx.fillRect(barX, barY, Math.round((barW * Math.max(4, Math.min(100, pct))) / 100), barH);
 
     pipCtx.fillStyle = "#94a3b8";
     pipCtx.font = "500 12px -apple-system, BlinkMacSystemFont, sans-serif";
     const statusLine = completed
-      ? "Видеото е запазено! Върнете се в Safari за изтегляне."
-      : (stage || "Рендиране във фонов режим...").slice(0, 46);
+      ? mode === "upload"
+        ? "Клиповете са качени! Върнете се в Safari."
+        : "Видеото е запазено! Върнете се в Safari за изтегляне."
+      : (
+          stage ||
+          (mode === "upload" ? "Качване във фонов режим..." : "Рендиране във фонов режим...")
+        ).slice(0, 46);
     pipCtx.fillText(statusLine, 20, 176);
   };
 
@@ -617,10 +642,20 @@ export function startIosBackgroundRenderKeepAlive(initialTitle: string): Backgro
       if (typeof MediaMetadata !== "undefined") {
         ms.metadata = new MediaMetadata({
           title: completed
-            ? `✅ ГОТОВО (100%) • ${title}`
-            : `Рендиране: ${Math.round(pct)}% • ${title}`,
+            ? mode === "upload"
+              ? `✅ КАЧЕНИ (100%) • ${title}`
+              : `✅ ГОТОВО (100%) • ${title}`
+            : mode === "upload"
+              ? `Качване: ${Math.round(pct)}% • ${title}`
+              : `Рендиране: ${Math.round(pct)}% • ${title}`,
           artist: "IS AUTO Варна • Видео Студио",
-          album: completed ? "Готово за изтегляне" : "Работи във фонов режим",
+          album: completed
+            ? mode === "upload"
+              ? "Клиповете са готови в Студиото"
+              : "Готово за изтегляне"
+            : mode === "upload"
+              ? "Качва се автоматично във фон"
+              : "Работи във фонов режим",
         });
       }
       ms.playbackState = "playing";
@@ -715,7 +750,10 @@ export function startIosBackgroundRenderKeepAlive(initialTitle: string): Backgro
       if (released) return;
       if (title) currentTitle = title;
       currentPct = 100;
-      currentStage = "Готово! Видеото е запазено.";
+      currentStage =
+        mode === "upload"
+          ? "Готово! Всички клипове са качени."
+          : "Готово! Видеото е запазено.";
       paintPipMonitor(100, currentStage, currentTitle, true);
       updateMediaSession(100, currentTitle, true);
     },
@@ -767,4 +805,14 @@ export function startIosBackgroundRenderKeepAlive(initialTitle: string): Backgro
       } catch {}
     },
   };
+}
+
+/**
+ * Starts an iOS-compatible Background Upload Keep-Alive session so clip staging, IndexedDB persistence,
+ * and video/audio analysis continue seamlessly even when the user leaves Safari or locks their phone.
+ */
+export function startIosBackgroundUploadKeepAlive(
+  initialTitle: string,
+): BackgroundKeepAliveSession {
+  return startIosBackgroundRenderKeepAlive(initialTitle, { mode: "upload" });
 }

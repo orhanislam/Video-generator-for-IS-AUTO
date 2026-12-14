@@ -332,6 +332,8 @@ export interface ClipOpticalSummary {
   engineRevSec?: number | null;
   engineSpliceStartupWindow?: { startSec: number; endSec: number } | null;
   engineSpliceRevWindow?: { startSec: number; endSec: number } | null;
+  /** Set true if analyzed while screen was locked and WebKit produced blank video frames; silently refreshed on return. */
+  needsVisualFrameRefresh?: boolean;
 }
 
 export type VoiceMixMode = "smart_human_first" | "human_only" | "ai_narrator_lead";

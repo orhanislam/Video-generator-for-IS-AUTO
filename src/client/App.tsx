@@ -13,6 +13,7 @@ import {
   RotateCcw,
   Tag,
   Trash2,
+  Upload,
 } from "lucide-react";
 import type {
   AutopilotConfig,
@@ -34,6 +35,7 @@ import { AutopilotView } from "./components/AutopilotView";
 import {
   ClipDirectorView,
   type LiveClipRenderProgress,
+  type LiveClipUploadProgress,
 } from "./components/ClipDirectorView";
 import { InventoryView } from "./components/InventoryView";
 import { PriceChangesView } from "./components/PriceChangesView";
@@ -124,6 +126,7 @@ export const App: React.FC = () => {
     loadPrintedPriceMap(),
   );
   const [clipRenderProgress, setClipRenderProgress] = useState<LiveClipRenderProgress | null>(null);
+  const [clipUploadProgress, setClipUploadProgress] = useState<LiveClipUploadProgress | null>(null);
   const [photoResumeProgress, setPhotoResumeProgress] = useState<{
     active: boolean;
     pct: number;
@@ -720,6 +723,91 @@ export const App: React.FC = () => {
           </div>
         ) : (
           <>
+            {/* Live Background Clip Upload Progress Banner (persists across tabs & auto-resumes on reopen!) */}
+            {clipUploadProgress?.active &&
+              (clipUploadProgress.resumedFromDisk || !showEmbeddedClipDirector) && (
+                <div
+                  id="active-background-upload-banner"
+                  className="panel no-print"
+                  style={{
+                    marginBottom: 16,
+                    padding: "14px 18px",
+                    borderColor: clipUploadProgress.allStagedOnDisk
+                      ? "hsla(154, 64%, 44%, 0.55)"
+                      : "var(--status-sky)",
+                    background: clipUploadProgress.allStagedOnDisk
+                      ? "linear-gradient(135deg, rgba(16, 185, 129, 0.13), rgba(15, 23, 42, 0.94))"
+                      : "linear-gradient(135deg, rgba(14, 165, 233, 0.12), rgba(15, 23, 42, 0.94))",
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: 12,
+                      flexWrap: "wrap",
+                      marginBottom: 8,
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 700 }}>
+                      <Upload
+                        size={16}
+                        style={{
+                          color: clipUploadProgress.allStagedOnDisk
+                            ? "var(--status-emerald)"
+                            : "var(--status-sky)",
+                        }}
+                      />
+                      <span>
+                        Фоново качване на клипове ({clipUploadProgress.completedCount}/
+                        {clipUploadProgress.totalCount}) — {clipUploadProgress.pct}%
+                      </span>
+                    </div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      {clipUploadProgress.canTogglePip && (
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={clipUploadProgress.onTogglePip}
+                        >
+                          <Film size={13} />{" "}
+                          {clipUploadProgress.pipActive ? "Скрий фонов PiP" : "Фонов PiP режим"}
+                        </button>
+                      )}
+                      <button
+                        id="btn-banner-cancel-upload"
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        style={{
+                          borderColor: "rgba(239, 68, 68, 0.65)",
+                          background: "rgba(239, 68, 68, 0.16)",
+                          color: "#fecaca",
+                          fontWeight: 700,
+                        }}
+                        onClick={clipUploadProgress.onCancel}
+                      >
+                        ✕ Спри качването
+                      </button>
+                    </div>
+                  </div>
+                  <div style={{ fontSize: 12.5, color: "var(--text-secondary)", marginBottom: 8 }}>
+                    {clipUploadProgress.stage}
+                  </div>
+                  <div className="progress-bar-track">
+                    <div
+                      className="progress-bar-fill"
+                      style={{
+                        width: `${Math.max(4, clipUploadProgress.pct)}%`,
+                        background: clipUploadProgress.allStagedOnDisk
+                          ? "linear-gradient(90deg, #10b981, #34d399)"
+                          : undefined,
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+
             {/* Live Auto-Resumed / Background Render Progress Banner */}
             {activeTopRenderBanner && (
               <div
@@ -1104,6 +1192,7 @@ export const App: React.FC = () => {
                   setDismissedReadyJobId(null);
                 }}
                 onRenderProgressNotify={setClipRenderProgress}
+                onUploadProgressNotify={setClipUploadProgress}
                 resetStudioSignal={studioResetNonce}
                 readyDownloadsCount={readyVideoJobs.length}
                 onClearAllDownloads={handleClearAllDownloads}
