@@ -1025,21 +1025,42 @@ export const serverlessStudioApi = {
 
   async saveSettings(patch: Partial<StudioSettings>) {
     const boot = await this.bootstrap();
+    const newCloudKey =
+      patch.googleCloudTtsApiKey && !patch.googleCloudTtsApiKey.includes("••••")
+        ? patch.googleCloudTtsApiKey.trim()
+        : "";
+    const newGeminiKey =
+      patch.geminiApiKey && !patch.geminiApiKey.includes("••••")
+        ? patch.geminiApiKey.trim()
+        : "";
+    const newElevenKey =
+      patch.elevenLabsApiKey && !patch.elevenLabsApiKey.includes("••••")
+        ? patch.elevenLabsApiKey.trim()
+        : "";
+    const resolvedCloudKey = newCloudKey || boot.settings.googleCloudTtsApiKey;
+    const resolvedGeminiKey = newGeminiKey || boot.settings.geminiApiKey;
+    const resolvedElevenKey = newElevenKey || boot.settings.elevenLabsApiKey;
+
+    const explicitEngineChange =
+      patch.ttsEngine !== undefined && patch.ttsEngine !== boot.settings.ttsEngine;
+    let resolvedEngine: TtsEngineType = patch.ttsEngine || boot.settings.ttsEngine || "google_free";
+    if (!explicitEngineChange && resolvedEngine === "google_free") {
+      if (newGeminiKey && newGeminiKey !== boot.settings.geminiApiKey) {
+        resolvedEngine = "gemini_studio";
+      } else if (newElevenKey && newElevenKey !== boot.settings.elevenLabsApiKey) {
+        resolvedEngine = "elevenlabs";
+      } else if (newCloudKey && newCloudKey !== boot.settings.googleCloudTtsApiKey) {
+        resolvedEngine = "google_cloud";
+      }
+    }
+
     const next: StudioSettings = {
       ...boot.settings,
       ...patch,
-      googleCloudTtsApiKey:
-        patch.googleCloudTtsApiKey && !patch.googleCloudTtsApiKey.includes("••••")
-          ? patch.googleCloudTtsApiKey
-          : boot.settings.googleCloudTtsApiKey,
-      geminiApiKey:
-        patch.geminiApiKey && !patch.geminiApiKey.includes("••••")
-          ? patch.geminiApiKey
-          : boot.settings.geminiApiKey,
-      elevenLabsApiKey:
-        patch.elevenLabsApiKey && !patch.elevenLabsApiKey.includes("••••")
-          ? patch.elevenLabsApiKey
-          : boot.settings.elevenLabsApiKey,
+      ttsEngine: resolvedEngine,
+      googleCloudTtsApiKey: resolvedCloudKey,
+      geminiApiKey: resolvedGeminiKey,
+      elevenLabsApiKey: resolvedElevenKey,
       branding: {
         ...boot.settings.branding,
         ...(patch.branding || {}),

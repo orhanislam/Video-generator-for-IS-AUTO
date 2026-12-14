@@ -377,9 +377,9 @@ export async function submitAndPollCloudClipRender(params: {
     serverBaseUrl: base,
     jobId,
     clipsCountHint: includedClips.length,
-    hadHumanSpeechHint: includedClips.some(
-      (c) => c.hasHumanSpeech || c.audioRole === "speech",
-    ),
+    hadHumanSpeechHint:
+      params.voiceConfig.mode !== "tts_only" &&
+      includedClips.some((c) => c.hasHumanSpeech || c.audioRole === "speech"),
     hadCarSoundHint: Boolean(params.carSoundConfig.enabled),
     abortSignal: params.abortSignal,
     onProgress: params.onProgress,

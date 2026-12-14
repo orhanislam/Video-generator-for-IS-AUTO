@@ -1082,9 +1082,11 @@ export async function analyzeUploadedClip(
 export async function reanalyzeClipOptimalTrim(
   clip: LoadedDirectorClip,
   targetSpanSec = 2.25,
+  opts?: { ignoreHumanSpeech?: boolean },
 ): Promise<Partial<LoadedDirectorClip>> {
   const isMobile = isMobileConstrainedBrowser();
-  const isSpeech = clip.audioRole === "speech" || clip.hasHumanSpeech;
+  const isSpeech =
+    !opts?.ignoreHumanSpeech && (clip.audioRole === "speech" || clip.hasHumanSpeech);
   if (isSpeech || clip.audioRole === "car_sound") {
     return {};
   }

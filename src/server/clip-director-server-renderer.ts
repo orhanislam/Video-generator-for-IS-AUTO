@@ -1519,6 +1519,9 @@ async function executeServerClipRenderPipeline(
           if (studioEngine === "gemini_studio" && hasGem) engine = "gemini_studio";
           else if (studioEngine === "elevenlabs" && hasEl) engine = "elevenlabs";
           else if (studioEngine === "google_cloud" && hasCloud) engine = "google_cloud";
+          else if (studioEngine !== "google_free" && hasGem) engine = "gemini_studio";
+          else if (studioEngine !== "google_free" && hasEl) engine = "elevenlabs";
+          else if (studioEngine !== "google_free" && hasCloud) engine = "google_cloud";
           else engine = "google_free";
         } else if (choice === "elevenlabs_adam" && hasEl) {
           engine = "elevenlabs";
@@ -1708,6 +1711,8 @@ async function executeServerClipRenderPipeline(
       }
     }
 
+    const isTtsOnly = manifest.voiceConfig.mode === "tts_only";
+
     const atmosphere = analyzeVideoAtmosphereForAudio({
       requestedMode: bgCfg.ambienceMode,
       dynamicZoneCrossfade: bgCfg.dynamicZoneCrossfade,
@@ -1725,7 +1730,7 @@ async function executeServerClipRenderPipeline(
       hasEngineIntro: Boolean(
         activeEngineWindow.some((w) => w.startSec < 0.38),
       ),
-      hasHumanSpeech: timeline.speechWindows.length > 0,
+      hasHumanSpeech: !isTtsOnly && timeline.speechWindows.length > 0,
     });
     const hasCleanAmbienceBed =
       atmosphere.resolvedExteriorMode !== "none" && bgCfg.cleanBrollUnderAmbience !== false;
@@ -1785,7 +1790,7 @@ async function executeServerClipRenderPipeline(
 
       const srcDur = Math.max(0.1, seg.endSec - seg.startSec);
       const outDur = Math.max(0.1, seg.outEnd - seg.outStart);
-      if (seg.hasHumanSpeech) {
+      if (!isTtsOnly && seg.hasHumanSpeech) {
         const cleanVoice = await decodeSliceToMono48kWithFfmpeg({
           inputPath: clipPath,
           startSec: seg.startSec,
@@ -1828,7 +1833,7 @@ async function executeServerClipRenderPipeline(
             Math.max(0.35, Math.min(1.35, manifest.carSoundConfig.volume || 1.0)) * (0.85 / peak);
           addMonoIntoStereoAt(engClipPcm, seg.outStart, outDur, Math.min(2.8, vol), false, 0.016);
         }
-      } else if (seg.audioRole === "broll") {
+      } else if (!isTtsOnly && seg.audioRole === "broll") {
         const broll = await decodeSliceToMono48kWithFfmpeg({
           inputPath: clipPath,
           startSec: seg.startSec,
@@ -1964,10 +1969,12 @@ async function executeServerClipRenderPipeline(
         level: bgCfg.level,
         voiceReferencePcm: voiceRefPcm,
         engineWindows: activeEngineWindow,
-        speechWindows: timeline.speechWindows.map((sw) => ({
-          startSec: sw.outStart,
-          endSec: sw.outEnd,
-        })),
+        speechWindows: isTtsOnly
+          ? []
+          : timeline.speechWindows.map((sw) => ({
+              startSec: sw.outStart,
+              endSec: sw.outEnd,
+            })),
         outroStartSec: timeline.outroDurationSec > 0 ? timeline.bodyDurationSec : null,
       });
       if (atmosStereo.hasOutput) {

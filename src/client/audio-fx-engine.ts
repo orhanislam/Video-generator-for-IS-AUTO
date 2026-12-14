@@ -1025,6 +1025,8 @@ export async function mixMasterTimelineAudio(params: {
     }
   }
 
+  const isTtsOnly = voiceConfig.mode === "tts_only";
+
   const atmosphere = analyzeVideoAtmosphereForAudio({
     requestedMode: bgCfg.ambienceMode,
     dynamicZoneCrossfade: bgCfg.dynamicZoneCrossfade,
@@ -1036,7 +1038,7 @@ export async function mixMasterTimelineAudio(params: {
     hasEngineIntro: Boolean(
       activeEngineWindow.some((w) => w.startSec < 0.38),
     ),
-    hasHumanSpeech: timeline.speechWindows.length > 0,
+    hasHumanSpeech: !isTtsOnly && timeline.speechWindows.length > 0,
   });
 
   const hasCleanAmbienceBed =
@@ -1050,7 +1052,7 @@ export async function mixMasterTimelineAudio(params: {
       voiceConfig.aiVoiceChoice !== "none",
   );
 
-  // 1. Place EVERY clip's audio (human voice cleaned at 100%, engine startup/rev clips mastered at 48kHz crystal clarity, B-roll wind-filtered)
+  // 1. Place clip audio (in tts_only mode, ONLY dedicated car engine clips play — zero human voices or raw B-roll mic chatter!)
   for (const seg of timeline.segments) {
     // If processed car sound replaces this clip's raw noisy audio, skip the raw track here
     if (
@@ -1063,7 +1065,7 @@ export async function mixMasterTimelineAudio(params: {
     const rawClipBuf = clipAudioMap.get(seg.clipIndex);
     if (!rawClipBuf || !seg.keepOriginalAudio) continue;
 
-    if (seg.hasHumanSpeech) {
+    if (!isTtsOnly && seg.hasHumanSpeech) {
       params.onProgress?.(`Изчиствам и усилвам гласа в Клип ${seg.clipIndex + 1}...`);
       const cleanVoice = await processHumanVoiceSegment(
         rawClipBuf,
@@ -1146,7 +1148,7 @@ export async function mixMasterTimelineAudio(params: {
         Math.min(cleanClipEngine.duration, Math.max(0.1, seg.outEnd - seg.outStart)),
       );
       hasAnyAudio = true;
-    } else if (seg.audioRole === "broll") {
+    } else if (!isTtsOnly && seg.audioRole === "broll") {
       // Strip low-frequency phone-mic wind buffeting & high tire hiss; when clean studio ambience bed is active,
       // attenuate raw mic floor further so clip-to-clip street hiss jumps never clash with the natural atmosphere!
       const slicedBroll = await sliceAudioBuffer(rawClipBuf, seg.startSec, seg.endSec, MASTER_SAMPLE_RATE);
@@ -1322,10 +1324,12 @@ export async function mixMasterTimelineAudio(params: {
         level: bgCfg.level,
         voiceReferencePcm: voiceRefPcm,
         engineWindows: activeEngineWindow,
-        speechWindows: timeline.speechWindows.map((sw) => ({
-          startSec: sw.outStart,
-          endSec: sw.outEnd,
-        })),
+        speechWindows: isTtsOnly
+          ? []
+          : timeline.speechWindows.map((sw) => ({
+              startSec: sw.outStart,
+              endSec: sw.outEnd,
+            })),
         outroStartSec: timeline.outroDurationSec > 0 ? timeline.bodyDurationSec : null,
       });
 

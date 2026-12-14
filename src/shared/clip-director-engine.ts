@@ -336,7 +336,11 @@ export interface ClipOpticalSummary {
   needsVisualFrameRefresh?: boolean;
 }
 
-export type VoiceMixMode = "smart_human_first" | "human_only" | "ai_narrator_lead";
+export type VoiceMixMode =
+  | "tts_only"
+  | "smart_human_first"
+  | "human_only"
+  | "ai_narrator_lead";
 export type AiVoiceChoice =
   | "photo_studio"
   | "borislav"
@@ -345,6 +349,14 @@ export type AiVoiceChoice =
   | "gemini_female"
   | "elevenlabs_adam"
   | "none";
+
+export function isTtsOnlyVoiceMode(mode?: VoiceMixMode | null): boolean {
+  return mode === "tts_only";
+}
+
+export function isHumanSpeechAllowedInVoiceMode(mode?: VoiceMixMode | null): boolean {
+  return mode !== "tts_only";
+}
 
 export interface VoiceMixConfig {
   mode: VoiceMixMode;
@@ -358,7 +370,7 @@ export interface VoiceMixConfig {
 }
 
 export const DEFAULT_VOICE_MIX_CONFIG: VoiceMixConfig = {
-  mode: "smart_human_first",
+  mode: "tts_only",
   aiVoiceChoice: "photo_studio",
   voiceBoost: 1.18,
   noiseReduction: 0.65,
@@ -3158,9 +3170,11 @@ export function buildAllClipsTimeline(params: {
             ? 3.5
             : 4.4;
 
+  const allowClipHumanSpeech = isHumanSpeechAllowedInVoiceMode(params.voiceConfig.mode);
   const isClipSpeech = (clip: ClipOpticalSummary): boolean =>
-    clip.audioRole === "speech" ||
-    (clip.hasHumanSpeech && clip.audioRole !== "car_sound" && params.voiceConfig.preserveAllSpeech);
+    allowClipHumanSpeech &&
+    (clip.audioRole === "speech" ||
+      (clip.hasHumanSpeech && clip.audioRole !== "car_sound" && params.voiceConfig.preserveAllSpeech));
 
   const isClipCarSound = (clip: ClipOpticalSummary): boolean => {
     const speech = isClipSpeech(clip);
@@ -3999,12 +4013,7 @@ export function buildAllClipsTimeline(params: {
     deficit = targetBody - calcBodyDur();
     if (deficit > 0.35) {
       const brollPool = enabledClips.filter(
-        (c) =>
-          !(
-            c.audioRole === "speech" ||
-            (c.engineEventRole && c.engineEventRole !== "none") ||
-            (c.hasHumanSpeech && c.audioRole !== "car_sound" && params.voiceConfig.preserveAllSpeech)
-          ),
+        (c) => !(isClipSpeech(c) || (c.engineEventRole && c.engineEventRole !== "none")),
       );
       const fallbackPool = brollPool.length > 0 ? brollPool : enabledClips;
       let passIdx = 0;

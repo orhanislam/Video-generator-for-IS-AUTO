@@ -4052,7 +4052,8 @@ export async function renderUnifiedClipVideo(
       durationSec: effectiveTimeline.totalDurationSec,
       sizeMb,
       clipsRenderedCount: effectiveTimeline.includedClipIndices.length,
-      hadHumanSpeech: effectiveTimeline.speechWindows.length > 0,
+      hadHumanSpeech:
+        input.voiceConfig.mode !== "tts_only" && effectiveTimeline.speechWindows.length > 0,
       hadCarSound: Boolean(effectiveTimeline.carSoundSchedule && input.carSoundRawBuffer),
       ttsLabel: ttsResult.label,
     };

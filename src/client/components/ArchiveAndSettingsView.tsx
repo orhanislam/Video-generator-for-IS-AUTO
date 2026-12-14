@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   Copy,
   Download,
@@ -15,6 +15,7 @@ import type {
   HalalAudioLevel,
   RenderedVideoJob,
   StudioSettings,
+  TtsEngineType,
 } from "../../shared/types";
 import { downloadMediaSafely } from "../video-download";
 
@@ -38,6 +39,9 @@ export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
   onResetVideoStudio,
 }) => {
   const [form, setForm] = useState<StudioSettings>(settings);
+  useEffect(() => {
+    setForm(settings);
+  }, [settings]);
   const [saving, setSaving] = useState(false);
   const [publishingId, setPublishingId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
@@ -486,6 +490,33 @@ export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
           </div>
 
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <div className="form-group">
+              <label className="form-label" htmlFor="settings-tts-engine">
+                Премиум БГ TTS глас по подразбиране (Видео & Фото Студио)
+              </label>
+              <select
+                id="settings-tts-engine"
+                className="form-select"
+                value={form.ttsEngine}
+                onChange={(e) =>
+                  setForm({ ...form, ttsEngine: e.target.value as TtsEngineType })
+                }
+              >
+                <option value="gemini_studio">
+                  Google AI Studio / Gemini TTS — Charon + Shure SM7B (Глас №1 от IslamicReels)
+                </option>
+                <option value="elevenlabs">
+                  ElevenLabs Multilingual v2 — Adam + Shure SM7B (Глас №2 от IslamicReels)
+                </option>
+                <option value="google_free">
+                  Борислав Neural — Вграден БГ студиен глас (SM7B Master — без ключ)
+                </option>
+                <option value="google_cloud">
+                  Google Cloud Text-to-Speech API (bg-BG — с ключ)
+                </option>
+              </select>
+            </div>
+
             <div className="form-group">
               <label className="form-label">
                 Google Gemini Studio API ключ — Глас №1 от IslamicReels (Charon + Shure SM7B){" "}

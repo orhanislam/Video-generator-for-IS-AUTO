@@ -481,22 +481,40 @@ export function migrateLegacyClipSessionAudioAndVoice(
   voiceConfig: VoiceMixConfig;
   backgroundAudioConfig?: ClipBackgroundAudioConfig;
 } {
-  if ((schemaVersion ?? 1) >= 3) {
+  const ver = schemaVersion ?? 1;
+  if (ver >= 6) {
     return { voiceConfig, backgroundAudioConfig };
   }
-  const migratedVoice: VoiceMixConfig =
-    voiceConfig && (!voiceConfig.aiVoiceChoice || voiceConfig.aiVoiceChoice === "borislav")
-      ? { ...voiceConfig, aiVoiceChoice: "photo_studio" }
-      : voiceConfig;
-  const migratedBg: ClipBackgroundAudioConfig | undefined = backgroundAudioConfig
-    ? {
-        ...backgroundAudioConfig,
-        level:
-          !backgroundAudioConfig.level || backgroundAudioConfig.level === "subtle"
-            ? "medium"
-            : backgroundAudioConfig.level,
-      }
-    : undefined;
+
+  let migratedVoice: VoiceMixConfig = voiceConfig;
+  if (migratedVoice) {
+    const upgradeVoiceChoice =
+      !migratedVoice.aiVoiceChoice || migratedVoice.aiVoiceChoice === "borislav";
+    // Legacy v1..v5 defaulted to `smart_human_first`; upgrade untouched default sessions to `tts_only`
+    // while preserving explicit human-only or custom narrator choices (and preserving v6+ user choices!).
+    const upgradeModeToTtsOnly =
+      !migratedVoice.mode || migratedVoice.mode === "smart_human_first";
+
+    if (upgradeVoiceChoice || upgradeModeToTtsOnly) {
+      migratedVoice = {
+        ...migratedVoice,
+        ...(upgradeVoiceChoice ? { aiVoiceChoice: "photo_studio" } : {}),
+        ...(upgradeModeToTtsOnly ? { mode: "tts_only" } : {}),
+      };
+    }
+  }
+
+  const migratedBg: ClipBackgroundAudioConfig | undefined =
+    ver < 3 && backgroundAudioConfig
+      ? {
+          ...backgroundAudioConfig,
+          level:
+            !backgroundAudioConfig.level || backgroundAudioConfig.level === "subtle"
+              ? "medium"
+              : backgroundAudioConfig.level,
+        }
+      : backgroundAudioConfig;
+
   return {
     voiceConfig: migratedVoice,
     backgroundAudioConfig: migratedBg,
@@ -632,7 +650,7 @@ export async function saveClipStudioSessionToIdb(params: {
     await pruneOrphanBinaryChunks(db, activeBinaryIds);
 
     const record: PersistedClipStudioSession = {
-      schemaVersion: 5,
+      schemaVersion: 6,
       savedAt: Date.now(),
       selectedCarId: params.selectedCarId,
       customTitle: params.customTitle,

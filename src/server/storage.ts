@@ -33,12 +33,20 @@ export function isMaskedSecret(val?: string | null): boolean {
   return val.includes("••••") || val === MASKED_SECRET;
 }
 
+const DEFAULT_PREMIUM_TTS_ENGINE: StudioSettings["ttsEngine"] = process.env.GEMINI_API_KEY
+  ? "gemini_studio"
+  : process.env.ELEVENLABS_API_KEY
+    ? "elevenlabs"
+    : process.env.GOOGLE_CLOUD_TTS_API_KEY
+      ? "google_cloud"
+      : "google_free";
+
 export const DEFAULT_SETTINGS: StudioSettings = {
   dealerUrl: "https://isautovarna.mobile.bg",
   mobileBgProxyUrl: process.env.MOBILE_BG_PROXY_URL || "",
   maxScanCars: 18,
   strictOutdoorOnly: true,
-  ttsEngine: "google_free",
+  ttsEngine: DEFAULT_PREMIUM_TTS_ENGINE,
   googleCloudTtsApiKey: process.env.GOOGLE_CLOUD_TTS_API_KEY || "",
   googleCloudVoiceName: "bg-BG-Standard-A",
   geminiApiKey: process.env.GEMINI_API_KEY || "",
@@ -72,7 +80,7 @@ export const DEFAULT_AUTOPILOT: AutopilotConfig = {
   autoScanBeforeRun: true,
   aspectRatio: "9:16",
   framingMode: "cinema_stage",
-  ttsEngine: "google_free",
+  ttsEngine: DEFAULT_PREMIUM_TTS_ENGINE,
   uploadPostEnabled: true,
   uploadPostApiKey: process.env.UPLOAD_POST_API_KEY || "",
   uploadPostUser: process.env.UPLOAD_POST_USER || "isautovarna",
@@ -143,24 +151,42 @@ export async function readSettings(): Promise<StudioSettings> {
 
 export async function saveSettings(patch: Partial<StudioSettings>): Promise<StudioSettings> {
   const current = await readSettings();
+  const nextCloudKey = isMaskedSecret(patch.googleCloudTtsApiKey)
+    ? current.googleCloudTtsApiKey
+    : patch.googleCloudTtsApiKey !== undefined
+      ? patch.googleCloudTtsApiKey.trim()
+      : current.googleCloudTtsApiKey;
+  const nextGeminiKey = isMaskedSecret(patch.geminiApiKey)
+    ? current.geminiApiKey
+    : patch.geminiApiKey !== undefined
+      ? patch.geminiApiKey.trim()
+      : current.geminiApiKey;
+  const nextElevenKey = isMaskedSecret(patch.elevenLabsApiKey)
+    ? current.elevenLabsApiKey
+    : patch.elevenLabsApiKey !== undefined
+      ? patch.elevenLabsApiKey.trim()
+      : current.elevenLabsApiKey;
+
+  const explicitEngineChange =
+    patch.ttsEngine !== undefined && patch.ttsEngine !== current.ttsEngine;
+  let resolvedEngine = patch.ttsEngine || current.ttsEngine;
+  if (!explicitEngineChange && resolvedEngine === "google_free") {
+    if (nextGeminiKey && nextGeminiKey !== current.geminiApiKey) {
+      resolvedEngine = "gemini_studio";
+    } else if (nextElevenKey && nextElevenKey !== current.elevenLabsApiKey) {
+      resolvedEngine = "elevenlabs";
+    } else if (nextCloudKey && nextCloudKey !== current.googleCloudTtsApiKey) {
+      resolvedEngine = "google_cloud";
+    }
+  }
+
   const next: StudioSettings = {
     ...current,
     ...patch,
-    googleCloudTtsApiKey: isMaskedSecret(patch.googleCloudTtsApiKey)
-      ? current.googleCloudTtsApiKey
-      : patch.googleCloudTtsApiKey !== undefined
-        ? patch.googleCloudTtsApiKey.trim()
-        : current.googleCloudTtsApiKey,
-    geminiApiKey: isMaskedSecret(patch.geminiApiKey)
-      ? current.geminiApiKey
-      : patch.geminiApiKey !== undefined
-        ? patch.geminiApiKey.trim()
-        : current.geminiApiKey,
-    elevenLabsApiKey: isMaskedSecret(patch.elevenLabsApiKey)
-      ? current.elevenLabsApiKey
-      : patch.elevenLabsApiKey !== undefined
-        ? patch.elevenLabsApiKey.trim()
-        : current.elevenLabsApiKey,
+    ttsEngine: resolvedEngine,
+    googleCloudTtsApiKey: nextCloudKey,
+    geminiApiKey: nextGeminiKey,
+    elevenLabsApiKey: nextElevenKey,
     branding: {
       ...current.branding,
       ...(patch.branding || {}),

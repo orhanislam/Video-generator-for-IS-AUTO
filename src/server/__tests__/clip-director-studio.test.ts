@@ -69,9 +69,10 @@ function testAllClipsIncludedGuarantee() {
   );
 
   // Even if AI suggestions only return 2 of the 7 clips, ALL 7 MUST appear in the final timeline!
+  // When user selects `smart_human_first` (video with person), human speech clips are preserved at 1.0x with narrator ducking.
   const timeline = buildAllClipsTimeline({
     clips,
-    voiceConfig: DEFAULT_VOICE_MIX_CONFIG,
+    voiceConfig: { ...DEFAULT_VOICE_MIX_CONFIG, mode: "smart_human_first" },
     carSoundConfig: DEFAULT_CAR_SOUND_CONFIG,
     ttsDurationSec: 12,
     outroEnabled: true,
@@ -179,7 +180,7 @@ function testCarEnginePeakAndPlacement() {
   // Auto-smart should place the car sound on clip 1 (the non-speech B-roll!) instead of talking over clip 0!
   const tl = buildAllClipsTimeline({
     clips,
-    voiceConfig: DEFAULT_VOICE_MIX_CONFIG,
+    voiceConfig: { ...DEFAULT_VOICE_MIX_CONFIG, mode: "smart_human_first" },
     carSoundConfig: {
       ...DEFAULT_CAR_SOUND_CONFIG,
       enabled: true,

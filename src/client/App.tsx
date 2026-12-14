@@ -1151,7 +1151,7 @@ export const App: React.FC = () => {
                   <Film size={16} />
                   <div>
                     <strong>Рендер с Видео Клипове (Всички клипове + Интериор AI)</strong>
-                    <span>Човешки глас • Звук на двигателя с ефект • WebGL2 Pro Color Grading</span>
+                    <span>Премиум БГ TTS по подразбиране (+ избор за видео с човек) • Звук двигател • Pro Color Grading</span>
                   </div>
                 </button>
                 <button

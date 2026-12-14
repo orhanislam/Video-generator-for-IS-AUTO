@@ -1656,7 +1656,7 @@ export async function synthesizeClipDirectorStudioNarration(params: {
   };
 
   if (params.voiceChoice === "photo_studio") {
-    // 1:1 Identical Voice Engine & Voice ID as Photo Studio (`StudioEditorView` / `renderCarVideoInBrowser`)
+    // 1:1 Identical Premium Studio Voice Engine & Voice ID as Photo Studio (`StudioEditorView` / `renderCarVideoInBrowser`)
     const preferredEngine: TtsEngineType =
       params.photoStudioEngine ||
       (hasGemKey
@@ -1678,6 +1678,21 @@ export async function synthesizeClipDirectorStudioNarration(params: {
         voiceName: params.elevenLabsVoiceId || DEFAULT_ELEVENLABS_VOICE_ID,
       });
     } else if (preferredEngine === "google_cloud" && hasCloudKey) {
+      pushUniquePlan({
+        engine: "google_cloud",
+        voiceName: params.googleCloudVoiceName || "bg-BG-Standard-A",
+      });
+    } else if (preferredEngine !== "google_free" && hasGemKey) {
+      pushUniquePlan({
+        engine: "gemini_studio",
+        voiceName: exactStudioGeminiVoice,
+      });
+    } else if (preferredEngine !== "google_free" && hasElKey) {
+      pushUniquePlan({
+        engine: "elevenlabs",
+        voiceName: params.elevenLabsVoiceId || DEFAULT_ELEVENLABS_VOICE_ID,
+      });
+    } else if (preferredEngine !== "google_free" && hasCloudKey) {
       pushUniquePlan({
         engine: "google_cloud",
         voiceName: params.googleCloudVoiceName || "bg-BG-Standard-A",

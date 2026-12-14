@@ -332,26 +332,6 @@ function drawWaveformCanvas(
   }
 }
 
-function resolveDefaultAiVoiceFromSettings(settings: StudioSettings): AiVoiceChoice {
-  const hasGem = Boolean(
-    settings.geminiApiKey &&
-      settings.geminiApiKey.trim().length >= 12 &&
-      !settings.geminiApiKey.includes("••••"),
-  );
-  const hasEl = Boolean(
-    settings.elevenLabsApiKey &&
-      settings.elevenLabsApiKey.trim().length >= 12 &&
-      !settings.elevenLabsApiKey.includes("••••"),
-  );
-  if (settings.ttsEngine === "gemini_studio" && hasGem) {
-    return settings.geminiVoiceName === "Aoede" ? "gemini_female" : "gemini_male";
-  }
-  if (settings.ttsEngine === "elevenlabs" && hasEl) {
-    return "elevenlabs_adam";
-  }
-  return "borislav";
-}
-
 export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   selectedCar,
   inventory,
@@ -405,10 +385,9 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   const gradePreviewCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const sharedGraderRef = useRef<WebGlColorGrader | null>(null);
 
-  // Human Voice & AI Narrator state (defaults to Photo Studio's configured natural voice!)
+  // Premium TTS & optional Human Voice state (defaults strictly to Premium TTS Only — 1:1 with Photo Studio!)
   const [voiceConfig, setVoiceConfig] = useState<VoiceMixConfig>(() => ({
     ...DEFAULT_VOICE_MIX_CONFIG,
-    aiVoiceChoice: resolveDefaultAiVoiceFromSettings(settings),
   }));
   const [voiceoverText, setVoiceoverText] = useState("");
   const [voiceAuditionState, setVoiceAuditionState] = useState<
@@ -605,8 +584,9 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
               const untouched =
                 c.trimStartSec <= 0.03 && Math.abs((c.trimEndSec || c.duration) - c.duration) <= 0.06;
               if (
-                !c.hasHumanSpeech &&
-                c.audioRole === "broll" &&
+                ((saved.voiceConfig?.mode ?? "tts_only") === "tts_only"
+                  ? c.audioRole !== "car_sound"
+                  : !c.hasHumanSpeech && c.audioRole === "broll") &&
                 c.duration >= 2.4 &&
                 (untouched || c.autoTrimApplied)
               ) {
@@ -1712,7 +1692,9 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         setAnalyzingMsg(
           `✂️ Изрязвам най-острия и стабилен момент в Клип ${i + 1} / ${clips.length} (${c.filename})...`,
         );
-        const patch = await reanalyzeClipOptimalTrim(c, targetSpan);
+        const patch = await reanalyzeClipOptimalTrim(c, targetSpan, {
+          ignoreHumanSpeech: voiceConfig.mode === "tts_only",
+        });
         if (analysisAbortGenRef.current !== myGen) return;
         updated.push({ ...c, ...patch, clipIndex: i });
       }
@@ -2005,7 +1987,6 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     setColorGrade(DEFAULT_COLOR_GRADE_CONFIG);
     setVoiceConfig({
       ...DEFAULT_VOICE_MIX_CONFIG,
-      aiVoiceChoice: resolveDefaultAiVoiceFromSettings(settings),
     });
     setBackgroundAudioConfig({
       ...DEFAULT_CLIP_BACKGROUND_AUDIO_CONFIG,
@@ -2258,9 +2239,9 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
             serverBaseUrl: cp.cloudServerUrl || settings.cloudRenderServerUrl || "",
             jobId: cp.cloudJobId,
             clipsCountHint: activeIncluded.length || 1,
-            hadHumanSpeechHint: activeIncluded.some(
-              (c) => c.hasHumanSpeech || c.audioRole === "speech",
-            ),
+            hadHumanSpeechHint:
+              effVoiceCfg.mode !== "tts_only" &&
+              activeIncluded.some((c) => c.hasHumanSpeech || c.audioRole === "speech"),
             hadCarSoundHint: Boolean(effCarSoundCfg.enabled),
             abortSignal: abortCtrl.signal,
             onProgress: (pct, stage) => {
@@ -2558,10 +2539,16 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
               🛋️ {interiorClipsCount} Интериор
             </span>
           )}
-          {speechClipCount > 0 && (
-            <span className="spec-chip" style={{ color: "var(--status-emerald)", fontWeight: 700 }}>
-              <Mic size={13} /> {speechClipCount} с говор
+          {voiceConfig.mode === "tts_only" ? (
+            <span className="spec-chip" style={{ color: "var(--status-sky)", fontWeight: 700 }}>
+              <Volume2 size={13} /> Само Премиум TTS
             </span>
+          ) : (
+            speechClipCount > 0 && (
+              <span className="spec-chip" style={{ color: "var(--status-emerald)", fontWeight: 700 }}>
+                <Mic size={13} /> {speechClipCount} с говор
+              </span>
+            )
           )}
           {carSoundConfig.enabled && carSoundRawBuffer && (
             <span className="spec-chip" style={{ color: "var(--status-amber)", fontWeight: 700 }}>
@@ -3161,11 +3148,20 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                               )}
 
                               {clip.hasHumanSpeech ? (
-                                <span className="clip-speech-pill">
-                                  <Mic size={11} /> Говор (
-                                  {clip.speechIntervals[0]?.startSec.toFixed(1)}s–
-                                  {clip.speechIntervals[clip.speechIntervals.length - 1]?.endSec.toFixed(1)}s)
-                                </span>
+                                voiceConfig.mode === "tts_only" ? (
+                                  <span
+                                    className="clip-audio-pill"
+                                    title="Открит е говор в клипа, но е заглушен по подразбиране (режим «Само Премиум TTS»). Изберете «Видео с човек» в Секция 4 или натиснете «Говор», ако снимате видео с човек."
+                                  >
+                                    🔇 Говор заглушен (TTS)
+                                  </span>
+                                ) : (
+                                  <span className="clip-speech-pill">
+                                    <Mic size={11} /> Говор (
+                                    {clip.speechIntervals[0]?.startSec.toFixed(1)}s–
+                                    {clip.speechIntervals[clip.speechIntervals.length - 1]?.endSec.toFixed(1)}s)
+                                  </span>
+                                )
                               ) : clip.engineEventRole === "startup" ? (
                                 <span className="clip-speech-pill" title="Открито запалване на двигателя (автоматично се поставя преди подаване на газ)">
                                   🔑 Запалване (48kHz)
@@ -3238,6 +3234,15 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                                   className={`role-chip ${clip.audioRole === r.id ? "active" : ""}`}
                                   onClick={() => {
                                     updateClip(i, { audioRole: r.id });
+                                    if (r.id === "speech" && voiceConfig.mode === "tts_only") {
+                                      setVoiceConfig((prev) => ({
+                                        ...prev,
+                                        mode: "smart_human_first",
+                                      }));
+                                      setCarSoundNotice(
+                                        `🎙️ Включен е гласът на човека за Клип ${i + 1} (режим „Видео с човек + Премиум TTS“). Можете да изберете „Само гласът на човека“ или обратно „Само Премиум TTS“ в Секция 4.`,
+                                      );
+                                    }
                                     if (r.id === "car_sound" && clip.audioBuffer) {
                                       handleUseClipAsCarSound(clip);
                                     }
@@ -3519,15 +3524,17 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
             </div>
           </section>
 
-          {/* 4. HUMAN VOICE CLARITY & AI NARRATOR STUDIO */}
+          {/* 4. PREMIUM BG TTS & OPTIONAL HUMAN VOICE STUDIO */}
           <section className="panel">
             <div className="panel-header">
               <div>
                 <h2 style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <Mic size={17} style={{ color: "var(--status-sky)" }} />
-                  4. Глас на човека & БГ Озвучаване (Екстериор + Интериор)
+                  <Volume2 size={17} style={{ color: "var(--status-sky)" }} />
+                  4. Премиум БГ TTS Озвучаване & Видео с човек (IS AUTO)
                 </h2>
-                <p>Запазва, изчиства и усилва гласа на говорещия в клиповете — никога не се заглушава!</p>
+                <p>
+                  По подразбиране във видеото говори САМО Премиум БГ TTS (гласовете от клиповете се заглушават). За клипове от IS AUTO с човек изберете режим с човешки глас.
+                </p>
               </div>
             </div>
 
@@ -3536,19 +3543,19 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                 {(
                   [
                     {
-                      id: "smart_human_first",
-                      title: "🎙️ Умен микс (Препоръчан)",
-                      desc: "Гласът на човека е 100% на преден план; AI дикторът се заглушава автоматично докато говориш",
+                      id: "tts_only",
+                      title: "🎙️ Само Премиум TTS (По подразбиране)",
+                      desc: "Във видеото говори само Премиум БГ TTS — всички гласове и шум от клиповете се заглушават напълно (+ чист звук на двигателя, ако има)",
                     },
                     {
                       id: "human_only",
-                      title: "🗣️ Само гласът на човека",
-                      desc: "Без AI диктор — само твоят студийно изчистен глас от клиповете (+ звук на колата)",
+                      title: "🗣️ Видео с човек (Само гласът на човека)",
+                      desc: "Когато качваш видео от IS AUTO, заснето с човек — без TTS диктор, само твоят студийно изчистен глас (+ звук на колата)",
                     },
                     {
-                      id: "ai_narrator_lead",
-                      title: "🎧 AI Диктор + реален звук",
-                      desc: "Български диктор води рекламата, а реалният звук от клиповете остава меко на фон",
+                      id: "smart_human_first",
+                      title: "🎛️ Видео с човек + Премиум TTS микс",
+                      desc: "За видео с човек + AI диктор — гласът на човека е 100% на преден план, а Премиум TTS говори само в паузите без говор",
                     },
                   ] as Array<{ id: VoiceMixMode; title: string; desc: string }>
                 ).map((m) => (
@@ -3556,7 +3563,15 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                     key={m.id}
                     type="button"
                     className={`voice-mode-card ${voiceConfig.mode === m.id ? "active" : ""}`}
-                    onClick={() => setVoiceConfig((prev) => ({ ...prev, mode: m.id }))}
+                    onClick={() =>
+                      setVoiceConfig((prev) => ({
+                        ...prev,
+                        mode: m.id,
+                        ...(m.id === "tts_only" && prev.aiVoiceChoice === "none"
+                          ? { aiVoiceChoice: "photo_studio" }
+                          : {}),
+                      }))
+                    }
                   >
                     <strong>{m.title}</strong>
                     <span>{m.desc}</span>
@@ -3564,81 +3579,135 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                 ))}
               </div>
 
-              <div className="fine-sliders-grid">
-                <label className="slider-control">
-                  <div className="slider-head">
-                    <span>Усилване на човешкия глас</span>
-                    <strong>{Math.round(voiceConfig.voiceBoost * 100)}%</strong>
+              {voiceConfig.mode === "tts_only" && speechClipCount > 0 && (
+                <div
+                  className="alert-banner info"
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    flexWrap: "wrap",
+                    gap: 10,
+                    fontSize: 12.2,
+                    padding: "9px 12px",
+                  }}
+                >
+                  <span>
+                    🔇 Засечен е говор в <strong>{speechClipCount}</strong> клип(а), но е заглушен в режим{" "}
+                    <strong>„Само Премиум TTS“</strong>. Ако видеото е заснето с човек от IS AUTO:
+                  </span>
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() =>
+                        setVoiceConfig((prev) => ({ ...prev, mode: "human_only" }))
+                      }
+                    >
+                      🗣️ Само гласът на човека
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() =>
+                        setVoiceConfig((prev) => ({ ...prev, mode: "smart_human_first" }))
+                      }
+                    >
+                      🎛️ Човек + TTS микс
+                    </button>
                   </div>
-                  <input
-                    type="range"
-                    min={70}
-                    max={160}
-                    value={Math.round(voiceConfig.voiceBoost * 100)}
-                    onChange={(e) =>
-                      setVoiceConfig((prev) => ({ ...prev, voiceBoost: Number(e.target.value) / 100 }))
-                    }
-                  />
-                </label>
+                </div>
+              )}
 
-                <label className="slider-control">
-                  <div className="slider-head">
-                    <span>Изчистване на вятър / шум</span>
-                    <strong>{Math.round(voiceConfig.noiseReduction * 100)}%</strong>
+              {voiceConfig.mode !== "tts_only" && (
+                <>
+                  <div className="fine-sliders-grid">
+                    <label className="slider-control">
+                      <div className="slider-head">
+                        <span>Усилване на човешкия глас</span>
+                        <strong>{Math.round(voiceConfig.voiceBoost * 100)}%</strong>
+                      </div>
+                      <input
+                        type="range"
+                        min={70}
+                        max={160}
+                        value={Math.round(voiceConfig.voiceBoost * 100)}
+                        onChange={(e) =>
+                          setVoiceConfig((prev) => ({
+                            ...prev,
+                            voiceBoost: Number(e.target.value) / 100,
+                          }))
+                        }
+                      />
+                    </label>
+
+                    <label className="slider-control">
+                      <div className="slider-head">
+                        <span>Изчистване на вятър / шум</span>
+                        <strong>{Math.round(voiceConfig.noiseReduction * 100)}%</strong>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        value={Math.round(voiceConfig.noiseReduction * 100)}
+                        onChange={(e) =>
+                          setVoiceConfig((prev) => ({
+                            ...prev,
+                            noiseReduction: Number(e.target.value) / 100,
+                          }))
+                        }
+                      />
+                    </label>
                   </div>
-                  <input
-                    type="range"
-                    min={0}
-                    max={100}
-                    value={Math.round(voiceConfig.noiseReduction * 100)}
-                    onChange={(e) =>
-                      setVoiceConfig((prev) => ({
-                        ...prev,
-                        noiseReduction: Number(e.target.value) / 100,
-                      }))
-                    }
-                  />
-                </label>
-              </div>
 
-              <div style={{ display: "flex", flexWrap: "wrap", gap: 10 }}>
-                <label className="toggle-pill">
-                  <input
-                    type="checkbox"
-                    checked={voiceConfig.clarityEq}
-                    onChange={(e) =>
-                      setVoiceConfig((prev) => ({ ...prev, clarityEq: e.target.checked }))
-                    }
-                  />
-                  <span>Студиен Vocal EQ (яснота на речта)</span>
-                </label>
-                <label className="toggle-pill">
-                  <input
-                    type="checkbox"
-                    checked={voiceConfig.autoNormalize}
-                    onChange={(e) =>
-                      setVoiceConfig((prev) => ({ ...prev, autoNormalize: e.target.checked }))
-                    }
-                  />
-                  <span>Авто-изравняване на силата между клиповете</span>
-                </label>
-                <label className="toggle-pill">
-                  <input
-                    type="checkbox"
-                    checked={voiceConfig.preserveAllSpeech}
-                    onChange={(e) =>
-                      setVoiceConfig((prev) => ({ ...prev, preserveAllSpeech: e.target.checked }))
-                    }
-                  />
-                  <span>Никога не реже изречение по средата</span>
-                </label>
-              </div>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 10 }}>
+                    <label className="toggle-pill">
+                      <input
+                        type="checkbox"
+                        checked={voiceConfig.clarityEq}
+                        onChange={(e) =>
+                          setVoiceConfig((prev) => ({ ...prev, clarityEq: e.target.checked }))
+                        }
+                      />
+                      <span>Студиен Vocal EQ (яснота на речта)</span>
+                    </label>
+                    <label className="toggle-pill">
+                      <input
+                        type="checkbox"
+                        checked={voiceConfig.autoNormalize}
+                        onChange={(e) =>
+                          setVoiceConfig((prev) => ({ ...prev, autoNormalize: e.target.checked }))
+                        }
+                      />
+                      <span>Авто-изравняване на силата между клиповете</span>
+                    </label>
+                    <label className="toggle-pill">
+                      <input
+                        type="checkbox"
+                        checked={voiceConfig.preserveAllSpeech}
+                        onChange={(e) =>
+                          setVoiceConfig((prev) => ({
+                            ...prev,
+                            preserveAllSpeech: e.target.checked,
+                          }))
+                        }
+                      />
+                      <span>Никога не реже изречение по средата</span>
+                    </label>
+                  </div>
+                </>
+              )}
 
               {voiceConfig.mode !== "human_only" && (
                 <div className="narrator-subbox">
                   <div className="two-col-form" style={{ marginBottom: 10 }}>
                     <label className="form-field">
-                      <span>AI БГ Диктор (в паузите без говор)</span>
+                      <span>
+                        {voiceConfig.mode === "tts_only"
+                          ? "Премиум БГ TTS Диктор (говори сам във видеото)"
+                          : "Премиум БГ TTS Диктор (в паузите без говор)"}
+                      </span>
                       <select
                         className="form-select"
                         value={voiceConfig.aiVoiceChoice}
@@ -3650,22 +3719,29 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                         }
                       >
                         <option value="photo_studio">
-                          Същият глас като при снимките (
-                          {settings.ttsEngine === "gemini_studio"
+                          ⭐ Премиум БГ TTS (
+                          {settings.ttsEngine === "gemini_studio" &&
+                          (settings.hasGeminiApiKey || (settings.geminiApiKey || "").trim().length >= 12)
                             ? `Gemini • ${settings.geminiVoiceName || "Charon"}`
-                            : settings.ttsEngine === "elevenlabs"
+                            : settings.ttsEngine === "elevenlabs" &&
+                                (settings.hasElevenLabsApiKey ||
+                                  (settings.elevenLabsApiKey || "").trim().length >= 12)
                               ? "ElevenLabs • Adam"
-                              : settings.ttsEngine === "google_cloud"
+                              : settings.ttsEngine === "google_cloud" &&
+                                  (settings.hasGoogleCloudTtsApiKey ||
+                                    (settings.googleCloudTtsApiKey || "").trim().length >= 12)
                                 ? "Google Cloud БГ"
-                                : "Борислав Neural"}{" "}
-                          • 1:1)
+                                : "Борислав Neural SM7B"}{" "}
+                          • 1:1 по подразбиране)
                         </option>
                         <option value="borislav">Борислав Neural (SM7B Studio Master • БГ мъжки)</option>
                         <option value="kalina">Калина Neural (SM7B Studio Master • БГ женски)</option>
                         <option value="gemini_male">Gemini Студио (Charon • с ключ)</option>
                         <option value="gemini_female">Gemini Студио (Aoede • с ключ)</option>
                         <option value="elevenlabs_adam">ElevenLabs Студио (Adam • с ключ)</option>
-                        <option value="none">Без AI диктор</option>
+                        {voiceConfig.mode !== "tts_only" && (
+                          <option value="none">Без AI диктор</option>
+                        )}
                       </select>
                     </label>
                     <div
@@ -3688,14 +3764,14 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                           !voiceoverText.trim()
                         }
                         onClick={() => void handleAuditionNarratorVoice()}
-                        title="Чуй естествения български глас от Фото Студиото преди рендиране"
+                        title="Чуй Премиум българския TTS глас преди рендиране"
                       >
                         {voiceAuditionState === "playing" ? <Square size={13} /> : <Volume2 size={13} />}{" "}
                         {voiceAuditionState === "synthesizing"
                           ? "Синтезирам..."
                           : voiceAuditionState === "playing"
                             ? "Спри гласа"
-                            : "Чуй БГ диктора"}
+                            : "Чуй Премиум TTS"}
                       </button>
                       <button
                         type="button"
@@ -3723,7 +3799,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                     </div>
                   </div>
                   <label className="form-field">
-                    <span>Текст за БГ диктора & субтитрите</span>
+                    <span>Текст за Премиум БГ TTS диктора & субтитрите</span>
                     <textarea
                       className="form-textarea"
                       rows={4}
@@ -4415,7 +4491,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                   {timeline.narratorStartSec !== null && estTtsDur > 0 && (
                     <>
                       <div className="track-label">
-                        🤖 AI ДИКТОР (
+                        🎙️ ПРЕМИУМ БГ TTS (
                         {timeline.carSoundSchedule && timeline.carSoundSchedule.outStart < 0.5
                           ? `2️⃣ ПОСЛЕ: старт ${timeline.narratorStartSec.toFixed(1)}s`
                           : `старт ${timeline.narratorStartSec.toFixed(1)}s`}
