@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { runAutopilotCycle } from "../src/server/autopilot.js";
-import { readInventory, saveAutopilotConfig, writeInventory } from "../src/server/storage.js";
+import { readInventory, saveAutopilotConfig, saveInventory } from "../src/server/storage.js";
 import { publishCompletedServerJobToVault } from "./run-cloud-render-job.js";
 
 function parseArg(flag: string): string {
@@ -21,7 +21,7 @@ async function seedInventoryFromGhPagesIfEmpty(seedDir: string): Promise<void> {
     );
     const boot = JSON.parse(bootRaw);
     if (Array.isArray(boot?.inventory) && boot.inventory.length > 0) {
-      await writeInventory(boot.inventory);
+      await saveInventory(boot.inventory);
       console.log(
         `[autopilot-cli] Хидратирани ${boot.inventory.length} автомобила от gh-pages каталога.`,
       );

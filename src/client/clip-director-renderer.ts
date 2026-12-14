@@ -3936,6 +3936,7 @@ export async function renderUnifiedClipVideo(
   };
 
   try {
+    reportProgress(7, "Подготвям 60 FPS хардуерния видео енкодер и проверявам клиповете...");
     // Verify all included source clip files contain readable video bytes (prevents detached legacy iOS temp files from rendering as static photos!)
     for (const clip of input.clips) {
       if (!clip.included) continue;
@@ -3986,20 +3987,24 @@ export async function renderUnifiedClipVideo(
       input.voiceConfig.aiVoiceChoice !== "none" &&
       input.voiceoverText.trim().length > 0
     ) {
-      reportProgress(8, "Синтезирам студиен български диктор (SM7B Master)...");
-      ttsResult = await synthesizeOptionalNarratorTts(
-        input.voiceoverText,
-        input.voiceConfig.aiVoiceChoice,
-        input.geminiApiKey,
-        {
-          photoStudioTtsEngine: input.photoStudioTtsEngine,
-          googleCloudApiKey: input.googleCloudApiKey,
-          googleCloudVoiceName: input.googleCloudVoiceName,
-          geminiVoiceName: input.geminiVoiceName,
-          elevenLabsApiKey: input.elevenLabsApiKey,
-          elevenLabsVoiceId: input.elevenLabsVoiceId,
-          prebundledTtsMap: input.prebundledTtsMap,
-        },
+      reportProgress(9, "Синтезирам студиен български диктор (SM7B Master)...");
+      ttsResult = await awaitWithTimeout(
+        synthesizeOptionalNarratorTts(
+          input.voiceoverText,
+          input.voiceConfig.aiVoiceChoice,
+          input.geminiApiKey,
+          {
+            photoStudioTtsEngine: input.photoStudioTtsEngine,
+            googleCloudApiKey: input.googleCloudApiKey,
+            googleCloudVoiceName: input.googleCloudVoiceName,
+            geminiVoiceName: input.geminiVoiceName,
+            elevenLabsApiKey: input.elevenLabsApiKey,
+            elevenLabsVoiceId: input.elevenLabsVoiceId,
+            prebundledTtsMap: input.prebundledTtsMap,
+          },
+        ),
+        22_000,
+        ttsResult,
       );
     }
     if (input.abortSignal?.aborted) throw new Error("RENDER_ABORTED");

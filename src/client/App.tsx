@@ -291,7 +291,7 @@ export const App: React.FC = () => {
     void (async () => {
       const cp = await loadPendingRenderCheckpoint("photo_studio", { incrementAttempt: true });
       if (!cp) return;
-      if (canAutoResumeCheckpoint(cp)) {
+      if ((Boolean(cp.cloudJobId) || (cp.lastPct || 0) >= 20) && canAutoResumeCheckpoint(cp)) {
         await executePhotoCheckpointResume(cp);
       } else {
         setManualPhotoCheckpoint(cp);

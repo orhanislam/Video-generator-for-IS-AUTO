@@ -34,6 +34,7 @@ import {
   isLikelyMp4Container,
 } from "../shared/mp4-aac-extractor";
 import {
+  awaitWithTimeout,
   decodeAudioBufferGestureFree,
   resumeAudioContextWithTimeout,
 } from "./ios-background-keepalive";
@@ -229,7 +230,7 @@ export async function decodeMediaAudioFromFile(
 
   let arrayBuf: ArrayBuffer | null = null;
   try {
-    arrayBuf = await file.arrayBuffer();
+    arrayBuf = await awaitWithTimeout(file.arrayBuffer(), 9000, null);
   } catch {
     return null;
   }

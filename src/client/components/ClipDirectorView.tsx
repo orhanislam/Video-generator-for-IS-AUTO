@@ -127,6 +127,7 @@ import {
 } from "../clip-session-store";
 import { renderGradeSplitPreview, WebGlColorGrader } from "../color-grading-gpu";
 import {
+  awaitWithTimeout,
   startIosBackgroundRenderKeepAlive,
   type BackgroundKeepAliveSession,
 } from "../ios-background-keepalive";
@@ -909,9 +910,11 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
 
         if (!cancelled && pendingCp) {
           const hasIncludedClips = hydratedClips.some((c) => c.included);
+          const hasCloudOrSegmentProgress =
+            Boolean(pendingCp.cloudJobId) || (pendingCp.lastPct || 0) >= 20;
           if (!hasIncludedClips && !pendingCp.cloudJobId) {
             await clearPendingRenderCheckpoint("clip_director");
-          } else if (canAutoResumeCheckpoint(pendingCp)) {
+          } else if (hasCloudOrSegmentProgress && canAutoResumeCheckpoint(pendingCp)) {
             setPendingAutoResumePayload({
               checkpoint: {
                 ...pendingCp,
@@ -2387,7 +2390,11 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
 
       // Path B1: Priority 1 — Live Google Colab NVIDIA T4 GPU (`h264_nvenc` 60 FPS) or Custom Cloud Server
       if (!res && settings.preferCloudRender24x7 !== false && activeIncluded.length > 0) {
-        const serverInfo = await resolveReachableCloudRenderServerInfo(settings).catch(() => null);
+        const serverInfo = await awaitWithTimeout(
+          resolveReachableCloudRenderServerInfo(settings).catch(() => null),
+          2400,
+          null,
+        );
         if (serverInfo !== null) {
           setLiveCloudInfo(serverInfo);
           try {
@@ -5060,14 +5067,22 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                     <button
                       type="button"
                       className="btn btn-primary btn-sm"
-                      onClick={() =>
+                      onClick={() => {
+                        primeFirstClipVideoDecoderForRender(clips, timeline);
+                        const preUnlockedKeepAlive = startIosBackgroundRenderKeepAlive(
+                          manualResumeCheckpoint.customTitle ||
+                            customTitle ||
+                            selectedCar?.title ||
+                            "IS AUTO Варна",
+                        );
                         void runClipRenderWithPersistence({
                           isAutoResume: true,
                           checkpoint: manualResumeCheckpoint,
                           clips,
                           carSoundRawBuffer,
-                        })
-                      }
+                          preUnlockedKeepAlive,
+                        });
+                      }}
                     >
                       <Play size={13} /> Довърши видеото
                     </button>

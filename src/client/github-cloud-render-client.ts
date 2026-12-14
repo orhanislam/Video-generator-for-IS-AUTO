@@ -235,20 +235,100 @@ export async function verifyGitHubCloudRenderAccess(
   };
 }
 
+const MAX_ZERO_TOKEN_NTFY_MEDIA_BYTES = 26 * 1024 * 1024; // 26 MB ceiling for fast Zero-Token E2EE relay (< 6s upload; larger raw 4K batches use direct GitHub/Colab or instant 60 FPS WebCodecs)
+
+export async function readBlobSliceWithTimeout(
+  blob: Blob,
+  start: number,
+  end: number,
+  timeoutMs = 7000,
+): Promise<ArrayBuffer> {
+  const slice = blob.slice(start, end);
+  return new Promise<ArrayBuffer>((resolve, reject) => {
+    let settled = false;
+    const tid = globalThis.setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        reject(new Error("BLOB_SLICE_READ_TIMEOUT"));
+      }
+    }, timeoutMs);
+
+    slice.arrayBuffer().then(
+      (ab) => {
+        if (!settled) {
+          settled = true;
+          globalThis.clearTimeout(tid);
+          resolve(ab);
+        }
+      },
+      (err) => {
+        if (!settled) {
+          settled = true;
+          globalThis.clearTimeout(tid);
+          reject(err || new Error("Грешка при четене на видео файла."));
+        }
+      },
+    );
+  });
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  parentSignal?: AbortSignal,
+): Promise<Response> {
+  if (parentSignal?.aborted) throw new Error("RENDER_ABORTED");
+  const ctrl = new AbortController();
+  const onParentAbort = () => ctrl.abort();
+  parentSignal?.addEventListener("abort", onParentAbort, { once: true });
+  const tid = globalThis.setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: ctrl.signal });
+  } catch (err: any) {
+    if (parentSignal?.aborted) throw new Error("RENDER_ABORTED");
+    if (ctrl.signal.aborted) {
+      throw new Error(`CLOUD_UPLOAD_TIMEOUT (${Math.round(timeoutMs / 1000)}s)`);
+    }
+    throw err;
+  } finally {
+    globalThis.clearTimeout(tid);
+    parentSignal?.removeEventListener("abort", onParentAbort);
+  }
+}
+
 /**
  * Converts a `Blob` slice into Base64 using native C++ `FileReader` in browsers
- * (or `Buffer.from` in Node.js unit tests) with zero JS character-loop overhead.
+ * (or `Buffer.from` in Node.js unit tests) with a strict 10s read timeout.
  */
-export async function blobSliceToBase64(slice: Blob): Promise<string> {
+export async function blobSliceToBase64(slice: Blob, timeoutMs = 10_000): Promise<string> {
   if (typeof FileReader !== "undefined") {
     return new Promise<string>((resolve, reject) => {
+      let settled = false;
       const reader = new FileReader();
+      const tid = globalThis.setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          try {
+            reader.abort();
+          } catch {}
+          reject(new Error("BLOB_READER_TIMEOUT"));
+        }
+      }, timeoutMs);
       reader.onload = () => {
+        if (settled) return;
+        settled = true;
+        globalThis.clearTimeout(tid);
         const res = String(reader.result || "");
         const comma = res.indexOf(",");
         resolve(comma >= 0 ? res.slice(comma + 1) : res);
       };
-      reader.onerror = () => reject(reader.error || new Error("Грешка при четене на видео файла."));
+      reader.onerror = () => {
+        if (settled) return;
+        settled = true;
+        globalThis.clearTimeout(tid);
+        reject(reader.error || new Error("Грешка при четене на видео файла."));
+      };
       reader.readAsDataURL(slice);
     });
   }
@@ -301,18 +381,22 @@ async function createGitBlobBase64(params: {
   base64Content: string;
   abortSignal?: AbortSignal;
 }): Promise<string> {
-  const res = await fetch(`https://api.github.com/repos/${params.repo}/git/blobs`, {
-    method: "POST",
-    headers: {
-      ...ghHeaders(params.token),
-      "Content-Type": "application/json",
+  const res = await fetchWithTimeout(
+    `https://api.github.com/repos/${params.repo}/git/blobs`,
+    {
+      method: "POST",
+      headers: {
+        ...ghHeaders(params.token),
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        content: params.base64Content,
+        encoding: "base64",
+      }),
     },
-    signal: params.abortSignal,
-    body: JSON.stringify({
-      content: params.base64Content,
-      encoding: "base64",
-    }),
-  });
+    28_000,
+    params.abortSignal,
+  );
   const data: any = await res.json().catch(() => ({}));
   if (!res.ok || !data?.sha) {
     throw new Error(
@@ -813,10 +897,10 @@ export async function submitAndPollGitHubCloudClipRender(params: {
         const slice = file.slice(start, end);
 
         const pct =
-          5 + Math.min(14, Math.round((uploadedBytesSoFar / Math.max(1, totalBytesAll)) * 14));
+          6 + Math.min(12, Math.round((uploadedBytesSoFar / Math.max(1, totalBytesAll)) * 12));
         params.onProgress?.(
           pct,
-          `☁️ Качвам файл ${fIdx + 1}/${filesToUpload.length}${totalParts > 1 ? ` (част ${partIdx + 1}/${totalParts})` : ""} към 24/7 облака (след 20% можете да затворите Safari)...`,
+          `⬆️ Качвам файл ${fIdx + 1}/${filesToUpload.length}${totalParts > 1 ? ` (част ${partIdx + 1}/${totalParts})` : ""} — изчакайте до 20% преди да затворите Safari...`,
         );
 
         const b64 = await blobSliceToBase64(slice);
@@ -872,6 +956,14 @@ export async function submitAndPollGitHubCloudClipRender(params: {
       sha: envelopeSha,
     });
 
+    await publishOrphanStagingBranchAndDispatch({
+      repo,
+      token,
+      jobId,
+      treeEntries,
+      abortSignal: params.abortSignal,
+    });
+
     trackPendingGitHubCloudJob({
       jobId,
       repo,
@@ -880,16 +972,17 @@ export async function submitAndPollGitHubCloudClipRender(params: {
       createdAt: nowTs,
     });
     await params.onCloudJobDetached?.(jobId, `github:${repo}`);
-
-    await publishOrphanStagingBranchAndDispatch({
-      repo,
-      token,
-      jobId,
-      treeEntries,
-      abortSignal: params.abortSignal,
-    });
   } else {
     // ── Mode B: Zero-Token E2EE Cloud Queue (ECDH P-256 + AES-256-GCM — works out-of-the-box on iPhone!) ──
+    if (totalBytesAll > MAX_ZERO_TOKEN_NTFY_MEDIA_BYTES) {
+      throw new Error("ZERO_TOKEN_LARGE_4K_BATCH_USE_LOCAL_60FPS");
+    }
+
+    params.onProgress?.(
+      6,
+      `⬆️ Криптирам и качвам ${filesToUpload.length} клипа към 24/7 Облака (не затваряйте до 20%)...`,
+    );
+
     const mediaKeyB64 = generateRandomMediaKeyB64();
     const mediaSlots: CloudRenderMediaSlotDescriptor[] = [];
     const randRunTag = Math.random().toString(36).slice(2, 10);
@@ -899,47 +992,60 @@ export async function submitAndPollGitHubCloudClipRender(params: {
       const extMatch = String(file.name || "").match(/\.[a-zA-Z0-9]{2,5}$/);
       const ext = extMatch ? extMatch[0].toLowerCase() : ".mp4";
       const totalParts = Math.max(1, Math.ceil(file.size / CLOUD_QUEUE_CHUNK_PLAIN_BYTES));
-      const encryptedPartUrls: string[] = [];
+      const encryptedPartUrls = new Array<string>(totalParts);
       const slotTopic = `${CLOUD_QUEUE_MEDIA_TOPIC_PREFIX}${randRunTag}_${fIdx}`;
 
-      for (let partIdx = 0; partIdx < totalParts; partIdx++) {
-        if (params.abortSignal?.aborted) throw new Error("RENDER_ABORTED");
-        const start = partIdx * CLOUD_QUEUE_CHUNK_PLAIN_BYTES;
-        const end = Math.min(file.size, start + CLOUD_QUEUE_CHUNK_PLAIN_BYTES);
-        const sliceAb = await file.slice(start, end).arrayBuffer();
-        const encryptedBytes = await encryptBinaryChunkAesGcm(
-          new Uint8Array(sliceAb),
-          mediaKeyB64,
-        );
+      let nextPartIdx = 0;
+      const concurrency = Math.min(3, totalParts);
+      const workers = Array.from({ length: concurrency }, async () => {
+        while (true) {
+          const partIdx = nextPartIdx++;
+          if (partIdx >= totalParts) break;
+          if (params.abortSignal?.aborted) throw new Error("RENDER_ABORTED");
 
-        const pct =
-          5 + Math.min(14, Math.round((uploadedBytesSoFar / Math.max(1, totalBytesAll)) * 14));
-        params.onProgress?.(
-          pct,
-          `☁️ Криптирам и изпращам клип ${fIdx + 1}/${filesToUpload.length} (${partIdx + 1}/${totalParts}) към 24/7 облака...`,
-        );
+          const start = partIdx * CLOUD_QUEUE_CHUNK_PLAIN_BYTES;
+          const end = Math.min(file.size, start + CLOUD_QUEUE_CHUNK_PLAIN_BYTES);
+          const sliceAb = await readBlobSliceWithTimeout(file, start, end, 7000);
+          const encryptedBytes = await encryptBinaryChunkAesGcm(
+            new Uint8Array(sliceAb),
+            mediaKeyB64,
+          );
 
-        const putRes = await fetch(`https://ntfy.sh/${slotTopic}`, {
-          method: "PUT",
-          headers: {
-            Filename: `p${String(partIdx).padStart(3, "0")}.enc`,
-          },
-          signal: params.abortSignal,
-          body: encryptedBytes.buffer.slice(
-            encryptedBytes.byteOffset,
-            encryptedBytes.byteOffset + encryptedBytes.byteLength,
-          ) as ArrayBuffer,
-        });
-        const putData: any = await putRes.json().catch(() => null);
-        if (!putRes.ok || !putData?.attachment?.url) {
-          throw new Error(
-            putData?.error ||
-              `Облачният буфер достигна дневния си лимит за големи сурови 4K файлове (HTTP ${putRes.status}).`,
+          const putRes = await fetchWithTimeout(
+            `https://ntfy.sh/${slotTopic}`,
+            {
+              method: "PUT",
+              headers: {
+                Filename: `p${String(partIdx).padStart(3, "0")}.enc`,
+              },
+              body: encryptedBytes.buffer.slice(
+                encryptedBytes.byteOffset,
+                encryptedBytes.byteOffset + encryptedBytes.byteLength,
+              ) as ArrayBuffer,
+            },
+            15_000,
+            params.abortSignal,
+          );
+          const putData: any = await putRes.json().catch(() => null);
+          if (!putRes.ok || !putData?.attachment?.url) {
+            throw new Error(
+              putData?.error ||
+                `Облачният буфер е зает (HTTP ${putRes.status}) — превключвам към директен 60 FPS рендер.`,
+            );
+          }
+
+          encryptedPartUrls[partIdx] = String(putData.attachment.url);
+          uploadedBytesSoFar += end - start;
+          const pct =
+            6 + Math.min(12, Math.round((uploadedBytesSoFar / Math.max(1, totalBytesAll)) * 12));
+          params.onProgress?.(
+            pct,
+            `⬆️ Качвам клип ${fIdx + 1}/${filesToUpload.length} (${Math.min(totalParts, partIdx + 1)}/${totalParts}) — изчакайте до 20% преди да затворите Safari...`,
           );
         }
-        encryptedPartUrls.push(String(putData.attachment.url));
-        uploadedBytesSoFar += end - start;
-      }
+      });
+
+      await Promise.all(workers);
 
       mediaSlots.push({
         slot,
@@ -962,8 +1068,22 @@ export async function submitAndPollGitHubCloudClipRender(params: {
       mediaSlots,
     };
 
-    params.onProgress?.(19, "☁️ Изпращам криптираната задача към 24/7 облачния 60 FPS сървър...");
+    params.onProgress?.(19, "☁️ Стартирам задачата в 24/7 облачния 60 FPS сървър...");
     const encryptedMsg = await encryptEnvelopeForCloudQueue(envelope, CLOUD_QUEUE_PUBLIC_KEY_B64);
+
+    const postRes = await fetchWithTimeout(
+      `https://ntfy.sh/${CLOUD_QUEUE_NTFY_TOPIC}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "text/plain;charset=utf-8" },
+        body: JSON.stringify(encryptedMsg),
+      },
+      12_000,
+      params.abortSignal,
+    );
+    if (!postRes.ok) {
+      throw new Error(`Грешка при свързване с 24/7 облачната опашка (HTTP ${postRes.status}).`);
+    }
 
     trackPendingGitHubCloudJob({
       jobId,
@@ -973,22 +1093,11 @@ export async function submitAndPollGitHubCloudClipRender(params: {
       createdAt: nowTs,
     });
     await params.onCloudJobDetached?.(jobId, `github:${repo}`);
-
-    const postRes = await fetch(`https://ntfy.sh/${CLOUD_QUEUE_NTFY_TOPIC}`, {
-      method: "POST",
-      headers: { "Content-Type": "text/plain;charset=utf-8" },
-      signal: params.abortSignal,
-      body: JSON.stringify(encryptedMsg),
-    });
-    if (!postRes.ok) {
-      untrackPendingGitHubCloudJob(jobId);
-      throw new Error(`Грешка при свързване с 24/7 облачната опашка (HTTP ${postRes.status}).`);
-    }
   }
 
   params.onProgress?.(
     21,
-    `✅ Задачата е в 24/7 Облака (${targetFps} FPS)! Вече можете да затворите Safari или да изключите iPhone — видеото ще Ви чака готово!`,
+    `✅ В ОБЛАКА Е (${targetFps} FPS)! Вече можете спокойно да затворите Safari или да заключите iPhone — видеото ще Ви чака готово!`,
   );
 
   return pollGitHubCloudRenderJobToCompletion({
@@ -1054,15 +1163,6 @@ export async function submitDetachedGitHubCloudPhotoRender(params: {
       abortSignal: params.abortSignal,
     });
 
-    trackPendingGitHubCloudJob({
-      jobId,
-      repo,
-      kind: "photo_studio",
-      title: params.car.title || "IS AUTO Варна",
-      createdAt: nowTs,
-    });
-    await params.onCloudJobDetached?.(jobId, `github:${repo}`);
-
     await publishOrphanStagingBranchAndDispatch({
       repo,
       token,
@@ -1080,30 +1180,33 @@ export async function submitDetachedGitHubCloudPhotoRender(params: {
   } else {
     const encryptedMsg = await encryptEnvelopeForCloudQueue(envelope, CLOUD_QUEUE_PUBLIC_KEY_B64);
 
-    trackPendingGitHubCloudJob({
-      jobId,
-      repo,
-      kind: "photo_studio",
-      title: params.car.title || "IS AUTO Варна",
-      createdAt: nowTs,
-    });
-    await params.onCloudJobDetached?.(jobId, `github:${repo}`);
-
-    const postRes = await fetch(`https://ntfy.sh/${CLOUD_QUEUE_NTFY_TOPIC}`, {
-      method: "POST",
-      headers: { "Content-Type": "text/plain;charset=utf-8" },
-      signal: params.abortSignal,
-      body: JSON.stringify(encryptedMsg),
-    });
+    const postRes = await fetchWithTimeout(
+      `https://ntfy.sh/${CLOUD_QUEUE_NTFY_TOPIC}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "text/plain;charset=utf-8" },
+        body: JSON.stringify(encryptedMsg),
+      },
+      12_000,
+      params.abortSignal,
+    );
     if (!postRes.ok) {
-      untrackPendingGitHubCloudJob(jobId);
       throw new Error(`Грешка при свързване с 24/7 облачната опашка (HTTP ${postRes.status}).`);
     }
   }
 
+  trackPendingGitHubCloudJob({
+    jobId,
+    repo,
+    kind: "photo_studio",
+    title: params.car.title || "IS AUTO Варна",
+    createdAt: nowTs,
+  });
+  await params.onCloudJobDetached?.(jobId, `github:${repo}`);
+
   params.onProgress?.(
     20,
-    `✅ Обявата се рендира на ${targetFps} FPS в 24/7 облака! Можете спокойно да затворите Safari / iPhone!`,
+    `✅ В ОБЛАКА Е (${targetFps} FPS)! Можете спокойно да затворите Safari или да заключите iPhone!`,
   );
 
   const completed = await pollGitHubCloudRenderJobToCompletion({
