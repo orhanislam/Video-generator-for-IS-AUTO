@@ -45,6 +45,7 @@ export const PHOTO_SHOT_LABELS_BG: Record<PhotoShotTag, string> = {
   int_sunroof: "Интериор • Панорама отвътре",
   int_trunk: "Интериор • Багажник",
   int_key_fob: "Интериор • Ключове и документи",
+  int_ambient: "Интериор • Амбиентно осветление",
   int_detail: "Интериор • Интериорен детайл",
 };
 
@@ -135,6 +136,8 @@ export function formatShortZoneBadge(
       return "ИНТЕРИОР • ВРАТА И БУТОНИ";
     case "int_audio":
       return "ИНТЕРИОР • ПРЕМИУМ ОЗВУЧАВАНЕ";
+    case "int_ambient":
+      return "ИНТЕРИОР • АМБИЕНТНО ОСВЕТЛЕНИЕ";
     case "int_sunroof":
       return "ИНТЕРИОР • ПАНОРАМА ОТВЪТРЕ";
     case "int_trunk":
@@ -177,6 +180,7 @@ export const SHOT_TAG_SORT_ORDER: Record<PhotoShotTag, number> = {
   int_sunroof: 31,
   int_trunk: 32,
   int_key_fob: 33,
+  int_ambient: 33.5,
   int_detail: 34,
 };
 
@@ -196,6 +200,7 @@ export const DETAIL_CLOSEUP_SHOT_TAGS = new Set<PhotoShotTag>([
   "int_climate",
   "int_door_panel",
   "int_audio",
+  "int_ambient",
   "int_sunroof",
   "int_trunk",
   "int_key_fob",
@@ -410,7 +415,7 @@ export function buildGeminiExactPhotoBatchPrompt(batchCount: number): string {
     `1. "zone": strictly "exterior" (outside body, wheels, lights, engine bay, open hood, exterior badges/mirrors) OR "interior" (inside cabin, dashboard, seats, steering wheel, screens, Head-Up display, 360 camera screen, door panels, open trunk interior, sunroof from inside, keys/documents).`,
     `2. "shotTag": choose the SINGLE MOST ACCURATE tag from this exact list:`,
     `   Exterior: ext_front_hero, ext_front_34, ext_side_profile, ext_rear, ext_rear_34, ext_wheel, ext_headlight, ext_taillight, ext_grille, ext_mirror, ext_roof, ext_engine, ext_exhaust, ext_detail`,
-    `   Interior: int_cockpit, int_gauges, int_hud, int_screen_console, int_camera_screen, int_gear_climate, int_climate, int_front_seats, int_rear_seats, int_door_panel, int_audio, int_sunroof, int_trunk, int_key_fob, int_detail`,
+    `   Interior: int_cockpit, int_gauges, int_hud, int_screen_console, int_camera_screen, int_gear_climate, int_climate, int_front_seats, int_rear_seats, int_door_panel, int_audio, int_ambient, int_sunroof, int_trunk, int_key_fob, int_detail`,
     `3. "exactBadgeBg": a crisp, ultra-accurate 2-4 word Bulgarian label describing EXACTLY what the viewer sees in THIS specific photo right now (without repeating "Екстериор"/"Интериор").`,
     `CRITICAL ACCURACY RULES:`,
     `- NEVER label a whole-car exterior shot as "ext_mirror", "ext_wheel", or "ext_headlight" just because a mirror/wheel/headlight is visible on the car! Only use detail tags when the detail fills most of the frame as a close-up.`,
@@ -427,6 +432,7 @@ export function buildGeminiExactPhotoBatchPrompt(batchCount: number): string {
     `  * Rear back-row passenger bench seats -> int_rear_seats ("Задни седалки")`,
     `  * Inner door panel / window & memory seat buttons -> int_door_panel ("Врата и бутони памет" or "Кора на врата")`,
     `  * Premium speaker grille (Burmester/Bose/Harman/Bowers/Meridian/B&O) -> int_audio ("Озвучаване Burmester" etc. ONLY if brand logo is clearly legible, else "Премиум озвучаване")`,
+    `  * Glowing colored ambient LED light strips / mood lighting in the cabin (dashboard, doors, footwells) -> int_ambient ("Амбиентно осветление")`,
     `  * Panoramic glass roof seen from inside -> int_sunroof ("Панорамен покрив")`,
     `  * Open trunk / cargo boot -> int_trunk ("Багажник")`,
     `  * Car keys / documents -> int_key_fob ("Ключове и документи")`,

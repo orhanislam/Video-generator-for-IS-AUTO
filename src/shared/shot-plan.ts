@@ -13,7 +13,7 @@ import {
   type DirectorShotPlanRow,
 } from "./clip-director-engine";
 import { detectVisualFeatureFromText } from "./script-sync";
-import { PHOTO_SHOT_LABELS_BG } from "./photo-shot-tags";
+import { PHOTO_SHOT_LABELS_BG, inferZoneFromShotTag } from "./photo-shot-tags";
 import type { PhotoShotTag, PhotoZone } from "./types";
 
 export interface ShotPlanRow {
@@ -134,6 +134,9 @@ export const SPOKEN_FEATURE_LABELS_BG: Record<string, string> = {
   power: "Конски сили (най-близък кадър)",
   engine: "Двигател",
   rear_ext: "Задна част",
+  exhaust: "Ауспуси",
+  taillights: "Задни стопове",
+  ambient: "Амбиентно осветление",
   side_profile: "Профил",
   head_up: "Head-Up дисплей",
   camera_screen: "360° камери",
@@ -199,4 +202,172 @@ export function formatShotPlanAsText(
       return `[Кадър ${i + 1} — ${label}]\n${r.text.replace(/\s+/g, " ").trim()}`;
     })
     .join("\n\n");
+}
+
+// ──────────────────────────────────────────────────────────────────────────────────────────────
+// "Текст по кадрите": make the narration follow the uploaded clips (no "says one thing, shows another")
+// ──────────────────────────────────────────────────────────────────────────────────────────────
+
+/** Neutral Bulgarian sentence per recognised shot — used when a clip has nothing said about it yet. */
+export const SHOT_TEMPLATE_SENTENCES_BG: Partial<Record<PhotoShotTag, string>> = {
+  ext_front_hero: "Строгият и динамичен дизайн отпред веднага привлича погледа.",
+  ext_front_34: "Автомобилът впечатлява с изразителни линии и силно присъствие на пътя.",
+  ext_side_profile: "Страничният профил подчертава елегантния силует на автомобила.",
+  ext_rear: "Отзад колата изглежда също толкова внушително.",
+  ext_rear_34: "Отзад линиите са завършени и добре балансирани.",
+  ext_wheel: "Красивите алуминиеви джанти допълват спортния вид.",
+  ext_headlight: "Модерните фарове осигуряват отлична видимост и стилен характер.",
+  ext_taillight: "Задните стопове придават запомнящ се нощен силует.",
+  ext_grille: "Предната решетка добавя характер на лицето на автомобила.",
+  ext_mirror: "Външните огледала са удобни и добре интегрирани в дизайна.",
+  ext_roof: "Покривът допълва чистите линии на автомобила.",
+  ext_engine: "Под капака работи надежден двигател.",
+  ext_exhaust: "Ауспусите и дифузьорът допълват силуета отзад.",
+  ext_detail: "Всеки детайл по екстериора е изпипан.",
+  int_cockpit: "Вътре ви посреща удобен волан и модерно табло.",
+  int_gauges: "Прегледният километраж и уредите дават цялата нужна информация.",
+  int_hud: "Head-Up дисплеят показва важната информация директно на предното стъкло.",
+  int_screen_console: "Мултимедийният екран е лесен за използване.",
+  int_camera_screen: "360-градусовите камери правят паркирането лесно и безопасно.",
+  int_gear_climate: "Скоростният лост и централната конзола са удобно разположени.",
+  int_climate: "Климатроникът поддържа комфортна температура в салона.",
+  int_front_seats: "Предните седалки са удобни и добре поддържат тялото.",
+  int_rear_seats: "Задните седалки предлагат комфорт за пътниците.",
+  int_door_panel: "Вратите са с удобни и лесно достъпни бутони.",
+  int_audio: "Озвучителната система предлага богат и ясен звук.",
+  int_ambient: "Амбиентното осветление създава уютна атмосфера в салона.",
+  int_sunroof: "Панорамата отвътре прави салона светъл и просторен.",
+  int_trunk: "Багажникът е просторен и практичен.",
+  int_key_fob: "Автомобилът се предава с ключове и документи.",
+  int_detail: "Интериорът е изпипан до най-малкия детайл.",
+};
+
+/** Wide full-car exterior shots — they illustrate any generic exterior sentence. */
+const WIDE_EXTERIOR_TAGS = new Set<PhotoShotTag>([
+  "ext_front_hero",
+  "ext_front_34",
+  "ext_side_profile",
+  "ext_rear",
+  "ext_rear_34",
+]);
+
+type AlignClip = ClipOpticalSummary;
+
+function clipAcceptsFeature(
+  feat: ReturnType<typeof detectVisualFeatureFromText>,
+  clip: AlignClip,
+  bestCloseness: number,
+): boolean {
+  if (!feat.featureKey) return false;
+  if (feat.featureKey === "power") {
+    return rankClipCloseness(clip.shotTag, clip.subjectWidthRatio) >= bestCloseness - 0.03;
+  }
+  return Boolean(clip.shotTag && feat.preferredTags.slice(0, 2).includes(clip.shotTag));
+}
+
+export interface AlignTextResult {
+  rows: ShotPlanRow[];
+  voiceoverText: string;
+  /** Sentences written for clips that had nothing said about them. */
+  added: string[];
+  /** Sentences removed because no uploaded clip shows what they talk about. */
+  removed: string[];
+  /** Clips the recogniser could not identify (no sentence can be written for them). */
+  unrecognizedClips: number;
+  /** Rows whose clip still does not match the words after alignment (should be 0). */
+  mismatches: number;
+}
+
+/**
+ * Rewrites the narration so it only talks about what the uploaded clips show:
+ *  - sentences about a feature that no clip shows are removed (reported, nothing silently lost);
+ *  - every recognised clip that has no sentence gets a neutral one (e.g. ambient lighting → "Амбиентното осветление…");
+ *  - the result is bound to the clips again via the automatic shot plan.
+ */
+export function alignScriptTextToClips(
+  params: Omit<TimelineParams, "shotPlan"> & { powerHp?: number | null },
+): AlignTextResult {
+  const clips = (params.clips as ReadonlyArray<AlignClip>).filter(
+    (c) => c.included !== false && !c.hasHumanSpeech && c.audioRole !== "car_sound",
+  );
+  const bestCloseness = Math.max(
+    ...clips.map((c) => rankClipCloseness(c.shotTag, c.subjectWidthRatio)),
+    0,
+  );
+  const sentences = (params.voiceoverText || "")
+    .split(/(?<=[.!?…])\s+/u)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  // 1) drop sentences that talk about something no clip shows
+  const kept: string[] = [];
+  const removed: string[] = [];
+  for (const s of sentences) {
+    const feat = detectVisualFeatureFromText(s, "exterior");
+    if (feat.featureKey && !clips.some((c) => clipAcceptsFeature(feat, c, bestCloseness))) {
+      removed.push(s);
+    } else {
+      kept.push(s);
+    }
+  }
+
+  // 2) which clips are already illustrated by a kept sentence?
+  const feats = kept.map((s) => ({ s, feat: detectVisualFeatureFromText(s, "exterior") }));
+  const genericExt = feats.filter((f) => !f.feat.featureKey && f.feat.zone === "exterior").length;
+  const covered = new Set<string>();
+  for (const c of clips) {
+    if (feats.some((f) => clipAcceptsFeature(f.feat, c, bestCloseness))) covered.add(c.clipId);
+  }
+  let unrecognizedClips = 0;
+  const added: Array<{ zone: PhotoZone; text: string }> = [];
+  let wideLeft = genericExt;
+  for (const c of clips) {
+    if (covered.has(c.clipId)) continue;
+    if (!c.shotTag) {
+      unrecognizedClips++;
+      continue;
+    }
+    if (WIDE_EXTERIOR_TAGS.has(c.shotTag)) {
+      if (wideLeft > 0) {
+        wideLeft--;
+        continue;
+      }
+    }
+    let text = SHOT_TEMPLATE_SENTENCES_BG[c.shotTag];
+    if (!text) continue;
+    if (c.shotTag === "ext_engine" && params.powerHp && params.powerHp > 0) {
+      text = `Под капака работи двигател с ${Math.round(params.powerHp)} конски сили.`;
+    }
+    added.push({ zone: inferZoneFromShotTag(c.shotTag) ?? "exterior", text });
+  }
+
+  // 3) insert the new sentences where their zone is spoken about
+  const out = feats.map((f) => ({ text: f.s, zone: f.feat.zone }));
+  for (const a of added) {
+    let at = -1;
+    for (let i = out.length - 1; i >= 0; i--) {
+      if (out[i].zone === a.zone) {
+        at = i + 1;
+        break;
+      }
+    }
+    if (at < 0) {
+      at = a.zone === "exterior" ? 0 : Math.max(0, out.length - (out.length > 1 ? 1 : 0));
+    }
+    out.splice(at, 0, { text: a.text, zone: a.zone });
+  }
+
+  const voiceoverText = out.map((o) => o.text).join(" ");
+  const rows = buildAutoShotPlan({ ...params, voiceoverText });
+  const mismatches = rows.filter(
+    (r) => evaluateShotRowMatch(r, params.clips as ReadonlyArray<MatchClip>).status === "mismatch",
+  ).length;
+  return {
+    rows,
+    voiceoverText: joinShotPlanText(rows) || voiceoverText,
+    added: added.map((a) => a.text),
+    removed,
+    unrecognizedClips,
+    mismatches,
+  };
 }

@@ -6,6 +6,7 @@ import {
   type ClipOpticalSummary,
 } from "../../shared/clip-director-engine";
 import {
+  alignScriptTextToClips,
   assignClipToShotRow,
   buildAutoShotPlan,
   evaluateShotRowMatch,
@@ -210,9 +211,61 @@ function testSpokenFeatureMatching() {
   console.log("   ✔ every spoken feature gets its own clip; mismatches are flagged.");
 }
 
+function testAlignTextToClipsAndAmbientSlowMo() {
+  console.log("6. Text follows the clips; ambient lighting stays on screen (slow motion) while it is spoken...");
+  const ac = [
+    makeClip(0, { zone: "exterior", shotTag: "ext_front_34", subjectWidthRatio: 0.7 }),
+    makeClip(1, { zone: "exterior", shotTag: "ext_wheel", subjectWidthRatio: 0.95 }),
+    makeClip(2, { zone: "interior", shotTag: "int_hud", subjectWidthRatio: 0.9, duration: 3, trimEndSec: 3 }),
+    makeClip(3, { zone: "interior", shotTag: "int_ambient", subjectWidthRatio: 0.85, duration: 2.2, trimEndSec: 2.2 }),
+    makeClip(4, { zone: "interior", shotTag: "int_front_seats", subjectWidthRatio: 0.6 }),
+  ];
+  const script =
+    "Представяме ви тази кола. Системата с 360 градуса камери улеснява паркирането. " +
+    "Красиви джанти. Вътре има Head-Up дисплей. Седалките са кожени.";
+  const res = alignScriptTextToClips({
+    clips: ac,
+    voiceConfig: DEFAULT_VOICE_MIX_CONFIG,
+    carSoundConfig: DEFAULT_CAR_SOUND_CONFIG,
+    ttsDurationSec: 30,
+    outroEnabled: false,
+    voiceoverText: script,
+  });
+  assert.equal(res.removed.length, 1, "the 360° sentence has no clip → removed");
+  assert.ok(/360/.test(res.removed[0]));
+  assert.ok(res.added.some((t) => /Амбиентн/.test(t)), "ambient clip gets its own sentence");
+  assert.ok(!/360/.test(res.voiceoverText), "text no longer mentions what is not shown");
+  assert.equal(res.mismatches, 0, "no row says one thing and shows another");
+  const ambRow = res.rows.find((r) => /Амбиентн/.test(r.text))!;
+  assert.equal(ambRow.clipIds[0], "clip_3", "ambient sentence ↔ ambient clip");
+
+  const tl = buildAllClipsTimeline({
+    clips: ac,
+    voiceConfig: DEFAULT_VOICE_MIX_CONFIG,
+    carSoundConfig: DEFAULT_CAR_SOUND_CONFIG,
+    ttsDurationSec: 30,
+    outroEnabled: false,
+    voiceoverText: res.voiceoverText,
+    shotPlan: toEngineShotPlan(res.rows, ac),
+  });
+  const ambSegs = tl.segments.filter((s) => s.narrationText && /Амбиентн/.test(s.narrationText));
+  assert.ok(ambSegs.length >= 1);
+  assert.ok(
+    ambSegs.every((s) => s.clipId === "clip_3"),
+    "while ambient lighting is spoken only the ambient clip is on screen (no padding with other clips)",
+  );
+  const shown = ambSegs.reduce((a, s) => a + (s.outEnd - s.outStart), 0);
+  const source = ambSegs.reduce((a, s) => a + (s.endSec - s.startSec), 0);
+  assert.ok(source <= 2.3 * ambSegs.length, "uses the ambient clip footage only");
+  assert.ok(shown >= source, "slowed down / extended to cover the sentence");
+  assert.ok(ambSegs.every((s) => s.speed >= 0.45 - 1e-6));
+  console.log("   ✔ removed", res.removed.length, "· added", res.added.length, "· slow-mo covers speech.");
+}
+
 testAutoPlanCoversWholeScript();
 testUserForcedPlanWins();
 testReorderAndEditText();
 testEveryClipStillPlays();
 testSpokenFeatureMatching();
+testAlignTextToClipsAndAmbientSlowMo();
 console.log("\nAll shot-plan tests passed.");

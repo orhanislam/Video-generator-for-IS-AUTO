@@ -4005,6 +4005,11 @@ export function buildAllClipsTimeline(params: {
         }
 
         const rawPerEntryDur = slotTargetDur / cSlot.entries.length;
+        // A slot whose words name a specific feature (or that the user locked via the shot plan) must keep
+        // showing THAT footage for the whole sentence: slow motion (down to 0.45x) + same-clip continuation
+        // cuts instead of padding with unrelated clips (which made "says one thing, shows another").
+        const lockedSlot = !cSlot.isCover && (cSlot.featureKey !== null || planRows.length > 0);
+        const minFitSpeed = lockedSlot ? 0.45 : 0.74;
         for (const entry of cSlot.entries) {
           // Guarantee every primary uploaded clip plays for a full clear showcase duration (never chopped to 0.6s!)
           const minPrimaryOutDur =
@@ -4064,7 +4069,7 @@ export function buildAllClipsTimeline(params: {
             }
 
             // Fit output duration of `seg` to `targetEntryOutDur` within smooth B-roll speed bounds [0.74x .. 1.22x]
-            const fittedSpeed = clamp(rawSpan / Math.max(0.45, targetEntryOutDur), 0.74, 1.22);
+            const fittedSpeed = clamp(rawSpan / Math.max(0.45, targetEntryOutDur), minFitSpeed, 1.22);
             seg.speed = round2(fittedSpeed);
             seg.transitionIn = rawSegments.length === 0 ? "none" : seg.transitionIn;
             rawSegments.push(seg);
@@ -4078,7 +4083,32 @@ export function buildAllClipsTimeline(params: {
           const sameZonePool = brollClips.filter(
             (c) => (c.zone || inferZoneFromShotTag(c.shotTag) || "exterior") === cSlot.zone,
           );
-          while (rem > 0.55 && padGuard < 2 && brollClips.length > 0) {
+          while (rem > 0.55 && padGuard < (lockedSlot ? 4 : 2) && brollClips.length > 0) {
+            if (lockedSlot) {
+              // Keep the matched footage on screen: another part of the SAME clip, slowed down if needed
+              const selfSegs = buildStandardClipSegments(entry.clip, {
+                desiredSpanSec: clamp(rem * 0.9, 0.85, Math.max(0.85, entry.clip.duration - 0.15)),
+                anchorKeyframeSec: entry.anchorSec,
+                overrideZone: entry.zone,
+                overrideShotTag: entry.shotTag,
+                isContinuationCut: true,
+                altCropOffset: (continuationCounter + padGuard) % 2 === 0 ? 0.08 : -0.08,
+              });
+              for (const pSeg of selfSegs) {
+                if (!cSlot.isCover && cSlot.text) {
+                  pSeg.narrationText = cSlot.text;
+                  pSeg.narrationSlot = ci;
+                }
+                const pSpan = Math.max(0.4, pSeg.endSec - pSeg.startSec);
+                pSeg.speed = round2(clamp(pSpan / Math.max(0.45, rem), 0.5, 1.16));
+                pSeg.transitionIn = rawSegments.length === 0 ? "none" : pSeg.transitionIn;
+                rawSegments.push(pSeg);
+                rem -= pSpan / pSeg.speed;
+              }
+              padGuard++;
+              continuationCounter++;
+              continue;
+            }
             const lastClipIdx =
               rawSegments.length > 0 ? rawSegments[rawSegments.length - 1].clipIndex : -1;
             const distinctSameZone = sameZonePool.filter((c) => c.clipIndex !== lastClipIdx);
@@ -4620,6 +4650,8 @@ export function classifyVideoFrameOpticalInterior(
       (stats.sunroofSkyApertureRatio ?? 0) >= 0.14
     ) {
       shotTag = "int_sunroof";
+    } else if (/(?:ambient|амбиент|подсветка|mood[-_ ]?light)/i.test(fn)) {
+      shotTag = "int_ambient";
     } else if (/(?:burmester|bose|harman|bowers|audio|speaker|озвуч)/i.test(fn)) {
       shotTag = "int_audio";
     } else if (/(?:trunk|bagazh|багаж)/i.test(fn)) {
@@ -5094,6 +5126,7 @@ const SHOT_TAG_ORDER_PRIORITY: Partial<Record<PhotoShotTag, number>> = {
   int_front_seats: 26,
   int_door_panel: 27,
   int_audio: 28,
+  int_ambient: 28.5,
   int_sunroof: 29,
   int_rear_seats: 30,
   int_trunk: 31,
@@ -5217,6 +5250,8 @@ export function buildListingAutoScript(
         return "панорамен покрив";
       case "int_audio":
         return "премиум озвучаване";
+      case "int_ambient":
+        return "амбиентно осветление";
       default:
         return null;
     }

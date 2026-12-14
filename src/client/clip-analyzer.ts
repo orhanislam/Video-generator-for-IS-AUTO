@@ -701,6 +701,8 @@ function mapInteriorTagToFeatureBg(tag: PhotoShotTag): string | null {
       return "панорамен покрив";
     case "int_audio":
       return "премиум аудио система";
+    case "int_ambient":
+      return "амбиентно осветление";
     case "int_trunk":
       return "просторен багажник";
     default:
@@ -1607,6 +1609,7 @@ export async function autoIdentifyCarAndInteriorFromClips(
      * "int_front_seats" / "int_rear_seats" за кожен салон и седалки
      * "int_sunroof" за панорамен покрив / шибедах отвътре
      * "int_audio" за премиум озвучаване (Burmester / Harman Kardon / Bose)
+     * "int_ambient" за светещо амбиентно осветление (цветни LED ленти по таблото, вратите и пода)
      * "ext_wheel", "ext_headlight", "ext_exhaust", "ext_engine", "ext_front_34", "ext_rear_34", "ext_side_profile"
    - точен кратък български етикет exact_badge_bg (напр. "ИНТЕРИОР • HEAD-UP ДИСПЛЕЙ", "ИНТЕРИОР • КАМЕРА / 360°", "ИНТЕРИОР • ВОЛАН И ТАБЛО", "ИНТЕРИОР • КОЖЕН САЛОН", "ЕКСТЕРИОР • ДЖАНТА")
    - дали в самия клип камерата преминава между различни зони или детайли (is_walkaround: true/false + transition_sec) и ТОЧНИТЕ keyframes по секунди от контактния лист (keyframes: [{ "t_sec": 1.2, "zone": "interior", "shot_tag": "int_camera_screen", "exact_badge_bg": "ИНТЕРИОР • КАМЕРА / 360°" }])

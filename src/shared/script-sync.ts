@@ -311,7 +311,7 @@ export function detectVisualFeatureFromText(
     };
   }
   if (
-    /фаров|\bled\b|лед\s+(?:фар|светл)|matrix|матричн|ксенон|xenon|биксенон|лазерн|дневни\s+светлини|цифрово\s+осветление|решетка/i.test(
+    /фаров|\bled\b(?!\s+лент)|лед\s+(?:фар|светл)|matrix|матричн|ксенон|xenon|биксенон|лазерн|дневни\s+светлини|цифрово\s+осветление|решетка/i.test(
       low,
     )
   ) {
@@ -352,6 +352,20 @@ export function detectVisualFeatureFromText(
       featureKey: "engine",
       zone: "exterior",
       preferredTags: ["ext_engine", "ext_front_34", "ext_front_hero", "ext_side_profile"],
+    };
+  }
+  if (/ауспух|ауспуси|дифузьор|изпуск/i.test(low)) {
+    return {
+      featureKey: "exhaust",
+      zone: "exterior",
+      preferredTags: ["ext_exhaust", "ext_rear_34", "ext_rear", "ext_taillight"],
+    };
+  }
+  if (/стопов|задни\s+светлини|задни\s+фар/i.test(low)) {
+    return {
+      featureKey: "taillights",
+      zone: "exterior",
+      preferredTags: ["ext_taillight", "ext_rear_34", "ext_rear", "ext_exhaust"],
     };
   }
   if (
@@ -395,6 +409,18 @@ export function detectVisualFeatureFromText(
       featureKey: "camera_screen",
       zone: "interior",
       preferredTags: ["int_camera_screen", "int_screen_console", "int_cockpit", "int_gear_climate"],
+    };
+  }
+  // Ambient / mood lighting in the cabin (must win over generic cockpit / audio wording)
+  if (
+    /амбиент|ambient|атмосферно\s+осветление|настроение\s+осветление|led\s+лент|осветени\w*\s+(?:на\s+)?(?:салон|интериор|прагове)|подсветк/i.test(
+      low,
+    )
+  ) {
+    return {
+      featureKey: "ambient",
+      zone: "interior",
+      preferredTags: ["int_ambient", "int_detail", "int_door_panel", "int_cockpit"],
     };
   }
   if (/километраж|уреди|бордови|тахометър|virtual|дигиталн\w*\s+табло|виртуалн\w*\s+табло/i.test(low)) {
@@ -459,7 +485,7 @@ export function detectVisualFeatureFromText(
     };
   }
   if (
-    /озвуч|аудио|burmester|bose|harman|bowers|meridian|bang|infinity|амбиент|осветени\s+прагове/i.test(
+    /озвуч|аудио|burmester|bose|harman|bowers|meridian|bang|infinity/i.test(
       low,
     )
   ) {

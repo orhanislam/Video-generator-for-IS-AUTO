@@ -29,6 +29,7 @@ export type PhotoShotTag =
   | "int_sunroof"
   | "int_trunk"
   | "int_key_fob"
+  | "int_ambient"
   | "int_detail";
 
 export type OutdoorEnvironment = "outdoor_daylight" | "indoor_showroom" | "unknown";

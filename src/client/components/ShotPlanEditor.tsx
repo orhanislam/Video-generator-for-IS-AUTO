@@ -26,6 +26,8 @@ interface ShotPlanEditorProps {
   onClipChange: (rowIndex: number, clipId: string) => void;
   onResetRowText: (rowIndex: number) => void;
   onRebuild: () => void;
+  /** Rewrites the narration so it only talks about what the clips show. */
+  onAlignText: () => void;
 }
 
 function clipLabel(c: LoadedDirectorClip): string {
@@ -88,6 +90,17 @@ export function ShotPlanEditor(props: ShotPlanEditorProps) {
             ({rows.length} кадъра)
           </span>
         </strong>
+        <button
+          type="button"
+          id="btn-shot-plan-align-text"
+          className="btn btn-secondary btn-sm"
+          style={{ padding: "3px 8px", fontSize: 11.5 }}
+          disabled={disabled}
+          onClick={props.onAlignText}
+          title="Махни изреченията за неща, които не се виждат в клиповете, и добави текст за клипове без такъв"
+        >
+          <Sparkles size={12} /> Подравни текста към клиповете
+        </button>
         <button
           type="button"
           id="btn-shot-plan-copy"

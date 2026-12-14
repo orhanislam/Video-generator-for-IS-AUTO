@@ -63,6 +63,7 @@ import {
 } from "../../shared/clip-director-engine";
 import {
   assignClipToShotRow,
+  alignScriptTextToClips,
   buildAutoShotPlan,
   joinShotPlanText,
   moveShotPlanRow,
@@ -1938,6 +1939,48 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     }
     setShotPlan(rows);
     setShotPlanVoiceover(voiceoverText);
+  };
+
+  /** Rewrites the narration so it only talks about what the uploaded clips show, then binds text ↔ clips. */
+  const handleAlignTextToClips = () => {
+    if (!voiceoverText.trim()) {
+      setAiScriptNotice({
+        ok: false,
+        text: "Няма сценарий за диктора — първо генерирай или въведи текст.",
+      });
+      return;
+    }
+    const res = alignScriptTextToClips({
+      clips,
+      voiceConfig,
+      carSoundConfig,
+      ttsDurationSec: estTtsDur,
+      outroEnabled,
+      speedRampsEnabled,
+      voiceoverText,
+      powerHp: selectedCar?.specs?.powerHp ?? null,
+    });
+    if (res.rows.length === 0) {
+      setAiScriptNotice({ ok: false, text: "Няма клипове, към които да се вържат думите." });
+      return;
+    }
+    applyManualVoiceoverEdit(res.voiceoverText);
+    setShotPlan(res.rows);
+    setShotPlanVoiceover(res.voiceoverText);
+    const parts: string[] = [];
+    if (res.removed.length)
+      parts.push(`Премахнати (няма кадър): ${res.removed.map((t) => `„${t}“`).join(" ")}`);
+    if (res.added.length) parts.push(`Добавени (за кадри без текст): ${res.added.join(" ")}`);
+    if (res.unrecognizedClips)
+      parts.push(`${res.unrecognizedClips} клип(а) не са разпознати — избери ги ръчно.`);
+    if (res.mismatches)
+      parts.push(`${res.mismatches} кадъра още не съвпадат — смени клипа им ръчно.`);
+    setAiScriptNotice({
+      ok: res.mismatches === 0,
+      text: parts.length
+        ? `Текстът е подравнен към клиповете. ${parts.join(" • ")}`
+        : "Текстът вече съвпада с всички клипове — нищо не е променено.",
+    });
   };
 
   const handleShotPlanTextChange = (rowIndex: number, text: string) => {
@@ -6168,8 +6211,21 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                     onClipChange={handleShotPlanClipChange}
                     onResetRowText={handleShotPlanResetRowText}
                     onRebuild={handleBuildShotPlan}
+                    onAlignText={handleAlignTextToClips}
                   />
                 ) : (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <button
+                    id="btn-align-text-to-clips"
+                    type="button"
+                    className="btn btn-secondary"
+                    style={{ width: "100%", padding: "10px 14px", fontWeight: 700 }}
+                    disabled={rendering || !voiceoverText.trim()}
+                    onClick={handleAlignTextToClips}
+                    title="Подравня текста към качените клипове: без изречения за неща, които не се виждат, и с текст за всеки клип"
+                  >
+                    <Sparkles size={16} /> Подравни текста към клиповете
+                  </button>
                   <button
                     id="btn-open-shot-plan"
                     type="button"
@@ -6181,6 +6237,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                   >
                     <Clapperboard size={16} /> Сценарий по кадри — виж и редактирай текста за всеки клип
                   </button>
+                  </div>
                 ))}
 
               {/* Pre-Render Script Review & Direct Edit Card right above Render Button */}
