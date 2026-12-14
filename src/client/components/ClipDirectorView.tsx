@@ -4918,7 +4918,9 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                           size={13}
                           style={{ verticalAlign: "text-bottom", marginRight: 5, color: "#38bdf8" }}
                         />
-                        <strong style={{ color: "#7dd3fc" }}>☁️ 24/7 Облачен Сървър АКТИВЕН</strong>{" "}
+                        <strong style={{ color: "#7dd3fc" }}>
+                          ☁️ 24/7 Облачен Сървър АКТИВЕН (Автоматичен)
+                        </strong>{" "}
                         — рендира на {targetFps} FPS дори при затворен iPhone!
                       </>
                     ) : (
@@ -4938,7 +4940,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                     style={{ fontSize: 11.5 }}
                     onClick={() => setShowQuickCloudSetup((prev) => !prev)}
                   >
-                    {showQuickCloudSetup ? "Скрий 24/7 Облак" : "☁️ 24/7 Облак & Colab GPU"}
+                    {showQuickCloudSetup ? "Скрий GPU опции" : "⚡ Colab T4 GPU / Опции"}
                   </button>
                 </div>
 
@@ -4953,6 +4955,10 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                       fontSize: 12,
                     }}
                   >
+                    <div style={{ color: "#a7f3d0", fontSize: 11.5, lineHeight: 1.4 }}>
+                      ✅ <strong>24/7 Облакът вече е настроен автоматично (без токен)!</strong> За още
+                      по-бърз турбо GPU рендер можете по избор да пуснете 1-Click Google Colab T4 GPU:
+                    </div>
                     <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                       <a
                         href={COLAB_GPU_NOTEBOOK_URL}
@@ -4981,7 +4987,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                           fontSize: 11.5,
                         }}
                       >
-                        Създай 24/7 GitHub Токен <ExternalLink size={11} />
+                        Директен GitHub Токен (по избор) <ExternalLink size={11} />
                       </a>
                     </div>
 
@@ -4989,7 +4995,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                       type="password"
                       className="form-input"
                       style={{ fontSize: 12.5, padding: "8px 10px" }}
-                      placeholder="24/7 GitHub Токен (ghp_... / github_pat_...) — работи нон-стоп при изключен iPhone"
+                      placeholder="Директен GitHub Токен (само по избор за огромни >100MB 4K партиди)"
                       value={quickGhToken}
                       onChange={(e) => setQuickGhToken(e.target.value)}
                     />

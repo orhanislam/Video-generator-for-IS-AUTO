@@ -2,17 +2,18 @@
 /**
  * IS AUTO Varna — 24/7 Headless Cloud 60 FPS Cinema Render Runner
  *
- * Executed inside `.github/workflows/cloud-render-24-7.yml` (or any cloud worker):
- * 1. Reassembles chunked 4K `.MOV` / `.MP4` media slots from `--staging-dir`
- * 2. Renders 1080×1920 @ 60 FPS Cinema MP4 + Cover JPEG (Multi-Clip Director or Photo Studio)
- * 3. Packages output into `--vault-dir/jobs/<jobId>/` (auto-splitting MP4s > 65 MB into 60 MB parts
- *    so GitHub's 100 MB per-file push limit is NEVER hit!) and prunes older vault jobs (> 10).
+ * Supports TWO execution modes inside `.github/workflows/cloud-render-24-7.yml`:
+ * - Mode A (Direct Staged Branch): `--job-id=<id> --staging-dir=.cloud-job-staging --vault-dir=.cloud-renders-vault`
+ * - Mode B (Zero-Token E2EE Queue): `--poll-e2ee-queue --vault-dir=.cloud-renders-vault`
+ *   Polls `ntfy.sh` E2EE queue, decrypts job envelopes with `CLOUD_QUEUE_PRIVATE_KEY_JWK` (ECDH P-256 + AES-256-GCM),
+ *   downloads & decrypts AES-256-GCM media chunks, renders 1080×1920 @ 60 FPS, and publishes to `cloud-renders-vault`.
  */
 
 import fs from "node:fs/promises";
 import fsSync from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type {
   CloudVaultIndex,
   CloudVaultJobRecord,
@@ -20,6 +21,12 @@ import type {
 } from "../src/client/github-cloud-render-client.js";
 import { renderStandaloneServerClipJob } from "../src/server/clip-director-server-renderer.js";
 import { renderCarCommercialVideo } from "../src/server/video-renderer.js";
+import { CLOUD_QUEUE_NTFY_TOPIC } from "../src/shared/cloud-queue-config.js";
+import {
+  decryptBinaryChunkAesGcm,
+  decryptEnvelopeFromCloudQueue,
+  type EncryptedCloudQueueMessage,
+} from "../src/shared/cloud-queue-crypto.js";
 import type { RenderedVideoJob } from "../src/shared/types.js";
 
 const MAX_SINGLE_VAULT_FILE_BYTES = 65 * 1024 * 1024; // 65 MB threshold
@@ -30,6 +37,10 @@ function parseArg(flag: string): string {
   const prefix = `--${flag}=`;
   const match = process.argv.find((a) => a.startsWith(prefix));
   return match ? match.slice(prefix.length).trim() : "";
+}
+
+function hasFlag(flag: string): boolean {
+  return process.argv.includes(`--${flag}`);
 }
 
 async function reassembleSlotParts(
@@ -44,6 +55,32 @@ async function reassembleSlotParts(
       const partFull = path.join(stagingDir, relPart);
       const bytes = await fs.readFile(partFull);
       await outHandle.write(bytes);
+    }
+  } finally {
+    await outHandle.close();
+  }
+}
+
+async function downloadAndDecryptSlotParts(
+  encryptedPartUrls: string[],
+  mediaKeyB64: string,
+  destPath: string,
+): Promise<void> {
+  await fs.mkdir(path.dirname(destPath), { recursive: true });
+  const outHandle = await fs.open(destPath, "w");
+  try {
+    for (let i = 0; i < encryptedPartUrls.length; i++) {
+      const url = encryptedPartUrls[i];
+      if (!/^https:\/\/ntfy\.sh\/file\//i.test(url)) {
+        throw new Error(`Невалиден URL за криптиран медиен сегмент: ${url}`);
+      }
+      const res = await fetch(url);
+      if (!res.ok) {
+        throw new Error(`Грешка при изтегляне на медиен сегмент ${i + 1} (HTTP ${res.status}).`);
+      }
+      const ab = await res.arrayBuffer();
+      const plain = await decryptBinaryChunkAesGcm(new Uint8Array(ab), mediaKeyB64);
+      await outHandle.write(plain);
     }
   } finally {
     await outHandle.close();
@@ -65,13 +102,12 @@ async function packageRenderedMp4IntoVault(
     return [rel];
   }
 
-  // Split > 65 MB video into 60 MB parts so git push succeeds 100% reliably on GitHub!
   const partPaths: string[] = [];
   const inHandle = await fs.open(srcMp4Path, "r");
   try {
     let offset = 0;
     let partIdx = 0;
-    const buf = Buffer.allocUnsafe(4 * 1024 * 1024); // 4 MB copy window
+    const buf = Buffer.allocUnsafe(4 * 1024 * 1024);
     while (offset < stat.size) {
       const partTargetLen = Math.min(VAULT_PART_CHUNK_BYTES, stat.size - offset);
       const rel = `jobs/${jobId}/video.mp4.part${String(partIdx).padStart(3, "0")}`;
@@ -109,6 +145,29 @@ async function readOrInitVaultIndex(vaultDir: string): Promise<CloudVaultIndex> 
   return { updatedAt: Date.now(), jobs: [] };
 }
 
+async function readProcessedQueueIds(vaultDir: string): Promise<Set<string>> {
+  const p = path.join(vaultDir, "processed-queue.json");
+  try {
+    const raw = await fs.readFile(p, "utf-8");
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed?.processedJobIds)) {
+      return new Set(parsed.processedJobIds.map((x: unknown) => String(x)));
+    }
+  } catch {}
+  return new Set<string>();
+}
+
+async function recordProcessedQueueId(vaultDir: string, jobId: string): Promise<void> {
+  const existing = Array.from(await readProcessedQueueIds(vaultDir));
+  const next = [jobId, ...existing.filter((x) => x !== jobId)].slice(0, 200);
+  await fs.mkdir(vaultDir, { recursive: true });
+  await fs.writeFile(
+    path.join(vaultDir, "processed-queue.json"),
+    JSON.stringify({ updatedAt: Date.now(), processedJobIds: next }, null, 2),
+    "utf-8",
+  );
+}
+
 async function pruneAndSaveVaultIndex(
   vaultDir: string,
   index: CloudVaultIndex,
@@ -135,20 +194,92 @@ async function pruneAndSaveVaultIndex(
   );
 }
 
-async function main(): Promise<void> {
-  const stagingDir = path.resolve(parseArg("staging-dir") || ".cloud-job-staging");
-  const vaultDir = path.resolve(parseArg("vault-dir") || ".cloud-renders-vault");
-  const explicitJobId = parseArg("job-id");
-
-  const envelopePath = path.join(stagingDir, "job-envelope.json");
-  if (!fsSync.existsSync(envelopePath)) {
-    throw new Error(`Липсва job-envelope.json в ${stagingDir}`);
+export async function publishCompletedServerJobToVault(params: {
+  completedJob: RenderedVideoJob;
+  vaultDir: string;
+  jobIdOverride?: string;
+  targetFps?: number;
+}): Promise<RenderedVideoJob> {
+  const { completedJob, vaultDir } = params;
+  const jobId = params.jobIdOverride || completedJob.id;
+  if (!completedJob.videoFilePath || !fsSync.existsSync(completedJob.videoFilePath)) {
+    throw new Error("Рендерът завърши, но изходният MP4 файл не беше открит.");
   }
 
-  const envelope = JSON.parse(
-    await fs.readFile(envelopePath, "utf-8"),
-  ) as GitHubCloudJobEnvelope;
-  const jobId = explicitJobId || envelope.jobId;
+  const videoPartPaths = await packageRenderedMp4IntoVault(
+    completedJob.videoFilePath,
+    vaultDir,
+    jobId,
+  );
+
+  let coverRelPath: string | undefined;
+  if (completedJob.coverFilePath && fsSync.existsSync(completedJob.coverFilePath)) {
+    coverRelPath = `jobs/${jobId}/cover.jpg`;
+    await fs.copyFile(completedJob.coverFilePath, path.join(vaultDir, coverRelPath));
+  }
+
+  const sanitizedJob: RenderedVideoJob = {
+    ...completedJob,
+    id: jobId,
+    fps: completedJob.fps || params.targetFps || 60,
+    status: "completed",
+    progress: 100,
+    videoFilePath: undefined,
+    coverFilePath: undefined,
+    videoUrl: undefined,
+    coverUrl: undefined,
+    audioUrl: undefined,
+    videoParts: videoPartPaths,
+    cloudProvider: "github_actions",
+    completedAt: completedJob.completedAt || Date.now(),
+  };
+
+  const record: CloudVaultJobRecord = {
+    job: sanitizedJob,
+    videoPartPaths,
+    coverPath: coverRelPath,
+    publishedAt: Date.now(),
+  };
+
+  const jobRecordPath = path.join(vaultDir, "jobs", jobId, "job.json");
+  await fs.mkdir(path.dirname(jobRecordPath), { recursive: true });
+  await fs.writeFile(jobRecordPath, JSON.stringify(record, null, 2), "utf-8");
+
+  const index = await readOrInitVaultIndex(vaultDir);
+  index.jobs = [
+    {
+      jobId,
+      carId: sanitizedJob.carId,
+      carTitle: sanitizedJob.carTitle,
+      carPriceText: sanitizedJob.carPriceText,
+      durationSec: sanitizedJob.durationSec,
+      fps: sanitizedJob.fps || 60,
+      createdAt: sanitizedJob.createdAt,
+      completedAt: sanitizedJob.completedAt || Date.now(),
+      videoPartPaths,
+      coverPath: coverRelPath,
+      caption: sanitizedJob.caption,
+      ttsEngineUsed: sanitizedJob.ttsEngineUsed,
+    },
+    ...index.jobs.filter((j) => j.jobId !== jobId),
+  ];
+  await pruneAndSaveVaultIndex(vaultDir, index);
+  await recordProcessedQueueId(vaultDir, jobId);
+
+  console.log(
+    `[24/7-cloud-render] ✅ Готово! ${jobId} (${sanitizedJob.durationSec}s @ ${sanitizedJob.fps} FPS, ${videoPartPaths.length} част/и) е записано в ${vaultDir}.`,
+  );
+  return sanitizedJob;
+}
+
+export async function executeCloudJobEnvelope(params: {
+  envelope: GitHubCloudJobEnvelope;
+  vaultDir: string;
+  stagingDir?: string;
+  jobIdOverride?: string;
+}): Promise<void> {
+  const { envelope, vaultDir, stagingDir } = params;
+  const jobId = params.jobIdOverride || envelope.jobId;
   if (!jobId) {
     throw new Error("Липсва jobId в облачната задача.");
   }
@@ -172,17 +303,33 @@ async function main(): Promise<void> {
       for (const slotDesc of envelope.mediaSlots || []) {
         const cleanExt = slotDesc.ext?.startsWith(".") ? slotDesc.ext : `.${slotDesc.ext || "mp4"}`;
         const destFile = path.join(reassembledDir, `${slotDesc.slot}${cleanExt}`);
-        console.log(
-          `[24/7-cloud-render] Сглобявам ${slotDesc.slot} (${slotDesc.partPaths.length} части, ${Math.round((slotDesc.totalBytes || 0) / (1024 * 1024) * 10) / 10} MB)...`,
-        );
-        await reassembleSlotParts(stagingDir, slotDesc.partPaths, destFile);
+        if (slotDesc.encryptedPartUrls && slotDesc.encryptedPartUrls.length > 0) {
+          if (!envelope.encryptedMediaKeyB64) {
+            throw new Error(`Липсва encryptedMediaKeyB64 за слот ${slotDesc.slot}.`);
+          }
+          console.log(
+            `[24/7-cloud-render] Изтеглям и декриптирам ${slotDesc.slot} (${slotDesc.encryptedPartUrls.length} части)...`,
+          );
+          await downloadAndDecryptSlotParts(
+            slotDesc.encryptedPartUrls,
+            envelope.encryptedMediaKeyB64,
+            destFile,
+          );
+        } else {
+          if (!stagingDir) {
+            throw new Error(`Липсва stagingDir за слот ${slotDesc.slot}.`);
+          }
+          console.log(
+            `[24/7-cloud-render] Сглобявам ${slotDesc.slot} (${slotDesc.partPaths.length} части, ${Math.round(((slotDesc.totalBytes || 0) / (1024 * 1024)) * 10) / 10} MB)...`,
+          );
+          await reassembleSlotParts(stagingDir, slotDesc.partPaths, destFile);
+        }
         uploadedSlots.set(slotDesc.slot, destFile);
       }
 
       const hydratedManifest = {
         ...envelope.clipManifest,
         targetFps: envelope.targetFps === 30 ? (30 as const) : (60 as const),
-        // Inject encrypted GitHub Actions Repository Secrets (never stored in Git!)
         geminiApiKey: process.env.GEMINI_API_KEY || "",
         elevenLabsApiKey: process.env.ELEVENLABS_API_KEY || "",
         googleCloudApiKey: process.env.GOOGLE_CLOUD_TTS_API_KEY || "",
@@ -217,72 +364,12 @@ async function main(): Promise<void> {
       throw new Error(`Непознат вид задача: ${(envelope as any).kind}`);
     }
 
-    if (!completedJob.videoFilePath || !fsSync.existsSync(completedJob.videoFilePath)) {
-      throw new Error("Рендерът завърши, но изходният MP4 файл не беше открит.");
-    }
-
-    const videoPartPaths = await packageRenderedMp4IntoVault(
-      completedJob.videoFilePath,
+    await publishCompletedServerJobToVault({
+      completedJob,
       vaultDir,
-      jobId,
-    );
-
-    let coverRelPath: string | undefined;
-    if (completedJob.coverFilePath && fsSync.existsSync(completedJob.coverFilePath)) {
-      coverRelPath = `jobs/${jobId}/cover.jpg`;
-      await fs.copyFile(completedJob.coverFilePath, path.join(vaultDir, coverRelPath));
-    }
-
-    const sanitizedJob: RenderedVideoJob = {
-      ...completedJob,
-      id: jobId,
-      fps: completedJob.fps || envelope.targetFps || 60,
-      status: "completed",
-      progress: 100,
-      videoFilePath: undefined,
-      coverFilePath: undefined,
-      videoUrl: undefined,
-      coverUrl: undefined,
-      audioUrl: undefined,
-      videoParts: videoPartPaths,
-      cloudProvider: "github_actions",
-      completedAt: Date.now(),
-    };
-
-    const record: CloudVaultJobRecord = {
-      job: sanitizedJob,
-      videoPartPaths,
-      coverPath: coverRelPath,
-      publishedAt: Date.now(),
-    };
-
-    const jobRecordPath = path.join(vaultDir, "jobs", jobId, "job.json");
-    await fs.mkdir(path.dirname(jobRecordPath), { recursive: true });
-    await fs.writeFile(jobRecordPath, JSON.stringify(record, null, 2), "utf-8");
-
-    const index = await readOrInitVaultIndex(vaultDir);
-    index.jobs = [
-      {
-        jobId,
-        carId: sanitizedJob.carId,
-        carTitle: sanitizedJob.carTitle,
-        carPriceText: sanitizedJob.carPriceText,
-        durationSec: sanitizedJob.durationSec,
-        fps: sanitizedJob.fps || 60,
-        createdAt: sanitizedJob.createdAt,
-        completedAt: sanitizedJob.completedAt || Date.now(),
-        videoPartPaths,
-        coverPath: coverRelPath,
-        caption: sanitizedJob.caption,
-        ttsEngineUsed: sanitizedJob.ttsEngineUsed,
-      },
-      ...index.jobs.filter((j) => j.jobId !== jobId),
-    ];
-    await pruneAndSaveVaultIndex(vaultDir, index);
-
-    console.log(
-      `[24/7-cloud-render] ✅ Готово! ${jobId} (${sanitizedJob.durationSec}s @ ${sanitizedJob.fps} FPS, ${videoPartPaths.length} част/и) е записано в ${vaultDir}.`,
-    );
+      jobIdOverride: jobId,
+      targetFps: envelope.targetFps || 60,
+    });
   } catch (err: any) {
     const errMsg = err?.message || String(err);
     console.error(`[24/7-cloud-render] ❌ Грешка при задача ${jobId}:`, errMsg);
@@ -291,7 +378,10 @@ async function main(): Promise<void> {
         job: {
           id: jobId,
           carId: envelope.clipManifest?.selectedCarId || "cloud_error",
-          carTitle: envelope.clipManifest?.customTitle || "IS AUTO Варна",
+          carTitle:
+            envelope.clipManifest?.customTitle ||
+            envelope.photoStudioPayload?.carSnapshot?.title ||
+            "IS AUTO Варна",
           carPriceText: "",
           carSignature: `sig_err_${jobId}`,
           sourceUrl: "https://isautovarna.mobile.bg",
@@ -317,11 +407,125 @@ async function main(): Promise<void> {
       const failPath = path.join(vaultDir, "jobs", jobId, "job.json");
       await fs.mkdir(path.dirname(failPath), { recursive: true });
       await fs.writeFile(failPath, JSON.stringify(failedRecord, null, 2), "utf-8");
+      await recordProcessedQueueId(vaultDir, jobId);
     } catch {}
-    process.exitCode = 1;
+    throw err;
   } finally {
     await fs.rm(workDir, { recursive: true, force: true }).catch(() => {});
   }
 }
 
-main();
+async function pollAndRenderE2eeQueue(vaultDir: string): Promise<number> {
+  const privKeyJwk = (process.env.CLOUD_QUEUE_PRIVATE_KEY_JWK || "").trim();
+  if (!privKeyJwk) {
+    throw new Error("Липсва CLOUD_QUEUE_PRIVATE_KEY_JWK secret за декриптиране на E2EE опашката.");
+  }
+
+  const [processedIds, vaultIndex] = await Promise.all([
+    readProcessedQueueIds(vaultDir),
+    readOrInitVaultIndex(vaultDir),
+  ]);
+  for (const j of vaultIndex.jobs) {
+    if (j.jobId) processedIds.add(j.jobId);
+  }
+
+  const res = await fetch(`https://ntfy.sh/${CLOUD_QUEUE_NTFY_TOPIC}/json?poll=1&since=6h`, {
+    headers: { "User-Agent": "is-auto-24-7-cloud-renderer" },
+  });
+  if (!res.ok) {
+    throw new Error(`Неуспешно четене на E2EE облачната опашка (HTTP ${res.status}).`);
+  }
+  const rawLines = (await res.text()).split(/\r?\n/).filter(Boolean);
+  const pendingMessages: EncryptedCloudQueueMessage[] = [];
+  const seenInBatch = new Set<string>();
+
+  for (const line of rawLines) {
+    try {
+      const outer = JSON.parse(line);
+      if (outer?.event && outer.event !== "message") continue;
+      const msgStr = typeof outer?.message === "string" ? outer.message : line;
+      const env = JSON.parse(msgStr) as EncryptedCloudQueueMessage;
+      if (
+        env &&
+        env.k === "p256" &&
+        typeof env.id === "string" &&
+        env.id &&
+        !processedIds.has(env.id) &&
+        !seenInBatch.has(env.id)
+      ) {
+        seenInBatch.add(env.id);
+        pendingMessages.push(env);
+      }
+    } catch {}
+  }
+
+  if (pendingMessages.length === 0) {
+    console.log("[24/7-cloud-render] Няма нови чакащи задачи в E2EE облачната опашка.");
+    return 0;
+  }
+
+  console.log(
+    `[24/7-cloud-render] Открити са ${pendingMessages.length} нови E2EE задачи за 60 FPS рендиране!`,
+  );
+
+  let renderedCount = 0;
+  for (const encMsg of pendingMessages.slice(0, 3)) {
+    try {
+      const envelope = await decryptEnvelopeFromCloudQueue<GitHubCloudJobEnvelope>(
+        encMsg,
+        privKeyJwk,
+      );
+      await executeCloudJobEnvelope({
+        envelope,
+        vaultDir,
+        jobIdOverride: encMsg.id,
+      });
+      renderedCount++;
+    } catch (jobErr: any) {
+      console.error(
+        `[24/7-cloud-render] Пропускам неуспешна E2EE задача ${encMsg.id}:`,
+        jobErr?.message || jobErr,
+      );
+      await recordProcessedQueueId(vaultDir, encMsg.id);
+    }
+  }
+  return renderedCount;
+}
+
+async function main(): Promise<void> {
+  const vaultDir = path.resolve(parseArg("vault-dir") || ".cloud-renders-vault");
+
+  if (hasFlag("poll-e2ee-queue")) {
+    await pollAndRenderE2eeQueue(vaultDir);
+    return;
+  }
+
+  const stagingDir = path.resolve(parseArg("staging-dir") || ".cloud-job-staging");
+  const explicitJobId = parseArg("job-id");
+  const envelopePath = path.join(stagingDir, "job-envelope.json");
+  if (!fsSync.existsSync(envelopePath)) {
+    throw new Error(`Липсва job-envelope.json в ${stagingDir}`);
+  }
+  const envelope = JSON.parse(
+    await fs.readFile(envelopePath, "utf-8"),
+  ) as GitHubCloudJobEnvelope;
+
+  await executeCloudJobEnvelope({
+    envelope,
+    vaultDir,
+    stagingDir,
+    jobIdOverride: explicitJobId || envelope.jobId,
+  });
+}
+
+const isMainModule =
+  typeof process !== "undefined" &&
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isMainModule) {
+  main().catch((err) => {
+    console.error("[24/7-cloud-render] Фатална грешка:", err?.message || err);
+    process.exit(1);
+  });
+}

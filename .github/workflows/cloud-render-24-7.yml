@@ -4,25 +4,159 @@ on:
   workflow_dispatch:
     inputs:
       job_id:
-        description: "ID на облачната задача за рендиране (от refs/heads/cloud-render-queue/<job_id>)"
-        required: true
+        description: "ID на облачната задача (празно = автоматична проверка на Zero-Token E2EE iPhone опашката)"
+        required: false
+        default: ""
         type: string
+  schedule:
+    - cron: "*/15 * * * *"
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
-  group: is-auto-cloud-render-${{ inputs.job_id }}
+  group: is-auto-cloud-render-${{ inputs.job_id || 'e2ee-queue' }}
   cancel-in-progress: false
 
 jobs:
+  precheck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      should_render: ${{ steps.probe.outputs.should_render }}
+    env:
+      JOB_ID: ${{ inputs.job_id }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Fast 2-second E2EE queue probe & idle poller run cleanup
+        id: probe
+        run: |
+          python3 - << 'PY'
+          import json, os, re, urllib.request
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          gh_token = os.environ.get("GITHUB_TOKEN", "")
+          cur_run_id = int(os.environ.get("GITHUB_RUN_ID", "0") or 0)
+          explicit_job = (os.environ.get("JOB_ID") or "").strip()
+
+          def write_output(val: bool):
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+                  fh.write(f"should_render={'true' if val else 'false'}\n")
+
+          # Prune older completed no-op poller runs (< 25s duration) so Actions tab stays 100% clean!
+          if gh_token:
+              try:
+                  runs_url = f"https://api.github.com/repos/{repo}/actions/workflows/cloud-render-24-7.yml/runs?status=completed&per_page=15"
+                  req = urllib.request.Request(runs_url, headers={
+                      "Authorization": f"Bearer {gh_token}",
+                      "Accept": "application/vnd.github+json",
+                      "User-Agent": "is-auto-precheck",
+                  })
+                  with urllib.request.urlopen(req, timeout=8) as r:
+                      runs = json.loads(r.read().decode("utf-8")).get("workflow_runs", [])
+                  from datetime import datetime
+                  kept_recent_noop = 0
+                  for run in runs:
+                      rid = int(run.get("id") or 0)
+                      if not rid or rid == cur_run_id:
+                          continue
+                      if run.get("conclusion") != "success":
+                          continue
+                      try:
+                          t0 = datetime.fromisoformat(run["run_started_at"].replace("Z", "+00:00"))
+                          t1 = datetime.fromisoformat(run["updated_at"].replace("Z", "+00:00"))
+                          dur = (t1 - t0).total_seconds()
+                      except Exception:
+                          dur = 999
+                      if dur < 28:
+                          kept_recent_noop += 1
+                          if kept_recent_noop > 1:
+                              del_req = urllib.request.Request(
+                                  f"https://api.github.com/repos/{repo}/actions/runs/{rid}",
+                                  method="DELETE",
+                                  headers={
+                                      "Authorization": f"Bearer {gh_token}",
+                                      "Accept": "application/vnd.github+json",
+                                      "User-Agent": "is-auto-precheck",
+                                  },
+                              )
+                              try:
+                                  urllib.request.urlopen(del_req, timeout=5).read()
+                              except Exception:
+                                  pass
+              except Exception:
+                  pass
+
+          if explicit_job:
+              print(f"Explicit job_id={explicit_job} dispatched -> launching 60 FPS renderer immediately.")
+              write_output(True)
+              raise SystemExit(0)
+
+          # Read public CLOUD_QUEUE_NTFY_TOPIC from main
+          cfg_url = f"https://raw.githubusercontent.com/{repo}/main/src/shared/cloud-queue-config.ts"
+          with urllib.request.urlopen(urllib.request.Request(cfg_url, headers={"User-Agent": "is-auto-precheck"}), timeout=10) as r:
+              cfg_src = r.read().decode("utf-8")
+          m = re.search(r'CLOUD_QUEUE_NTFY_TOPIC\s*=\s*"([^"]+)"', cfg_src)
+          if not m:
+              print("No CLOUD_QUEUE_NTFY_TOPIC configured.")
+              write_output(False)
+              raise SystemExit(0)
+          topic = m.group(1)
+
+          processed = set()
+          for rel in ("processed-queue.json", "index.json"):
+              try:
+                  u = f"https://raw.githubusercontent.com/{repo}/cloud-renders-vault/{rel}"
+                  with urllib.request.urlopen(urllib.request.Request(u, headers={"User-Agent": "is-auto-precheck"}), timeout=8) as r:
+                      obj = json.loads(r.read().decode("utf-8"))
+                  for jid in obj.get("processedJobIds", []) or []:
+                      processed.add(str(jid))
+                  for job in obj.get("jobs", []) or []:
+                      if isinstance(job, dict) and job.get("jobId"):
+                          processed.add(str(job["jobId"]))
+              except Exception:
+                  pass
+
+          ntfy_url = f"https://ntfy.sh/{topic}/json?poll=1&since=6h"
+          pending_ids = []
+          with urllib.request.urlopen(urllib.request.Request(ntfy_url, headers={"User-Agent": "is-auto-precheck"}), timeout=12) as r:
+              raw_lines = r.read().decode("utf-8", errors="replace").splitlines()
+          for line in raw_lines:
+              line = line.strip()
+              if not line:
+                  continue
+              try:
+                  outer = json.loads(line)
+                  if outer.get("event") and outer.get("event") != "message":
+                      continue
+                  msg_str = outer.get("message") if isinstance(outer.get("message"), str) else line
+                  env = json.loads(msg_str)
+                  if isinstance(env, dict) and env.get("k") == "p256" and env.get("id"):
+                      jid = str(env["id"])
+                      if jid not in processed and jid not in pending_ids:
+                          pending_ids.append(jid)
+              except Exception:
+                  pass
+
+          if pending_ids:
+              print(f"Found {len(pending_ids)} pending Zero-Token E2EE cloud render job(s): {pending_ids}")
+              write_output(True)
+          else:
+              print("No pending E2EE jobs in queue -> skipping heavy render container.")
+              write_output(False)
+          PY
+
   render-60fps-cloud-video:
+    needs: precheck
+    if: needs.precheck.outputs.should_render == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
       TZ: Europe/Sofia
       JOB_ID: ${{ inputs.job_id }}
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      CLOUD_QUEUE_PRIVATE_KEY_JWK: ${{ secrets.CLOUD_QUEUE_PRIVATE_KEY_JWK }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
       ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
       GOOGLE_CLOUD_TTS_API_KEY: ${{ secrets.GOOGLE_CLOUD_TTS_API_KEY }}
@@ -31,7 +165,8 @@ jobs:
       - name: Checkout main Studio repository
         uses: actions/checkout@v4
 
-      - name: Fetch staged clips & manifest from ephemeral branch and delete staging branch immediately
+      - name: Fetch staged clips from ephemeral branch (Mode A) and delete staging branch immediately
+        if: env.JOB_ID != ''
         run: |
           set -euo pipefail
           CLEAN_ID="$(printf '%s' "$JOB_ID" | tr -cd 'a-zA-Z0-9_-')"
@@ -43,7 +178,6 @@ jobs:
             "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
             .cloud-job-staging
           rm -rf .cloud-job-staging/.git
-          # Delete the temporary staging branch right away so zero raw clips ever remain in Git!
           git push origin --delete "cloud-render-queue/${CLEAN_ID}" || true
 
       - name: Install FFmpeg, Cyrillic Fonts & Edge-TTS Studio Voice
@@ -74,10 +208,16 @@ jobs:
         continue-on-error: true
         run: |
           CLEAN_ID="$(printf '%s' "$JOB_ID" | tr -cd 'a-zA-Z0-9_-')"
-          npx tsx scripts/run-cloud-render-job.ts \
-            --job-id="${CLEAN_ID}" \
-            --staging-dir=.cloud-job-staging \
-            --vault-dir=.cloud-renders-vault
+          if [ -n "$CLEAN_ID" ]; then
+            npx tsx scripts/run-cloud-render-job.ts \
+              --job-id="${CLEAN_ID}" \
+              --staging-dir=.cloud-job-staging \
+              --vault-dir=.cloud-renders-vault
+          else
+            npx tsx scripts/run-cloud-render-job.ts \
+              --poll-e2ee-queue \
+              --vault-dir=.cloud-renders-vault
+          fi
 
       - name: Publish rendered 60 FPS MP4 & Cover to self-pruning orphan cloud-renders-vault
         if: always()
@@ -87,7 +227,7 @@ jobs:
             exit 0
           fi
           CLEAN_ID="$(printf '%s' "$JOB_ID" | tr -cd 'a-zA-Z0-9_-')"
-          # Re-sync any concurrent vault jobs completed while we were rendering, then push single-commit orphan snapshot!
+          LABEL="${CLEAN_ID:-e2ee-queue}"
           for attempt in 1 2 3; do
             TMP_PUSH_DIR="$(mktemp -d)"
             if git clone --branch cloud-renders-vault --single-branch --depth 1 \
@@ -109,7 +249,7 @@ jobs:
               popd >/dev/null
               break
             fi
-            git commit -q -m "chore(cloud-renders-vault): publish 60fps render ${CLEAN_ID}"
+            git commit -q -m "chore(cloud-renders-vault): publish 60fps render ${LABEL}"
             if git push -f "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" cloud-renders-vault:cloud-renders-vault; then
               popd >/dev/null
               break
@@ -119,7 +259,7 @@ jobs:
           done
 
       - name: Guarantee ephemeral staging branch cleanup
-        if: always()
+        if: always() && env.JOB_ID != ''
         run: |
           CLEAN_ID="$(printf '%s' "$JOB_ID" | tr -cd 'a-zA-Z0-9_-')"
           if [ -n "$CLEAN_ID" ]; then

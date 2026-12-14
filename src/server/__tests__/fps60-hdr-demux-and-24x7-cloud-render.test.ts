@@ -17,11 +17,19 @@ import {
 import { selectOptimalH264EncoderConfig } from "../../client/clip-director-renderer";
 import {
   blobSliceToBase64,
+  isGitHub24x7CloudRenderConfigured,
   sanitizeClipManifestForPublicGit,
   type CloudVaultIndex,
   type CloudVaultJobRecord,
   type GitHubCloudJobEnvelope,
 } from "../../client/github-cloud-render-client";
+import {
+  decryptBinaryChunkAesGcm,
+  decryptEnvelopeFromCloudQueue,
+  encryptBinaryChunkAesGcm,
+  encryptEnvelopeForCloudQueue,
+  generateRandomMediaKeyB64,
+} from "../../shared/cloud-queue-crypto";
 import { detectServerFfmpegGpuSupport } from "../clip-director-server-renderer";
 
 function buildLengthPrefixedHevcNalu(nalType: number, bodyBytes: number[]): Uint8Array {
@@ -205,6 +213,40 @@ async function runTests() {
     assert.equal(sanitized.elevenLabsApiKey, "");
     assert.ok(!JSON.stringify(sanitized).includes("NEVER_LEAK"));
     console.log("  ✓ Public Git manifest sanitization strips 100% of API keys");
+
+    // ── 4b. Zero-Token E2EE Cloud Queue (ECDH P-256 + AES-256-GCM) Roundtrip ─
+    assert.equal(
+      isGitHub24x7CloudRenderConfigured({ preferCloudRender24x7: true, githubCloudRenderToken: "" } as any),
+      true,
+      "24/7 Cloud Render must be automatically active out-of-the-box with zero GitHub token",
+    );
+    const testKp = await globalThis.crypto.subtle.generateKey(
+      { name: "ECDH", namedCurve: "P-256" },
+      true,
+      ["deriveBits"],
+    );
+    const testPubB64 = Buffer.from(
+      await globalThis.crypto.subtle.exportKey("raw", testKp.publicKey),
+    ).toString("base64");
+    const testPrivJwk = JSON.stringify(
+      await globalThis.crypto.subtle.exportKey("jwk", testKp.privateKey),
+    );
+    const encEnv = await encryptEnvelopeForCloudQueue(
+      { jobId: "job_e2ee_test_1", kind: "photo_studio", fps: 60 },
+      testPubB64,
+    );
+    const decEnv = await decryptEnvelopeFromCloudQueue<{ jobId: string; kind: string; fps: number }>(
+      encEnv,
+      testPrivJwk,
+    );
+    assert.deepEqual(decEnv, { jobId: "job_e2ee_test_1", kind: "photo_studio", fps: 60 });
+
+    const mediaKey = generateRandomMediaKeyB64();
+    const sampleChunk = new Uint8Array([1, 3, 5, 7, 9, 255, 128, 64, 32]);
+    const encChunk = await encryptBinaryChunkAesGcm(sampleChunk, mediaKey);
+    const decChunk = await decryptBinaryChunkAesGcm(encChunk, mediaKey);
+    assert.deepEqual(Array.from(decChunk), Array.from(sampleChunk));
+    console.log("  ✓ Zero-Token ECDH P-256 + AES-256-GCM E2EE envelope & media chunk roundtrip verified");
 
     // ── 5. End-to-End 24/7 Cloud 60 FPS CLI Runner & Vault Packaging ────────
     const gpuProbe = await detectServerFfmpegGpuSupport();

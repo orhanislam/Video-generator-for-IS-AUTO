@@ -9,24 +9,44 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: is-auto-autopilot-60fps
+  cancel-in-progress: false
+
 jobs:
   autopilot:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     env:
       TZ: Europe/Sofia
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       UPLOAD_POST_API_KEY: ${{ secrets.UPLOAD_POST_API_KEY }}
       UPLOAD_POST_USER: ${{ secrets.UPLOAD_POST_USER }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
       GOOGLE_CLOUD_TTS_API_KEY: ${{ secrets.GOOGLE_CLOUD_TTS_API_KEY }}
       MOBILE_BG_PROXY_URL: ${{ secrets.MOBILE_BG_PROXY_URL }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install FFmpeg & Cyrillic Fonts
+      - name: Checkout current gh-pages catalog & cloud-renders-vault snapshots
+        continue-on-error: true
+        run: |
+          git clone --branch gh-pages --single-branch --depth 1 \
+            "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+            .gh-pages-seed || true
+          rm -rf .gh-pages-seed/.git
+          git clone --branch cloud-renders-vault --single-branch --depth 1 \
+            "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+            .cloud-renders-vault || mkdir -p .cloud-renders-vault
+          rm -rf .cloud-renders-vault/.git
+
+      - name: Install FFmpeg, Cyrillic Fonts & Edge-TTS Studio Voice
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg fonts-roboto fonts-dejavu-core
+          sudo apt-get install -y -qq ffmpeg fonts-roboto fonts-dejavu-core python3-pip
+          pip3 install --quiet --break-system-packages edge-tts
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
@@ -45,10 +65,50 @@ jobs:
           restore-keys: |
             isauto-ledger-
 
-      - name: Run IS AUTO Varna Autopilot Cycle
-        run: npx tsx scripts/run-autopilot-cli.ts
+      - name: Run IS AUTO Varna 60 FPS Autopilot Cycle & Stage to Cloud Vault
+        run: |
+          npx tsx scripts/run-autopilot-cli.ts \
+            --seed-dir=.gh-pages-seed \
+            --vault-dir=.cloud-renders-vault
 
-      - name: Upload rendered 1080p MP4 & Cover artifact
+      - name: Publish rendered 60 FPS Autopilot MP4 to cloud-renders-vault (auto-syncs to iPhone!)
+        if: success()
+        run: |
+          set -euo pipefail
+          if [ ! -f ".cloud-renders-vault/index.json" ]; then
+            exit 0
+          fi
+          for attempt in 1 2 3; do
+            TMP_PUSH_DIR="$(mktemp -d)"
+            if git clone --branch cloud-renders-vault --single-branch --depth 1 \
+              "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+              "$TMP_PUSH_DIR/live" 2>/dev/null; then
+              rm -rf "$TMP_PUSH_DIR/live/.git"
+              cp -rn "$TMP_PUSH_DIR/live/." .cloud-renders-vault/ 2>/dev/null || true
+            fi
+            rm -rf "$TMP_PUSH_DIR"
+
+            pushd .cloud-renders-vault >/dev/null
+            rm -rf .git
+            git init -q
+            git checkout -q --orphan cloud-renders-vault
+            git config user.name "is-auto-24-7-autopilot[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -A
+            if git diff --cached --quiet; then
+              popd >/dev/null
+              break
+            fi
+            git commit -q -m "chore(cloud-renders-vault): publish 24/7 autopilot 60fps render"
+            if git push -f "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" cloud-renders-vault:cloud-renders-vault; then
+              popd >/dev/null
+              break
+            fi
+            popd >/dev/null
+            sleep 3
+          done
+
+      - name: Upload rendered 1080p60 MP4 & Cover artifact
         uses: actions/upload-artifact@v4
         if: always()
         with:
