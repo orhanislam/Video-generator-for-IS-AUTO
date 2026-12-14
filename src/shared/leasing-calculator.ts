@@ -162,7 +162,7 @@ export function calculateCarLeasingQuote(
   // Never append "с ДДС" next to down payment or monthly installment display values
   const vatSuffix = "";
   const rawPriceStr = formatBgInt(rawPriceEur);
-  const finalPriceRoundedEur = Math.round(grossPriceEur);
+  const finalPriceRoundedEur = Math.round(vatMode === "excl_vat" ? rawPriceEur : grossPriceEur);
   const grossPriceStr = formatBgInt(finalPriceRoundedEur);
   const downStr = formatBgInt(downPaymentRoundedEur);
   const monthlyStr = formatBgInt(monthlyInstallmentRoundedEur);
@@ -170,7 +170,7 @@ export function calculateCarLeasingQuote(
 
   const vatStatusLabel =
     vatMode === "excl_vat"
-      ? `${rawPriceStr} € без ДДС → ${grossPriceStr} € с 20% ДДС`
+      ? `${rawPriceStr} € без ДДС`
       : vatMode === "incl_vat"
         ? "С ДДС"
         : "Освободен от ДДС";
@@ -184,15 +184,19 @@ export function calculateCarLeasingQuote(
           ? `${rawPriceStr} € ОСВОБОДЕН ОТ ДДС`
           : `${rawPriceStr} €`;
 
+  // Без ДДС обяви: крайната цена се показва САМО без ДДС (никога не добавяме 20% ДДС върху показваната цена).
+  // Лизинговите вноски продължават да се смятат върху цената с ДДС (grossPriceEur).
   const finalPriceValueText =
-    vatMode === "excl_vat" || vatMode === "incl_vat"
-      ? `${grossPriceStr} € С ДДС`
-      : `${grossPriceStr} €`;
+    vatMode === "excl_vat"
+      ? `${rawPriceStr} € БЕЗ ДДС`
+      : vatMode === "incl_vat"
+        ? `${grossPriceStr} € С ДДС`
+        : `${grossPriceStr} €`;
 
   const finalPriceBadgeText = `КРАЙНА ЦЕНА: ${finalPriceValueText}`;
   const netPriceSubText =
     vatMode === "excl_vat"
-      ? `${rawPriceStr} € БЕЗ ДДС`
+      ? ""
       : hasExplicitVatExempt
         ? "ОСВОБОДЕН ОТ ДДС"
         : "";
@@ -203,7 +207,7 @@ export function calculateCarLeasingQuote(
 
   let spokenOfferSentence: string;
   if (vatMode === "excl_vat") {
-    spokenOfferSentence = `Цена: ${rawPriceStr} евро без ДДС, или ${grossPriceStr} евро с ДДС — с ${pctInt}% първоначална вноска от ${downStr} евро и месечна вноска ${monthlyStr} евро.`;
+    spokenOfferSentence = `Цена: ${rawPriceStr} евро без ДДС — с ${pctInt}% първоначална вноска от ${downStr} евро и месечна вноска ${monthlyStr} евро.`;
   } else if (vatMode === "incl_vat") {
     spokenOfferSentence = `Цена: ${rawPriceStr} евро с ДДС — с ${pctInt}% първоначална вноска от ${downStr} евро и месечна вноска ${monthlyStr} евро.`;
   } else {

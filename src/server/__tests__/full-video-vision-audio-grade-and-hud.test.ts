@@ -643,9 +643,9 @@ function testCyrillicTypographyAndLeasingFinalPrices(): void {
     priceText: "49 900 € Без ДДС",
     vatNote: "excl_vat",
   });
-  assert.equal(quoteExclVat.finalPriceRoundedEur, 59880);
-  assert.equal(quoteExclVat.finalPriceBadgeText, "КРАЙНА ЦЕНА: 59 880 € С ДДС");
-  assert.equal(quoteExclVat.netPriceSubText, "49 900 € БЕЗ ДДС");
+  assert.equal(quoteExclVat.finalPriceRoundedEur, 49900);
+  assert.equal(quoteExclVat.finalPriceBadgeText, "КРАЙНА ЦЕНА: 49 900 € БЕЗ ДДС");
+  assert.equal(quoteExclVat.netPriceSubText, "");
   assert.equal(quoteExclVat.downPaymentRoundedEur, 11976);
   assert.ok(quoteExclVat.monthlyValueText.includes("/ мес."));
 
