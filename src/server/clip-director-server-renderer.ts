@@ -715,89 +715,113 @@ function drawServerHudFrame(params: {
     });
 
     ctx.fillStyle = "#e62e3d";
-    ctx.fillRect(180, 460, W - 360, 6);
+    ctx.fillRect(180, 420, W - 360, 6);
 
     ctx.textAlign = "center";
     ctx.textBaseline = "alphabetic";
     ctx.fillStyle = "#ffffff";
-    ctx.font = `900 90px ${FONT_STACK}`;
-    ctx.fillText("IS AUTO", W / 2, 584);
+    ctx.font = `900 92px ${FONT_STACK}`;
+    ctx.fillText("IS AUTO", W / 2, 540);
 
     ctx.fillStyle = "#cbd5e1";
-    ctx.font = `700 31px ${FONT_STACK}`;
-    ctx.fillText("АВТОКЪЩА  •  ВАРНА", W / 2, 638);
+    ctx.font = `700 34px ${FONT_STACK}`;
+    ctx.fillText("АВТОКЪЩА  •  ВАРНА", W / 2, 596);
 
-    ctx.fillStyle = "#f8fafc";
-    ctx.font = `800 39px ${FONT_STACK}`;
-    const carLines = wrapLines(ctx, title.toUpperCase(), W - 210).slice(0, 2);
-    let y = 716;
+    const upperTitle = title.toUpperCase();
+    let outroTitlePx = upperTitle.length > 28 ? 46 : 54;
+    let carLines: string[] = [];
+    while (outroTitlePx >= 36) {
+      ctx.font = `900 ${outroTitlePx}px ${FONT_STACK}`;
+      const wrapped = wrapLines(ctx, upperTitle, W - 136);
+      if (wrapped.length <= 2) {
+        carLines = wrapped;
+        break;
+      }
+      outroTitlePx -= 2;
+    }
+    if (carLines.length === 0) {
+      ctx.font = `900 ${outroTitlePx}px ${FONT_STACK}`;
+      carLines = wrapLines(ctx, upperTitle, W - 136).slice(0, 2);
+    }
+
+    ctx.fillStyle = "#ffffff";
+    ctx.font = `900 ${outroTitlePx}px ${FONT_STACK}`;
+    let y = 678;
     for (const line of carLines) {
       ctx.fillText(line, W / 2, y);
-      y += 50;
+      y += Math.round(outroTitlePx * 1.18);
     }
 
     if (quote.hasPrice) {
-      y += 16;
-      const cardW = W - 180;
-      const cardX = 90;
+      y += 14;
+      const cardW = W - 128;
+      const cardX = 64;
       const hasNetSub = Boolean(quote.netPriceSubText);
-      const cardH = hasNetSub ? 216 : 182;
+      const cardH = hasNetSub ? 286 : 244;
 
       drawRoundedRect(ctx, cardX, y, cardW, cardH, 24);
       ctx.fillStyle = "rgba(15, 19, 29, 0.96)";
       ctx.fill();
       ctx.strokeStyle = "#e62e3d";
-      ctx.lineWidth = 2.8;
+      ctx.lineWidth = 3.2;
       ctx.stroke();
 
-      const fpPx = fitSingleLineFontPx(ctx, quote.finalPriceBadgeText, cardW - 48, 42, 26, 900);
+      const fpPx = fitSingleLineFontPx(ctx, quote.finalPriceBadgeText, cardW - 48, 52, 32, 900);
       ctx.font = `900 ${fpPx}px ${FONT_STACK}`;
       ctx.fillStyle = "#ffffff";
-      ctx.fillText(quote.finalPriceBadgeText, W / 2, y + 62);
+      ctx.fillText(quote.finalPriceBadgeText, W / 2, y + 72);
 
-      let leaseBaselineY = y + 136;
+      let downY = y + 144;
+      let monthlyY = y + 206;
       if (hasNetSub) {
         const subLabel =
           quote.vatMode === "excl_vat"
-            ? `Обявена цена: ${quote.netPriceSubText} (+20% ДДС включено в крайната цена)`
+            ? `Обявена цена: ${quote.netPriceSubText} (+20% ДДС включено)`
             : quote.netPriceSubText;
-        const subPx = fitSingleLineFontPx(ctx, subLabel, cardW - 48, 23, 16, 700);
+        const subPx = fitSingleLineFontPx(ctx, subLabel, cardW - 48, 28, 19, 700);
         ctx.font = `700 ${subPx}px ${FONT_STACK}`;
         ctx.fillStyle = "#cbd5e1";
-        ctx.fillText(subLabel, W / 2, y + 104);
-        leaseBaselineY = y + 168;
+        ctx.fillText(subLabel, W / 2, y + 118);
+        downY = y + 184;
+        monthlyY = y + 246;
       }
 
-      const leaseSummary = `ЛИЗИНГ 20%: ${quote.downPaymentValueText}   •   МЕСЕЧНА: ${quote.monthlyValueText}`;
-      const lsPx = fitSingleLineFontPx(ctx, leaseSummary, cardW - 48, 28, 19, 800);
-      ctx.font = `800 ${lsPx}px ${FONT_STACK}`;
-      ctx.fillStyle = "#4ade80";
-      ctx.fillText(leaseSummary, W / 2, leaseBaselineY);
+      const downSummary = `ЛИЗИНГ 20%: ${quote.downPaymentValueText}`;
+      const downPx = fitSingleLineFontPx(ctx, downSummary, cardW - 48, 38, 26, 900);
+      ctx.font = `900 ${downPx}px ${FONT_STACK}`;
+      ctx.fillStyle = "#fde047";
+      ctx.fillText(downSummary, W / 2, downY);
 
-      y += cardH + 26;
+      const monthlySummary = `МЕСЕЧНА ВНОСКА: ${quote.monthlyValueText}`;
+      const monthlyPx = fitSingleLineFontPx(ctx, monthlySummary, cardW - 48, 40, 27, 900);
+      ctx.font = `900 ${monthlyPx}px ${FONT_STACK}`;
+      ctx.fillStyle = "#4ade80";
+      ctx.fillText(monthlySummary, W / 2, monthlyY);
+
+      y += cardH + 28;
     } else {
       y += 22;
       ctx.fillStyle = "#fde047";
-      ctx.font = `700 30px ${FONT_STACK}`;
+      ctx.font = `800 34px ${FONT_STACK}`;
       ctx.fillText("Гъвкав лизинг  •  Оглед и тест драйв", W / 2, y);
-      y += 46;
+      y += 50;
     }
 
     ctx.fillStyle = "#ffffff";
-    ctx.font = `900 48px ${FONT_STACK}`;
-    ctx.fillText(`Тел. ${params.phone}`, W / 2, y + 54);
+    ctx.font = `900 56px ${FONT_STACK}`;
+    ctx.fillText(`Тел. ${params.phone}`, W / 2, y + 58);
 
-    const addrPx = fitSingleLineFontPx(ctx, params.address, W - 160, 29, 20, 600);
+    const addrPx = fitSingleLineFontPx(ctx, params.address, W - 140, 32, 22, 700);
     ctx.fillStyle = "#cbd5e1";
-    ctx.font = `600 ${addrPx}px ${FONT_STACK}`;
-    ctx.fillText(params.address, W / 2, y + 106);
+    ctx.font = `700 ${addrPx}px ${FONT_STACK}`;
+    ctx.fillText(params.address, W / 2, y + 114);
 
     ctx.fillStyle = "#94a3b8";
-    ctx.font = `600 26px ${FONT_STACK}`;
-    ctx.fillText(IS_AUTO_DEALER.website, W / 2, y + 152);
+    ctx.font = `600 28px ${FONT_STACK}`;
+    ctx.fillText(IS_AUTO_DEALER.website, W / 2, y + 160);
 
     ctx.fillStyle = "#e62e3d";
-    ctx.fillRect(360, y + 184, W - 720, 5);
+    ctx.fillRect(360, y + 190, W - 720, 5);
     ctx.restore();
     return;
   }
@@ -874,7 +898,7 @@ function drawServerHudFrame(params: {
       .split("/")[0]
       .trim();
     const cleanUpperTitle = smartTruncateServer(rawTitle.toUpperCase(), 46);
-    const compactModelTitle = smartTruncateServer(cleanUpperTitle, 24);
+    const compactModelTitle = smartTruncateServer(cleanUpperTitle, 28);
     const quote = calculateCarLeasingQuote({
       priceEur: params.customPriceEur || params.car?.priceEur || 0,
       priceText:
@@ -893,79 +917,103 @@ function drawServerHudFrame(params: {
     if (params.zoneIndicatorEnabled && activeVision?.exactBadgeBg) {
       const isInt = activeVision.zone === "interior";
       const accent = isInt ? "#38bdf8" : "#e62e3d";
-      const shortZoneLabel = smartTruncateServer(activeVision.exactBadgeBg, 28);
-      const maxZonePillW = compactReveal > 0.01 ? 306 : 346;
-      const zPx = fitSingleLineFontPx(ctx, shortZoneLabel, maxZonePillW - 48, 19, 13, 800);
+      const shortZoneLabel = smartTruncateServer(activeVision.exactBadgeBg, 24);
+      const maxZonePillW = compactReveal > 0.01 ? 286 : 340;
+      const zPx = fitSingleLineFontPx(ctx, shortZoneLabel, maxZonePillW - 46, 21, 14, 800);
       ctx.font = `800 ${zPx}px ${FONT_STACK}`;
-      const zw = Math.min(maxZonePillW, Math.round(ctx.measureText(shortZoneLabel).width + 48));
+      const zw = Math.min(maxZonePillW, Math.round(ctx.measureText(shortZoneLabel).width + 46));
       const zx = rightMaxX - zw;
+      const pillH = compactReveal > 0.01 ? 56 : 50;
 
-      drawRoundedRect(ctx, zx, baseTopY, zw, 46, 23);
-      ctx.fillStyle = "rgba(9, 12, 19, 0.88)";
+      drawRoundedRect(ctx, zx, baseTopY, zw, pillH, Math.round(pillH / 2));
+      ctx.fillStyle = "rgba(9, 12, 19, 0.90)";
       ctx.fill();
-      ctx.strokeStyle = isInt ? "rgba(56, 189, 248, 0.58)" : "rgba(230, 46, 61, 0.58)";
+      ctx.strokeStyle = isInt ? "rgba(56, 189, 248, 0.62)" : "rgba(230, 46, 61, 0.62)";
       ctx.lineWidth = 1.8;
       ctx.stroke();
 
       ctx.beginPath();
-      ctx.arc(zx + 20, baseTopY + 23, 5.5, 0, Math.PI * 2);
+      ctx.arc(zx + 20, baseTopY + pillH / 2, 5.5, 0, Math.PI * 2);
       ctx.fillStyle = accent;
       ctx.fill();
 
       ctx.textBaseline = "middle";
       ctx.textAlign = "left";
-      drawServerOutlinedText(shortZoneLabel, zx + 33, baseTopY + 24, "#f8fafc", 2.8);
+      drawServerOutlinedText(shortZoneLabel, zx + 33, baseTopY + pillH / 2 + 1, "#f8fafc", 2.8);
       rightReservedW = zw + 12;
     }
 
     if (compactReveal > 0.01) {
       ctx.save();
       ctx.globalAlpha = entranceEase * compactReveal;
-      const availCompactW = Math.max(280, maxColW - rightReservedW);
-      const compactRow1Text = quote.hasPrice
-        ? `${compactModelTitle}  •  КРАЙНА: ${quote.finalPriceValueText}`
-        : `IS AUTO ВАРНА  •  ${compactModelTitle}`;
-      const cPx = fitSingleLineFontPx(ctx, compactRow1Text, availCompactW - 44, 21, 14, 800);
-      ctx.font = `800 ${cPx}px ${FONT_STACK}`;
-      const cw = Math.min(availCompactW, Math.round(ctx.measureText(compactRow1Text).width + 40));
+      const availCompactW = Math.max(340, maxColW - rightReservedW);
+      const compactRow1Text = compactModelTitle || "IS AUTO ВАРНА";
+      const cPx = fitSingleLineFontPx(ctx, compactRow1Text, availCompactW - 42, 34, 21, 900);
+      ctx.font = `900 ${cPx}px ${FONT_STACK}`;
+      const cw = Math.min(availCompactW, Math.round(ctx.measureText(compactRow1Text).width + 42));
 
-      drawRoundedRect(ctx, x0, baseTopY, cw, 46, 14);
-      ctx.fillStyle = "rgba(9, 12, 19, 0.88)";
+      drawRoundedRect(ctx, x0, baseTopY, cw, 56, 14);
+      ctx.fillStyle = "rgba(9, 12, 19, 0.92)";
       ctx.fill();
-      ctx.strokeStyle = "rgba(255, 255, 255, 0.20)";
-      ctx.lineWidth = 1.6;
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.24)";
+      ctx.lineWidth = 1.8;
       ctx.stroke();
 
-      drawRoundedRect(ctx, x0, baseTopY, 8, 46, 4);
+      drawRoundedRect(ctx, x0, baseTopY, 9, 56, 4);
       ctx.fillStyle = "#e62e3d";
       ctx.fill();
 
       ctx.textBaseline = "middle";
       ctx.textAlign = "left";
-      drawServerOutlinedText(compactRow1Text, x0 + 20, baseTopY + 24, "#ffffff", 3.0);
+      drawServerOutlinedText(compactRow1Text, x0 + 22, baseTopY + 29, "#ffffff", 3.4);
 
       if (quote.hasPrice) {
-        const row2Y = baseTopY + 52;
-        const leaseLeft = `ЛИЗИНГ 20%: ${quote.downPaymentValueText}`;
-        const leaseRight = quote.netPriceSubText
-          ? `МЕСЕЧНА: ${quote.monthlyValueText}  (${quote.netPriceSubText})`
-          : `МЕСЕЧНА: ${quote.monthlyValueText}`;
-        const fullLeaseRow = `${leaseLeft}   •   ${leaseRight}`;
-        const r2Px = fitSingleLineFontPx(ctx, fullLeaseRow, maxColW - 38, 19, 13, 800);
-        ctx.font = `800 ${r2Px}px ${FONT_STACK}`;
-        const r2W = Math.min(maxColW, Math.round(ctx.measureText(fullLeaseRow).width + 36));
+        const row2Y = baseTopY + 64;
+        const row2H = 60;
+        const compactPriceTxt = quote.vatMode === "excl_vat"
+          ? `КРАЙНА: ${quote.finalPriceValueText}`
+          : quote.finalPriceValueText;
+        const maxPriceW = Math.round(maxColW * 0.42);
+        const pPx = fitSingleLineFontPx(ctx, compactPriceTxt, maxPriceW - 34, 34, 22, 900);
+        ctx.font = `900 ${pPx}px ${FONT_STACK}`;
+        const pW = Math.min(maxPriceW, Math.round(ctx.measureText(compactPriceTxt).width + 36));
 
-        drawRoundedRect(ctx, x0, row2Y, r2W, 42, 12);
-        ctx.fillStyle = "rgba(9, 12, 19, 0.88)";
+        drawRoundedRect(ctx, x0, row2Y, pW, row2H, 14);
+        ctx.fillStyle = "#e62e3d";
         ctx.fill();
-        ctx.strokeStyle = "rgba(250, 204, 21, 0.52)";
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.28)";
         ctx.lineWidth = 1.6;
         ctx.stroke();
+        drawServerOutlinedText(compactPriceTxt, x0 + 18, row2Y + row2H / 2 + 1, "#ffffff", 3.2);
 
-        const leftPart = `${leaseLeft}   •   `;
-        const leftPartW = ctx.measureText(leftPart).width;
-        drawServerOutlinedText(leftPart, x0 + 18, row2Y + 22, "#fde047", 2.8);
-        drawServerOutlinedText(leaseRight, x0 + 18 + leftPartW, row2Y + 22, "#4ade80", 2.8);
+        const leaseX = x0 + pW + 10;
+        const availLeaseW = rightMaxX - leaseX;
+        if (availLeaseW >= 240) {
+          const leaseLeft = `20%: ${quote.downPaymentValueText}`;
+          const leaseRight = `${quote.monthlyValueText}`;
+          const fullLeaseRow = `${leaseLeft}  •  ${leaseRight}`;
+          const r2Px = fitSingleLineFontPx(ctx, fullLeaseRow, availLeaseW - 34, 30, 19, 900);
+          ctx.font = `900 ${r2Px}px ${FONT_STACK}`;
+          const r2W = Math.min(availLeaseW, Math.round(ctx.measureText(fullLeaseRow).width + 36));
+
+          drawRoundedRect(ctx, leaseX, row2Y, r2W, row2H, 14);
+          ctx.fillStyle = "rgba(9, 12, 19, 0.92)";
+          ctx.fill();
+          ctx.strokeStyle = "rgba(250, 204, 21, 0.62)";
+          ctx.lineWidth = 1.8;
+          ctx.stroke();
+
+          const leftPart = `${leaseLeft}  •  `;
+          const leftPartW = ctx.measureText(leftPart).width;
+          drawServerOutlinedText(leftPart, leaseX + 18, row2Y + row2H / 2 + 1, "#fde047", 3.2);
+          drawServerOutlinedText(
+            leaseRight,
+            leaseX + 18 + leftPartW,
+            row2Y + row2H / 2 + 1,
+            "#4ade80",
+            3.2,
+          );
+        }
       }
       ctx.restore();
     }
@@ -975,100 +1023,149 @@ function drawServerHudFrame(params: {
       ctx.globalAlpha = entranceEase * heroReveal;
 
       let yCur = baseTopY;
-      ctx.font = `800 22px ${FONT_STACK}`;
+      ctx.font = `800 25px ${FONT_STACK}`;
       const brandTxt = "IS AUTO  •  ВАРНА";
       const bw = Math.min(
         maxColW - rightReservedW,
-        Math.round(ctx.measureText(brandTxt).width + 44),
+        Math.round(ctx.measureText(brandTxt).width + 48),
       );
 
-      drawRoundedRect(ctx, x0, yCur, bw, 46, 13);
-      ctx.fillStyle = "rgba(9, 12, 19, 0.90)";
+      drawRoundedRect(ctx, x0, yCur, bw, 50, 14);
+      ctx.fillStyle = "rgba(9, 12, 19, 0.92)";
       ctx.fill();
-      ctx.strokeStyle = "rgba(255, 255, 255, 0.22)";
-      ctx.lineWidth = 1.6;
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.24)";
+      ctx.lineWidth = 1.8;
       ctx.stroke();
 
-      drawRoundedRect(ctx, x0, yCur, 8, 46, 4);
+      drawRoundedRect(ctx, x0, yCur, 9, 50, 4);
       ctx.fillStyle = "#e62e3d";
       ctx.fill();
 
       ctx.textBaseline = "middle";
       ctx.textAlign = "left";
-      drawServerOutlinedText(brandTxt, x0 + 22, yCur + 24, "#ffffff", 3.0);
+      drawServerOutlinedText(brandTxt, x0 + 24, yCur + 26, "#ffffff", 3.2);
 
-      yCur += 56;
-      const titleFontPx = cleanUpperTitle.length > 26 ? 35 : 41;
-      ctx.font = `900 ${titleFontPx}px ${FONT_STACK}`;
-      ctx.textBaseline = "top";
-      ctx.lineJoin = "round";
-      const titleLines = wrapLines(ctx, cleanUpperTitle, maxColW - 16).slice(0, 2);
-
-      for (const line of titleLines) {
-        ctx.lineWidth = 6;
-        ctx.strokeStyle = "rgba(5, 7, 12, 0.95)";
-        ctx.strokeText(line, x0, yCur);
-        ctx.fillStyle = "#ffffff";
-        ctx.fillText(line, x0, yCur);
-        yCur += titleFontPx + 7;
+      yCur += 60;
+      let titleFontPx = cleanUpperTitle.length > 30 ? 46 : cleanUpperTitle.length > 20 ? 52 : 58;
+      const titleInnerMaxW = maxColW - 44;
+      let titleLines: string[] = [];
+      while (titleFontPx >= 36) {
+        ctx.font = `900 ${titleFontPx}px ${FONT_STACK}`;
+        const wrapped = wrapLines(ctx, cleanUpperTitle, titleInnerMaxW);
+        const widestWord = cleanUpperTitle
+          .split(/\s+/)
+          .reduce((mx, w) => Math.max(mx, ctx.measureText(w).width), 0);
+        if (wrapped.length <= 2 && widestWord <= titleInnerMaxW) {
+          titleLines = wrapped;
+          break;
+        }
+        titleFontPx -= 2;
+      }
+      if (titleLines.length === 0) {
+        ctx.font = `900 ${titleFontPx}px ${FONT_STACK}`;
+        titleLines = wrapLines(ctx, cleanUpperTitle, titleInnerMaxW).slice(0, 2);
       }
 
+      const titleLineH = Math.round(titleFontPx * 1.16);
+      const widestTitleLine = titleLines.reduce(
+        (mx, ln) => Math.max(mx, ctx.measureText(ln).width),
+        0,
+      );
+      const titleBoxW = Math.min(maxColW, Math.round(widestTitleLine + 46));
+      const titleBoxH = titleLines.length * titleLineH + 22;
+
+      drawRoundedRect(ctx, x0, yCur, titleBoxW, titleBoxH, 16);
+      ctx.fillStyle = "rgba(7, 10, 17, 0.80)";
+      ctx.fill();
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.20)";
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+
+      drawRoundedRect(ctx, x0, yCur, 9, titleBoxH, 4);
+      ctx.fillStyle = "#e62e3d";
+      ctx.fill();
+
+      ctx.textBaseline = "top";
+      ctx.textAlign = "left";
+      ctx.lineJoin = "round";
+      let lineY = yCur + 12;
+      for (const line of titleLines) {
+        ctx.lineWidth = 8;
+        ctx.strokeStyle = "rgba(5, 7, 12, 0.96)";
+        ctx.strokeText(line, x0 + 24, lineY + 2);
+        ctx.strokeText(line, x0 + 24, lineY);
+        ctx.fillStyle = "#ffffff";
+        ctx.fillText(line, x0 + 24, lineY);
+        lineY += titleLineH;
+      }
+      yCur += titleBoxH + 10;
+
       if (quote.hasPrice) {
-        yCur += 6;
         const finalPriceTxt = quote.finalPriceBadgeText;
         const netTagTxt = quote.netPriceSubText;
 
-        const maxFinalPillW = netTagTxt ? Math.round(maxColW * 0.66) : maxColW;
-        const fpPx = fitSingleLineFontPx(ctx, finalPriceTxt, maxFinalPillW - 36, 26, 17, 900);
+        const maxFinalPillW = netTagTxt ? Math.round(maxColW * 0.69) : maxColW;
+        const fpPx = fitSingleLineFontPx(ctx, finalPriceTxt, maxFinalPillW - 40, 40, 24, 900);
         ctx.font = `900 ${fpPx}px ${FONT_STACK}`;
-        const pw = Math.min(maxFinalPillW, Math.round(ctx.measureText(finalPriceTxt).width + 36));
-        drawRoundedRect(ctx, x0, yCur, pw, 48, 12);
+        const pw = Math.min(maxFinalPillW, Math.round(ctx.measureText(finalPriceTxt).width + 42));
+        const pricePillH = 66;
+
+        drawRoundedRect(ctx, x0, yCur, pw, pricePillH, 15);
         ctx.fillStyle = "#e62e3d";
         ctx.fill();
-        ctx.strokeStyle = "rgba(255, 255, 255, 0.24)";
-        ctx.lineWidth = 1.4;
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.28)";
+        ctx.lineWidth = 1.8;
         ctx.stroke();
 
         ctx.textBaseline = "middle";
         ctx.textAlign = "left";
-        drawServerOutlinedText(finalPriceTxt, x0 + 18, yCur + 25, "#ffffff", 2.8);
+        drawServerOutlinedText(finalPriceTxt, x0 + 21, yCur + pricePillH / 2 + 1, "#ffffff", 3.4);
 
         if (netTagTxt) {
           const nx = x0 + pw + 10;
           const availNetW = rightMaxX - nx;
-          if (availNetW >= 150) {
-            const nPx = fitSingleLineFontPx(ctx, netTagTxt, availNetW - 26, 20, 14, 800);
+          if (availNetW >= 160) {
+            const nPx = fitSingleLineFontPx(ctx, netTagTxt, availNetW - 28, 26, 17, 800);
             ctx.font = `800 ${nPx}px ${FONT_STACK}`;
-            const nw = Math.min(availNetW, Math.round(ctx.measureText(netTagTxt).width + 28));
-            drawRoundedRect(ctx, nx, yCur + 2, nw, 44, 11);
-            ctx.fillStyle = "rgba(9, 12, 19, 0.90)";
+            const nw = Math.min(availNetW, Math.round(ctx.measureText(netTagTxt).width + 30));
+            drawRoundedRect(ctx, nx, yCur + 3, nw, pricePillH - 6, 14);
+            ctx.fillStyle = "rgba(9, 12, 19, 0.92)";
             ctx.fill();
-            ctx.strokeStyle = "rgba(255, 255, 255, 0.24)";
-            ctx.lineWidth = 1.5;
+            ctx.strokeStyle = "rgba(255, 255, 255, 0.28)";
+            ctx.lineWidth = 1.6;
             ctx.stroke();
-            drawServerOutlinedText(netTagTxt, nx + 14, yCur + 25, "#e2e8f0", 2.4);
+            drawServerOutlinedText(netTagTxt, nx + 15, yCur + pricePillH / 2 + 1, "#f1f5f9", 2.8);
           }
         }
 
-        const leaseY = yCur + 56;
-        const leasePartA = `ЛИЗИНГ 20%: ${quote.downPaymentValueText}`;
-        const leasePartB = `МЕСЕЧНА ВНОСКА: ${quote.monthlyValueText}`;
-        const combinedLease = `${leasePartA}   •   ${leasePartB}`;
-        const lPx = fitSingleLineFontPx(ctx, combinedLease, maxColW - 40, 22, 15, 800);
-        ctx.font = `800 ${lPx}px ${FONT_STACK}`;
-        const lw = Math.min(maxColW, Math.round(ctx.measureText(combinedLease).width + 38));
+        const leaseY = yCur + pricePillH + 10;
+        const leaseLine1 = `ЛИЗИНГ 20%: ${quote.downPaymentValueText}`;
+        const leaseLine2 = `МЕСЕЧНА ВНОСКА: ${quote.monthlyValueText}`;
+        const l1Px = fitSingleLineFontPx(ctx, leaseLine1, maxColW - 44, 34, 23, 900);
+        ctx.font = `900 ${l1Px}px ${FONT_STACK}`;
+        const l1W = ctx.measureText(leaseLine1).width;
 
-        drawRoundedRect(ctx, x0, leaseY, lw, 46, 12);
-        ctx.fillStyle = "rgba(9, 12, 19, 0.92)";
+        const l2Px = fitSingleLineFontPx(ctx, leaseLine2, maxColW - 44, 36, 24, 900);
+        ctx.font = `900 ${l2Px}px ${FONT_STACK}`;
+        const l2W = ctx.measureText(leaseLine2).width;
+
+        const lw = Math.min(maxColW, Math.round(Math.max(l1W, l2W) + 46));
+        const leaseCardH = 104;
+
+        drawRoundedRect(ctx, x0, leaseY, lw, leaseCardH, 16);
+        ctx.fillStyle = "rgba(9, 12, 19, 0.93)";
         ctx.fill();
-        ctx.strokeStyle = "rgba(250, 204, 21, 0.62)";
-        ctx.lineWidth = 1.8;
+        ctx.strokeStyle = "rgba(250, 204, 21, 0.66)";
+        ctx.lineWidth = 2.0;
         ctx.stroke();
 
-        const partAWithSep = `${leasePartA}   •   `;
-        const partAW = ctx.measureText(partAWithSep).width;
-        drawServerOutlinedText(partAWithSep, x0 + 19, leaseY + 24, "#fde047", 3.0);
-        drawServerOutlinedText(leasePartB, x0 + 19 + partAW, leaseY + 24, "#4ade80", 3.0);
+        ctx.textBaseline = "middle";
+        ctx.textAlign = "left";
+        ctx.font = `900 ${l1Px}px ${FONT_STACK}`;
+        drawServerOutlinedText(leaseLine1, x0 + 23, leaseY + 30, "#fde047", 3.4);
+
+        ctx.font = `900 ${l2Px}px ${FONT_STACK}`;
+        drawServerOutlinedText(leaseLine2, x0 + 23, leaseY + 75, "#4ade80", 3.6);
       }
       ctx.restore();
     }

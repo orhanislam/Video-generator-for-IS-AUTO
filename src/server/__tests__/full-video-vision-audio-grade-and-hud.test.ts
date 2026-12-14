@@ -712,17 +712,17 @@ function testCyrillicTypographyAndLeasingFinalPrices(): void {
   );
   const midRgba = (midCtx as unknown as SKRSContext2D).getImageData(0, 0, W, H).data;
   assert.ok(
-    countVisiblePixels(midRgba, W, 68, 250, 1012, 300) > 6_000,
-    "Middle Header Row 1 must clearly show Brand + Final Price",
+    countVisiblePixels(midRgba, W, 68, 250, 1012, 312) > 8_000,
+    "Middle Header Row 1 must clearly show Large Car Name + Zone",
   );
   assert.ok(
-    countVisiblePixels(midRgba, W, 68, 304, 1012, 348) > 6_000,
-    "Middle Header Row 2 must clearly show Leasing 20% + Monthly Installment",
+    countVisiblePixels(midRgba, W, 68, 314, 1012, 380) > 8_000,
+    "Middle Header Row 2 must clearly show Large Final Price + Leasing 20% + Monthly Installment",
   );
   assert.equal(
-    countVisiblePixels(midRgba, W, 0, 356, W - 1, H - 1),
+    countVisiblePixels(midRgba, W, 0, 386, W - 1, H - 1),
     0,
-    "Middle Header must keep Y=356..1919 100% clear for the car",
+    "Middle Header must keep Y=386..1919 100% clear for the car",
   );
 
   // Outro Card

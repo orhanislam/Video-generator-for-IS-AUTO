@@ -123,18 +123,18 @@ function testTikTokSafeZonePixelLayout(): void {
     0,
     "Middle showcase compact pill must also have 0 pixels in TikTok Top Search Bar zone",
   );
-  const compactBarPixels = countOpaquePixelsInRect(rgbaMid, W, 60, 248, 1020, 302);
-  assert.ok(compactBarPixels > 4_000, "Compact floating bar Row 1 (Brand + Final Price) must be visible at Y=252..298");
-  const compactLeasingRowPixels = countOpaquePixelsInRect(rgbaMid, W, 60, 303, 1020, 350);
+  const compactBarPixels = countOpaquePixelsInRect(rgbaMid, W, 60, 248, 1020, 312);
+  assert.ok(compactBarPixels > 6_000, "Compact floating bar Row 1 (Large Car Name + Zone) must be visible at Y=252..308");
+  const compactLeasingRowPixels = countOpaquePixelsInRect(rgbaMid, W, 60, 314, 1020, 380);
   assert.ok(
-    compactLeasingRowPixels > 3_500,
-    "Compact floating bar Row 2 (Leasing 20% + Monthly Installment) must be visible at Y=304..346",
+    compactLeasingRowPixels > 6_000,
+    "Compact floating bar Row 2 (Large Final Price + Leasing 20% & Monthly) must be visible at Y=316..376",
   );
-  const unobstructedShowcasePixels = countOpaquePixelsInRect(rgbaMid, W, 0, 356, W - 1, H - 1);
+  const unobstructedShowcasePixels = countOpaquePixelsInRect(rgbaMid, W, 0, 386, W - 1, H - 1);
   assert.equal(
     unobstructedShowcasePixels,
     0,
-    `Middle B-roll showcase must leave Y=356..1919 (>91% of frame) 100% unobstructed, found ${unobstructedShowcasePixels} pixels`,
+    `Middle B-roll showcase must leave Y=386..1919 (~80% of frame) 100% unobstructed, found ${unobstructedShowcasePixels} pixels`,
   );
 
   // Phase C: Kinetic Spring-Pop Subtitles + Engine Sound Badge vs Bottom Caption & Right Action Buttons
