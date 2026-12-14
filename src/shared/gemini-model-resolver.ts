@@ -5,7 +5,36 @@
  * endpoints are always selected automatically without breaking when preview models retire.
  */
 
-export type GeminiModelSurface = "tts" | "chat";
+export type GeminiModelSurface = "tts" | "chat" | "chat_pro";
+
+export interface TextScriptModelOptionBg {
+  id: string;
+  labelBg: string;
+  requiresKey: boolean;
+}
+
+export const TEXT_SCRIPT_MODEL_OPTIONS_BG: ReadonlyArray<TextScriptModelOptionBg> = [
+  {
+    id: "auto_pro",
+    labelBg: "⭐ Авто Най-добър Pro (Gemini Pro → Flash резерва)",
+    requiresKey: true,
+  },
+  {
+    id: "gemini-2.5-pro",
+    labelBg: "🧠 Gemini 2.5 Pro (Най-качествен БГ рекламен текст)",
+    requiresKey: true,
+  },
+  {
+    id: "gemini-2.5-flash",
+    labelBg: "⚡ Gemini 2.5 Flash (Бърз и естествен AI текст)",
+    requiresKey: true,
+  },
+  {
+    id: "template_bg",
+    labelBg: "📋 Вграден БГ Шаблон (Без API ключ • мигновен)",
+    requiresKey: false,
+  },
+];
 
 interface CachedModelCatalog {
   fetchedAt: number;
@@ -21,6 +50,13 @@ export const FALLBACK_GEMINI_TTS_MODELS = [
   "gemini-2.5-pro-preview-tts",
 ];
 
+export const FALLBACK_GEMINI_PRO_TEXT_MODELS = [
+  "gemini-2.5-pro",
+  "gemini-pro-latest",
+  "gemini-2.5-flash",
+  "gemini-flash-latest",
+];
+
 export const FALLBACK_GEMINI_CHAT_MODELS = [
   "gemini-4-hydrogen",
   "gemini-3.8-flash",
@@ -31,11 +67,20 @@ export const FALLBACK_GEMINI_CHAT_MODELS = [
 
 function extractModelVersionScore(modelId: string): number {
   const m = modelId.match(/gemini-(\d+)(?:\.(\d+))?/i);
-  if (!m) return modelId.includes("latest") ? 3.9 : 1.0;
-  const major = Number(m[1] || 0);
-  const minor = Number(m[2] || 0);
-  return major + minor * 0.1;
+  const base = !m
+    ? modelId.includes("latest")
+      ? 2.9
+      : 1.0
+    : Number(m[1] || 0) + Number(m[2] || 0) * 0.1;
+  // Deprioritize lightweight "lite" variants below full Flash/Pro models of the same generation
+  const litePenalty = /\blite\b/i.test(modelId) ? -0.45 : 0;
+  // Prefer stable release IDs slightly over dated exp/preview snapshots of the same version
+  const expPenalty = /\bexp\b/i.test(modelId) ? -0.08 : /\bpreview\b/i.test(modelId) ? -0.03 : 0;
+  return base + litePenalty + expPenalty;
 }
+
+const NON_TEXT_CHAT_EXCLUSION_RX =
+  /tts|image|audio|live|computer-use|robotics|thinking-exp|veo|imagen/i;
 
 export function rankGeminiModels(
   discovered: readonly string[],
@@ -57,16 +102,34 @@ export function rankGeminiModels(
     return Array.from(new Set([...flashFirst, ...proBackup, ...FALLBACK_GEMINI_TTS_MODELS]));
   }
 
-  const chat = clean
-    .filter(
-      (n) =>
-        !/tts|image|audio|live|computer-use|robotics|thinking-exp/i.test(n) &&
-        /flash|hydrogen|lite/i.test(n) &&
-        !/\bpro\b|\bultra\b|\bneon\b/i.test(n),
-    )
+  if (surface === "chat_pro") {
+    const textCapable = clean.filter((n) => !NON_TEXT_CHAT_EXCLUSION_RX.test(n));
+    const proTier = textCapable
+      .filter((n) => /\bpro\b|\bultra\b/i.test(n) && !/\blite\b/i.test(n))
+      .sort((a, b) => extractModelVersionScore(b) - extractModelVersionScore(a));
+    const fullFlashTier = textCapable
+      .filter((n) => /flash|hydrogen/i.test(n) && !/\bpro\b|\bultra\b|\blite\b/i.test(n))
+      .sort((a, b) => extractModelVersionScore(b) - extractModelVersionScore(a));
+    const liteTier = textCapable
+      .filter((n) => /\blite\b/i.test(n))
+      .sort((a, b) => extractModelVersionScore(b) - extractModelVersionScore(a));
+
+    return Array.from(
+      new Set([...proTier, ...FALLBACK_GEMINI_PRO_TEXT_MODELS, ...fullFlashTier, ...liteTier]),
+    );
+  }
+
+  const textCapable = clean.filter(
+    (n) => !NON_TEXT_CHAT_EXCLUSION_RX.test(n) && !/\bpro\b|\bultra\b|\bneon\b/i.test(n),
+  );
+  const fullFlash = textCapable
+    .filter((n) => /flash|hydrogen/i.test(n) && !/\blite\b/i.test(n))
+    .sort((a, b) => extractModelVersionScore(b) - extractModelVersionScore(a));
+  const liteFallback = textCapable
+    .filter((n) => /\blite\b/i.test(n))
     .sort((a, b) => extractModelVersionScore(b) - extractModelVersionScore(a));
 
-  return Array.from(new Set([...chat, ...FALLBACK_GEMINI_CHAT_MODELS]));
+  return Array.from(new Set([...fullFlash, ...FALLBACK_GEMINI_CHAT_MODELS, ...liteFallback]));
 }
 
 export async function resolveLatestGeminiModels(
@@ -75,7 +138,9 @@ export async function resolveLatestGeminiModels(
 ): Promise<string[]> {
   const cleanKey = String(apiKey || "").trim();
   if (!cleanKey) {
-    return surface === "tts" ? [...FALLBACK_GEMINI_TTS_MODELS] : [...FALLBACK_GEMINI_CHAT_MODELS];
+    if (surface === "tts") return [...FALLBACK_GEMINI_TTS_MODELS];
+    if (surface === "chat_pro") return [...FALLBACK_GEMINI_PRO_TEXT_MODELS];
+    return [...FALLBACK_GEMINI_CHAT_MODELS];
   }
 
   const cacheKey = cleanKey.slice(-10);
@@ -116,3 +181,31 @@ export async function resolveLatestGeminiModels(
     clearTimeout(timer);
   }
 }
+
+/**
+ * Resolves ordered Gemini text/copywriting candidate models respecting the user's explicit model choice:
+ * - `"template_bg"`: returns `[]` (deterministic clean Bulgarian template without LLM)
+ * - `"auto_pro"` (default): newest Gemini Pro models first (`gemini-2.5-pro`, `gemini-3.1-pro`, etc.) with Flash fallback
+ * - `"gemini-2.5-pro"` / explicit Pro model: chosen Pro model first, then other Pro/Flash fallbacks
+ * - `"gemini-2.5-flash"`: `gemini-2.5-flash` and full Flash models first (fast low-latency copywriting)
+ */
+export async function resolveGeminiTextModelsForChoice(
+  apiKey: string,
+  choice?: string | null,
+): Promise<string[]> {
+  const pref = String(choice || "auto_pro").trim();
+  if (pref === "template_bg") return [];
+
+  if (pref === "gemini-2.5-flash") {
+    const flashRanked = await resolveLatestGeminiModels(apiKey, "chat");
+    return Array.from(new Set(["gemini-2.5-flash", ...flashRanked]));
+  }
+
+  const proRanked = await resolveLatestGeminiModels(apiKey, "chat_pro");
+  if (!pref || pref === "auto_pro") {
+    return proRanked;
+  }
+
+  return Array.from(new Set([pref.replace(/^models\//, ""), ...proRanked]));
+}
+

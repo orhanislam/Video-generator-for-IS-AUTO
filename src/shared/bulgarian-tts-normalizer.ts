@@ -210,6 +210,40 @@ export function normalizeBulgarianCarTextForStudioTts(rawText: string): string {
     (_m, prefix, d) => `${prefix}Бе ${integerToBulgarianWords(Number(d), "neuter")}`,
   );
 
+  // 3b. Expand truncated "мет." -> "металик"
+  t = t.replace(/(?<!\p{L})мет\.(?!\p{L})/giu, "металик");
+
+  // 3c. Split glued displacement + engine badges ("2.0TDI" -> "2.0 TDI", "4.2TDI" -> "4.2 TDI", "2.5i" -> "2.5 И", "3.0d" -> "3.0 Де")
+  t = t.replace(
+    /\b([1-6][\.,][0-9])(TDI|TSI|TFSI|CDI|HDI|BiTurbo|[dDiI])\b/g,
+    (_m, disp, suffix) => {
+      if (/^d$/i.test(suffix)) return `${disp} Де`;
+      if (/^i$/i.test(suffix)) return `${disp} И`;
+      return `${disp} ${suffix}`;
+    },
+  );
+
+  // 3d. BMW / Mercedes M-performance & diesel/petrol model suffixes ("M60I" -> "Ем 60 И", "M50d" -> "Ем 50 Де", "740d" / "740 d" -> "740 Де", "30d" -> "30 Де", "330i" -> "330 И")
+  t = t.replace(/\bM(\d{2,3})([iIdD])\b/g, (_m, num, lettr) => {
+    const spokenLet = /d/i.test(lettr) ? "Де" : "И";
+    return `Ем ${integerToBulgarianWords(Number(num), "neuter")} ${spokenLet}`;
+  });
+  t = t.replace(
+    /\b([1-8]\d{2}|[2-6]0)([dDiI])\b/g,
+    (_m, num, lettr) =>
+      `${integerToBulgarianWords(Number(num), "neuter")} ${/d/i.test(lettr) ? "Де" : "И"}`,
+  );
+  t = t.replace(
+    /\b([1-8]\d{2}|[2-6]0)\s+([dD])\b/g,
+    (_m, num) => `${integerToBulgarianWords(Number(num), "neuter")} Де`,
+  );
+
+  // 3e. Rim sizes ("20-цолови" -> "двадесет цолови", "21-цолови" -> "двадесет и един цолови")
+  t = t.replace(
+    /\b(1[5-9]|2[0-4])[\-\s]цолов(и|а|о)?(?!\p{L})/giu,
+    (_m, num, ending) => `${integerToBulgarianWords(Number(num), "masculine")} цолов${ending || ""}`,
+  );
+
   // 4. Engine displacement decimals ("3.5 V6" -> "три цяло и пет Ве шест", "2.0 TDI" -> "две нула Те Де И")
   t = t.replace(/\b([1-6])[\.,]([0-9])\b/g, (_m, a, b) => {
     const na = Number(a);
@@ -226,7 +260,7 @@ export function normalizeBulgarianCarTextForStudioTts(rawText: string): string {
     (_m, y) => `${yearToBulgarianFeminineOrdinal(Number(y))} година`,
   );
 
-  // 6. Currency, horsepower, displacement, mileage with proper grammatical gender
+  // 6. Currency, horsepower, displacement, mileage, kWh with proper grammatical gender
   t = t.replace(
     /\b(\d{1,7})\s*(?:€|EUR|евро)(?=\s|$|[,.!?])/gi,
     (_m, n) => `${integerToBulgarianWords(Number(n), "neuter")} евро`,
@@ -247,6 +281,10 @@ export function normalizeBulgarianCarTextForStudioTts(rawText: string): string {
     /\b(\d{1,7})\s*(?:км\.?|километра)(?=\s|$|[,.!?])/gi,
     (_m, n) => `${integerToBulgarianWords(Number(n), "masculine")} километра`,
   );
+  t = t.replace(
+    /\b(\d{2,4})\s*kWh(?=\s|$|[,.!?])/gi,
+    (_m, n) => `${integerToBulgarianWords(Number(n), "masculine")} киловатчаса`,
+  );
   t = t.replace(/\b(\d{1,3})\s*%/g, (_m, n) => {
     const val = Number(n);
     return val === 1 ? "един процент" : `${integerToBulgarianWords(val, "masculine")} процента`;
@@ -265,7 +303,9 @@ export function normalizeBulgarianCarTextForStudioTts(rawText: string): string {
     [/\bUSB\s*\/\s*audio\s*interface\b/gi, "Ю Ес Би аудио интерфейс"],
     [/\bUSB\b/gi, "Ю Ес Би"],
     [/\bAUX\b/gi, "Аукс"],
+    [/\bkWh\b/gi, "киловатчаса"],
     [/\bAmbient\s+interior\s+light\b/gi, "амбиентно осветление"],
+    [/\bAmbient\+?/gi, "амбиентно осветление"],
     [/\bBrake\s+Energy\s+Regeneration\b/gi, "регенерация на спирачната енергия"],
     [/\bPRE[\-\s]?SAFE\b/gi, "Пре Сейф"],
     [/\bPLUS\b/gi, "Плюс"],
@@ -276,9 +316,15 @@ export function normalizeBulgarianCarTextForStudioTts(rawText: string): string {
     [/\bCLE\b/g, "Це Ел Е"],
     [/\bCLA\b/g, "Це Ел А"],
     [/\bCLS\b/g, "Це Ел Ес"],
-    [/\bGLE\b/g, "Ге Ел Е"],
+    [/\bGLA\b/g, "Ге Ел А"],
+    [/\bGLB\b/g, "Ге Ел Бе"],
     [/\bGLC\b/g, "Ге Ел Це"],
+    [/\bGLE\b/g, "Ге Ел Е"],
+    [/\bGLK\b/g, "Ге Ел Ка"],
     [/\bGLS\b/g, "Ге Ел Ес"],
+    [/\bSLK\b/g, "Ес Ел Ка"],
+    [/\bSLC\b/g, "Ес Ел Це"],
+    [/\bSL\b/g, "Ес Ел"],
     [/\bML\b/g, "Ем Ел"],
     [/\bPorsche\b/gi, "Порше"],
     [/\bCayenne\b/gi, "Кайен"],
@@ -306,23 +352,32 @@ export function normalizeBulgarianCarTextForStudioTts(rawText: string): string {
     [/\bSQ5\b/gi, "Ес Кю пет"],
     [/\bSQ7\b/gi, "Ес Кю седем"],
     [/\bSQ8\b/gi, "Ес Кю осем"],
+    [/\bQ2\b/gi, "Кю две"],
     [/\bQ3\b/gi, "Кю три"],
     [/\bQ5\b/gi, "Кю пет"],
     [/\bQ7\b/gi, "Кю седем"],
     [/\bQ8\b/gi, "Кю осем"],
+    [/\bA1\b/g, "А едно"],
+    [/\bA2\b/g, "А две"],
+    [/\bA3\b/g, "А три"],
     [/\bA4\b/g, "А четири"],
     [/\bA5\b/g, "А пет"],
     [/\bA6\b/g, "А шест"],
     [/\bA7\b/g, "А седем"],
     [/\bA8\b/g, "А осем"],
+    [/\bS3\b/g, "Ес три"],
+    [/\bS4\b/g, "Ес четири"],
+    [/\bS5\b/g, "Ес пет"],
     [/\bS6\b/g, "Ес шест"],
     [/\bS7\b/g, "Ес седем"],
     [/\bS8\b/g, "Ес осем"],
     [/\bAvant\b/gi, "Авант"],
     [/\bSportback\b/gi, "Спортбек"],
     [/\bAllroad\b/gi, "Олроуд"],
-    [/\bS-Line\b/gi, "Ес Лайн"],
+    [/\bS[\-\s]?Line\b/gi, "Ес Лайн"],
+    [/\bSline\b/gi, "Ес Лайн"],
     [/\bMatrix\b/gi, "Матрикс"],
+    [/\bMultibeam\b/gi, "Мултибийм"],
     [/\bCompetition\b/gi, "Компетишън"],
     [/\bPerformance\b/gi, "Перформанс"],
     [/\bBiTurbo\b/gi, "Битурбо"],
@@ -332,29 +387,60 @@ export function normalizeBulgarianCarTextForStudioTts(rawText: string): string {
     [/\bM4\b/g, "Ем четири"],
     [/\bM5\b/g, "Ем пет"],
     [/\bM8\b/g, "Ем осем"],
+    [/\bX1\b/g, "Екс едно"],
+    [/\bX2\b/g, "Екс две"],
     [/\bX3\b/g, "Екс три"],
     [/\bX4\b/g, "Екс четири"],
     [/\bX5\b/g, "Екс пет"],
     [/\bX6\b/g, "Екс шест"],
     [/\bX7\b/g, "Екс седем"],
+    [/\biX\b/g, "Ай Екс"],
+    [/\bi4\b/g, "Ай четири"],
+    [/\bi7\b/g, "Ай седем"],
     [/\bC63\b/gi, "Це шестдесет и три"],
     [/\bE63\b/gi, "Е шестдесет и три"],
     [/\bG63\b/gi, "Ге шестдесет и три"],
     [/\bS63\b/gi, "Ес шестдесет и три"],
     [/\bGT63\b/gi, "Джи Ти шестдесет и три"],
+    [/\bGT43\b/gi, "Джи Ти четиридесет и три"],
+    [/\bGT\b/g, "Джи Ти"],
     [/\bS350d?\b/gi, "Ес триста и петдесет"],
     [/\bS400d?\b/gi, "Ес четиристотин"],
     [/\bS500\b/gi, "Ес петстотин"],
     [/\bS580\b/gi, "Ес петстотин и осемдесет"],
-    [/\bEQS\b/g, "И Кю Ес"],
-    [/\bEQE\b/g, "И Кю И"],
+    [/\bEQS\b/g, "Е Кю Ес"],
+    [/\bEQE\b/g, "Е Кю Е"],
+    [/\bEQC\b/g, "Е Кю Це"],
+    [/\bEQB\b/g, "Е Кю Бе"],
+    [/\bEQA\b/g, "Е Кю А"],
+    [/\bEQV\b/g, "Е Кю Ве"],
+    [/\bMBUX\b/gi, "Ем Би Ю Екс"],
+    [/\bHyperscreen\b/gi, "Хайпърскрийн"],
+    [/\bCOMAND\b/g, "Команд"],
+    [/\bMMI\b/g, "Ем Ем Ай"],
+    [/\bAirmatic\b/gi, "Еърматик"],
+    [/\bDistronic\b/gi, "Дистроник"],
+    [/\bKeyless\b/gi, "Кийлес"],
+    [/\bChrono\b/gi, "Хроно"],
+    [/\bSport\b/gi, "Спорт"],
+    [/\bShadow\b/gi, "Шадоу"],
+    [/\bRunflat\b/gi, "Рънфлат"],
     [/\bMaybach\b/gi, "Майбах"],
     [/\bBrabus\b/gi, "Брабус"],
     [/\bTaycan\b/gi, "Тайкан"],
     [/\bGT3\b/gi, "Джи Ти три"],
     [/\bBurmester\b/gi, "Бурместер"],
     [/\bBose\b/gi, "Боуз"],
+    [/Bower[s]?&Wilkins/gi, "Бауърс енд Уилкинс"],
+    [/\bBowers\b/gi, "Бауърс"],
+    [/\bWilkins\b/gi, "Уилкинс"],
+    [/\bHarman\b/gi, "Харман"],
+    [/\bKardon\b/gi, "Кардън"],
     [/\bAlcantara\b/gi, "Алкантара"],
+    [/\bNappa\b/gi, "Напа"],
+    [/\bArtico\b/gi, "Артико"],
+    [/\bDesigno\b/gi, "Дезиньо"],
+    [/\bManufaktur\b/gi, "Мануфактур"],
     [/\bCarbon\b/gi, "Карбон"],
     [/\bCeramic\b/gi, "Керамик"],
     [/\bLaser\b/gi, "Лазер"],
@@ -362,22 +448,32 @@ export function normalizeBulgarianCarTextForStudioTts(rawText: string): string {
     [/\bInsignia\b/gi, "Инсигния"],
     [/\bInfinitY\b/gi, "Инфинити"],
     [/\bAndroid\b/gi, "Андроид"],
+    [/\bAuto\b/gi, "Ауто"],
+    [/\bApple\b/gi, "Епъл"],
     [/\bCarPlay\b/gi, "Карплей"],
     [/\bBluetooth\b/gi, "Блутут"],
     [/\bSkoda\b/gi, "Шкода"],
     [/\bHyundai\b/gi, "Хюндай"],
+    [/\bSanta\b/gi, "Санта"],
+    [/\bFe\b/gi, "Фе"],
+    [/\bSmart\b/gi, "Смарт"],
+    [/\bRoadster\b/gi, "Роудстър"],
+    [/\bCoupe\b/gi, "Купе"],
+    [/\bCabrio\b/gi, "Кабрио"],
+    [/\bTouring\b/gi, "Туринг"],
     [/\bNissan\b/gi, "Нисан"],
     [/\bMazda\b/gi, "Мазда"],
     [/\bVolvo\b/gi, "Волво"],
-    [/\b4Matic\b/gi, "Форматик"],
+    [/\b4Matic\+?/gi, "Форматик"],
+    [/\b4M\b/g, "Форматик"],
     [/\b4Motion\b/gi, "Формоушън"],
     [/\bxDrive\b/gi, "екс драйв"],
     [/\bquattro\b/gi, "куатро"],
     [/\b4x4\b/gi, "четири по четири"],
     [/\bAMG\s*Line\b/gi, "А Ем Ге Лайн"],
     [/\bAMG\b/g, "А Ем Ге"],
-    [/\bM\s*pack\b/gi, "Ем Пакет"],
-    [/\bMpack\b/gi, "Ем Пакет"],
+    [/\bM[\-\s]*pack(?:et)?\b/gi, "Ем Пакет"],
+    [/\bMpack(?:et)?\b/gi, "Ем Пакет"],
     [/\bOPC\b/g, "О Пе Це"],
     [/\bDSG\b/g, "Де Ес Ге"],
     [/\bDSR\b/g, "асистент при спускане"],
@@ -387,20 +483,24 @@ export function normalizeBulgarianCarTextForStudioTts(rawText: string): string {
     [/\bTSI\b/g, "Те Ес И"],
     [/\bTFSI\b/g, "Те Еф Ес И"],
     [/\bCDI\b/g, "Це Де И"],
+    [/\bHDI\b/g, "Аш Де И"],
     [/\bLPG\b/g, "газов инжекцион"],
     [/\bPASM\b/g, "активно окачване"],
     [/\bPDLS\b/g, "динамични лед фарове"],
     [/\bPDC\b/g, "парктроник"],
+    [/\bRSE\b/g, "мултимедия за задните седалки"],
     [/\bHead[\-\s]?Up\s+Display\b/gi, "хед ъп дисплей"],
     [/\bHead[\-\s]?Up\b/gi, "хед ъп"],
     [/\bHuD(?=\s+дисплей)/giu, "хед ъп"],
     [/\bHuD\b/gi, "хед ъп дисплей"],
-    [/\bSide\s*Ass(?:\.|ist)?\b/gi, "Сайд Асист"],
+    [/\bSide\s*Ass(?:i|\.|ist)?\b/gi, "Сайд Асист"],
+    [/\bLane\s*Assist\b/gi, "Лейн Асист"],
     [/\bMemory\b/gi, "памет на седалките"],
     [/\bVirtual\b/gi, "дигитално табло"],
     [/\bNavi\b/gi, "навигация"],
     [/\bLED\b/g, "лед"],
     [/\bSUV\b/gi, "джип"],
+    [/\b3D\b/gi, "три де"],
     [/\bV6\b/gi, "Ве шест"],
     [/\bV8\b/gi, "Ве осем"],
     [/\bV10\b/gi, "Ве десет"],
@@ -413,6 +513,9 @@ export function normalizeBulgarianCarTextForStudioTts(rawText: string): string {
   for (const [rx, rep] of brandPhonetics) {
     t = t.replace(rx, ` ${rep} `);
   }
+
+  // Standalone "&" between brand words ("Bowers & Wilkins") -> "енд"
+  t = t.replace(/(?<=\s|^)&(?=\s|$)/g, " енд ");
 
   // Replace slashes between words ("водача/пътника" -> "водача и пътника") so TTS never says "наклонена черта"
   t = t.replace(/([\p{L}\d]+)\s*\/\s*([\p{L}\d]+)/gu, "$1 и $2");

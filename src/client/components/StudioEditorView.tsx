@@ -23,6 +23,7 @@ import {
 } from "lucide-react";
 import type {
   BrandingConfig,
+  GeminiTextModelChoice,
   HalalAmbienceMode,
   HalalAudioLevel,
   PhotoZone,
@@ -33,6 +34,7 @@ import type {
   VideoAspectRatio,
   VideoFramingMode,
 } from "../../shared/types";
+import { TEXT_SCRIPT_MODEL_OPTIONS_BG } from "../../shared/gemini-model-resolver";
 import {
   assignSynchronizedPhotosToSegments,
   buildBulgarianScriptWithMeta,
@@ -133,6 +135,16 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
   const [geminiVoiceName, setGeminiVoiceName] = useState<string>(
     settings.geminiVoiceName || "Charon",
   );
+  const [geminiTextModel, setGeminiTextModel] = useState<GeminiTextModelChoice>(
+    settings.geminiTextModel || "auto_pro",
+  );
+  useEffect(() => {
+    if (settings.geminiTextModel) {
+      setGeminiTextModel(settings.geminiTextModel);
+    }
+  }, [settings.geminiTextModel]);
+  const [showPreRenderTextReview, setShowPreRenderTextReview] = useState(false);
+  const [lastAiTextModelUsed, setLastAiTextModelUsed] = useState<string>("");
   const [elevenLabsVoiceId, setElevenLabsVoiceId] = useState<string>(
     settings.elevenLabsVoiceId || "pNInz6obpgDQGcFmaJgB",
   );
@@ -364,7 +376,11 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
       .catch(() => {});
   };
 
-  const handleRegenerateScript = async (preset: ScriptStylePreset) => {
+  const handleRegenerateScript = async (
+    preset: ScriptStylePreset,
+    overrideModelChoice?: GeminiTextModelChoice,
+  ) => {
+    const chosenModel = overrideModelChoice || geminiTextModel;
     const previousHookText = segments[0]?.text || "";
     const recentIds = loadRecentHookIds();
     const avoidHookIds = activeHookMeta
@@ -380,19 +396,26 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     setSegments(freshBuilt.segments);
     setActiveHookMeta(freshBuilt.hookMeta);
     setAudioPreviewUrl(null);
+    setLastAiTextModelUsed(chosenModel === "template_bg" ? "template_bg" : "");
     saveRecentHookId(freshBuilt.hookMeta.hookId);
 
-    // 2. Optional Gemini AI unique creative hook polish when API key is configured
-    if (settings.hasGeminiApiKey) {
+    // 2. Gemini AI Pro/Flash creative Bulgarian copy when API key is configured and model !== template_bg
+    const hasGemKey =
+      settings.hasGeminiApiKey || (settings.geminiApiKey || "").trim().length >= 12;
+    if (hasGemKey && chosenModel !== "template_bg") {
       setLoadingScript(true);
       try {
         const res = await studioApi.generateScript(car.id, preset, {
           randomize: true,
           avoidHookIds,
           previousHookText,
+          geminiTextModel: chosenModel,
         });
         if (res.segments?.length > 0) {
           setSegments(res.segments);
+          if (res.hookMeta?.modelUsed) {
+            setLastAiTextModelUsed(res.hookMeta.modelUsed);
+          }
           if (res.hookMeta) {
             setActiveHookMeta(res.hookMeta);
             saveRecentHookId(res.hookMeta.hookId);
@@ -1059,6 +1082,68 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
           </div>
 
           <div className="panel-body" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <div
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 10,
+                padding: "10px 12px",
+                borderRadius: "var(--radius-sm)",
+                background: "var(--bg-input)",
+                border: "1px solid var(--border-strong)",
+              }}
+            >
+              <div style={{ display: "flex", flexDirection: "column", gap: 3, flex: "1 1 240px" }}>
+                <label
+                  htmlFor="photo-studio-text-model"
+                  style={{ fontSize: 12, fontWeight: 700, color: "var(--text-primary)" }}
+                >
+                  🧠 AI Модел за рекламния текст (Точен цвят + Обяснение кое кое е)
+                </label>
+                <select
+                  id="photo-studio-text-model"
+                  className="form-select"
+                  value={geminiTextModel}
+                  onChange={async (e) => {
+                    const nextChoice = e.target.value as GeminiTextModelChoice;
+                    setGeminiTextModel(nextChoice);
+                    try {
+                      const res = await studioApi.saveSettings({ geminiTextModel: nextChoice });
+                      onSettingsSaved(res.settings);
+                    } catch {}
+                  }}
+                >
+                  {TEXT_SCRIPT_MODEL_OPTIONS_BG.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.labelBg}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="btn btn-emerald btn-sm"
+                  disabled={loadingScript}
+                  onClick={() => void handleRegenerateScript(activePreset, geminiTextModel)}
+                >
+                  <Sparkles size={13} />
+                  {loadingScript
+                    ? "Пише с AI..."
+                    : geminiTextModel === "template_bg"
+                      ? "Обнови с БГ шаблон"
+                      : "✨ Напиши с избрания AI модел"}
+                </button>
+                {lastAiTextModelUsed && (
+                  <span className="tag-badge" style={{ fontSize: 11 }}>
+                    Модел: {lastAiTextModelUsed}
+                  </span>
+                )}
+              </div>
+            </div>
+
             {activeHookMeta && (
               <div
                 id="active-hook-badge"
@@ -1717,6 +1802,96 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                 </select>
               </div>
             </div>
+
+            {/* Pre-render quick script review & edit right above Render button */}
+            {segments.length > 0 && (
+              <div
+                style={{
+                  padding: 11,
+                  borderRadius: 10,
+                  background: "var(--bg-input)",
+                  border: "1px solid hsla(210, 90%, 60%, 0.35)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 8,
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <strong style={{ fontSize: 12.5, display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <Pencil size={13} /> Текст преди рендиране ({segments.length} сцени)
+                  </strong>
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      style={{ padding: "3px 8px", fontSize: 11.5 }}
+                      disabled={previewingAudioId === "full_script"}
+                      onClick={() =>
+                        handlePreviewVoice(
+                          segments
+                            .map((s) => s.text.trim())
+                            .filter(Boolean)
+                            .join(" "),
+                          "full_script",
+                        )
+                      }
+                    >
+                      <Volume2 size={12} /> {previewingAudioId === "full_script" ? "Синтез..." : "Чуй"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      style={{ padding: "3px 9px", fontSize: 11.5 }}
+                      onClick={() => setShowPreRenderTextReview((v) => !v)}
+                    >
+                      {showPreRenderTextReview ? "Скрий текста" : "✏️ Редактирай текста"}
+                    </button>
+                  </div>
+                </div>
+                {!showPreRenderTextReview ? (
+                  <div
+                    onClick={() => setShowPreRenderTextReview(true)}
+                    style={{
+                      fontSize: 12,
+                      color: "var(--text-secondary)",
+                      lineHeight: 1.45,
+                      cursor: "pointer",
+                      display: "-webkit-box",
+                      WebkitLineClamp: 3,
+                      WebkitBoxOrient: "vertical",
+                      overflow: "hidden",
+                    }}
+                    title="Натиснете, за да редактирате текста преди рендиране"
+                  >
+                    {segments.map((s) => s.text).join(" • ")}
+                  </div>
+                ) : (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                    {segments.map((seg, idx) => (
+                      <label key={seg.id} className="form-field" style={{ gap: 4 }}>
+                        <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                          Сцена {idx + 1} ({seg.zone === "interior" ? "ИНТЕРИОР" : "ЕКСТЕРИОР"}):
+                        </span>
+                        <textarea
+                          className="form-textarea"
+                          rows={2}
+                          value={seg.text}
+                          onChange={(e) => handleSegmentTextChange(seg.id, e.target.value)}
+                        />
+                      </label>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
 
             <button
               id="btn-render-video"

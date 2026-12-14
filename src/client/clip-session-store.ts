@@ -71,6 +71,10 @@ export interface PersistedClipStudioSession {
   selectedCarId: string | null;
   customTitle: string;
   customPriceEur: number;
+  voiceoverText?: string;
+  voiceoverManuallyEdited?: boolean;
+  socialCaption?: string;
+  hashtags?: string[];
   clips: PersistedClipItem[];
   carSoundFile: File | null;
   hasPersistedCarSoundChunks?: boolean;
@@ -555,6 +559,10 @@ export async function saveClipStudioSessionToIdb(params: {
   selectedCarId: string | null;
   customTitle: string;
   customPriceEur: number;
+  voiceoverText?: string;
+  voiceoverManuallyEdited?: boolean;
+  socialCaption?: string;
+  hashtags?: string[];
   clips: LoadedDirectorClip[];
   carSoundFile: File | null;
   carSoundConfig: CarSoundConfig;
@@ -571,7 +579,12 @@ export async function saveClipStudioSessionToIdb(params: {
     const pendingUploadKeys = await idbListKeys(db, UPLOAD_QUEUE_STORE_NAME);
 
     // If workspace is completely empty, clear stored session & orphan binary chunks so old clips never resurrect unwanted
-    if (params.clips.length === 0 && !params.carSoundFile && !params.carSoundConfig.enabled) {
+    if (
+      params.clips.length === 0 &&
+      !params.carSoundFile &&
+      !params.carSoundConfig.enabled &&
+      !params.voiceoverManuallyEdited
+    ) {
       const keepPending = new Set<string>([...pendingUploadKeys, ...inProgressStagingBinaryIds]);
       if (keepPending.size === 0) {
         committedBinarySizes.clear();
@@ -655,6 +668,10 @@ export async function saveClipStudioSessionToIdb(params: {
       selectedCarId: params.selectedCarId,
       customTitle: params.customTitle,
       customPriceEur: params.customPriceEur,
+      voiceoverText: params.voiceoverText,
+      voiceoverManuallyEdited: params.voiceoverManuallyEdited,
+      socialCaption: params.socialCaption,
+      hashtags: params.hashtags,
       clips: serializedClips,
       carSoundFile: hasPersistedCarSoundChunks ? null : params.carSoundFile,
       hasPersistedCarSoundChunks,
@@ -677,6 +694,10 @@ export async function restoreClipStudioSessionFromIdb(): Promise<{
   selectedCarId: string | null;
   customTitle: string;
   customPriceEur: number;
+  voiceoverText?: string;
+  voiceoverManuallyEdited?: boolean;
+  socialCaption?: string;
+  hashtags?: string[];
   clips: LoadedDirectorClip[];
   expiredClipNames?: string[];
   carSoundFile: File | null;
@@ -696,7 +717,10 @@ export async function restoreClipStudioSessionFromIdb(): Promise<{
       return null;
     }
     const hasAnySavedSound = Boolean(raw.carSoundFile || raw.hasPersistedCarSoundChunks);
-    if ((!raw.clips || raw.clips.length === 0) && !hasAnySavedSound) {
+    const hasSavedManualScript = Boolean(
+      raw.voiceoverManuallyEdited && (raw.voiceoverText || "").trim(),
+    );
+    if ((!raw.clips || raw.clips.length === 0) && !hasAnySavedSound && !hasSavedManualScript) {
       return null;
     }
 
@@ -784,7 +808,8 @@ export async function restoreClipStudioSessionFromIdb(): Promise<{
     if (
       hydratedClips.length === 0 &&
       expiredClipNames.length === 0 &&
-      !restoredCarSoundFile
+      !restoredCarSoundFile &&
+      !hasSavedManualScript
     ) {
       return null;
     }
@@ -799,6 +824,10 @@ export async function restoreClipStudioSessionFromIdb(): Promise<{
       selectedCarId: raw.selectedCarId,
       customTitle: raw.customTitle || "",
       customPriceEur: raw.customPriceEur || 0,
+      voiceoverText: raw.voiceoverText,
+      voiceoverManuallyEdited: raw.voiceoverManuallyEdited,
+      socialCaption: raw.socialCaption,
+      hashtags: raw.hashtags,
       clips: hydratedClips,
       expiredClipNames: expiredClipNames.length > 0 ? expiredClipNames : undefined,
       carSoundFile: restoredCarSoundFile,

@@ -242,6 +242,7 @@ export const studioApi = {
       avoidHookIds?: string[];
       previousHookText?: string;
       randomize?: boolean;
+      geminiTextModel?: string;
     },
   ) =>
     (await detectMode()) === "static_cloud"
@@ -249,7 +250,7 @@ export const studioApi = {
       : requestJson<{
           ok: boolean;
           segments: ScriptSegment[];
-          hookMeta?: import("../shared/script-sync").ScriptHookMeta;
+          hookMeta?: import("../shared/script-sync").ScriptHookMeta & { modelUsed?: string };
           usedGemini?: boolean;
         }>("/api/script/generate", {
           method: "POST",

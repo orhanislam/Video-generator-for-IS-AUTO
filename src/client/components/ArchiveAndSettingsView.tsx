@@ -768,6 +768,35 @@ export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
 
             <div className="form-group">
               <label className="form-label">
+                AI Модел за рекламните текстове & сценарии (Точен цвят + Обяснение на екстрите)
+              </label>
+              <select
+                className="form-select"
+                value={form.geminiTextModel || "auto_pro"}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    geminiTextModel: e.target.value as StudioSettings["geminiTextModel"],
+                  })
+                }
+              >
+                <option value="auto_pro">
+                  ⭐ Автоматичен Най-Добър Pro (Gemini 2.5 Pro → Flash резерва)
+                </option>
+                <option value="gemini-2.5-pro">
+                  🧠 Gemini 2.5 Pro (Най-естествен БГ дикторски текст и точен цвят)
+                </option>
+                <option value="gemini-2.5-flash">
+                  ⚡ Gemini 2.5 Flash (Бърз интелигентен БГ рекламен текст)
+                </option>
+                <option value="template_bg">
+                  📋 Вграден БГ Шаблон (Без AI ключ — изчистен от „металическа боя“)
+                </option>
+              </select>
+            </div>
+
+            <div className="form-group">
+              <label className="form-label">
                 ElevenLabs API ключ — Глас №2 от IslamicReels (eleven_multilingual_v2 • Adam){" "}
                 {settings.hasElevenLabsApiKey ? "✓ Запазен" : ""}
               </label>

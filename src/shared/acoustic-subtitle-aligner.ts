@@ -252,7 +252,7 @@ function expandDisplayTokenToSpoken(
     if (/^(?:к\.?\s*с\.?|конски)[.,;:!?…]*$/i.test(nextNoPunct)) {
       return `${integerToBulgarianWords(numVal, "feminine")}${punct}`;
     }
-    if (/^(?:км\.?|куб\.?\s*см\.?|кубика|лв\.?|лева)[.,;:!?…]*$/i.test(nextNoPunct)) {
+    if (/^(?:км\.?|куб\.?\s*см\.?|кубика|лв\.?|лева|kwh)[.,;:!?…]*$/i.test(nextNoPunct)) {
       return `${integerToBulgarianWords(numVal, "masculine")}${punct}`;
     }
     if (/^(?:€|eur|евро)[.,;:!?…]*$/i.test(nextNoPunct)) {
@@ -270,15 +270,20 @@ function expandDisplayTokenToSpoken(
     const prevNum = Number(prevClean.replace(/[^\d]/g, ""));
     return prevNum === 1 ? `процент${punct}` : `процента${punct}`;
   }
+  if (/^&$/i.test(core)) return `енд${punct}`;
   if (/^ддс$/iu.test(core)) return `Де Де Се${punct}`;
   if (/^(?:€|eur)$/i.test(core)) return `евро${punct}`;
   if (/^лв\.?$/i.test(core)) return `лева${punct}`;
+  if (/^kwh$/i.test(core)) return `киловатчаса${punct}`;
   if (/^г\.?$/i.test(core) && prevClean && /^\d{4}$/.test(prevClean)) {
     return `година${punct}`;
   }
   if (/^к\.?\s*с\.?$/i.test(core)) return `конски сили${punct}`;
   if (/^куб\.?\s*см\.?$/i.test(core)) return `кубика${punct}`;
   if (/^км\.?$/i.test(core)) return `километра${punct}`;
+  if (/^[dD]$/i.test(core) && prevClean && /^(?:[1-8]\d{2}|[2-6]0)$/.test(prevClean)) {
+    return `Де${punct}`;
+  }
 
   // 4. Context-aware multi-word automotive terms split across whitespace
   if (/сграда$/iu.test(prevClean) && /^[BВБ]\s*\d+$/iu.test(core)) {
@@ -294,10 +299,16 @@ function expandDisplayTokenToSpoken(
   if (/^(?:AUTO|АУТО)$/iu.test(core) && prevClean && /^(?:IS|ИС)$/iu.test(prevClean)) {
     return `Ауто${punct}`;
   }
-  if (/^Side$/i.test(core) && nextClean && /^Ass(?:\.|ist)?[.,;:!?…]*$/i.test(nextClean)) {
+  if (/^Side$/i.test(core) && nextClean && /^Ass(?:i|\.|ist)?[.,;:!?…]*$/i.test(nextClean)) {
     return `Сайд`;
   }
-  if (/^Ass(?:\.|ist)?$/i.test(core) && prevClean && /^Side$/i.test(prevClean)) {
+  if (/^Ass(?:i|\.|ist)?$/i.test(core) && prevClean && /^Side$/i.test(prevClean)) {
+    return `Асист${punct}`;
+  }
+  if (/^Lane$/i.test(core) && nextClean && /^Assist[.,;:!?…]*$/i.test(nextClean)) {
+    return `Лейн`;
+  }
+  if (/^Assist$/i.test(core) && prevClean && /^Lane$/i.test(prevClean)) {
     return `Асист${punct}`;
   }
   if (/^Pure$/i.test(core) && nextClean && /^Tech[.,;:!?…]*$/i.test(nextClean)) {
@@ -312,10 +323,10 @@ function expandDisplayTokenToSpoken(
   if (/^Line$/i.test(core) && prevClean && /^AMG$/i.test(prevClean)) {
     return `Лайн${punct}`;
   }
-  if (/^M$/i.test(core) && nextClean && /^pack[.,;:!?…]*$/i.test(nextClean)) {
+  if (/^M$/i.test(core) && nextClean && /^pack(?:et)?[.,;:!?…]*$/i.test(nextClean)) {
     return `Ем`;
   }
-  if (/^pack$/i.test(core) && prevClean && /^M$/i.test(prevClean)) {
+  if (/^pack(?:et)?$/i.test(core) && prevClean && /^M$/i.test(prevClean)) {
     return `Пакет${punct}`;
   }
   if (/^Ambient$/i.test(core) && nextClean && /^interior$/i.test(nextClean)) {

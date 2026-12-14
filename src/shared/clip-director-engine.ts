@@ -9,8 +9,10 @@ import {
 import {
   buildBulgarianScriptWithMeta,
   categorizeExtras,
+  cleanShortExtra,
   detectVisualFeatureFromText,
   detectZoneFromBulgarianText,
+  FORBIDDEN_SPOKEN_PAINT_JARGON_RX,
 } from "./script-sync";
 import type {
   CarListing,
@@ -5085,12 +5087,15 @@ export function buildListingAutoScript(
   const visualInteriorFeatures = Array.from(visualInteriorSet);
   const categorized = categorizeExtras(car?.extras || []);
   const extExtras = categorized.exteriorExtras
-    .filter((e) => e.length >= 3 && e.length <= 36)
+    .map((e) => cleanShortExtra(e))
+    .filter((e) => e.length >= 3 && e.length <= 44 && !FORBIDDEN_SPOKEN_PAINT_JARGON_RX.test(e))
     .slice(0, 2);
   const intExtras = Array.from(
     new Set([
       ...visualInteriorFeatures,
-      ...categorized.interiorExtras.filter((e) => e.length >= 3 && e.length <= 36),
+      ...categorized.interiorExtras
+        .map((e) => cleanShortExtra(e))
+        .filter((e) => e.length >= 3 && e.length <= 46 && !FORBIDDEN_SPOKEN_PAINT_JARGON_RX.test(e)),
     ]),
   ).slice(0, 4);
 
@@ -5134,10 +5139,23 @@ export function buildListingAutoScript(
           : car.photos || [],
     };
     const { segments } = buildBulgarianScriptWithMeta(scriptCar, "dynamic_reel");
+    // Reject any legacy cached prebundled TTS keys containing forbidden "металическа боя" / "металик боя"
     const validPrebundled = (prebundledTtsKeys || [])
       .map((k) => String(k || "").trim().replace(/\s+/g, " "))
-      .filter((k) => k.length >= 16);
+      .filter((k) => k.length >= 16 && !FORBIDDEN_SPOKEN_PAINT_JARGON_RX.test(k));
     const prebundledSet = new Set(validPrebundled);
+
+    // Recognizes ALL 8 interior opening templates ("А вътре в салона...", "Отваряме вратата към салона...", "Салонът е...", etc.)
+    const isInteriorKey = (k: string) =>
+      /^(?:В интериора|Влизаме вътре|Вътре в салона|Вътре в кабината|Отваряме вратата към салона|Погледнете интериора|А вътре в салона|Настанете се удобно в интериора|Салонът е|Отвътре автомобилът)/iu.test(
+        k,
+      ) ||
+      (!/(?:Бизнес Парк,\s*сграда Б\s*6|Цена:\s*\d)/iu.test(k) &&
+        detectZoneFromBulgarianText(k, "exterior") === "interior");
+    const isClosingCtaKey = (k: string) =>
+      /(?:Бизнес Парк,\s*сграда Б\s*6|Под капака и на пътя|Техническите данни говорят|За динамиката се грижат|На пътя разчитате на|Автомобилът съчетава|Ето и фактите под капака|Предлага се с гъвкав лизинг)/iu.test(
+        k,
+      );
 
     const alignedTexts = segments
       .map((s, idx) => {
@@ -5145,9 +5163,6 @@ export function buildListingAutoScript(
         if (!cleanSeg || validPrebundled.length === 0 || prebundledSet.has(cleanSeg)) {
           return cleanSeg;
         }
-        const isInteriorKey = (k: string) => /^(?:В интериора|Влизаме вътре|Вътре в салона)/iu.test(k);
-        const isClosingCtaKey = (k: string) =>
-          /(?:Бизнес Парк,\s*сграда Б\s*6|Под капака и на пътя|Предлага се с гъвкав лизинг)/iu.test(k);
 
         if (idx === 0) {
           const firstSentencePrefix = cleanSeg.split(/[.!?]/)[0]?.slice(0, 24) || "";

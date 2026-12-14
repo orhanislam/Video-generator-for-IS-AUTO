@@ -299,12 +299,24 @@ async function main() {
           });
         }
 
+        const rawExistingTts = existingBundleObj?.tts || {};
+        const cleanedExistingTts = {};
+        for (const [k, v] of Object.entries(rawExistingTts)) {
+          if (!/метал(?:ическ[аои]|ик|н[аои])\s+боя/iu.test(k)) {
+            cleanedExistingTts[k] = v;
+          }
+        }
         const mergedTts = {
-          ...(existingBundleObj?.tts || {}),
+          ...cleanedExistingTts,
           ...(carTtsPacks[car.id] || {}),
         };
 
-        if (shouldBuildCarBundle || !hasHydratedBundle || Object.keys(carTtsPacks[car.id] || {}).length > 0) {
+        if (
+          shouldBuildCarBundle ||
+          !hasHydratedBundle ||
+          Object.keys(carTtsPacks[car.id] || {}).length > 0 ||
+          Object.keys(cleanedExistingTts).length !== Object.keys(rawExistingTts).length
+        ) {
           await fs.writeFile(
             targetBundlePath,
             JSON.stringify({
@@ -366,6 +378,7 @@ async function main() {
           googleCloudVoiceName: "bg-BG-Standard-A",
           geminiApiKey: "",
           geminiVoiceName: "Charon",
+          geminiTextModel: "auto_pro",
           elevenLabsApiKey: "",
           elevenLabsVoiceId: "pNInz6obpgDQGcFmaJgB",
           defaultAspectRatio: "9:16",

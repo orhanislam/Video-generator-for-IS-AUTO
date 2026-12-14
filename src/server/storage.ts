@@ -51,6 +51,7 @@ export const DEFAULT_SETTINGS: StudioSettings = {
   googleCloudVoiceName: "bg-BG-Standard-A",
   geminiApiKey: process.env.GEMINI_API_KEY || "",
   geminiVoiceName: "Charon",
+  geminiTextModel: "auto_pro",
   elevenLabsApiKey: process.env.ELEVENLABS_API_KEY || "",
   elevenLabsVoiceId: process.env.ELEVENLABS_VOICE_ID || "pNInz6obpgDQGcFmaJgB",
   githubCloudRenderToken: "",

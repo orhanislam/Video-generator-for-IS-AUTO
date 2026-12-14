@@ -1,11 +1,13 @@
 import type {
   CarListing,
   ClassifiedPhoto,
+  GeminiTextModelChoice,
   PhotoShotTag,
   PhotoZone,
   ScriptSegment,
   WordTiming,
 } from "./types.js";
+import { resolveGeminiTextModelsForChoice } from "./gemini-model-resolver.js";
 import { calculateCarLeasingQuote } from "./leasing-calculator.js";
 import { DETAIL_CLOSEUP_SHOT_TAGS } from "./photo-shot-tags.js";
 
@@ -142,8 +144,20 @@ export function categorizeExtras(allExtras: string[]): {
   const seen = new Set<string>();
 
   for (const raw of allExtras) {
-    const clean = String(raw || "").trim();
-    if (clean.length < 3 || FRAGMENT_OR_NOISE_EXTRA_RX.test(clean)) continue;
+    const rawTrimmed = String(raw || "").trim();
+    if (
+      rawTrimmed.length < 3 ||
+      FRAGMENT_OR_NOISE_EXTRA_RX.test(rawTrimmed) ||
+      /^0[0-9A-Z]{3}$/i.test(rawTrimmed) ||
+      FORBIDDEN_SPOKEN_PAINT_JARGON_RX.test(rawTrimmed)
+    ) {
+      continue;
+    }
+    const clean =
+      /\d\s*x\s*(1[6-9]|2[0-4])\b/i.test(rawTrimmed) || /\([^)]*$/.test(rawTrimmed)
+        ? cleanShortExtra(rawTrimmed)
+        : rawTrimmed;
+    if (clean.length < 3 || FORBIDDEN_SPOKEN_PAINT_JARGON_RX.test(clean)) continue;
     const dedupeKey = clean.toLowerCase();
     if (seen.has(dedupeKey)) continue;
     seen.add(dedupeKey);
@@ -830,51 +844,246 @@ export function buildClauseSyncedShotTimeline(
   return slots;
 }
 
+export const FORBIDDEN_SPOKEN_PAINT_JARGON_RX =
+  /метал(?:ическ[аои]|ик|н[аои])\s+боя|плътно\s+боядис|боядисване\s*-\s*защита|боя\s+с\s+(?:метален|перлен|минерален)|специалн[ао]\s+боя(?:дисване)?|боядисана\s+ре\s*ar/iu;
+
 const ENGLISH_TO_BG_EXTRA_MAP: Array<[RegExp, string]> = [
   [/^adaptive\s+suspension$/i, "адаптивно окачване"],
   [/^xenon\s+light$/i, "ксенонови фарове"],
-  [/^high\s+gloss\s+shadow\s+line$/i, "Shadow Line пакет"],
-  [/^tyres\s+with\s+runflat\s+properties$/i, "Runflat гуми"],
-  [/^sport\s+automatic\s+gearbox$/i, "спортна автоматична кутия"],
-  [/^reversing\s+camera$/i, "камера за заден ход"],
-  [/^floor\s+mats\s+velours$/i, "велурени стелки"],
-  [/^lumbar\s+support,?\s*driver\s+and\s+passenger$/i, "лумбална опора"],
+  [/^high\s+gloss\s+shadow\s+line$/i, "спортен пакет Shadow Line"],
+  [/^(?:tyres\s+with\s+runflat\s+properties|гуми\s+run[\-\s]?flat)$/i, "Runflat гуми"],
+  [/^sport\s+automatic\s+gearbox$/i, "спортна автоматична скоростна кутия"],
+  [/^(?:reversing\s+camera|камера|кам\.?|камер)$/iu, "камера за заден ход"],
+  [/^(?:floor\s+mats\s+velours|велурени\s+стелки(?:\s+за\s+пода)?)$/iu, "велурени стелки"],
+  [/^designo\s+стелки(?:\s+за\s+пода)?$/iu, "оригинални стелки Designo"],
+  [/^(?:lumbar\s+support,?\s*driver\s+and\s+passenger|лумбална\s+опора(?:\s+отпред)?)$/iu, "електрическа лумбална опора"],
   [/^automatic\s+air\s+conditioning$/i, "автоматичен климатроник"],
-  [/^ambient\s+interior\s+light$/i, "амбиентно осветление"],
+  [/^(?:ambient\s+interior\s+light|ambient\+?|амбиент)$/iu, "амбиентно интериорно осветление"],
   [/^sun-blind,?\s*rear$/i, "задна слънцезащитна щора"],
-  [/^memory$/i, "памет на седалките"],
-  [/^side\s*ass\.?$/i, "асистент за мъртва зона"],
-  [/^side\s*assist$/i, "асистент за мъртва зона"],
+  [/^(?:memory|мемори|памет)$/iu, "електрически седалки с памет"],
+  [/^side\s*ass(?:i|\.|ist)?$/i, "асистент за мъртва зона"],
+  [/^lane\s*assist$/i, "асистент за следене на пътната лента"],
   [/^virtual$/i, "дигитално табло"],
   [/^navi$/i, "навигационна система"],
-  [/^m\s*pack$/i, "оригинален M пакет"],
-  [/^mpack$/i, "оригинален M пакет"],
+  [/^(?:m[\s\-]*pack(?:et)?|mpack|m\s+пакет)$/iu, "оригинален M пакет"],
+  [/^(?:s[\s\-]*line|sline)$/iu, "спортен пакет S-Line"],
+  [/^amg\s+line$/i, "спортен пакет AMG Line"],
+  [/^amg\s+advanced\s+plus$/i, "пакет AMG Advanced Plus"],
   [/^m\s+leather\s+steering\s+wheel$/i, "спортен кожен M волан"],
   [/^surround\s+view$/i, "360-градусови камери"],
-  [/^(?:360\s*°?\s*(?:camera|cameras|view|кам\w*)|камера\s*360\s*°?)$/i, "360-градусови камери"],
-  [/^(?:head[\-\s]?up(?:\s+display)?|hud)$/i, "Head-Up дисплей"],
+  [/^(?:360\s*°?\s*(?:camera|cameras|view|кам\p{L}*)|камера\s*360\s*°?|360камера|камера360)$/iu, "360-градусови камери"],
+  [/^3d\s*камера$/iu, "3D 360-градусова камера"],
+  [/^(?:head[\-\s]?up(?:\s+display)?|hud|head[\-\s]?up\s+дисплей)$/iu, "Head-Up дисплей на предното стъкло"],
+  [/^сервизна\s+система:\s*mbux\s+augmented\s+reality\s+head[\-\s]?up\s+дисплей$/iu, "MBUX Head-Up дисплей с добавена реалност"],
+  [/^(?:burmester|burm\.?)$/iu, "премиум озвучаване Burmester"],
+  [/^(?:bose|озвучителна\s+система\s+bose)$/iu, "премиум озвучаване Bose"],
+  [/^harman\s*kardon$/i, "озвучителна система Harman Kardon"],
+  [/^bower[s]?\s*&\s*wilkins$/i, "премиум озвучаване Bowers & Wilkins"],
+  [/^(?:distronic|dist\.?|дистр\.?|дистроник)$/iu, "дистроник адаптивен автопилот"],
+  [/^(?:обдухване|обдух\.?|предни\s+седалки:\s*климатик|вентилирани\s+предни\s+седалки)$/iu, "обдухване на седалките"],
+  [/^(?:подгрев|отопляеми\s+предни\s+седалки(?:\s+plus)?)$/iu, "подгрев на седалките"],
+  [/^(?:алкантар|алк\.?|алкантара)$/iu, "салон с алкантара"],
+  [/^(?:панорама|пано\.?|двукомпонентен\s+електрически\s+панорамен\s+люк)$/iu, "панорамен стъклен покрив"],
+  [/^шибедах$/iu, "електрически шибедах"],
+  [/^(?:4matic|4m)$/i, "задвижване 4Matic 4x4"],
+  [/^quattro$/i, "задвижване Quattro 4x4"],
+  [/^xdrive$/i, "задвижване xDrive 4x4"],
+  [/^4motion$/i, "задвижване 4Motion 4x4"],
+  [/^4x4$/i, "задвижване 4x4"],
+  [/^(?:керамика|ceramic)$/iu, "керамични спирачки"],
+  [/^(?:hyper\s*screen|hyperscreen)$/i, "панорамен MBUX Hyperscreen дисплей"],
+  [/^rse$/i, "мултимедийни екрани за задните седалки"],
+  [/^(?:chrono|sport\s+chrono)$/i, "пакет Sport Chrono"],
+  [/^(?:вакуум|soft\s*close)$/iu, "вакуум на вратите"],
+  [/^(?:keyless|безключово)$/iu, "безключов достъп и старт"],
+  [/^pdc$/i, "парктроник сензори"],
+  [/^multibeam\s+led$/i, "матрични Multibeam LED фарове"],
+  [/^пакет\s+airmatic\s+agility$/iu, "въздушно окачване Airmatic"],
 ];
 
 const MUNDANE_EXTRA_FILTER_RX =
-  /^външни\s+огледала$|^задна\s+чистачка$|резервоар\s+за\s+гориво|комплект\s+за\s+ремонт\s+на\s+гуми|integrated\s+universal\s+remote|деактивиране\s+на|въздушн[аи]\s+възглавниц|покривало\/ролетна\s+щора/i;
+  /^(?:външни\s+огледала|електрически\s+външни\s+огледала|задна\s+чистачка|пожарогасител|бордови\s+компютър|led\s+мигачи(?:\s+с\s+последователно\s+осветление)?|адаптивн[аи]\s+стоп\s+светлин[аи])$|външн[ио]\s+огледал\p{L}*\s+в\s+цв(?:ета|ят)|(?:асферично|изпъкнало)\s+външно\s+огледало|активен\s+преден\s+капак|резервоар\s+за\s+гориво|комплект\s+за\s+ремонт\s+на\s+гуми|integrated\s+universal\s+remote|деактивиране\s+на|въздушн[аи]\s+възглавниц|покривало\/ролетна\s+щора|програма\s+за\s+стабилизиране\s+на\s+ремарке|подготовка\s+за\s+(?:теглич|навигаци)|магазин\s+за\s+приложения|isofix\s+крепежни|поставки\s+за\s+предпазни\s+колани|метал(?:ическ[аои]|ик|н[аои])\s+боя|^металик$|перлен[ао]?\s*(?:боя|ефект|лак|покритие)|боя\s+с\s+(?:метален|перлен|минерален)|специалн[ао]\s+боя(?:дисване)?|боя\s+manufaktur|плътно\s+боядис|контрастно\s+боядис|боядисване\s*(?:-|в\s+цвят)|^цвят\s*:|боядисан[аио]?\s+(?:външни|решетки|надпис|ре\s*ar|в\s+)|интериорна\s+облицовка:\s*метална\s+конструкция|слонова\s+слонова|\b0[0-9a-z]{3}\b/iu;
+
+const BASE_BG_COLOR_STEMS: Array<[RegExp, string]> = [
+  [/тъмно\s*син/iu, "тъмносин"],
+  [/светло\s*син/iu, "светлосин"],
+  [/тъмно\s*сив/iu, "тъмносив"],
+  [/светло\s*сив/iu, "светлосив"],
+  [/тъмно\s*зелен/iu, "тъмнозелен"],
+  [/черно[\-\s]*сапфир/iu, "черен сапфир"],
+  [/брилянт\p{L}*\s+сребър\p{L}*/iu, "сребрист"],
+  [/сребр\p{L}*/iu, "сребрист"],
+  [/черн\p{L}*|черен/iu, "черен"],
+  [/бял\p{L}*|бел\p{L}*/iu, "бял"],
+  [/сив\p{L}*/iu, "сив"],
+  [/син\p{L}*/iu, "син"],
+  [/червен\p{L}*/iu, "червен"],
+  [/зелен\p{L}*/iu, "зелен"],
+  [/кафяв\p{L}*/iu, "кафяв"],
+  [/бежов\p{L}*/iu, "бежов"],
+  [/бронз\p{L}*/iu, "бронзов"],
+  [/злат\p{L}*/iu, "златист"],
+  [/оранж\p{L}*/iu, "оранжев"],
+  [/жълт\p{L}*/iu, "жълт"],
+  [/бордо/iu, "бордо"],
+  [/антрацит/iu, "антрацит"],
+];
+
+/**
+ * Resolves the exact natural Bulgarian spoken color of a car (e.g. "син металик", "черен металик",
+ * "тъмносин металик", "бял перлен", "сив") without EVER emitting unnatural VIN-decoder phrases
+ * like "металическа боя", "металик боя", or truncated "мет.".
+ */
+export function resolveExactSpokenCarColorBg(
+  car: Pick<CarListing, "specs"> &
+    Partial<Pick<CarListing, "title" | "extras" | "exteriorExtras" | "description">>,
+): string {
+  const rawSpecColor = String(car.specs?.color || "").trim();
+  const allExtrasText = [...(car.exteriorExtras || []), ...(car.extras || [])].join(" | ");
+  const titleText = String(car.title || "");
+
+  // Check for explicit named factory colors in extras/title when helpful
+  if (/черно[\-\s]*сапфир\p{L}*\s*металик/iu.test(allExtrasText)) {
+    return "черен сапфир металик";
+  }
+  if (/брилянт\p{L}*\s+сребър\p{L}*\s+металик/iu.test(allExtrasText)) {
+    return "сребрист металик";
+  }
+
+  let hasMetallic =
+    /(?:^|[^\p{L}\p{N}])мет\.?(?=$|[^\p{L}\p{N}])|металик|метал(?:ическ[аои]|н[аои])\s+боя|боя\s+с\s+метален/iu.test(
+      `${rawSpecColor} | ${allExtrasText} | ${car.description || ""}`,
+    );
+  const hasMatte = /(?:^|[^\p{L}\p{N}])(?:magno|мат(?:ов)?)(?=$|[^\p{L}\p{N}])/iu.test(
+    `${rawSpecColor} | ${allExtrasText}`,
+  );
+  const hasPearl = /перлен[ао]?\s*(?:боя|ефект|лак|покритие)|diamond\s+white/iu.test(
+    `${rawSpecColor} | ${allExtrasText}`,
+  );
+  if (hasMatte) hasMetallic = false;
+
+  let baseColor = "";
+  if (rawSpecColor) {
+    const cleanedSpec = rawSpecColor
+      .replace(/(?:^|[^\p{L}\p{N}])мет\.?(?=$|[^\p{L}\p{N}])/giu, " ")
+      .replace(/(?:^|[^\p{L}\p{N}])метал(?:ик|ическ\p{L}*|ен)?(?=$|[^\p{L}\p{N}])/giu, " ")
+      .replace(/(?:^|[^\p{L}\p{N}])перл\p{L}*(?=$|[^\p{L}\p{N}])/giu, " ")
+      .replace(/(?:^|[^\p{L}\p{N}])боя(?=$|[^\p{L}\p{N}])/giu, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    for (const [rx, canonical] of BASE_BG_COLOR_STEMS) {
+      if (rx.test(cleanedSpec)) {
+        baseColor = canonical;
+        break;
+      }
+    }
+    if (!baseColor && cleanedSpec.length >= 3) {
+      baseColor = cleanedSpec.toLowerCase();
+    }
+  }
+
+  // Fallback: infer exact base color from explicit "Цвят: ..." / factory color in extras, title, or "<цвят> металик" in description
+  if (!baseColor) {
+    const explicitColorExtra = [...(car.exteriorExtras || []), ...(car.extras || [])].find((e) =>
+      /^(?:цвят\s*:|боядисване\s+в\s+цвят|специално\s+боядисване|черен\s+металик)/iu.test(e.trim()),
+    );
+    const descMatch = String(car.description || "").match(
+      /(?:цвят\s*[:\-]?\s*|(?:тъмно|светло)?(?:син|черен|черн|сив|бял|бел|червен|зелен|кафяв|бежов|сребрист|бронзов|златист|бордо|антрацит)\p{L}*\s+металик)/iu,
+    );
+    const probe = `${explicitColorExtra || ""} ${titleText} ${descMatch ? descMatch[0] : ""}`;
+    if (/china\s+blue/i.test(probe)) baseColor = "син";
+    else if (/alpine\s+white|polar\s+white|candy\s+white|diamond\s+white/i.test(probe)) {
+      baseColor = "бял";
+    } else if (probe.trim()) {
+      for (const [rx, canonical] of BASE_BG_COLOR_STEMS) {
+        if (rx.test(probe)) {
+          baseColor = canonical;
+          break;
+        }
+      }
+    }
+  }
+
+  if (!baseColor) return "";
+
+  if (hasMatte) return `${baseColor} мат`;
+  if (hasPearl) return `${baseColor} перлен цвят`;
+  if (hasMetallic) return `${baseColor} металик`;
+  return baseColor;
+}
+
+/**
+ * Formats the exact car color into a smooth, natural Bulgarian hook phrase:
+ * - "син металик" -> " в син металик"
+ * - "бял перлен цвят" -> " в бял перлен цвят"
+ * - "сив" -> " в сив цвят"
+ */
+export function formatNaturalSpokenColorPhraseBg(
+  car: Pick<CarListing, "specs"> &
+    Partial<Pick<CarListing, "title" | "extras" | "exteriorExtras" | "description">>,
+): string {
+  const exact = resolveExactSpokenCarColorBg(car);
+  if (!exact) return "";
+  if (/(?:металик|мат|цвят|бордо|антрацит)$/iu.test(exact)) {
+    return ` в ${exact}`;
+  }
+  return ` в ${exact} цвят`;
+}
 
 function getExtraConceptKey(cleanText: string): string {
   const low = cleanText.toLowerCase();
-  if (/^pdc$|сензори\s+за\s+паркиран/i.test(low)) return "pdc_sensors";
+  if (/^pdc$|парктроник|сензори\s+за\s+паркиран/i.test(low)) return "pdc_sensors";
   if (/навигац|^navi$/i.test(low)) return "navigation";
   if (/head[\-\s]?up|\bhud\b|хед[\-\s]?ъп|проекци/i.test(low)) return "head_up_display";
   if (/камер[аи]|surround\s+view|360/i.test(low)) return "camera";
   if (/амбиент/i.test(low)) return "ambient_light";
   if (/мултиволан|контроли\s+на\s+волана/i.test(low)) return "mf_steering";
+  if (/burmester|bose|harman|bowers|озвуч/i.test(low)) return "premium_audio";
+  if (/обдухван|вентилиран|климатизиран/i.test(low)) return "seat_ventilation";
+  if (/подгрев|отопляем\p{L}*\s+(?:предни\s+)?седалк/iu.test(low)) return "seat_heating";
+  if (/памет\s+на\s+седалк|седалки\s+с\s+памет|^memory$/iu.test(low)) return "seat_memory";
+  if (/алкантар/iu.test(low)) return "alcantara";
+  if (/панорам|шибедах/iu.test(low)) return "panoramic_roof";
+  if (/дистроник|distronic/iu.test(low)) return "distronic";
+  if (/4matic|quattro|xdrive|4motion|4x4/i.test(low)) return "awd_4x4";
+  if (/джант/iu.test(low)) return "alloy_wheels";
   return low;
 }
 
-function cleanShortExtra(extra: string): string {
-  let clean = extra
+export function cleanShortExtra(extra: string): string {
+  const raw = String(extra || "").trim();
+  if (!raw) return "";
+
+  // Convert technical wheel dimension tables ("алуминиеви джанти отпред/отзад: 9. 5x20 / 10x20 (AMG" or "9. 5x20 / 10x20 (AMG")
+  // into crisp spoken Bulgarian ("20-цолови AMG алуминиеви джанти" / "алуминиеви джанти")
+  if (
+    (/джант/iu.test(raw) && (/\d\s*x\s*(1[7-9]|2[0-3])\b/i.test(raw) || /отпред\/отзад/iu.test(raw))) ||
+    /\d\s*x\s*(1[7-9]|2[0-3])\s*\/\s*\d[\d.\s]*x\s*(1[7-9]|2[0-3])\b/i.test(raw)
+  ) {
+    const rimMatch = raw.match(/x\s*(1[7-9]|2[0-3])\b/i);
+    const isAmg = /\bamg\b/i.test(raw);
+    const isM = /\bm[\s\-]*(?:sport|pack|пакет)\b/iu.test(raw);
+    const brandTag = isAmg ? " AMG" : isM ? " M" : "";
+    return rimMatch
+      ? `${rimMatch[1]}-цолови${brandTag} алуминиеви джанти`
+      : `оригинални${brandTag} алуминиеви джанти`;
+  }
+
+  let clean = raw
+    // Strip closed (...) AND unclosed trailing "(" fragments from truncated VIN scrapes
     .replace(/\([^)]*\)/g, "")
+    .replace(/\([^)]*$/g, "")
+    .replace(/^[^()]*\)\s*/g, "")
+    // Strip glued multi-item VIN suffixes like ". Допълнително оборудване: ..."
+    .replace(/\.\s*Допълнително\s+оборудване:.*$/iu, "")
+    .replace(/^тапицерия\s+на\s+седалките:\s*/iu, "")
+    .replace(/^калъф\/тапицерия\s+на\s+седалк\p{L}*:\s*/iu, "")
+    .replace(/^аудио\s+навигационна\s+система:?\s*/iu, "навигационна система ")
+    .replace(/^интериорна\s+облицовка:\s*/iu, "интериорни детайли ")
     .replace(/\s+/g, " ")
-    .replace(/[.,;]+$/, "")
+    .replace(/[.,;:]+$/, "")
     .trim();
+
   for (const [rx, bg] of ENGLISH_TO_BG_EXTRA_MAP) {
     if (rx.test(clean)) {
       clean = bg;
@@ -894,9 +1103,11 @@ function selectSpokenHighlights(
   const candidates: Array<{ clean: string; hasPhotoMatch: boolean; order: number }> = [];
   const seenConcepts = new Set<string>();
   for (let i = 0; i < items.length; i++) {
-    const clean = cleanShortExtra(items[i]);
+    const rawItem = String(items[i] || "").trim();
+    if (!rawItem || MUNDANE_EXTRA_FILTER_RX.test(rawItem)) continue;
+    const clean = cleanShortExtra(rawItem);
     if (clean.length < 3 || clean.length > maxLen) continue;
-    if (MUNDANE_EXTRA_FILTER_RX.test(clean)) continue;
+    if (MUNDANE_EXTRA_FILTER_RX.test(clean) || FORBIDDEN_SPOKEN_PAINT_JARGON_RX.test(clean)) continue;
     const concept = getExtraConceptKey(clean);
     if (seenConcepts.has(concept)) continue;
     seenConcepts.add(concept);
@@ -927,7 +1138,9 @@ function extractDescriptionHighlights(description: string): string[] {
       (l) =>
         l.length >= 12 &&
         !/^(допълнително оборудване|наличен|добавяне|лизинг!?\s*за повече|08\d{7})/i.test(l) &&
-        !/^[A-Z0-9]{2,5}\s+/i.test(l),
+        !/^[A-Z0-9]{2,5}\s+/i.test(l) &&
+        !FORBIDDEN_SPOKEN_PAINT_JARGON_RX.test(l) &&
+        !MUNDANE_EXTRA_FILTER_RX.test(l),
     );
   return lines.slice(0, 4);
 }
@@ -1262,7 +1475,7 @@ export function buildBulgarianScriptWithMeta(
     | "interiorExtras"
     | "description"
     | "photos"
-  > & { id?: string },
+  > & { id?: string; extras?: string[] },
   preset: ScriptStylePreset = "dynamic_reel",
   options?: ScriptVariationOptions,
 ): { segments: ScriptSegment[]; hookMeta: ScriptHookMeta } {
@@ -1324,7 +1537,7 @@ export function buildBulgarianScriptWithMeta(
 
   const descHighlights = extractDescriptionHighlights(car.description);
 
-  const colorPhrase = specs.color ? ` в елегантен цвят ${specs.color.toLowerCase()}` : "";
+  const colorPhrase = formatNaturalSpokenColorPhraseBg(car);
   const hookCtx: HookTemplateContext = {
     cleanBrandModel,
     colorPhrase,
@@ -1403,6 +1616,7 @@ export function buildBulgarianScriptWithMeta(
 
   const seg3Text = `${specsSentence} ${priceSentence} ${ctaSentence}`;
 
+  const exactColorForSanitize = resolveExactSpokenCarColorBg(car);
   const rawSegments: ScriptSegment[] = [
     {
       id: "seg_ext_hook",
@@ -1410,7 +1624,7 @@ export function buildBulgarianScriptWithMeta(
       label: `Външна визия и Hook (${chosenHook.labelBg})`,
       zone: "exterior",
       zoneAutoDetected: true,
-      text: seg1Text,
+      text: sanitizeSpokenBulgarianScriptCopy(seg1Text, exactColorForSanitize),
       assignedPhotoIds: [],
     },
     {
@@ -1419,7 +1633,7 @@ export function buildBulgarianScriptWithMeta(
       label: "Интериор, салон и вътрешни екстри",
       zone: "interior",
       zoneAutoDetected: true,
-      text: seg2Text,
+      text: sanitizeSpokenBulgarianScriptCopy(seg2Text, exactColorForSanitize),
       assignedPhotoIds: [],
     },
     {
@@ -1463,11 +1677,37 @@ export function buildDeterministicBulgarianScript(
     | "interiorExtras"
     | "description"
     | "photos"
-  > & { id?: string },
+  > & { id?: string; extras?: string[] },
   preset: ScriptStylePreset = "dynamic_reel",
   options?: ScriptVariationOptions,
 ): ScriptSegment[] {
   return buildBulgarianScriptWithMeta(car, preset, options).segments;
+}
+
+/**
+ * Post-processes AI-generated Bulgarian script copy so zero unnatural Russianisms ("металическа боя"),
+ * generic paint filler ("металик боя"), awkward prepositions ("с задвижване" -> "със задвижване"),
+ * or stage directions ever reach TTS or subtitles.
+ */
+export function sanitizeSpokenBulgarianScriptCopy(rawText: string, exactColorBg = ""): string {
+  const colorReplacement = exactColorBg ? `цвят ${exactColorBg}` : "отлично запазен цвят";
+  return String(rawText || "")
+    .replace(/\[(?:tts|глас|тон|пауза|сцена[^\]]*)\]/giu, " ")
+    .replace(
+      /(^|[^\p{L}\p{N}])метал(?:ическ[аои]|ик|н[аои])\s+боя(?=$|[^\p{L}\p{N}])/giu,
+      `$1${colorReplacement}`,
+    )
+    .replace(
+      /(^|[^\p{L}\p{N}])плътно\s+боядисан\p{L}*\s+боядисване(?=$|[^\p{L}\p{N}])/giu,
+      `$1${colorReplacement}`,
+    )
+    .replace(/(^|[^\p{L}\p{N}])мет\.(?=\s|$|[,.!?])/giu, "$1металик")
+    .replace(/(^|\s)с(\s+[сзСЗS]\p{L})/gu, "$1със$2")
+    .replace(/(^|\s)в(\s+[вфВФVW]\p{L})/gu, "$1във$2")
+    .replace(/\s+([,.!?])/g, "$1")
+    .replace(/,\s*,+/g, ",")
+    .replace(/\s{2,}/g, " ")
+    .trim();
 }
 
 export function buildGeminiBulgarianScriptPrompt(
@@ -1481,29 +1721,46 @@ export function buildGeminiBulgarianScriptPrompt(
     | "exteriorExtras"
     | "interiorExtras"
     | "description"
-  >,
+  > &
+    Partial<Pick<CarListing, "extras">>,
   preset: ScriptStylePreset,
   angleBg: string,
   previousHookText?: string,
+  extraRecognizedInteriorFeaturesBg?: ReadonlyArray<string>,
 ): string {
   const quote = calculateCarLeasingQuote(car);
   const cleanCat = categorizeExtras([
     ...(car.exteriorExtras || []),
     ...(car.interiorExtras || []),
+    ...(car.extras || []),
   ]);
+  const exactColor = resolveExactSpokenCarColorBg(car);
+  const cleanExtFeatures = selectSpokenHighlights(cleanCat.exteriorExtras, 54, 6, undefined, "exterior");
+  const cleanIntFeatures = Array.from(
+    new Set([
+      ...(extraRecognizedInteriorFeaturesBg || []).map((x) => cleanShortExtra(x)).filter(Boolean),
+      ...selectSpokenHighlights(cleanCat.interiorExtras, 56, 7, undefined, "interior"),
+    ]),
+  );
+  const cleanBrandModel =
+    car.specs.make && car.specs.model
+      ? `${car.specs.make} ${car.specs.model}`
+      : car.title.split("/")[0].trim();
+
   const avoidClause = previousHookText?.trim()
     ? `\nЗАБРАНА ЗА ПОВТОРЕНИЕ: Предишният вариант започваше с „${previousHookText.trim().slice(0, 140)}“. Напиши ИЗЦЯЛО НОВ, свеж и различен начален Hook с различно първо изречение!`
     : "";
 
-  return `Ти си професионален копирайтър за вирусни видео реклами (TikTok/Reels/Shorts) на Автокъща IS AUTO Варна.
-Напиши кратък, въздействащ рекламен сценарий на естествен, жив български език (общо 50-75 думи, около 20-26 секунди) САМО по реалните данни на автомобила:
-Заглавие: ${car.title}
+  return `Ти си главен автомобилен водещ и копирайтър за вирусни видео реклами (TikTok/Reels/Shorts) на Автокъща ИС АУТО Варна.
+Напиши кратък, естествен и въздействащ рекламен сценарий на чист книжовен говорим български език (общо 55-80 думи, около 20-26 секунди) САМО по реалните данни на автомобила:
+Автомобил: ${cleanBrandModel} (пълно заглавие: ${car.title})
+Точен цвят: ${exactColor || car.specs.color || "не е посочен"}
 Цена: ${quote.priceBadgeText} (${quote.vatStatusLabel})
-Лизинг (по официалния калкулатор IS AUTO, 60 мес.): 20% първоначална вноска: ${quote.downPaymentValueText} | Месечна вноска: ${quote.monthlyValueText}
-Година: ${car.specs.year || ""}, Гориво: ${car.specs.fuel}, Мощност: ${car.specs.powerHp || ""} к.с., Скоростна кутия: ${car.specs.transmission}, Пробег: ${car.specs.mileageKm || ""} км, Цвят: ${car.specs.color}
-Външни екстри: ${cleanCat.exteriorExtras.join(", ")}
-Вътрешни екстри: ${cleanCat.interiorExtras.join(", ")}
-Описание: ${car.description.slice(0, 700)}
+Точно изречение за цена и лизинг (IS AUTO калкулатор, 60 мес.): ${quote.spokenOfferSentence}
+Година: ${car.specs.year || ""}, Гориво: ${car.specs.fuel}, Мощност: ${car.specs.powerHp || ""} конски сили, Скоростна кутия: ${car.specs.transmission}, Пробег: ${car.specs.mileageKm || ""} километра
+Ключови външни екстри (екстериор): ${cleanExtFeatures.join(", ") || "спортен силует и оригинални джанти"}
+Ключови вътрешни екстри (интериор): ${cleanIntFeatures.join(", ") || "комфортен салон, мултиволан и мултимедия"}
+Описание от обявата: ${car.description.slice(0, 500)}
 Стил: ${preset}
 ЗАДЪЛЖИТЕЛЕН УНИКАЛЕН HOOK ЪГЪЛ ЗА ТОЗИ ВАРИАНТ: ${angleBg}${avoidClause}
 
@@ -1513,8 +1770,194 @@ export function buildGeminiBulgarianScriptPrompt(
   { "label": "Интериор и екстри вътре", "zone": "interior", "text": "..." },
   { "label": "Двигател, лизинг и ИС АУТО Варна", "zone": "exterior", "text": "..." }
 ]
-Правила:
-1) Първото изречение в сцена 1 трябва да е силен, различен TikTok/Reels hook по зададения ъгъл.
-2) Когато zone е "exterior", говори САМО за външната част, двигателя, цената/лизинга (спомени 20% първоначална вноска ${quote.downPaymentValueText} и месечна вноска ${quote.monthlyValueText}) и Автокъща ИС АУТО Варна, Бизнес Парк, сграда Б 6.
-3) Когато zone е "interior", говори САМО за салона и екстрите вътре (започни с „вътре в салона“ или „в интериора“).`;
+СТРОГИ ПРАВИЛА ЗА ЕЗИКА И ОЗВУЧАВАНЕТО (TTS):
+1) КАТЕГОРИЧНА ЗАБРАНА: НИКОГА не използвай русизми или машинни фрази като „металическа боя“, „металик боя“, „плътно боядисване“, сурови кодове или съкращения като „мет.“, „HuD“, „Dist.“, „Пано.“, „Обдух.“. Казвай директно ТОЧНИЯ ЦВЯТ естествено (напр. „в ${exactColor || "черен металик"}“).
+2) ОБЯСНЯВАЙ ЯСНО КОЕ КОЕ Е: Не изреждай сухи съкращения едно до друго — назовавай ясно всяка екстра на естествен български (напр. „премиум озвучаване Burmester“, „дистроник адаптивен автопилот“, „Head-Up дисплей на предното стъкло“, „360-градусови камери“, „обдухване и подгрев на седалките“, „задвижване 4Matic на четирите колела“, „оригинален M пакет“).
+3) Сцена 1 (zone: "exterior"): силен TikTok/Reels hook + точния модел, точния цвят и най-впечатляващите външни детайли.
+4) Сцена 2 (zone: "interior"): започни с „Влизаме вътре в салона“ или „В интериора“ и представи ясно вътрешните екстри и комфорта.
+5) Сцена 3 (zone: "exterior"): спомени двигателя и конските сили, точната цена и лизинг (20% първоначална вноска ${quote.downPaymentValueText} и месечна вноска ${quote.monthlyValueText}) и покани на оглед и тест драйв в Автокъща ИС АУТО Варна, Бизнес Парк, сграда Б 6!`;
 }
+
+let sharedAngleCursor = Math.floor(Math.random() * CREATIVE_HOOK_ANGLES_BG.length);
+
+/**
+ * Universal Browser & Server AI Bulgarian Automotive Copywriter supporting explicit user model selection
+ * (`auto_pro` -> Gemini 2.5 Pro / newest Pro first, `gemini-2.5-pro`, `gemini-2.5-flash`, `template_bg`).
+ * Correctly skips Gemini Pro internal `thought` blocks and sanitizes output against paint calques.
+ */
+export async function generateBulgarianScriptWithGeminiChoice(params: {
+  car: Pick<
+    CarListing,
+    | "title"
+    | "priceText"
+    | "priceEur"
+    | "vatNote"
+    | "specs"
+    | "exteriorExtras"
+    | "interiorExtras"
+    | "description"
+  > &
+    Partial<Pick<CarListing, "extras" | "photos">>;
+  apiKey: string;
+  modelChoice?: GeminiTextModelChoice | null;
+  preset?: ScriptStylePreset;
+  previousHookText?: string;
+  recognizedInteriorFeaturesBg?: ReadonlyArray<string>;
+  throwOnError?: boolean;
+}): Promise<{
+  segments: ScriptSegment[];
+  hookMeta: ScriptHookMeta & { modelUsed?: string };
+  modelUsed: string;
+} | null> {
+  const pref = String(params.modelChoice || "auto_pro").trim();
+  if (pref === "template_bg") {
+    return null;
+  }
+
+  const cleanKey = String(params.apiKey || "").trim();
+  if (!cleanKey || cleanKey.length < 12 || cleanKey.includes("••••")) {
+    if (params.throwOnError) {
+      throw new Error(
+        "Поставете Вашия Google AI Studio (GEMINI_API_KEY) ключ, за да генерирате текста с избрания Gemini модел.",
+      );
+    }
+    return null;
+  }
+
+  const preset = params.preset || "dynamic_reel";
+  const angleIdx = sharedAngleCursor % CREATIVE_HOOK_ANGLES_BG.length;
+  sharedAngleCursor++;
+  const angleBg = CREATIVE_HOOK_ANGLES_BG[angleIdx];
+  const exactColor = resolveExactSpokenCarColorBg(params.car);
+  const prompt = buildGeminiBulgarianScriptPrompt(
+    params.car,
+    preset,
+    angleBg,
+    params.previousHookText,
+    params.recognizedInteriorFeaturesBg,
+  );
+
+  const models = await resolveGeminiTextModelsForChoice(cleanKey, pref);
+  let lastErrorMsg = "Няма отговор от избрания AI модел.";
+
+  for (const model of models.slice(0, 3)) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 28_000);
+    try {
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(cleanKey)}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: prompt }] }],
+            generationConfig: {
+              responseMimeType: "application/json",
+              temperature: 0.85,
+            },
+          }),
+          signal: controller.signal,
+        },
+      );
+      if (!res.ok) {
+        const errJson: any = await res.json().catch(() => null);
+        const apiMsg = errJson?.error?.message || `HTTP ${res.status}`;
+        lastErrorMsg = `${model}: ${apiMsg}`;
+        if (res.status === 400 && /API_KEY_INVALID|API key not valid/i.test(apiMsg)) {
+          if (params.throwOnError) {
+            throw new Error("Невалиден GEMINI_API_KEY. Проверете дали ключът (AIzaSy...) е копиран изцяло.");
+          }
+          return null;
+        }
+        continue;
+      }
+
+      const json: any = await res.json();
+      const rawTxt: string = (json?.candidates?.[0]?.content?.parts || [])
+        .map((p: any) => (typeof p?.text === "string" && !p?.thought ? p.text : ""))
+        .join("")
+        .trim();
+      if (!rawTxt) {
+        lastErrorMsg = `${model} върна празен отговор.`;
+        continue;
+      }
+
+      const unfenced = rawTxt.replace(/^```(?:json)?\s*/i, "").replace(/```\s*$/i, "").trim();
+      let parsed: any;
+      try {
+        parsed = JSON.parse(unfenced);
+      } catch {
+        const firstBracket = unfenced.indexOf("[");
+        const lastBracket = unfenced.lastIndexOf("]");
+        if (firstBracket < 0 || lastBracket <= firstBracket) {
+          lastErrorMsg = `${model} върна невалиден JSON формат.`;
+          continue;
+        }
+        parsed = JSON.parse(unfenced.slice(firstBracket, lastBracket + 1));
+      }
+
+      if (!Array.isArray(parsed) || parsed.length < 2) {
+        lastErrorMsg = `${model} не върна 3 сцени.`;
+        continue;
+      }
+
+      const shortAngle = angleBg.split("(")[0].trim();
+      const rawSegments: ScriptSegment[] = parsed
+        .map((item: any, idx: number): ScriptSegment => ({
+          id: `seg_${idx + 1}_${Date.now()}`,
+          order: idx,
+          label: String(
+            item?.label ||
+              (idx === 0
+                ? `Външна визия и Hook (${shortAngle})`
+                : item?.zone === "interior"
+                  ? "Интериор и екстри вътре"
+                  : "Двигател, лизинг и ИС АУТО Варна"),
+          ),
+          zone: item?.zone === "interior" ? "interior" : "exterior",
+          zoneAutoDetected: true,
+          text: sanitizeSpokenBulgarianScriptCopy(String(item?.text || ""), exactColor),
+          assignedPhotoIds: [],
+        }))
+        .filter((s) => s.text.length >= 6);
+
+      if (rawSegments.length < 2) continue;
+
+      const assigned =
+        Array.isArray(params.car.photos) && params.car.photos.length > 0
+          ? assignSynchronizedPhotosToSegments({ photos: params.car.photos }, rawSegments)
+          : rawSegments;
+
+      return {
+        segments: assigned,
+        modelUsed: model,
+        hookMeta: {
+          hookId: `gemini_${model}_${angleIdx}_${Date.now()}`,
+          hookLabelBg: `${model} • ${shortAngle}`,
+          preset,
+          seed: Date.now() >>> 0,
+          usedGemini: true,
+          modelUsed: model,
+        },
+      };
+    } catch (err: any) {
+      if (
+        params.throwOnError &&
+        err instanceof Error &&
+        err.message.includes("Невалиден GEMINI_API_KEY")
+      ) {
+        throw err;
+      }
+      lastErrorMsg = err?.message || String(err);
+      continue;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  if (params.throwOnError) {
+    throw new Error(`Грешка при AI генериране на текста: ${lastErrorMsg}`);
+  }
+  return null;
+}
+

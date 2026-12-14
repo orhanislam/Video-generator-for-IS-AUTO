@@ -39,6 +39,36 @@ export function normalizeBulgarianTextKey(rawText: string): string {
     .replace(/\s+/g, " ");
 }
 
+/**
+ * Checks whether `rawText` can be resolved 100% from `prebundledTtsMap` (either as a direct single key
+ * or an exact concatenation of >=2 prebundled segment keys with zero leftover words).
+ */
+export function canResolveTextFromPrebundledMap(
+  rawText: string,
+  prebundledTtsMap?: Record<string, PrebundledTtsEntry>,
+): boolean {
+  if (!prebundledTtsMap) return false;
+  const normKey = normalizeBulgarianTextKey(rawText);
+  if (!normKey) return false;
+  if (prebundledTtsMap[normKey]) return true;
+
+  const keysByLen = Object.keys(prebundledTtsMap)
+    .filter((k) => k.length >= 12 && normKey.includes(k))
+    .sort((a, b) => b.length - a.length);
+  if (keysByLen.length < 2) return false;
+
+  let remaining = normKey;
+  let matched = 0;
+  let safety = 0;
+  while (remaining.length > 0 && safety++ < 24) {
+    const hit = keysByLen.find((k) => remaining.startsWith(k));
+    if (!hit) break;
+    matched++;
+    remaining = remaining.slice(hit.length).trim();
+  }
+  return remaining.length === 0 && matched >= 2;
+}
+
 export function normalizeSpokenBulgarianForBrowserTts(rawText: string): string {
   return buildSingleTextDisplayToSpokenMap(rawText).unifiedSpokenText || normalizeBulgarianCarTextForStudioTts(rawText);
 }
@@ -1001,16 +1031,32 @@ export async function synthesizeSampleLockedBrowserTimeline(params: {
       const ttsModels = await resolveLatestGeminiModels(apiKey, "tts");
       let modelUsed = ttsModels[0] || "gemini-2.5-flash-preview-tts";
 
-      // Fetch all chunks in PARALLEL (3 concurrent requests) — sequential Gemini TTS calls take
-      // 5..50s EACH, which used to blow the render's TTS budget and silently drop the narrator!
-      const fetchedChunks = await mapWithConcurrency(chunks, 3, (ch) =>
-        fetchSingleGeminiTtsChunkWav({
-          chunkText: ch.spokenText,
+      // Lock all chunks onto the EXACT SAME Gemini TTS model & voice so multi-chunk narration never shifts timbre!
+      const fetchedChunks: Array<{ wavBuffer: ArrayBuffer; modelUsed: string }> = [];
+      if (chunks.length > 0) {
+        const firstChunk = await fetchSingleGeminiTtsChunkWav({
+          chunkText: chunks[0].spokenText,
           apiKey,
           voice,
           ttsModels,
-        }),
-      );
+        });
+        fetchedChunks.push(firstChunk);
+        const lockedModels = [
+          firstChunk.modelUsed,
+          ...ttsModels.filter((m) => m !== firstChunk.modelUsed),
+        ];
+        if (chunks.length > 1) {
+          const restChunks = await mapWithConcurrency(chunks.slice(1), 2, (ch) =>
+            fetchSingleGeminiTtsChunkWav({
+              chunkText: ch.spokenText,
+              apiKey,
+              voice,
+              ttsModels: lockedModels,
+            }),
+          );
+          fetchedChunks.push(...restChunks);
+        }
+      }
 
       for (let ci = 0; ci < chunks.length; ci++) {
         const ch = chunks[ci];
@@ -1042,6 +1088,69 @@ export async function synthesizeSampleLockedBrowserTimeline(params: {
       .map((_, idx) => idx)
       .filter((idx) => displayMap.displayTokens.some((d) => d.segmentIndex === idx));
 
+    // STRICT SINGLE-VOICE CONSISTENCY GUARD:
+    // Never allow one segment (e.g. Interior) to play prebundled BorislavNeural while other segments
+    // (e.g. edited Exterior / Outro) fall back to offline WASM Piper Dimitar!
+    let effectivePrebundledMap = params.femaleVoice ? undefined : params.prebundledTtsMap;
+    if (params.engine === "google_free" && validSegIndices.length > 0) {
+      const allSegmentsPrebundled =
+        !params.femaleVoice &&
+        validSegIndices.every((sIdx) =>
+          canResolveTextFromPrebundledMap(params.segments[sIdx].text, effectivePrebundledMap),
+        );
+
+      if (!allSegmentsPrebundled) {
+        const firstMissIdx =
+          validSegIndices.find(
+            (sIdx) =>
+              !canResolveTextFromPrebundledMap(params.segments[sIdx].text, effectivePrebundledMap),
+          ) ?? validSegIndices[0];
+        const missSpoken = normalizeSpokenBulgarianForBrowserTts(
+          params.segments[firstMissIdx].text,
+        );
+        const liveProbe = missSpoken
+          ? await callLiveCloudBorislavNeuralInBrowser(missSpoken, Boolean(params.femaleVoice))
+          : null;
+
+        if (!liveProbe) {
+          // Live BorislavNeural endpoint is unavailable (e.g. static GitHub Pages `*.github.io`):
+          // 1) If caller requested cloud-first plan control (`allowOfflinePiperFallback === false`), fail fast!
+          if (params.allowOfflinePiperFallback === false) {
+            throw new Error("LIVE_CLOUD_BORISLAV_UNAVAILABLE");
+          }
+          // 2) If user has Gemini / ElevenLabs / Google Cloud API key configured, upgrade the ENTIRE timeline
+          //    to ONE unified Premium Studio Cloud voice instead of dropping to offline WASM!
+          const cleanGem = String(params.geminiKey || "").trim();
+          const cleanEl = String(params.elevenLabsKey || "").trim();
+          const cleanCloud = String(params.googleCloudKey || "").trim();
+          if (cleanGem.length >= 12 && !cleanGem.includes("••••")) {
+            return synthesizeSampleLockedBrowserTimeline({
+              ...params,
+              engine: "gemini_studio",
+              prebundledTtsMap: undefined,
+            });
+          }
+          if (cleanEl.length >= 12 && !cleanEl.includes("••••")) {
+            return synthesizeSampleLockedBrowserTimeline({
+              ...params,
+              engine: "elevenlabs",
+              prebundledTtsMap: undefined,
+            });
+          }
+          if (cleanCloud.length >= 12 && !cleanCloud.includes("••••")) {
+            return synthesizeSampleLockedBrowserTimeline({
+              ...params,
+              engine: "google_cloud",
+              prebundledTtsMap: undefined,
+            });
+          }
+          // 3) Zero API keys configured & custom edited text: disable partial prebundled map so 100% of segments
+          //    use the EXACT SAME voice from start to finish (zero mid-video voice switching!).
+          effectivePrebundledMap = undefined;
+        }
+      }
+    }
+
     for (let vi = 0; vi < validSegIndices.length; vi++) {
       const sIdx = validSegIndices[vi];
       const seg = params.segments[sIdx];
@@ -1053,7 +1162,7 @@ export async function synthesizeSampleLockedBrowserTimeline(params: {
         text: seg.text,
         engine: params.engine,
         femaleVoice: params.femaleVoice,
-        prebundledTtsMap: params.femaleVoice ? undefined : params.prebundledTtsMap,
+        prebundledTtsMap: effectivePrebundledMap,
         googleCloudKey: params.googleCloudKey,
         googleCloudVoiceName: params.googleCloudVoiceName || params.voiceName,
         geminiKey: params.geminiKey,
@@ -1727,9 +1836,20 @@ export async function synthesizeClipDirectorStudioNarration(params: {
     }
   };
 
+  const allSegmentsPrebundled =
+    !isExplicitFemale &&
+    segments.length > 0 &&
+    segments.every((seg) => canResolveTextFromPrebundledMap(seg.text, params.prebundledTtsMap));
+  const isStaticHost =
+    typeof window !== "undefined" && /\.github\.io$/i.test(window.location?.hostname || "");
+  const canUseGoogleFreeUniformly = allSegmentsPrebundled || !isStaticHost;
+
   if (params.voiceChoice === "photo_studio") {
-    // 1:1 Identical Premium Studio Voice Engine & Voice ID as Photo Studio (`StudioEditorView` / `renderCarVideoInBrowser`)
-    const preferredEngine: TtsEngineType =
+    // 1:1 Identical Premium Studio Voice Engine & Voice ID as Photo Studio (`StudioEditorView` / `renderCarVideoInBrowser`).
+    // If `photoStudioEngine` is `google_free` on GitHub Pages (`*.github.io`) and the user edited the text or generated
+    // an AI script (`!canUseGoogleFreeUniformly`), jump straight to unified Gemini Studio / ElevenLabs / Google Cloud
+    // when an API key is configured so 100% of the video uses a single Premium Studio voice!
+    const rawPreferred: TtsEngineType =
       params.photoStudioEngine ||
       (hasGemKey
         ? "gemini_studio"
@@ -1738,6 +1858,14 @@ export async function synthesizeClipDirectorStudioNarration(params: {
           : hasCloudKey
             ? "google_cloud"
             : "google_free");
+    const preferredEngine: TtsEngineType =
+      rawPreferred === "google_free" && !canUseGoogleFreeUniformly && hasAnyCloudApiKey
+        ? hasGemKey
+          ? "gemini_studio"
+          : hasElKey
+            ? "elevenlabs"
+            : "google_cloud"
+        : rawPreferred;
 
     if (preferredEngine === "gemini_studio" && hasGemKey) {
       pushUniquePlan({

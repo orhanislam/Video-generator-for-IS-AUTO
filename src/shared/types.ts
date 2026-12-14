@@ -255,6 +255,13 @@ export interface AutopilotHistoryEntry {
   requestId?: string;
 }
 
+export type GeminiTextModelChoice =
+  | "auto_pro"
+  | "gemini-2.5-pro"
+  | "gemini-2.5-flash"
+  | "template_bg"
+  | (string & {});
+
 export interface StudioSettings {
   dealerUrl: string;
   mobileBgProxyUrl: string;
@@ -267,6 +274,7 @@ export interface StudioSettings {
   geminiApiKey: string;
   hasGeminiApiKey?: boolean;
   geminiVoiceName: string;
+  geminiTextModel?: GeminiTextModelChoice;
   elevenLabsApiKey: string;
   hasElevenLabsApiKey?: boolean;
   elevenLabsVoiceId: string;

@@ -225,7 +225,50 @@ async function main() {
     allCarPacks = {};
   }
 
-  // Collect all pending cars and deduplicate their unique clip texts into one flat worker queue
+  // Also hydrate already-built BorislavNeural clips from `.gh-pages-seed/static-data/cars/<carId>.json`
+  // so unchanged segments (e.g. engine/leasing outro) reuse in 0ms while only newly updated exact-color
+  // or expanded-feature segments are synthesized!
+  const seedArg = process.argv.find((a) => a.startsWith("--seed-dir="));
+  const seedRoot = seedArg
+    ? path.resolve(process.cwd(), seedArg.slice("--seed-dir=".length).trim())
+    : path.resolve(process.cwd(), ".gh-pages-seed");
+  const seedCarsDir = path.join(seedRoot, "static-data", "cars");
+  for (const car of cars) {
+    try {
+      const rawSeed = await fs.readFile(path.join(seedCarsDir, `${car.id}.json`), "utf-8");
+      const parsedSeed = JSON.parse(rawSeed);
+      if (parsedSeed?.tts && typeof parsedSeed.tts === "object") {
+        const cur = allCarPacks[car.id] || {};
+        for (const [k, v] of Object.entries(parsedSeed.tts as Record<string, PrebundledTtsClip>)) {
+          if (
+            v &&
+            typeof v === "object" &&
+            v.audio &&
+            Array.isArray(v.words) &&
+            v.words.length > 0 &&
+            !/метал(?:ическ[аои]|ик|н[аои])\s+боя/iu.test(k)
+          ) {
+            cur[k] = v;
+          }
+        }
+        allCarPacks[car.id] = cur;
+      }
+    } catch {
+      // Seed file not present locally; synthesize fresh
+    }
+  }
+
+  // Global pool of already-synthesized valid clips by exact normalized text across all cars
+  const existingClipByText = new Map<string, PrebundledTtsClip>();
+  for (const pack of Object.values(allCarPacks)) {
+    for (const [txt, clip] of Object.entries(pack || {})) {
+      if (clip?.audio && Array.isArray(clip.words) && clip.words.length > 0) {
+        existingClipByText.set(txt, clip);
+      }
+    }
+  }
+
+  // Collect all pending cars and deduplicate their missing unique clip texts into one flat worker queue
   const pendingCars: Array<{ car: CarListing; texts: string[] }> = [];
   const uniqueTextsSet = new Set<string>();
 
@@ -247,36 +290,42 @@ async function main() {
       continue;
     }
     pendingCars.push({ car, texts });
-    for (const t of texts) uniqueTextsSet.add(t);
+    for (const t of texts) {
+      if (!existingClipByText.has(t)) {
+        uniqueTextsSet.add(t);
+      }
+    }
   }
 
   const uniqueQueue = Array.from(uniqueTextsSet);
-  const clipByText = new Map<string, PrebundledTtsClip>();
+  const clipByText = new Map<string, PrebundledTtsClip>(existingClipByText);
   console.log(
-    `[tts-pack] Processing ${pendingCars.length} cars (${uniqueQueue.length} unique clips) with 16 parallel workers...`,
+    `[tts-pack] Processing ${pendingCars.length} cars (${uniqueQueue.length} newly needed unique clips) with 16 parallel workers...`,
   );
 
   let nextIdx = 0;
   let completed = 0;
   const workerCount = Math.min(16, Math.max(1, uniqueQueue.length));
 
-  await Promise.all(
-    Array.from({ length: workerCount }, async () => {
-      while (true) {
-        const idx = nextIdx++;
-        if (idx >= uniqueQueue.length) break;
-        const txt = uniqueQueue[idx];
-        const clip = await synthesizeStudioBorislavPackClip(txt, cacheDir);
-        clipByText.set(txt, clip);
-        completed++;
-        if (completed % 40 === 0 || completed === uniqueQueue.length) {
-          console.log(
-            `[tts-pack]   ✔ Synthesized/loaded ${completed}/${uniqueQueue.length} unique BorislavNeural clips`,
-          );
+  if (uniqueQueue.length > 0) {
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (true) {
+          const idx = nextIdx++;
+          if (idx >= uniqueQueue.length) break;
+          const txt = uniqueQueue[idx];
+          const clip = await synthesizeStudioBorislavPackClip(txt, cacheDir);
+          clipByText.set(txt, clip);
+          completed++;
+          if (completed % 40 === 0 || completed === uniqueQueue.length) {
+            console.log(
+              `[tts-pack]   ✔ Synthesized/loaded ${completed}/${uniqueQueue.length} unique BorislavNeural clips`,
+            );
+          }
         }
-      }
-    }),
-  );
+      }),
+    );
+  }
 
   for (const { car, texts } of pendingCars) {
     const carPack: Record<string, PrebundledTtsClip> = { ...commonPack };

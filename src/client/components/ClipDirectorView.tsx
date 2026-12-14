@@ -65,12 +65,20 @@ import {
   buildHalalSfxCuesFromShots,
 } from "../../shared/halal-natural-audio";
 import { calculateCarLeasingQuote } from "../../shared/leasing-calculator";
+import { TEXT_SCRIPT_MODEL_OPTIONS_BG } from "../../shared/gemini-model-resolver";
 import {
   formatShortZoneBadge,
   inferZoneFromShotTag,
   PHOTO_SHOT_LABELS_BG,
 } from "../../shared/photo-shot-tags";
+import {
+  generateBulgarianScriptWithGeminiChoice,
+  resolveExactSpokenCarColorBg,
+  type ScriptStylePreset,
+} from "../../shared/script-sync";
 import type {
+  CarListing,
+  GeminiTextModelChoice,
   HalalAmbienceMode,
   HalalAudioLevel,
   PhotoShotTag,
@@ -91,7 +99,10 @@ import {
   IDLE_UPLOAD_QUEUE_SNAPSHOT,
   type ClipUploadQueueSnapshot,
 } from "../background-clip-upload-queue";
-import { synthesizeClipDirectorStudioNarration } from "../browser-tts";
+import {
+  normalizeSpokenBulgarianForBrowserTts,
+  synthesizeClipDirectorStudioNarration,
+} from "../browser-tts";
 import {
   autoIdentifyCarAndInteriorFromClips,
   ensureClipAudioBuffer,
@@ -444,6 +455,55 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     ...DEFAULT_VOICE_MIX_CONFIG,
   }));
   const [voiceoverText, setVoiceoverText] = useState("");
+  const [voiceoverManuallyEdited, setVoiceoverManuallyEdited] = useState(false);
+  const voiceoverManuallyEditedRef = useRef(false);
+  const [scriptEditorMode, setScriptEditorMode] = useState<"scenes" | "full">("scenes");
+  const [geminiTextModel, setGeminiTextModel] = useState<GeminiTextModelChoice>(
+    settings.geminiTextModel || "auto_pro",
+  );
+  useEffect(() => {
+    if (settings.geminiTextModel) {
+      setGeminiTextModel(settings.geminiTextModel);
+    }
+  }, [settings.geminiTextModel]);
+  const [aiScriptStyle, setAiScriptStyle] = useState<ScriptStylePreset>("dynamic_reel");
+  const [generatingAiScript, setGeneratingAiScript] = useState(false);
+  const [aiScriptNotice, setAiScriptNotice] = useState<{ ok: boolean; text: string } | null>(null);
+  const [lastAuditionedVoiceLabel, setLastAuditionedVoiceLabel] = useState("");
+  const [inlineGeminiKeyDraft, setInlineGeminiKeyDraft] = useState("");
+  const [showInlineGeminiKeyInput, setShowInlineGeminiKeyInput] = useState(false);
+  const [showPhoneticPreview, setShowPhoneticPreview] = useState(false);
+
+  const applyManualVoiceoverEdit = (nextText: string) => {
+    voiceoverManuallyEditedRef.current = true;
+    setVoiceoverManuallyEdited(true);
+    setVoiceoverText(nextText);
+  };
+
+  const splitVoiceoverIntoThreeScenes = (rawText: string): [string, string, string] => {
+    const paragraphs = rawText
+      .split(/\n{2,}/)
+      .map((p) => p.trim())
+      .filter(Boolean);
+    if (paragraphs.length >= 3) {
+      return [paragraphs[0], paragraphs[1], paragraphs.slice(2).join(" ")];
+    }
+    if (paragraphs.length === 2) {
+      return [paragraphs[0], paragraphs[1], ""];
+    }
+    return [paragraphs[0] || "", "", ""];
+  };
+
+  const updateVoiceoverSceneAt = (sceneIdx: 0 | 1 | 2, nextSceneText: string) => {
+    const scenes = splitVoiceoverIntoThreeScenes(voiceoverText);
+    scenes[sceneIdx] = nextSceneText;
+    const joined = scenes
+      .map((s) => s.trim())
+      .filter((s, idx) => s.length > 0 || idx === sceneIdx)
+      .join("\n\n");
+    applyManualVoiceoverEdit(joined);
+  };
+
   const [voiceAuditionState, setVoiceAuditionState] = useState<
     "idle" | "synthesizing" | "playing"
   >("idle");
@@ -590,6 +650,10 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     settings,
     customTitle,
     customPriceEur,
+    voiceoverText,
+    voiceoverManuallyEdited,
+    socialCaption,
+    hashtags,
     carSoundFile,
     carSoundConfig,
     carSoundRawBuffer,
@@ -604,6 +668,10 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     settings,
     customTitle,
     customPriceEur,
+    voiceoverText,
+    voiceoverManuallyEdited,
+    socialCaption,
+    hashtags,
     carSoundFile,
     carSoundConfig,
     carSoundRawBuffer,
@@ -752,6 +820,11 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
           const isLegacyFlatVo = (pendingCp.voiceoverText || "").trim().startsWith("Вижте отблизо ");
           if (!isLegacyFlatVo) {
             skipNextAutoScriptSyncRef.current = true;
+            if (targetRestoreCarId) {
+              lastSyncedCarIdRef.current = targetRestoreCarId;
+            }
+            voiceoverManuallyEditedRef.current = Boolean(saved.voiceoverManuallyEdited);
+            setVoiceoverManuallyEdited(Boolean(saved.voiceoverManuallyEdited));
             setVoiceoverText(pendingCp.voiceoverText || "");
           }
           setColorGrade(pendingCp.colorGrade || saved.colorGrade);
@@ -784,6 +857,17 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
           }
           if (saved.customTitle) setCustomTitle(saved.customTitle);
           if (saved.customPriceEur > 0) setCustomPriceEur(saved.customPriceEur);
+          if (saved.voiceoverManuallyEdited && (saved.voiceoverText || "").trim()) {
+            skipNextAutoScriptSyncRef.current = true;
+            if (targetRestoreCarId) {
+              lastSyncedCarIdRef.current = targetRestoreCarId;
+            }
+            voiceoverManuallyEditedRef.current = true;
+            setVoiceoverManuallyEdited(true);
+            setVoiceoverText(saved.voiceoverText!);
+            if (saved.socialCaption) setSocialCaption(saved.socialCaption);
+            if (saved.hashtags?.length) setHashtags(saved.hashtags);
+          }
         }
 
         let restoredSoundBuffer: AudioBuffer | null = null;
@@ -928,23 +1012,25 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
             sessionHydratedRef.current = true;
             setClips(hydratedClips);
 
-            const restoredCar =
-              (targetRestoreCarId ? inventory.find((c) => c.id === targetRestoreCarId) : null) ||
-              selectedCar;
-            const staticBundle = restoredCar
-              ? await loadStaticCarBundle(restoredCar.id).catch(() => null)
-              : null;
-            const prebundledKeys = staticBundle?.tts ? Object.keys(staticBundle.tts) : undefined;
-            const refreshedScript = buildListingAutoScript(
-              restoredCar,
-              saved.customTitle,
-              saved.customPriceEur,
-              hydratedClips,
-              prebundledKeys,
-            );
-            setVoiceoverText(refreshedScript.voiceoverText);
-            setSocialCaption(refreshedScript.socialCaptionBg);
-            setHashtags(refreshedScript.hashtags);
+            if (!voiceoverManuallyEditedRef.current) {
+              const restoredCar =
+                (targetRestoreCarId ? inventory.find((c) => c.id === targetRestoreCarId) : null) ||
+                selectedCar;
+              const staticBundle = restoredCar
+                ? await loadStaticCarBundle(restoredCar.id).catch(() => null)
+                : null;
+              const prebundledKeys = staticBundle?.tts ? Object.keys(staticBundle.tts) : undefined;
+              const refreshedScript = buildListingAutoScript(
+                restoredCar,
+                saved.customTitle,
+                saved.customPriceEur,
+                hydratedClips,
+                prebundledKeys,
+              );
+              setVoiceoverText(refreshedScript.voiceoverText);
+              setSocialCaption(refreshedScript.socialCaptionBg);
+              setHashtags(refreshedScript.hashtags);
+            }
           }
         }
 
@@ -990,7 +1076,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     };
   }, []);
 
-  // Auto-persist uploaded clips & engine sound to disk-backed IndexedDB (zero RAM copy!)
+  // Auto-persist uploaded clips, edited voiceover script & engine sound to disk-backed IndexedDB (zero RAM copy!)
   useEffect(() => {
     if (!sessionHydratedRef.current) return;
     const tid = window.setTimeout(() => {
@@ -998,6 +1084,10 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         selectedCarId: selectedCar?.id || null,
         customTitle,
         customPriceEur,
+        voiceoverText,
+        voiceoverManuallyEdited,
+        socialCaption,
+        hashtags,
         clips,
         carSoundFile,
         carSoundConfig,
@@ -1014,14 +1104,18 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     selectedCar?.id,
     customTitle,
     customPriceEur,
+    voiceoverText,
+    voiceoverManuallyEdited,
+    socialCaption,
+    hashtags,
     colorGrade,
     voiceConfig,
     backgroundAudioConfig,
   ]);
 
-  // Sync car listing data + recognized interior clips into title, price & Bulgarian script
-  // Only overwrite customTitle/customPriceEur when selectedCar.id actually changes so progressive
-  // background clip uploads NEVER clobber user title/price edits!
+  // Sync car listing data + recognized interior clips into title, price & Bulgarian script.
+  // NEVER clobber manual or AI-generated script edits when background clips finish uploading —
+  // ONLY reset when `selectedCar.id` actively switches to a different car!
   useEffect(() => {
     if (skipNextAutoScriptSyncRef.current) {
       skipNextAutoScriptSyncRef.current = false;
@@ -1029,27 +1123,37 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     }
     let cancelled = false;
     if (selectedCar) {
-      if (lastSyncedCarIdRef.current !== selectedCar.id) {
+      const carChanged = lastSyncedCarIdRef.current !== selectedCar.id;
+      if (carChanged) {
         lastSyncedCarIdRef.current = selectedCar.id;
         setCustomTitle(selectedCar.title);
         setCustomPriceEur(selectedCar.priceEur || 0);
+        voiceoverManuallyEditedRef.current = false;
+        setVoiceoverManuallyEdited(false);
+        setAiScriptNotice(null);
       }
-      const auto = buildListingAutoScript(selectedCar, "", 0, clips);
-      setVoiceoverText(auto.voiceoverText);
-      setSocialCaption(auto.socialCaptionBg);
-      setHashtags(auto.hashtags);
+      if (carChanged || !voiceoverManuallyEditedRef.current) {
+        const auto = buildListingAutoScript(selectedCar, "", 0, clips);
+        setVoiceoverText(auto.voiceoverText);
+        setSocialCaption(auto.socialCaptionBg);
+        setHashtags(auto.hashtags);
 
-      void loadStaticCarBundle(selectedCar.id)
-        .then((bundle) => {
-          if (cancelled || !bundle?.tts) return;
-          const ttsKeys = Object.keys(bundle.tts);
-          if (ttsKeys.length === 0) return;
-          const aligned = buildListingAutoScript(selectedCar, "", 0, clips, ttsKeys);
-          if (aligned.voiceoverText && aligned.voiceoverText !== auto.voiceoverText) {
-            setVoiceoverText((prev) => (prev === auto.voiceoverText ? aligned.voiceoverText : prev));
-          }
-        })
-        .catch(() => {});
+        void loadStaticCarBundle(selectedCar.id)
+          .then((bundle) => {
+            if (cancelled || !bundle?.tts || voiceoverManuallyEditedRef.current) return;
+            const ttsKeys = Object.keys(bundle.tts);
+            if (ttsKeys.length === 0) return;
+            const aligned = buildListingAutoScript(selectedCar, "", 0, clips, ttsKeys);
+            if (aligned.voiceoverText && aligned.voiceoverText !== auto.voiceoverText) {
+              setVoiceoverText((prev) =>
+                prev === auto.voiceoverText && !voiceoverManuallyEditedRef.current
+                  ? aligned.voiceoverText
+                  : prev,
+              );
+            }
+          })
+          .catch(() => {});
+      }
     } else {
       lastSyncedCarIdRef.current = null;
     }
@@ -1387,7 +1491,12 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
           });
         }
       }
-      if (latestList && !renderAbortRef.current && analysisAbortGenRef.current === myGen) {
+      if (
+        latestList &&
+        !renderAbortRef.current &&
+        analysisAbortGenRef.current === myGen &&
+        !voiceoverManuallyEditedRef.current
+      ) {
         const staticBundle = selectedCar
           ? await loadStaticCarBundle(selectedCar.id).catch(() => null)
           : null;
@@ -1495,6 +1604,10 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
           selectedCarId: st.selectedCar?.id || null,
           customTitle: st.customTitle,
           customPriceEur: st.customPriceEur,
+          voiceoverText: st.voiceoverText,
+          voiceoverManuallyEdited: st.voiceoverManuallyEdited,
+          socialCaption: st.socialCaption,
+          hashtags: st.hashtags,
           clips: merged,
           carSoundFile: st.carSoundFile,
           carSoundConfig: st.carSoundConfig,
@@ -1521,21 +1634,23 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
 
         if (completedClips.length === 0 || latestClips.length === 0) return;
 
-        // Refresh script to reflect recognized interior clips while preserving 100% GitHub Pages prebundled TTS parity!
+        // Refresh script to reflect recognized interior clips ONLY if user has not manually edited or AI-generated a custom script!
         const staticBundle = st.selectedCar
           ? await loadStaticCarBundle(st.selectedCar.id).catch(() => null)
           : null;
         const prebundledKeys = staticBundle?.tts ? Object.keys(staticBundle.tts) : undefined;
-        const auto = buildListingAutoScript(
-          st.selectedCar,
-          st.customTitle,
-          st.customPriceEur,
-          latestClips,
-          prebundledKeys,
-        );
-        setVoiceoverText(auto.voiceoverText);
-        setSocialCaption(auto.socialCaptionBg);
-        setHashtags(auto.hashtags);
+        if (!voiceoverManuallyEditedRef.current) {
+          const auto = buildListingAutoScript(
+            st.selectedCar,
+            st.customTitle,
+            st.customPriceEur,
+            latestClips,
+            prebundledKeys,
+          );
+          setVoiceoverText(auto.voiceoverText);
+          setSocialCaption(auto.socialCaptionBg);
+          setHashtags(auto.hashtags);
+        }
 
         // Immediately run fast local filename match against the 155+ live listings if no car chosen yet
         if (!st.selectedCar && st.inventory.length > 0) {
@@ -1578,7 +1693,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                 clipsRef.current = patchedList;
                 return patchedList;
               });
-              if (patchedList.length > 0) {
+              if (patchedList.length > 0 && !voiceoverManuallyEditedRef.current) {
                 const fresh = latestStateRef.current;
                 const refreshed = buildListingAutoScript(
                   fresh.selectedCar,
@@ -1653,28 +1768,36 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
       }
 
       let matchedCar = selectedCar;
+      let switchedCar = false;
       if (res.matches.length > 0 && res.matches[0].score >= 82) {
         const found = inventory.find((c) => c.id === res.matches[0].carId);
         if (found) {
+          switchedCar = found.id !== selectedCar?.id;
           matchedCar = found;
           onSelectCar(found);
         }
       }
 
-      const staticBundle = matchedCar
-        ? await loadStaticCarBundle(matchedCar.id).catch(() => null)
-        : null;
-      const prebundledKeys = staticBundle?.tts ? Object.keys(staticBundle.tts) : undefined;
-      const auto = buildListingAutoScript(
-        matchedCar,
-        customTitle,
-        customPriceEur,
-        updatedClips,
-        prebundledKeys,
-      );
-      setVoiceoverText(auto.voiceoverText);
-      setSocialCaption(auto.socialCaptionBg);
-      setHashtags(auto.hashtags);
+      if (switchedCar || !voiceoverManuallyEditedRef.current) {
+        if (switchedCar) {
+          voiceoverManuallyEditedRef.current = false;
+          setVoiceoverManuallyEdited(false);
+        }
+        const staticBundle = matchedCar
+          ? await loadStaticCarBundle(matchedCar.id).catch(() => null)
+          : null;
+        const prebundledKeys = staticBundle?.tts ? Object.keys(staticBundle.tts) : undefined;
+        const auto = buildListingAutoScript(
+          matchedCar,
+          customTitle,
+          customPriceEur,
+          updatedClips,
+          prebundledKeys,
+        );
+        setVoiceoverText(auto.voiceoverText);
+        setSocialCaption(auto.socialCaptionBg);
+        setHashtags(auto.hashtags);
+      }
     } catch (err: any) {
       setAutoMatchStatus(err?.message || "Грешка при автоматичното разпознаване.");
     } finally {
@@ -1801,13 +1924,17 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     setPendingAutoResumePayload(null);
     setRenderError("");
     void clearPendingRenderCheckpoint("clip_director");
-    if (!carSoundFile) {
+    if (!carSoundFile && !voiceoverManuallyEditedRef.current) {
       void clearClipStudioSessionInIdb();
     } else {
       void saveClipStudioSessionToIdb({
         selectedCarId: selectedCar?.id || null,
         customTitle,
         customPriceEur,
+        voiceoverText,
+        voiceoverManuallyEdited,
+        socialCaption,
+        hashtags,
         clips: [],
         carSoundFile,
         carSoundConfig:
@@ -1851,6 +1978,170 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     }
   };
 
+  // Save inline GEMINI_API_KEY directly from Panel 4 (unlocks Gemini 2.5 Pro scripts + unified Charon SM7B TTS!)
+  const handleSaveInlineGeminiKey = async () => {
+    const trimmed = inlineGeminiKeyDraft.trim();
+    if (trimmed.length < 12) {
+      setAiScriptNotice({
+        ok: false,
+        text: "Поставете валиден GEMINI_API_KEY (започващ с AIza...).",
+      });
+      return;
+    }
+    try {
+      await onSaveSettings?.({
+        geminiApiKey: trimmed,
+        geminiTextModel,
+      });
+      setInlineGeminiKeyDraft("");
+      setShowInlineGeminiKeyInput(false);
+      setAiScriptNotice({
+        ok: true,
+        text: "✅ GEMINI_API_KEY е запазен! Отключени са Gemini 2.5 Pro за текстовете и единният студиен глас Charon SM7B за цялото видео.",
+      });
+    } catch (err: any) {
+      setAiScriptNotice({
+        ok: false,
+        text: err?.message || "Грешка при запазване на GEMINI_API_KEY.",
+      });
+    }
+  };
+
+  // Generate natural Bulgarian script with the user's chosen AI model (Gemini 2.5 Pro / Auto Pro / Flash / BG Template)
+  const handleGenerateAiVoiceoverScript = async (
+    overrideChoice?: GeminiTextModelChoice,
+    overrideStyle?: ScriptStylePreset,
+  ) => {
+    const chosenModel = overrideChoice || geminiTextModel;
+    const chosenStyle = overrideStyle || aiScriptStyle;
+    setAiScriptNotice(null);
+
+    if (chosenModel === "template_bg") {
+      const bundle = selectedCar
+        ? await loadStaticCarBundle(selectedCar.id).catch(() => null)
+        : null;
+      const gen = buildListingAutoScript(
+        selectedCar,
+        customTitle,
+        customPriceEur,
+        clips,
+        bundle?.tts ? Object.keys(bundle.tts) : undefined,
+      );
+      voiceoverManuallyEditedRef.current = false;
+      setVoiceoverManuallyEdited(false);
+      setVoiceoverText(gen.voiceoverText);
+      setSocialCaption(gen.socialCaptionBg);
+      setHashtags(gen.hashtags);
+      setAiScriptNotice({
+        ok: true,
+        text: "✅ Сценарият е обновен по обявата и интериора (изчистен от „металическа боя“ и с обяснени екстри).",
+      });
+      return;
+    }
+
+    const cleanGemKey = (settings.geminiApiKey || "").trim();
+    const hasRawBrowserGemKey = cleanGemKey.length >= 12 && !cleanGemKey.includes("••••");
+    if (!hasRawBrowserGemKey && !settings.hasGeminiApiKey) {
+      setShowInlineGeminiKeyInput(true);
+      setAiScriptNotice({
+        ok: false,
+        text: "Поставете Вашия GEMINI_API_KEY по-долу — ще отключи Gemini 2.5 Pro за текстовете И единния студиен глас Charon SM7B за цялото видео!",
+      });
+      return;
+    }
+
+    setGeneratingAiScript(true);
+    try {
+      let modelUsed = chosenModel;
+      let nextSegmentsText = "";
+
+      const effTitle = (customTitle || selectedCar?.title || "IS AUTO Варна").trim();
+      const effPrice = customPriceEur || selectedCar?.priceEur || 0;
+      const mergedIntExtras = Array.from(
+        new Set([...(selectedCar?.interiorExtras || []), ...allDetectedInteriorFeatures]),
+      );
+
+      if (hasRawBrowserGemKey) {
+        const promptCar = selectedCar
+          ? {
+              ...selectedCar,
+              title: effTitle || selectedCar.title,
+              priceEur: effPrice || selectedCar.priceEur,
+              interiorExtras: mergedIntExtras,
+            }
+          : {
+              title: effTitle,
+              priceText: effPrice > 0 ? `${effPrice} EUR` : "По запитване",
+              priceEur: effPrice > 0 ? effPrice : 0,
+              vatNote: "",
+              description: "",
+              specs: {
+                make: effTitle.split(/\s+/)[0] || "IS AUTO",
+                model: effTitle.split(/\s+/).slice(1).join(" ") || effTitle,
+                year: 0,
+                fuel: "",
+                powerHp: 0,
+                displacementCc: 0,
+                transmission: "",
+                bodyType: "",
+                mileageKm: 0,
+                color: "",
+                euroStandard: "",
+                city: "Варна",
+              },
+              extras: mergedIntExtras,
+              exteriorExtras: [],
+              interiorExtras: mergedIntExtras,
+              photos: [],
+            };
+
+        const generated = await generateBulgarianScriptWithGeminiChoice({
+          car: promptCar,
+          apiKey: cleanGemKey,
+          modelChoice: chosenModel,
+          preset: chosenStyle,
+          previousHookText: splitVoiceoverIntoThreeScenes(voiceoverText)[0],
+          recognizedInteriorFeaturesBg: allDetectedInteriorFeatures,
+          throwOnError: true,
+        });
+        if (generated) {
+          modelUsed = (generated.modelUsed || chosenModel) as GeminiTextModelChoice;
+          nextSegmentsText = generated.segments
+            .map((s) => s.text.trim())
+            .filter(Boolean)
+            .join("\n\n");
+        }
+      } else if (selectedCar) {
+        const res = await studioApi.generateScript(selectedCar.id, chosenStyle, {
+          randomize: true,
+          previousHookText: splitVoiceoverIntoThreeScenes(voiceoverText)[0],
+          geminiTextModel: chosenModel,
+        });
+        modelUsed = (res.hookMeta?.modelUsed || chosenModel) as GeminiTextModelChoice;
+        nextSegmentsText = (res.segments || [])
+          .map((s) => s.text.trim())
+          .filter(Boolean)
+          .join("\n\n");
+      }
+
+      if (nextSegmentsText) {
+        applyManualVoiceoverEdit(nextSegmentsText);
+        const exactColor = selectedCar ? resolveExactSpokenCarColorBg(selectedCar) : "";
+        setAiScriptNotice({
+          ok: true,
+          text: `✨ Написано с ${modelUsed}${exactColor ? ` • Цвят: „${exactColor}“` : ""} — можете свободно да редактирате текста преди рендиране!`,
+        });
+      }
+    } catch (err: any) {
+      setAiScriptNotice({
+        ok: false,
+        text: `Грешка от AI модела: ${String(err?.message || err || "неуспешна връзка").slice(0, 180)}`,
+      });
+    } finally {
+      setGeneratingAiScript(false);
+    }
+  };
+
   // Audition Photo-Studio-grade Bulgarian AI Narrator right inside Panel 4!
   const handleAuditionNarratorVoice = async () => {
     if (voiceAuditionState !== "idle") {
@@ -1881,8 +2172,12 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
       });
       if (!res.audioBuffer) {
         setVoiceAuditionState("idle");
+        if (res.errorDetail) {
+          setRenderError(res.errorDetail);
+        }
         return;
       }
+      setLastAuditionedVoiceLabel(res.label);
       setVoiceAuditionState("playing");
       await playAudioBufferAudition(res.audioBuffer, 0, res.audioBuffer.duration, () =>
         setVoiceAuditionState("idle"),
@@ -2295,6 +2590,10 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
       selectedCar?.priceEur || 0,
       [],
     );
+    voiceoverManuallyEditedRef.current = false;
+    setVoiceoverManuallyEdited(false);
+    setAiScriptNotice(null);
+    setLastAuditionedVoiceLabel("");
     setCustomTitle(selectedCar?.title || "");
     setCustomPriceEur(selectedCar?.priceEur || 0);
     setVoiceoverText(cleanAuto.voiceoverText);
@@ -2495,6 +2794,10 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         selectedCarId: targetCarId,
         customTitle: effTitle,
         customPriceEur: effPriceEur,
+        voiceoverText: effVoiceover,
+        voiceoverManuallyEdited: voiceoverManuallyEditedRef.current,
+        socialCaption: effCaption,
+        hashtags: effHashtags,
         clips: activeClips,
         carSoundFile,
         carSoundConfig: effCarSoundCfg,
@@ -4088,12 +4391,12 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
               )}
 
               {voiceConfig.mode !== "human_only" && (
-                <div className="narrator-subbox">
-                  <div className="two-col-form" style={{ marginBottom: 10 }}>
+                <div className="narrator-subbox" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                  <div className="two-col-form">
                     <label className="form-field">
                       <span>
                         {voiceConfig.mode === "tts_only"
-                          ? "Премиум БГ TTS Диктор (говори сам във видеото)"
+                          ? "Премиум БГ TTS Диктор (1 единен глас за цялото видео)"
                           : "Премиум БГ TTS Диктор (в паузите без говор)"}
                       </span>
                       <select
@@ -4107,20 +4410,20 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                         }
                       >
                         <option value="photo_studio">
-                          ⭐ Премиум БГ TTS (
-                          {settings.ttsEngine === "gemini_studio" &&
-                          (settings.hasGeminiApiKey || (settings.geminiApiKey || "").trim().length >= 12)
-                            ? `Gemini • ${settings.geminiVoiceName || "Charon"}`
+                          ⭐ Единен Премиум БГ TTS (
+                          {(settings.hasGeminiApiKey || (settings.geminiApiKey || "").trim().length >= 12) &&
+                          (settings.ttsEngine === "gemini_studio" || voiceoverManuallyEdited)
+                            ? `Gemini • ${settings.geminiVoiceName || "Charon"} SM7B`
                             : settings.ttsEngine === "elevenlabs" &&
                                 (settings.hasElevenLabsApiKey ||
                                   (settings.elevenLabsApiKey || "").trim().length >= 12)
-                              ? "ElevenLabs • Adam"
+                              ? "ElevenLabs • Adam SM7B"
                               : settings.ttsEngine === "google_cloud" &&
                                   (settings.hasGoogleCloudTtsApiKey ||
                                     (settings.googleCloudTtsApiKey || "").trim().length >= 12)
                                 ? "Google Cloud БГ"
                                 : "Борислав Neural SM7B"}{" "}
-                          • 1:1 по подразбиране)
+                          • 1 глас от начало до край)
                         </option>
                         <option value="borislav">Борислав Neural (SM7B Studio Master • БГ мъжки)</option>
                         <option value="kalina">Калина Neural (SM7B Studio Master • БГ женски)</option>
@@ -4132,70 +4435,332 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                         )}
                       </select>
                     </label>
-                    <div
-                      className="form-field"
-                      style={{
-                        justifyContent: "flex-end",
-                        flexDirection: "row",
-                        alignItems: "flex-end",
-                        gap: 8,
-                        flexWrap: "wrap",
-                      }}
-                    >
-                      <button
-                        id="btn-audition-narrator"
-                        type="button"
-                        className={`btn btn-sm ${voiceAuditionState === "playing" ? "btn-primary" : "btn-secondary"}`}
-                        disabled={
-                          voiceAuditionState === "synthesizing" ||
-                          voiceConfig.aiVoiceChoice === "none" ||
-                          !voiceoverText.trim()
-                        }
-                        onClick={() => void handleAuditionNarratorVoice()}
-                        title="Чуй Премиум българския TTS глас преди рендиране"
-                      >
-                        {voiceAuditionState === "playing" ? <Square size={13} /> : <Volume2 size={13} />}{" "}
-                        {voiceAuditionState === "synthesizing"
-                          ? "Синтезирам..."
-                          : voiceAuditionState === "playing"
-                            ? "Спри гласа"
-                            : "Чуй Премиум TTS"}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        onClick={() => {
-                          void (async () => {
-                            const bundle = selectedCar
-                              ? await loadStaticCarBundle(selectedCar.id).catch(() => null)
-                              : null;
-                            const gen = buildListingAutoScript(
-                              selectedCar,
-                              customTitle,
-                              customPriceEur,
-                              clips,
-                              bundle?.tts ? Object.keys(bundle.tts) : undefined,
-                            );
-                            setVoiceoverText(gen.voiceoverText);
-                            setSocialCaption(gen.socialCaptionBg);
-                            setHashtags(gen.hashtags);
-                          })();
+
+                    <label className="form-field">
+                      <span>🧠 AI Модел за рекламния текст (Точен цвят + Кое кое е)</span>
+                      <select
+                        id="clip-director-text-model"
+                        className="form-select"
+                        value={geminiTextModel}
+                        onChange={(e) => {
+                          const nextModel = e.target.value as GeminiTextModelChoice;
+                          setGeminiTextModel(nextModel);
+                          void onSaveSettings?.({ geminiTextModel: nextModel });
                         }}
                       >
-                        <Sparkles size={13} /> Обнови текста (Обява + Интериор)
-                      </button>
+                        {TEXT_SCRIPT_MODEL_OPTIONS_BG.map((opt) => (
+                          <option key={opt.id} value={opt.id}>
+                            {opt.labelBg}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+
+                  {/* AI Script Generator Toolbar + Inline GEMINI_API_KEY Setup */}
+                  <div
+                    style={{
+                      padding: "10px 12px",
+                      borderRadius: 10,
+                      background: "var(--bg-input)",
+                      border: "1px solid var(--border-strong)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 9,
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        flexWrap: "wrap",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                      }}
+                    >
+                      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+                        <select
+                          className="form-select"
+                          style={{ width: "auto", minWidth: 150, padding: "5px 9px", fontSize: 12 }}
+                          value={aiScriptStyle}
+                          onChange={(e) => setAiScriptStyle(e.target.value as ScriptStylePreset)}
+                          title="Стил на рекламния сценарий"
+                        >
+                          <option value="dynamic_reel">🔥 Вирусен TikTok / Reels Hook</option>
+                          <option value="luxury_review">💎 Премиум Шоурум Ревю</option>
+                          <option value="leasing_offer">💶 Лизинг Оферта (20% първоначална)</option>
+                        </select>
+
+                        <button
+                          id="btn-generate-ai-script"
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          disabled={generatingAiScript}
+                          onClick={() => void handleGenerateAiVoiceoverScript()}
+                          title="Генерира естествен български дикторски текст с точния цвят на колата и ясно обяснение на всяка екстра"
+                        >
+                          <Wand2 size={13} />{" "}
+                          {generatingAiScript
+                            ? "AI пише сценария..."
+                            : geminiTextModel === "template_bg"
+                              ? "Напиши с БГ шаблон"
+                              : "✨ Напиши с AI модел"}
+                        </button>
+
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={() => void handleGenerateAiVoiceoverScript("template_bg")}
+                          title="Възстановява автоматичния текст по обявата и разпознатия интериор"
+                        >
+                          <RotateCcw size={13} /> Обнови по обявата
+                        </button>
+                      </div>
+
+                      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+                        <button
+                          id="btn-audition-narrator"
+                          type="button"
+                          className={`btn btn-sm ${voiceAuditionState === "playing" ? "btn-primary" : "btn-secondary"}`}
+                          disabled={
+                            voiceAuditionState === "synthesizing" ||
+                            voiceConfig.aiVoiceChoice === "none" ||
+                            !voiceoverText.trim()
+                          }
+                          onClick={() => void handleAuditionNarratorVoice()}
+                          title="Чуй Премиум българския TTS глас за целия сценарий преди рендиране"
+                        >
+                          {voiceAuditionState === "playing" ? (
+                            <Square size={13} />
+                          ) : (
+                            <Volume2 size={13} />
+                          )}{" "}
+                          {voiceAuditionState === "synthesizing"
+                            ? "Синтезирам..."
+                            : voiceAuditionState === "playing"
+                              ? "Спри гласа"
+                              : "Чуй Премиум TTS"}
+                        </button>
+
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          style={{ fontSize: 11.5 }}
+                          onClick={() => setShowInlineGeminiKeyInput((v) => !v)}
+                        >
+                          {settings.hasGeminiApiKey ||
+                          (settings.geminiApiKey || "").trim().length >= 12
+                            ? "✓ Gemini ключ активен"
+                            : "🔑 Добави Gemini ключ"}
+                        </button>
+                      </div>
+                    </div>
+
+                    {(showInlineGeminiKeyInput ||
+                      (!settings.hasGeminiApiKey &&
+                        (settings.geminiApiKey || "").trim().length < 12 &&
+                        geminiTextModel !== "template_bg")) && (
+                      <div
+                        style={{
+                          display: "flex",
+                          flexWrap: "wrap",
+                          alignItems: "center",
+                          gap: 8,
+                          paddingTop: 4,
+                          borderTop: "1px solid var(--border-subtle)",
+                        }}
+                      >
+                        <span style={{ fontSize: 11.5, color: "var(--text-secondary)", flex: "1 1 230px" }}>
+                          Поставете <code>GEMINI_API_KEY</code> (от Google AI Studio / IslamicReels) — отключва{" "}
+                          <strong>Gemini 2.5 Pro</strong> за текстовете И <strong>единния глас Charon SM7B</strong> за всички сцени:
+                        </span>
+                        <div style={{ display: "flex", gap: 6, flex: "1 1 220px" }}>
+                          <input
+                            type="password"
+                            className="form-input"
+                            placeholder="AIzaSy..."
+                            value={inlineGeminiKeyDraft}
+                            onChange={(e) => setInlineGeminiKeyDraft(e.target.value)}
+                          />
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            onClick={() => void handleSaveInlineGeminiKey()}
+                          >
+                            <Save size={13} /> Запази
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {aiScriptNotice && (
+                      <div
+                        style={{
+                          fontSize: 12,
+                          lineHeight: 1.45,
+                          color: aiScriptNotice.ok ? "var(--status-emerald)" : "var(--status-amber)",
+                        }}
+                      >
+                        {aiScriptNotice.text}
+                      </div>
+                    )}
+
+                    <div
+                      style={{
+                        display: "flex",
+                        flexWrap: "wrap",
+                        alignItems: "center",
+                        gap: 8,
+                        fontSize: 11.5,
+                        color: "var(--text-secondary)",
+                      }}
+                    >
+                      <span className="tag-badge" style={{ fontSize: 11 }}>
+                        🎙️ Защита от 2 гласа: Включена (100% единен глас за Екстериор + Интериор + Финал)
+                      </span>
+                      {selectedCar && resolveExactSpokenCarColorBg(selectedCar) && (
+                        <span className="tag-badge" style={{ fontSize: 11 }}>
+                          🎨 Точен цвят: {resolveExactSpokenCarColorBg(selectedCar)}
+                        </span>
+                      )}
+                      {lastAuditionedVoiceLabel && (
+                        <span className="tag-badge" style={{ fontSize: 11 }}>
+                          🔊 Глас: {lastAuditionedVoiceLabel}
+                        </span>
+                      )}
+                      {voiceoverManuallyEdited && (
+                        <span
+                          className="tag-badge"
+                          style={{
+                            fontSize: 11,
+                            color: "var(--status-emerald)",
+                            borderColor: "hsla(154, 64%, 44%, 0.45)",
+                          }}
+                        >
+                          🔒 Запазен Ваш текст (защитен от фоново презаписване)
+                        </span>
+                      )}
                     </div>
                   </div>
-                  <label className="form-field">
-                    <span>Текст за Премиум БГ TTS диктора & субтитрите</span>
-                    <textarea
-                      className="form-textarea"
-                      rows={4}
-                      value={voiceoverText}
-                      onChange={(e) => setVoiceoverText(e.target.value)}
-                      placeholder="Сценарият се попълва автоматично от избраната обява и разпознатия интериор..."
-                    />
-                  </label>
+
+                  {/* Pre-Render Editable Script (By Scenes OR Full Text) */}
+                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                    <div
+                      style={{
+                        display: "flex",
+                        flexWrap: "wrap",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                      }}
+                    >
+                      <span style={{ fontSize: 12.5, fontWeight: 700 }}>
+                        ✏️ Редактирай текста за Премиум БГ TTS диктора & субтитрите (преди рендиране)
+                      </span>
+                      <div style={{ display: "flex", gap: 6 }}>
+                        <button
+                          type="button"
+                          className={`role-chip ${scriptEditorMode === "scenes" ? "active" : ""}`}
+                          onClick={() => setScriptEditorMode("scenes")}
+                        >
+                          По сцени (1 • 2 • 3)
+                        </button>
+                        <button
+                          type="button"
+                          className={`role-chip ${scriptEditorMode === "full" ? "active" : ""}`}
+                          onClick={() => setScriptEditorMode("full")}
+                        >
+                          Пълен текст
+                        </button>
+                        <button
+                          type="button"
+                          className={`role-chip ${showPhoneticPreview ? "active" : ""}`}
+                          onClick={() => setShowPhoneticPreview((v) => !v)}
+                          title="Показва как точно TTS дикторът ще произнесе марките, двигателите и числата на български"
+                        >
+                          🗣️ Произношение
+                        </button>
+                      </div>
+                    </div>
+
+                    {scriptEditorMode === "scenes" ? (
+                      (() => {
+                        const [extScene, intScene, outroScene] =
+                          splitVoiceoverIntoThreeScenes(voiceoverText);
+                        return (
+                          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                            <label className="form-field" style={{ gap: 4 }}>
+                              <span style={{ fontSize: 11.5, color: "var(--status-sky)" }}>
+                                1. ЕКСТЕРИОР — Модел, точен цвят и външна визия:
+                              </span>
+                              <textarea
+                                id="textarea-scene-exterior"
+                                className="form-textarea"
+                                rows={2}
+                                value={extScene}
+                                onChange={(e) => updateVoiceoverSceneAt(0, e.target.value)}
+                                placeholder="Външна част, модел и точен цвят (напр. в син металик)..."
+                              />
+                            </label>
+                            <label className="form-field" style={{ gap: 4 }}>
+                              <span style={{ fontSize: 11.5, color: "var(--status-amber)" }}>
+                                2. ИНТЕРИОР — Салон и ясно обяснение на екстрите (кое кое е):
+                              </span>
+                              <textarea
+                                id="textarea-scene-interior"
+                                className="form-textarea"
+                                rows={2}
+                                value={intScene}
+                                onChange={(e) => updateVoiceoverSceneAt(1, e.target.value)}
+                                placeholder="Интериор, седалки, озвучаване и асистенти..."
+                              />
+                            </label>
+                            <label className="form-field" style={{ gap: 4 }}>
+                              <span style={{ fontSize: 11.5, color: "var(--status-emerald)" }}>
+                                3. ДВИГАТЕЛ, ЛИЗИНГ & ФИНАЛ — Мощност, цена/вноска и покана за оглед:
+                              </span>
+                              <textarea
+                                id="textarea-scene-outro"
+                                className="form-textarea"
+                                rows={2}
+                                value={outroScene}
+                                onChange={(e) => updateVoiceoverSceneAt(2, e.target.value)}
+                                placeholder="Двигател, мощност, цена/лизинг и покана в IS AUTO Варна..."
+                              />
+                            </label>
+                          </div>
+                        );
+                      })()
+                    ) : (
+                      <textarea
+                        id="textarea-voiceover-full"
+                        className="form-textarea"
+                        rows={5}
+                        value={voiceoverText}
+                        onChange={(e) => applyManualVoiceoverEdit(e.target.value)}
+                        placeholder="Сценарият се попълва автоматично от избраната обява и разпознатия интериор..."
+                      />
+                    )}
+
+                    {showPhoneticPreview && voiceoverText.trim() && (
+                      <div
+                        style={{
+                          padding: "9px 11px",
+                          borderRadius: 8,
+                          background: "rgba(15, 23, 42, 0.55)",
+                          border: "1px dashed var(--border-strong)",
+                          fontSize: 11.5,
+                          lineHeight: 1.5,
+                          color: "var(--text-secondary)",
+                        }}
+                      >
+                        <strong style={{ color: "var(--text-primary)" }}>
+                          🗣️ Точно БГ произношение за диктора:
+                        </strong>{" "}
+                        {normalizeSpokenBulgarianForBrowserTts(voiceoverText)}
+                      </div>
+                    )}
+                  </div>
                 </div>
               )}
             </div>
@@ -5461,6 +6026,126 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                     >
                       Откажи
                     </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Pre-Render Script Review & Direct Edit Card right above Render Button */}
+              {voiceConfig.mode !== "human_only" && voiceConfig.aiVoiceChoice !== "none" && (
+                <div
+                  id="pre-render-script-editor-card"
+                  style={{
+                    padding: 11,
+                    borderRadius: 10,
+                    background: "var(--bg-input)",
+                    border: "1px solid hsla(210, 90%, 60%, 0.38)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 8,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      flexWrap: "wrap",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 6,
+                    }}
+                  >
+                    <strong
+                      style={{
+                        fontSize: 12.5,
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 6,
+                      }}
+                    >
+                      <Pencil size={13} style={{ color: "var(--status-sky)" }} /> Текст преди
+                      рендиране
+                      {voiceoverManuallyEdited ? " (🔒 Запазен)" : ""}
+                    </strong>
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        style={{ padding: "3px 8px", fontSize: 11.5 }}
+                        disabled={generatingAiScript || rendering}
+                        onClick={() => void handleGenerateAiVoiceoverScript()}
+                        title="Напиши нов рекламен текст с избрания AI модел"
+                      >
+                        <Wand2 size={12} />{" "}
+                        {generatingAiScript ? "Пише..." : "✨ AI Текст"}
+                      </button>
+                      <button
+                        type="button"
+                        className={`btn btn-sm ${voiceAuditionState === "playing" ? "btn-primary" : "btn-ghost"}`}
+                        style={{ padding: "3px 8px", fontSize: 11.5 }}
+                        disabled={
+                          voiceAuditionState === "synthesizing" ||
+                          !voiceoverText.trim() ||
+                          rendering
+                        }
+                        onClick={() => void handleAuditionNarratorVoice()}
+                        title="Чуй единния Премиум TTS глас преди рендиране"
+                      >
+                        {voiceAuditionState === "playing" ? (
+                          <Square size={12} />
+                        ) : (
+                          <Volume2 size={12} />
+                        )}{" "}
+                        {voiceAuditionState === "synthesizing"
+                          ? "Синтез..."
+                          : voiceAuditionState === "playing"
+                            ? "Спри"
+                            : "Чуй"}
+                      </button>
+                    </div>
+                  </div>
+
+                  <textarea
+                    id="textarea-pre-render-voiceover"
+                    className="form-textarea"
+                    rows={4}
+                    disabled={rendering}
+                    value={voiceoverText}
+                    onChange={(e) => applyManualVoiceoverEdit(e.target.value)}
+                    placeholder="Проверете или редактирайте текста за диктора и субтитрите тук преди да натиснете Рендирай..."
+                    style={{ fontSize: 12.5, lineHeight: 1.45 }}
+                  />
+
+                  <div
+                    style={{
+                      display: "flex",
+                      flexWrap: "wrap",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: 6,
+                      fontSize: 11,
+                      color: "var(--text-secondary)",
+                    }}
+                  >
+                    <span>
+                      🎙️ 1 единен глас за цялото видео • ~
+                      {Math.max(
+                        0,
+                        Math.round(
+                          (voiceoverText.trim().split(/\s+/).filter(Boolean).length / 2.45) * 10,
+                        ) / 10,
+                      )}{" "}
+                      сек. говор
+                    </span>
+                    {voiceoverManuallyEdited && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        style={{ padding: "2px 6px", fontSize: 11 }}
+                        disabled={rendering}
+                        onClick={() => void handleGenerateAiVoiceoverScript("template_bg")}
+                      >
+                        <RotateCcw size={11} /> Върни по обявата
+                      </button>
+                    )}
                   </div>
                 </div>
               )}

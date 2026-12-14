@@ -504,13 +504,22 @@ app.patch("/api/cars/:carId/outdoor", async (req, res) => {
 // 5. Generate & Re-Sync Bulgarian Script (Exterior <-> Interior) with fresh unique hook every time
 app.post("/api/script/generate", async (req, res) => {
   try {
-    const { carId, preset, variantSeed, avoidHookIds, previousHookText, randomize } = req.body as {
+    const {
+      carId,
+      preset,
+      variantSeed,
+      avoidHookIds,
+      previousHookText,
+      randomize,
+      geminiTextModel,
+    } = req.body as {
       carId: string;
       preset?: ScriptStylePreset;
       variantSeed?: number | string;
       avoidHookIds?: string[];
       previousHookText?: string;
       randomize?: boolean;
+      geminiTextModel?: string;
     };
     const inventory = await readInventory();
     const car = inventory.find((c) => c.id === carId);
@@ -522,6 +531,7 @@ app.post("/api/script/generate", async (req, res) => {
     const generated = await generateSynchronizedBulgarianScriptWithMeta(car, {
       preset: preset || "dynamic_reel",
       geminiApiKey: settings.geminiApiKey,
+      geminiTextModel: geminiTextModel || settings.geminiTextModel || "auto_pro",
       variantSeed,
       avoidHookIds: Array.isArray(avoidHookIds) ? avoidHookIds : undefined,
       previousHookText: typeof previousHookText === "string" ? previousHookText : undefined,
