@@ -27,6 +27,7 @@ import {
   type ClipOpticalSummary,
   type ColorGradeConfig,
   type DirectorCutSegment,
+  type DirectorShotPlanRow,
   type UnifiedRenderTimeline,
   type VoiceMixConfig,
 } from "../shared/clip-director-engine.js";
@@ -180,6 +181,8 @@ export interface ServerClipRenderManifest {
   colorGrade: ColorGradeConfig;
   voiceConfig: VoiceMixConfig;
   voiceoverText: string;
+  /** User-confirmed shot ↔ narration plan (optional). */
+  shotPlan?: DirectorShotPlanRow[];
   socialCaption: string;
   hashtags: string[];
   carSoundConfig: CarSoundConfig;
@@ -1976,6 +1979,7 @@ async function executeServerClipRenderPipeline(
       outroEnabled: manifest.outroEnabled,
       speedRampsEnabled: manifest.speedRampsEnabled,
       voiceoverText: manifest.voiceoverText,
+      shotPlan: manifest.shotPlan,
       timedSegments,
       wordTimings,
     });
@@ -2017,6 +2021,7 @@ async function executeServerClipRenderPipeline(
         outroEnabled: manifest.outroEnabled,
         speedRampsEnabled: manifest.speedRampsEnabled,
         voiceoverText: manifest.voiceoverText,
+        shotPlan: manifest.shotPlan,
         timedSegments,
         wordTimings,
         narratorPlacements: narratorPlan.placements.map((p) => ({

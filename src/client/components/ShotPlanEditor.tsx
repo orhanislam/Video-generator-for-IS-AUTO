@@ -1,0 +1,271 @@
+import { ArrowDown, ArrowUp, Clapperboard, RotateCcw, Sparkles, TriangleAlert } from "lucide-react";
+import { PHOTO_SHOT_LABELS_BG } from "../../shared/photo-shot-tags";
+import type { ShotPlanRow } from "../../shared/shot-plan";
+import type { LoadedDirectorClip } from "../clip-analyzer";
+
+interface ShotPlanEditorProps {
+  rows: ShotPlanRow[];
+  clips: LoadedDirectorClip[];
+  /** True while the plan still describes exactly the current voiceover. */
+  active: boolean;
+  disabled?: boolean;
+  /** Clips that are included in the video but not mentioned in any plan row. */
+  missingClipCount: number;
+  onTextChange: (rowIndex: number, text: string) => void;
+  onMove: (rowIndex: number, dir: -1 | 1) => void;
+  onClipChange: (rowIndex: number, clipId: string) => void;
+  onResetRowText: (rowIndex: number) => void;
+  onRebuild: () => void;
+}
+
+function clipLabel(c: LoadedDirectorClip): string {
+  const tag = c.shotTag ? PHOTO_SHOT_LABELS_BG[c.shotTag] : null;
+  return `Клип ${c.clipIndex + 1}${tag ? ` • ${tag}` : ""}`;
+}
+
+/** Estimated spoken seconds for a text block (same 2.45 words/sec heuristic as the script editor). */
+function estSeconds(text: string): number {
+  const words = text.trim().split(/\s+/).filter(Boolean).length;
+  return Math.round((words / 2.45) * 10) / 10;
+}
+
+/**
+ * "Сценарий по кадри" — shows, BEFORE rendering, which narration text is spoken over each uploaded
+ * clip. The user can edit the text, swap the clip, and reorder shots; the render then follows this
+ * plan exactly (picture is locked to the spoken words).
+ */
+export function ShotPlanEditor(props: ShotPlanEditorProps) {
+  const { rows, clips, active, disabled, missingClipCount } = props;
+  const clipById = new Map(clips.map((c) => [c.clipId, c] as const));
+  const selectable = clips.filter((c) => c.included);
+  let cumulative = 0;
+
+  return (
+    <div
+      id="shot-plan-editor"
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        gap: 8,
+        padding: 11,
+        borderRadius: 10,
+        background: "var(--bg-input)",
+        border: `1px solid ${active ? "hsla(150, 70%, 45%, 0.45)" : "hsla(35, 95%, 55%, 0.5)"}`,
+      }}
+    >
+      <div
+        style={{
+          display: "flex",
+          flexWrap: "wrap",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 6,
+        }}
+      >
+        <strong style={{ fontSize: 12.5, display: "inline-flex", alignItems: "center", gap: 6 }}>
+          <Clapperboard size={14} style={{ color: "var(--status-sky)" }} /> Сценарий по кадри
+          <span style={{ fontWeight: 500, fontSize: 11, color: "var(--text-secondary)" }}>
+            ({rows.length} кадъра)
+          </span>
+        </strong>
+        <button
+          type="button"
+          id="btn-shot-plan-rebuild"
+          className="btn btn-ghost btn-sm"
+          style={{ padding: "3px 8px", fontSize: 11.5 }}
+          disabled={disabled}
+          onClick={props.onRebuild}
+          title="Генерира наново текста по кадри от текущия сценарий и клипове"
+        >
+          <Sparkles size={12} /> Обнови автоматично
+        </button>
+      </div>
+
+      <div style={{ fontSize: 11.5, lineHeight: 1.4, color: "var(--text-secondary)" }}>
+        Редът и текстът тук се използват при рендиране: когато дикторът говори за реда, се показва
+        точно избраният кадър. Промени текста, смени клипа или подреди с ↑ ↓.
+      </div>
+
+      {!active && (
+        <div
+          style={{
+            display: "flex",
+            gap: 6,
+            alignItems: "flex-start",
+            fontSize: 11.5,
+            color: "hsl(35, 95%, 62%)",
+          }}
+        >
+          <TriangleAlert size={13} style={{ flexShrink: 0, marginTop: 1 }} />
+          <span>
+            Основният текст е променен след този план — планът е неактивен. Натисни „Обнови
+            автоматично“, за да го изградиш наново.
+          </span>
+        </div>
+      )}
+      {active && missingClipCount > 0 && (
+        <div
+          style={{
+            display: "flex",
+            gap: 6,
+            alignItems: "flex-start",
+            fontSize: 11.5,
+            color: "hsl(35, 95%, 62%)",
+          }}
+        >
+          <TriangleAlert size={13} style={{ flexShrink: 0, marginTop: 1 }} />
+          <span>
+            {missingClipCount} клип(а) не са в плана и ще бъдат вмъкнати автоматично. „Обнови
+            автоматично“ ги добавя в списъка.
+          </span>
+        </div>
+      )}
+
+      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+        {rows.map((row, i) => {
+          const start = cumulative;
+          const dur = estSeconds(row.text);
+          cumulative += dur;
+          const rowClips = row.clipIds
+            .map((id) => clipById.get(id))
+            .filter((c): c is LoadedDirectorClip => Boolean(c));
+          const main = rowClips[0];
+          const edited = row.text.trim() !== row.autoText.trim();
+          return (
+            <div
+              key={row.id}
+              id={`shot-plan-row-${i}`}
+              style={{
+                display: "grid",
+                gridTemplateColumns: "86px 1fr auto",
+                gap: 8,
+                alignItems: "start",
+                padding: 8,
+                borderRadius: 8,
+                background: "var(--bg-surface)",
+                border: "1px solid var(--border-subtle, rgba(255,255,255,0.08))",
+              }}
+            >
+              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                <div
+                  style={{
+                    position: "relative",
+                    width: 86,
+                    aspectRatio: "9 / 16",
+                    maxHeight: 132,
+                    borderRadius: 6,
+                    overflow: "hidden",
+                    background: "#000",
+                  }}
+                >
+                  {main?.thumbDataUrl ? (
+                    <img
+                      src={main.thumbDataUrl}
+                      alt={clipLabel(main)}
+                      style={{ width: "100%", height: "100%", objectFit: "cover" }}
+                    />
+                  ) : null}
+                  <span
+                    style={{
+                      position: "absolute",
+                      top: 3,
+                      left: 3,
+                      fontSize: 10.5,
+                      fontWeight: 800,
+                      padding: "1px 5px",
+                      borderRadius: 5,
+                      background: "rgba(0,0,0,0.72)",
+                      color: "#fff",
+                    }}
+                  >
+                    {i + 1}
+                  </span>
+                  {rowClips.length > 1 && (
+                    <span
+                      style={{
+                        position: "absolute",
+                        bottom: 3,
+                        right: 3,
+                        fontSize: 10,
+                        padding: "1px 5px",
+                        borderRadius: 5,
+                        background: "rgba(0,0,0,0.72)",
+                        color: "#fff",
+                      }}
+                    >
+                      +{rowClips.length - 1}
+                    </span>
+                  )}
+                </div>
+                <span style={{ fontSize: 10.5, color: "var(--text-secondary)" }}>
+                  ~{start.toFixed(1)}–{(start + dur).toFixed(1)}с
+                </span>
+              </div>
+
+              <div style={{ display: "flex", flexDirection: "column", gap: 5, minWidth: 0 }}>
+                <select
+                  className="form-select"
+                  aria-label={`Клип за кадър ${i + 1}`}
+                  disabled={disabled}
+                  value={main?.clipId || ""}
+                  onChange={(e) => props.onClipChange(i, e.target.value)}
+                  style={{ fontSize: 11.5, padding: "3px 6px" }}
+                >
+                  {!main && <option value="">— избери клип —</option>}
+                  {selectable.map((c) => (
+                    <option key={c.clipId} value={c.clipId}>
+                      {clipLabel(c)}
+                    </option>
+                  ))}
+                </select>
+                <textarea
+                  className="form-textarea"
+                  rows={2}
+                  disabled={disabled}
+                  value={row.text}
+                  onChange={(e) => props.onTextChange(i, e.target.value)}
+                  placeholder="Какво казва дикторът върху този кадър..."
+                  style={{ fontSize: 12.5, lineHeight: 1.4 }}
+                />
+                {edited && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    style={{ alignSelf: "flex-start", padding: "1px 6px", fontSize: 11 }}
+                    disabled={disabled}
+                    onClick={() => props.onResetRowText(i)}
+                  >
+                    <RotateCcw size={11} /> Върни авто текста
+                  </button>
+                )}
+              </div>
+
+              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  aria-label={`Премести кадър ${i + 1} нагоре`}
+                  style={{ padding: "4px 6px" }}
+                  disabled={disabled || i === 0}
+                  onClick={() => props.onMove(i, -1)}
+                >
+                  <ArrowUp size={13} />
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  aria-label={`Премести кадър ${i + 1} надолу`}
+                  style={{ padding: "4px 6px" }}
+                  disabled={disabled || i === rows.length - 1}
+                  onClick={() => props.onMove(i, 1)}
+                >
+                  <ArrowDown size={13} />
+                </button>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}

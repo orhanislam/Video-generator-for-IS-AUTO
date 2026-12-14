@@ -15,6 +15,7 @@ import type {
   ClipBackgroundAudioConfig,
   ColorGradeConfig,
   VoiceMixConfig,
+  DirectorShotPlanRow,
 } from "../shared/clip-director-engine";
 import type { RenderedVideoJob, RenderRequest } from "../shared/types";
 
@@ -82,6 +83,7 @@ export interface PendingClipRenderCheckpoint {
   colorGrade: ColorGradeConfig;
   voiceConfig: VoiceMixConfig;
   voiceoverText: string;
+  shotPlan?: DirectorShotPlanRow[];
   socialCaption: string;
   hashtags: string[];
   carSoundConfig: CarSoundConfig;

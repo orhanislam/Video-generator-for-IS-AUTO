@@ -6,6 +6,7 @@ import {
   Car,
   Check,
   CheckCircle2,
+  Clapperboard,
   ChevronUp,
   Cloud,
   Copy,
@@ -48,6 +49,7 @@ import {
   selectBestClipSubwindow,
   sortClipsExteriorThenInterior,
   type AiVoiceChoice,
+  type DirectorShotPlanRow,
   type CarListingMatch,
   type CarSoundConfig,
   type CarSoundPlacement,
@@ -59,6 +61,16 @@ import {
   type VoiceMixConfig,
   type VoiceMixMode,
 } from "../../shared/clip-director-engine";
+import {
+  assignClipToShotRow,
+  buildAutoShotPlan,
+  joinShotPlanText,
+  moveShotPlanRow,
+  pruneShotPlan,
+  toEngineShotPlan,
+  type ShotPlanRow,
+} from "../../shared/shot-plan";
+import { ShotPlanEditor } from "./ShotPlanEditor";
 import {
   analyzeVideoAtmosphereForAudio,
   buildHalalAudioPreviewWav,
@@ -479,6 +491,15 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     setVoiceoverManuallyEdited(true);
     setVoiceoverText(nextText);
   };
+
+  // ── "Сценарий по кадри": user-confirmed shot ↔ narration plan (applied at render time) ──
+  const [shotPlan, setShotPlan] = useState<ShotPlanRow[] | null>(null);
+  const [shotPlanVoiceover, setShotPlanVoiceover] = useState("");
+  const collapseWs = (t: string) => t.replace(/\s+/g, " ").trim();
+  /** The plan only drives the render while it still describes exactly the current voiceover. */
+  const isShotPlanActive =
+    Boolean(shotPlan && shotPlan.length > 0) &&
+    collapseWs(shotPlanVoiceover) === collapseWs(voiceoverText);
 
   const splitVoiceoverIntoThreeScenes = (rawText: string): [string, string, string] => {
     const paragraphs = rawText
@@ -1288,8 +1309,19 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         outroEnabled,
         speedRampsEnabled,
         voiceoverText,
+        shotPlan: isShotPlanActive ? toEngineShotPlan(shotPlan || [], clips) : undefined,
       }),
-    [clips, voiceConfig, carSoundConfig, estTtsDur, outroEnabled, speedRampsEnabled, voiceoverText],
+    [
+      clips,
+      voiceConfig,
+      carSoundConfig,
+      estTtsDur,
+      outroEnabled,
+      speedRampsEnabled,
+      voiceoverText,
+      shotPlan,
+      isShotPlanActive,
+    ],
   );
 
   // Live Frame- & Atmosphere-Aware Audio Plan + Synchronized Foley SFX Cues
@@ -1875,6 +1907,86 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
       }));
     }
   };
+
+  // ── Shot plan handlers ───────────────────────────────────────────────────────────────────
+  const commitShotPlanText = (rows: ShotPlanRow[]) => {
+    const joined = joinShotPlanText(rows);
+    applyManualVoiceoverEdit(joined);
+    setShotPlanVoiceover(joined);
+  };
+
+  const handleBuildShotPlan = () => {
+    if (!voiceoverText.trim()) {
+      setAiScriptNotice({
+        ok: false,
+        text: "Няма сценарий за диктора — първо генерирай или въведи текст.",
+      });
+      return;
+    }
+    const rows = buildAutoShotPlan({
+      clips,
+      voiceConfig,
+      carSoundConfig,
+      ttsDurationSec: estTtsDur,
+      outroEnabled,
+      speedRampsEnabled,
+      voiceoverText,
+    });
+    if (rows.length === 0) {
+      setAiScriptNotice({ ok: false, text: "Няма клипове, към които да се вържат думите." });
+      return;
+    }
+    setShotPlan(rows);
+    setShotPlanVoiceover(voiceoverText);
+  };
+
+  const handleShotPlanTextChange = (rowIndex: number, text: string) => {
+    if (!shotPlan) return;
+    const next = shotPlan.map((r, i) => (i === rowIndex ? { ...r, text } : r));
+    setShotPlan(next);
+    commitShotPlanText(next);
+  };
+
+  const handleShotPlanMove = (rowIndex: number, dir: -1 | 1) => {
+    if (!shotPlan) return;
+    const next = moveShotPlanRow(shotPlan, rowIndex, dir);
+    setShotPlan(next);
+    commitShotPlanText(next);
+  };
+
+  const handleShotPlanClipChange = (rowIndex: number, clipId: string) => {
+    if (!shotPlan || !clipId) return;
+    const otherIdx = shotPlan.findIndex((r, i) => i !== rowIndex && r.clipIds[0] === clipId);
+    let next = assignClipToShotRow(shotPlan, rowIndex, clipId);
+    if (otherIdx >= 0 && shotPlan[rowIndex].clipIds[0]) {
+      // Swap: the other row takes this row's previous clip so no clip is lost
+      next = assignClipToShotRow(next, otherIdx, shotPlan[rowIndex].clipIds[0]);
+    }
+    setShotPlan(next);
+  };
+
+  const handleShotPlanResetRowText = (rowIndex: number) => {
+    if (!shotPlan) return;
+    const next = shotPlan.map((r, i) => (i === rowIndex ? { ...r, text: r.autoText } : r));
+    setShotPlan(next);
+    commitShotPlanText(next);
+  };
+
+  // Keep the plan consistent when clips are removed after it was built
+  useEffect(() => {
+    setShotPlan((prev) => {
+      if (!prev) return prev;
+      const ids = new Set(clips.map((c) => c.clipId));
+      const needsPrune = prev.some((r) => r.clipIds.some((id) => !ids.has(id)));
+      return needsPrune ? pruneShotPlan(prev, ids) : prev;
+    });
+  }, [clips]);
+
+  const shotPlanMissingClipCount = useMemo(() => {
+    if (!shotPlan) return 0;
+    const inPlan = new Set(shotPlan.flatMap((r) => r.clipIds));
+    return clips.filter((c) => c.included && !inPlan.has(c.clipId)).length;
+  }, [shotPlan, clips]);
 
   const moveClip = (idx: number, dir: -1 | 1) => {
     const target = idx + dir;
@@ -2669,6 +2781,11 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     const effColorGrade = cp ? cp.colorGrade : colorGrade;
     const effVoiceCfg = cp ? cp.voiceConfig : voiceConfig;
     const effVoiceover = cp ? cp.voiceoverText : voiceoverText;
+    const effShotPlan: DirectorShotPlanRow[] | undefined = cp
+      ? cp.shotPlan
+      : isShotPlanActive
+        ? toEngineShotPlan(shotPlan || [], activeClips)
+        : undefined;
     const effCaption = cp ? cp.socialCaption : socialCaption;
     const effHashtags = cp?.hashtags?.length ? cp.hashtags : hashtags;
     const effCarSoundCfg = cp ? cp.carSoundConfig : carSoundConfig;
@@ -2702,6 +2819,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
             outroEnabled: effOutro,
             speedRampsEnabled: effSpeedRamps,
             voiceoverText: effVoiceover,
+            shotPlan: effShotPlan,
           })
         : null;
 
@@ -2779,6 +2897,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         colorGrade: effColorGrade,
         voiceConfig: effVoiceCfg,
         voiceoverText: effVoiceover,
+        shotPlan: effShotPlan,
         socialCaption: effCaption,
         hashtags: effHashtags,
         carSoundConfig: effCarSoundCfg,
@@ -2885,6 +3004,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
               colorGrade: effColorGrade,
               voiceConfig: effVoiceCfg,
               voiceoverText: effVoiceover,
+              shotPlan: effShotPlan,
               socialCaption: effCaption,
               hashtags: effHashtags,
               carSoundFile,
@@ -2943,6 +3063,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
             colorGrade: effColorGrade,
             voiceConfig: effVoiceCfg,
             voiceoverText: effVoiceover,
+            shotPlan: effShotPlan,
             socialCaption: effCaption,
             hashtags: effHashtags,
             carSoundFile,
@@ -3012,6 +3133,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
           colorGrade: effColorGrade,
           voiceConfig: effVoiceCfg,
           voiceoverText: effVoiceover,
+          shotPlan: effShotPlan,
           carSoundConfig: effCarSoundCfg,
           carSoundRawBuffer: effCarSoundBuf || null,
           brandingEnabled: effBranding,
@@ -6029,6 +6151,37 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                   </div>
                 </div>
               )}
+
+              {/* Shot ↔ narration plan: see & edit which text is spoken over each clip BEFORE rendering */}
+              {voiceConfig.mode !== "human_only" &&
+                voiceConfig.aiVoiceChoice !== "none" &&
+                includedClipsCount > 0 &&
+                (shotPlan && shotPlan.length > 0 ? (
+                  <ShotPlanEditor
+                    rows={shotPlan}
+                    clips={clips}
+                    active={isShotPlanActive}
+                    disabled={rendering}
+                    missingClipCount={shotPlanMissingClipCount}
+                    onTextChange={handleShotPlanTextChange}
+                    onMove={handleShotPlanMove}
+                    onClipChange={handleShotPlanClipChange}
+                    onResetRowText={handleShotPlanResetRowText}
+                    onRebuild={handleBuildShotPlan}
+                  />
+                ) : (
+                  <button
+                    id="btn-open-shot-plan"
+                    type="button"
+                    className="btn btn-secondary"
+                    style={{ width: "100%", padding: "10px 14px", fontWeight: 700 }}
+                    disabled={rendering || !voiceoverText.trim()}
+                    onClick={handleBuildShotPlan}
+                    title="Виж какъв текст казва дикторът върху всеки клип и го редактирай преди рендиране"
+                  >
+                    <Clapperboard size={16} /> Сценарий по кадри — виж и редактирай текста за всеки клип
+                  </button>
+                ))}
 
               {/* Pre-Render Script Review & Direct Edit Card right above Render Button */}
               {voiceConfig.mode !== "human_only" && voiceConfig.aiVoiceChoice !== "none" && (

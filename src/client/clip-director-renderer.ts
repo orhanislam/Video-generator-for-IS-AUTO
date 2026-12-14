@@ -26,6 +26,7 @@ import {
   type DirectorCutSegment,
   type UnifiedRenderTimeline,
   type VoiceMixConfig,
+  type DirectorShotPlanRow,
 } from "../shared/clip-director-engine";
 import {
   extractRawAacFramesFromMp4Buffer,
@@ -136,6 +137,8 @@ export interface ClipDirectorRenderInput {
   colorGrade: ColorGradeConfig;
   voiceConfig: VoiceMixConfig;
   voiceoverText: string;
+  /** User-confirmed shot ↔ narration plan (forces which clip plays for each spoken block). */
+  shotPlan?: DirectorShotPlanRow[];
   carSoundConfig: CarSoundConfig;
   carSoundRawBuffer: AudioBuffer | null;
   brandingEnabled: boolean;
@@ -4489,6 +4492,7 @@ export async function renderUnifiedClipVideo(
       outroEnabled: input.outroEnabled,
       speedRampsEnabled: input.speedRampsEnabled,
       voiceoverText: input.voiceoverText,
+      shotPlan: input.shotPlan,
       timedSegments: ttsResult.timedSegments,
       wordTimings: ttsResult.wordTimings,
     });
@@ -4532,6 +4536,7 @@ export async function renderUnifiedClipVideo(
         outroEnabled: input.outroEnabled,
         speedRampsEnabled: input.speedRampsEnabled,
         voiceoverText: input.voiceoverText,
+        shotPlan: input.shotPlan,
         timedSegments: ttsResult.timedSegments,
         wordTimings: ttsResult.wordTimings,
         narratorPlacements: narratorPlan.placements.map((p) => ({

@@ -17,6 +17,7 @@ import type {
   ClipOpticalSummary,
   ColorGradeConfig,
   VoiceMixConfig,
+  DirectorShotPlanRow,
 } from "../shared/clip-director-engine";
 import type { RenderedVideoJob, StudioSettings } from "../shared/types";
 import { getStudioRuntimeMode, type ClientCarListing } from "./api";
@@ -291,6 +292,7 @@ export async function submitAndPollCloudClipRender(params: {
   colorGrade: ColorGradeConfig;
   voiceConfig: VoiceMixConfig;
   voiceoverText: string;
+  shotPlan?: DirectorShotPlanRow[];
   socialCaption: string;
   hashtags: string[];
   carSoundFile: File | null;
@@ -338,6 +340,7 @@ export async function submitAndPollCloudClipRender(params: {
       colorGrade: params.colorGrade,
       voiceConfig: params.voiceConfig,
       voiceoverText: params.voiceoverText,
+      shotPlan: params.shotPlan,
       socialCaption: params.socialCaption,
       hashtags: params.hashtags,
       carSoundConfig: params.carSoundConfig,

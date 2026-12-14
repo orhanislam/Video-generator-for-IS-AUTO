@@ -548,6 +548,20 @@ export interface DirectorCutSegment {
   outEnd: number;
   transitionIn: "none" | "fade" | "dissolve" | "whip_zoom";
   isContinuationCut?: boolean;
+  /** Spoken phrase (from the voiceover) this shot is locked to — used by the pre-render shot plan. */
+  narrationText?: string;
+  /** Index of the consolidated narration slot this segment belongs to (stable per timeline build). */
+  narrationSlot?: number;
+}
+
+/**
+ * User-confirmed "shot ↔ narration" plan row. Each row binds one spoken text block to one or more
+ * uploaded clips, in on-screen order. Applied by `buildAllClipsTimeline` so the picture always
+ * follows exactly what the narrator is saying at that moment.
+ */
+export interface DirectorShotPlanRow {
+  clipIndices: number[];
+  text: string;
 }
 
 export interface CarSoundSchedule {
@@ -3126,6 +3140,8 @@ export function buildAllClipsTimeline(params: {
   outroEnabled: boolean;
   speedRampsEnabled?: boolean;
   voiceoverText?: string;
+  /** Optional user-confirmed shot ↔ narration plan (forces the clip shown for each spoken block). */
+  shotPlan?: ReadonlyArray<DirectorShotPlanRow>;
   timedSegments?: ReadonlyArray<ScriptSegment>;
   wordTimings?: ReadonlyArray<WordTiming>;
   narratorPlacements?: ReadonlyArray<{
@@ -3542,6 +3558,67 @@ export function buildAllClipsTimeline(params: {
     }
     allSlots.push(...spokenSlots);
 
+    // ── USER-CONFIRMED SHOT PLAN: bind every spoken text block to its chosen clip(s) ──────────────
+    // Each non-empty plan row owns a contiguous chunk of the narration. Slots are mapped to rows by
+    // their proportional position in the spoken text (robust to TTS word-count drift), then adjacent
+    // slots of the same row are merged so the chosen clip plays for the WHOLE block it illustrates.
+    // (rows without a clip still own their text so the proportional mapping stays accurate)
+    const planRows = (params.shotPlan || []).filter((r) => r.text.trim().length > 0);
+    let slotRow: number[] = allSlots.map(() => -1);
+    if (planRows.length > 0 && spokenSlots.length > 0) {
+      const normLen = (t: string) => Math.max(1, t.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "").length);
+      const rowEnds: number[] = [];
+      let rowTotal = 0;
+      for (const r of planRows) {
+        rowTotal += normLen(r.text);
+        rowEnds.push(rowTotal);
+      }
+      const slotTotal = allSlots.reduce(
+        (acc, sl) => acc + (sl.isEngineCoverSlot ? 0 : normLen(sl.text)),
+        0,
+      );
+      let cursor = 0;
+      for (let si = 0; si < allSlots.length; si++) {
+        const sl = allSlots[si];
+        if (sl.isEngineCoverSlot) continue;
+        const len = normLen(sl.text);
+        const mid = ((cursor + len / 2) / Math.max(1, slotTotal)) * rowTotal;
+        cursor += len;
+        let ri = rowEnds.findIndex((end) => mid <= end);
+        if (ri < 0) ri = planRows.length - 1;
+        slotRow[si] = ri;
+      }
+      // Merge neighbouring slots that belong to the same plan row
+      const mergedSlots: SpokenDirectorVisualSlot[] = [];
+      const mergedRow: number[] = [];
+      for (let si = 0; si < allSlots.length; si++) {
+        const sl = allSlots[si];
+        const last = mergedSlots[mergedSlots.length - 1];
+        if (
+          last &&
+          slotRow[si] >= 0 &&
+          mergedRow[mergedRow.length - 1] === slotRow[si] &&
+          !sl.isEngineCoverSlot
+        ) {
+          last.outEnd = Math.max(last.outEnd, sl.outEnd);
+          last.text = `${last.text} ${sl.text}`.trim();
+          if (!last.featureKey && sl.featureKey) {
+            last.featureKey = sl.featureKey;
+            last.zone = sl.zone;
+            last.preferredTags = sl.preferredTags;
+          }
+          continue;
+        }
+        mergedSlots.push({ ...sl });
+        mergedRow.push(slotRow[si]);
+      }
+      allSlots.length = 0;
+      allSlots.push(...mergedSlots);
+      slotRow = mergedRow;
+    } else {
+      slotRow = allSlots.map(() => -1);
+    }
+
     if (allSlots.length > 0) {
       interface AssignedClipEntry {
         clip: ClipOpticalSummary;
@@ -3561,6 +3638,35 @@ export function buildAllClipsTimeline(params: {
         arr.push(anchor);
         usedAnchorsByClip.set(clipIdx, arr);
       };
+
+      // Pass A0: USER-CONFIRMED shot plan — the clip(s) the user chose for a text block ALWAYS play while
+      // exactly that text is spoken (overrides every automatic feature guess below).
+      for (let si = 0; si < allSlots.length; si++) {
+        const ri = slotRow[si];
+        if (ri < 0) continue;
+        for (const wantedIdx of planRows[ri].clipIndices) {
+          const cl = brollClips.find((c) => c.clipIndex === wantedIdx);
+          if (!cl) continue;
+          const alreadyPrimary = usedPrimaryClips.has(cl.clipIndex);
+          if (alreadyPrimary && slotAssignments[si].some((e) => e.clip.clipIndex === cl.clipIndex)) {
+            continue;
+          }
+          const ev = scoreClipAgainstSpokenSlot(
+            cl,
+            allSlots[si],
+            usedAnchorsByClip.get(cl.clipIndex) || [],
+          );
+          usedPrimaryClips.add(cl.clipIndex);
+          recordAnchorUse(cl.clipIndex, ev.anchorSec);
+          slotAssignments[si].push({
+            clip: cl,
+            anchorSec: ev.anchorSec,
+            zone: cl.zone || inferZoneFromShotTag(cl.shotTag) || allSlots[si].zone,
+            shotTag: ev.matchedShotTag ?? cl.shotTag,
+            isContinuation: alreadyPrimary,
+          });
+        }
+      }
 
       // Pass A1: Lock exact feature-recognized clips (360° camera, Head-Up Display, wheels, seats, gauges, etc.)
       // onto their exact spoken feature slots first!
@@ -3729,6 +3835,8 @@ export function buildAllClipsTimeline(params: {
         featureKey: string | null;
         preferredTags: PhotoShotTag[];
         entries: AssignedClipEntry[];
+        text: string;
+        isCover: boolean;
       }
       const consolidated: ConsolidatedSlot[] = [];
       for (let si = 0; si < allSlots.length; si++) {
@@ -3744,6 +3852,10 @@ export function buildAllClipsTimeline(params: {
             consolidated[consolidated.length - 1].outEnd,
             sl.outEnd,
           );
+          if (!sl.isEngineCoverSlot) {
+            consolidated[consolidated.length - 1].text =
+              `${consolidated[consolidated.length - 1].text} ${sl.text}`.trim();
+          }
           continue;
         }
         if (
@@ -3756,6 +3868,7 @@ export function buildAllClipsTimeline(params: {
           prev.featureKey = sl.featureKey ?? prev.featureKey;
           prev.preferredTags = sl.preferredTags;
           prev.entries.push(...entries);
+          if (!sl.isEngineCoverSlot) prev.text = `${prev.text} ${sl.text}`.trim();
           continue;
         }
         consolidated.push({
@@ -3765,6 +3878,8 @@ export function buildAllClipsTimeline(params: {
           featureKey: sl.featureKey,
           preferredTags: sl.preferredTags,
           entries: [...entries],
+          text: sl.isEngineCoverSlot ? "" : sl.text,
+          isCover: Boolean(sl.isEngineCoverSlot),
         });
       }
 
@@ -3879,6 +3994,10 @@ export function buildAllClipsTimeline(params: {
 
           let entryAllocatedOut = 0;
           for (const seg of built) {
+            if (!cSlot.isCover && cSlot.text) {
+              seg.narrationText = cSlot.text;
+              seg.narrationSlot = ci;
+            }
             let rawSpan = Math.max(0.4, seg.endSec - seg.startSec);
             // If `targetEntryOutDur` needs more seconds than `rawSpan / 0.74`, first expand `seg` cleanly
             // within the clip's steady bounds BEFORE ever adding a duplicate jump cut!
