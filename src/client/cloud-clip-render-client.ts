@@ -23,38 +23,117 @@ import { getStudioRuntimeMode, type ClientCarListing } from "./api";
 import type { LoadedDirectorClip } from "./clip-analyzer";
 import type { ClipDirectorRenderResult } from "./clip-director-renderer";
 
+export interface CloudRenderHealthInfo {
+  baseUrl: string;
+  gpuAccelerated: boolean;
+  videoEncoder: string;
+  gpuName: string | null;
+  defaultFps: number;
+  source: "custom_url" | "colab_auto_tunnel" | "same_origin_server";
+}
+
 function normalizeBaseUrl(raw?: string | null): string {
   const trimmed = String(raw || "").trim();
   if (!trimmed) return "";
   return trimmed.replace(/\/+$/, "");
 }
 
-export async function resolveReachableCloudRenderBaseUrl(
+export async function probeCloudRenderServerHealth(
+  rawUrl: string,
+  timeoutMs = 2600,
+): Promise<Omit<CloudRenderHealthInfo, "source"> | null> {
+  const baseUrl = normalizeBaseUrl(rawUrl);
+  if (!baseUrl) return null;
+  try {
+    const res = await fetch(`${baseUrl}/api/health`, {
+      method: "GET",
+      cache: "no-store",
+      ...(typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+        ? { signal: AbortSignal.timeout(timeoutMs) }
+        : {}),
+    });
+    const ct = res.headers.get("content-type") || "";
+    if (!res.ok || !ct.includes("application/json")) return null;
+    const data = await res.json().catch(() => null);
+    if (!data || data.ok === false) return null;
+    return {
+      baseUrl,
+      gpuAccelerated: Boolean(data.gpuAccelerated),
+      videoEncoder: String(data.videoEncoder || (data.gpuAccelerated ? "h264_nvenc" : "libx264")),
+      gpuName: data.gpuName ? String(data.gpuName) : null,
+      defaultFps: Number(data.defaultFps) || 60,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function discoverAutoRegisteredColabGpuServer(
+  repoSlug = "orhanislam/Video-generator-for-IS-AUTO",
+): Promise<CloudRenderHealthInfo | null> {
+  const cleanRepo = String(repoSlug || "orhanislam/Video-generator-for-IS-AUTO").trim();
+  if (!cleanRepo.includes("/")) return null;
+  try {
+    const res = await fetch(
+      `https://raw.githubusercontent.com/${cleanRepo}/cloud-renders-vault/gpu-worker.json?t=${Date.now()}`,
+      {
+        cache: "no-store",
+        ...(typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+          ? { signal: AbortSignal.timeout(2200) }
+          : {}),
+      },
+    );
+    if (!res.ok) return null;
+    const info = await res.json().catch(() => null);
+    const tunnelUrl = normalizeBaseUrl(info?.url);
+    if (!tunnelUrl) return null;
+    const probed = await probeCloudRenderServerHealth(tunnelUrl, 2600);
+    if (!probed) return null;
+    return { ...probed, source: "colab_auto_tunnel" };
+  } catch {
+    return null;
+  }
+}
+
+export async function resolveReachableCloudRenderServerInfo(
   settings?: StudioSettings | null,
-): Promise<string | null> {
+): Promise<CloudRenderHealthInfo | null> {
   const customUrl = normalizeBaseUrl(settings?.cloudRenderServerUrl);
   if (customUrl) {
-    try {
-      const res = await fetch(`${customUrl}/api/health`, {
-        method: "GET",
-        ...(typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
-          ? { signal: AbortSignal.timeout(2500) }
-          : {}),
-      });
-      const ct = res.headers.get("content-type") || "";
-      if (res.ok && ct.includes("application/json")) {
-        return customUrl;
-      }
-    } catch {
-      // Custom server unreachable -> fall back
+    const probed = await probeCloudRenderServerHealth(customUrl, 2800);
+    if (probed) {
+      return { ...probed, source: "custom_url" };
     }
+  }
+
+  // Auto-discover any live Google Colab NVIDIA T4 GPU worker registered on `cloud-renders-vault/gpu-worker.json`!
+  const autoColab = await discoverAutoRegisteredColabGpuServer(
+    settings?.githubCloudRenderRepo || "orhanislam/Video-generator-for-IS-AUTO",
+  );
+  if (autoColab) {
+    return autoColab;
   }
 
   const mode = await getStudioRuntimeMode();
   if (mode === "node_server") {
-    return "";
+    const localProbed = await probeCloudRenderServerHealth(".", 1800);
+    return {
+      baseUrl: "",
+      gpuAccelerated: Boolean(localProbed?.gpuAccelerated),
+      videoEncoder: localProbed?.videoEncoder || "libx264",
+      gpuName: localProbed?.gpuName || null,
+      defaultFps: localProbed?.defaultFps || 60,
+      source: "same_origin_server",
+    };
   }
   return null;
+}
+
+export async function resolveReachableCloudRenderBaseUrl(
+  settings?: StudioSettings | null,
+): Promise<string | null> {
+  const info = await resolveReachableCloudRenderServerInfo(settings);
+  return info ? info.baseUrl : null;
 }
 
 function serializeClipOpticalSummary(clip: LoadedDirectorClip): ClipOpticalSummary {
@@ -192,6 +271,7 @@ export async function pollCloudClipRenderJobToCompletion(params: {
       coverBlob,
       coverUrl: coverBlob ? URL.createObjectURL(coverBlob) : undefined,
       ext: "mp4",
+      fps: finishedJob.fps || 60,
       durationSec: finishedJob.durationSec || 10,
       sizeMb,
       clipsRenderedCount: params.clipsCountHint,
@@ -221,6 +301,7 @@ export async function submitAndPollCloudClipRender(params: {
   subtitlesEnabled: boolean;
   outroEnabled: boolean;
   speedRampsEnabled: boolean;
+  targetFps?: 30 | 60;
   settings: StudioSettings;
   abortSignal?: AbortSignal;
   onCloudJobDetached?: (cloudJobId: string, serverBaseUrl: string) => Promise<void> | void;
@@ -266,6 +347,7 @@ export async function submitAndPollCloudClipRender(params: {
       subtitlesEnabled: params.subtitlesEnabled,
       outroEnabled: params.outroEnabled,
       speedRampsEnabled: params.speedRampsEnabled,
+      targetFps: params.targetFps ?? params.settings.defaultRenderFps ?? 60,
       backgroundAudioConfig: params.backgroundAudioConfig,
       halalSfxEnabled:
         params.backgroundAudioConfig?.sfxEnabled ?? params.settings.branding.halalSfxEnabled,

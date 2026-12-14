@@ -51,6 +51,11 @@ import {
   saveRenderedVideoToVault,
   updatePendingRenderCheckpointProgress,
 } from "./rendered-videos-store";
+import { resolveReachableCloudRenderServerInfo } from "./cloud-clip-render-client";
+import {
+  isGitHub24x7CloudRenderConfigured,
+  submitDetachedGitHubCloudPhotoRender,
+} from "./github-cloud-render-client";
 
 const BUILD_TAG =
   (typeof import.meta !== "undefined" && import.meta.url
@@ -359,9 +364,15 @@ export const serverlessStudioApi = {
         },
         elevenLabsApiKey: settings.elevenLabsApiKey || "",
         elevenLabsVoiceId: settings.elevenLabsVoiceId || "pNInz6obpgDQGcFmaJgB",
+        githubCloudRenderToken: settings.githubCloudRenderToken || "",
+        githubCloudRenderRepo:
+          settings.githubCloudRenderRepo || "orhanislam/Video-generator-for-IS-AUTO",
+        preferCloudRender24x7: settings.preferCloudRender24x7 ?? true,
+        defaultRenderFps: settings.defaultRenderFps === 30 ? 30 : 60,
         hasGeminiApiKey: Boolean(settings.geminiApiKey),
         hasGoogleCloudTtsApiKey: Boolean(settings.googleCloudTtsApiKey),
         hasElevenLabsApiKey: Boolean(settings.elevenLabsApiKey),
+        hasGithubCloudRenderToken: Boolean(settings.githubCloudRenderToken),
       },
       autopilot: {
         ...autopilot,
@@ -758,6 +769,13 @@ export const serverlessStudioApi = {
     const rawCar = boot.inventory.find((c) => c.id === payload.carId);
     if (!rawCar) throw new Error("Избраният автомобил не е намерен.");
 
+    const effFps: 30 | 60 =
+      (payload.targetFps ?? boot.settings.defaultRenderFps) === 30 ? 30 : 60;
+    const reqWithFps: RenderRequest = {
+      ...payload,
+      targetFps: effFps,
+    };
+
     const car: ClientCarListing = {
       ...rawCar,
       photos: rawCar.photos.map((p) => ({
@@ -773,18 +791,147 @@ export const serverlessStudioApi = {
       startedAt: Date.now(),
       updatedAt: Date.now(),
       lastPct: 5,
-      lastStage: "Стартиране на 1080p HD рендер...",
+      lastStage: `Стартиране на 1080p • ${effFps} FPS HD рендер...`,
       resumeAttempts: 0,
       carTitle: car.title,
-      request: payload,
+      request: reqWithFps,
     });
 
+    const persistJobToLocalList = (finalJob: RenderedVideoJob) => {
+      const lsSafeJobs = [
+        { ...finalJob, videoUrl: undefined, coverUrl: undefined },
+        ...boot.jobs
+          .filter((j) => j.id !== finalJob.id)
+          .map((j) => ({
+            ...j,
+            videoUrl: j.videoUrl?.startsWith("blob:") ? undefined : j.videoUrl,
+            coverUrl: j.coverUrl?.startsWith("blob:") ? undefined : j.coverUrl,
+          })),
+      ];
+      writeLs(LS_JOBS, lsSafeJobs);
+    };
+
+    // ── Tier 1 & Tier 2: Auto-Tiered 24/7 Cloud & GPU Rendering ─────────────
+    if (boot.settings.preferCloudRender24x7 !== false) {
+      // Priority 1: Live Google Colab NVIDIA T4 GPU (`h264_nvenc`) or custom Cloud Render Server
+      const liveServer = await resolveReachableCloudRenderServerInfo(boot.settings).catch(
+        () => null,
+      );
+      if (liveServer && liveServer.baseUrl) {
+        try {
+          const gpuBadge = liveServer.gpuAccelerated
+            ? `⚡ ${liveServer.gpuName || "NVIDIA GPU"} (${liveServer.videoEncoder})`
+            : "☁️ Облачен Сървър";
+          onProgress?.(10, `${gpuBadge} — стартирам ${effFps} FPS рендер...`);
+          const res = await fetch(`${liveServer.baseUrl}/api/render`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            signal: abortSignal,
+            body: JSON.stringify({
+              ...reqWithFps,
+              carSnapshot: rawCar,
+            }),
+          });
+          const data: any = await res.json().catch(() => null);
+          if (res.ok && data?.ok && data?.job?.videoUrl) {
+            onProgress?.(92, `${gpuBadge} — изтеглям готовото ${effFps} FPS MP4 видео...`);
+            const resolveRemote = (u?: string) =>
+              !u
+                ? ""
+                : /^https?:\/\//i.test(u)
+                  ? u
+                  : `${liveServer.baseUrl}${u.startsWith("/") ? "" : "/"}${u}`;
+            const vidRes = await fetch(resolveRemote(data.job.videoUrl), { signal: abortSignal });
+            if (!vidRes.ok) throw new Error(`HTTP ${vidRes.status}`);
+            const videoBlob = await vidRes.blob();
+            let coverBlob: Blob | undefined;
+            if (data.job.coverUrl) {
+              coverBlob = await fetch(resolveRemote(data.job.coverUrl), { signal: abortSignal })
+                .then((r) => (r.ok ? r.blob() : undefined))
+                .catch(() => undefined);
+            }
+            const hydrated = await saveRenderedVideoToVault({
+              source: "photo_studio",
+              job: {
+                ...data.job,
+                fps: data.job.fps || effFps,
+                cloudProvider: liveServer.gpuAccelerated ? "colab_gpu" : "node_server",
+              },
+              videoBlob,
+              coverBlob,
+            });
+            inMemoryBlobs.set(hydrated.job.id, {
+              video: hydrated.videoBlob,
+              cover: hydrated.coverBlob || undefined,
+            });
+            await clearPendingRenderCheckpoint("photo_studio");
+            persistJobToLocalList(hydrated.job);
+            return { ok: true, job: hydrated.job };
+          }
+        } catch (gpuErr: any) {
+          if (abortSignal?.aborted || gpuErr?.message === "RENDER_ABORTED") {
+            await clearPendingRenderCheckpoint("photo_studio");
+            throw new Error("RENDER_ABORTED");
+          }
+          // Fall through seamlessly to Priority 2 (24/7 GitHub Cloud) or Priority 3 (Local 60 FPS)
+        }
+      }
+
+      // Priority 2: 24/7 Always-On GitHub Actions Cloud Render Server (continues when iPhone/Safari is closed)
+      if (isGitHub24x7CloudRenderConfigured(boot.settings)) {
+        let detachedCloudId = "";
+        try {
+          const cloudJob = await submitDetachedGitHubCloudPhotoRender({
+            car,
+            req: reqWithFps,
+            settings: boot.settings,
+            abortSignal,
+            onCloudJobDetached: async (cloudJobId, repoRef) => {
+              detachedCloudId = cloudJobId;
+              await updatePendingRenderCheckpointProgress(
+                "photo_studio",
+                20,
+                `☁️ 24/7 Облачен ${effFps} FPS рендер (продължава и при затворен Safari / iPhone)...`,
+                {
+                  resetAttempts: true,
+                  cloudJobId,
+                  cloudServerUrl: repoRef,
+                },
+              );
+            },
+            onProgress,
+          });
+          const vaulted = await getPersistedRenderedVideoById(cloudJob.id).catch(() => null);
+          if (vaulted?.videoBlob) {
+            inMemoryBlobs.set(cloudJob.id, {
+              video: vaulted.videoBlob,
+              cover: vaulted.coverBlob || undefined,
+            });
+          }
+          await clearPendingRenderCheckpoint("photo_studio");
+          persistJobToLocalList(cloudJob);
+          return { ok: true, job: cloudJob };
+        } catch (ghErr: any) {
+          if (abortSignal?.aborted || ghErr?.message === "RENDER_ABORTED") {
+            await clearPendingRenderCheckpoint("photo_studio");
+            throw new Error("RENDER_ABORTED");
+          }
+          if (detachedCloudId) {
+            // Job is already running 24/7 in GitHub Cloud — preserve checkpoint so reopening Safari auto-syncs it!
+            throw ghErr;
+          }
+          // If token/network failed before dispatch, fall back cleanly to local 60 FPS WebCodecs
+        }
+      }
+    }
+
+    // ── Tier 3: Local Hardware-Accelerated 60 FPS WebCodecs Engine ──────────
     let lastCheckpointWriteAt = 0;
     let rendered: Awaited<ReturnType<typeof renderCarVideoInBrowser>>;
     try {
       rendered = await renderCarVideoInBrowser({
         car,
-        req: payload,
+        req: reqWithFps,
         prebundledTtsMap: bundle.tts,
         googleCloudKey: boot.settings.googleCloudTtsApiKey,
         geminiKey: boot.settings.geminiApiKey,
@@ -842,17 +989,7 @@ export const serverlessStudioApi = {
     }
     await clearPendingRenderCheckpoint("photo_studio");
 
-    const lsSafeJobs = [
-      { ...hydrated.job, videoUrl: undefined, coverUrl: undefined },
-      ...boot.jobs
-        .filter((j) => j.id !== hydrated.job.id)
-        .map((j) => ({
-          ...j,
-          videoUrl: j.videoUrl?.startsWith("blob:") ? undefined : j.videoUrl,
-          coverUrl: j.coverUrl?.startsWith("blob:") ? undefined : j.coverUrl,
-        })),
-    ];
-    writeLs(LS_JOBS, lsSafeJobs);
+    persistJobToLocalList(hydrated.job);
     return { ok: true, job: hydrated.job };
   },
 
@@ -1040,6 +1177,12 @@ export const serverlessStudioApi = {
     const resolvedCloudKey = newCloudKey || boot.settings.googleCloudTtsApiKey;
     const resolvedGeminiKey = newGeminiKey || boot.settings.geminiApiKey;
     const resolvedElevenKey = newElevenKey || boot.settings.elevenLabsApiKey;
+    const resolvedGhToken =
+      patch.githubCloudRenderToken === undefined
+        ? boot.settings.githubCloudRenderToken || ""
+        : patch.githubCloudRenderToken.includes("••••")
+          ? boot.settings.githubCloudRenderToken || ""
+          : patch.githubCloudRenderToken.trim();
 
     const explicitEngineChange =
       patch.ttsEngine !== undefined && patch.ttsEngine !== boot.settings.ttsEngine;
@@ -1061,6 +1204,14 @@ export const serverlessStudioApi = {
       googleCloudTtsApiKey: resolvedCloudKey,
       geminiApiKey: resolvedGeminiKey,
       elevenLabsApiKey: resolvedElevenKey,
+      githubCloudRenderToken: resolvedGhToken,
+      githubCloudRenderRepo:
+        (patch.githubCloudRenderRepo ?? boot.settings.githubCloudRenderRepo)?.trim() ||
+        "orhanislam/Video-generator-for-IS-AUTO",
+      preferCloudRender24x7:
+        patch.preferCloudRender24x7 ?? boot.settings.preferCloudRender24x7 ?? true,
+      defaultRenderFps:
+        (patch.defaultRenderFps ?? boot.settings.defaultRenderFps) === 30 ? 30 : 60,
       branding: {
         ...boot.settings.branding,
         ...(patch.branding || {}),
@@ -1074,6 +1225,7 @@ export const serverlessStudioApi = {
         hasGeminiApiKey: Boolean(next.geminiApiKey),
         hasGoogleCloudTtsApiKey: Boolean(next.googleCloudTtsApiKey),
         hasElevenLabsApiKey: Boolean(next.elevenLabsApiKey),
+        hasGithubCloudRenderToken: Boolean(next.githubCloudRenderToken),
       },
     };
   },

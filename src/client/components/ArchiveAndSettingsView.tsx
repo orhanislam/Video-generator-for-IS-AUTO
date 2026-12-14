@@ -1,7 +1,10 @@
 import React, { useEffect, useState } from "react";
 import {
+  Cloud,
   Copy,
+  Cpu,
   Download,
+  ExternalLink,
   Film,
   Image as ImageIcon,
   RotateCcw,
@@ -17,7 +20,17 @@ import type {
   StudioSettings,
   TtsEngineType,
 } from "../../shared/types";
+import { probeCloudRenderServerHealth } from "../cloud-clip-render-client";
+import {
+  DEFAULT_GITHUB_CLOUD_REPO,
+  verifyGitHubCloudRenderAccess,
+} from "../github-cloud-render-client";
 import { downloadMediaSafely } from "../video-download";
+
+const COLAB_GPU_NOTEBOOK_URL =
+  "https://colab.research.google.com/github/orhanislam/Video-generator-for-IS-AUTO/blob/main/colab/IS_AUTO_Colab_GPU_60FPS_Worker.ipynb";
+const GITHUB_NEW_TOKEN_URL =
+  "https://github.com/settings/tokens/new?scopes=repo,workflow&description=IS+AUTO+24-7+Cloud+60FPS+Render";
 
 interface ArchiveAndSettingsViewProps {
   jobs: RenderedVideoJob[];
@@ -43,12 +56,55 @@ export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
     setForm(settings);
   }, [settings]);
   const [saving, setSaving] = useState(false);
+  const [testingCloud, setTestingCloud] = useState(false);
+  const [cloudTestStatus, setCloudTestStatus] = useState<{ ok: boolean; text: string } | null>(
+    null,
+  );
   const [publishingId, setPublishingId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [clearingAll, setClearingAll] = useState(false);
   const [resettingStudio, setResettingStudio] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [msg, setMsg] = useState<{ type: "success" | "error"; text: string } | null>(null);
+
+  const handleTestCloudConnection = async () => {
+    setTestingCloud(true);
+    setCloudTestStatus(null);
+    try {
+      const messages: string[] = [];
+      if (form.cloudRenderServerUrl?.trim()) {
+        const gpuInfo = await probeCloudRenderServerHealth(form.cloudRenderServerUrl, 3500);
+        if (gpuInfo) {
+          messages.push(
+            gpuInfo.gpuAccelerated
+              ? `⚡ GPU Сървър активен: ${gpuInfo.gpuName || "NVIDIA GPU"} (${gpuInfo.videoEncoder} • ${gpuInfo.defaultFps} FPS)`
+              : `☁️ Външен сървър активен (${gpuInfo.videoEncoder} • ${gpuInfo.defaultFps} FPS)`,
+          );
+        } else {
+          messages.push("⚠️ Външният GPU/Colab URL в момента не отговаря.");
+        }
+      }
+      if (form.githubCloudRenderToken && !form.githubCloudRenderToken.includes("••••")) {
+        const ghCheck = await verifyGitHubCloudRenderAccess(
+          form.githubCloudRenderToken,
+          form.githubCloudRenderRepo || DEFAULT_GITHUB_CLOUD_REPO,
+        );
+        messages.push(ghCheck.messageBg);
+      } else if (messages.length === 0) {
+        throw new Error(
+          "Въведете нов GitHub Токен за 24/7 Облака или Google Colab GPU Tunnel URL, за да тествате връзката.",
+        );
+      }
+      setCloudTestStatus({ ok: true, text: messages.join(" • ") });
+    } catch (err: any) {
+      setCloudTestStatus({
+        ok: false,
+        text: err?.message || "Неуспешна проверка на облачния сървър.",
+      });
+    } finally {
+      setTestingCloud(false);
+    }
+  };
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -250,7 +306,9 @@ export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
                     <div className="car-card-body">
                       <h3 className="car-card-title">{job.carTitle}</h3>
                       <div className="specs-row">
-                        <span className="spec-chip">{job.aspectRatio} HD</span>
+                        <span className="spec-chip">
+                          {job.aspectRatio} • {job.fps ? `${job.fps} FPS` : "HD"}
+                        </span>
                         <span className="spec-chip">{job.durationSec.toFixed(1)} сек.</span>
                         <span className="spec-chip">
                           {job.isAutopilot
@@ -259,6 +317,16 @@ export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
                               ? "Клип Рендер"
                               : "Студио"}
                         </span>
+                        {job.cloudProvider === "colab_gpu" && (
+                          <span className="spec-chip" style={{ color: "#34d399" }}>
+                            ⚡ Colab GPU
+                          </span>
+                        )}
+                        {job.cloudProvider === "github_actions" && (
+                          <span className="spec-chip" style={{ color: "#60a5fa" }}>
+                            ☁️ 24/7 Облак
+                          </span>
+                        )}
                         {job.carPriceText && <span className="spec-chip">{job.carPriceText}</span>}
                       </div>
 
@@ -387,16 +455,157 @@ export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
               />
             </div>
 
-            <div className="form-group">
-              <label className="form-label">
-                Облачен FFmpeg Рендер Сървър URL (по избор — рендира на сървъра дори при напълно затворен Safari)
+            <div
+              style={{
+                padding: "14px",
+                borderRadius: 12,
+                border: "1px solid rgba(56, 189, 248, 0.35)",
+                background:
+                  "linear-gradient(145deg, rgba(15, 23, 42, 0.92), rgba(8, 47, 73, 0.32))",
+                display: "flex",
+                flexDirection: "column",
+                gap: 11,
+              }}
+            >
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  flexWrap: "wrap",
+                  gap: 8,
+                }}
+              >
+                <div style={{ fontWeight: 700, fontSize: 13.5, color: "#e0f2fe" }}>
+                  <Cloud size={15} style={{ verticalAlign: "text-bottom", marginRight: 6 }} />
+                  24/7 Облачен Рендер (при затворен iPhone) & ⚡ Colab T4 GPU (60 FPS)
+                </div>
+                <a
+                  href={COLAB_GPU_NOTEBOOK_URL}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="btn btn-secondary btn-sm"
+                  style={{
+                    fontSize: 11.5,
+                    borderColor: "rgba(52, 211, 153, 0.45)",
+                    color: "#6ee7b7",
+                  }}
+                >
+                  <Cpu size={13} /> 1-Click Google Colab T4 GPU <ExternalLink size={11} />
+                </a>
+              </div>
+
+              <div className="form-group" style={{ marginBottom: 0 }}>
+                <label className="form-label">
+                  Кадрова честота по подразбиране (Видео & Фото Студио)
+                </label>
+                <select
+                  className="form-select"
+                  value={form.defaultRenderFps === 30 ? 30 : 60}
+                  onChange={(e) =>
+                    setForm({
+                      ...form,
+                      defaultRenderFps: Number(e.target.value) === 30 ? 30 : 60,
+                    })
+                  }
+                >
+                  <option value={60}>
+                    ⚡ 60 FPS Ultra Smooth Cinema (Кристално гладко движение — Препоръчано)
+                  </option>
+                  <option value={30}>🎬 30 FPS Standard HD (По-малък размер на MP4 файла)</option>
+                </select>
+              </div>
+
+              <label className="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={form.preferCloudRender24x7 !== false}
+                  onChange={(e) =>
+                    setForm({ ...form, preferCloudRender24x7: e.target.checked })
+                  }
+                />
+                <span>
+                  24/7 Фоново Облачно Рендиране — продължава в облака дори при затворен Safari и
+                  изключен iPhone
+                </span>
               </label>
-              <input
-                className="form-input"
-                placeholder="https://your-is-auto-server.onrender.com (празно = вграден фонов iOS PiP + IndexedDB рендер)"
-                value={form.cloudRenderServerUrl || ""}
-                onChange={(e) => setForm({ ...form, cloudRenderServerUrl: e.target.value })}
-              />
+
+              <div className="form-group" style={{ marginBottom: 0 }}>
+                <label
+                  className="form-label"
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    gap: 8,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <span>
+                    GitHub Токен за 24/7 Безплатен Облачен Сървър{" "}
+                    {settings.hasGithubCloudRenderToken ? "✓ Активен" : ""}
+                  </span>
+                  <a
+                    href={GITHUB_NEW_TOKEN_URL}
+                    target="_blank"
+                    rel="noreferrer"
+                    style={{ fontSize: 11.5, color: "#38bdf8", textDecoration: "underline" }}
+                  >
+                    Създай токен (repo + workflow) ↗
+                  </a>
+                </label>
+                <input
+                  type="password"
+                  className="form-input"
+                  placeholder="ghp_... или github_pat_... (поставя се веднъж за 24/7 облачен рендер)"
+                  value={form.githubCloudRenderToken || ""}
+                  onChange={(e) =>
+                    setForm({ ...form, githubCloudRenderToken: e.target.value })
+                  }
+                />
+              </div>
+
+              <div className="form-group" style={{ marginBottom: 0 }}>
+                <label className="form-label">
+                  Google Colab NVIDIA T4 GPU Tunnel URL / Външен Сървър (по избор за турбо NVENC)
+                </label>
+                <input
+                  className="form-input"
+                  placeholder="https://xxxx.trycloudflare.com (празно = автоматично открива Colab или 24/7 GitHub Облак)"
+                  value={form.cloudRenderServerUrl || ""}
+                  onChange={(e) => setForm({ ...form, cloudRenderServerUrl: e.target.value })}
+                />
+              </div>
+
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  disabled={testingCloud}
+                  onClick={() => void handleTestCloudConnection()}
+                >
+                  {testingCloud ? "Проверявам..." : "Провери 24/7 Облака / Colab GPU"}
+                </button>
+                <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                  Хранилище: {form.githubCloudRenderRepo || DEFAULT_GITHUB_CLOUD_REPO}
+                </span>
+              </div>
+
+              {cloudTestStatus && (
+                <div
+                  style={{
+                    fontSize: 12,
+                    padding: "8px 10px",
+                    borderRadius: 8,
+                    background: cloudTestStatus.ok
+                      ? "rgba(16, 185, 129, 0.14)"
+                      : "rgba(239, 68, 68, 0.15)",
+                    color: cloudTestStatus.ok ? "#6ee7b7" : "#fca5a5",
+                  }}
+                >
+                  {cloudTestStatus.text}
+                </div>
+              )}
             </div>
 
             <div className="form-group">

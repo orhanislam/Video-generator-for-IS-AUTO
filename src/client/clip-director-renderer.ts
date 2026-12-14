@@ -79,7 +79,8 @@ import { isIosOrIpadOsDevice } from "./video-download";
 
 const W = 1080;
 const H = 1920;
-const FPS = 30;
+const DEFAULT_RENDER_FPS = 60;
+const FALLBACK_RENDER_FPS = 30;
 const FONT_STACK =
   '"Montserrat", "Manrope", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
 
@@ -126,6 +127,7 @@ export interface ClipDirectorRenderInput {
   subtitlesEnabled: boolean;
   outroEnabled: boolean;
   speedRampsEnabled?: boolean;
+  targetFps?: 30 | 60;
   backgroundAudioConfig?: Partial<ClipBackgroundAudioConfig>;
   halalSfxEnabled?: boolean;
   dealerPhone?: string;
@@ -153,6 +155,7 @@ export interface ClipDirectorRenderResult {
   coverBlob?: Blob;
   coverUrl?: string;
   ext: "mp4" | "webm";
+  fps?: number;
   durationSec: number;
   sizeMb: number;
   clipsRenderedCount: number;
@@ -1491,11 +1494,12 @@ export async function seekFastForRender(
 
       if (
         seekSucceeded &&
+        isCutBoundary &&
         typeof requestAnimationFrame === "function" &&
         typeof document !== "undefined" &&
         document.visibilityState === "visible"
       ) {
-        // Yield 1 bounded compositing tick when visible so GPU video texture materializes before drawImage
+        // Yield 1 bounded compositing tick on cut boundaries when visible so initial GPU video texture materializes
         let rafSettled = false;
         const rafGuard = globalThis.setTimeout(() => {
           if (!rafSettled) {
@@ -2124,13 +2128,14 @@ async function captureAndDrawGradedVideoFrame(params: {
   let videoHasPixels = false;
 
   let usedTier1WebCodecs = false;
+  const shouldProbePixelsThisFrame = Boolean(verifyGpuOutput || isNewSegmentBoundary);
 
   // Tier 1: Direct WebCodecs VideoDecoder upright canvas (100% deterministic forward GOP frames!)
   if (
     decodedFrameCanvas &&
     decodedFrameCanvas.width > 8 &&
     decodedFrameCanvas.height > 8 &&
-    (!verifyGpuOutput || probeSourceHasVisiblePixels(decodedFrameCanvas, clip.meanLuma))
+    (!shouldProbePixelsThisFrame || probeSourceHasVisiblePixels(decodedFrameCanvas, clip.meanLuma))
   ) {
     activeSource = decodedFrameCanvas;
     sourceVw = decodedFrameCanvas.width;
@@ -2138,8 +2143,11 @@ async function captureAndDrawGradedVideoFrame(params: {
     videoHasPixels = true;
     usedTier1WebCodecs = true;
   } else {
-    // Tier 2: Probe `<video>` DIRECTLY on a transparent canvas BEFORE painting onto `#07090e` stage!
-    videoHasPixels = probeSourceHasVisiblePixels(clip.videoEl, clip.meanLuma);
+    // Tier 2: Avoid synchronous GPU->CPU getImageData readback on every 60fps frame; probe only on cut/verify boundaries
+    videoHasPixels = shouldProbePixelsThisFrame
+      ? probeSourceHasVisiblePixels(clip.videoEl, clip.meanLuma)
+      : clip.videoEl.readyState >= 2 && (clip.videoEl.videoWidth > 0 || clip.width > 0);
+
     if (!videoHasPixels && !abortSignal?.aborted) {
       const attempts = safetyState.reprimeCountByClip.get(clip.clipIndex) || 0;
       if (attempts < 3) {
@@ -2148,38 +2156,7 @@ async function captureAndDrawGradedVideoFrame(params: {
         videoHasPixels = probeSourceHasVisiblePixels(clip.videoEl, clip.meanLuma);
       }
     }
-
-    // Stagnant CVPixelBuffer motion check on HTMLVideoElement: if srcT advanced >= 0.16s while pixels stayed 100% identical,
-    // kick forward hardware playback (`advanceVideoForwardViaPlay`) so 4K60 Dolby Vision GOPs never freeze on 1 frame!
-    if (videoHasPixels && !abortSignal?.aborted) {
-      const sig = measureTinyVideoLumaSignature(clip.videoEl);
-      if (sig) {
-        const prevSig = safetyState.lastLumaSigByClip.get(clip.clipIndex);
-        if (!prevSig || srcT < prevSig.srcT) {
-          safetyState.lastLumaSigByClip.set(clip.clipIndex, {
-            srcT,
-            sig,
-            stagnantCount: 0,
-          });
-        } else if (srcT - prevSig.srcT >= 0.15) {
-          const lumaDelta = computeLumaSigMeanDelta(sig, prevSig.sig);
-          if (lumaDelta < 0.35 && prevSig.stagnantCount < 60) {
-            await advanceVideoForwardViaPlay(clip.videoEl, srcT, abortSignal);
-            const postSig = measureTinyVideoLumaSignature(clip.videoEl) || sig;
-            safetyState.lastLumaSigByClip.set(clip.clipIndex, {
-              srcT,
-              sig: postSig,
-              stagnantCount: prevSig.stagnantCount + 1,
-            });
-          } else {
-            safetyState.lastLumaSigByClip.set(clip.clipIndex, {
-              srcT,
-              sig,
-              stagnantCount: 0,
-            });
-          }
-        }
-      }
+    if (videoHasPixels) {
       sourceVw = clip.videoEl.videoWidth || clip.width || W;
       sourceVh = clip.videoEl.videoHeight || clip.height || H;
     }
@@ -2200,7 +2177,7 @@ async function captureAndDrawGradedVideoFrame(params: {
         zoomFactor,
       );
       hasPixels =
-        usedTier1WebCodecs && !verifyGpuOutput
+        (usedTier1WebCodecs || !shouldProbePixelsThisFrame) && !verifyGpuOutput
           ? true
           : probeSourceHasVisiblePixels(rawClipCanvas, clip.meanLuma, {
               rejectStageBackdrop: true,
@@ -2419,8 +2396,16 @@ export async function selectOptimalH264EncoderConfig(
 ): Promise<VideoEncoderConfig | null> {
   if (typeof VideoEncoder === "undefined") return null;
 
-  const primaryBitrate =
-    totalDurationSec > 95
+  const isHighFps = fps >= 50;
+  const primaryBitrate = isHighFps
+    ? totalDurationSec > 95
+      ? 7_000_000
+      : totalDurationSec > 60
+        ? 11_500_000
+        : totalDurationSec > 40
+          ? 15_500_000
+          : 20_000_000
+    : totalDurationSec > 95
       ? 5_500_000
       : totalDurationSec > 60
         ? 9_500_000
@@ -2431,36 +2416,50 @@ export async function selectOptimalH264EncoderConfig(
   const candidateBitrates = Array.from(
     new Set([
       primaryBitrate,
-      Math.min(primaryBitrate, 12_000_000),
-      Math.min(primaryBitrate, 8_000_000),
+      Math.min(primaryBitrate, isHighFps ? 15_000_000 : 12_000_000),
+      Math.min(primaryBitrate, isHighFps ? 10_000_000 : 8_000_000),
       4_500_000,
     ]),
   );
 
-  // Level 5.0 (0x32) Constrained Baseline FIRST (natively supports portrait 1080x1920 where height=1920 > 1088),
-  // followed by Level 4.2 (0x2a) Constrained Baseline, then Level 5.1 / 4.1, then Main/High fallbacks.
-  const candidateCodecs = [
-    "avc1.42e032",
-    "avc1.420032",
-    "avc1.42e02a",
-    "avc1.42002a",
-    "avc1.42e033",
-    "avc1.420033",
-    "avc1.42e029",
-    "avc1.420029",
-    "avc1.4d4032",
-    "avc1.4d0032",
-    "avc1.4d402a",
-    "avc1.4d002a",
-    "avc1.4d4033",
-    "avc1.4d4029",
-    "avc1.640032",
-    "avc1.64002a",
-    "avc1.640033",
-    "avc1.640029",
-    "avc1.42e028",
-    "avc1.640028",
-  ];
+  // Level 5.0 (0x32) & Level 5.1 (0x33) Constrained Baseline FIRST (natively supports portrait 1080x1920 @ 60fps
+  // where 8160 MB/frame * 60fps = 489,600 MB/s <= Level 5.0 limit 589,824 MB/s, with 0 B-frames!).
+  const candidateCodecs = isHighFps
+    ? [
+        "avc1.42e032",
+        "avc1.42e033",
+        "avc1.420032",
+        "avc1.420033",
+        "avc1.4d4032",
+        "avc1.4d4033",
+        "avc1.4d0032",
+        "avc1.640032",
+        "avc1.640033",
+        "avc1.42e02a",
+        "avc1.64002a",
+      ]
+    : [
+        "avc1.42e032",
+        "avc1.420032",
+        "avc1.42e02a",
+        "avc1.42002a",
+        "avc1.42e033",
+        "avc1.420033",
+        "avc1.42e029",
+        "avc1.420029",
+        "avc1.4d4032",
+        "avc1.4d0032",
+        "avc1.4d402a",
+        "avc1.4d002a",
+        "avc1.4d4033",
+        "avc1.4d4029",
+        "avc1.640032",
+        "avc1.64002a",
+        "avc1.640033",
+        "avc1.640029",
+        "avc1.42e028",
+        "avc1.640028",
+      ];
 
   // Pass 1: strictly prefer `latencyMode: "realtime"` (zero B-frame reorder queue stall on iOS Safari!)
   for (const bitrate of candidateBitrates) {
@@ -2727,17 +2726,28 @@ export async function tryRenderWebCodecsMp4(
   cues: SubtitleCueGroup[],
   gpuGrader: WebGlColorGrader | null,
   allowResumeFromSegments = true,
-): Promise<{ blob: Blob; coverBlob?: Blob; ext: "mp4" } | null> {
+): Promise<{ blob: Blob; coverBlob?: Blob; ext: "mp4"; fps: number } | null> {
   if (typeof VideoEncoder === "undefined" || typeof VideoFrame === "undefined") {
     return null;
   }
 
-  const chosenVideoConfig = await selectOptimalH264EncoderConfig(
+  const requestedFps = input.targetFps === 30 ? FALLBACK_RENDER_FPS : DEFAULT_RENDER_FPS;
+  let activeFps = requestedFps;
+  let chosenVideoConfig = await selectOptimalH264EncoderConfig(
     W,
     H,
-    FPS,
+    activeFps,
     input.timeline.totalDurationSec,
   );
+  if (!chosenVideoConfig && activeFps > FALLBACK_RENDER_FPS) {
+    activeFps = FALLBACK_RENDER_FPS;
+    chosenVideoConfig = await selectOptimalH264EncoderConfig(
+      W,
+      H,
+      activeFps,
+      input.timeline.totalDurationSec,
+    );
+  }
   if (!chosenVideoConfig) return null;
   const chosenCodec = chosenVideoConfig.codec;
 
@@ -2745,7 +2755,7 @@ export async function tryRenderWebCodecsMp4(
   let muxerAudioCodec: "aac" | "opus" = "aac";
 
   const { timeline, clips } = input;
-  const totalFrames = Math.max(FPS, Math.ceil(timeline.totalDurationSec * FPS));
+  const totalFrames = Math.max(activeFps, Math.ceil(timeline.totalDurationSec * activeFps));
   const totalSegs = Math.max(1, timeline.segments.length);
 
   // Check IndexedDB for already-encoded clip segments from this checkpoint (if Safari was closed mid-render!)
@@ -2804,7 +2814,7 @@ export async function tryRenderWebCodecsMp4(
   const audioChannels = chosenAudioConfig?.numberOfChannels || 2;
 
   const target = new ArrayBufferTarget();
-  // Omit `frameRate` so mp4-muxer uses high-precision 57600 Hz timescale instead of 30 Hz
+  // Omit `frameRate` so mp4-muxer uses high-precision 57600 Hz timescale instead of 30/60 Hz
   // (preventing 0-delta `stts` entries when Apple VTCompressionSession emits B-frame timestamps!).
   const muxer = deferMuxUntilAudioExtracted
     ? null
@@ -2837,7 +2847,7 @@ export async function tryRenderWebCodecsMp4(
     container: "mp4",
     width: W,
     height: H,
-    fps: FPS,
+    fps: activeFps,
     codec: chosenCodec,
     ...(hasValidPartialResume && resumedProgress
       ? {
@@ -2966,7 +2976,7 @@ export async function tryRenderWebCodecsMp4(
   const webCodecsUnsupportedClipIds = new Set<string>();
   let coverBlob: Blob | undefined = hasValidPartialResume ? resumedProgress?.coverBlob : undefined;
   const coverTargetFrame = Math.min(
-    startFrame + 10,
+    startFrame + Math.round(activeFps * 0.33),
     Math.max(startFrame, totalFrames - 1),
   );
 
@@ -2983,7 +2993,7 @@ export async function tryRenderWebCodecsMp4(
   };
 
   const resolveLogicalSegmentOrder = (frameIdx: number): number => {
-    const frameSec = frameIdx / FPS;
+    const frameSec = frameIdx / activeFps;
     if (
       input.outroEnabled &&
       timeline.outroDurationSec > 0 &&
@@ -3048,7 +3058,7 @@ export async function tryRenderWebCodecsMp4(
     if (hasValidPartialResume && aEnc && audioCh0 && totalAudioSamples > 0) {
       const preTargetSample = Math.min(
         totalAudioSamples,
-        Math.round((startFrame / FPS) * audioSampleRate),
+        Math.round((startFrame / activeFps) * audioSampleRate),
       );
       while (audioCursor + audioChunkFrames <= preTargetSample) {
         if (input.abortSignal?.aborted) throw new Error("RENDER_ABORTED");
@@ -3064,7 +3074,7 @@ export async function tryRenderWebCodecsMp4(
       const resumedPct = 28 + Math.round((startFrame / totalFrames) * 66);
       input.onProgress?.(
         resumedPct,
-        `Продължавам от запазен клип ${resumedClipNo}/${totalSegs} • кадър ${startFrame + 1}/${totalFrames}...`,
+        `Продължавам от запазен клип ${resumedClipNo}/${totalSegs} • кадър ${startFrame + 1}/${totalFrames} (${activeFps} FPS)...`,
       );
     }
 
@@ -3075,7 +3085,7 @@ export async function tryRenderWebCodecsMp4(
       if (encError) {
         throw encError;
       }
-      const t = f / FPS;
+      const t = f / activeFps;
       const logicalSegOrder = resolveLogicalSegmentOrder(f);
       const nextLogicalSegOrder =
         f + 1 < totalFrames ? resolveLogicalSegmentOrder(f + 1) : -1;
@@ -3120,19 +3130,18 @@ export async function tryRenderWebCodecsMp4(
           const pctSwitch = 28 + Math.round((f / totalFrames) * 66);
           input.onProgress?.(
             pctSwitch,
-            `Рендирам клип ${activeClipNumber}/${totalSegs} • кадър ${f + 1}/${totalFrames} (1080×1920 Cinema Pro)...`,
+            `Рендирам клип ${activeClipNumber}/${totalSegs} • кадър ${f + 1}/${totalFrames} (1080×1920 • ${activeFps} FPS)...`,
           );
           lastProgressUiAt = Date.now();
 
           releaseActiveClipDecoders();
           activeHydratedClip = clip;
 
-          // Tier 1: Direct forward-GOP WebCodecs VideoDecoder (zero HTMLVideoElement seek thrashing!)
-          // On iOS/iPadOS WebKit, 10-bit Dolby Vision / HLG `.MOV` clips use native tone-mapped AVPlayer forward streaming below.
-          const isIosEngine = isIosOrIpadOsDevice();
+          // Tier 1: Direct forward-GOP hardware WebCodecs VideoDecoder (including 10-bit HLG / Dolby Vision Profile 8.4 iPhone `.MOV`
+          // with zero-copy RPU stripping — decodes every single 60fps frame in DTS order with ZERO `<video>` seeking!)
           if (!webCodecsUnsupportedClipIds.has(clip.clipId)) {
             activeWebCodecsReader = await WebCodecsSegmentVideoReader.tryCreate(clip.file, srcT, {
-              skipHdrDolbyVision: isIosEngine,
+              skipHdrDolbyVision: false,
             });
             if (!activeWebCodecsReader) {
               webCodecsUnsupportedClipIds.add(clip.clipId);
@@ -3141,7 +3150,7 @@ export async function tryRenderWebCodecsMp4(
             }
           }
 
-          // Tier 2: Non-canceling HTMLVideoElement decoder (handles 10-bit Dolby Vision HDR tone-mapping natively!)
+          // Tier 2: Non-canceling monotonic HTMLVideoElement decoder fallback
           if (!activeWebCodecsReader) {
             await wakeSingleVideoDecoderOnIos(clip, srcT, input.abortSignal);
             wokeNewDecoderThisFrame = true;
@@ -3158,35 +3167,14 @@ export async function tryRenderWebCodecsMp4(
             wokeNewDecoderThisFrame = true;
           }
         } else {
-          const slowCount = safetyState.consecutiveSlowSeeksByClip.get(clip.clipIndex) || 0;
-          const forwardDelta = srcT - clip.videoEl.currentTime;
-          const preferContinuousForwardPlay =
-            !isCutBoundary &&
-            forwardDelta > 0.004 &&
-            forwardDelta <= 0.9 &&
-            (isIosOrIpadOsDevice() || slowCount >= 1);
-          if (preferContinuousForwardPlay) {
-            // Stream sequential forward hardware playback on iOS AVPlayer / 4K60 HEVC GOPs without rewinding to IDR!
-            const playOk = await advanceVideoForwardViaPlay(clip.videoEl, srcT, input.abortSignal);
-            if (!playOk) {
-              await seekFastForRender(clip.videoEl, srcT, false, input.abortSignal, 900);
-            }
-          } else {
-            const t0Seek = Date.now();
-            const seekOk = await seekFastForRender(
-              clip.videoEl,
-              srcT,
-              isCutBoundary,
-              input.abortSignal,
-              isCutBoundary ? 1200 : 850,
-            );
-            const seekElapsed = Date.now() - t0Seek;
-            if (seekOk && seekElapsed < 360) {
-              if (slowCount > 0) safetyState.consecutiveSlowSeeksByClip.set(clip.clipIndex, 0);
-            } else {
-              safetyState.consecutiveSlowSeeksByClip.set(clip.clipIndex, slowCount + 1);
-            }
-          }
+          // Pure monotonic seek without play()/pause() overshoot oscillation (prevents 5-FPS overshoot/backward-GOP-seek loop!)
+          await seekFastForRender(
+            clip.videoEl,
+            srcT,
+            isCutBoundary,
+            input.abortSignal,
+            isCutBoundary ? 1200 : 650,
+          );
         }
 
         const vw = decodedFrameCanvas
@@ -3212,7 +3200,7 @@ export async function tryRenderWebCodecsMp4(
           stageCanvas,
           stageCtx,
           safetyState,
-          verifyGpuOutput: f === startFrame || isCutBoundary || f % 45 === 0,
+          verifyGpuOutput: f === startFrame || isCutBoundary || f % (activeFps * 2) === 0,
           decodedFrameCanvas,
           isNewSegmentBoundary: isCutBoundary && seg.idx > 0 && f > startFrame,
           alreadyWokenThisFrame: wokeNewDecoderThisFrame,
@@ -3262,12 +3250,12 @@ export async function tryRenderWebCodecsMp4(
       }
 
       const frame = new VideoFrame(canvas, {
-        timestamp: Math.round((f * 1_000_000) / FPS),
-        duration: Math.round(1_000_000 / FPS),
+        timestamp: Math.round((f * 1_000_000) / activeFps),
+        duration: Math.round(1_000_000 / activeFps),
       });
       // Force IDR keyframe at every segment start so each persisted clip segment is a clean closed GOP!
       vEnc.encode(frame, {
-        keyFrame: isSegmentFirstFrame || f === 0 || f % (FPS * 2) === 0,
+        keyFrame: isSegmentFirstFrame || f === 0 || f % (activeFps * 2) === 0,
       });
       frame.close();
 
@@ -3276,7 +3264,7 @@ export async function tryRenderWebCodecsMp4(
         const targetSample =
           f === totalFrames - 1
             ? totalAudioSamples
-            : Math.min(totalAudioSamples, Math.round(((f + 1) / FPS) * audioSampleRate));
+            : Math.min(totalAudioSamples, Math.round(((f + 1) / activeFps) * audioSampleRate));
 
         while (audioCursor < targetSample) {
           const remaining = targetSample - audioCursor;
@@ -3319,16 +3307,16 @@ export async function tryRenderWebCodecsMp4(
           }).catch(() => {});
 
           const cpPct = 28 + Math.round((segEnd / totalFrames) * 66);
-          const cpStage = `Запазен клип ${Math.min(totalSegs, logicalSegOrder + 1)}/${totalSegs} • кадър ${segEnd}/${totalFrames}...`;
+          const cpStage = `Запазен клип ${Math.min(totalSegs, logicalSegOrder + 1)}/${totalSegs} • кадър ${segEnd}/${totalFrames} (${activeFps} FPS)...`;
           input.onSegmentCheckpointed?.(cpPct, cpStage);
         }
       }
 
       const nowMs = Date.now();
-      if (f % 5 === 0 || f === totalFrames - 1 || nowMs - lastProgressUiAt >= 220) {
+      if (f % 8 === 0 || f === totalFrames - 1 || nowMs - lastProgressUiAt >= 220) {
         lastProgressUiAt = nowMs;
         const pct = 28 + Math.round(((f + 1) / totalFrames) * 66);
-        const stageMsg = `Рендирам клип ${activeClipNumber}/${totalSegs} • кадър ${f + 1}/${totalFrames} (1080×1920 Cinema Pro)...`;
+        const stageMsg = `Рендирам клип ${activeClipNumber}/${totalSegs} • кадър ${f + 1}/${totalFrames} (1080×1920 • ${activeFps} FPS)...`;
         input.onProgress?.(pct, stageMsg);
         input.keepAliveSession?.updateProgress(
           pct,
@@ -3342,7 +3330,7 @@ export async function tryRenderWebCodecsMp4(
 
     releaseActiveClipDecoders();
 
-    input.onProgress?.(96, "Финализирам H.264 видео + AAC аудио в MP4...");
+    input.onProgress?.(96, `Финализирам ${activeFps} FPS H.264 видео + AAC аудио в MP4...`);
     if (aEnc) {
       await flushEncoderWithTimeout(aEnc, input.abortSignal, 5000);
       aEnc.close();
@@ -3356,7 +3344,7 @@ export async function tryRenderWebCodecsMp4(
       return null;
     }
 
-    const finalizedVideoChunks = finalizeMp4VideoChunksForMuxer(collectedVideoChunks, FPS);
+    const finalizedVideoChunks = finalizeMp4VideoChunksForMuxer(collectedVideoChunks, activeFps);
     let finalMp4Bytes: Uint8Array;
     let expectAudioInMp4 = useWebCodecsAudio;
 
@@ -3446,6 +3434,7 @@ export async function tryRenderWebCodecsMp4(
       blob: new Blob([finalMp4Bytes as Uint8Array<ArrayBuffer>], { type: "video/mp4" }),
       coverBlob,
       ext: "mp4",
+      fps: activeFps,
     };
   } catch (err: any) {
     parallelAacCapture?.cancel();
@@ -3476,7 +3465,8 @@ export async function renderFallbackMediaRecorder(
   masterAudio: AudioBuffer | null,
   cues: SubtitleCueGroup[],
   gpuGrader: WebGlColorGrader | null,
-): Promise<{ blob: Blob; coverBlob?: Blob; ext: "mp4" | "webm" }> {
+): Promise<{ blob: Blob; coverBlob?: Blob; ext: "mp4" | "webm"; fps: number }> {
+  const recFps = input.targetFps === 30 ? FALLBACK_RENDER_FPS : DEFAULT_RENDER_FPS;
   const canvas = document.createElement("canvas");
   canvas.width = W;
   canvas.height = H;
@@ -3489,7 +3479,7 @@ export async function renderFallbackMediaRecorder(
   stageCanvas.height = H;
   const stageCtx = stageCanvas.getContext("2d")!;
 
-  const stream = canvas.captureStream(FPS);
+  const stream = canvas.captureStream(recFps);
   let audioCtx: AudioContext | null = null;
   let ownsAudioCtx = false;
   let audioSrc: AudioBufferSourceNode | null = null;
@@ -3572,12 +3562,12 @@ export async function renderFallbackMediaRecorder(
 
   const bitrate =
     input.timeline.totalDurationSec > 95
-      ? 5_500_000
+      ? 6_500_000
       : input.timeline.totalDurationSec > 60
-        ? 9_500_000
+        ? 10_500_000
         : input.timeline.totalDurationSec > 40
-          ? 12_500_000
-          : 16_000_000;
+          ? 14_000_000
+          : 18_000_000;
 
   const recorder = new MediaRecorder(stream, {
     ...(mime ? { mimeType: mime } : {}),
@@ -3595,8 +3585,22 @@ export async function renderFallbackMediaRecorder(
   const safetyState = createClipFrameSafetyState(clips);
   let prevSegIdx = -1;
   let activeHydratedClip: LoadedDirectorClip | null = null;
+  let activeWebCodecsReader: WebCodecsSegmentVideoReader | null = null;
+  const webCodecsUnsupportedClipIds = new Set<string>();
   let frameCounter = 0;
   let coverBlob: Blob | undefined;
+
+  const releaseActiveDecoders = () => {
+    if (activeWebCodecsReader) {
+      activeWebCodecsReader.close();
+      activeWebCodecsReader = null;
+    }
+    if (activeHydratedClip) {
+      releaseVideoElementDecoder(activeHydratedClip.videoEl, activeHydratedClip.objectUrl);
+      activeHydratedClip.objectUrl = "";
+      activeHydratedClip = null;
+    }
+  };
 
   const cleanupAudioNodes = () => {
     try {
@@ -3619,12 +3623,28 @@ export async function renderFallbackMediaRecorder(
     const firstSeg = timeline.segments[0];
     const firstClip = clips.find((c) => c.clipIndex === firstSeg.clipIndex) || clips[0];
     const firstRamp = evaluateCinemaSpeedRamp(firstSeg, 0);
-    await wakeSingleVideoDecoderOnIos(firstClip, firstRamp.srcT, input.abortSignal);
     activeHydratedClip = firstClip;
     prevSegIdx = firstSeg.idx;
 
-    const vw0 = firstClip.videoEl.videoWidth || firstClip.width || W;
-    const vh0 = firstClip.videoEl.videoHeight || firstClip.height || H;
+    let decodedFrameCanvas0: HTMLCanvasElement | null = null;
+    activeWebCodecsReader = await WebCodecsSegmentVideoReader.tryCreate(
+      firstClip.file,
+      firstRamp.srcT,
+      { skipHdrDolbyVision: false },
+    );
+    if (activeWebCodecsReader) {
+      decodedFrameCanvas0 = activeWebCodecsReader.canvas;
+    } else {
+      webCodecsUnsupportedClipIds.add(firstClip.clipId);
+      await wakeSingleVideoDecoderOnIos(firstClip, firstRamp.srcT, input.abortSignal);
+    }
+
+    const vw0 = decodedFrameCanvas0
+      ? decodedFrameCanvas0.width
+      : firstClip.videoEl.videoWidth || firstClip.width || W;
+    const vh0 = decodedFrameCanvas0
+      ? decodedFrameCanvas0.height
+      : firstClip.videoEl.videoHeight || firstClip.height || H;
     const pose0 = computeGimbalCameraPose(
       firstSeg,
       firstRamp.normalizedProgress,
@@ -3647,6 +3667,7 @@ export async function renderFallbackMediaRecorder(
       stageCtx,
       safetyState,
       verifyGpuOutput: true,
+      decodedFrameCanvas: decodedFrameCanvas0,
       isNewSegmentBoundary: false,
       abortSignal: input.abortSignal,
     });
@@ -3695,15 +3716,12 @@ export async function renderFallbackMediaRecorder(
         });
         throw new Error("RENDER_ABORTED");
       }
-      const t = (performance.now() - startWall) / 1000;
+      const iterStartMs = performance.now();
+      const t = (iterStartMs - startWall) / 1000;
       if (t >= timeline.totalDurationSec) break;
 
       if (input.outroEnabled && timeline.outroDurationSec > 0 && t >= timeline.bodyDurationSec) {
-        if (activeHydratedClip) {
-          releaseVideoElementDecoder(activeHydratedClip.videoEl, activeHydratedClip.objectUrl);
-          activeHydratedClip.objectUrl = "";
-          activeHydratedClip = null;
-        }
+        releaseActiveDecoders();
         drawOutroCard(
           ctx,
           input.selectedCar,
@@ -3727,20 +3745,45 @@ export async function renderFallbackMediaRecorder(
         const srcT = ramp.srcT;
 
         let wokeNewDecoderThisFrame = false;
+        let decodedFrameCanvas: HTMLCanvasElement | null = null;
         if (!activeHydratedClip || activeHydratedClip.clipId !== clip.clipId) {
-          if (activeHydratedClip) {
-            releaseVideoElementDecoder(activeHydratedClip.videoEl, activeHydratedClip.objectUrl);
-            activeHydratedClip.objectUrl = "";
-          }
-          await wakeSingleVideoDecoderOnIos(clip, srcT, input.abortSignal);
+          releaseActiveDecoders();
           activeHydratedClip = clip;
-          wokeNewDecoderThisFrame = true;
+          if (!webCodecsUnsupportedClipIds.has(clip.clipId)) {
+            activeWebCodecsReader = await WebCodecsSegmentVideoReader.tryCreate(clip.file, srcT, {
+              skipHdrDolbyVision: false,
+            });
+            if (activeWebCodecsReader) {
+              decodedFrameCanvas = activeWebCodecsReader.canvas;
+            } else {
+              webCodecsUnsupportedClipIds.add(clip.clipId);
+            }
+          }
+          if (!activeWebCodecsReader) {
+            await wakeSingleVideoDecoderOnIos(clip, srcT, input.abortSignal);
+            wokeNewDecoderThisFrame = true;
+          }
+        } else if (activeWebCodecsReader) {
+          const ok = await activeWebCodecsReader.decodeForwardTo(srcT, ramp.instantaneousVelocity);
+          if (ok) {
+            decodedFrameCanvas = activeWebCodecsReader.canvas;
+          } else {
+            activeWebCodecsReader.close();
+            activeWebCodecsReader = null;
+            webCodecsUnsupportedClipIds.add(clip.clipId);
+            await wakeSingleVideoDecoderOnIos(clip, srcT, input.abortSignal);
+            wokeNewDecoderThisFrame = true;
+          }
         } else {
-          await seekFastForRender(clip.videoEl, srcT, isCutBoundary, input.abortSignal, 850);
+          await seekFastForRender(clip.videoEl, srcT, isCutBoundary, input.abortSignal, 650);
         }
 
-        const vw = clip.videoEl.videoWidth || clip.width || W;
-        const vh = clip.videoEl.videoHeight || clip.height || H;
+        const vw = decodedFrameCanvas
+          ? decodedFrameCanvas.width
+          : clip.videoEl.videoWidth || clip.width || W;
+        const vh = decodedFrameCanvas
+          ? decodedFrameCanvas.height
+          : clip.videoEl.videoHeight || clip.height || H;
         const pose = computeGimbalCameraPose(seg, ramp.normalizedProgress, ramp.whipIntensity, vw > vh);
 
         const activeVision = resolveClipActiveVisionAtTime(clip, srcT);
@@ -3759,6 +3802,7 @@ export async function renderFallbackMediaRecorder(
           stageCtx,
           safetyState,
           verifyGpuOutput: frameCounter === 0 || isCutBoundary,
+          decodedFrameCanvas,
           isNewSegmentBoundary: isCutBoundary && seg.idx > 0,
           alreadyWokenThisFrame: wokeNewDecoderThisFrame,
           abortSignal: input.abortSignal,
@@ -3804,7 +3848,7 @@ export async function renderFallbackMediaRecorder(
 
       frameCounter++;
       const pct = 30 + Math.min(66, Math.round((t / timeline.totalDurationSec) * 66));
-      const stageMsg = `Записвам видео (${t.toFixed(1)}s / ${timeline.totalDurationSec.toFixed(1)}s)...`;
+      const stageMsg = `Записвам ${recFps} FPS видео (${t.toFixed(1)}s / ${timeline.totalDurationSec.toFixed(1)}s)...`;
       input.onProgress?.(pct, stageMsg);
       input.keepAliveSession?.updateProgress(
         pct,
@@ -3814,7 +3858,9 @@ export async function renderFallbackMediaRecorder(
       if (typeof document !== "undefined" && document.visibilityState !== "visible") {
         await yieldUnthrottledRenderTick(input.abortSignal);
       } else {
-        await new Promise((r) => globalThis.setTimeout(r, Math.round(1000 / FPS)));
+        const spentMs = performance.now() - iterStartMs;
+        const waitMs = Math.max(1, Math.round(1000 / recFps - spentMs));
+        await new Promise((r) => globalThis.setTimeout(r, waitMs));
       }
     }
 
@@ -3859,13 +3905,11 @@ export async function renderFallbackMediaRecorder(
       blob: new Blob(chunks, { type: cleanOutMime }),
       coverBlob,
       ext: cleanOutMime.includes("mp4") ? "mp4" : "webm",
+      fps: recFps,
     };
   } finally {
     cleanupAudioNodes();
-    if (activeHydratedClip) {
-      releaseVideoElementDecoder(activeHydratedClip.videoEl, activeHydratedClip.objectUrl);
-      activeHydratedClip.objectUrl = "";
-    }
+    releaseActiveDecoders();
   }
 }
 
@@ -3873,7 +3917,7 @@ export async function renderFallbackMediaRecorder(
  * Full End-to-End Unified Studio Video Render:
  * 1. Photo-Studio Shure SM7B Bulgarian Neural TTS + DSP Acoustic Viterbi word alignment
  * 2. Sample-locked sentence placement + Car Engine Startup & Rev FIRST + Halal Natural Transition Foley
- * 3. Native 1:1 1080x1920 4K Optical Crop + 9-Tap GPU Unsharp Mask + Speed Ramps -> 14.5 Mbps H.264 + 192 kbps AAC MP4!
+ * 3. Native 1:1 1080x1920 4K Optical Crop + 9-Tap GPU Unsharp Mask + Speed Ramps -> 60 FPS Cinema H.264 + AAC MP4!
  * 4. Deadlock-proof on iOS Safari auto-resume (zero unbounded AudioContext.resume) + per-clip H.264 IndexedDB checkpointing!
  */
 export async function renderUnifiedClipVideo(
@@ -4093,16 +4137,17 @@ export async function renderUnifiedClipVideo(
     // Release any preview WebGL context so iOS Safari never holds 2 simultaneous WebGL2 contexts
     input.onBeforeVideoEncode?.();
 
-    // Step 3: Initialize single WebGL GPU Color Grader (WebCodecs wakes 1 active <video> decoder at a time!)
+    const targetFpsHint = input.targetFps === 30 ? 30 : DEFAULT_RENDER_FPS;
+    // Step 3: Initialize single WebGL GPU Color Grader (WebCodecs wakes 1 active decoder at a time!)
     const gpuGrader = new WebGlColorGrader(W, H);
     reportProgress(
       27,
       gpuGrader.ready
-        ? "Стартирам 1080×1920 Cinema Pro рендер (14.5 Mbps + Speed Ramps)..."
-        : "Стартирам 1080×1920 Cinema Pro рендер...",
+        ? `Стартирам 1080×1920 • ${targetFpsHint} FPS Cinema Pro рендер (Speed Ramps)...`
+        : `Стартирам 1080×1920 • ${targetFpsHint} FPS Cinema Pro рендер...`,
     );
 
-    let rendered: { blob: Blob; coverBlob?: Blob; ext: "mp4" | "webm" } | null = null;
+    let rendered: { blob: Blob; coverBlob?: Blob; ext: "mp4" | "webm"; fps?: number } | null = null;
     try {
       try {
         rendered = await tryRenderWebCodecsMp4(
@@ -4116,7 +4161,6 @@ export async function renderUnifiedClipVideo(
         console.warn("[clip-director] WebCodecs MP4 fallback triggered:", err);
       }
       if (!rendered) {
-        // Stream 1 active video decoder at a time inside MediaRecorder fallback (never open all 17 4K clips simultaneously!)
         rendered = await renderFallbackMediaRecorder(
           effectiveInput,
           masterAudio,
@@ -4132,10 +4176,11 @@ export async function renderUnifiedClipVideo(
       }
     }
 
+    const outFps = rendered.fps || targetFpsHint;
     const sizeMb = Math.round((rendered.blob.size / (1024 * 1024)) * 100) / 100;
     reportProgress(
       100,
-      `Готово! ${effectiveTimeline.includedClipIndices.length} клипа • ${effectiveTimeline.totalDurationSec.toFixed(1)}s (${sizeMb} MB) 1080×1920 Cinema Pro.`,
+      `Готово! ${effectiveTimeline.includedClipIndices.length} клипа • ${effectiveTimeline.totalDurationSec.toFixed(1)}s (${sizeMb} MB) 1080×1920 • ${outFps} FPS.`,
     );
     keepAlive.markCompleted(input.customTitle || input.selectedCar?.title);
 
@@ -4145,6 +4190,7 @@ export async function renderUnifiedClipVideo(
       coverBlob: rendered.coverBlob,
       coverUrl: rendered.coverBlob ? URL.createObjectURL(rendered.coverBlob) : undefined,
       ext: rendered.ext,
+      fps: outFps,
       durationSec: effectiveTimeline.totalDurationSec,
       sizeMb,
       clipsRenderedCount: effectiveTimeline.includedClipIndices.length,

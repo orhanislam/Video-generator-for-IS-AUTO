@@ -7,8 +7,11 @@ import {
   Check,
   CheckCircle2,
   ChevronUp,
+  Cloud,
   Copy,
+  Cpu,
   Download,
+  ExternalLink,
   Film,
   Gauge,
   Mic,
@@ -16,6 +19,7 @@ import {
   Pencil,
   Play,
   RotateCcw,
+  Save,
   Scissors,
   Search,
   Sliders,
@@ -105,9 +109,17 @@ import {
 } from "../clip-director-renderer";
 import {
   pollCloudClipRenderJobToCompletion,
-  resolveReachableCloudRenderBaseUrl,
+  resolveReachableCloudRenderServerInfo,
   submitAndPollCloudClipRender,
+  type CloudRenderHealthInfo,
 } from "../cloud-clip-render-client";
+import {
+  DEFAULT_GITHUB_CLOUD_REPO,
+  isGitHub24x7CloudRenderConfigured,
+  pollGitHubCloudRenderJobToCompletion,
+  submitAndPollGitHubCloudClipRender,
+  verifyGitHubCloudRenderAccess,
+} from "../github-cloud-render-client";
 import {
   clearClipStudioSessionInIdb,
   restoreClipStudioSessionFromIdb,
@@ -130,6 +142,11 @@ import {
 } from "../rendered-videos-store";
 import { loadStaticCarBundle } from "../serverless-engine";
 import { downloadMediaSafely } from "../video-download";
+
+const COLAB_GPU_NOTEBOOK_URL =
+  "https://colab.research.google.com/github/orhanislam/Video-generator-for-IS-AUTO/blob/main/colab/IS_AUTO_Colab_GPU_60FPS_Worker.ipynb";
+const GITHUB_NEW_TOKEN_URL =
+  "https://github.com/settings/tokens/new?scopes=repo,workflow&description=IS+AUTO+24-7+Cloud+60FPS+Render";
 
 export interface LiveClipRenderProgress {
   active: boolean;
@@ -164,6 +181,7 @@ interface ClipDirectorViewProps {
   inventory: ClientCarListing[];
   settings: StudioSettings;
   onSelectCar: (car: ClientCarListing | null) => void;
+  onSaveSettings?: (patch: Partial<StudioSettings>) => Promise<void>;
   embeddedInInventory?: boolean;
   onCollapseInline?: () => void;
   onAutoRestoreInline?: (restoredCarId: string | null) => void;
@@ -337,6 +355,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   inventory,
   settings,
   onSelectCar,
+  onSaveSettings,
   embeddedInInventory = false,
   onCollapseInline,
   onAutoRestoreInline,
@@ -418,12 +437,91 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   const atmosPreviewAudioRef = useRef<HTMLAudioElement | null>(null);
   const atmosPreviewUrlRef = useRef<string | null>(null);
 
-  // Branding, Speed Ramps & Output toggles
+  // Branding, Speed Ramps, 60 FPS & 24/7 Cloud / Colab GPU controls
   const [brandingEnabled, setBrandingEnabled] = useState(true);
   const [zoneIndicatorEnabled, setZoneIndicatorEnabled] = useState(true);
   const [subtitlesEnabled, setSubtitlesEnabled] = useState(true);
   const [outroEnabled, setOutroEnabled] = useState(true);
   const [speedRampsEnabled, setSpeedRampsEnabled] = useState(true);
+  const [targetFps, setTargetFps] = useState<30 | 60>(
+    settings.defaultRenderFps === 30 ? 30 : 60,
+  );
+  useEffect(() => {
+    setTargetFps(settings.defaultRenderFps === 30 ? 30 : 60);
+  }, [settings.defaultRenderFps]);
+
+  const [liveCloudInfo, setLiveCloudInfo] = useState<CloudRenderHealthInfo | null>(null);
+  const [showQuickCloudSetup, setShowQuickCloudSetup] = useState(false);
+  const [quickGhToken, setQuickGhToken] = useState(settings.githubCloudRenderToken || "");
+  const [quickColabUrl, setQuickColabUrl] = useState(settings.cloudRenderServerUrl || "");
+  const [quickCloudSaving, setQuickCloudSaving] = useState(false);
+  const [quickCloudStatus, setQuickCloudStatus] = useState<{ ok: boolean; text: string } | null>(
+    null,
+  );
+
+  useEffect(() => {
+    setQuickGhToken(settings.githubCloudRenderToken || "");
+    setQuickColabUrl(settings.cloudRenderServerUrl || "");
+  }, [settings.githubCloudRenderToken, settings.cloudRenderServerUrl]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void resolveReachableCloudRenderServerInfo(settings)
+      .then((info) => {
+        if (!cancelled) setLiveCloudInfo(info);
+      })
+      .catch(() => {
+        if (!cancelled) setLiveCloudInfo(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [settings.cloudRenderServerUrl, settings.githubCloudRenderRepo]);
+
+  const handleSaveQuickCloudSetup = async () => {
+    if (!onSaveSettings) return;
+    setQuickCloudSaving(true);
+    setQuickCloudStatus(null);
+    try {
+      const notes: string[] = [];
+      if (quickGhToken && !quickGhToken.includes("••••")) {
+        const verified = await verifyGitHubCloudRenderAccess(
+          quickGhToken,
+          settings.githubCloudRenderRepo || DEFAULT_GITHUB_CLOUD_REPO,
+        );
+        notes.push(verified.messageBg);
+      }
+      await onSaveSettings({
+        preferCloudRender24x7: true,
+        defaultRenderFps: targetFps,
+        githubCloudRenderToken: quickGhToken,
+        cloudRenderServerUrl: quickColabUrl.trim(),
+      });
+      const freshGpu = await resolveReachableCloudRenderServerInfo({
+        ...settings,
+        cloudRenderServerUrl: quickColabUrl.trim(),
+      }).catch(() => null);
+      setLiveCloudInfo(freshGpu);
+      if (freshGpu) {
+        notes.unshift(
+          freshGpu.gpuAccelerated
+            ? `⚡ Свързан ${freshGpu.gpuName || "NVIDIA T4 GPU"} (${freshGpu.videoEncoder})`
+            : `☁️ Свързан облачен сървър (${freshGpu.videoEncoder})`,
+        );
+      }
+      setQuickCloudStatus({
+        ok: true,
+        text: notes.join(" • ") || "✅ 24/7 Облачните настройки са запазени!",
+      });
+    } catch (err: any) {
+      setQuickCloudStatus({
+        ok: false,
+        text: err?.message || "Грешка при запазване на 24/7 облачния достъп.",
+      });
+    } finally {
+      setQuickCloudSaving(false);
+    }
+  };
 
   // Render progress, auto-resume, background PiP & cloud-detached output state
   const [rendering, setRendering] = useState(false);
@@ -2108,6 +2206,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     const effOutro = cp ? cp.outroEnabled : outroEnabled;
     const effSpeedRamps =
       typeof cp?.speedRampsEnabled === "boolean" ? cp.speedRampsEnabled : speedRampsEnabled;
+    const effTargetFps: 30 | 60 = (cp?.targetFps ?? targetFps) === 30 ? 30 : 60;
 
     const effWords = effVoiceover.trim().split(/\s+/).filter(Boolean).length;
     const effEstTtsDur =
@@ -2152,9 +2251,9 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     const initialPct = autoResumed && cp?.lastPct ? Math.max(5, Math.min(95, cp.lastPct)) : 5;
     const initStage = autoResumed
       ? cp?.cloudJobId
-        ? "Свързвам се със сървъра за изтегляне/проследяване на фоновото видео..."
+        ? "☁️ Свързвам се с 24/7 облака / сървъра за изтегляне на фоновото видео..."
         : "Автоматично довършвам рендирането от последния запазен клип..."
-      : "Стартирам фонов рендер 1080×1920 Cinema Pro (SM7B глас + Speed Ramps)...";
+      : `Стартирам рендер 1080×1920 • ${effTargetFps} FPS Cinema Pro (SM7B глас + Speed Ramps)...`;
 
     const activeCheckpointId = cp?.checkpointId || `clip_cp_${Date.now()}`;
 
@@ -2212,6 +2311,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         subtitlesEnabled: effSubtitles,
         outroEnabled: effOutro,
         speedRampsEnabled: effSpeedRamps,
+        targetFps: effTargetFps,
       });
       void saveClipStudioSessionToIdb({
         selectedCarId: targetCarId,
@@ -2227,46 +2327,72 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     }
 
     let lastCpUpdateAt = 0;
+    let detachedCloudStillRunning = false;
     try {
       let res: ClipDirectorRenderResult | null = null;
       let serverCompletedJob: RenderedVideoJob | null = null;
+      const hadHumanSpeechHint =
+        effVoiceCfg.mode !== "tts_only" &&
+        activeIncluded.some((c) => c.hasHumanSpeech || c.audioRole === "speech");
 
-      // Path A: Reconnect to an already-detached server/cloud render job after reopening Safari!
+      // Path A: Reconnect to an already-detached 24/7 GitHub Cloud or Colab/Node server render after reopening Safari!
       if (cp?.cloudJobId) {
         try {
           setIsServerDetachedRender(true);
-          const attached = await pollCloudClipRenderJobToCompletion({
-            serverBaseUrl: cp.cloudServerUrl || settings.cloudRenderServerUrl || "",
-            jobId: cp.cloudJobId,
-            clipsCountHint: activeIncluded.length || 1,
-            hadHumanSpeechHint:
-              effVoiceCfg.mode !== "tts_only" &&
-              activeIncluded.some((c) => c.hasHumanSpeech || c.audioRole === "speech"),
-            hadCarSoundHint: Boolean(effCarSoundCfg.enabled),
-            abortSignal: abortCtrl.signal,
-            onProgress: (pct, stage) => {
-              keepAlive.updateProgress(pct, stage, effTitle);
-              emitProgressBanner(pct, stage, true);
-            },
-          });
-          res = attached.result;
-          serverCompletedJob = attached.job;
+          if (cp.cloudServerUrl?.startsWith("github:")) {
+            detachedCloudStillRunning = true;
+            const ghRepo = cp.cloudServerUrl.slice("github:".length) || DEFAULT_GITHUB_CLOUD_REPO;
+            const attached = await pollGitHubCloudRenderJobToCompletion({
+              repo: ghRepo,
+              token: settings.githubCloudRenderToken,
+              jobId: cp.cloudJobId,
+              clipsCountHint: activeIncluded.length || 1,
+              hadHumanSpeechHint,
+              hadCarSoundHint: Boolean(effCarSoundCfg.enabled),
+              abortSignal: abortCtrl.signal,
+              onProgress: (pct, stage) => {
+                keepAlive.updateProgress(pct, stage, effTitle);
+                emitProgressBanner(pct, stage, true);
+              },
+            });
+            res = attached.result;
+            serverCompletedJob = attached.job;
+            detachedCloudStillRunning = false;
+          } else {
+            const attached = await pollCloudClipRenderJobToCompletion({
+              serverBaseUrl: cp.cloudServerUrl || settings.cloudRenderServerUrl || "",
+              jobId: cp.cloudJobId,
+              clipsCountHint: activeIncluded.length || 1,
+              hadHumanSpeechHint,
+              hadCarSoundHint: Boolean(effCarSoundCfg.enabled),
+              abortSignal: abortCtrl.signal,
+              onProgress: (pct, stage) => {
+                keepAlive.updateProgress(pct, stage, effTitle);
+                emitProgressBanner(pct, stage, true);
+              },
+            });
+            res = attached.result;
+            serverCompletedJob = attached.job;
+          }
         } catch (cloudResumeErr: any) {
           if (cloudResumeErr?.message === "RENDER_ABORTED") throw cloudResumeErr;
-          if (activeIncluded.length === 0) throw cloudResumeErr;
-          // If server restarted and lost in-flight job, seamlessly fall through to fresh render!
+          if (String(cloudResumeErr?.message || "").includes("завърши с грешка")) {
+            detachedCloudStillRunning = false;
+          }
+          if (activeIncluded.length === 0 || detachedCloudStillRunning) throw cloudResumeErr;
+          // If ephemeral server restarted and lost in-flight job, seamlessly fall through to fresh render!
           setIsServerDetachedRender(false);
         }
       }
 
-      // Path B: If connected to Node/Docker server OR configured Cloud Render Server URL, run detached on server
-      // so closing Safari or powering off iPhone still finishes 100% of the render in the cloud!
-      if (!res) {
-        const cloudBase = await resolveReachableCloudRenderBaseUrl(settings);
-        if (cloudBase !== null && activeIncluded.length > 0) {
+      // Path B1: Priority 1 — Live Google Colab NVIDIA T4 GPU (`h264_nvenc` 60 FPS) or Custom Cloud Server
+      if (!res && settings.preferCloudRender24x7 !== false && activeIncluded.length > 0) {
+        const serverInfo = await resolveReachableCloudRenderServerInfo(settings).catch(() => null);
+        if (serverInfo !== null) {
+          setLiveCloudInfo(serverInfo);
           try {
             const submitted = await submitAndPollCloudClipRender({
-              serverBaseUrl: cloudBase,
+              serverBaseUrl: serverInfo.baseUrl,
               clips: activeClips,
               selectedCar: targetCar,
               customTitle: effTitle,
@@ -2284,14 +2410,18 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
               subtitlesEnabled: effSubtitles,
               outroEnabled: effOutro,
               speedRampsEnabled: effSpeedRamps,
+              targetFps: effTargetFps,
               settings,
               abortSignal: abortCtrl.signal,
               onCloudJobDetached: async (cloudJobId, serverBaseUrl) => {
                 setIsServerDetachedRender(true);
+                const gpuLabel = serverInfo.gpuAccelerated
+                  ? `⚡ ${serverInfo.gpuName || "Colab NVIDIA GPU"} рендира на ${effTargetFps} FPS`
+                  : `☁️ Облачният сървър рендира на ${effTargetFps} FPS`;
                 await updatePendingRenderCheckpointProgress(
                   "clip_director",
                   20,
-                  "Сървърът рендира във фонов режим (работи и при затворен Safari)...",
+                  `${gpuLabel} (работи и при затворен Safari)...`,
                   { resetAttempts: true, cloudJobId, cloudServerUrl: serverBaseUrl },
                 );
               },
@@ -2301,11 +2431,15 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
               },
             });
             res = submitted.result;
-            serverCompletedJob = submitted.job;
+            serverCompletedJob = {
+              ...submitted.job,
+              fps: submitted.job.fps || effTargetFps,
+              cloudProvider: serverInfo.gpuAccelerated ? "colab_gpu" : "node_server",
+            };
           } catch (cloudSubmitErr: any) {
             if (cloudSubmitErr?.message === "RENDER_ABORTED") throw cloudSubmitErr;
             console.warn(
-              "[clip-director] Cloud server render unavailable, falling back to local background engine:",
+              "[clip-director] GPU/Node cloud server render unavailable, checking 24/7 GitHub Cloud:",
               cloudSubmitErr,
             );
             setIsServerDetachedRender(false);
@@ -2313,7 +2447,70 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         }
       }
 
-      // Path C: Deadlock-free Local Hardware WebCodecs Engine + Background Keep-Alive/PiP + Per-Clip IndexedDB Checkpointing!
+      // Path B2: Priority 2 — 24/7 Always-On GitHub Actions Cloud Render Server (continues even when Safari & iPhone are OFF!)
+      if (!res && isGitHub24x7CloudRenderConfigured(settings) && activeIncluded.length > 0) {
+        try {
+          const submittedGh = await submitAndPollGitHubCloudClipRender({
+            clips: activeClips,
+            selectedCar: targetCar,
+            customTitle: effTitle,
+            customPriceEur: effPriceEur,
+            colorGrade: effColorGrade,
+            voiceConfig: effVoiceCfg,
+            voiceoverText: effVoiceover,
+            socialCaption: effCaption,
+            hashtags: effHashtags,
+            carSoundFile,
+            carSoundConfig: effCarSoundCfg,
+            backgroundAudioConfig: effBgAudioCfg,
+            brandingEnabled: effBranding,
+            zoneIndicatorEnabled: effZoneInd,
+            subtitlesEnabled: effSubtitles,
+            outroEnabled: effOutro,
+            speedRampsEnabled: effSpeedRamps,
+            targetFps: effTargetFps,
+            settings,
+            abortSignal: abortCtrl.signal,
+            onCloudJobDetached: async (cloudJobId, repoRef) => {
+              detachedCloudStillRunning = true;
+              setIsServerDetachedRender(true);
+              await updatePendingRenderCheckpointProgress(
+                "clip_director",
+                20,
+                `☁️ 24/7 Облачният сървър рендира на ${effTargetFps} FPS (можете да затворите Safari или да изключите iPhone)...`,
+                { resetAttempts: true, cloudJobId, cloudServerUrl: repoRef },
+              );
+            },
+            onProgress: (pct, stage) => {
+              keepAlive.updateProgress(pct, stage, effTitle);
+              emitProgressBanner(pct, stage, true);
+            },
+          });
+          res = submittedGh.result;
+          serverCompletedJob = {
+            ...submittedGh.job,
+            fps: submittedGh.job.fps || effTargetFps,
+            cloudProvider: "github_actions",
+          };
+          detachedCloudStillRunning = false;
+        } catch (ghCloudErr: any) {
+          if (ghCloudErr?.message === "RENDER_ABORTED") throw ghCloudErr;
+          if (String(ghCloudErr?.message || "").includes("завърши с грешка")) {
+            detachedCloudStillRunning = false;
+          }
+          if (detachedCloudStillRunning) {
+            // Job is already running 24/7 in GitHub Cloud — preserve checkpoint so reopening Safari auto-downloads it!
+            throw ghCloudErr;
+          }
+          console.warn(
+            "[clip-director] 24/7 GitHub Cloud unavailable before dispatch, falling back to local 60 FPS WebCodecs:",
+            ghCloudErr,
+          );
+          setIsServerDetachedRender(false);
+        }
+      }
+
+      // Path C: Priority 3 — Fixed Local Hardware-Accelerated 60 FPS WebCodecs Engine + Background Keep-Alive/PiP!
       if (!res) {
         if (!effTimeline) {
           throw new Error("Липсват видео клипове за довършване на рендирането.");
@@ -2337,6 +2534,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
           subtitlesEnabled: effSubtitles,
           outroEnabled: effOutro,
           speedRampsEnabled: effSpeedRamps,
+          targetFps: effTargetFps,
           backgroundAudioConfig: effBgAudioCfg,
           halalSfxEnabled: effBgAudioCfg.sfxEnabled,
           dealerPhone: settings.branding.phone,
@@ -2391,6 +2589,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         sourceUrl: targetCar?.sourceUrl || "https://isautovarna.mobile.bg",
         aspectRatio: "9:16",
         framingMode: "cinema_stage",
+        fps: res.fps || effTargetFps,
         ttsEngineUsed: `${res.ttsLabel} • ${res.clipsRenderedCount} клипа`,
         status: "completed",
         progress: 100,
@@ -2436,6 +2635,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
 
       setRenderResult({
         ...res,
+        fps: res.fps || effTargetFps,
         jobId: hydrated.id,
         blob: hydrated.videoBlob,
         coverBlob: hydrated.coverBlob || res.coverBlob,
@@ -2445,8 +2645,14 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
       onJobCompleted?.(hydrated.job);
     } catch (err: any) {
       if (err?.message !== "RENDER_ABORTED") {
-        await clearPendingRenderCheckpoint("clip_director");
-        setRenderError(err?.message || "Възникна грешка при рендирането на видеото.");
+        if (!detachedCloudStillRunning) {
+          await clearPendingRenderCheckpoint("clip_director");
+          setRenderError(err?.message || "Възникна грешка при рендирането на видеото.");
+        } else {
+          setRenderError(
+            "☁️ Рендирането продължава в 24/7 Облака! При следващо отваряне на сайта готовото 60 FPS видео ще се изтегли автоматично.",
+          );
+        }
       }
     } finally {
       keepAlive.release();
@@ -4640,6 +4846,195 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                 </label>
               </div>
 
+              {/* 60 FPS Smoothness Selector + 24/7 Cloud & Google Colab NVIDIA T4 GPU Card */}
+              <div
+                style={{
+                  padding: "11px 12px",
+                  borderRadius: 12,
+                  border: "1px solid rgba(56, 189, 248, 0.35)",
+                  background:
+                    "linear-gradient(145deg, rgba(15, 23, 42, 0.92), rgba(8, 47, 73, 0.28))",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 9,
+                }}
+              >
+                <div style={{ display: "flex", gap: 6 }}>
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${targetFps === 60 ? "btn-primary" : "btn-ghost"}`}
+                    style={{ flex: 1, justifyContent: "center", fontWeight: 700 }}
+                    disabled={rendering}
+                    onClick={() => setTargetFps(60)}
+                  >
+                    ⚡ 60 FPS Ultra Smooth
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${targetFps === 30 ? "btn-primary" : "btn-ghost"}`}
+                    style={{ flex: 1, justifyContent: "center" }}
+                    disabled={rendering}
+                    onClick={() => setTargetFps(30)}
+                  >
+                    🎬 30 FPS HD
+                  </button>
+                </div>
+
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    gap: 8,
+                    flexWrap: "wrap",
+                    fontSize: 12,
+                  }}
+                >
+                  <div style={{ color: "#bae6fd", lineHeight: 1.4, flex: 1, minWidth: 170 }}>
+                    {liveCloudInfo?.gpuAccelerated ? (
+                      <>
+                        <Cpu
+                          size={13}
+                          style={{ verticalAlign: "text-bottom", marginRight: 5, color: "#34d399" }}
+                        />
+                        <strong style={{ color: "#6ee7b7" }}>
+                          ⚡ Активен GPU: {liveCloudInfo.gpuName || "NVIDIA T4"} (
+                          {liveCloudInfo.videoEncoder})
+                        </strong>{" "}
+                        — турбо {targetFps} FPS рендер
+                      </>
+                    ) : liveCloudInfo ? (
+                      <>
+                        <Cloud
+                          size={13}
+                          style={{ verticalAlign: "text-bottom", marginRight: 5, color: "#38bdf8" }}
+                        />
+                        <strong>☁️ Сървърен {targetFps} FPS рендер</strong> — продължава и при
+                        затворен Safari
+                      </>
+                    ) : isGitHub24x7CloudRenderConfigured(settings) ? (
+                      <>
+                        <Cloud
+                          size={13}
+                          style={{ verticalAlign: "text-bottom", marginRight: 5, color: "#38bdf8" }}
+                        />
+                        <strong style={{ color: "#7dd3fc" }}>☁️ 24/7 Облачен Сървър АКТИВЕН</strong>{" "}
+                        — рендира на {targetFps} FPS дори при затворен iPhone!
+                      </>
+                    ) : (
+                      <>
+                        <Cloud
+                          size={13}
+                          style={{ verticalAlign: "text-bottom", marginRight: 5, color: "#94a3b8" }}
+                        />
+                        Локален {targetFps} FPS WebCodecs • Включете{" "}
+                        <strong>24/7 Облак / Colab GPU</strong> за рендер при затворен iPhone
+                      </>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    style={{ fontSize: 11.5 }}
+                    onClick={() => setShowQuickCloudSetup((prev) => !prev)}
+                  >
+                    {showQuickCloudSetup ? "Скрий 24/7 Облак" : "☁️ 24/7 Облак & Colab GPU"}
+                  </button>
+                </div>
+
+                {showQuickCloudSetup && (
+                  <div
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 8,
+                      paddingTop: 8,
+                      borderTop: "1px solid rgba(148, 163, 184, 0.2)",
+                      fontSize: 12,
+                    }}
+                  >
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      <a
+                        href={COLAB_GPU_NOTEBOOK_URL}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="btn btn-secondary btn-sm"
+                        style={{
+                          flex: 1,
+                          justifyContent: "center",
+                          borderColor: "rgba(52, 211, 153, 0.45)",
+                          color: "#6ee7b7",
+                          fontSize: 11.5,
+                        }}
+                      >
+                        <Cpu size={13} /> 1-Click Google Colab T4 GPU <ExternalLink size={11} />
+                      </a>
+                      <a
+                        href={GITHUB_NEW_TOKEN_URL}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="btn btn-ghost btn-sm"
+                        style={{
+                          flex: 1,
+                          justifyContent: "center",
+                          color: "#7dd3fc",
+                          fontSize: 11.5,
+                        }}
+                      >
+                        Създай 24/7 GitHub Токен <ExternalLink size={11} />
+                      </a>
+                    </div>
+
+                    <input
+                      type="password"
+                      className="form-input"
+                      style={{ fontSize: 12.5, padding: "8px 10px" }}
+                      placeholder="24/7 GitHub Токен (ghp_... / github_pat_...) — работи нон-стоп при изключен iPhone"
+                      value={quickGhToken}
+                      onChange={(e) => setQuickGhToken(e.target.value)}
+                    />
+                    <input
+                      className="form-input"
+                      style={{ fontSize: 12.5, padding: "8px 10px" }}
+                      placeholder="Colab T4 GPU Tunnel URL (по избор: https://xxxx.trycloudflare.com)"
+                      value={quickColabUrl}
+                      onChange={(e) => setQuickColabUrl(e.target.value)}
+                    />
+
+                    {onSaveSettings && (
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        style={{ justifyContent: "center" }}
+                        disabled={quickCloudSaving}
+                        onClick={() => void handleSaveQuickCloudSetup()}
+                      >
+                        <Save size={13} />{" "}
+                        {quickCloudSaving
+                          ? "Проверявам и запазвам..."
+                          : "Запази и активирай 24/7 Облак & GPU"}
+                      </button>
+                    )}
+
+                    {quickCloudStatus && (
+                      <div
+                        style={{
+                          padding: "7px 9px",
+                          borderRadius: 8,
+                          background: quickCloudStatus.ok
+                            ? "rgba(16, 185, 129, 0.14)"
+                            : "rgba(239, 68, 68, 0.15)",
+                          color: quickCloudStatus.ok ? "#6ee7b7" : "#fca5a5",
+                          fontSize: 11.5,
+                        }}
+                      >
+                        {quickCloudStatus.text}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
               {manualResumeCheckpoint && !rendering && (
                 <div
                   className="alert-banner info"
@@ -4692,11 +5087,11 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                 <Film size={18} />
                 {rendering
                   ? isAutoResumedRender
-                    ? `Довършвам видеото... ${renderPct}%`
-                    : `Рендирам... ${renderPct}%`
+                    ? `Довършвам видеото (${targetFps} FPS)... ${renderPct}%`
+                    : `Рендирам (${targetFps} FPS)... ${renderPct}%`
                   : uploadQueueSnap.active && uploadQueueSnap.pendingCount > 0
-                    ? `Рендирай 1080×1920 MP4 (${includedClipsCount} готови, +${uploadQueueSnap.pendingCount} се качват)`
-                    : `Рендирай 1080×1920 MP4 (${includedClipsCount} клипа)`}
+                    ? `Рендирай 1080×1920 • ${targetFps} FPS (${includedClipsCount} готови, +${uploadQueueSnap.pendingCount} се качват)`
+                    : `Рендирай 1080×1920 • ${targetFps} FPS MP4 (${includedClipsCount} клипа)`}
               </button>
 
               {uploadQueueSnap.active && !rendering && (
@@ -4821,7 +5216,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                   <div className="alert-banner success" style={{ fontSize: 12.5, padding: "8px 10px" }}>
                     <CheckCircle2 size={14} /> Запазено на устройството!{" "}
                     {renderResult.clipsRenderedCount} клипа • {renderResult.durationSec.toFixed(1)}s
-                    • {renderResult.sizeMb} MB
+                    • {renderResult.fps || targetFps} FPS • {renderResult.sizeMb} MB
                   </div>
 
                   <video

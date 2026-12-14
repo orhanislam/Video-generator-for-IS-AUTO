@@ -123,6 +123,12 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
   const [showFullDetails, setShowFullDetails] = useState(false);
   const [aspectRatio, setAspectRatio] = useState<VideoAspectRatio>(settings.defaultAspectRatio);
   const [framingMode, setFramingMode] = useState<VideoFramingMode>(settings.defaultFramingMode);
+  const [targetFps, setTargetFps] = useState<30 | 60>(
+    settings.defaultRenderFps === 30 ? 30 : 60,
+  );
+  useEffect(() => {
+    setTargetFps(settings.defaultRenderFps === 30 ? 30 : 60);
+  }, [settings.defaultRenderFps]);
   const [ttsEngine, setTtsEngine] = useState<TtsEngineType>(settings.ttsEngine);
   const [geminiVoiceName, setGeminiVoiceName] = useState<string>(
     settings.geminiVoiceName || "Charon",
@@ -578,6 +584,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
           segments,
           aspectRatio,
           framingMode,
+          targetFps,
           ttsEngine,
           voiceName: resolveSelectedVoiceParam(),
           branding,
@@ -1376,6 +1383,21 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                 </select>
               </div>
             )}
+
+            <div className="form-group">
+              <label className="form-label" htmlFor="select-photo-target-fps">
+                Кадрова честота (FPS гладкост)
+              </label>
+              <select
+                id="select-photo-target-fps"
+                className="form-select"
+                value={targetFps}
+                onChange={(e) => setTargetFps(Number(e.target.value) === 30 ? 30 : 60)}
+              >
+                <option value={60}>⚡ 60 FPS Ultra Smooth Cinema (Препоръчано)</option>
+                <option value={30}>🎬 30 FPS Standard HD</option>
+              </select>
+            </div>
 
             <div className="form-group">
               <label className="form-label" htmlFor="select-tts-engine">

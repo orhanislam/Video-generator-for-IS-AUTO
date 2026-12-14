@@ -5,6 +5,7 @@ import os from "os";
 import path from "path";
 import sharp from "sharp";
 import type {
+  CarListing,
   PhotoShotTag,
   PhotoZone,
   RenderedVideoJob,
@@ -54,6 +55,7 @@ import {
 } from "./storage.js";
 import {
   createDetachedServerClipRenderJob,
+  detectServerFfmpegGpuSupport,
   getServerClipRenderJobById,
   startDetachedServerClipRenderJob,
   storeServerClipRenderMediaSlot,
@@ -111,15 +113,25 @@ function decorateCarsWithLocalPhotoUrls<T extends { photos: Array<{ localCachePa
   }));
 }
 
-// 0. Healthcheck & Keep-Alive Endpoint (for Docker / Cloud / cron-job.org keep-alive)
-app.get("/api/health", (_req, res) => {
+// 0. Healthcheck & Keep-Alive Endpoint (for Docker / Cloud / Google Colab GPU / cron-job.org keep-alive)
+app.get("/api/health", async (_req, res) => {
   const sofia = getSofiaTime();
+  const gpu = await detectServerFfmpegGpuSupport().catch(() => ({
+    gpuAccelerated: false,
+    encoder: "libx264" as const,
+    gpuName: undefined,
+    defaultFps: 60 as const,
+  }));
   res.json({
     ok: true,
     service: "is-auto-varna-video-studio",
     sofiaTime: sofia.timeHms,
     sofiaDate: sofia.dateYmd,
     uptimeSec: Math.round(process.uptime()),
+    gpuAccelerated: gpu.gpuAccelerated,
+    videoEncoder: gpu.encoder,
+    gpuName: gpu.gpuName || null,
+    defaultFps: gpu.defaultFps,
   });
 });
 
@@ -598,9 +610,9 @@ app.post("/api/tts/preview", async (req, res) => {
 app.post("/api/render", async (req, res) => {
   let trackedJobId = "";
   try {
-    const payload = req.body as RenderRequest;
+    const payload = req.body as RenderRequest & { carSnapshot?: CarListing };
     const inventory = await readInventory();
-    const car = inventory.find((c) => c.id === payload.carId);
+    const car = inventory.find((c) => c.id === payload.carId) || payload.carSnapshot;
     if (!car) {
       res.status(404).json({ ok: false, error: "Избраният автомобил не е намерен." });
       return;
@@ -617,6 +629,7 @@ app.post("/api/render", async (req, res) => {
             }),
       aspectRatio: payload.aspectRatio || settings.defaultAspectRatio || "9:16",
       framingMode: payload.framingMode || settings.defaultFramingMode || "cinema_stage",
+      targetFps: (payload.targetFps ?? settings.defaultRenderFps) === 30 ? 30 : 60,
       ttsEngine: payload.ttsEngine || settings.ttsEngine || "google_free",
       voiceName: payload.voiceName,
       branding: {

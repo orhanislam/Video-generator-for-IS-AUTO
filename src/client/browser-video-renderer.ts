@@ -1823,7 +1823,7 @@ export async function renderCarVideoInBrowser(params: {
     });
     if (abortSignal?.aborted) throw new Error("RENDER_ABORTED");
 
-    const FPS = 30;
+    const FPS = req.targetFps === 30 ? 30 : 60;
     const totalFrames = Math.max(1, Math.round(unifiedMasterBuffer.duration * FPS));
     const exactDurationSec = totalFrames / FPS;
     const totalDurationSec = exactDurationSec;
@@ -1935,7 +1935,7 @@ export async function renderCarVideoInBrowser(params: {
       framingMode: req.framingMode,
     });
 
-    // Primary offline WebCodecs encoder (true H.264/MP4 or VP9/WebM, zero real-time jitter)
+    // Primary offline WebCodecs encoder (60 FPS H.264/MP4 or VP9/WebM, auto-falling back to 30 FPS WebCodecs on legacy devices)
     let videoBlob: Blob | null = await encodeBrowserVideoWithWebCodecs({
       canvas,
       ctx,
@@ -1954,6 +1954,27 @@ export async function renderCarVideoInBrowser(params: {
       abortSignal,
       onProgress: params.onProgress,
     });
+    if (!videoBlob && FPS > 30 && !abortSignal?.aborted) {
+      const totalFrames30 = Math.max(1, Math.round(unifiedMasterBuffer.duration * 30));
+      videoBlob = await encodeBrowserVideoWithWebCodecs({
+        canvas,
+        ctx,
+        audioCtx: (audioCtx || ({} as AudioContext)),
+        W,
+        H,
+        fps: 30,
+        totalFrames: totalFrames30,
+        masterBuffer: unifiedMasterBuffer,
+        shots,
+        phrases,
+        car,
+        branding: req.branding,
+        aspectRatio: req.aspectRatio,
+        framingMode: req.framingMode,
+        abortSignal,
+        onProgress: params.onProgress,
+      });
+    }
     if (abortSignal?.aborted) throw new Error("RENDER_ABORTED");
 
     if (!videoBlob) {

@@ -79,10 +79,79 @@ try {
 
 const W = 1080;
 const H = 1920;
-const FPS = 30;
+const DEFAULT_SERVER_FPS = 60;
 const MASTER_SAMPLE_RATE = 48000;
 const FONT_STACK =
   '"StudioSansBold", "Roboto", "StudioFallbackBold", "DejaVu Sans", sans-serif';
+
+export interface ServerVideoEncoderCapability {
+  gpuAccelerated: boolean;
+  encoder: "h264_nvenc" | "libx264";
+  gpuName?: string;
+  defaultFps: 60;
+}
+
+let cachedGpuCapabilityPromise: Promise<ServerVideoEncoderCapability> | null = null;
+
+/**
+ * Probes whether FFmpeg has a live hardware NVIDIA NVENC (`h264_nvenc`) GPU session available
+ * (e.g. Google Colab Tesla T4 / A100 / L4 GPU or cloud GPU VM). Falls back to multi-core SIMD `libx264`.
+ */
+export function detectServerFfmpegGpuSupport(): Promise<ServerVideoEncoderCapability> {
+  if (cachedGpuCapabilityPromise) return cachedGpuCapabilityPromise;
+  cachedGpuCapabilityPromise = (async (): Promise<ServerVideoEncoderCapability> => {
+    try {
+      await execFileAsync(
+        "ffmpeg",
+        [
+          "-hide_banner",
+          "-loglevel",
+          "error",
+          "-f",
+          "lavfi",
+          "-i",
+          "color=c=black:s=256x256:r=30",
+          "-frames:v",
+          "1",
+          "-c:v",
+          "h264_nvenc",
+          "-pix_fmt",
+          "yuv420p",
+          "-f",
+          "null",
+          "-",
+        ],
+        { timeout: 4500 },
+      );
+      let gpuName = "NVIDIA NVENC GPU";
+      try {
+        const smi = await execFileAsync(
+          "nvidia-smi",
+          ["--query-gpu=name", "--format=csv,noheader"],
+          { timeout: 2000 },
+        );
+        const firstLine = String(smi.stdout || "")
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .find(Boolean);
+        if (firstLine) gpuName = firstLine;
+      } catch {}
+      return {
+        gpuAccelerated: true,
+        encoder: "h264_nvenc",
+        gpuName,
+        defaultFps: DEFAULT_SERVER_FPS,
+      };
+    } catch {
+      return {
+        gpuAccelerated: false,
+        encoder: "libx264",
+        defaultFps: DEFAULT_SERVER_FPS,
+      };
+    }
+  })();
+  return cachedGpuCapabilityPromise;
+}
 
 const TIKTOK_SAFE_ZONE = {
   topSafeY: 248,
@@ -111,6 +180,7 @@ export interface ServerClipRenderManifest {
   subtitlesEnabled: boolean;
   outroEnabled: boolean;
   speedRampsEnabled?: boolean;
+  targetFps?: 30 | 60;
   backgroundAudioConfig?: Partial<ClipBackgroundAudioConfig>;
   halalSfxEnabled?: boolean;
   dealerPhone?: string;
@@ -131,6 +201,7 @@ interface StagedServerClipJob {
   uploadedSlots: Map<string, string>;
   expectedClipSlots: number;
   started: boolean;
+  preserveStagingOnFinish?: boolean;
   job: RenderedVideoJob;
   createdAt: number;
 }
@@ -171,6 +242,7 @@ export async function getServerClipRenderJobById(
 export async function createDetachedServerClipRenderJob(
   manifest: ServerClipRenderManifest,
   onJobTrack?: (job: RenderedVideoJob) => void,
+  customJobId?: string,
 ): Promise<{ jobId: string; job: RenderedVideoJob }> {
   await ensureDataDirs();
   const includedClips = (manifest.clipsMeta || []).filter((c) => c.included);
@@ -182,8 +254,9 @@ export async function createDetachedServerClipRenderJob(
   const safeCarSlug = String(manifest.selectedCarId || "clips")
     .replace(/[^a-zA-Z0-9_-]+/g, "_")
     .slice(0, 28);
-  const jobId = `clip_job_${safeCarSlug}_${nowTs}`;
+  const jobId = customJobId || `clip_job_${safeCarSlug}_${nowTs}`;
   const stagingDir = await fs.mkdtemp(path.join(os.tmpdir(), `isauto_clipsrv_${nowTs}_`));
+  const resolvedFps = manifest.targetFps === 30 ? 30 : DEFAULT_SERVER_FPS;
 
   const priceText =
     manifest.selectedCarSnapshot?.priceText ||
@@ -204,10 +277,11 @@ export async function createDetachedServerClipRenderJob(
     sourceUrl: manifest.selectedCarSnapshot?.sourceUrl || "https://isautovarna.mobile.bg",
     aspectRatio: "9:16",
     framingMode: "cinema_stage",
-    ttsEngineUsed: `Облачен Сървърен Рендер • ${includedClips.length} клипа`,
+    fps: resolvedFps,
+    ttsEngineUsed: `Облачен ${resolvedFps} FPS Рендер • ${includedClips.length} клипа`,
     status: "queued",
     progress: 5,
-    stageMessage: `Качване на ${includedClips.length} клипа към сървъра за фонов рендер...`,
+    stageMessage: `Качване на ${includedClips.length} клипа към сървъра за фонов ${resolvedFps} FPS рендер...`,
     segments: [],
     wordTimings: [],
     durationSec: 0,
@@ -230,6 +304,81 @@ export async function createDetachedServerClipRenderJob(
   onJobTrack?.(initialJob);
 
   return { jobId, job: initialJob };
+}
+
+/**
+ * Executes a full 1080x1920 60 FPS Cinema Clip Render directly from pre-staged local files
+ * (used by `.github/workflows/cloud-render-24-7.yml` for 24/7 headless cloud rendering).
+ */
+export async function renderStandaloneServerClipJob(params: {
+  jobId: string;
+  manifest: ServerClipRenderManifest;
+  uploadedSlots: Map<string, string>;
+  stagingDir: string;
+  preserveStagingOnFinish?: boolean;
+  onJobTrack?: (job: RenderedVideoJob) => void;
+}): Promise<RenderedVideoJob> {
+  await ensureDataDirs();
+  const nowTs = Date.now();
+  const resolvedFps = params.manifest.targetFps === 30 ? 30 : DEFAULT_SERVER_FPS;
+  const includedClips = (params.manifest.clipsMeta || []).filter((c) => c.included);
+  if (includedClips.length === 0) {
+    throw new Error("Няма включени видео клипове за облачен рендер.");
+  }
+  const priceText =
+    params.manifest.selectedCarSnapshot?.priceText ||
+    (params.manifest.customPriceEur > 0
+      ? `${params.manifest.customPriceEur.toString().replace(/\B(?=(\d{3})+(?!\d))/g, " ")} €`
+      : "");
+  const fullCaption =
+    `${params.manifest.socialCaption || ""}\n\n${(params.manifest.hashtags || []).join(" ")}`.trim() ||
+    params.manifest.customTitle ||
+    "IS AUTO Варна";
+
+  const entry: StagedServerClipJob = {
+    jobId: params.jobId,
+    stagingDir: params.stagingDir,
+    manifest: params.manifest,
+    uploadedSlots: params.uploadedSlots,
+    expectedClipSlots: (params.manifest.clipsMeta || []).length,
+    started: true,
+    preserveStagingOnFinish: params.preserveStagingOnFinish,
+    createdAt: nowTs,
+    job: {
+      id: params.jobId,
+      carId: params.manifest.selectedCarId || "custom_clips",
+      carTitle:
+        params.manifest.customTitle ||
+        params.manifest.selectedCarSnapshot?.title ||
+        "IS AUTO Варна",
+      carPriceText: priceText,
+      carSignature:
+        params.manifest.selectedCarSnapshot?.carSignature || `sig_cloud_${nowTs}`,
+      sourceUrl:
+        params.manifest.selectedCarSnapshot?.sourceUrl || "https://isautovarna.mobile.bg",
+      aspectRatio: "9:16",
+      framingMode: "cinema_stage",
+      fps: resolvedFps,
+      ttsEngineUsed: `24/7 Облачен ${resolvedFps} FPS Рендер • ${includedClips.length} клипа`,
+      status: "synthesizing_tts",
+      progress: 20,
+      stageMessage: `24/7 Облачен сървър рендира на ${resolvedFps} FPS...`,
+      segments: [],
+      wordTimings: [],
+      durationSec: 0,
+      videoMimeType: "video/mp4",
+      caption: fullCaption,
+      createdAt: nowTs,
+      isAutopilot: false,
+      cloudProvider: "github_actions",
+    },
+  };
+
+  await executeServerClipRenderPipeline(entry, params.onJobTrack);
+  if (entry.job.status === "failed") {
+    throw new Error(entry.job.error || entry.job.stageMessage || "Грешка при облачния рендер.");
+  }
+  return entry.job;
 }
 
 export async function storeServerClipRenderMediaSlot(params: {
@@ -1513,6 +1662,7 @@ function buildServerSpeedRampTimingFilter(
   seg: DirectorCutSegment,
   srcDur: number,
   outDur: number,
+  fps: number,
 ): { preFilter: string; postFilter: string } {
   const effSpeed = Math.max(0.35, Math.min(3.0, srcDur / outDur));
   const style = seg.speedRamp || "none";
@@ -1527,7 +1677,7 @@ function buildServerSpeedRampTimingFilter(
     const ptsFactor = (1 / effSpeed).toFixed(5);
     return {
       preFilter: `settb=1/90000,setpts=${ptsFactor}*(PTS-STARTPTS)`,
-      postFilter: `fps=${FPS},tpad=stop_mode=clone:stop_duration=0.15`,
+      postFilter: `fps=${fps},tpad=stop_mode=clone:stop_duration=0.15`,
     };
   }
 
@@ -1546,8 +1696,101 @@ function buildServerSpeedRampTimingFilter(
 
   return {
     preFilter: `settb=1/90000,setpts='(${od}*${uExpr})/TB'`,
-    postFilter: `fps=${FPS},tpad=stop_mode=clone:stop_duration=0.15`,
+    postFilter: `fps=${fps},tpad=stop_mode=clone:stop_duration=0.15`,
   };
+}
+
+/**
+ * Returns a deterministic cache key when the HUD RGBA layer is 100% pixel-identical to adjacent frames,
+ * or `null` during any active animation (entrance slide, header morph, engine equalizer bars, 0.095s subtitle pop, outro fade)
+ * so animated frames redraw at full 60 FPS while static HUD spans skip redundant rasterization!
+ */
+function computeDeterministicServerHudCacheKey(params: {
+  t: number;
+  timeline: UnifiedRenderTimeline;
+  brandingEnabled: boolean;
+  zoneIndicatorEnabled: boolean;
+  subtitlesEnabled: boolean;
+  outroEnabled: boolean;
+  carSoundConfig: CarSoundConfig;
+  cues: SubtitleCueGroup[];
+  clipsByIdx: Map<number, ClipOpticalSummary>;
+}): string | null {
+  const { t, timeline } = params;
+  if (params.outroEnabled && timeline.outroDurationSec > 0 && t >= timeline.bodyDurationSec) {
+    const localOutro = t - timeline.bodyDurationSec;
+    if (localOutro < 0.28 || localOutro > timeline.outroDurationSec - 0.33) {
+      return null;
+    }
+    return "outro_steady";
+  }
+
+  if (params.brandingEnabled) {
+    if (t < 0.45) return null;
+    if (timeline.bodyDurationSec > 11.5) {
+      if (t >= 4.82 && t <= 5.54) return null;
+      if (t >= timeline.bodyDurationSec - 4.78 && t <= timeline.bodyDurationSec - 4.04) {
+        return null;
+      }
+    }
+  }
+
+  const seg =
+    timeline.segments.find((s) => t >= s.outStart && t < s.outEnd) ||
+    timeline.segments[timeline.segments.length - 1];
+
+  // Engine visualizer bars animate continuously while active
+  if (params.carSoundConfig.enabled && timeline.carSoundSchedule) {
+    const sc = timeline.carSoundSchedule;
+    if (t >= sc.outStart - 0.02 && t <= sc.outEnd + 0.02) return null;
+  }
+  if (
+    seg &&
+    (seg.audioRole === "car_sound" || (seg.engineEventRole && seg.engineEventRole !== "none"))
+  ) {
+    return null;
+  }
+
+  let headerMode = "hero";
+  if (params.brandingEnabled && timeline.bodyDurationSec > 11.5) {
+    if (t > 5.54 && t < timeline.bodyDurationSec - 4.78) {
+      headerMode = "compact";
+    }
+  }
+
+  let zoneKey = "nozone";
+  if (params.brandingEnabled && params.zoneIndicatorEnabled && seg) {
+    const clipMeta = params.clipsByIdx.get(seg.clipIndex);
+    const srcT = evaluateCinemaSpeedRamp(seg, Math.max(0, t - seg.outStart)).srcT;
+    const vis = clipMeta
+      ? resolveClipActiveVisionAtTime(clipMeta, srcT)
+      : { zone: "exterior" as PhotoZone, exactBadgeBg: "ЕКСТЕРИОР" };
+    zoneKey = `${vis.zone}:${vis.exactBadgeBg || ""}`;
+  }
+
+  let subKey = "nosub";
+  if (params.subtitlesEnabled && params.cues.length > 0) {
+    const cueIdx = params.cues.findIndex((c) => t >= c.start && t <= c.end);
+    if (cueIdx >= 0) {
+      const cue = params.cues[cueIdx];
+      if (t - cue.start < 0.095) return null;
+      let activeIdx = cue.words.findIndex(
+        (wt) => t >= wt.startSec - 0.015 && t <= wt.endSec + 0.045,
+      );
+      if (activeIdx === -1) {
+        for (let i = cue.words.length - 1; i >= 0; i--) {
+          if (t >= cue.words[i].startSec) {
+            activeIdx = i;
+            break;
+          }
+        }
+        if (activeIdx === -1) activeIdx = 0;
+      }
+      subKey = `c${cueIdx}:w${activeIdx}`;
+    }
+  }
+
+  return `body|${headerMode}|${zoneKey}|${subKey}`;
 }
 
 async function executeServerClipRenderPipeline(
@@ -1555,12 +1798,17 @@ async function executeServerClipRenderPipeline(
   onJobTrack?: (job: RenderedVideoJob) => void,
 ): Promise<void> {
   const { manifest, stagingDir, jobId } = entry;
+  const targetFps = manifest.targetFps === 30 ? 30 : DEFAULT_SERVER_FPS;
   const updateState = (patch: Partial<RenderedVideoJob>) => {
     entry.job = { ...entry.job, ...patch };
     onJobTrack?.(entry.job);
   };
 
   try {
+    await Promise.all([
+      fs.mkdir(stagingDir, { recursive: true }),
+      fs.mkdir(RENDERS_DIR, { recursive: true }),
+    ]);
     const [settings, inventory] = await Promise.all([readSettings(), readInventory()]);
     const matchedCar =
       (manifest.selectedCarId
@@ -2085,11 +2333,18 @@ async function executeServerClipRenderPipeline(
     const masterWavPath = path.join(stagingDir, "master_48k.wav");
     await writeStereo48kWav(mixLeft, mixRight, masterWavPath);
 
-    // 4. Normalize & Color-Grade Every Clip Segment to 1080x1920 @ 30fps via Native FFmpeg SIMD
+    // 4. Normalize & Color-Grade Every Clip Segment to 1080x1920 @ 60fps via NVIDIA NVENC GPU or FFmpeg SIMD
+    const gpuCap = await detectServerFfmpegGpuSupport();
+    const useNvenc = gpuCap.gpuAccelerated;
+    const gpuLabel = useNvenc ? `${gpuCap.gpuName || "NVIDIA GPU"} NVENC` : "Облачен FFmpeg";
     const clipsByIdx = new Map(manifest.clipsMeta.map((c) => [c.clipIndex, c]));
     const concatSegmentPaths: string[] = [];
     const totalSegs = timeline.segments.length;
     let exactConcatFrames = 0;
+
+    const segVideoEncArgs = useNvenc
+      ? ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "constqp", "-qp", "15", "-bf", "0", "-pix_fmt", "yuv420p"]
+      : ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "13", "-bf", "0", "-pix_fmt", "yuv420p"];
 
     for (let i = 0; i < totalSegs; i++) {
       const seg = timeline.segments[i];
@@ -2105,7 +2360,7 @@ async function executeServerClipRenderPipeline(
         : { zone: "exterior" as PhotoZone, exactBadgeBg: "ЕКСТЕРИОР" };
       const gradeUniforms = resolveEffectiveColorGrade(
         manifest.colorGrade,
-        clipMeta || {
+        clipMeta || ({
           meanLuma: 120,
           stdLuma: 40,
           p5Luma: 15,
@@ -2116,7 +2371,7 @@ async function executeServerClipRenderPipeline(
           autoTempOffset: 0,
           autoShadowsLift: 0,
           autoHighlightsRecover: 0,
-        } as any,
+        } as any),
         activeVision.zone,
       );
       const isHorizontal = Boolean(clipMeta && clipMeta.width > clipMeta.height);
@@ -2127,11 +2382,16 @@ async function executeServerClipRenderPipeline(
         isHorizontal,
         seg.cropYRatio ?? clipMeta?.subjectCenterY ?? 0.52,
       );
-      const { preFilter, postFilter } = buildServerSpeedRampTimingFilter(seg, srcDur, outDur);
+      const { preFilter, postFilter } = buildServerSpeedRampTimingFilter(
+        seg,
+        srcDur,
+        outDur,
+        targetFps,
+      );
 
       const segMp4 = path.join(stagingDir, `norm_seg_${String(i).padStart(3, "0")}.mp4`);
       const useComplex = vfBody.includes("[bg]");
-      const segFrames = Math.max(1, Math.round(outDur * FPS));
+      const segFrames = Math.max(1, Math.round(outDur * targetFps));
       exactConcatFrames += segFrames;
 
       const ffArgs = [
@@ -2156,29 +2416,22 @@ async function executeServerClipRenderPipeline(
         "-frames:v",
         String(segFrames),
         "-r",
-        String(FPS),
-        "-c:v",
-        "libx264",
-        "-preset",
-        "ultrafast",
-        "-crf",
-        "13",
-        "-pix_fmt",
-        "yuv420p",
+        String(targetFps),
+        ...segVideoEncArgs,
         segMp4,
       ];
 
       updateState({
         progress: 32 + Math.round(((i + 1) / Math.max(1, totalSegs)) * 34),
-        stageMessage: `Сървърът обработва и оцветява клип ${i + 1}/${totalSegs} (1080×1920)...`,
+        stageMessage: `${gpuLabel} обработва клип ${i + 1}/${totalSegs} (1080×1920 • ${targetFps} FPS)...`,
       });
-      await execFileAsync("ffmpeg", ffArgs, { timeout: 120_000 });
+      await execFileAsync("ffmpeg", ffArgs, { timeout: 180_000 });
       concatSegmentPaths.push(segMp4);
     }
 
     if (manifest.outroEnabled && timeline.outroDurationSec > 0) {
       const outroMp4 = path.join(stagingDir, "norm_outro.mp4");
-      const outroFrames = Math.max(1, Math.round(timeline.outroDurationSec * FPS));
+      const outroFrames = Math.max(1, Math.round(timeline.outroDurationSec * targetFps));
       exactConcatFrames += outroFrames;
       await execFileAsync(
         "ffmpeg",
@@ -2189,17 +2442,10 @@ async function executeServerClipRenderPipeline(
           "-f",
           "lavfi",
           "-i",
-          `color=c=0x07090e:s=${W}x${H}:r=${FPS}`,
+          `color=c=0x07090e:s=${W}x${H}:r=${targetFps}`,
           "-frames:v",
           String(outroFrames),
-          "-c:v",
-          "libx264",
-          "-preset",
-          "ultrafast",
-          "-crf",
-          "14",
-          "-pix_fmt",
-          "yuv420p",
+          ...segVideoEncArgs,
           outroMp4,
         ],
         { timeout: 30_000 },
@@ -2216,8 +2462,8 @@ async function executeServerClipRenderPipeline(
 
     // 5. Composite TikTok Safe-Zone Editorial HUD + Kinetic Subtitles + Master 48kHz Audio into Final MP4
     const totalFrames = Math.max(
-      FPS,
-      exactConcatFrames > 0 ? exactConcatFrames : Math.ceil(timeline.totalDurationSec * FPS),
+      targetFps,
+      exactConcatFrames > 0 ? exactConcatFrames : Math.ceil(timeline.totalDurationSec * targetFps),
     );
     const finalMp4Path = path.join(RENDERS_DIR, `${jobId}.mp4`);
     const finalCoverPath = path.join(RENDERS_DIR, `${jobId}_cover.jpg`);
@@ -2227,8 +2473,50 @@ async function executeServerClipRenderPipeline(
 
     updateState({
       progress: 70,
-      stageMessage: "Вграждане на TikTok Safe-Zone субтитри, брандинг и 256kbps Cinema AAC звук...",
+      stageMessage: `${gpuLabel}: Вграждане на HUD, субтитри и 256kbps AAC звук (${targetFps} FPS)...`,
     });
+
+    const finalVideoEncArgs = useNvenc
+      ? [
+          "-c:v",
+          "h264_nvenc",
+          "-preset",
+          "p5",
+          "-tune",
+          "hq",
+          "-rc",
+          "vbr",
+          "-cq",
+          "17",
+          "-b:v",
+          targetFps >= 50 ? "18M" : "14M",
+          "-maxrate",
+          targetFps >= 50 ? "24M" : "18M",
+          "-bufsize",
+          "36M",
+          "-profile:v",
+          "high",
+          "-bf",
+          "0",
+          "-g",
+          String(targetFps * 2),
+        ]
+      : [
+          "-c:v",
+          "libx264",
+          "-preset",
+          "veryfast",
+          "-crf",
+          "16",
+          "-profile:v",
+          "high",
+          "-level",
+          targetFps >= 50 ? "5.1" : "5.0",
+          "-bf",
+          "0",
+          "-g",
+          String(targetFps * 2),
+        ];
 
     await new Promise<void>((resolve, reject) => {
       const ff = spawn(
@@ -2250,7 +2538,7 @@ async function executeServerClipRenderPipeline(
           "-s",
           `${W}x${H}`,
           "-r",
-          String(FPS),
+          String(targetFps),
           "-i",
           "pipe:0",
           "-i",
@@ -2263,16 +2551,7 @@ async function executeServerClipRenderPipeline(
           "2:a:0",
           "-frames:v",
           String(totalFrames),
-          "-c:v",
-          "libx264",
-          "-preset",
-          "veryfast",
-          "-crf",
-          "15",
-          "-profile:v",
-          "high",
-          "-level",
-          "5.0",
+          ...finalVideoEncArgs,
           "-c:a",
           "aac",
           "-b:a",
@@ -2308,20 +2587,18 @@ async function executeServerClipRenderPipeline(
       void (async () => {
         const hudCanvas = createCanvas(W, H);
         const hudCtx = hudCanvas.getContext("2d");
+        let lastHudKey: string | null = null;
+        let cachedHudRgba: Buffer | null = null;
 
         try {
           for (let f = 0; f < totalFrames; f++) {
             if (stdinClosed || ff.exitCode !== null || ff.killed || !ff.stdin.writable) {
               break;
             }
-            const t = f / FPS;
-            drawServerHudFrame({
-              ctx: hudCtx,
+            const t = f / targetFps;
+            const hudKey = computeDeterministicServerHudCacheKey({
               t,
               timeline,
-              car: matchedCar,
-              customTitle: manifest.customTitle,
-              customPriceEur: manifest.customPriceEur,
               brandingEnabled: manifest.brandingEnabled,
               zoneIndicatorEnabled: manifest.zoneIndicatorEnabled !== false,
               subtitlesEnabled: manifest.subtitlesEnabled,
@@ -2329,10 +2606,34 @@ async function executeServerClipRenderPipeline(
               carSoundConfig: manifest.carSoundConfig,
               cues: subtitleCues,
               clipsByIdx,
-              phone,
-              address,
             });
-            const rawRgba = hudCanvas.data();
+
+            let rawRgba: Buffer;
+            if (hudKey !== null && hudKey === lastHudKey && cachedHudRgba) {
+              rawRgba = cachedHudRgba;
+            } else {
+              drawServerHudFrame({
+                ctx: hudCtx,
+                t,
+                timeline,
+                car: matchedCar,
+                customTitle: manifest.customTitle,
+                customPriceEur: manifest.customPriceEur,
+                brandingEnabled: manifest.brandingEnabled,
+                zoneIndicatorEnabled: manifest.zoneIndicatorEnabled !== false,
+                subtitlesEnabled: manifest.subtitlesEnabled,
+                outroEnabled: manifest.outroEnabled,
+                carSoundConfig: manifest.carSoundConfig,
+                cues: subtitleCues,
+                clipsByIdx,
+                phone,
+                address,
+              });
+              rawRgba = hudCanvas.data();
+              lastHudKey = hudKey;
+              cachedHudRgba = hudKey !== null ? rawRgba : null;
+            }
+
             const canContinue = ff.stdin.write(rawRgba);
             if (!canContinue && !stdinClosed && ff.exitCode === null && ff.stdin.writable) {
               await new Promise<void>((res) => {
@@ -2349,10 +2650,10 @@ async function executeServerClipRenderPipeline(
                 ff.once("close", done);
               });
             }
-            if (f % 30 === 0 || f === totalFrames - 1) {
+            if (f % targetFps === 0 || f === totalFrames - 1) {
               updateState({
                 progress: Math.min(97, 70 + Math.round(((f + 1) / totalFrames) * 27)),
-                stageMessage: `Сървърен H.264 рендер: кадър ${f + 1}/${totalFrames} (работи и при затворен Safari)...`,
+                stageMessage: `${gpuLabel} (${targetFps} FPS): кадър ${f + 1}/${totalFrames} (работи и при затворен Safari)...`,
               });
             }
           }
@@ -2391,7 +2692,9 @@ async function executeServerClipRenderPipeline(
     const videoSha256 = await computeFileSha256(finalMp4Path);
     const completedJob: RenderedVideoJob = {
       ...entry.job,
-      ttsEngineUsed: `${ttsLabel} • ${timeline.includedClipIndices.length} клипа (Сървърен рендер)`,
+      fps: targetFps,
+      cloudProvider: useNvenc ? "colab_gpu" : entry.job.cloudProvider || "node_server",
+      ttsEngineUsed: `${ttsLabel} • ${timeline.includedClipIndices.length} клипа (${targetFps} FPS • ${gpuLabel})`,
       status: "completed",
       progress: 100,
       stageMessage: "Готово!",
@@ -2420,6 +2723,8 @@ async function executeServerClipRenderPipeline(
     onJobTrack?.(failedJob);
   } finally {
     activeServerClipJobs.delete(jobId);
-    await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+    if (!entry.preserveStagingOnFinish) {
+      await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+    }
   }
 }

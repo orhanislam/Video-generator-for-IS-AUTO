@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+# IS AUTO Varna — 1-Click Google Colab NVIDIA T4 GPU 60 FPS Render Worker
+# Launches the Node.js + FFmpeg h264_nvenc 60 FPS server on Google Colab GPU,
+# exposes a free HTTPS Cloudflare Tunnel (`https://*.trycloudflare.com`),
+# and optionally auto-registers the live GPU URL to `cloud-renders-vault/gpu-worker.json`
+# so iPhone Safari connects to the T4 GPU automatically without copy-pasting URLs!
+
+set -euo pipefail
+
+REPO_SLUG="${GITHUB_REPO_SLUG:-orhanislam/Video-generator-for-IS-AUTO}"
+PORT="${PORT:-3030}"
+
+echo "=================================================================="
+echo "⚡ IS AUTO ВАРНА — GOOGLE COLAB NVIDIA GPU 60 FPS RENDER SERVER ⚡"
+echo "=================================================================="
+
+if command -v nvidia-smi >/dev/null 2>&1; then
+  echo "🟢 Открито NVIDIA GPU:"
+  nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader || true
+else
+  echo "⚠️ ВНИМАНИЕ: Не е открито NVIDIA GPU! В Google Colab изберете:"
+  echo "   Runtime -> Change runtime type -> Hardware accelerator: T4 GPU"
+fi
+
+echo "📦 Инсталиране на FFmpeg, кирилски шрифтове, Edge-TTS, Node.js 22 и Cloudflare Tunnel..."
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+apt-get install -y -qq ffmpeg fonts-roboto fonts-dejavu-core curl ca-certificates python3-pip >/dev/null
+pip3 install --quiet --break-system-packages edge-tts 2>/dev/null || pip3 install --quiet edge-tts
+
+# Ensure Node.js >= 20 (install Node 22 if missing or older)
+NEED_NODE=1
+if command -v node >/dev/null 2>&1; then
+  NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)"
+  if [ "${NODE_MAJOR:-0}" -ge 20 ]; then
+    NEED_NODE=0
+  fi
+fi
+if [ "$NEED_NODE" -eq 1 ]; then
+  curl -fsSL https://deb.nodesource.com/setup_22.x | bash - >/dev/null
+  apt-get install -y -qq nodejs >/dev/null
+fi
+
+if ! command -v cloudflared >/dev/null 2>&1; then
+  curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
+    -o /usr/local/bin/cloudflared
+  chmod +x /usr/local/bin/cloudflared
+fi
+
+echo "🔧 Инсталиране на пакетите на IS AUTO Studio..."
+npm install --no-audit --no-fund --loglevel=error
+npm run build
+
+echo "🚀 Стартиране на 60 FPS NVENC GPU рендер сървъра на порт ${PORT}..."
+NODE_ENV=production PORT="${PORT}" nohup npm start >/tmp/isauto-gpu-server.log 2>&1 &
+SERVER_PID=$!
+
+for _ in $(seq 1 30); do
+  if curl -fsS "http://127.0.0.1:${PORT}/api/health" >/tmp/isauto-health.json 2>/dev/null; then
+    break
+  fi
+  sleep 1
+done
+
+echo "🔍 Статус на рендер двигателя:"
+cat /tmp/isauto-health.json || true
+echo ""
+
+rm -f /tmp/cloudflared-isauto.log
+nohup cloudflared tunnel --no-autoupdate --url "http://127.0.0.1:${PORT}" >/tmp/cloudflared-isauto.log 2>&1 &
+TUNNEL_PID=$!
+
+TUNNEL_URL=""
+for _ in $(seq 1 40); do
+  TUNNEL_URL="$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared-isauto.log | head -n 1 || true)"
+  if [ -n "$TUNNEL_URL" ]; then
+    break
+  fi
+  sleep 1
+done
+
+if [ -z "$TUNNEL_URL" ]; then
+  echo "❌ Неуспешно отваряне на Cloudflare HTTPS тунел. Лог:"
+  cat /tmp/cloudflared-isauto.log || true
+  kill "$SERVER_PID" 2>/dev/null || true
+  exit 1
+fi
+
+# Optional Zero-Copy-Paste Auto-Discovery: publish live GPU tunnel URL to `cloud-renders-vault/gpu-worker.json`
+if [ -n "${GITHUB_TOKEN:-}" ]; then
+  echo "☁️ Автоматично свързване на Google Colab GPU със сайта (${REPO_SLUG})..."
+  TMP_VAULT="$(mktemp -d)"
+  if git clone --branch cloud-renders-vault --single-branch --depth 1 \
+    "https://x-access-token:${GITHUB_TOKEN}@github.com/${REPO_SLUG}.git" \
+    "$TMP_VAULT/vault" 2>/dev/null; then
+    rm -rf "$TMP_VAULT/vault/.git"
+  else
+    mkdir -p "$TMP_VAULT/vault"
+  fi
+
+  GPU_NAME_DETECTED="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n 1 || echo 'Google Colab GPU')"
+  NOW_MS="$(node -p 'Date.now()')"
+  cat > "$TMP_VAULT/vault/gpu-worker.json" <<EOF
+{
+  "url": "${TUNNEL_URL}",
+  "gpuName": "${GPU_NAME_DETECTED}",
+  "fps": 60,
+  "updatedAt": ${NOW_MS}
+}
+EOF
+
+  pushd "$TMP_VAULT/vault" >/dev/null
+  git init -q
+  git checkout -q --orphan cloud-renders-vault
+  git config user.name "is-auto-colab-gpu[bot]"
+  git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+  git add -A
+  git commit -q -m "chore(colab-gpu): register live T4 GPU worker tunnel" || true
+  if git push -f "https://x-access-token:${GITHUB_TOKEN}@github.com/${REPO_SLUG}.git" cloud-renders-vault:cloud-renders-vault >/dev/null 2>&1; then
+    echo "✅ АВТОМАТИЧНО СВЪРЗАН! Отворете сайта от iPhone — T4 GPU сървърът вече се засича автоматично!"
+  else
+    echo "⚠️ Автоматичната регистрация през GITHUB_TOKEN не успя — поставете линка по-долу ръчно в Настройки."
+  fi
+  popd >/dev/null
+  rm -rf "$TMP_VAULT"
+fi
+
+echo ""
+echo "=================================================================="
+echo "✅ ГОТОВО! ВАШИЯТ GOOGLE COLAB 60 FPS GPU СЪРВЪР Е ОНЛАЙН:"
+echo ""
+echo "   🔗 Облачен GPU URL:  ${TUNNEL_URL}"
+echo ""
+echo "📱 Инструкция за iPhone:"
+echo "   1. Ако сте въвели GITHUB_TOKEN по-горе — сайтът ВЕЧЕ е свързан автоматично!"
+echo "   2. Или поставете ${TUNNEL_URL} в полето 'Облачен FFmpeg / Colab GPU Сървър URL' в Настройки."
+echo "   3. След като натиснете Рендирай на iPhone (и стигне 20%), можете да затворите Safari!"
+echo "   4. Когато затворите този Colab таб, сайтът автоматично превключва към 24/7 GitHub Облачния Рендер!"
+echo "=================================================================="
+
+trap 'kill "$TUNNEL_PID" "$SERVER_PID" 2>/dev/null || true' EXIT INT TERM
+wait "$SERVER_PID"

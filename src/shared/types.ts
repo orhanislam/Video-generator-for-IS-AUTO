@@ -177,6 +177,7 @@ export interface RenderRequest {
   framingMode: VideoFramingMode;
   ttsEngine: TtsEngineType;
   voiceName?: string;
+  targetFps?: 30 | 60;
   branding: BrandingConfig;
   isAutopilot?: boolean;
   scheduleSlotKey?: string;
@@ -191,6 +192,7 @@ export interface RenderedVideoJob {
   sourceUrl: string;
   aspectRatio: VideoAspectRatio;
   framingMode: VideoFramingMode;
+  fps?: number;
   ttsEngineUsed: string;
   status: "queued" | "synthesizing_tts" | "rendering_video" | "completed" | "failed";
   progress: number; // 0..100
@@ -199,6 +201,7 @@ export interface RenderedVideoJob {
   wordTimings: WordTiming[];
   durationSec: number;
   videoUrl?: string;
+  videoParts?: string[];
   videoMimeType?: string;
   coverUrl?: string;
   audioUrl?: string;
@@ -210,6 +213,7 @@ export interface RenderedVideoJob {
   completedAt?: number;
   isAutopilot: boolean;
   scheduleSlotKey?: string;
+  cloudProvider?: "node_server" | "colab_gpu" | "github_actions";
   error?: string;
   uploadPostPublished?: boolean;
   uploadPostRequestId?: string;
@@ -267,6 +271,11 @@ export interface StudioSettings {
   hasElevenLabsApiKey?: boolean;
   elevenLabsVoiceId: string;
   cloudRenderServerUrl?: string;
+  githubCloudRenderToken?: string;
+  hasGithubCloudRenderToken?: boolean;
+  githubCloudRenderRepo?: string;
+  preferCloudRender24x7?: boolean;
+  defaultRenderFps?: 30 | 60;
   defaultAspectRatio: VideoAspectRatio;
   defaultFramingMode: VideoFramingMode;
   branding: BrandingConfig;

@@ -738,8 +738,10 @@ async function runTests() {
       "seekFastForRender must never short-circuit on synchronous video.currentTime before WebKit decodes the target frame",
     );
     assert.ok(
-      clipRendererSrc.includes("skipHdrDolbyVision: isIosEngine"),
-      "iOS 10-bit HDR/Dolby Vision clips must route through native tone-mapped AVPlayer forward streaming",
+      clipRendererSrc.includes("skipHdrDolbyVision: false") &&
+        demuxerSrc.includes("stripDolbyVisionRpuNalusFromHevcSample") &&
+        !clipRendererSrc.includes("await advanceVideoForwardViaPlay("),
+      "iOS 10-bit HDR/Dolby Vision clips must decode via Tier 1 WebCodecs with RPU NALU stripping (never play/pause overshoot oscillation)",
     );
     assert.ok(
       demuxerSrc.includes("framesToPreRoll * 22") &&

@@ -53,6 +53,10 @@ export const DEFAULT_SETTINGS: StudioSettings = {
   geminiVoiceName: "Charon",
   elevenLabsApiKey: process.env.ELEVENLABS_API_KEY || "",
   elevenLabsVoiceId: process.env.ELEVENLABS_VOICE_ID || "pNInz6obpgDQGcFmaJgB",
+  githubCloudRenderToken: "",
+  githubCloudRenderRepo: "orhanislam/Video-generator-for-IS-AUTO",
+  preferCloudRender24x7: true,
+  defaultRenderFps: 60,
   defaultAspectRatio: "9:16",
   defaultFramingMode: "cinema_stage",
   branding: {
@@ -166,6 +170,11 @@ export async function saveSettings(patch: Partial<StudioSettings>): Promise<Stud
     : patch.elevenLabsApiKey !== undefined
       ? patch.elevenLabsApiKey.trim()
       : current.elevenLabsApiKey;
+  const nextGithubToken = isMaskedSecret(patch.githubCloudRenderToken)
+    ? current.githubCloudRenderToken || ""
+    : patch.githubCloudRenderToken !== undefined
+      ? patch.githubCloudRenderToken.trim()
+      : current.githubCloudRenderToken || "";
 
   const explicitEngineChange =
     patch.ttsEngine !== undefined && patch.ttsEngine !== current.ttsEngine;
@@ -187,6 +196,7 @@ export async function saveSettings(patch: Partial<StudioSettings>): Promise<Stud
     googleCloudTtsApiKey: nextCloudKey,
     geminiApiKey: nextGeminiKey,
     elevenLabsApiKey: nextElevenKey,
+    githubCloudRenderToken: nextGithubToken,
     branding: {
       ...current.branding,
       ...(patch.branding || {}),
@@ -200,6 +210,7 @@ export function toClientSafeSettings(s: StudioSettings): StudioSettings {
   const hasCloud = Boolean(s.googleCloudTtsApiKey && s.googleCloudTtsApiKey.trim().length > 0);
   const hasGemini = Boolean(s.geminiApiKey && s.geminiApiKey.trim().length > 0);
   const hasEleven = Boolean(s.elevenLabsApiKey && s.elevenLabsApiKey.trim().length > 0);
+  const hasGh = Boolean(s.githubCloudRenderToken && s.githubCloudRenderToken.trim().length > 0);
   return {
     ...s,
     googleCloudTtsApiKey: hasCloud ? MASKED_SECRET : "",
@@ -208,6 +219,8 @@ export function toClientSafeSettings(s: StudioSettings): StudioSettings {
     hasGeminiApiKey: hasGemini,
     elevenLabsApiKey: hasEleven ? MASKED_SECRET : "",
     hasElevenLabsApiKey: hasEleven,
+    githubCloudRenderToken: hasGh ? MASKED_SECRET : "",
+    hasGithubCloudRenderToken: hasGh,
   };
 }
 

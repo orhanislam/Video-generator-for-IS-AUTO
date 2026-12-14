@@ -35,6 +35,7 @@ import {
   RENDERS_DIR,
   saveJob,
 } from "./storage.js";
+import { detectServerFfmpegGpuSupport } from "./clip-director-server-renderer.js";
 import { synthesizeSegmentedNarration, writeWavAndMp3Master } from "./tts-engine.js";
 
 // Register system Cyrillic-capable fonts under distinct Bold vs Regular family names so @napi-rs/canvas renders true bold glyphs
@@ -989,14 +990,15 @@ export async function renderCarCommercialVideo(
   car: CarListing,
   req: RenderRequest,
   onProgress?: (job: RenderedVideoJob) => void,
+  customJobId?: string,
 ): Promise<RenderedVideoJob> {
   await ensureDataDirs();
   const settings = await readSettings();
 
-  const jobId = `job_${car.id}_${Date.now()}`;
+  const jobId = customJobId || `job_${car.id}_${Date.now()}`;
   const W = req.aspectRatio === "9:16" ? 1080 : 1920;
   const H = req.aspectRatio === "9:16" ? 1920 : 1080;
-  const FPS = 30;
+  const FPS = req.targetFps === 30 ? 30 : 60;
 
   const masterAudioPath = path.join(RENDERS_DIR, `${jobId}.mp3`);
   const outputMp4Path = path.join(RENDERS_DIR, `${jobId}.mp4`);
@@ -1014,6 +1016,7 @@ export async function renderCarCommercialVideo(
     sourceUrl: car.sourceUrl,
     aspectRatio: req.aspectRatio,
     framingMode: req.framingMode,
+    fps: FPS,
     ttsEngineUsed: req.ttsEngine,
     status: "synthesizing_tts",
     progress: 8,
@@ -1181,7 +1184,9 @@ export async function renderCarCommercialVideo(
       outputCoverPath,
     });
 
-    // Step 4: Pipe 30fps RGBA frames into FFmpeg True H.264 High@L4.1 MP4 encoder
+    // Step 4: Pipe 60fps/30fps RGBA frames into FFmpeg NVIDIA NVENC GPU or H.264 High@L5.1 MP4 encoder
+    const gpuCap = await detectServerFfmpegGpuSupport();
+    const useNvenc = gpuCap.gpuAccelerated;
     const phrases = groupWordsIntoSubtitlePhrases(
       narration.wordTimings,
       req.aspectRatio === "9:16" ? 3 : 5,
@@ -1189,6 +1194,52 @@ export async function renderCarCommercialVideo(
 
     const canvas = createCanvas(W, H);
     const ctx = canvas.getContext("2d");
+
+    const videoCodecArgs = useNvenc
+      ? [
+          "-c:v",
+          "h264_nvenc",
+          "-preset",
+          "p5",
+          "-tune",
+          "hq",
+          "-rc",
+          "vbr",
+          "-cq",
+          "18",
+          "-b:v",
+          FPS >= 50 ? "15M" : "12M",
+          "-maxrate",
+          FPS >= 50 ? "20M" : "16M",
+          "-bufsize",
+          "30M",
+          "-profile:v",
+          "high",
+          "-bf",
+          "0",
+          "-pix_fmt",
+          "yuv420p",
+        ]
+      : [
+          "-c:v",
+          "libx264",
+          "-preset",
+          "veryfast",
+          "-profile:v",
+          "high",
+          "-level",
+          FPS >= 50 ? "5.1" : "4.2",
+          "-crf",
+          "18",
+          "-maxrate",
+          FPS >= 50 ? "16M" : "12M",
+          "-bufsize",
+          "28M",
+          "-bf",
+          "0",
+          "-pix_fmt",
+          "yuv420p",
+        ];
 
     await new Promise<void>((resolve, reject) => {
       const ff = spawn(
@@ -1211,22 +1262,7 @@ export async function renderCarCommercialVideo(
           "0:v:0",
           "-map",
           "1:a:0",
-          "-c:v",
-          "libx264",
-          "-preset",
-          "veryfast",
-          "-profile:v",
-          "high",
-          "-level",
-          "4.1",
-          "-crf",
-          "19",
-          "-maxrate",
-          "12M",
-          "-bufsize",
-          "24M",
-          "-pix_fmt",
-          "yuv420p",
+          ...videoCodecArgs,
           "-c:a",
           "aac",
           "-b:a",
@@ -1278,9 +1314,9 @@ export async function renderCarCommercialVideo(
               await new Promise<void>((r) => ff.stdin.once("drain", r));
             }
 
-            if (f % 30 === 0 || f === totalFrames - 1) {
+            if (f % FPS === 0 || f === totalFrames - 1) {
               job.progress = Math.min(97, 32 + Math.round(((f + 1) / totalFrames) * 65));
-              job.stageMessage = `Рендиране на 1080p HD видео (${Math.round(((f + 1) / totalFrames) * 100)}%)...`;
+              job.stageMessage = `Рендиране на 1080p • ${FPS} FPS видео (${Math.round(((f + 1) / totalFrames) * 100)}%)...`;
               onProgress?.(job);
             }
           }

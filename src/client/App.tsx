@@ -46,6 +46,12 @@ import {
   loadPendingRenderCheckpoint,
   type PendingPhotoRenderCheckpoint,
 } from "./rendered-videos-store";
+import {
+  DEFAULT_GITHUB_CLOUD_REPO,
+  pollGitHubCloudRenderJobToCompletion,
+  readPendingGitHubCloudJobs,
+  syncCompletedGitHubCloudRendersToVault,
+} from "./github-cloud-render-client";
 import { downloadMediaSafely } from "./video-download";
 
 type StudioTab = "inventory" | "prices" | "studio" | "autopilot" | "archive";
@@ -197,6 +203,11 @@ export const App: React.FC = () => {
     void loadBootstrap();
   }, []);
 
+  const handleSaveSettings = async (patch: Partial<StudioSettings>) => {
+    const res = await studioApi.saveSettings(patch);
+    setSettings(res.settings);
+  };
+
   const handleCancelPhotoResumeRender = () => {
     photoResumeAbortRef.current?.abort();
     photoResumeAbortRef.current = null;
@@ -212,23 +223,48 @@ export const App: React.FC = () => {
     setPhotoResumeProgress({
       active: true,
       pct: Math.max(5, cp.lastPct || 8),
-      stage: "Автоматично довършвам прекъснатото рендиране след отваряне на браузъра...",
+      stage: cp.cloudJobId
+        ? "☁️ Свързвам се с 24/7 Облака за изтегляне на готовото 60 FPS видео..."
+        : "Автоматично довършвам прекъснатото рендиране след отваряне на браузъра...",
       title: cp.carTitle || "IS AUTO Варна",
     });
     try {
-      const res = await studioApi.renderVideo(
-        cp.request,
-        (pct, stage) => {
-          setPhotoResumeProgress({
-            active: true,
-            pct,
-            stage,
-            title: cp.carTitle || "IS AUTO Варна",
-          });
-        },
-        abortCtrl.signal,
-      );
-      setJobs((prev) => [res.job, ...prev.filter((j) => j.id !== res.job.id)]);
+      let finishedJob: RenderedVideoJob;
+      if (cp.cloudJobId && cp.cloudServerUrl?.startsWith("github:")) {
+        const ghRepo = cp.cloudServerUrl.slice("github:".length) || DEFAULT_GITHUB_CLOUD_REPO;
+        const completed = await pollGitHubCloudRenderJobToCompletion({
+          repo: ghRepo,
+          token: settings?.githubCloudRenderToken,
+          jobId: cp.cloudJobId,
+          abortSignal: abortCtrl.signal,
+          onProgress: (pct, stage) => {
+            setPhotoResumeProgress({
+              active: true,
+              pct,
+              stage,
+              title: cp.carTitle || "IS AUTO Варна",
+            });
+          },
+        });
+        await clearPendingRenderCheckpoint("photo_studio");
+        await studioApi.recordClientJob(completed.job).catch(() => {});
+        finishedJob = completed.job;
+      } else {
+        const res = await studioApi.renderVideo(
+          cp.request,
+          (pct, stage) => {
+            setPhotoResumeProgress({
+              active: true,
+              pct,
+              stage,
+              title: cp.carTitle || "IS AUTO Варна",
+            });
+          },
+          abortCtrl.signal,
+        );
+        finishedJob = res.job;
+      }
+      setJobs((prev) => [finishedJob, ...prev.filter((j) => j.id !== finishedJob.id)]);
       setDismissedReadyJobId(null);
       setQuickVideoPreviewOpen(true);
     } catch (err: any) {
@@ -262,6 +298,55 @@ export const App: React.FC = () => {
       }
     })();
   }, [loading, runtimeMode]);
+
+  // Auto-sync finished 24/7 GitHub Cloud renders into IndexedDB vault whenever the user opens or returns to Safari!
+  useEffect(() => {
+    if (loading || !settings) return;
+    let syncing = false;
+    const runVaultSync = async () => {
+      if (syncing) return;
+      syncing = true;
+      try {
+        const synced = await syncCompletedGitHubCloudRendersToVault(settings);
+        if (synced.length > 0) {
+          for (const job of synced) {
+            await studioApi.recordClientJob(job).catch(() => {});
+          }
+          setJobs((prev) => {
+            const syncedIds = new Set(synced.map((s) => s.id));
+            return [...synced, ...prev.filter((j) => !syncedIds.has(j.id))];
+          });
+          setDismissedReadyJobId(null);
+          showTemporaryNotice(
+            `✅ ${synced.length === 1 ? "Готово 60 FPS видео от 24/7 Облака е изтеглено" : `${synced.length} готови 60 FPS видеа от 24/7 Облака са изтеглени`} и запазени на устройството!`,
+          );
+        }
+      } catch {
+      } finally {
+        syncing = false;
+      }
+    };
+
+    void runVaultSync();
+
+    const onVisChange = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "visible") {
+        void runVaultSync();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisChange);
+
+    const intervalId = window.setInterval(() => {
+      if (readPendingGitHubCloudJobs().length > 0) {
+        void runVaultSync();
+      }
+    }, 20_000);
+
+    return () => {
+      document.removeEventListener("visibilitychange", onVisChange);
+      window.clearInterval(intervalId);
+    };
+  }, [loading, settings?.githubCloudRenderToken, settings?.githubCloudRenderRepo]);
 
   // Poll active server-side in-flight renders when user reopens browser mid-render in node_server mode
   const hasInFlightServerJob = useMemo(
@@ -1181,6 +1266,7 @@ export const App: React.FC = () => {
                 inventory={inventory}
                 settings={settings}
                 onSelectCar={(c) => setSelectedCarId(c ? c.id : null)}
+                onSaveSettings={handleSaveSettings}
                 embeddedInInventory={activeTab === "inventory"}
                 onCollapseInline={() => setInlineRendererOpen(false)}
                 onAutoRestoreInline={(restoredCarId) => {
@@ -1285,10 +1371,7 @@ export const App: React.FC = () => {
               <ArchiveAndSettingsView
                 jobs={jobs}
                 settings={settings}
-                onSaveSettings={async (patch) => {
-                  const res = await studioApi.saveSettings(patch);
-                  setSettings(res.settings);
-                }}
+                onSaveSettings={handleSaveSettings}
                 onPublishJob={handlePublishJob}
                 onDeleteJob={handleDeleteJob}
                 onClearAllJobs={handleClearAllDownloads}

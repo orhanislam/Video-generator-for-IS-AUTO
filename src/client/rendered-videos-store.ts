@@ -91,6 +91,7 @@ export interface PendingClipRenderCheckpoint {
   subtitlesEnabled: boolean;
   outroEnabled: boolean;
   speedRampsEnabled?: boolean;
+  targetFps?: 30 | 60;
 }
 
 export interface PendingPhotoRenderCheckpoint {
