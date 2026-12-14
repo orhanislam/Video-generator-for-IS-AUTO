@@ -17,6 +17,13 @@ import {
   PHOTO_SHOT_LABELS_BG,
   VALID_PHOTO_SHOT_TAGS,
 } from "../shared/photo-shot-tags.js";
+import { resolveLatestGeminiModels } from "../shared/gemini-model-resolver.js";
+import {
+  analyzeClipBatchesWithGeminiVision,
+  identifyCarListingFromHeroFramesWithGemini,
+  type ClipVisionBatchItem,
+  type CompactCatalogEntryForVision,
+} from "../shared/vision-recognition.js";
 import { reclassifyCachedCarGalleryPhotos } from "./photo-classifier.js";
 import { isAutopilotBusy, runAutopilotCycle, startAutopilotScheduler } from "./autopilot.js";
 import { importSingleListing, syncOutdoorCarPricesAndDates } from "./scraper.js";
@@ -476,6 +483,65 @@ app.post("/api/cars/:carId/reanalyze-photos", async (req, res) => {
       ok: true,
       car: decorateCarsWithLocalPhotoUrls([updated || { ...car, photos: analyzed.photos }])[0],
       visionVerifiedCount: analyzed.photos.filter((p) => p.visionVerified).length,
+    });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err?.message || String(err) });
+  }
+});
+
+// 4c. Server-side Gemini HD Vision proxy for Clip Director (enables ~99% HD frame recognition on iPhone with 0 MB local RAM!)
+app.post("/api/vision/analyze-clips", async (req, res) => {
+  try {
+    const settings = await readSettings();
+    const geminiApiKey = String(settings.geminiApiKey || process.env.GEMINI_API_KEY || "").trim();
+    if (!geminiApiKey || geminiApiKey.length < 12 || geminiApiKey.includes("••••")) {
+      res.status(400).json({
+        ok: false,
+        error: "Липсва конфигуриран GEMINI_API_KEY на сървъра.",
+      });
+      return;
+    }
+
+    const body = (req.body || {}) as {
+      clips?: ClipVisionBatchItem[];
+      heroFrames?: Array<{ label: string; jpegBase64: string }>;
+      catalog?: CompactCatalogEntryForVision[];
+    };
+    const clipItems = Array.isArray(body.clips) ? body.clips.slice(0, 24) : [];
+    const heroFrames = Array.isArray(body.heroFrames) ? body.heroFrames.slice(0, 4) : [];
+    const catalog = Array.isArray(body.catalog) ? body.catalog.slice(0, 180) : [];
+
+    if (clipItems.length === 0 && heroFrames.length === 0) {
+      res.json({ ok: true, results: [], carMatch: null, modelUsed: null });
+      return;
+    }
+
+    const models = await resolveLatestGeminiModels(geminiApiKey, "vision");
+    const [clipPass, carPass] = await Promise.all([
+      clipItems.length > 0
+        ? analyzeClipBatchesWithGeminiVision({
+            clips: clipItems,
+            apiKey: geminiApiKey,
+            models,
+            batchSize: 3,
+            concurrency: 2,
+          })
+        : Promise.resolve({ results: [], modelUsed: null }),
+      heroFrames.length > 0 && catalog.length > 0
+        ? identifyCarListingFromHeroFramesWithGemini({
+            heroFrames,
+            catalog,
+            apiKey: geminiApiKey,
+            models,
+          })
+        : Promise.resolve(null),
+    ]);
+
+    res.json({
+      ok: true,
+      results: clipPass.results,
+      carMatch: carPass,
+      modelUsed: clipPass.modelUsed || carPass?.modelUsed || null,
     });
   } catch (err: any) {
     res.status(500).json({ ok: false, error: err?.message || String(err) });

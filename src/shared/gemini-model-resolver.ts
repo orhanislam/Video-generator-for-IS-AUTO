@@ -5,7 +5,7 @@
  * endpoints are always selected automatically without breaking when preview models retire.
  */
 
-export type GeminiModelSurface = "tts" | "chat" | "chat_pro";
+export type GeminiModelSurface = "tts" | "chat" | "chat_pro" | "vision";
 
 export interface TextScriptModelOptionBg {
   id: string;
@@ -120,6 +120,20 @@ export const FALLBACK_GEMINI_CHAT_MODELS = [
   "gemini-2.5-flash",
 ];
 
+/**
+ * High-accuracy, Free-Tier-capable Vision models for automotive frame & photo recognition.
+ * Prioritizes Gemini 4 Hydrogen & Gemini 3.8 Flash (best speed/accuracy/cost for HD vision + responseSchema),
+ * with smooth fallback to Flash-Latest, 2.5 Flash, and Flash-Lite.
+ */
+export const FALLBACK_GEMINI_VISION_MODELS = [
+  "gemini-4-hydrogen",
+  "gemini-3.8-flash",
+  "gemini-3.6-flash",
+  "gemini-flash-latest",
+  "gemini-2.5-flash",
+  "gemini-3.5-flash-lite",
+];
+
 function extractModelVersionScore(modelId: string, surface?: GeminiModelSurface): number {
   const m = modelId.match(/gemini-(\d+)(?:\.(\d+))?/i);
   const base = !m
@@ -135,7 +149,7 @@ function extractModelVersionScore(modelId: string, surface?: GeminiModelSurface)
 }
 
 const NON_TEXT_CHAT_EXCLUSION_RX =
-  /tts|image|audio|live|computer-use|robotics|thinking-exp|veo|imagen/i;
+  /tts|image|audio|live|computer-use|robotics|thinking-exp|veo|imagen|omni|transcribe/i;
 
 export function rankGeminiModels(
   discovered: readonly string[],
@@ -156,6 +170,21 @@ export function rankGeminiModels(
       .filter((n) => /\bpro\b|\bultra\b/i.test(n))
       .sort((a, b) => extractModelVersionScore(b, "tts") - extractModelVersionScore(a, "tts"));
     return Array.from(new Set([...flashFirst, ...proBackup, ...FALLBACK_GEMINI_TTS_MODELS]));
+  }
+
+  if (surface === "vision") {
+    const visionCapable = clean.filter(
+      (n) =>
+        !NON_TEXT_CHAT_EXCLUSION_RX.test(n) &&
+        !/\bpro\b|\bultra\b|\bcarbon\b|\bargon\b|\bneon\b/i.test(n),
+    );
+    const fullVision = visionCapable
+      .filter((n) => /hydrogen|flash/i.test(n) && !/\blite\b/i.test(n))
+      .sort((a, b) => extractModelVersionScore(b, "vision") - extractModelVersionScore(a, "vision"));
+    const liteVision = visionCapable
+      .filter((n) => /\blite\b/i.test(n))
+      .sort((a, b) => extractModelVersionScore(b, "vision") - extractModelVersionScore(a, "vision"));
+    return Array.from(new Set([...fullVision, ...FALLBACK_GEMINI_VISION_MODELS, ...liteVision]));
   }
 
   if (surface === "chat_pro") {
@@ -196,6 +225,7 @@ export async function resolveLatestGeminiModels(
   if (!cleanKey) {
     if (surface === "tts") return [...FALLBACK_GEMINI_TTS_MODELS];
     if (surface === "chat_pro") return [...FALLBACK_GEMINI_PRO_TEXT_MODELS];
+    if (surface === "vision") return [...FALLBACK_GEMINI_VISION_MODELS];
     return [...FALLBACK_GEMINI_CHAT_MODELS];
   }
 

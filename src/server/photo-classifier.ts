@@ -20,6 +20,11 @@ import {
   scoreNoTentCanopyFromEmbeddings,
   type ShatraScoreBreakdown,
 } from "../shared/shatra-vision-prototypes.js";
+import {
+  GEMINI_PHOTO_VISION_RESPONSE_SCHEMA,
+  supportsGeminiMediaResolutionParam,
+  supportsGeminiThinkingBudgetZero,
+} from "../shared/vision-recognition.js";
 import { resolveLatestGeminiModels } from "../shared/gemini-model-resolver.js";
 import { PHOTO_CACHE_DIR, ensureDataDirs } from "./storage.js";
 
@@ -385,9 +390,9 @@ async function askGeminiNoTentTieBreaker(
 }
 
 /**
- * Multi-photo Gemini Flash Vision exact automotive classifier.
- * Inspects up to 8 resized photos per request and returns surgical-accuracy `zone`, `shotTag`, and
- * `exactBadgeBg` (e.g. "ЕКСТЕРИОР • ПРЕДЕН 3/4 ИЗГЛЕД", "ИНТЕРИОР • ЗАДНИ СЕДАЛКИ", "ИНТЕРИОР • ОЗВУЧАВАНЕ BURMESTER").
+ * Multi-photo Gemini HD Vision exact automotive classifier.
+ * Inspects up to 6 crisp 768px photos per request with `MEDIA_RESOLUTION_HIGH`, 2-step grounded
+ * observation, and strict JSON schema to return surgical-accuracy `zone`, `shotTag`, and `exactBadgeBg`.
  */
 export async function classifyCarPhotosExactWithGeminiVision(
   entries: ReadonlyArray<{ id: string; buffer: Buffer }>,
@@ -404,19 +409,13 @@ export async function classifyCarPhotosExactWithGeminiVision(
 
   let models: string[];
   try {
-    const discovered = await resolveLatestGeminiModels(cleanKey, "chat");
-    const preferred = [
-      ...discovered.filter((m) => /flash/i.test(m) && !/lite|omni|transcribe|tts/i.test(m)),
-      "gemini-2.5-flash",
-      "gemini-flash-latest",
-      ...discovered.filter((m) => /flash/i.test(m) && !/omni|transcribe|tts/i.test(m)),
-    ];
-    models = Array.from(new Set(preferred)).slice(0, 4);
+    const discovered = await resolveLatestGeminiModels(cleanKey, "vision");
+    models = Array.from(new Set(discovered)).slice(0, 4);
   } catch {
-    models = ["gemini-2.5-flash", "gemini-flash-latest"];
+    models = ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-2.5-flash", "gemini-flash-latest"];
   }
 
-  const batchSize = 8;
+  const batchSize = 6;
   for (let start = 0; start < entries.length; start += batchSize) {
     const batch = entries.slice(start, start + batchSize);
     let b64Images: string[];
@@ -425,8 +424,8 @@ export async function classifyCarPhotosExactWithGeminiVision(
         batch.map(async (item) => {
           const jpg = await sharp(item.buffer)
             .rotate()
-            .resize(512, 512, { fit: "inside", withoutEnlargement: true })
-            .jpeg({ quality: 72 })
+            .resize(768, 768, { fit: "inside", withoutEnlargement: true })
+            .jpeg({ quality: 84 })
             .toBuffer();
           return jpg.toString("base64");
         }),
@@ -436,61 +435,84 @@ export async function classifyCarPhotosExactWithGeminiVision(
     }
 
     const prompt = buildGeminiExactPhotoBatchPrompt(batch.length);
-    const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [
-      { text: prompt },
-    ];
-    for (let i = 0; i < b64Images.length; i++) {
-      parts.push({ text: `Photo index ${i}:` });
-      parts.push({ inlineData: { mimeType: "image/jpeg", data: b64Images[i] } });
-    }
 
     for (const model of models) {
-      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(cleanKey)}`;
-      const makeBody = (includeThinkingBudget: boolean) =>
-        JSON.stringify({
-          contents: [{ parts }],
-          generationConfig: {
-            temperature: 0,
-            responseMimeType: "application/json",
-            ...(includeThinkingBudget ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
-          },
-        });
+      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(cleanKey)}`;
+      const usePerPartRes = supportsGeminiMediaResolutionParam(model);
+      const makeBody = (cfg: {
+        includeSchema: boolean;
+        includeMediaResolution: boolean;
+        includeThinkingBudget: boolean;
+      }) => {
+        const parts: Array<Record<string, unknown>> = [{ text: prompt }];
+        for (let i = 0; i < b64Images.length; i++) {
+          parts.push({ text: `Photo index ${i}:` });
+          const imgPart: Record<string, unknown> = {
+            inlineData: { mimeType: "image/jpeg", data: b64Images[i] },
+          };
+          if (cfg.includeMediaResolution && usePerPartRes) {
+            imgPart.mediaResolution = { level: "media_resolution_high" };
+          }
+          parts.push(imgPart);
+        }
+        const generationConfig: Record<string, unknown> = {
+          temperature: 0,
+          responseMimeType: "application/json",
+        };
+        if (cfg.includeSchema) {
+          generationConfig.responseSchema = GEMINI_PHOTO_VISION_RESPONSE_SCHEMA;
+        }
+        if (cfg.includeMediaResolution && !usePerPartRes) {
+          generationConfig.mediaResolution = "MEDIA_RESOLUTION_HIGH";
+        }
+        if (cfg.includeThinkingBudget && supportsGeminiThinkingBudgetZero(model)) {
+          generationConfig.thinkingConfig = { thinkingBudget: 0 };
+        }
+        return JSON.stringify({ contents: [{ parts }], generationConfig });
+      };
 
-      try {
-        let res = await fetch(endpoint, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          signal: AbortSignal.timeout(25_000),
-          body: makeBody(true),
-        });
-        if (res.status === 400) {
-          res = await fetch(endpoint, {
+      const attempts = [
+        { includeSchema: true, includeMediaResolution: true, includeThinkingBudget: true },
+        { includeSchema: true, includeMediaResolution: false, includeThinkingBudget: false },
+        { includeSchema: false, includeMediaResolution: false, includeThinkingBudget: false },
+      ];
+
+      let batchSucceeded = false;
+      for (const cfg of attempts) {
+        try {
+          const res = await fetch(endpoint, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            signal: AbortSignal.timeout(25_000),
-            body: makeBody(false),
+            signal: AbortSignal.timeout(28_000),
+            body: makeBody(cfg),
           });
-        }
-        if (!res.ok) continue;
+          if (res.status === 400) continue;
+          if (!res.ok) break;
 
-        const json = (await res.json()) as any;
-        const rawText = String(json?.candidates?.[0]?.content?.parts?.[0]?.text || "").trim();
-        const parsed = parseGeminiExactPhotoBatchResponse(rawText, batch.length);
-        if (parsed.length === 0) continue;
+          const json = (await res.json()) as any;
+          const rawText = (json?.candidates?.[0]?.content?.parts || [])
+            .map((p: any) => (typeof p?.text === "string" && !p?.thought ? p.text : ""))
+            .join("")
+            .trim();
+          const parsed = parseGeminiExactPhotoBatchResponse(rawText, batch.length);
+          if (parsed.length === 0) break;
 
-        for (const item of parsed) {
-          const entry = batch[item.index];
-          if (!entry) continue;
-          resultMap.set(entry.id, {
-            zone: item.zone,
-            shotTag: item.shotTag,
-            exactBadgeBg: item.exactBadgeBg,
-          });
+          for (const item of parsed) {
+            const entry = batch[item.index];
+            if (!entry) continue;
+            resultMap.set(entry.id, {
+              zone: item.zone,
+              shotTag: item.shotTag,
+              exactBadgeBg: item.exactBadgeBg,
+            });
+          }
+          batchSucceeded = true;
+          break;
+        } catch {
+          break;
         }
-        break;
-      } catch {
-        continue;
       }
+      if (batchSucceeded) break;
     }
   }
 

@@ -1732,20 +1732,30 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
           }
         }
 
-        // Auto-upgrade Exterior/Interior/360°/HUD shot recognition in the background:
+        // Auto-upgrade Exterior/Interior/360°/HUD/Ambient shot recognition in the background:
+        // Works with BOTH client-stored GEMINI_API_KEY (Static Cloud) AND server-stored GEMINI_API_KEY (Node Server / iPhone)!
         const cleanGemKey = (st.settings.geminiApiKey || "").trim();
-        if (cleanGemKey.length >= 12 && !cleanGemKey.includes("••••")) {
+        const hasDirectKey = cleanGemKey.length >= 12 && !cleanGemKey.includes("••••");
+        const hasServerKey = Boolean(st.settings.hasGeminiApiKey);
+        if (hasDirectKey || hasServerKey) {
           const myGen = analysisAbortGenRef.current;
           setVisionBusy(true);
           try {
             const res = await autoIdentifyCarAndInteriorFromClips(
               latestClips,
               st.inventory,
-              cleanGemKey,
+              hasDirectKey ? cleanGemKey : "",
+              {
+                forceReanalyze: false,
+                serverProxyAnalyze: hasServerKey ? studioApi.analyzeClipsVision : undefined,
+                skipCarMatching: Boolean(st.selectedCar),
+              },
             );
             if (analysisAbortGenRef.current !== myGen) return;
             if (res.matches.length > 0) {
               setAutoMatches(res.matches);
+              setAutoMatchStatus(res.detectedSummaryBg);
+            } else if (res.usedGeminiVision && res.detectedSummaryBg) {
               setAutoMatchStatus(res.detectedSummaryBg);
             }
             if (Object.keys(res.clipVisionPatches).length > 0) {
@@ -1813,12 +1823,19 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
       return;
     }
     setMatchingCar(true);
-    setAutoMatchStatus("AI разпознава колата от обявите, видеата и детайлите в интериора...");
+    setAutoMatchStatus("Gemini HD Vision / SigLIP 2 анализира всеки кадър и интериора...");
     try {
+      const cleanGemKey = (settings.geminiApiKey || "").trim();
+      const hasDirectKey = cleanGemKey.length >= 12 && !cleanGemKey.includes("••••");
       const res = await autoIdentifyCarAndInteriorFromClips(
         clips,
         inventory,
-        settings.geminiApiKey,
+        hasDirectKey ? cleanGemKey : "",
+        {
+          forceReanalyze: true,
+          serverProxyAnalyze: settings.hasGeminiApiKey ? studioApi.analyzeClipsVision : undefined,
+          onStatus: (msg) => setAutoMatchStatus(msg),
+        },
       );
       setAutoMatches(res.matches);
       setAutoMatchStatus(res.detectedSummaryBg);
@@ -1831,6 +1848,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
             return patch && !c.manualZoneOverride ? { ...c, ...patch } : c;
           }),
         ).map((c, idx) => ({ ...c, clipIndex: idx }));
+        clipsRef.current = updatedClips;
         setClips(updatedClips);
       }
 
@@ -3944,7 +3962,8 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
               {!uploadQueueSnap.active && (analyzingMsg || visionBusy) && (
                 <div className="alert-banner info" style={{ fontSize: 12.5 }}>
                   <Sparkles size={15} />{" "}
-                  {analyzingMsg || "CLIP Vision разпознава екстериор и детайли в интериора по кадри..."}
+                  {analyzingMsg ||
+                    "Gemini HD Vision / SigLIP 2 разпознава кадър по кадър какво се показва..."}
                 </div>
               )}
 
@@ -4042,7 +4061,17 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                             <div className="clip-row-badges">
                               <span
                                 className={`clip-vision-pill ${isInterior ? "interior" : "exterior"}`}
-                                title={`Разпознато чрез ${clip.visionSource === "gemini_vision" ? "Gemini Vision" : clip.visionSource === "clip_neural" ? "CLIP Vision AI" : clip.visionSource === "manual" ? "ръчен избор" : "оптичен анализ"}`}
+                                title={`Разпознато чрез ${
+                                  clip.visionSource === "gemini_vision"
+                                    ? `Gemini HD Vision${clip.visionModelUsed ? ` (${clip.visionModelUsed})` : ""}`
+                                    : clip.visionSource === "siglip2_neural"
+                                      ? "SigLIP 2 Vision AI (384px)"
+                                      : clip.visionSource === "clip_neural"
+                                        ? "CLIP Vision AI"
+                                        : clip.visionSource === "manual"
+                                          ? "ръчен избор"
+                                          : "оптичен анализ"
+                                }${clip.visionDescriptionBg ? ` — ${clip.visionDescriptionBg}` : ""}`}
                               >
                                 {isInterior ? "🛋️ " : "☀ "}
                                 {badgeText}
@@ -4089,6 +4118,21 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                               )}
                             </div>
                           </div>
+
+                          {clip.visionDescriptionBg && (
+                            <div
+                              style={{
+                                fontSize: 11.5,
+                                color: "rgba(226, 232, 240, 0.78)",
+                                marginTop: 2,
+                                marginBottom: 4,
+                                lineHeight: 1.35,
+                              }}
+                              title="AI визуално описание на кадъра (2-стъпково HD разпознаване)"
+                            >
+                              👁️ {clip.visionDescriptionBg}
+                            </div>
+                          )}
 
                           {/* Interior / Exterior Vision Controls + Audio Role + Trim */}
                           <div className="clip-row-controls">

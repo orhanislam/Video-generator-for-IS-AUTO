@@ -266,6 +266,7 @@ export interface ClipKeyframeVision {
   shotTag: PhotoShotTag;
   exactBadgeBg: string;
   confidence: number;
+  visualDescriptionBg?: string;
 }
 
 export interface ClipQualitySample {
@@ -322,7 +323,10 @@ export interface ClipOpticalSummary {
   shotTag?: PhotoShotTag;
   shotLabelBg?: string;
   exactBadgeBg?: string;
-  visionSource?: "heuristic" | "clip_neural" | "gemini_vision" | "manual";
+  visionSource?: "heuristic" | "siglip2_neural" | "clip_neural" | "gemini_vision" | "manual";
+  visionDescriptionBg?: string;
+  visionModelUsed?: string;
+  visionFingerprint?: string;
   isMixedWalkaround?: boolean;
   walkaroundTransitionSec?: number | null;
   keyframeVisions?: ClipKeyframeVision[];
@@ -4888,6 +4892,8 @@ const SPECIFIC_INTERIOR_FEATURE_TAGS = new Set<PhotoShotTag>([
   "int_camera_screen",
   "int_sunroof",
   "int_gauges",
+  "int_ambient",
+  "int_audio",
 ]);
 
 /**

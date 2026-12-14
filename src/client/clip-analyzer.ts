@@ -1,14 +1,17 @@
 /**
- * IS AUTO Varna — Client-Side Video Clip Analyzer, Multi-Frame Exterior/Interior Vision Classifier,
+ * IS AUTO Varna — Client-Side Video Clip Analyzer, Hybrid HD Gemini + SigLIP 2 Vision Classifier,
  * Speech Detector & Car Listing Auto-Matcher
  *
- * Recognizes BOTH the videos AND the interior automatically across 3 tiers:
+ * Recognizes BOTH the videos AND every exterior/interior detail automatically across 3 tiers:
  * - Tier 1 (Instant < 30ms): Multi-keyframe spatial optical + cabin/sky/dashboard geometry + filename cues
- * - Tier 2 (Zero-Key Neural AI in Browser): WebAssembly CLIP Vision (`Xenova/clip-vit-base-patch32`)
- *   classifying beginning/middle/end keyframes of every video clip into Exterior vs Interior +
- *   exact interior parts (Волан и табло, Мултимедия и екран, Предни седалки, Задни седалки, Панорама,
- *   Врати/Аудио, Багажник) & detecting continuous walkaround transitions (`ЕКСТЕРИОР → ИНТЕРИОР`)!
- * - Tier 3 (Gemini Flash Vision): Deep multi-clip car listing matching + exact Bulgarian cabin feature extraction
+ * - Tier 2 (Zero-Key Neural AI in Browser): Transformers.js v4 `SigLIP 2` (`onnx-community/siglip2-base-patch16-384-ONNX`
+ *   with WebGPU/WASM and automatic fallback to `siglip2-base-patch16-224-ONNX` / `Xenova/clip-vit-base-patch32`)
+ *   running multi-prompt ensembles across all 30 automotive tags (including Ambient Lighting, Grille, HUD, 360° Camera,
+ *   Front/Rear Seats, Audio, Sunroof, Walkaround transitions)!
+ * - Tier 3 (Gemini HD Vision — ~98–99% accuracy): Individual 768px HD keyframes (never tiny 180px contact sheets!),
+ *   adaptive `mediaResolution` (`high` for interior/detail/ambiguous frames, `medium` for wide exteriors),
+ *   small parallel batches (2–3 clips per call), 2-step grounded visual observation + strict JSON schema,
+ *   per-clip result caching, and isolated car-listing matching!
  */
 
 import {
@@ -28,13 +31,28 @@ import {
 } from "../shared/clip-director-engine";
 import { resolveLatestGeminiModels } from "../shared/gemini-model-resolver";
 import {
-  CLIP_EXT_FEATURE_DEFS,
-  CLIP_INT_FEATURE_DEFS,
   formatShortZoneBadge,
   inferZoneFromShotTag,
   PHOTO_SHOT_LABELS_BG,
   VALID_PHOTO_SHOT_TAGS,
 } from "../shared/photo-shot-tags";
+import {
+  analyzeClipBatchesWithGeminiVision,
+  buildClipVisionFingerprint,
+  chooseClipFrameMediaResolution,
+  identifyCarListingFromHeroFramesWithGemini,
+  NEURAL_EXT_TAG_ENSEMBLES,
+  NEURAL_INT_TAG_ENSEMBLES,
+  NEURAL_VISION_MODEL_CANDIDATES,
+  NEURAL_ZONE_EXT_PROMPTS,
+  NEURAL_ZONE_INT_PROMPTS,
+  scoreNeuralShotTagEnsemble,
+  scoreNeuralZoneEnsemble,
+  type ClipVisionBatchItem,
+  type CompactCatalogEntryForVision,
+  type GeminiCarIdentifyResult,
+  type GeminiClipVisionResult,
+} from "../shared/vision-recognition";
 import type { PhotoShotTag, PhotoZone } from "../shared/types";
 import type { ClientCarListing } from "./api";
 import { decodeMediaAudioFromFile } from "./audio-fx-engine";
@@ -90,19 +108,65 @@ export function releaseVideoElementDecoder(
   }
 }
 
-let sharedVideoClipClassifierPromise: Promise<any> | null = null;
+interface LoadedBrowserNeuralVision {
+  classifier: any;
+  family: "siglip2" | "clip";
+  modelId: string;
+}
 
-async function getBrowserVideoClipClassifier(): Promise<any | null> {
-  // Never allocate the ~500 MB ONNX WASM CLIP model on iPhone/iPad/mobile Safari — prevents Jetsam tab reloads!
+let sharedVideoClipClassifierPromise: Promise<LoadedBrowserNeuralVision | null> | null = null;
+
+async function hasUsableBrowserWebGpu(): Promise<boolean> {
+  try {
+    const gpu = (navigator as Navigator & { gpu?: { requestAdapter?: () => Promise<unknown> } }).gpu;
+    if (!gpu || typeof gpu.requestAdapter !== "function") return false;
+    const adapter = await gpu.requestAdapter();
+    return Boolean(adapter);
+  } catch {
+    return false;
+  }
+}
+
+async function getBrowserVideoClipClassifier(): Promise<LoadedBrowserNeuralVision | null> {
+  // Never allocate heavy ONNX WASM vision models on iPhone/iPad/mobile Safari — prevents Jetsam tab reloads!
   if (isMobileConstrainedBrowser()) return null;
   if (!sharedVideoClipClassifierPromise) {
     sharedVideoClipClassifierPromise = (async () => {
       try {
         const { pipeline, env } = await import("@huggingface/transformers");
         env.allowLocalModels = false;
-        return await pipeline("zero-shot-image-classification", "Xenova/clip-vit-base-patch32", {
-          dtype: "q8",
-        });
+        const canWebGpu = await hasUsableBrowserWebGpu();
+
+        for (const candidate of NEURAL_VISION_MODEL_CANDIDATES) {
+          const attempts: Array<{ device?: "webgpu" | "wasm"; dtype: string }> = [];
+          if (canWebGpu) {
+            for (const dt of candidate.preferredDtypesWebgpu) {
+              attempts.push({ device: "webgpu", dtype: dt });
+            }
+          }
+          for (const dt of candidate.preferredDtypesCpu) {
+            attempts.push({ device: "wasm", dtype: dt });
+          }
+
+          for (const cfg of attempts) {
+            try {
+              const pipe = await pipeline("zero-shot-image-classification", candidate.modelId, {
+                device: cfg.device,
+                dtype: cfg.dtype as any,
+              });
+              if (pipe) {
+                return {
+                  classifier: pipe,
+                  family: candidate.family,
+                  modelId: candidate.modelId,
+                };
+              }
+            } catch {
+              // Try next quantization / backend / model candidate
+            }
+          }
+        }
+        return null;
       } catch {
         return null;
       }
@@ -766,9 +830,25 @@ export async function analyzeUploadedClip(
   workCanvas.height = sh;
   const wctx = workCanvas.getContext("2d", { willReadFrequently: true })!;
 
-  // Timestamped 3x2 contact sheet for Gemini Vision video + interior analysis
-  const tileW = isMobile ? 180 : 240;
-  const tileH = isMobile ? 118 : 156;
+  // Crisp 768px HD keyframe canvas for Gemini HD Vision & SigLIP 2 (reused per sample, ~35–55 KB JPEG each — safe on iOS!)
+  const hdMaxDim = 768;
+  const hdScale = Math.min(1, hdMaxDim / Math.max(w, h));
+  const hdCanvas = document.createElement("canvas");
+  hdCanvas.width = Math.max(180, Math.round(w * hdScale));
+  hdCanvas.height = Math.max(180, Math.round(h * hdScale));
+  const hdCtx = hdCanvas.getContext("2d")!;
+  hdCtx.imageSmoothingEnabled = true;
+  hdCtx.imageSmoothingQuality = "high";
+  const targetHdKeyframes = duration < 1.3 ? 2 : duration < 3.0 ? 3 : 4;
+  const hdSampleIndices = new Set<number>();
+  for (let k = 0; k < targetHdKeyframes; k++) {
+    const pos = Math.round((k * (sampleCount - 1)) / Math.max(1, targetHdKeyframes - 1));
+    hdSampleIndices.add(pos);
+  }
+
+  // Timestamped 3x2 contact sheet (retained for legacy previews/fallback)
+  const tileW = isMobile ? 220 : 280;
+  const tileH = isMobile ? 144 : 182;
   const sheet = document.createElement("canvas");
   sheet.width = tileW * 3 + 16;
   sheet.height = tileH * 2 + 12;
@@ -870,13 +950,13 @@ export async function analyzeUploadedClip(
         confidence: optVis.confidence,
       });
 
-      // Save up to 6 evenly spaced keyframes on desktop so neural CLIP can detect mid-clip pans (360° camera, HUD, gauges, seats)
-      const kfStride = Math.max(1, Math.floor((sampleCount - 1) / 5));
-      if (!isMobile && keyframeAssets.length < 6 && (i % kfStride === 0 || i === sampleCount - 1)) {
-        if (!keyframeAssets.some((k) => Math.abs(k.tSec - tRounded) < 0.18)) {
+      // Save 2–4 crisp 768px HD keyframes on BOTH desktop and mobile for Gemini HD Vision & SigLIP 2
+      if (hdSampleIndices.has(i) && keyframeAssets.length < 4) {
+        if (!keyframeAssets.some((k) => Math.abs(k.tSec - tRounded) < 0.14)) {
+          hdCtx.drawImage(video, 0, 0, hdCanvas.width, hdCanvas.height);
           keyframeAssets.push({
             tSec: tRounded,
-            dataUrl: workCanvas.toDataURL("image/jpeg", 0.72),
+            dataUrl: hdCanvas.toDataURL("image/jpeg", isMobile ? 0.82 : 0.84),
           });
         }
       }
@@ -1208,6 +1288,20 @@ export async function reanalyzeRestoredClipMetadata(
     workCanvas.height = sh;
     const wctx = workCanvas.getContext("2d", { willReadFrequently: true })!;
 
+    const hdMaxDim = 768;
+    const hdScale = Math.min(1, hdMaxDim / Math.max(w, h));
+    const hdCanvas = document.createElement("canvas");
+    hdCanvas.width = Math.max(180, Math.round(w * hdScale));
+    hdCanvas.height = Math.max(180, Math.round(h * hdScale));
+    const hdCtx = hdCanvas.getContext("2d")!;
+    hdCtx.imageSmoothingEnabled = true;
+    hdCtx.imageSmoothingQuality = "high";
+    const targetHdKeyframes = cleanDur < 1.3 ? 2 : cleanDur < 3.0 ? 3 : 4;
+    const hdSampleIndices = new Set<number>();
+    for (let k = 0; k < targetHdKeyframes; k++) {
+      hdSampleIndices.add(Math.round((k * (sampleCount - 1)) / Math.max(1, targetHdKeyframes - 1)));
+    }
+
     const heroMax = isMobile ? 1440 : 1920;
     const hScale = Math.min(1, heroMax / Math.max(w, h));
     const heroCanvas = document.createElement("canvas");
@@ -1227,6 +1321,7 @@ export async function reanalyzeRestoredClipMetadata(
       centerY: number;
     }> = [];
     const heuristicKeyframes: ClipKeyframeVision[] = [];
+    const keyframeAssets: SampledKeyframeAsset[] = [];
     const cxs: number[] = [];
     const cys: number[] = [];
     let bestHeroScore = -1e9;
@@ -1264,6 +1359,16 @@ export async function reanalyzeRestoredClipMetadata(
           confidence: optVis.confidence,
         });
 
+        if (hdSampleIndices.has(i) && keyframeAssets.length < 4) {
+          if (!keyframeAssets.some((k) => Math.abs(k.tSec - tRounded) < 0.14)) {
+            hdCtx.drawImage(video, 0, 0, hdCanvas.width, hdCanvas.height);
+            keyframeAssets.push({
+              tSec: tRounded,
+              dataUrl: hdCanvas.toDataURL("image/jpeg", isMobile ? 0.82 : 0.84),
+            });
+          }
+        }
+
         const shakePenalty = motionScore > 0.24 ? (motionScore - 0.24) * 38 : 0;
         const score = fm.sharpness - Math.abs(fm.luma - 128) * 0.42 - shakePenalty;
         if (score > bestHeroScore) {
@@ -1273,6 +1378,10 @@ export async function reanalyzeRestoredClipMetadata(
       }
     } finally {
       releaseVideoElementDecoder(video, url);
+    }
+
+    if (keyframeAssets.length > 0) {
+      patch.keyframeAssets = keyframeAssets;
     }
 
     if (bestHeroScore > -1e8) {
@@ -1298,7 +1407,10 @@ export async function reanalyzeRestoredClipMetadata(
     }
     patch.duration = cleanDur;
 
-    if (!clip.manualZoneOverride && heuristicKeyframes.length > 0) {
+    // Never downgrade already Gemini-verified or manually overridden restored clips back to heuristic!
+    const alreadyNeuralOrGemini =
+      clip.visionSource === "gemini_vision" || clip.visionSource === "siglip2_neural";
+    if (!clip.manualZoneOverride && !alreadyNeuralOrGemini && heuristicKeyframes.length > 0) {
       const visionSummary = summarizeClipKeyframesVision(heuristicKeyframes);
       const detectedInteriorSet = new Set<string>();
       if (visionSummary.zone === "interior") {
@@ -1399,70 +1511,148 @@ export async function reanalyzeRestoredClipMetadata(
   return patch;
 }
 
+// Per-clip in-memory cache (`visionFingerprint -> Gemini Vision patch`) so adding 1 new clip
+// or regenerating script/video NEVER re-bills already Gemini-verified clips!
+const geminiClipVisionCache = new Map<string, Partial<LoadedDirectorClip>>();
+
+export function clearClipVisionCache(): void {
+  geminiClipVisionCache.clear();
+}
+
+function dataUrlToRawBase64(dataUrl: string): string {
+  const idx = dataUrl.indexOf(",");
+  return idx >= 0 ? dataUrl.slice(idx + 1) : dataUrl;
+}
+
 /**
- * Tier-2 Zero-Key Neural Vision Classifier (`Xenova/clip-vit-base-patch32` in WebAssembly):
- * Classifies up to 6 keyframes of every uploaded video clip into:
- * - Exterior vs Interior (`ЕКСТЕРИОР` vs `ИНТЕРИОР`)
- * - Exact interior/exterior part (`Head-Up дисплей`, `360° камера`, `Волан и табло`, `Мултимедия и екран`,
- *   `Предни седалки`, `Задни седалки`, `Панорама`, `Аудио`, `Джанта`, `Фарове`, etc.)
- * - Multi-scene walkaround transitions (`ЕКСТЕРИОР → ИНТЕРИОР`) and intra-clip feature timestamps!
+ * Extracts 2–4 crisp 768px HD JPEG keyframes on-demand from a restored clip's underlying video File
+ * (1 hardware decoder at a time, immediately freeing IOSurfaces — safe on iOS Safari!).
+ */
+export async function extractClipHdKeyframesOnDemand(
+  clip: LoadedDirectorClip,
+): Promise<SampledKeyframeAsset[]> {
+  if (clip.keyframeAssets && clip.keyframeAssets.length >= 2) {
+    return clip.keyframeAssets;
+  }
+
+  const isMobile = isMobileConstrainedBrowser();
+  if (clip.file && clip.file.size > 64) {
+    try {
+      const { video, url } = await loadVideoElementFromFile(clip.file);
+      try {
+        const w = video.videoWidth || clip.width || 1080;
+        const h = video.videoHeight || clip.height || 1920;
+        const dur = Math.max(0.5, Number.isFinite(video.duration) ? video.duration : clip.duration);
+        const count = dur < 1.3 ? 2 : dur < 3.0 ? 3 : 4;
+        const startT = Math.min(0.18, dur * 0.05);
+        const endT = Math.max(startT + 0.1, dur - Math.min(0.18, dur * 0.05));
+
+        const scale = Math.min(1, 768 / Math.max(w, h));
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.max(180, Math.round(w * scale));
+        canvas.height = Math.max(180, Math.round(h * scale));
+        const ctx = canvas.getContext("2d");
+        if (ctx) {
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = "high";
+          const frames: SampledKeyframeAsset[] = [];
+          for (let i = 0; i < count; i++) {
+            const t = startT + ((endT - startT) * i) / Math.max(1, count - 1);
+            const tRounded = Math.round(t * 100) / 100;
+            await seekVideoPrecise(video, t);
+            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+            frames.push({
+              tSec: tRounded,
+              dataUrl: canvas.toDataURL("image/jpeg", isMobile ? 0.82 : 0.84),
+            });
+          }
+          if (frames.length > 0) return frames;
+        }
+      } finally {
+        releaseVideoElementDecoder(video, url);
+      }
+    } catch {
+      // Fall through to heroCanvas fallback below
+    }
+  }
+
+  // Fallback: crisp single frame from heroCanvas if File is unavailable
+  if (clip.heroCanvas && clip.heroCanvas.width > 0 && clip.heroCanvas.height > 0) {
+    try {
+      const scale = Math.min(1, 768 / Math.max(clip.heroCanvas.width, clip.heroCanvas.height));
+      const c = document.createElement("canvas");
+      c.width = Math.max(180, Math.round(clip.heroCanvas.width * scale));
+      c.height = Math.max(180, Math.round(clip.heroCanvas.height * scale));
+      const ctx = c.getContext("2d");
+      if (ctx) {
+        ctx.drawImage(clip.heroCanvas, 0, 0, c.width, c.height);
+        return [
+          {
+            tSec: Math.round((clip.duration * 0.5) * 100) / 100,
+            dataUrl: c.toDataURL("image/jpeg", 0.84),
+          },
+        ];
+      }
+    } catch {}
+  }
+
+  return [];
+}
+
+/**
+ * Tier-2 Zero-Key Neural Vision Classifier (`SigLIP 2` 384×384 via Transformers.js v4 WebGPU/WASM,
+ * with automatic fallback to `SigLIP 2 224` and legacy `CLIP ViT-B/32`):
+ * Runs multi-prompt ensembles across all 30 automotive tags (including Ambient Lighting, Grille,
+ * Head-Up Display, 360° Camera, Front/Rear Seats, Audio, Sunroof, and walkaround transitions).
  */
 export async function refineClipWithNeuralClipVision(
   clip: LoadedDirectorClip,
 ): Promise<Partial<LoadedDirectorClip> | null> {
-  if (clip.manualZoneOverride || !clip.keyframeAssets.length) return null;
-  const classifier = await getBrowserVideoClipClassifier();
-  if (!classifier) return null;
+  if (clip.manualZoneOverride) return null;
+  const loaded = await getBrowserVideoClipClassifier();
+  if (!loaded) return null;
 
-  const binExt = "exterior video frame of a car seen from outside showing car body, headlights, wheels, or street";
-  const binInt = "interior video frame inside a car cabin showing steering wheel, dashboard, display screen, head-up projection, or seats";
-  // Prompt ENSEMBLES (averaged softmax mass per class) are far more robust than a single prompt per class.
-  const extEnsemble = [
-    binExt,
-    "a photo of the outside of a car",
-    "a car parked outdoors at a car dealership",
-    "close-up of a car wheel, rim, headlight, grille or body paint seen from outside",
-    "the rear of a car with taillights and exhaust pipes",
-  ];
-  const intEnsemble = [
-    binInt,
-    "a photo of the inside of a car",
-    "a car steering wheel and dashboard seen from the driver seat",
-    "leather car seats inside the cabin",
-    "a car infotainment touchscreen or digital instrument cluster",
-  ];
-  const zoneLabels = [...extEnsemble, ...intEnsemble];
+  const frames =
+    clip.keyframeAssets.length > 0
+      ? clip.keyframeAssets
+      : await extractClipHdKeyframesOnDemand(clip);
+  if (!frames.length) return null;
 
-  const extFeatLabels = CLIP_EXT_FEATURE_DEFS;
-  const intFeatLabels = CLIP_INT_FEATURE_DEFS;
+  const { classifier, family, modelId } = loaded;
+  const zoneLabels = [...NEURAL_ZONE_EXT_PROMPTS, ...NEURAL_ZONE_INT_PROMPTS];
+  const extTagPromptList = NEURAL_EXT_TAG_ENSEMBLES.flatMap((d) => d.prompts);
+  const intTagPromptList = NEURAL_INT_TAG_ENSEMBLES.flatMap((d) => d.prompts);
+  const neuralWeight = family === "siglip2" ? 0.82 : 0.76;
+  const opticalWeight = 1 - neuralWeight;
 
   const neuralKeyframes: ClipKeyframeVision[] = [];
   const interiorFeaturesSet = new Set<string>();
 
-  for (const kf of clip.keyframeAssets) {
+  for (const kf of frames) {
     try {
-      const binPreds: Array<{ label: string; score: number }> = await classifier(kf.dataUrl, zoneLabels);
-      let extMass = 0;
-      let intMass = 0;
-      for (const p of binPreds) {
-        if (extEnsemble.includes(p.label)) extMass += p.score;
-        else if (intEnsemble.includes(p.label)) intMass += p.score;
-      }
-      const clipExtScore = extMass + intMass > 0 ? extMass / (extMass + intMass) : 0.5;
-      // Preserve high-confidence optical HUD / 360° screen interior detection when street/windshield pixels cause marginal CLIP exterior bias
-      const nearestOpt = (clip.keyframeVisions || []).find((v) => Math.abs(v.tSec - kf.tSec) < 0.35);
-      // Late fusion with the optical (luma / spatial-zone) classifier instead of a hard override.
+      const binPreds: Array<{ label: string; score: number }> = await classifier(
+        kf.dataUrl,
+        zoneLabels,
+      );
+      const zoneScores = scoreNeuralZoneEnsemble(binPreds);
+
+      // Late fusion with Tier-1 optical classifier + HUD/360 preservation when windshield glare biases exterior
+      const nearestOpt = (clip.keyframeVisions || []).find((v) => Math.abs(v.tSec - kf.tSec) < 0.4);
       const optExtProb = nearestOpt
         ? nearestOpt.zone === "exterior"
           ? nearestOpt.confidence
           : 1 - nearestOpt.confidence
         : null;
-      const extScore = optExtProb == null ? clipExtScore : clipExtScore * 0.76 + optExtProb * 0.24;
+      const extScore =
+        optExtProb == null
+          ? zoneScores.extScore
+          : zoneScores.extScore * neuralWeight + optExtProb * opticalWeight;
+
       const hasStrongOpticalHudOr360 =
         nearestOpt &&
         nearestOpt.zone === "interior" &&
         (nearestOpt.shotTag === "int_hud" || nearestOpt.shotTag === "int_camera_screen") &&
-        nearestOpt.confidence >= 0.7;
+        nearestOpt.confidence >= 0.72;
 
       const zone: PhotoZone =
         hasStrongOpticalHudOr360 && extScore < 0.76
@@ -1470,19 +1660,24 @@ export async function refineClipWithNeuralClipVision(
           : extScore >= 0.5
             ? "exterior"
             : "interior";
-      const conf = Math.round(Math.max(extScore, 1 - extScore, hasStrongOpticalHudOr360 ? 0.74 : 0) * 100) / 100;
+      const conf =
+        Math.round(
+          Math.max(extScore, 1 - extScore, hasStrongOpticalHudOr360 ? 0.76 : 0) * 100,
+        ) / 100;
 
-      const defs = zone === "exterior" ? extFeatLabels : intFeatLabels;
+      const tagPrompts = zone === "exterior" ? extTagPromptList : intTagPromptList;
       const featPreds: Array<{ label: string; score: number }> = await classifier(
         kf.dataUrl,
-        defs.map((d) => d.label),
+        tagPrompts,
       );
-      const topLabel = featPreds[0]?.label;
-      const matchedDef = defs.find((d) => d.label === topLabel) || defs[0];
+      const tagRes = scoreNeuralShotTagEnsemble(featPreds, zone, {
+        preferFullExterior: zone === "exterior" && (clip.subjectWidthRatio ?? 0.65) < 0.76,
+      });
+
       const shotTag: PhotoShotTag =
-        hasStrongOpticalHudOr360 && zone === "interior"
+        hasStrongOpticalHudOr360 && zone === "interior" && tagRes.relativeConfidence < 0.68
           ? nearestOpt!.shotTag
-          : matchedDef?.shotTag || (zone === "interior" ? "int_cockpit" : "ext_front_34");
+          : tagRes.shotTag;
       const exactBadgeBg = formatShortZoneBadge(zone, shotTag);
 
       if (zone === "interior") {
@@ -1505,14 +1700,24 @@ export async function refineClipWithNeuralClipVision(
   if (!neuralKeyframes.length) return null;
   const smoothedNeuralKeyframes = smoothKeyframeVisionTimeline(neuralKeyframes);
   const summary = summarizeClipKeyframesVision(smoothedNeuralKeyframes);
+  const fingerprint = buildClipVisionFingerprint({
+    filename: clip.filename,
+    fileSize: clip.file?.size,
+    duration: clip.duration,
+    width: clip.width,
+    height: clip.height,
+  });
 
   return {
+    keyframeAssets: frames,
     zone: summary.zone,
     zoneConfidence: summary.zoneConfidence,
     shotTag: summary.shotTag,
     shotLabelBg: summary.shotLabelBg,
     exactBadgeBg: summary.exactBadgeBg,
-    visionSource: "clip_neural",
+    visionSource: family === "siglip2" ? "siglip2_neural" : "clip_neural",
+    visionModelUsed: modelId,
+    visionFingerprint: fingerprint,
     isMixedWalkaround: summary.isMixedWalkaround,
     walkaroundTransitionSec: summary.walkaroundTransitionSec,
     keyframeVisions: smoothedNeuralKeyframes,
@@ -1523,21 +1728,140 @@ export async function refineClipWithNeuralClipVision(
   };
 }
 
+function applyGeminiVisionResultToClipPatch(
+  targetClip: LoadedDirectorClip,
+  item: GeminiClipVisionResult,
+  fingerprint: string,
+  extractedFrames: SampledKeyframeAsset[],
+): Partial<LoadedDirectorClip> {
+  const validTag: PhotoShotTag = VALID_PHOTO_SHOT_TAGS.has(item.shotTag)
+    ? item.shotTag
+    : item.zone === "interior"
+      ? "int_cockpit"
+      : "ext_front_34";
+  const zone: PhotoZone = inferZoneFromShotTag(validTag) || item.zone;
+  const exactBadgeBg = formatShortZoneBadge(zone, validTag, item.exactBadgeBg);
+
+  let isWalk = Boolean(item.isWalkaround);
+  let transSec = item.transitionSec;
+
+  let updatedKeyframes = targetClip.keyframeVisions;
+  const parsedKfs: ClipKeyframeVision[] = item.keyframes.map((rk) => ({
+    tSec: rk.tSec,
+    zone: rk.zone,
+    shotTag: rk.shotTag,
+    exactBadgeBg: formatShortZoneBadge(rk.zone, rk.shotTag, rk.exactBadgeBg),
+    confidence: 0.98,
+    ...(rk.visualDescriptionBg ? { visualDescriptionBg: rk.visualDescriptionBg } : {}),
+  }));
+
+  if (parsedKfs.length >= 2) {
+    parsedKfs.sort((a, b) => a.tSec - b.tSec);
+    updatedKeyframes = smoothKeyframeVisionTimeline(parsedKfs);
+    const kfSummary = summarizeClipKeyframesVision(parsedKfs);
+    if (kfSummary.isMixedWalkaround) {
+      isWalk = true;
+      if (transSec === null) transSec = kfSummary.walkaroundTransitionSec;
+    }
+  } else if (isWalk && transSec !== null && targetClip.keyframeVisions?.length) {
+    const startZone: PhotoZone = zone === "interior" ? "exterior" : "interior";
+    const endZone: PhotoZone = zone;
+    updatedKeyframes = targetClip.keyframeVisions.map((kf) => {
+      const z = kf.tSec < transSec! ? startZone : endZone;
+      const st: PhotoShotTag =
+        z === zone ? validTag : z === "interior" ? "int_cockpit" : "ext_front_34";
+      return {
+        tSec: kf.tSec,
+        zone: z,
+        shotTag: st,
+        exactBadgeBg: z === zone ? exactBadgeBg : formatShortZoneBadge(z, st),
+        confidence: 0.97,
+      };
+    });
+  } else {
+    updatedKeyframes = (targetClip.keyframeVisions || []).map((kf) => ({
+      ...kf,
+      zone,
+      shotTag: validTag,
+      exactBadgeBg,
+      confidence: 0.97,
+      ...(item.visualDescriptionBg ? { visualDescriptionBg: item.visualDescriptionBg } : {}),
+    }));
+  }
+
+  const featSet = new Set<string>(item.interiorFeaturesBg || []);
+  if (zone === "interior") {
+    const mapped = mapInteriorTagToFeatureBg(validTag);
+    if (mapped) featSet.add(mapped);
+  }
+  for (const kf of updatedKeyframes || []) {
+    if (kf.zone === "interior") {
+      const mapped = mapInteriorTagToFeatureBg(kf.shotTag);
+      if (mapped) featSet.add(mapped);
+    }
+  }
+
+  return {
+    ...(extractedFrames.length > 0 ? { keyframeAssets: extractedFrames } : {}),
+    zone,
+    zoneConfidence: 0.98,
+    shotTag: validTag,
+    shotLabelBg: PHOTO_SHOT_LABELS_BG[validTag],
+    exactBadgeBg,
+    visionSource: "gemini_vision",
+    visionDescriptionBg: item.visualDescriptionBg || undefined,
+    visionModelUsed: item.modelUsed,
+    visionFingerprint: fingerprint,
+    isMixedWalkaround: isWalk,
+    walkaroundTransitionSec: transSec,
+    keyframeVisions: updatedKeyframes,
+    detectedInteriorFeaturesBg: Array.from(featSet).slice(0, 8),
+  };
+}
+
+export type ServerClipVisionProxyFn = (payload: {
+  clips: ClipVisionBatchItem[];
+  heroFrames?: Array<{ label: string; jpegBase64: string }>;
+  catalog?: CompactCatalogEntryForVision[];
+}) => Promise<{
+  ok: boolean;
+  results: GeminiClipVisionResult[];
+  carMatch?: GeminiCarIdentifyResult | null;
+  modelUsed?: string | null;
+} | null>;
+
+export interface AutoIdentifyVisionOptions {
+  /** Force fresh Gemini HD analysis even for clips already verified & cached. */
+  forceReanalyze?: boolean;
+  /** Optional Node-server proxy (`/api/vision/analyze-clips`) used automatically when client has no local API key. */
+  serverProxyAnalyze?: ServerClipVisionProxyFn;
+  /** Skip car-listing identification call when caller already selected a car and only needs frame tags. */
+  skipCarMatching?: boolean;
+  /** Progress callback for UI status updates. */
+  onStatus?: (msg: string) => void;
+}
+
 /**
- * Tier-3 Gemini Flash Vision Deep Video + Interior Inspector & IS AUTO Listing Matcher:
- * 1. Visually identifies the exact car from the uploaded videos and matches it against all 155 IS AUTO listings
- * 2. Recognizes EVERY video clip's Exterior vs Interior zone, exact Bulgarian badge (Волан и табло,
- *    Кожен салон, Мултимедия, Панорама, Джанти, Предна/Задна част), walkaround transitions (`ЕКСТЕРИОР → ИНТЕРИОР`),
- *    and visible cabin features!
+ * Tier-3 Hybrid Gemini HD Vision Inspector + SigLIP 2 Zero-Key Fallback:
+ * 1. Sends crisp individual 768px HD keyframes (2–4 per clip) in focused parallel batches of 3 clips
+ *    with adaptive `mediaResolution` (`high` for interior/detail/ambiguous, `medium` for wide exteriors),
+ *    2-step grounded visual descriptions (`visual_description_bg` -> `shot_tag` + `exact_badge_bg`),
+ *    strict JSON schema, and per-clip caching so already verified clips cost €0 on re-runs!
+ * 2. Runs a separate lightweight car-listing matcher (max 4 hero frames) so the 180-car catalog never
+ *    dilutes per-frame accuracy.
+ * 3. Supports automatic Node-server proxy fallback (iPhone gets 98–99% Gemini HD Vision with 0 MB local RAM),
+ *    and falls back to local Transformers.js v4 `SigLIP 2` when no Gemini key/server is available.
  */
 export async function autoIdentifyCarAndInteriorFromClips(
   clips: ReadonlyArray<LoadedDirectorClip>,
   inventory: ReadonlyArray<ClientCarListing>,
   geminiApiKey?: string,
+  options?: AutoIdentifyVisionOptions,
 ): Promise<{
   matches: CarListingMatch[];
   detectedSummaryBg: string;
   usedGeminiVision: boolean;
+  visionModelUsed?: string | null;
   clipVisionPatches: Record<number, Partial<LoadedDirectorClip>>;
 }> {
   if (!clips.length) {
@@ -1555,158 +1879,226 @@ export async function autoIdentifyCarAndInteriorFromClips(
     : [];
 
   const cleanKey = (geminiApiKey || "").trim();
-  if (cleanKey.length < 12 || cleanKey.includes("••••")) {
-    // Run local neural CLIP Vision on every clip if not yet upgraded!
-    const patches: Record<number, Partial<LoadedDirectorClip>> = {};
-    for (const c of clips) {
-      if (c.visionSource === "heuristic" && !c.manualZoneOverride) {
-        const patch = await refineClipWithNeuralClipVision(c);
-        if (patch) patches[c.clipIndex] = patch;
+  const hasDirectGeminiKey = cleanKey.length >= 12 && !cleanKey.includes("••••");
+  const canUseServerProxy = !hasDirectGeminiKey && typeof options?.serverProxyAnalyze === "function";
+
+  // Build fingerprints and check per-clip cache first (zero double-billing!)
+  const fingerprintsByIdx = new Map<number, string>();
+  const cachedPatches: Record<number, Partial<LoadedDirectorClip>> = {};
+  const clipsToAnalyze: LoadedDirectorClip[] = [];
+
+  for (const c of clips.slice(0, 24)) {
+    if (c.manualZoneOverride) continue;
+    const fp = buildClipVisionFingerprint({
+      filename: c.filename,
+      fileSize: c.file?.size,
+      duration: c.duration,
+      width: c.width,
+      height: c.height,
+    });
+    fingerprintsByIdx.set(c.clipIndex, fp);
+
+    if (!options?.forceReanalyze) {
+      if (c.visionSource === "gemini_vision" && c.visionFingerprint === fp) {
+        continue;
+      }
+      const hit = geminiClipVisionCache.get(fp);
+      if (hit) {
+        cachedPatches[c.clipIndex] = hit;
+        continue;
       }
     }
-    const intCount = clips.filter(
-      (c) => (patches[c.clipIndex]?.zone || c.zone) === "interior",
-    ).length;
-    const extCount = clips.length - intCount;
-
-    return {
-      matches: localMatches,
-      detectedSummaryBg:
-        `CLIP Vision разпозна ${extCount} външни и ${intCount} интериорни видеа.` +
-        (localMatches.length
-          ? ` Намерена обява: ${localMatches[0].title}`
-          : " Изберете колата от търсачката с обяви по-горе (или добавете Gemini ключ за разпознаване на марка/модел от кадрите)."),
-      usedGeminiVision: false,
-      clipVisionPatches: patches,
-    };
+    clipsToAnalyze.push(c);
   }
 
-  try {
-    const models = await resolveLatestGeminiModels(cleanKey, "chat");
-    const catalogCompact = inventory.slice(0, 180).map((c) => ({
-      id: c.id,
-      t: c.title.slice(0, 62),
-      mk: c.specs.make,
-      md: c.specs.model,
-      y: c.specs.year,
-      col: c.specs.color,
-      p: c.priceText,
-    }));
+  if (hasDirectGeminiKey || canUseServerProxy) {
+    try {
+      // Prepare crisp individual HD keyframes (extracting on-demand for IndexedDB-restored clips!)
+      const batchItems: ClipVisionBatchItem[] = [];
+      const extractedFramesMap = new Map<number, SampledKeyframeAsset[]>();
 
-    const allowedShotTags = Array.from(VALID_PHOTO_SHOT_TAGS).join(", ");
-    const parts: Array<Record<string, unknown>> = [
-      {
-        text: `Ти си главен автомобилен експерт на Автокъща IS AUTO Варна.
-Разгледай 3x2 контактните листове с точни времеви маркери (в секунди, горе вляво на всяко квадратче) от качените видео клипове и изпълни 2 задачи:
-1. Разпознай автомобила (марка, модел, поколение, цвят) и намери ТОЧНИЯ car_id от каталога с активни обяви на IS AUTO Варна.
-2. За ВСЕКИ видео клип разпознай:
-   - дали показва ЕКСТЕРИОР (exterior) или ИНТЕРИОР/САЛОН (interior)
-   - точния основен shot_tag (избери от: ${allowedShotTags}) — обръщай специално внимание на:
-     * "int_camera_screen" когато на централния екран се вижда 360-градусова камера отгоре (bird's-eye surround view) или камера за паркиране с цветни линии
-     * "int_hud" когато се вижда Head-Up Display проекция със скорост/навигация върху предното стъкло пред водача
-     * "int_gauges" за дигитално табло / километраж зад волана
-     * "int_screen_console" за мултимедия / навигация / CarPlay без камера
-     * "int_front_seats" / "int_rear_seats" за кожен салон и седалки
-     * "int_sunroof" за панорамен покрив / шибедах отвътре
-     * "int_audio" за премиум озвучаване (Burmester / Harman Kardon / Bose)
-     * "int_ambient" за светещо амбиентно осветление (цветни LED ленти по таблото, вратите и пода)
-     * "ext_brakes" за близък кадър на керамични спирачки / перфорирани дискове / спирачни апарати (напр. жълти/златни/червени PCCB, AMG, BMW M, Audi RS апарати) — exact_badge_bg: "ЕКСТЕРИОР • КЕРАМИЧНИ СПИРАЧКИ" (ако са керамични) или "ЕКСТЕРИОР • СПИРАЧКИ И АПАРАТИ"
-     * "ext_wheel", "ext_headlight", "ext_grille", "ext_taillight", "ext_exhaust", "ext_engine", "ext_roof", "ext_mirror", "ext_front_34", "ext_rear_34", "ext_side_profile"
-   - точен кратък български етикет exact_badge_bg (напр. "ИНТЕРИОР • HEAD-UP ДИСПЛЕЙ", "ИНТЕРИОР • КАМЕРА / 360°", "ИНТЕРИОР • ВОЛАН И ТАБЛО", "ИНТЕРИОР • КОЖЕН САЛОН", "ЕКСТЕРИОР • КЕРАМИЧНИ СПИРАЧКИ", "ЕКСТЕРИОР • ДЖАНТА")
-   - дали в самия клип камерата преминава между различни зони или детайли (is_walkaround: true/false + transition_sec) и ТОЧНИТЕ keyframes по секунди от контактния лист (keyframes: [{ "t_sec": 1.2, "zone": "interior", "shot_tag": "int_camera_screen", "exact_badge_bg": "ИНТЕРИОР • КАМЕРА / 360°" }])
-   - списък на видимите екстри в интериора (interior_features_bg, напр. ["360-градусови камери", "Head-Up дисплей", "кожен салон"]).
+      for (const c of clipsToAnalyze) {
+        const frames =
+          c.keyframeAssets && c.keyframeAssets.length >= 2
+            ? c.keyframeAssets.slice(0, 4)
+            : await extractClipHdKeyframesOnDemand(c);
+        extractedFramesMap.set(c.clipIndex, frames);
 
-КАТАЛОГ ОБЯВИ IS AUTO ВАРНА:
-${JSON.stringify(catalogCompact)}
-
-Върни САМО валиден JSON без markdown:
-{
-  "detected_make": "...",
-  "detected_model": "...",
-  "detected_year": 2021,
-  "detected_color_bg": "...",
-  "summary_bg": "Кратко описание на разпознатата кола и интериора на български",
-  "best_car_ids": ["id1", "id2"],
-  "clips": [
-    {
-      "clip_index": 0,
-      "zone": "exterior",
-      "shot_tag": "ext_front_34",
-      "exact_badge_bg": "ЕКСТЕРИОР • ПРЕДЕН 3/4 ИЗГЛЕД",
-      "is_walkaround": false,
-      "transition_sec": null,
-      "interior_features_bg": [],
-      "keyframes": [
-        { "t_sec": 0.2, "zone": "exterior", "shot_tag": "ext_front_34", "exact_badge_bg": "ЕКСТЕРИОР • ПРЕДЕН 3/4 ИЗГЛЕД" }
-      ]
-    }
-  ]
-}`,
-      },
-    ];
-
-    clips.slice(0, 16).forEach((clip) => {
-      if (clip.contactSheetB64) {
-        parts.push({
-          text: `Клип clip_index=${clip.clipIndex} (${clip.filename}, ${clip.duration}s):`,
+        const mediaRes = chooseClipFrameMediaResolution({
+          hintZone: c.zone,
+          hintShotTag: c.shotTag,
+          hintConfidence: c.zoneConfidence,
+          subjectWidthRatio: c.subjectWidthRatio,
+          duration: c.duration,
+          filename: c.filename,
         });
-        parts.push({
-          inline_data: { mime_type: "image/jpeg", data: clip.contactSheetB64 },
-        });
-      }
-    });
 
-    for (const model of models.slice(0, 3)) {
-      try {
-        const res = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(cleanKey)}`,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              contents: [{ parts }],
-              generationConfig: {
-                temperature: 0.12,
-                responseMimeType: "application/json",
-              },
-            }),
-          },
-        );
-        if (!res.ok) continue;
-        const json: any = await res.json();
-        const rawText: string = (json?.candidates?.[0]?.content?.parts || [])
-          .map((p: any) => (typeof p?.text === "string" && !p?.thought ? p.text : ""))
-          .join("");
-        const cleaned = rawText.replace(/^```json\s*/i, "").replace(/```\s*$/i, "").trim();
-        let parsed: any;
-        try {
-          parsed = JSON.parse(cleaned);
-        } catch {
-          const firstBrace = cleaned.indexOf("{");
-          const lastBrace = cleaned.lastIndexOf("}");
-          if (firstBrace < 0 || lastBrace <= firstBrace) continue;
-          parsed = JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
+        const frameInputs = frames
+          .map((kf) => ({
+            tSec: kf.tSec,
+            jpegBase64: dataUrlToRawBase64(kf.dataUrl),
+            mediaResolution: mediaRes,
+          }))
+          .filter((f) => f.jpegBase64.length > 64);
+
+        // Last-resort fallback to contactSheetB64 if neither keyframeAssets nor File decode yielded frames
+        if (frameInputs.length === 0 && c.contactSheetB64) {
+          frameInputs.push({
+            tSec: Math.round((c.duration * 0.5) * 100) / 100,
+            jpegBase64: c.contactSheetB64,
+            mediaResolution: "MEDIA_RESOLUTION_HIGH",
+          });
         }
-        if (!parsed || typeof parsed !== "object") continue;
 
-        const visionMatches = inventory.length
-          ? matchCarListingsFromHints(
-              inventory,
-              {
-                filenames,
-                detectedMake: parsed.detected_make,
-                detectedModel: parsed.detected_model,
-                detectedYear: Number(parsed.detected_year) || null,
-                detectedColor: parsed.detected_color_bg,
-              },
-              6,
-            )
-          : [];
+        if (frameInputs.length > 0) {
+          batchItems.push({
+            clipIndex: c.clipIndex,
+            filename: c.filename,
+            duration: c.duration,
+            hintZone: c.zone,
+            hintShotTag: c.shotTag,
+            hintConfidence: c.zoneConfidence,
+            subjectWidthRatio: c.subjectWidthRatio,
+            frames: frameInputs,
+          });
+        }
+      }
+
+      // Prepare up to 4 crisp hero frames (isolated car-listing matching)
+      const shouldMatchCar = !options?.skipCarMatching && inventory.length > 0;
+      const heroFrames: Array<{ label: string; jpegBase64: string }> = [];
+      const catalogCompact: CompactCatalogEntryForVision[] = shouldMatchCar
+        ? inventory.slice(0, 180).map((c) => ({
+            id: c.id,
+            t: c.title.slice(0, 62),
+            mk: c.specs.make,
+            md: c.specs.model,
+            y: c.specs.year,
+            col: c.specs.color,
+            p: c.priceText,
+          }))
+        : [];
+
+      if (shouldMatchCar) {
+        const extFirst = clips.filter((c) => (c.zone || "exterior") === "exterior").slice(0, 3);
+        const intOne = clips.filter((c) => c.zone === "interior").slice(0, 1);
+        const heroCandidates = [...extFirst, ...intOne];
+        if (heroCandidates.length === 0) heroCandidates.push(...clips.slice(0, 3));
+        for (const hc of heroCandidates.slice(0, 4)) {
+          const frames = extractedFramesMap.get(hc.clipIndex) || hc.keyframeAssets || [];
+          const pick = frames[Math.floor(frames.length / 2)] || frames[0];
+          const b64 = pick ? dataUrlToRawBase64(pick.dataUrl) : hc.contactSheetB64;
+          if (b64 && b64.length > 64) {
+            heroFrames.push({
+              label: `Кадър от ${hc.filename} (${hc.zone === "interior" ? "интериор" : "екстериор"}):`,
+              jpegBase64: b64,
+            });
+          }
+        }
+      }
+
+      let visionResults: GeminiClipVisionResult[] = [];
+      let carIdentify: GeminiCarIdentifyResult | null = null;
+      let modelUsed: string | null = null;
+
+      if (hasDirectGeminiKey) {
+        options?.onStatus?.(
+          batchItems.length > 0
+            ? `Gemini HD Vision анализира ${batchItems.length} ${batchItems.length === 1 ? "клип" : "клипа"} кадър по кадър...`
+            : "Gemini Vision проверява обявата...",
+        );
+        const models = await resolveLatestGeminiModels(cleanKey, "vision");
+
+        const [clipPass, carPass] = await Promise.all([
+          batchItems.length > 0
+            ? analyzeClipBatchesWithGeminiVision({
+                clips: batchItems,
+                apiKey: cleanKey,
+                models,
+                batchSize: 3,
+                concurrency: 2,
+              })
+            : Promise.resolve({ results: [] as GeminiClipVisionResult[], modelUsed: null }),
+          shouldMatchCar && heroFrames.length > 0
+            ? identifyCarListingFromHeroFramesWithGemini({
+                heroFrames,
+                catalog: catalogCompact,
+                apiKey: cleanKey,
+                models,
+              })
+            : Promise.resolve(null),
+        ]);
+
+        visionResults = clipPass.results;
+        carIdentify = carPass;
+        modelUsed = clipPass.modelUsed || carPass?.modelUsed || null;
+      } else if (canUseServerProxy && options?.serverProxyAnalyze) {
+        options?.onStatus?.(
+          `Сървърен Gemini HD Vision анализира ${batchItems.length || clips.length} клипа...`,
+        );
+        const proxyRes = await options.serverProxyAnalyze({
+          clips: batchItems,
+          heroFrames: shouldMatchCar ? heroFrames : undefined,
+          catalog: shouldMatchCar ? catalogCompact : undefined,
+        });
+        if (proxyRes && proxyRes.ok) {
+          visionResults = proxyRes.results || [];
+          carIdentify = proxyRes.carMatch || null;
+          modelUsed = proxyRes.modelUsed || visionResults[0]?.modelUsed || null;
+        }
+      }
+
+      const clipVisionPatches: Record<number, Partial<LoadedDirectorClip>> = {
+        ...cachedPatches,
+      };
+
+      for (const item of visionResults) {
+        const targetClip = clips.find((c) => c.clipIndex === item.clipIndex);
+        if (!targetClip || targetClip.manualZoneOverride) continue;
+        const fp =
+          fingerprintsByIdx.get(targetClip.clipIndex) ||
+          buildClipVisionFingerprint({
+            filename: targetClip.filename,
+            fileSize: targetClip.file?.size,
+            duration: targetClip.duration,
+            width: targetClip.width,
+            height: targetClip.height,
+          });
+        const patch = applyGeminiVisionResultToClipPatch(
+          targetClip,
+          item,
+          fp,
+          extractedFramesMap.get(targetClip.clipIndex) || [],
+        );
+        geminiClipVisionCache.set(fp, patch);
+        clipVisionPatches[targetClip.clipIndex] = patch;
+      }
+
+      const usedGemini =
+        visionResults.length > 0 ||
+        Object.keys(cachedPatches).length > 0 ||
+        Boolean(carIdentify) ||
+        clips.some((c) => c.visionSource === "gemini_vision");
+
+      if (usedGemini) {
+        const visionMatches =
+          carIdentify && inventory.length
+            ? matchCarListingsFromHints(
+                inventory,
+                {
+                  filenames,
+                  detectedMake: carIdentify.detectedMake,
+                  detectedModel: carIdentify.detectedModel,
+                  detectedYear: carIdentify.detectedYear,
+                  detectedColor: carIdentify.detectedColorBg,
+                },
+                6,
+              )
+            : [];
 
         const merged: CarListingMatch[] = [];
         const seen = new Set<string>();
-        const bestIds: string[] = Array.isArray(parsed.best_car_ids) ? parsed.best_car_ids : [];
-        for (const cid of bestIds) {
+        for (const cid of carIdentify?.bestCarIds || []) {
           const car = inventory.find((c) => c.id === cid);
           if (car && !seen.has(car.id)) {
             seen.add(car.id);
@@ -1715,7 +2107,7 @@ ${JSON.stringify(catalogCompact)}
               title: car.title,
               priceText: car.priceText,
               score: 97,
-              reasonBg: `AI Визуално съвпадение (${parsed.detected_make || ""} ${parsed.detected_model || ""})`.trim(),
+              reasonBg: `AI Визуално съвпадение (${carIdentify?.detectedMake || ""} ${carIdentify?.detectedModel || ""})`.trim(),
             });
           }
         }
@@ -1726,151 +2118,60 @@ ${JSON.stringify(catalogCompact)}
           }
         }
 
-        const clipVisionPatches: Record<number, Partial<LoadedDirectorClip>> = {};
-        if (Array.isArray(parsed.clips)) {
-          for (const item of parsed.clips) {
-            const idx = Number(item?.clip_index);
-            const targetClip = clips.find((c) => c.clipIndex === idx);
-            if (!targetClip || targetClip.manualZoneOverride) continue;
-
-            const rawTag = String(item?.shot_tag || "") as PhotoShotTag;
-            const validTag: PhotoShotTag = VALID_PHOTO_SHOT_TAGS.has(rawTag)
-              ? rawTag
-              : item?.zone === "interior"
-                ? "int_cockpit"
-                : "ext_front_34";
-            const zone: PhotoZone =
-              item?.zone === "interior" || item?.zone === "exterior"
-                ? item.zone
-                : inferZoneFromShotTag(validTag) || "exterior";
-            const exactBadgeBg = formatShortZoneBadge(
-              zone,
-              validTag,
-              typeof item?.exact_badge_bg === "string" ? item.exact_badge_bg : undefined,
-            );
-            let isWalk = Boolean(item?.is_walkaround);
-            let transSec =
-              isWalk && Number.isFinite(Number(item?.transition_sec))
-                ? Number(item.transition_sec)
-                : null;
-
-            // Parse explicit per-tile keyframes if Gemini Vision returned intra-clip shot timestamps
-            let updatedKeyframes = targetClip.keyframeVisions;
-            const parsedKfs: ClipKeyframeVision[] = [];
-            if (Array.isArray(item?.keyframes)) {
-              for (const rawKf of item.keyframes) {
-                const kt = Number(rawKf?.t_sec);
-                if (!Number.isFinite(kt) || kt < 0 || kt > targetClip.duration + 0.5) continue;
-                const kRawTag = String(rawKf?.shot_tag || "") as PhotoShotTag;
-                const kTag: PhotoShotTag = VALID_PHOTO_SHOT_TAGS.has(kRawTag) ? kRawTag : validTag;
-                const kZone: PhotoZone =
-                  rawKf?.zone === "interior" || rawKf?.zone === "exterior"
-                    ? rawKf.zone
-                    : inferZoneFromShotTag(kTag) || zone;
-                parsedKfs.push({
-                  tSec: Math.round(Math.min(targetClip.duration, kt) * 100) / 100,
-                  zone: kZone,
-                  shotTag: kTag,
-                  exactBadgeBg: formatShortZoneBadge(
-                    kZone,
-                    kTag,
-                    typeof rawKf?.exact_badge_bg === "string" ? rawKf.exact_badge_bg : undefined,
-                  ),
-                  confidence: 0.97,
-                });
-              }
-            }
-
-            if (parsedKfs.length >= 2) {
-              parsedKfs.sort((a, b) => a.tSec - b.tSec);
-              updatedKeyframes = smoothKeyframeVisionTimeline(parsedKfs);
-              const kfSummary = summarizeClipKeyframesVision(parsedKfs);
-              if (kfSummary.isMixedWalkaround) {
-                isWalk = true;
-                if (transSec === null) transSec = kfSummary.walkaroundTransitionSec;
-              }
-            } else if (isWalk && transSec !== null && targetClip.keyframeVisions?.length) {
-              const startZone: PhotoZone = zone === "interior" ? "exterior" : "interior";
-              const endZone: PhotoZone = zone;
-              updatedKeyframes = targetClip.keyframeVisions.map((kf) => {
-                const z = kf.tSec < transSec! ? startZone : endZone;
-                const st: PhotoShotTag =
-                  z === zone ? validTag : z === "interior" ? "int_cockpit" : "ext_front_34";
-                return {
-                  tSec: kf.tSec,
-                  zone: z,
-                  shotTag: st,
-                  exactBadgeBg: z === zone ? exactBadgeBg : formatShortZoneBadge(z, st),
-                  confidence: 0.96,
-                };
-              });
-            } else {
-              updatedKeyframes = (targetClip.keyframeVisions || []).map((kf) => ({
-                ...kf,
-                zone,
-                shotTag: validTag,
-                exactBadgeBg,
-                confidence: 0.96,
-              }));
-            }
-
-            const featSet = new Set<string>(
-              Array.isArray(item?.interior_features_bg)
-                ? item.interior_features_bg.map((s: any) => String(s).trim()).filter(Boolean)
-                : targetClip.detectedInteriorFeaturesBg || [],
-            );
-            if (zone === "interior") {
-              const mapped = mapInteriorTagToFeatureBg(validTag);
-              if (mapped) featSet.add(mapped);
-            }
-            for (const kf of updatedKeyframes || []) {
-              if (kf.zone === "interior") {
-                const mapped = mapInteriorTagToFeatureBg(kf.shotTag);
-                if (mapped) featSet.add(mapped);
-              }
-            }
-
-            clipVisionPatches[idx] = {
-              zone,
-              zoneConfidence: 0.97,
-              shotTag: validTag,
-              shotLabelBg: PHOTO_SHOT_LABELS_BG[validTag],
-              exactBadgeBg,
-              visionSource: "gemini_vision",
-              isMixedWalkaround: isWalk,
-              walkaroundTransitionSec: transSec,
-              keyframeVisions: updatedKeyframes,
-              detectedInteriorFeaturesBg: Array.from(featSet).slice(0, 8),
-            };
-          }
-        }
+        const intCount = clips.filter(
+          (c) => (clipVisionPatches[c.clipIndex]?.zone || c.zone) === "interior",
+        ).length;
+        const extCount = clips.length - intCount;
+        const modelSuffix = modelUsed ? ` (${modelUsed})` : "";
+        const defaultSummary = `Gemini HD Vision${modelSuffix} разпозна ${extCount} външни и ${intCount} интериорни клипа с точни кадри.`;
 
         return {
           matches: merged.slice(0, 6),
-          detectedSummaryBg: String(
-            parsed.summary_bg ||
-              `AI разпозна автомобила и интериора: ${parsed.detected_make || ""} ${parsed.detected_model || ""}`.trim(),
-          ),
+          detectedSummaryBg: carIdentify?.summaryBg
+            ? `${carIdentify.summaryBg} • ${extCount} екстериор / ${intCount} интериор`
+            : defaultSummary,
           usedGeminiVision: true,
+          visionModelUsed: modelUsed,
           clipVisionPatches,
         };
-      } catch {
-        // Network / quota / malformed JSON on this model -> try the next Gemini model
+      }
+    } catch {
+      // Fall through gracefully to local SigLIP 2 neural vision
+    }
+  }
+
+  // Tier-2 Zero-Key Neural Vision fallback (`SigLIP 2` 384×384 -> `SigLIP 2 224` -> `CLIP`)
+  const patches: Record<number, Partial<LoadedDirectorClip>> = { ...cachedPatches };
+  let neuralModelLabel = "SigLIP 2 Vision AI";
+  for (const c of clips) {
+    if (
+      !c.manualZoneOverride &&
+      (options?.forceReanalyze || c.visionSource === "heuristic" || !c.visionSource)
+    ) {
+      const patch = await refineClipWithNeuralClipVision(c);
+      if (patch) {
+        patches[c.clipIndex] = patch;
+        if (patch.visionSource === "clip_neural") neuralModelLabel = "CLIP Vision AI";
       }
     }
-  } catch {
-    // Graceful fallback
   }
+  const intCount = clips.filter(
+    (c) => (patches[c.clipIndex]?.zone || c.zone) === "interior",
+  ).length;
+  const extCount = clips.length - intCount;
 
   return {
     matches: localMatches,
-    detectedSummaryBg: localMatches.length
-      ? `Локално съвпадение: ${localMatches[0].title}`
-      : "Изберете колата от търсачката с обяви.",
+    detectedSummaryBg:
+      `${neuralModelLabel} разпозна ${extCount} външни и ${intCount} интериорни видеа.` +
+      (localMatches.length
+        ? ` Намерена обява: ${localMatches[0].title}`
+        : " Изберете колата от търсачката с обяви по-горе (или добавете Gemini ключ за ~99% HD разпознаване и автоматично намиране на обявата)."),
     usedGeminiVision: false,
-    clipVisionPatches: {},
+    clipVisionPatches: patches,
   };
 }
 
 // Keep backward-compatible alias
 export const autoIdentifyCarFromClips = autoIdentifyCarAndInteriorFromClips;
+

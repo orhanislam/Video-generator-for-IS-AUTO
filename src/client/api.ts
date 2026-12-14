@@ -400,4 +400,27 @@ export const studioApi = {
         }>(`/api/ledger/${encodeURIComponent(carId)}`, {
           method: "DELETE",
         }),
+
+  analyzeClipsVision: async (payload: {
+    clips: import("../shared/vision-recognition").ClipVisionBatchItem[];
+    heroFrames?: Array<{ label: string; jpegBase64: string }>;
+    catalog?: import("../shared/vision-recognition").CompactCatalogEntryForVision[];
+  }) => {
+    if ((await detectMode()) === "static_cloud") {
+      return null;
+    }
+    try {
+      return await requestJson<{
+        ok: boolean;
+        results: import("../shared/vision-recognition").GeminiClipVisionResult[];
+        carMatch?: import("../shared/vision-recognition").GeminiCarIdentifyResult | null;
+        modelUsed?: string | null;
+      }>("/api/vision/analyze-clips", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+    } catch {
+      return null;
+    }
+  },
 };

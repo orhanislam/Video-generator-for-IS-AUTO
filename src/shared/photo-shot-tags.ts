@@ -283,6 +283,12 @@ export const CLIP_EXT_FEATURE_DEFS: ClipFeaturePromptDef[] = [
     reasonBg: "CLIP Vision: близък кадър на заден стоп",
   },
   {
+    label: "macro tight close-up photo filling the frame with a car front radiator grille and emblem badge",
+    zone: "exterior",
+    shotTag: "ext_grille",
+    reasonBg: "CLIP Vision: близък кадър на предна решетка",
+  },
+  {
     label: "macro tight close-up photo filling the frame with only a car side wing mirror housing",
     zone: "exterior",
     shotTag: "ext_mirror",
@@ -382,6 +388,12 @@ export const CLIP_INT_FEATURE_DEFS: ClipFeaturePromptDef[] = [
     reasonBg: "CLIP Vision: интериор — премиум озвучаване",
   },
   {
+    label: "interior photo of glowing colored LED ambient mood lighting strips along car dashboard and door panels",
+    zone: "interior",
+    shotTag: "int_ambient",
+    reasonBg: "CLIP Vision: интериор — амбиентно осветление",
+  },
+  {
     label: "interior photo looking upward inside car cabin at panoramic glass sunroof roof sky",
     zone: "interior",
     shotTag: "int_sunroof",
@@ -400,7 +412,7 @@ export const CLIP_INT_FEATURE_DEFS: ClipFeaturePromptDef[] = [
     reasonBg: "CLIP Vision: ключове и сервизни документи",
   },
   {
-    label: "close-up interior photo of car cabin trim detail, ambient lighting, pedals, or illuminated door sill",
+    label: "close-up interior photo of car cabin trim detail, illuminated door sill plate, or aluminum pedals",
     zone: "interior",
     shotTag: "int_detail",
     reasonBg: "CLIP Vision: интериорен детайл",
@@ -412,24 +424,27 @@ export interface GeminiExactPhotoTagItem {
   zone: PhotoZone;
   shotTag: PhotoShotTag;
   exactBadgeBg: string;
+  visualDescriptionBg?: string;
 }
 
 /**
- * Shared prompt instructing Gemini Flash Vision to inspect a batch of car dealership photos
- * and return surgical, human-level accurate Bulgarian HUD labels for what is shown at that exact moment.
+ * Shared prompt instructing Gemini Vision to inspect a batch of car dealership photos
+ * using 2-step grounded visual observation (`visual_description_bg` -> `zone` / `shotTag` / `exactBadgeBg`)
+ * for surgical, human-level accurate Bulgarian HUD labels.
  */
 export function buildGeminiExactPhotoBatchPrompt(batchCount: number): string {
   return [
     `You are an expert automotive photo editor for IS AUTO Varna (Bulgaria).`,
     `Inspect all ${batchCount} car listing photos attached in exact order (index 0 to ${batchCount - 1}).`,
-    `For EACH photo, identify with VERY HIGH ACCURACY:`,
-    `1. "zone": strictly "exterior" (outside body, wheels, lights, engine bay, open hood, exterior badges/mirrors) OR "interior" (inside cabin, dashboard, seats, steering wheel, screens, Head-Up display, 360 camera screen, door panels, open trunk interior, sunroof from inside, keys/documents).`,
-    `2. "shotTag": choose the SINGLE MOST ACCURATE tag from this exact list:`,
+    `For EACH photo, follow a strict 2-step observation process for MAXIMUM ACCURACY:`,
+    `1. "visual_description_bg": First describe literally in 4–10 Bulgarian words what occupies the main focus of THIS photo (only what is genuinely visible).`,
+    `2. "zone": strictly "exterior" (outside body, wheels, brakes, lights, engine bay, open hood, exterior badges/mirrors) OR "interior" (inside cabin, dashboard, seats, steering wheel, screens, Head-Up display, 360 camera screen, ambient LED strips, door panels, open trunk interior, sunroof from inside, keys/documents).`,
+    `3. "shotTag": choose the SINGLE MOST ACCURATE tag from this exact list:`,
     `   Exterior: ext_front_hero, ext_front_34, ext_side_profile, ext_rear, ext_rear_34, ext_wheel, ext_brakes, ext_headlight, ext_taillight, ext_grille, ext_mirror, ext_roof, ext_engine, ext_exhaust, ext_detail`,
     `   Interior: int_cockpit, int_gauges, int_hud, int_screen_console, int_camera_screen, int_gear_climate, int_climate, int_front_seats, int_rear_seats, int_door_panel, int_audio, int_ambient, int_sunroof, int_trunk, int_key_fob, int_detail`,
-    `3. "exactBadgeBg": a crisp, ultra-accurate 2-4 word Bulgarian label describing EXACTLY what the viewer sees in THIS specific photo right now (without repeating "Екстериор"/"Интериор").`,
+    `4. "exactBadgeBg": a crisp, ultra-accurate 2-4 word Bulgarian label describing EXACTLY what the viewer sees in THIS specific photo right now (without repeating "Екстериор"/"Интериор").`,
     `CRITICAL ACCURACY RULES:`,
-    `- NEVER label a whole-car exterior shot as "ext_mirror", "ext_wheel", "ext_brakes", or "ext_headlight" just because a mirror/wheel/brake/headlight is visible on the car! Only use detail tags when the detail fills most of the frame as a close-up.`,
+    `- NEVER label a whole-car exterior shot as "ext_mirror", "ext_wheel", "ext_brakes", "ext_headlight", or "ext_grille" just because that part is visible on the car! Only use detail tags when the detail fills most of the frame as a close-up.`,
     `- Distinguish front vs rear accurately: "Преден 3/4 изглед", "Предна част", "Страничен профил", "Заден 3/4 изглед", "Задна част и стопове".`,
     `- Distinguish exterior details with surgical precision:`,
     `  * Close-up focusing on brake caliper / carbon-ceramic perforated brake disc (PCCB / AMG / BMW M / Audi RS ceramic or sport caliper) -> ext_brakes ("Керамични спирачки" if carbon-ceramic/gold/yellow/drilled ceramic rotor, else "Спирачки и апарати")`,
@@ -446,8 +461,8 @@ export function buildGeminiExactPhotoBatchPrompt(batchCount: number): string {
     `  * Parking camera / 360 surround bird's-eye camera on screen -> int_camera_screen ("360° Камера" or "Камера за заден ход")`,
     `  * Gear shifter / center console / drive modes -> int_gear_climate ("Скоростен лост и конзола")`,
     `  * Climate control panel (front or rear) -> int_climate ("Климатроник" or "Заден климатроник")`,
-    `  * Front driver/passenger seats -> int_front_seats ("Предни седалки" or "Предни кожени седалки")`,
-    `  * Rear back-row passenger bench seats -> int_rear_seats ("Задни седалки")`,
+    `  * Front driver/passenger seats (steering wheel/dash adjacent) -> int_front_seats ("Предни седалки" or "Предни кожени седалки")`,
+    `  * Rear back-row passenger bench seats (no steering wheel) -> int_rear_seats ("Задни седалки")`,
     `  * Inner door panel / window & memory seat buttons -> int_door_panel ("Врата и бутони памет" or "Кора на врата")`,
     `  * Premium speaker grille (Burmester/Bose/Harman/Bowers/Meridian/B&O) -> int_audio ("Озвучаване Burmester" etc. ONLY if brand logo is clearly legible, else "Премиум озвучаване")`,
     `  * Glowing colored ambient LED light strips / mood lighting in the cabin (dashboard, doors, footwells) -> int_ambient ("Амбиентно осветление")`,
@@ -455,7 +470,7 @@ export function buildGeminiExactPhotoBatchPrompt(batchCount: number): string {
     `  * Open trunk / cargo boot -> int_trunk ("Багажник")`,
     `  * Car keys / documents -> int_key_fob ("Ключове и документи")`,
     `  * Engine bay with hood open -> ext_engine ("Двигателен отсек")`,
-    `Return STRICT JSON array of ${batchCount} objects: [{"index":0,"zone":"exterior","shotTag":"ext_front_34","exactBadgeBg":"Преден 3/4 изглед"}, ...]`,
+    `Return STRICT JSON array of ${batchCount} objects: [{"index":0,"visual_description_bg":"Външен преден три-четвърти кадър на целия автомобил","zone":"exterior","shotTag":"ext_front_34","exactBadgeBg":"Преден 3/4 изглед"}, ...]`,
   ].join("\n");
 }
 
@@ -529,7 +544,18 @@ export function parseGeminiExactPhotoBatchResponse(
       .slice(0, 42);
 
     const exactBadgeBg = formatShortZoneBadge(zone, shotTag, rawBadge);
-    results.push({ index: idx, zone, shotTag, exactBadgeBg });
+    const rawDesc = String(item.visual_description_bg ?? item.visualDescriptionBg ?? "")
+      .replace(/[\r\n]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 140);
+    results.push({
+      index: idx,
+      zone,
+      shotTag,
+      exactBadgeBg,
+      ...(rawDesc ? { visualDescriptionBg: rawDesc } : {}),
+    });
   }
 
   return results;
