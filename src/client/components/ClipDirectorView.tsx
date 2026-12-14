@@ -35,6 +35,17 @@ import {
 } from "lucide-react";
 import { buildClipShotLabelsBg, collectClipShotTags } from "../../shared/listing-facts.js";
 import {
+  DEFAULT_PRO_EDIT_CONFIG,
+  normalizeProEditConfig,
+  PRO_TRANSITION_PACK_SPECS,
+  TIKTOK_CAPTION_STYLE_SPECS,
+  VIDEO_STABILIZATION_SPECS,
+  type ProEditConfig,
+  type ProTransitionPackId,
+  type TikTokCaptionStyleId,
+  type VideoStabilizationMode,
+} from "../../shared/cinema-pro-fx";
+import {
   analyzeEngineStartupAndRevs,
   buildAllClipsTimeline,
   buildExpandedAudioShotsFromClipTimeline,
@@ -565,6 +576,8 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   const [subtitlesEnabled, setSubtitlesEnabled] = useState(true);
   const [outroEnabled, setOutroEnabled] = useState(true);
   const [speedRampsEnabled, setSpeedRampsEnabled] = useState(true);
+  const [proEdit, setProEdit] = useState<ProEditConfig>(() => ({ ...DEFAULT_PRO_EDIT_CONFIG }));
+  const [showProFxPanel, setShowProFxPanel] = useState(false);
   const [targetFps, setTargetFps] = useState<30 | 60>(
     settings.defaultRenderFps === 30 ? 30 : 60,
   );
@@ -872,11 +885,17 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
           if (typeof pendingCp.speedRampsEnabled === "boolean") {
             setSpeedRampsEnabled(pendingCp.speedRampsEnabled);
           }
+          if (pendingCp.proEdit || saved.proEdit) {
+            setProEdit(normalizeProEditConfig(pendingCp.proEdit || saved.proEdit));
+          }
         } else {
           if (saved.colorGrade) setColorGrade(saved.colorGrade);
           if (saved.voiceConfig) setVoiceConfig(saved.voiceConfig);
           if (saved.backgroundAudioConfig) {
             setBackgroundAudioConfig((prev) => ({ ...prev, ...saved.backgroundAudioConfig }));
+          }
+          if (saved.proEdit) {
+            setProEdit(normalizeProEditConfig(saved.proEdit));
           }
           if (saved.customTitle) setCustomTitle(saved.customTitle);
           if (saved.customPriceEur > 0) setCustomPriceEur(saved.customPriceEur);
@@ -1117,6 +1136,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         colorGrade,
         voiceConfig,
         backgroundAudioConfig,
+        proEdit,
       });
     }, 320);
     return () => window.clearTimeout(tid);
@@ -1134,6 +1154,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     colorGrade,
     voiceConfig,
     backgroundAudioConfig,
+    proEdit,
   ]);
 
   // Sync car listing data + recognized interior clips into title, price & Bulgarian script.
@@ -1269,8 +1290,9 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
       resolved,
       splitRatio,
       sharedGraderRef.current,
+      { enabled: proEdit.cinemaLutEnabled, presetId: colorGrade.preset },
     );
-  }, [activePreviewClip, colorGrade, splitRatio]);
+  }, [activePreviewClip, colorGrade, splitRatio, proEdit.cinemaLutEnabled]);
 
   // Redraw car engine waveform + Startup & Gas markers whenever buffer or config changes
   useEffect(() => {
@@ -2846,6 +2868,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     const effOutro = cp ? cp.outroEnabled : outroEnabled;
     const effSpeedRamps =
       typeof cp?.speedRampsEnabled === "boolean" ? cp.speedRampsEnabled : speedRampsEnabled;
+    const effProEdit = normalizeProEditConfig(cp?.proEdit || proEdit);
     const effTargetFps: 30 | 60 = (cp?.targetFps ?? targetFps) === 30 ? 30 : 60;
 
     const effWords = effVoiceover.trim().split(/\s+/).filter(Boolean).length;
@@ -2953,6 +2976,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         subtitlesEnabled: effSubtitles,
         outroEnabled: effOutro,
         speedRampsEnabled: effSpeedRamps,
+        proEdit: effProEdit,
         targetFps: effTargetFps,
       });
       void saveClipStudioSessionToIdb({
@@ -2969,6 +2993,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         colorGrade: effColorGrade,
         voiceConfig: effVoiceCfg,
         backgroundAudioConfig: effBgAudioCfg,
+        proEdit: effProEdit,
       });
     }
 
@@ -3061,6 +3086,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
               subtitlesEnabled: effSubtitles,
               outroEnabled: effOutro,
               speedRampsEnabled: effSpeedRamps,
+              proEdit: effProEdit,
               targetFps: effTargetFps,
               settings,
               abortSignal: abortCtrl.signal,
@@ -3120,6 +3146,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
             subtitlesEnabled: effSubtitles,
             outroEnabled: effOutro,
             speedRampsEnabled: effSpeedRamps,
+            proEdit: effProEdit,
             targetFps: effTargetFps,
             settings,
             abortSignal: abortCtrl.signal,
@@ -3187,6 +3214,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
           subtitlesEnabled: effSubtitles,
           outroEnabled: effOutro,
           speedRampsEnabled: effSpeedRamps,
+          proEdit: effProEdit,
           targetFps: effTargetFps,
           backgroundAudioConfig: effBgAudioCfg,
           halalSfxEnabled: effBgAudioCfg.sfxEnabled,
@@ -5920,6 +5948,205 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                   />
                   <span>⚡ Cinema Speed Ramps & Whip преходи (Ръчен Pro монтаж)</span>
                 </label>
+
+                {/* Pro TikTok Automotive FX Card (3D .cube LUTs, Xfade Transitions, VidStab, CapCut Pro Captions, Colab RIFE) */}
+                <div
+                  style={{
+                    padding: "10px 12px",
+                    borderRadius: 12,
+                    border: "1px solid rgba(230, 46, 61, 0.36)",
+                    background:
+                      "linear-gradient(145deg, rgba(17, 21, 33, 0.94), rgba(45, 14, 24, 0.24))",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 8,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <div style={{ fontSize: 12.5, lineHeight: 1.35 }}>
+                      <strong style={{ color: "#fda4af" }}>
+                        🎬 Pro TikTok Енджин (FFmpeg + GPU)
+                      </strong>
+                      <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 2 }}>
+                        {PRO_TRANSITION_PACK_SPECS[proEdit.transitionPack].nameBg} •{" "}
+                        {TIKTOK_CAPTION_STYLE_SPECS[proEdit.captionStyle].nameBg} •{" "}
+                        {proEdit.cinemaLutEnabled ? "3D LUT" : "Standard"}
+                        {proEdit.stabilizationMode !== "off"
+                          ? ` • ${VIDEO_STABILIZATION_SPECS[proEdit.stabilizationMode].nameBg}`
+                          : ""}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      style={{ fontSize: 11.5 }}
+                      disabled={rendering}
+                      onClick={() => setShowProFxPanel((v) => !v)}
+                    >
+                      <Sliders size={13} />{" "}
+                      {showProFxPanel ? "Скрий Pro FX" : "Настрой преходи / LUT / Субтитри"}
+                    </button>
+                  </div>
+
+                  {showProFxPanel && (
+                    <div
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 10,
+                        paddingTop: 8,
+                        borderTop: "1px solid rgba(255, 255, 255, 0.1)",
+                      }}
+                    >
+                      <div>
+                        <div style={{ fontSize: 11.5, fontWeight: 700, color: "#e2e8f0", marginBottom: 5 }}>
+                          Преходи между клиповете (Zero-Drift Xfade)
+                        </div>
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
+                          {(
+                            ["pro_auto", "whip_pan", "zoom_punch", "luxury_blur", "hard_cut"] as ProTransitionPackId[]
+                          ).map((packId) => {
+                            const spec = PRO_TRANSITION_PACK_SPECS[packId];
+                            const active = proEdit.transitionPack === packId;
+                            return (
+                              <button
+                                key={packId}
+                                type="button"
+                                disabled={rendering}
+                                title={spec.descBg}
+                                className={`btn btn-sm ${active ? "btn-primary" : "btn-ghost"}`}
+                                style={{ fontSize: 11.5, padding: "5px 9px" }}
+                                onClick={() =>
+                                  setProEdit((prev) => ({ ...prev, transitionPack: packId }))
+                                }
+                              >
+                                {spec.nameBg}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 4 }}>
+                          {PRO_TRANSITION_PACK_SPECS[proEdit.transitionPack].descBg}
+                        </div>
+                      </div>
+
+                      <div>
+                        <div style={{ fontSize: 11.5, fontWeight: 700, color: "#e2e8f0", marginBottom: 5 }}>
+                          Стил на TikTok субтитрите
+                        </div>
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
+                          {(
+                            ["capcut_pro", "luxury_glass", "minimal_editorial"] as TikTokCaptionStyleId[]
+                          ).map((styleId) => {
+                            const spec = TIKTOK_CAPTION_STYLE_SPECS[styleId];
+                            const active = proEdit.captionStyle === styleId;
+                            return (
+                              <button
+                                key={styleId}
+                                type="button"
+                                disabled={rendering}
+                                title={spec.descBg}
+                                className={`btn btn-sm ${active ? "btn-primary" : "btn-ghost"}`}
+                                style={{ fontSize: 11.5, padding: "5px 9px" }}
+                                onClick={() =>
+                                  setProEdit((prev) => ({ ...prev, captionStyle: styleId }))
+                                }
+                              >
+                                {spec.nameBg}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div>
+                        <div style={{ fontSize: 11.5, fontWeight: 700, color: "#e2e8f0", marginBottom: 5 }}>
+                          Стабилизация на снимане от ръка (FFmpeg VidStab)
+                        </div>
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
+                          {(["off", "smooth", "gimbal"] as VideoStabilizationMode[]).map((modeId) => {
+                            const spec = VIDEO_STABILIZATION_SPECS[modeId];
+                            const active = proEdit.stabilizationMode === modeId;
+                            return (
+                              <button
+                                key={modeId}
+                                type="button"
+                                disabled={rendering}
+                                title={spec.descBg}
+                                className={`btn btn-sm ${active ? "btn-primary" : "btn-ghost"}`}
+                                style={{ fontSize: 11.5, padding: "5px 9px" }}
+                                onClick={() =>
+                                  setProEdit((prev) => ({ ...prev, stabilizationMode: modeId }))
+                                }
+                              >
+                                {spec.nameBg}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                        <label className="toggle-pill" style={{ fontSize: 12 }}>
+                          <input
+                            type="checkbox"
+                            disabled={rendering}
+                            checked={proEdit.cinemaLutEnabled}
+                            onChange={(e) =>
+                              setProEdit((prev) => ({ ...prev, cinemaLutEnabled: e.target.checked }))
+                            }
+                          />
+                          <span>🎨 Кино 3D .cube LUT + FidelityFX CAS острота (1:1 WebGL/FFmpeg)</span>
+                        </label>
+                        <label className="toggle-pill" style={{ fontSize: 12 }}>
+                          <input
+                            type="checkbox"
+                            disabled={rendering}
+                            checked={proEdit.motionBlurOnRamps}
+                            onChange={(e) =>
+                              setProEdit((prev) => ({ ...prev, motionBlurOnRamps: e.target.checked }))
+                            }
+                          />
+                          <span>💨 180° Cinema Motion Blur при бързите Speed Ramp преходи</span>
+                        </label>
+                        <label className="toggle-pill" style={{ fontSize: 12 }}>
+                          <input
+                            type="checkbox"
+                            disabled={rendering}
+                            checked={proEdit.dynamicCameraMotion}
+                            onChange={(e) =>
+                              setProEdit((prev) => ({ ...prev, dynamicCameraMotion: e.target.checked }))
+                            }
+                          />
+                          <span>🎥 Плавен DJI Gimbal микро-зум на клиповете</span>
+                        </label>
+                        <label className="toggle-pill" style={{ fontSize: 12 }}>
+                          <input
+                            type="checkbox"
+                            disabled={rendering}
+                            checked={proEdit.rifeSlowMoEnabled}
+                            onChange={(e) =>
+                              setProEdit((prev) => ({ ...prev, rifeSlowMoEnabled: e.target.checked }))
+                            }
+                          />
+                          <span>
+                            ⚡ RIFE AI 2× Slow-Mo на Colab T4 GPU
+                            {liveCloudInfo?.proFx?.rifeGpu ? " (🟢 Активен на GPU!)" : ""}
+                          </span>
+                        </label>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
                 <label className="toggle-pill">
                   <input
                     type="checkbox"

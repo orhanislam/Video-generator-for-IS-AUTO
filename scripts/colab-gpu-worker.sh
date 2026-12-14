@@ -22,11 +22,27 @@ else
   echo "   Runtime -> Change runtime type -> Hardware accelerator: T4 GPU"
 fi
 
-echo "📦 Инсталиране на FFmpeg, кирилски шрифтове, Edge-TTS, Node.js 22 и Cloudflare Tunnel..."
+echo "📦 Инсталиране на FFmpeg, кирилски шрифтове, Edge-TTS, Node.js 22, RIFE AI Slow-Mo и Cloudflare Tunnel..."
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq ffmpeg fonts-roboto fonts-dejavu-core curl ca-certificates python3-pip >/dev/null
+apt-get install -y -qq ffmpeg fonts-roboto fonts-dejavu-core curl ca-certificates python3-pip libvulkan1 unzip >/dev/null
 pip3 install --quiet --break-system-packages edge-tts 2>/dev/null || pip3 install --quiet edge-tts
+
+# Optional MIT RIFE AI 2x Optical-Flow Frame Interpolation on NVIDIA GPU (non-fatal if offline)
+if command -v nvidia-smi >/dev/null 2>&1 && [ ! -x /opt/rife-ncnn-vulkan/rife-ncnn-vulkan ]; then
+  echo "🎬 Инсталиране на RIFE AI 2× Slow-Mo (rife-ncnn-vulkan / rife-v4.6) за NVIDIA GPU..."
+  if curl -fsSL "https://github.com/nihui/rife-ncnn-vulkan/releases/download/20221029/rife-ncnn-vulkan-20221029-ubuntu.zip" \
+    -o /tmp/rife-ubuntu.zip 2>/dev/null; then
+    mkdir -p /opt/rife-ncnn-vulkan
+    unzip -oq /tmp/rife-ubuntu.zip -d /tmp/rife-extract 2>/dev/null || true
+    if [ -d /tmp/rife-extract/rife-ncnn-vulkan-20221029-ubuntu ]; then
+      cp -rf /tmp/rife-extract/rife-ncnn-vulkan-20221029-ubuntu/* /opt/rife-ncnn-vulkan/
+      chmod +x /opt/rife-ncnn-vulkan/rife-ncnn-vulkan || true
+      echo "✅ RIFE AI 2× Slow-Mo (rife-v4.6) е активен на GPU!"
+    fi
+    rm -rf /tmp/rife-ubuntu.zip /tmp/rife-extract
+  fi
+fi
 
 # Ensure Node.js >= 20 (install Node 22 if missing or older)
 NEED_NODE=1

@@ -45,9 +45,31 @@ const FRAGMENT_SHADER_SRC = `
   uniform vec3 u_highlightTint;
   uniform float u_skinProtect;
   uniform float u_splitX; // -1 = full graded, 0..1 = left original / right graded
+  uniform float u_cinemaLutAmt; // 0 = off, 0..1 = automotive selective color sculpting strength
+  uniform float u_tealShift; // sky hue shift (-0.048 teal-orange, -0.018 luxury)
 
   float getLuma(vec3 c) {
     return dot(c, vec3(0.2126, 0.7152, 0.0722));
+  }
+
+  vec3 rgbToHsv(vec3 c) {
+    vec4 K = vec4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
+    vec4 p = mix(vec4(c.bg, K.wz), vec4(c.gb, K.xy), step(c.b, c.g));
+    vec4 q = mix(vec4(p.xyw, c.r), vec4(c.r, p.yzx), step(p.x, c.r));
+    float d = q.x - min(q.w, q.y);
+    float e = 1.0e-5;
+    return vec3(abs(q.z + (q.w - q.y) / (6.0 * d + e)), d / (q.x + e), q.x);
+  }
+
+  vec3 hsvToRgb(vec3 c) {
+    vec4 K = vec4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
+    vec3 p = abs(fract(c.xxx + K.xyz) * 6.0 - K.www);
+    return c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
+  }
+
+  float hueDist(float h1, float h2) {
+    float d = abs(h1 - h2);
+    return min(d, 1.0 - d);
   }
 
   // Exact IEC 61966-2-1 sRGB <-> Linear Light transfer (0->0 and 1->1 invariant)
@@ -69,12 +91,9 @@ const FRAGMENT_SHADER_SRC = `
   // while smoothly compressing >1.0 super-white specular highlights without hue shifts.
   vec3 rolloffSuperWhitesLinear(vec3 lin, float filmicAmt) {
     vec3 pos = max(lin, vec3(0.0));
-    vec3 over = max(pos - vec3(0.78), vec3(0.0));
     float k = 0.28 + 0.52 * clamp(filmicAmt, 0.0, 1.0);
-    // For x <= 0.78 -> exact x; for x = 1.0 -> soft knee normalized so 1.0 stays crisp white; > 1.0 compresses smoothly
     vec3 excessAboveOne = max(pos - vec3(1.0), vec3(0.0));
     vec3 compressed = pos / (vec3(1.0) + k * excessAboveOne);
-    // Gentle velvety knee between 0.78..1.0 only when super-whites exist
     return clamp(mix(pos, compressed, step(vec3(0.78), pos)), 0.0, 1.0);
   }
 
@@ -149,7 +168,6 @@ const FRAGMENT_SHADER_SRC = `
     // 4. Zero-Crush Multiplicative Shadow Toe Lift & White-Point-Safe Mid-Highlight Recovery
     float lum = getLuma(col);
     float shadowMask = pow(1.0 - smoothstep(0.0, 0.56, lum), 1.45);
-    // Bell-shaped mid-highlight recovery mask: recovers 0.45..0.92 paint reflections without dulling 1.0 pure white!
     float highlightMask = smoothstep(0.42, 0.88, lum) * (1.0 - 0.78 * smoothstep(0.91, 1.0, lum));
     col *= 1.0 + u_shadows * 0.52 * shadowMask;
     col += u_highlights * 0.28 * highlightMask * col;
@@ -182,6 +200,28 @@ const FRAGMENT_SHADER_SRC = `
     float totalSat = max(0.0, u_saturation + vibScale);
     float l3 = getLuma(col);
     col = clamp(mix(vec3(l3), col, totalSat), 0.0, 1.0);
+
+    // 7.5 Automotive Cinema 3D-LUT Selective Hue Sculpting (matches server .cube 3D LUT 1:1!)
+    if (u_cinemaLutAmt > 0.01) {
+      vec3 hsv = rgbToHsv(col);
+      float chromaGate = smoothstep(0.14, 0.36, hsv.y) * smoothstep(0.08, 0.22, hsv.z) * (1.0 - skinMask * 0.85);
+      if (chromaGate > 0.005) {
+        float greenMask = max(0.0, 1.0 - hueDist(hsv.x, 0.31) / 0.13) * chromaGate;
+        hsv.y *= 1.0 - 0.22 * u_cinemaLutAmt * greenMask;
+        hsv.z *= 1.0 - 0.06 * u_cinemaLutAmt * greenMask;
+        hsv.x += 0.015 * u_cinemaLutAmt * greenMask;
+
+        float blueMask = max(0.0, 1.0 - hueDist(hsv.x, 0.61) / 0.11) * chromaGate;
+        hsv.x += u_tealShift * u_cinemaLutAmt * blueMask;
+        hsv.y = clamp(hsv.y * (1.0 + 0.08 * u_cinemaLutAmt * blueMask), 0.0, 1.0);
+        hsv.z *= 1.0 - 0.05 * u_cinemaLutAmt * blueMask;
+
+        float redMask = max(0.0, 1.0 - hueDist(hsv.x, 0.0) / 0.075) * chromaGate;
+        hsv.y = clamp(hsv.y * (1.0 + 0.12 * u_cinemaLutAmt * redMask), 0.0, 1.0);
+
+        col = clamp(hsvToRgb(vec3(fract(hsv.x + 1.0), clamp(hsv.y, 0.0, 1.0), clamp(hsv.z, 0.0, 1.0))), 0.0, 1.0);
+      }
+    }
 
     // 8. Smooth Optical Cinema Vignette (subtle elliptical falloff)
     if (u_vignette > 0.01) {
@@ -295,6 +335,8 @@ export class WebGlColorGrader {
         "u_highlightTint",
         "u_skinProtect",
         "u_splitX",
+        "u_cinemaLutAmt",
+        "u_tealShift",
       ];
       for (const n of names) {
         this.uniforms[n] = gl.getUniformLocation(prog, n);
@@ -344,6 +386,10 @@ export class WebGlColorGrader {
     srcHeight: number,
     grade: ResolvedColorGradeUniforms,
     splitX = -1,
+    cinemaLutOptions?: {
+      enabled?: boolean;
+      presetId?: string;
+    },
   ): HTMLCanvasElement | null {
     if (!this.ready || !this.gl || !this.program || !this.texture) return null;
     const gl = this.gl;
@@ -421,6 +467,20 @@ export class WebGlColorGrader {
     );
     gl.uniform1f(this.uniforms.u_skinProtect, grade.skinProtection ? 1 : 0);
     gl.uniform1f(this.uniforms.u_splitX, splitX);
+
+    const lutEnabled = cinemaLutOptions?.enabled !== false && cinemaLutOptions?.presetId !== "none";
+    const pid = cinemaLutOptions?.presetId || "luxury_auto_cinema";
+    const lutAmt = !lutEnabled
+      ? 0
+      : pid === "natural_auto_fix"
+        ? 0.35
+        : pid === "clean_showroom_daylight"
+          ? 0.55
+          : 0.85;
+    const tealShift =
+      pid === "teal_orange_commercial" ? -0.048 : pid === "dark_matte_stealth" ? -0.022 : -0.018;
+    gl.uniform1f(this.uniforms.u_cinemaLutAmt, lutAmt);
+    gl.uniform1f(this.uniforms.u_tealShift, tealShift);
 
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     gl.flush();
@@ -759,6 +819,7 @@ export function renderGradeSplitPreview(
   grade: ResolvedColorGradeUniforms,
   splitRatio: number,
   sharedGrader?: WebGlColorGrader | null,
+  cinemaLutOptions?: { enabled?: boolean; presetId?: string },
 ): void {
   const w = targetCanvas.width;
   const h = targetCanvas.height;
@@ -770,7 +831,14 @@ export function renderGradeSplitPreview(
 
   if (grader) {
     grader.resize(w, h);
-    const out = grader.grade(sourceCanvas, sourceCanvas.width, sourceCanvas.height, grade, clampedSplit);
+    const out = grader.grade(
+      sourceCanvas,
+      sourceCanvas.width,
+      sourceCanvas.height,
+      grade,
+      clampedSplit,
+      cinemaLutOptions,
+    );
     if (out) {
       ctx.drawImage(out, 0, 0, w, h);
       return;

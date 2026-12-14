@@ -17,6 +17,7 @@
  *    finished MP4s onto a self-pruning single-commit `--orphan` branch `cloud-renders-vault`.
  */
 
+import type { ProEditConfig } from "../shared/cinema-pro-fx";
 import type {
   CarSoundConfig,
   ClipBackgroundAudioConfig,
@@ -797,6 +798,7 @@ export async function submitAndPollGitHubCloudClipRender(params: {
   subtitlesEnabled: boolean;
   outroEnabled: boolean;
   speedRampsEnabled: boolean;
+  proEdit?: Partial<ProEditConfig>;
   targetFps?: 30 | 60;
   settings: StudioSettings;
   abortSignal?: AbortSignal;
@@ -879,6 +881,7 @@ export async function submitAndPollGitHubCloudClipRender(params: {
     subtitlesEnabled: params.subtitlesEnabled,
     outroEnabled: params.outroEnabled,
     speedRampsEnabled: params.speedRampsEnabled,
+    proEdit: params.proEdit,
     targetFps,
     backgroundAudioConfig: params.backgroundAudioConfig,
     halalSfxEnabled:

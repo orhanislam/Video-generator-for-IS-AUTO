@@ -11,6 +11,7 @@
  * downloads the finished 1080x1920 MP4 + Cover JPEG straight into the device's IndexedDB vault!
  */
 
+import type { ProEditConfig } from "../shared/cinema-pro-fx";
 import type {
   CarSoundConfig,
   ClipBackgroundAudioConfig,
@@ -30,6 +31,13 @@ export interface CloudRenderHealthInfo {
   videoEncoder: string;
   gpuName: string | null;
   defaultFps: number;
+  proFx?: {
+    lut3d: boolean;
+    cas: boolean;
+    vidstab: boolean;
+    xfade: boolean;
+    rifeGpu: boolean;
+  } | null;
   source: "custom_url" | "colab_auto_tunnel" | "same_origin_server";
 }
 
@@ -63,6 +71,7 @@ export async function probeCloudRenderServerHealth(
       videoEncoder: String(data.videoEncoder || (data.gpuAccelerated ? "h264_nvenc" : "libx264")),
       gpuName: data.gpuName ? String(data.gpuName) : null,
       defaultFps: Number(data.defaultFps) || 60,
+      proFx: data.proFx || null,
     };
   } catch {
     return null;
@@ -303,6 +312,7 @@ export async function submitAndPollCloudClipRender(params: {
   subtitlesEnabled: boolean;
   outroEnabled: boolean;
   speedRampsEnabled: boolean;
+  proEdit?: Partial<ProEditConfig>;
   targetFps?: 30 | 60;
   settings: StudioSettings;
   abortSignal?: AbortSignal;
@@ -350,6 +360,7 @@ export async function submitAndPollCloudClipRender(params: {
       subtitlesEnabled: params.subtitlesEnabled,
       outroEnabled: params.outroEnabled,
       speedRampsEnabled: params.speedRampsEnabled,
+      proEdit: params.proEdit,
       targetFps: params.targetFps ?? params.settings.defaultRenderFps ?? 60,
       backgroundAudioConfig: params.backgroundAudioConfig,
       halalSfxEnabled:

@@ -1,0 +1,713 @@
+import type {
+  ColorGradePresetId,
+  DirectorCutSegment,
+  ResolvedColorGradeUniforms,
+} from "./clip-director-engine.js";
+
+/**
+ * IS AUTO Varna — Pro TikTok Automotive Cinema FX Engine (Shared Client + Server)
+ *
+ * Unifies:
+ * 1. Exact Adobe IRIDAS `.cube` 17x17x17 3D LUT generation with Automotive Selective Color Science
+ *    (sky-teal sculpting, crimson taillight/caliper richness, lot-foliage rolloff, skin protection,
+ *    and pure white/black point invariance) — identical across FFmpeg `lut3d` and WebGL GPU!
+ * 2. Zero-drift dynamic cut transition planning (Whip-Pan, Zoom-Punch, Optical Blur, Exposure Flash,
+ *    Luxury Dissolve) that preserves millisecond-exact voiceover, engine rev, and halal SFX sync.
+ * 3. Handheld gimbal stabilization (`vidstab`), speed-ramp velocity motion blur, optional Colab T4
+ *    RIFE 2x AI slow-motion, and CapCut Pro / Luxury Glass / Minimal Editorial kinetic captions.
+ */
+
+export type ProTransitionPackId =
+  | "pro_auto"
+  | "whip_pan"
+  | "zoom_punch"
+  | "luxury_blur"
+  | "hard_cut";
+
+export type VideoStabilizationMode = "off" | "smooth" | "gimbal";
+
+export type TikTokCaptionStyleId = "capcut_pro" | "luxury_glass" | "minimal_editorial";
+
+export interface ProEditConfig {
+  transitionPack: ProTransitionPackId;
+  cinemaLutEnabled: boolean;
+  stabilizationMode: VideoStabilizationMode;
+  motionBlurOnRamps: boolean;
+  rifeSlowMoEnabled: boolean;
+  captionStyle: TikTokCaptionStyleId;
+  dynamicCameraMotion: boolean;
+}
+
+export const DEFAULT_PRO_EDIT_CONFIG: ProEditConfig = {
+  transitionPack: "pro_auto",
+  cinemaLutEnabled: true,
+  stabilizationMode: "smooth",
+  motionBlurOnRamps: true,
+  rifeSlowMoEnabled: true,
+  captionStyle: "capcut_pro",
+  dynamicCameraMotion: true,
+};
+
+export function normalizeProEditConfig(
+  raw?: Partial<ProEditConfig> | null,
+): ProEditConfig {
+  const validPacks: ProTransitionPackId[] = [
+    "pro_auto",
+    "whip_pan",
+    "zoom_punch",
+    "luxury_blur",
+    "hard_cut",
+  ];
+  const validStab: VideoStabilizationMode[] = ["off", "smooth", "gimbal"];
+  const validCaptions: TikTokCaptionStyleId[] = [
+    "capcut_pro",
+    "luxury_glass",
+    "minimal_editorial",
+  ];
+
+  return {
+    transitionPack:
+      raw?.transitionPack && validPacks.includes(raw.transitionPack)
+        ? raw.transitionPack
+        : DEFAULT_PRO_EDIT_CONFIG.transitionPack,
+    cinemaLutEnabled:
+      typeof raw?.cinemaLutEnabled === "boolean"
+        ? raw.cinemaLutEnabled
+        : DEFAULT_PRO_EDIT_CONFIG.cinemaLutEnabled,
+    stabilizationMode:
+      raw?.stabilizationMode && validStab.includes(raw.stabilizationMode)
+        ? raw.stabilizationMode
+        : DEFAULT_PRO_EDIT_CONFIG.stabilizationMode,
+    motionBlurOnRamps:
+      typeof raw?.motionBlurOnRamps === "boolean"
+        ? raw.motionBlurOnRamps
+        : DEFAULT_PRO_EDIT_CONFIG.motionBlurOnRamps,
+    rifeSlowMoEnabled:
+      typeof raw?.rifeSlowMoEnabled === "boolean"
+        ? raw.rifeSlowMoEnabled
+        : DEFAULT_PRO_EDIT_CONFIG.rifeSlowMoEnabled,
+    captionStyle:
+      raw?.captionStyle && validCaptions.includes(raw.captionStyle)
+        ? raw.captionStyle
+        : DEFAULT_PRO_EDIT_CONFIG.captionStyle,
+    dynamicCameraMotion:
+      typeof raw?.dynamicCameraMotion === "boolean"
+        ? raw.dynamicCameraMotion
+        : DEFAULT_PRO_EDIT_CONFIG.dynamicCameraMotion,
+  };
+}
+
+export interface ProTransitionPackSpec {
+  id: ProTransitionPackId;
+  nameBg: string;
+  descBg: string;
+}
+
+export const PRO_TRANSITION_PACK_SPECS: Record<ProTransitionPackId, ProTransitionPackSpec> = {
+  pro_auto: {
+    id: "pro_auto",
+    nameBg: "⚡ Авто Pro Авто-Монтаж",
+    descBg: "Умен микс: Whip-Pan, Zoom-Punch на детайли/газ, Optical Blur при Екстериор↔Интериор и светкавица",
+  },
+  whip_pan: {
+    id: "whip_pan",
+    nameBg: "💨 Динамичен Whip-Pan",
+    descBg: "Бързи хоризонтални плъзгания (ляво/дясно) с motion blur — топ TikTok car edit ритъм",
+  },
+  zoom_punch: {
+    id: "zoom_punch",
+    nameBg: "🎯 Zoom-Punch & Flash",
+    descBg: "Агресивни zoom-in влизания и кратки оптични светкавици (идеално за AMG / M / RS)",
+  },
+  luxury_blur: {
+    id: "luxury_blur",
+    nameBg: "💎 Луксозен Optical Blur",
+    descBg: "Меки оптични размазвания и кино преливки за елегантни лимузини и SUV",
+  },
+  hard_cut: {
+    id: "hard_cut",
+    nameBg: "✂️ Чисти рязания",
+    descBg: "Директни hard cuts без визуално застъпване между клиповете",
+  },
+};
+
+export const VIDEO_STABILIZATION_SPECS: Record<
+  VideoStabilizationMode,
+  { id: VideoStabilizationMode; nameBg: string; descBg: string }
+> = {
+  off: {
+    id: "off",
+    nameBg: "Изкл.",
+    descBg: "Оригинална камера (най-бърз рендер)",
+  },
+  smooth: {
+    id: "smooth",
+    nameBg: "🎥 Плавен Stabilizer",
+    descBg: "FFmpeg vidstab обира треперенето от ръка без силно кропване",
+  },
+  gimbal: {
+    id: "gimbal",
+    nameBg: "🦾 DJI Gimbal Lock",
+    descBg: "Максимално изглаждане за динамично обикаляне около колата",
+  },
+};
+
+export const TIKTOK_CAPTION_STYLE_SPECS: Record<
+  TikTokCaptionStyleId,
+  { id: TikTokCaptionStyleId; nameBg: string; descBg: string }
+> = {
+  capcut_pro: {
+    id: "capcut_pro",
+    nameBg: "🔥 CapCut Pro Glow & Pop",
+    descBg: "Чисти плаващи букви без тежка кутия + spring-pop акцент върху активната дума",
+  },
+  luxury_glass: {
+    id: "luxury_glass",
+    nameBg: "🖤 Луксозна Glass Карта",
+    descBg: "Тъмен стъклен панел с горен светлинен ръб и ярко червено подчертаване",
+  },
+  minimal_editorial: {
+    id: "minimal_editorial",
+    nameBg: "✨ Минимал Editorial",
+    descBg: "Тънка кино типография с червена underline лента като в реклама на BMW/Porsche",
+  },
+};
+
+export type FfmpegXfadeName =
+  | "none"
+  | "zoomin"
+  | "smoothleft"
+  | "smoothright"
+  | "hblur"
+  | "fadewhite"
+  | "dissolve"
+  | "fade"
+  | "fadeblack";
+
+export type ClientTransitionEffectKind =
+  | "none"
+  | "whip_pan_left"
+  | "whip_pan_right"
+  | "zoom_punch"
+  | "flash_bloom"
+  | "optical_blur"
+  | "dissolve";
+
+export interface ResolvedCutBoundaryTransition {
+  /** Boundary index `i` sits between segment `i` and segment `i+1` (or outro). */
+  boundaryIndex: number;
+  xfade: FfmpegXfadeName;
+  clientKind: ClientTransitionEffectKind;
+  durationSec: number;
+  /** Exact timeline timestamp where incoming clip begins (`nextSeg.outStart` or `bodyDurationSec`). */
+  offsetSec: number;
+}
+
+function clamp01(v: number): number {
+  return v < 0 ? 0 : v > 1 ? 1 : v;
+}
+
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  const t = clamp01((x - edge0) / Math.max(1e-6, edge1 - edge0));
+  return t * t * (3 - 2 * t);
+}
+
+/**
+ * Resolves the exact zero-drift visual transition between outgoing segment `prevSeg` and incoming
+ * segment `nextSeg` (or `null` when transitioning into the final IS AUTO Outro card).
+ */
+export function resolveCutBoundaryTransition(params: {
+  boundaryIndex: number;
+  prevSeg: Pick<
+    DirectorCutSegment,
+    "outStart" | "outEnd" | "zone" | "hasHumanSpeech" | "audioRole" | "isContinuationCut"
+  >;
+  nextSeg: Pick<
+    DirectorCutSegment,
+    | "outStart"
+    | "outEnd"
+    | "zone"
+    | "hasHumanSpeech"
+    | "audioRole"
+    | "engineEventRole"
+    | "transitionIn"
+    | "isContinuationCut"
+    | "shotTag"
+  > | null;
+  outroDurationSec?: number;
+  pack: ProTransitionPackId;
+  speedRampsEnabled: boolean;
+}): ResolvedCutBoundaryTransition {
+  const { boundaryIndex, prevSeg, nextSeg, pack, speedRampsEnabled } = params;
+  const prevDur = Math.max(0.15, prevSeg.outEnd - prevSeg.outStart);
+
+  // Transition into the final IS AUTO Outro card
+  if (!nextSeg) {
+    const outroDur = Math.max(0, params.outroDurationSec ?? 0);
+    if (pack === "hard_cut" || outroDur < 0.8 || prevDur < 0.65) {
+      return {
+        boundaryIndex,
+        xfade: "none",
+        clientKind: "none",
+        durationSec: 0,
+        offsetSec: prevSeg.outEnd,
+      };
+    }
+    const dur = Math.min(0.28, prevDur * 0.28, outroDur * 0.22);
+    return {
+      boundaryIndex,
+      xfade: "fadeblack",
+      clientKind: "dissolve",
+      durationSec: Number(dur.toFixed(3)),
+      offsetSec: prevSeg.outEnd,
+    };
+  }
+
+  const nextDur = Math.max(0.15, nextSeg.outEnd - nextSeg.outStart);
+  const maxSafeDur = Math.min(0.28, prevDur * 0.28, nextDur * 0.28);
+
+  if (pack === "hard_cut" || maxSafeDur < 0.1) {
+    return {
+      boundaryIndex,
+      xfade: "none",
+      clientKind: "none",
+      durationSec: 0,
+      offsetSec: nextSeg.outStart,
+    };
+  }
+
+  // Keep transitions calm and natural whenever a human speaker is on screen
+  if (prevSeg.hasHumanSpeech || nextSeg.hasHumanSpeech) {
+    const dur = Math.min(0.22, maxSafeDur);
+    return {
+      boundaryIndex,
+      xfade: "dissolve",
+      clientKind: "dissolve",
+      durationSec: Number(dur.toFixed(3)),
+      offsetSec: nextSeg.outStart,
+    };
+  }
+
+  const isZoneSwitch = Boolean(prevSeg.zone && nextSeg.zone && prevSeg.zone !== nextSeg.zone);
+  const isEngineMoment =
+    nextSeg.audioRole === "car_sound" ||
+    Boolean(nextSeg.engineEventRole && nextSeg.engineEventRole !== "none");
+  const isDetailShot = Boolean(
+    nextSeg.shotTag &&
+      /wheel|headlight|taillight|dashboard|steering|screen|emblem|exhaust|engine|caliper/i.test(
+        nextSeg.shotTag,
+      ),
+  );
+
+  if (pack === "luxury_blur") {
+    const dur = Math.min(isZoneSwitch ? 0.26 : 0.22, maxSafeDur);
+    return {
+      boundaryIndex,
+      xfade: isZoneSwitch ? "hblur" : "dissolve",
+      clientKind: isZoneSwitch ? "optical_blur" : "dissolve",
+      durationSec: Number(dur.toFixed(3)),
+      offsetSec: nextSeg.outStart,
+    };
+  }
+
+  if (pack === "whip_pan") {
+    const dirLeft = boundaryIndex % 2 === 0;
+    const dur = Math.min(0.2, maxSafeDur);
+    return {
+      boundaryIndex,
+      xfade: dirLeft ? "smoothleft" : "smoothright",
+      clientKind: dirLeft ? "whip_pan_left" : "whip_pan_right",
+      durationSec: Number(dur.toFixed(3)),
+      offsetSec: nextSeg.outStart,
+    };
+  }
+
+  if (pack === "zoom_punch") {
+    if (isEngineMoment || boundaryIndex === 0) {
+      const dur = Math.min(0.16, maxSafeDur);
+      return {
+        boundaryIndex,
+        xfade: "fadewhite",
+        clientKind: "flash_bloom",
+        durationSec: Number(dur.toFixed(3)),
+        offsetSec: nextSeg.outStart,
+      };
+    }
+    const dur = Math.min(0.2, maxSafeDur);
+    return {
+      boundaryIndex,
+      xfade: "zoomin",
+      clientKind: "zoom_punch",
+      durationSec: Number(dur.toFixed(3)),
+      offsetSec: nextSeg.outStart,
+    };
+  }
+
+  // Default: "pro_auto" — editorial automotive reel rhythm
+  if (!speedRampsEnabled && nextSeg.transitionIn === "none") {
+    const dur = Math.min(0.22, maxSafeDur);
+    return {
+      boundaryIndex,
+      xfade: "dissolve",
+      clientKind: "dissolve",
+      durationSec: Number(dur.toFixed(3)),
+      offsetSec: nextSeg.outStart,
+    };
+  }
+
+  if (isEngineMoment) {
+    // Crisp high-impact white-flash cut right into engine startup / exhaust rev!
+    const dur = Math.min(0.16, maxSafeDur);
+    return {
+      boundaryIndex,
+      xfade: "fadewhite",
+      clientKind: "flash_bloom",
+      durationSec: Number(dur.toFixed(3)),
+      offsetSec: nextSeg.outStart,
+    };
+  }
+
+  if (isZoneSwitch) {
+    // Silky optical horizontal blur dissolve when stepping from Exterior -> Interior (or back)
+    const dur = Math.min(0.24, maxSafeDur);
+    return {
+      boundaryIndex,
+      xfade: "hblur",
+      clientKind: "optical_blur",
+      durationSec: Number(dur.toFixed(3)),
+      offsetSec: nextSeg.outStart,
+    };
+  }
+
+  if (isDetailShot || boundaryIndex % 3 === 1) {
+    // Punchy zoom-in cut into headlights, rims, grille, or steering wheel detail
+    const dur = Math.min(0.2, maxSafeDur);
+    return {
+      boundaryIndex,
+      xfade: "zoomin",
+      clientKind: "zoom_punch",
+      durationSec: Number(dur.toFixed(3)),
+      offsetSec: nextSeg.outStart,
+    };
+  }
+
+  // Alternating directional whip-pan on walkaround / body shots
+  const dirLeft = boundaryIndex % 2 === 0;
+  const dur = Math.min(0.2, maxSafeDur);
+  return {
+    boundaryIndex,
+    xfade: dirLeft ? "smoothleft" : "smoothright",
+    clientKind: dirLeft ? "whip_pan_left" : "whip_pan_right",
+    durationSec: Number(dur.toFixed(3)),
+    offsetSec: nextSeg.outStart,
+  };
+}
+
+/**
+ * Computes the complete boundary transition table and per-segment outgoing `tailPadSec` so that
+ * chaining `xfade` at `offset = nextSeg.outStart` preserves 100.00% exact timeline duration and
+ * millisecond-locked audio/subtitle synchronization (0.000s drift).
+ */
+export function buildZeroDriftTransitionSchedule(params: {
+  segments: ReadonlyArray<DirectorCutSegment>;
+  outroDurationSec: number;
+  pack: ProTransitionPackId;
+  speedRampsEnabled: boolean;
+}): {
+  boundaries: ResolvedCutBoundaryTransition[];
+  segmentTailPadSec: number[];
+} {
+  const { segments, outroDurationSec, pack, speedRampsEnabled } = params;
+  const boundaries: ResolvedCutBoundaryTransition[] = [];
+  const segmentTailPadSec = new Array<number>(segments.length).fill(0);
+
+  for (let i = 0; i < segments.length; i++) {
+    const prevSeg = segments[i];
+    const nextSeg = i + 1 < segments.length ? segments[i + 1] : null;
+    if (!nextSeg && outroDurationSec <= 0) continue;
+
+    const tr = resolveCutBoundaryTransition({
+      boundaryIndex: i,
+      prevSeg,
+      nextSeg,
+      outroDurationSec: nextSeg ? 0 : outroDurationSec,
+      pack,
+      speedRampsEnabled,
+    });
+    boundaries.push(tr);
+    segmentTailPadSec[i] = tr.xfade !== "none" && tr.durationSec > 0 ? tr.durationSec : 0;
+  }
+
+  return { boundaries, segmentTailPadSec };
+}
+
+// ============================================================================
+// EXACT CINEMA 3D `.cube` LUT GENERATOR (Matches WebGL Shader + Auto Selective Color)
+// ============================================================================
+
+function srgbToLinear1(c: number): number {
+  const clamped = clamp01(c);
+  return clamped <= 0.04045 ? clamped / 12.92 : Math.pow((clamped + 0.055) / 1.055, 2.4);
+}
+
+function linearToSrgb1(c: number): number {
+  const clamped = clamp01(c);
+  return clamped <= 0.0031308
+    ? clamped * 12.92
+    : clamp01(1.055 * Math.pow(Math.max(clamped, 1e-6), 1 / 2.4) - 0.055);
+}
+
+function anchoredContrast1(x: number, gamma: number, pivot: number): number {
+  const xc = clamp01(x);
+  if (xc <= 1e-5) return 0;
+  if (xc >= 0.99999) return 1;
+  const g = Math.max(0.65, Math.min(1.65, gamma));
+  const xg = Math.pow(xc, g);
+  const oneMinusXg = Math.pow(1 - xc, g);
+  const pivotScale = Math.pow(pivot / (1 - pivot), g - 1);
+  return xg / Math.max(1e-6, xg + pivotScale * oneMinusXg);
+}
+
+function rgbToHsv(r: number, g: number, b: number): [number, number, number] {
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const d = max - min;
+  let h = 0;
+  if (d > 1e-6) {
+    if (max === r) h = ((g - b) / d + (g < b ? 6 : 0)) / 6;
+    else if (max === g) h = ((b - r) / d + 2) / 6;
+    else h = ((r - g) / d + 4) / 6;
+  }
+  const s = max > 1e-6 ? d / max : 0;
+  return [h, s, max];
+}
+
+function hsvToRgb(h: number, s: number, v: number): [number, number, number] {
+  const hh = ((h % 1) + 1) % 1;
+  const i = Math.floor(hh * 6);
+  const f = hh * 6 - i;
+  const p = v * (1 - s);
+  const q = v * (1 - f * s);
+  const t = v * (1 - (1 - f) * s);
+  switch (i % 6) {
+    case 0:
+      return [v, t, p];
+    case 1:
+      return [q, v, p];
+    case 2:
+      return [p, v, t];
+    case 3:
+      return [p, q, v];
+    case 4:
+      return [t, p, v];
+    default:
+      return [v, p, q];
+  }
+}
+
+function circularHueDistance(h1: number, h2: number): number {
+  const d = Math.abs(h1 - h2);
+  return Math.min(d, 1 - d);
+}
+
+/**
+ * Evaluates a single RGB pixel `[0..1, 0..1, 0..1]` through IS AUTO's Cinema Color Science +
+ * Automotive Selective Hue Sculpting (sky cyan-teal refinement, lot-foliage rolloff, metallic
+ * crimson brake-caliper/taillight richness, skin protection, exact 0->0 and 1->1 white-point lock).
+ */
+export function evaluateCinemaColorScienceRgb(
+  rIn: number,
+  gIn: number,
+  bIn: number,
+  grade: ResolvedColorGradeUniforms,
+  options?: {
+    presetId?: ColorGradePresetId;
+    cinemaLutEnabled?: boolean;
+    lutStrength?: number;
+  },
+): [number, number, number] {
+  if (!grade.enabled) {
+    return [clamp01(rIn), clamp01(gIn), clamp01(bIn)];
+  }
+
+  // Exact neutral endpoints preserve pure black bars & pure white reflections
+  if (rIn <= 1e-5 && gIn <= 1e-5 && bIn <= 1e-5) return [0, 0, 0];
+  if (rIn >= 0.99999 && gIn >= 0.99999 && bIn >= 0.99999) return [1, 1, 1];
+
+  // 1. Linear-Light Physical Exposure (EV stops) & Luminance-Preserving White Balance
+  let lr = srgbToLinear1(rIn);
+  let lg = srgbToLinear1(gIn);
+  let lb = srgbToLinear1(bIn);
+
+  const expMul = Math.pow(2, grade.exposure);
+  lr *= expMul;
+  lg *= expMul;
+  lb *= expMul;
+
+  const rawWbR = 1 + grade.temperature * 0.2 + grade.tint * 0.06;
+  const rawWbG = 1 - grade.tint * 0.08;
+  const rawWbB = 1 - grade.temperature * 0.2 + grade.tint * 0.06;
+  const wbLuma = Math.max(0.25, 0.2126 * rawWbR + 0.7152 * rawWbG + 0.0722 * rawWbB);
+  lr *= rawWbR / wbLuma;
+  lg *= rawWbG / wbLuma;
+  lb *= rawWbB / wbLuma;
+
+  // 2. Smooth Linear-Light Super-White Filmic Shoulder Roll-Off -> Perceptual sRGB
+  const filmicK = 0.28 + 0.52 * clamp01(grade.filmicScurve);
+  const roll = (v: number): number => {
+    const pos = Math.max(0, v);
+    if (pos <= 0.78) return pos;
+    const excess = Math.max(0, pos - 1);
+    return clamp01(pos / (1 + filmicK * excess));
+  };
+  let r = linearToSrgb1(roll(lr));
+  let g = linearToSrgb1(roll(lg));
+  let b = linearToSrgb1(roll(lb));
+
+  // 3. Zero-Crush Multiplicative Shadow Toe Lift & White-Point-Safe Mid-Highlight Recovery
+  const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  const shadowMask = Math.pow(1 - smoothstep(0, 0.56, lum), 1.45);
+  const highlightMask =
+    smoothstep(0.42, 0.88, lum) * (1 - 0.78 * smoothstep(0.91, 1.0, lum));
+  const shadowFactor = 1 + grade.shadows * 0.52 * shadowMask;
+  const highDelta = grade.highlights * 0.28 * highlightMask;
+  r = clamp01(r * shadowFactor + highDelta * r);
+  g = clamp01(g * shadowFactor + highDelta * g);
+  b = clamp01(b * shadowFactor + highDelta * b);
+
+  // 4. White-Point-Normalized Anchored Filmic S-Contrast (0->0, 0.46->0.46, 1->1)
+  const effectiveContrast = grade.contrast * (1 + 0.075 * clamp01(grade.filmicScurve));
+  if (Math.abs(effectiveContrast - 1) > 0.004) {
+    r = anchoredContrast1(r, effectiveContrast, 0.46);
+    g = anchoredContrast1(g, effectiveContrast, 0.46);
+    b = anchoredContrast1(b, effectiveContrast, 0.46);
+  }
+
+  // 5. Neutral-Safe 3-Way Cinema Split Toning (rolls smoothly to 0 at pure black & specular white)
+  const l2 = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  const sWeight = smoothstep(0.025, 0.15, l2) * (1 - smoothstep(0.24, 0.54, l2));
+  const hWeight = smoothstep(0.46, 0.74, l2) * (1 - smoothstep(0.84, 0.985, l2));
+  r = clamp01(r + grade.shadowTintRgb[0] * sWeight + grade.highlightTintRgb[0] * hWeight);
+  g = clamp01(g + grade.shadowTintRgb[1] * sWeight + grade.highlightTintRgb[1] * hWeight);
+  b = clamp01(b + grade.shadowTintRgb[2] * sWeight + grade.highlightTintRgb[2] * hWeight);
+
+  // 6. Skin-Tone Protected Vibrance + Saturation
+  const maxC = Math.max(r, g, b);
+  const minC = Math.min(r, g, b);
+  const curSat = maxC - minC;
+  let skinMask = 0;
+  if (grade.skinProtection) {
+    const rg = smoothstep(0.02, 0.14, r - g);
+    const gb = smoothstep(0.01, 0.12, g - b);
+    const lumRange = smoothstep(0.14, 0.3, l2) * (1 - smoothstep(0.75, 0.92, l2));
+    skinMask = rg * gb * lumRange;
+  }
+  const vibScale = grade.vibrance * (1 - curSat * 0.85) * (1 - skinMask * 0.72);
+  const totalSat = Math.max(0, grade.saturation + vibScale);
+  const l3 = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  r = clamp01(l3 + (r - l3) * totalSat);
+  g = clamp01(l3 + (g - l3) * totalSat);
+  b = clamp01(l3 + (b - l3) * totalSat);
+
+  // 7. Automotive Cinema Selective 3D-LUT Hue Sculpting (impossible with 1D FFmpeg curves!)
+  const useCinemaSculpt = options?.cinemaLutEnabled !== false && options?.presetId !== "none";
+  if (useCinemaSculpt) {
+    const presetId = options?.presetId || "luxury_auto_cinema";
+    const lutAmt = clamp01(
+      options?.lutStrength ??
+        (presetId === "natural_auto_fix" ? 0.35 : presetId === "clean_showroom_daylight" ? 0.55 : 0.85),
+    );
+    const [h, s, v] = rgbToHsv(r, g, b);
+    // Only sculpt genuinely chromatic pixels so white/silver/grey/black car paint stays 100% true!
+    const chromaGate = smoothstep(0.14, 0.36, s) * smoothstep(0.08, 0.22, v) * (1 - skinMask * 0.85);
+    if (chromaGate > 0.005) {
+      let nh = h;
+      let ns = s;
+      let nv = v;
+
+      // (a) Dealership parking-lot foliage/grass rolloff (greens around hue 0.22..0.42 -> subtly deeper & less neon)
+      const greenMask = Math.max(0, 1 - circularHueDistance(h, 0.31) / 0.13) * chromaGate;
+      if (greenMask > 0.005) {
+        ns *= 1 - 0.22 * lutAmt * greenMask;
+        nv *= 1 - 0.06 * lutAmt * greenMask;
+        nh += 0.015 * lutAmt * greenMask; // nudge yellow-green toward rich olive/emerald
+      }
+
+      // (b) Sky & cool blue cinema refinement (blues around hue 0.56..0.67 -> richer deeper sky / teal bias)
+      const blueMask = Math.max(0, 1 - circularHueDistance(h, 0.61) / 0.11) * chromaGate;
+      if (blueMask > 0.005) {
+        const tealShift =
+          presetId === "teal_orange_commercial"
+            ? -0.048
+            : presetId === "dark_matte_stealth"
+              ? -0.022
+              : -0.018;
+        nh += tealShift * lutAmt * blueMask;
+        ns = clamp01(ns * (1 + (presetId === "dark_matte_stealth" ? -0.1 : 0.08) * lutAmt * blueMask));
+        nv *= 1 - 0.05 * lutAmt * blueMask;
+      }
+
+      // (c) Crimson LED taillight / brake-caliper / metallic red richness (hue ~0.97..0.04)
+      const redMask = Math.max(0, 1 - circularHueDistance(h, 0.0) / 0.075) * chromaGate;
+      if (redMask > 0.005) {
+        ns = clamp01(ns * (1 + 0.12 * lutAmt * redMask));
+      }
+
+      // (d) Metallic specular punch in dark stealth / cinema look (subtle deep shadow rolloff)
+      if (presetId === "dark_matte_stealth" && v < 0.28) {
+        const lowGate = smoothstep(0.03, 0.14, v) * (1 - smoothstep(0.18, 0.28, v));
+        ns *= 1 - 0.18 * lutAmt * lowGate;
+      }
+
+      const [sr, sg, sb] = hsvToRgb(nh, clamp01(ns), clamp01(nv));
+      r = clamp01(sr);
+      g = clamp01(sg);
+      b = clamp01(sb);
+    }
+  }
+
+  return [r, g, b];
+}
+
+/**
+ * Generates an Adobe IRIDAS `.cube` 3D LUT file string (default 17x17x17 = 4,913 entries, < 130 KB)
+ * ready for FFmpeg `lut3d=file='...':interp=tetrahedral`.
+ *
+ * Follows Adobe Cube LUT Spec 1.0 loop ordering: Red varies fastest, then Green, then Blue.
+ */
+export function generateCinemaCubeLutText(
+  grade: ResolvedColorGradeUniforms,
+  options?: {
+    size?: 17 | 25 | 33;
+    presetId?: ColorGradePresetId;
+    cinemaLutEnabled?: boolean;
+    title?: string;
+  },
+): string {
+  const size = options?.size ?? 17;
+  const denom = size - 1;
+  const title = (options?.title || "IS_AUTO_Cinema_3DLUT").replace(/[^a-zA-Z0-9 _-]/g, "");
+  const lines: string[] = [
+    `TITLE "${title}"`,
+    `LUT_3D_SIZE ${size}`,
+    "DOMAIN_MIN 0.000000 0.000000 0.000000",
+    "DOMAIN_MAX 1.000000 1.000000 1.000000",
+  ];
+
+  for (let bIdx = 0; bIdx < size; bIdx++) {
+    const bIn = bIdx / denom;
+    for (let gIdx = 0; gIdx < size; gIdx++) {
+      const gIn = gIdx / denom;
+      for (let rIdx = 0; rIdx < size; rIdx++) {
+        const rIn = rIdx / denom;
+        const [rOut, gOut, bOut] = evaluateCinemaColorScienceRgb(rIn, gIn, bIn, grade, {
+          presetId: options?.presetId,
+          cinemaLutEnabled: options?.cinemaLutEnabled,
+        });
+        lines.push(`${rOut.toFixed(6)} ${gOut.toFixed(6)} ${bOut.toFixed(6)}`);
+      }
+    }
+  }
+
+  return lines.join("\n") + "\n";
+}

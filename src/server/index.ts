@@ -121,6 +121,7 @@ app.get("/api/health", async (_req, res) => {
     encoder: "libx264" as const,
     gpuName: undefined,
     defaultFps: 60 as const,
+    proFx: undefined,
   }));
   res.json({
     ok: true,
@@ -132,6 +133,7 @@ app.get("/api/health", async (_req, res) => {
     videoEncoder: gpu.encoder,
     gpuName: gpu.gpuName || null,
     defaultFps: gpu.defaultFps,
+    proFx: gpu.proFx || null,
   });
 });
 

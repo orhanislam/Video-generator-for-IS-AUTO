@@ -14,6 +14,13 @@
 import { ArrayBufferTarget, Muxer as Mp4Muxer } from "mp4-muxer";
 import type { PrebundledTtsEntry } from "../shared/acoustic-subtitle-aligner";
 import {
+  buildZeroDriftTransitionSchedule,
+  normalizeProEditConfig,
+  type ClientTransitionEffectKind,
+  type ProEditConfig,
+  type TikTokCaptionStyleId,
+} from "../shared/cinema-pro-fx";
+import {
   buildAllClipsTimeline,
   evaluateCinemaSpeedRamp,
   IS_AUTO_DEALER,
@@ -146,6 +153,7 @@ export interface ClipDirectorRenderInput {
   subtitlesEnabled: boolean;
   outroEnabled: boolean;
   speedRampsEnabled?: boolean;
+  proEdit?: Partial<ProEditConfig>;
   targetFps?: 30 | 60;
   backgroundAudioConfig?: Partial<ClipBackgroundAudioConfig>;
   halalSfxEnabled?: boolean;
@@ -961,6 +969,7 @@ export function drawSubtitleAtTime(
   ctx: CanvasRenderingContext2D,
   cues: SubtitleCueGroup[],
   t: number,
+  captionStyle: TikTokCaptionStyleId = "capcut_pro",
 ): void {
   const cue = cues.find((c) => t >= c.start && t <= c.end);
   if (!cue || cue.words.length === 0) return;
@@ -976,16 +985,22 @@ export function drawSubtitleAtTime(
   const popScale = 0.94 + 0.06 * (1 - Math.pow(1 - popProgress, 3));
 
   ctx.save();
-  let baseFontPx = 43;
+  // Hard clip inside TikTok Zoom-Aware Safe Zone so glow/shadow pixels never enter button column or engine badge
+  ctx.beginPath();
+  ctx.rect(safeLeft, 1072, maxOuterW, TIKTOK_SAFE_ZONE.bottomSafeY - 1072);
+  ctx.clip();
+
+  let baseFontPx =
+    captionStyle === "capcut_pro" ? 45 : captionStyle === "minimal_editorial" ? 41 : 43;
   for (const wt of cue.words) {
-    const px = fitSingleLineFontPx(ctx, wt.text.toUpperCase(), maxInnerW - 12, baseFontPx, 28, 900);
+    const px = fitSingleLineFontPx(ctx, wt.text.toUpperCase(), maxInnerW - 14, baseFontPx, 28, 900);
     if (px < baseFontPx) baseFontPx = px;
   }
   ctx.font = `900 ${baseFontPx}px ${FONT_STACK}`;
   ctx.textBaseline = "middle";
   ctx.textAlign = "left";
 
-  const spaceW = ctx.measureText(" ").width * 1.18;
+  const spaceW = ctx.measureText(" ").width * 1.2;
   const items = cue.words.map((wt, idx) => {
     const label = wt.text.toUpperCase();
     return {
@@ -1022,7 +1037,15 @@ export function drawSubtitleAtTime(
     if (activeIdx === -1) activeIdx = 0;
   }
 
-  const lineH = Math.round(baseFontPx * 1.26);
+  const activeItem = items[activeIdx];
+  const wordAge = activeItem ? Math.max(0, t - activeItem.wt.startSec) : 1;
+  const wordPopP = Math.min(1, wordAge / 0.11);
+  const activeWordScale =
+    captionStyle === "minimal_editorial"
+      ? 1 + 0.04 * Math.sin(Math.PI * wordPopP)
+      : 1.04 + 0.095 * Math.sin(Math.PI * wordPopP) * (1 - 0.35 * wordPopP);
+
+  const lineH = Math.round(baseFontPx * 1.28);
   const boxH = lines.length * lineH + 28;
   let widestLine = 0;
   for (const ln of lines) {
@@ -1030,12 +1053,10 @@ export function drawSubtitleAtTime(
       ln.reduce((acc, it) => acc + it.width, 0) + spaceW * Math.max(0, ln.length - 1);
     if (lw > widestLine) widestLine = lw;
   }
-  const boxW = Math.min(maxOuterW, Math.round(widestLine + 54));
-  // Keep the whole caption box between the engine badge (ends at Y=1068) and TikTok's bottom caption /
-  // search-suggestion bar (`bottomSafeY = 1290`), even for 3-line cues.
-  const subtitleBottomLimitY = TIKTOK_SAFE_ZONE.bottomSafeY - 18;
+  const boxW = Math.min(maxOuterW, Math.round(widestLine + 56));
+  const subtitleBottomLimitY = TIKTOK_SAFE_ZONE.bottomSafeY - 16;
   const anchorCenterY =
-    lines.length > 1 ? Math.min(1180, Math.round(subtitleBottomLimitY - boxH / 2)) : 1190;
+    lines.length > 1 ? Math.min(1182, Math.round(subtitleBottomLimitY - boxH / 2)) : 1192;
   const clampedCenterX = Math.max(
     safeLeft + boxW / 2,
     Math.min(safeRight - boxW / 2, centerX),
@@ -1048,12 +1069,31 @@ export function drawSubtitleAtTime(
   const boxX = Math.round(clampedCenterX - boxW / 2);
   const boxY = Math.round(anchorCenterY - boxH / 2);
 
-  drawRoundedRect(ctx, boxX, boxY, boxW, boxH, 20);
-  ctx.fillStyle = "rgba(7, 9, 15, 0.86)";
-  ctx.fill();
-  ctx.strokeStyle = "rgba(255, 255, 255, 0.20)";
-  ctx.lineWidth = 1.8;
-  ctx.stroke();
+  if (captionStyle === "luxury_glass") {
+    const glassGrad = ctx.createLinearGradient(boxX, boxY, boxX, boxY + boxH);
+    glassGrad.addColorStop(0, "rgba(12, 16, 26, 0.84)");
+    glassGrad.addColorStop(1, "rgba(6, 8, 14, 0.92)");
+    drawRoundedRect(ctx, boxX, boxY, boxW, boxH, 22);
+    ctx.fillStyle = glassGrad;
+    ctx.fill();
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.22)";
+    ctx.lineWidth = 1.6;
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.moveTo(boxX + 22, boxY + 1.5);
+    ctx.lineTo(boxX + boxW - 22, boxY + 1.5);
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.34)";
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+  } else if (captionStyle === "minimal_editorial") {
+    const scrim = ctx.createLinearGradient(boxX, boxY, boxX, boxY + boxH);
+    scrim.addColorStop(0, "rgba(6, 8, 13, 0.44)");
+    scrim.addColorStop(1, "rgba(6, 8, 13, 0.62)");
+    drawRoundedRect(ctx, boxX + 6, boxY + 4, boxW - 12, boxH - 8, 18);
+    ctx.fillStyle = scrim;
+    ctx.fill();
+  }
 
   lines.forEach((ln, lIdx) => {
     const lw =
@@ -1064,23 +1104,92 @@ export function drawSubtitleAtTime(
     for (const it of ln) {
       const isActive = it.idx === activeIdx;
       const isPast = it.idx < activeIdx;
+      const drawW = Math.min(it.width, maxInnerW);
+      const wordCenterX = curX + drawW / 2;
 
-      if (isActive) {
-        drawRoundedRect(ctx, curX - 10, yMid - Math.round(lineH * 0.46), it.width + 20, Math.round(lineH * 0.92), 13);
-        ctx.fillStyle = "#e62e3d";
-        ctx.fill();
+      ctx.save();
+      if (isActive && activeWordScale > 1.001) {
+        ctx.translate(wordCenterX, yMid);
+        ctx.scale(activeWordScale, activeWordScale);
+        ctx.translate(-wordCenterX, -yMid);
       }
 
-      ctx.lineJoin = "round";
-      ctx.miterLimit = 2;
-      ctx.lineWidth = 7;
-      ctx.strokeStyle = "rgba(4, 6, 11, 0.96)";
-      ctx.strokeText(it.label, curX, yMid + 1);
+      if (captionStyle === "capcut_pro") {
+        if (isActive) {
+          drawRoundedRect(
+            ctx,
+            curX - 14,
+            yMid - Math.round(lineH * 0.46) - 3,
+            drawW + 28,
+            Math.round(lineH * 0.92) + 6,
+            16,
+          );
+          ctx.fillStyle = "rgba(230, 46, 61, 0.34)";
+          ctx.fill();
 
-      ctx.fillStyle = isActive || isPast ? "#ffffff" : "#f1f5f9";
-      ctx.fillText(it.label, curX, yMid + 1);
+          const pillGrad = ctx.createLinearGradient(curX - 10, yMid - 24, curX + drawW + 10, yMid + 24);
+          pillGrad.addColorStop(0, "#ef4444");
+          pillGrad.addColorStop(1, "#d91b38");
+          drawRoundedRect(
+            ctx,
+            curX - 10,
+            yMid - Math.round(lineH * 0.43),
+            drawW + 20,
+            Math.round(lineH * 0.86),
+            13,
+          );
+          ctx.fillStyle = pillGrad;
+          ctx.fill();
+          ctx.strokeStyle = "rgba(255, 255, 255, 0.34)";
+          ctx.lineWidth = 1.4;
+          ctx.stroke();
+        }
 
-      curX += it.width + spaceW;
+        ctx.lineJoin = "round";
+        ctx.miterLimit = 2;
+        ctx.lineWidth = isActive ? 7.5 : 10.5;
+        ctx.strokeStyle = "rgba(3, 5, 10, 0.92)";
+        ctx.strokeText(it.label, curX, yMid + 4);
+        ctx.lineWidth = isActive ? 6.5 : 8.5;
+        ctx.strokeStyle = "rgba(4, 6, 12, 0.98)";
+        ctx.strokeText(it.label, curX, yMid + 1);
+        ctx.fillStyle = isActive ? "#ffffff" : isPast ? "#f8fafc" : "#e2e8f0";
+        ctx.fillText(it.label, curX, yMid + 1);
+      } else if (captionStyle === "minimal_editorial") {
+        ctx.lineJoin = "round";
+        ctx.miterLimit = 2;
+        ctx.lineWidth = 7;
+        ctx.strokeStyle = "rgba(4, 6, 12, 0.94)";
+        ctx.strokeText(it.label, curX, yMid + 2);
+        ctx.fillStyle = isActive ? "#ffffff" : isPast ? "#e2e8f0" : "rgba(226, 232, 240, 0.78)";
+        ctx.fillText(it.label, curX, yMid + 1);
+        if (isActive) {
+          const barProgress = Math.min(1, 0.25 + wordPopP * 0.75);
+          const barW = Math.max(18, Math.round(drawW * barProgress));
+          drawRoundedRect(ctx, curX, yMid + Math.round(baseFontPx * 0.44), barW, 5, 2.5);
+          ctx.fillStyle = "#e62e3d";
+          ctx.fill();
+        }
+      } else {
+        if (isActive) {
+          const pillGrad = ctx.createLinearGradient(curX - 10, yMid - 24, curX + drawW + 10, yMid + 24);
+          pillGrad.addColorStop(0, "#ef4444");
+          pillGrad.addColorStop(1, "#cc1e31");
+          drawRoundedRect(ctx, curX - 10, yMid - Math.round(lineH * 0.44), drawW + 20, Math.round(lineH * 0.88), 13);
+          ctx.fillStyle = pillGrad;
+          ctx.fill();
+        }
+        ctx.lineJoin = "round";
+        ctx.miterLimit = 2;
+        ctx.lineWidth = 6.5;
+        ctx.strokeStyle = "rgba(5, 7, 12, 0.95)";
+        ctx.strokeText(it.label, curX, yMid + 1);
+        ctx.fillStyle = isActive || isPast ? "#ffffff" : "#e2e8f0";
+        ctx.fillText(it.label, curX, yMid + 1);
+      }
+
+      ctx.restore();
+      curX += drawW + spaceW;
     }
   });
 
@@ -2382,26 +2491,107 @@ function applySegmentCutTransition(
   seg: DirectorCutSegment,
   localT: number,
   safetyState: ClipFrameSafetyState,
+  override?: { kind: ClientTransitionEffectKind; durationSec: number } | null,
 ): void {
   if (seg.idx <= 0 || !safetyState.hasPrevSegmentExitFrame) return;
 
-  if (seg.transitionIn === "whip_zoom") {
-    const transDur = 0.22;
-    if (localT >= transDur) return;
-    const p = Math.max(0, Math.min(1, localT / transDur));
-    const ease = smootherstep01(p);
-    const outZoom = 1 + ease * 0.092;
+  const kind: ClientTransitionEffectKind =
+    override?.kind ??
+    (seg.transitionIn === "whip_zoom"
+      ? "zoom_punch"
+      : seg.transitionIn === "dissolve" || seg.transitionIn === "fade"
+        ? "dissolve"
+        : "none");
+  if (kind === "none") return;
+
+  const transDur =
+    override && override.durationSec > 0
+      ? override.durationSec
+      : kind === "flash_bloom"
+        ? 0.16
+        : kind === "dissolve"
+          ? 0.26
+          : 0.22;
+  if (localT >= transDur) return;
+
+  const p = Math.max(0, Math.min(1, localT / transDur));
+  const ease = smootherstep01(p);
+  const prevCanvas = safetyState.prevSegmentExitCanvas;
+
+  ctx.save();
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+
+  if (kind === "whip_pan_left" || kind === "whip_pan_right") {
+    const dir = kind === "whip_pan_left" ? -1 : 1;
+    const shiftX = dir * ease * W;
+    // Directional 3-tap velocity motion blur trail on outgoing frame as it whips off-screen
+    const trail = Math.sin(Math.PI * p) * 34 * dir;
+    const baseAlpha = Math.max(0, 1 - ease * 0.92);
+    ctx.globalAlpha = baseAlpha * 0.28;
+    ctx.drawImage(prevCanvas, shiftX - trail, 0, W, H);
+    ctx.globalAlpha = baseAlpha * 0.68;
+    ctx.drawImage(prevCanvas, shiftX, 0, W, H);
+    ctx.globalAlpha = baseAlpha * 0.24;
+    ctx.drawImage(prevCanvas, shiftX + trail * 0.65, 0, W, H);
+    // Subtle luminous edge sweep along the cut seam
+    const seamX = dir < 0 ? W + shiftX : shiftX;
+    const seamAlpha = Math.sin(Math.PI * p) * 0.18;
+    if (seamAlpha > 0.01) {
+      const grad = ctx.createLinearGradient(seamX - 65, 0, seamX + 65, 0);
+      grad.addColorStop(0, "rgba(255,255,255,0)");
+      grad.addColorStop(0.5, `rgba(255,250,245,${seamAlpha.toFixed(3)})`);
+      grad.addColorStop(1, "rgba(255,255,255,0)");
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = grad;
+      ctx.fillRect(seamX - 65, 0, 130, H);
+    }
+    ctx.restore();
+    return;
+  }
+
+  if (kind === "flash_bloom") {
+    // High-impact optical exposure flash / light leak right on engine startup or hero reveal
+    ctx.globalAlpha = Math.max(0, (1 - ease) * 0.65);
+    const outZoom = 1 + ease * 0.07;
     const dw = W * outZoom;
     const dh = H * outZoom;
+    ctx.drawImage(prevCanvas, (W - dw) / 2, (H - dh) / 2, dw, dh);
+    const flash = Math.pow(1 - p, 1.55) * 0.42;
+    if (flash > 0.008) {
+      ctx.globalAlpha = 1;
+      const rad = ctx.createRadialGradient(W * 0.5, H * 0.48, 40, W * 0.5, H * 0.48, H * 0.72);
+      rad.addColorStop(0, `rgba(255, 252, 246, ${flash.toFixed(3)})`);
+      rad.addColorStop(1, `rgba(255, 240, 224, ${(flash * 0.45).toFixed(3)})`);
+      ctx.fillStyle = rad;
+      ctx.fillRect(0, 0, W, H);
+    }
+    ctx.restore();
+    return;
+  }
 
-    ctx.save();
-    ctx.globalAlpha = Math.max(0, (1 - ease) * 0.88);
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = "high";
-    ctx.drawImage(safetyState.prevSegmentExitCanvas, (W - dw) / 2, (H - dh) / 2, dw, dh);
+  if (kind === "optical_blur") {
+    // Silky horizontal optical blur dissolve (ideal for Exterior <-> Interior transitions)
+    const alpha = 1 - ease;
+    const spread = Math.sin(Math.PI * p) * 26;
+    if (alpha > 0.008) {
+      ctx.globalAlpha = alpha * 0.25;
+      ctx.drawImage(prevCanvas, -spread, 0, W, H);
+      ctx.drawImage(prevCanvas, spread, 0, W, H);
+      ctx.globalAlpha = alpha * 0.55;
+      ctx.drawImage(prevCanvas, 0, 0, W, H);
+    }
+    ctx.restore();
+    return;
+  }
 
-    // Subtle optical warm specular bloom right at the velocity match cut (never a muddy dark dip!)
-    const flashAlpha = (1 - ease) * (1 - p) * 0.058;
+  if (kind === "zoom_punch") {
+    const outZoom = 1 + ease * 0.145;
+    const dw = W * outZoom;
+    const dh = H * outZoom;
+    ctx.globalAlpha = Math.max(0, (1 - ease) * 0.9);
+    ctx.drawImage(prevCanvas, (W - dw) / 2, (H - dh) / 2, dw, dh);
+    const flashAlpha = (1 - ease) * (1 - p) * 0.085;
     if (flashAlpha > 0.004) {
       ctx.globalAlpha = 1;
       ctx.fillStyle = `rgba(255, 249, 242, ${flashAlpha.toFixed(4)})`;
@@ -2411,18 +2601,13 @@ function applySegmentCutTransition(
     return;
   }
 
-  if (seg.transitionIn === "dissolve" || seg.transitionIn === "fade") {
-    const transDur = seg.transitionIn === "dissolve" ? 0.28 : 0.22;
-    if (localT >= transDur) return;
-    const alpha = 1 - smootherstep01(localT / transDur);
-    if (alpha <= 0.008) return;
-    ctx.save();
+  // dissolve
+  const alpha = 1 - ease;
+  if (alpha > 0.008) {
     ctx.globalAlpha = alpha;
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = "high";
-    ctx.drawImage(safetyState.prevSegmentExitCanvas, 0, 0, W, H);
-    ctx.restore();
+    ctx.drawImage(prevCanvas, 0, 0, W, H);
   }
+  ctx.restore();
 }
 
 async function captureAndDrawGradedVideoFrame(params: {
@@ -2434,6 +2619,7 @@ async function captureAndDrawGradedVideoFrame(params: {
   cropY?: number;
   zoomFactor: number;
   gradeUniforms: ReturnType<typeof resolveEffectiveColorGrade>;
+  cinemaLutOptions?: { enabled?: boolean; presetId?: string };
   gpuGrader: WebGlColorGrader | null;
   stageCanvas: HTMLCanvasElement;
   stageCtx: CanvasRenderingContext2D;
@@ -2453,6 +2639,7 @@ async function captureAndDrawGradedVideoFrame(params: {
     cropY = 0.5,
     zoomFactor,
     gradeUniforms,
+    cinemaLutOptions,
     gpuGrader,
     stageCanvas,
     safetyState,
@@ -2565,11 +2752,11 @@ async function captureAndDrawGradedVideoFrame(params: {
     }
   }
 
-  // Step 2: Run 9-Tap GPU Optical Unsharp Mask & Cinema Color Grading at exact 1:1 1080x1920 pixel pitch!
+  // Step 2: Run 9-Tap GPU Optical Unsharp Mask & Cinema 3D-LUT Color Grading at exact 1:1 1080x1920 pixel pitch!
   let usedGpu = false;
   if (gradeUniforms.enabled && gpuGrader && gpuGrader.ready && !safetyState.gpuBlackoutDetected) {
     gpuGrader.resize(W, H);
-    const graded = gpuGrader.grade(rawClipCanvas, W, H, gradeUniforms, -1);
+    const graded = gpuGrader.grade(rawClipCanvas, W, H, gradeUniforms, -1, cinemaLutOptions);
     if (graded) {
       if (
         verifyGpuOutput &&
@@ -3326,6 +3513,13 @@ export async function tryRenderWebCodecsMp4(
   stageCanvas.height = H;
   const stageCtx = stageCanvas.getContext("2d")!;
 
+  const proEdit = normalizeProEditConfig(input.proEdit);
+  const clientTransitionSchedule = buildZeroDriftTransitionSchedule({
+    segments: timeline.segments,
+    outroDurationSec: input.outroEnabled ? timeline.outroDurationSec : 0,
+    pack: proEdit.transitionPack,
+    speedRampsEnabled: input.speedRampsEnabled !== false,
+  });
   const phone = input.dealerPhone || IS_AUTO_DEALER.phone;
   const address = input.dealerAddress || IS_AUTO_DEALER.address;
   const safetyState = createClipFrameSafetyState(clips);
@@ -3584,6 +3778,10 @@ export async function tryRenderWebCodecsMp4(
           cropY: pose.cropY,
           zoomFactor: pose.zoomFactor,
           gradeUniforms,
+          cinemaLutOptions: {
+            enabled: proEdit.cinemaLutEnabled,
+            presetId: input.colorGrade.preset,
+          },
           gpuGrader,
           stageCanvas,
           stageCtx,
@@ -3595,8 +3793,15 @@ export async function tryRenderWebCodecsMp4(
           abortSignal: input.abortSignal,
         });
 
-        // Velocity Whip-Zoom or Cinema Cross-Dissolve transition between clean graded shots (zero HUD ghosting)
-        applySegmentCutTransition(ctx, seg, localT, safetyState);
+        // Pro Automotive Cut Transition (Whip-Pan, Zoom-Punch, Flash Bloom, Optical Blur, Dissolve)
+        const inBoundary = seg.idx > 0 ? clientTransitionSchedule.boundaries[seg.idx - 1] : null;
+        applySegmentCutTransition(
+          ctx,
+          seg,
+          localT,
+          safetyState,
+          inBoundary ? { kind: inBoundary.clientKind, durationSec: inBoundary.durationSec } : null,
+        );
 
         if (input.brandingEnabled) {
           drawBrandingOverlay(
@@ -3629,7 +3834,7 @@ export async function tryRenderWebCodecsMp4(
         }
 
         if (input.subtitlesEnabled && cues.length > 0) {
-          drawSubtitleAtTime(ctx, cues, t);
+          drawSubtitleAtTime(ctx, cues, t, proEdit.captionStyle);
         }
       }
 
@@ -4002,6 +4207,13 @@ export async function renderFallbackMediaRecorder(
   const { timeline, clips } = input;
   const totalRecFrames = Math.max(1, Math.ceil(timeline.totalDurationSec * recFps));
   const phone = input.dealerPhone || IS_AUTO_DEALER.phone;
+  const proEdit = normalizeProEditConfig(input.proEdit);
+  const clientTransitionSchedule = buildZeroDriftTransitionSchedule({
+    segments: timeline.segments,
+    outroDurationSec: input.outroEnabled ? timeline.outroDurationSec : 0,
+    pack: proEdit.transitionPack,
+    speedRampsEnabled: input.speedRampsEnabled !== false,
+  });
   const address = input.dealerAddress || IS_AUTO_DEALER.address;
   const safetyState = createClipFrameSafetyState(clips);
   let prevSegIdx = -1;
@@ -4183,6 +4395,10 @@ export async function renderFallbackMediaRecorder(
       cropY: pose.cropY,
       zoomFactor: pose.zoomFactor,
       gradeUniforms,
+      cinemaLutOptions: {
+        enabled: proEdit.cinemaLutEnabled,
+        presetId: input.colorGrade.preset,
+      },
       gpuGrader,
       stageCanvas,
       stageCtx,
@@ -4194,7 +4410,14 @@ export async function renderFallbackMediaRecorder(
       abortSignal: input.abortSignal,
     });
 
-    applySegmentCutTransition(backCtx, seg, localT, safetyState);
+    const inBoundary = seg.idx > 0 ? clientTransitionSchedule.boundaries[seg.idx - 1] : null;
+    applySegmentCutTransition(
+      backCtx,
+      seg,
+      localT,
+      safetyState,
+      inBoundary ? { kind: inBoundary.clientKind, durationSec: inBoundary.durationSec } : null,
+    );
 
     if (input.brandingEnabled) {
       drawBrandingOverlay(
@@ -4224,7 +4447,7 @@ export async function renderFallbackMediaRecorder(
       );
     }
     if (input.subtitlesEnabled && cues.length > 0) {
-      drawSubtitleAtTime(backCtx, cues, t);
+      drawSubtitleAtTime(backCtx, cues, t, proEdit.captionStyle);
     }
   };
 

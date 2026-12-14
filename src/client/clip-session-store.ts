@@ -12,6 +12,7 @@
  *   320ms UI slider/title edits!
  */
 
+import type { ProEditConfig } from "../shared/cinema-pro-fx";
 import type {
   CarSoundConfig,
   ClipBackgroundAudioConfig,
@@ -83,6 +84,7 @@ export interface PersistedClipStudioSession {
   colorGrade: ColorGradeConfig;
   voiceConfig: VoiceMixConfig;
   backgroundAudioConfig?: ClipBackgroundAudioConfig;
+  proEdit?: ProEditConfig;
 }
 
 // Tracks binary payloads already committed to `clip_media_binaries` in this browser tab (`binaryId -> byteLength`)
@@ -569,6 +571,7 @@ export async function saveClipStudioSessionToIdb(params: {
   colorGrade: ColorGradeConfig;
   voiceConfig: VoiceMixConfig;
   backgroundAudioConfig?: ClipBackgroundAudioConfig;
+  proEdit?: ProEditConfig;
 }): Promise<void> {
   const db = await openSessionDb();
   if (!db) return;
@@ -680,6 +683,7 @@ export async function saveClipStudioSessionToIdb(params: {
       colorGrade: params.colorGrade,
       voiceConfig: params.voiceConfig,
       backgroundAudioConfig: params.backgroundAudioConfig,
+      proEdit: params.proEdit,
     };
 
     await idbPut(db, STORE_NAME, ACTIVE_KEY, record, 6000);
@@ -705,6 +709,7 @@ export async function restoreClipStudioSessionFromIdb(): Promise<{
   colorGrade: ColorGradeConfig;
   voiceConfig: VoiceMixConfig;
   backgroundAudioConfig?: ClipBackgroundAudioConfig;
+  proEdit?: ProEditConfig;
   needsVisionAndAudioUpgrade?: boolean;
 } | null> {
   const db = await openSessionDb();
@@ -835,6 +840,7 @@ export async function restoreClipStudioSessionFromIdb(): Promise<{
       colorGrade: raw.colorGrade,
       voiceConfig: migrated.voiceConfig,
       backgroundAudioConfig: migrated.backgroundAudioConfig,
+      proEdit: raw.proEdit,
       needsVisionAndAudioUpgrade: (raw.schemaVersion ?? 1) < 5,
     };
   } catch {

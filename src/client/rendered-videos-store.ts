@@ -10,6 +10,7 @@
  *    before 100%, reopening the browser automatically resumes and finishes the video without losing progress.
  */
 
+import type { ProEditConfig } from "../shared/cinema-pro-fx";
 import type {
   CarSoundConfig,
   ClipBackgroundAudioConfig,
@@ -93,6 +94,7 @@ export interface PendingClipRenderCheckpoint {
   subtitlesEnabled: boolean;
   outroEnabled: boolean;
   speedRampsEnabled?: boolean;
+  proEdit?: ProEditConfig;
   targetFps?: 30 | 60;
 }
 
