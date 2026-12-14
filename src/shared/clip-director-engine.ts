@@ -442,6 +442,48 @@ export interface CarSoundConfig {
   analysisSummaryBg?: string;
   spliceStartupWindow?: { startSec: number; endSec: number } | null;
   spliceRevWindow?: { startSec: number; endSec: number } | null;
+  /**
+   * `true` once the user hand-picked the exact "🔑 Старт на двигателя" and/or "🔥 Подаване на газ" windows on the
+   * waveform. Auto re-analysis must NEVER overwrite manual windows.
+   */
+  manualEngineWindows?: boolean;
+  /** Use the engine-startup part (default `true`). Only honoured when `manualEngineWindows` is set. */
+  useStartupPart?: boolean;
+  /** Use the throttle / gas-rev part (default `true`). Only honoured when `manualEngineWindows` is set. */
+  useRevPart?: boolean;
+}
+
+export type EngineSoundWindow = { startSec: number; endSec: number };
+export type EffectiveCarSoundKind = "splice" | "startup_only" | "rev_only" | "trim";
+
+/**
+ * Resolves which raw-audio windows actually end up in the rendered engine sound:
+ * - `splice`: [🔑 Startup] + equal-power crossfade + [🔥 Gas rev]
+ * - `startup_only` / `rev_only`: a single hand-picked window (manual mode with one part switched off)
+ * - `trim`: the plain `trimStartSec .. trimEndSec` range
+ */
+export function resolveEffectiveCarSoundWindows(
+  config: Pick<
+    CarSoundConfig,
+    "spliceStartupWindow" | "spliceRevWindow" | "manualEngineWindows" | "useStartupPart" | "useRevPart"
+  >,
+): { kind: EffectiveCarSoundKind; startup: EngineSoundWindow | null; rev: EngineSoundWindow | null } {
+  const valid = (w: EngineSoundWindow | null | undefined): EngineSoundWindow | null =>
+    w && Number.isFinite(w.startSec) && Number.isFinite(w.endSec) && w.endSec > w.startSec + 0.2
+      ? { startSec: Math.max(0, w.startSec), endSec: w.endSec }
+      : null;
+  let startup = valid(config.spliceStartupWindow);
+  let rev = valid(config.spliceRevWindow);
+  if (config.manualEngineWindows) {
+    if (config.useStartupPart === false) startup = null;
+    if (config.useRevPart === false) rev = null;
+    if (startup && rev) return { kind: "splice", startup, rev };
+    if (startup) return { kind: "startup_only", startup, rev: null };
+    if (rev) return { kind: "rev_only", startup: null, rev };
+    return { kind: "trim", startup: null, rev: null };
+  }
+  if (startup && rev) return { kind: "splice", startup, rev };
+  return { kind: "trim", startup: null, rev: null };
 }
 
 export const DEFAULT_CAR_SOUND_CONFIG: CarSoundConfig = {
@@ -516,6 +558,8 @@ export interface CarSoundSchedule {
   spliceStartupWindow?: { startSec: number; endSec: number } | null;
   spliceRevWindow?: { startSec: number; endSec: number } | null;
   gasPhaseOffsetSec?: number | null;
+  /** Which engine phases are audible (drives the live "СТАРТ" / "ГАЗ" HUD badge). */
+  phaseKind?: EffectiveCarSoundKind;
 }
 
 export interface NarratorWindow {
@@ -3128,18 +3172,17 @@ export function buildAllClipsTimeline(params: {
   // Helper to compute expected separate carSoundConfig duration
   const calcRawEngineSoundDur = (): number => {
     if (!params.carSoundConfig.enabled || params.carSoundConfig.durationSec <= 0.2) return 0;
-    const spStart = params.carSoundConfig.spliceStartupWindow;
-    const spRev = params.carSoundConfig.spliceRevWindow;
-    if (
-      spStart &&
-      spRev &&
-      spStart.endSec > spStart.startSec + 0.2 &&
-      spRev.endSec > spRev.startSec + 0.2
-    ) {
+    const eff = resolveEffectiveCarSoundWindows(params.carSoundConfig);
+    if (eff.kind === "splice" && eff.startup && eff.rev) {
       return Math.max(
         0.6,
-        spStart.endSec - spStart.startSec + (spRev.endSec - spRev.startSec) - 0.14,
+        eff.startup.endSec - eff.startup.startSec + (eff.rev.endSec - eff.rev.startSec) - 0.14,
       );
+    }
+    const single = eff.kind === "startup_only" ? eff.startup : eff.kind === "rev_only" ? eff.rev : null;
+    if (single) {
+      const end = Math.min(params.carSoundConfig.durationSec, single.endSec);
+      return Math.max(0.3, end - single.startSec);
     }
     const s0 = clamp(
       params.carSoundConfig.trimStartSec,
@@ -4120,15 +4163,21 @@ export function buildAllClipsTimeline(params: {
   // Schedule cleaned car engine sound onto output timeline
   let carSoundSchedule: CarSoundSchedule | null = null;
   if (params.carSoundConfig.enabled && params.carSoundConfig.durationSec > 0.2) {
+    const effWindows = resolveEffectiveCarSoundWindows(params.carSoundConfig);
+    const singleWindow =
+      effWindows.kind === "startup_only"
+        ? effWindows.startup
+        : effWindows.kind === "rev_only"
+          ? effWindows.rev
+          : null;
     const srcStart = clamp(
-      params.carSoundConfig.trimStartSec,
+      singleWindow ? singleWindow.startSec : params.carSoundConfig.trimStartSec,
       0,
       Math.max(0, params.carSoundConfig.durationSec - 0.3),
     );
+    const rawSrcEnd = singleWindow ? singleWindow.endSec : params.carSoundConfig.trimEndSec;
     const srcEnd = clamp(
-      params.carSoundConfig.trimEndSec > srcStart + 0.3
-        ? params.carSoundConfig.trimEndSec
-        : params.carSoundConfig.durationSec,
+      rawSrcEnd > srcStart + 0.3 ? rawSrcEnd : params.carSoundConfig.durationSec,
       srcStart + 0.3,
       params.carSoundConfig.durationSec,
     );
@@ -4171,13 +4220,18 @@ export function buildAllClipsTimeline(params: {
     }
 
     const outEnd = round2(Math.min(bodyDurationSec, outStart + soundDur));
-    const spStart = params.carSoundConfig.spliceStartupWindow || null;
-    const spRev = params.carSoundConfig.spliceRevWindow || null;
+    // Only pass splice windows downstream when BOTH parts are audible (single-part cuts use srcTrim).
+    const spStart = effWindows.kind === "splice" ? effWindows.startup : null;
+    const spRev = effWindows.kind === "splice" ? effWindows.rev : null;
 
     // Exact offset within the scheduled engine sound where throttle/gas rev begins (for live HUD badge!)
     let gasPhaseOffsetSec: number | null = null;
     if (spStart && spRev) {
       gasPhaseOffsetSec = round2(Math.max(0, spStart.endSec - spStart.startSec - 0.08));
+    } else if (effWindows.kind === "rev_only") {
+      gasPhaseOffsetSec = 0;
+    } else if (effWindows.kind === "startup_only") {
+      gasPhaseOffsetSec = null;
     } else if (
       params.carSoundConfig.detectedFirstGasSec != null &&
       params.carSoundConfig.detectedFirstGasSec >= srcStart
@@ -4197,6 +4251,7 @@ export function buildAllClipsTimeline(params: {
       spliceStartupWindow: spStart,
       spliceRevWindow: spRev,
       gasPhaseOffsetSec,
+      phaseKind: effWindows.kind,
     };
   }
 
@@ -4461,6 +4516,64 @@ const SPECIFIC_INTERIOR_FEATURE_TAGS = new Set<PhotoShotTag>([
 ]);
 
 /**
+ * Professional temporal smoothing of per-keyframe vision predictions (like a 3-tap confidence-weighted median /
+ * HMM "stay" prior): a single low-confidence keyframe that disagrees with BOTH of its agreeing neighbours is a
+ * classifier glitch (motion blur, reflections in the windshield, a hand in front of the lens), not a real
+ * Exterior ↔ Interior cut. Real walkaround transitions persist across consecutive keyframes and are kept.
+ */
+export function smoothKeyframeVisionTimeline(
+  keyframes: ReadonlyArray<ClipKeyframeVision>,
+): ClipKeyframeVision[] {
+  const ordered = [...keyframes].sort((a, b) => a.tSec - b.tSec).map((k) => ({ ...k }));
+  const n = ordered.length;
+  if (n < 3) return ordered;
+  const src = ordered.map((k) => ({ ...k }));
+  const adopt = (i: number, a: ClipKeyframeVision, b: ClipKeyframeVision | null) => {
+    const donor = b && b.confidence > a.confidence ? b : a;
+    const neighbourConf = b ? (a.confidence + b.confidence) / 2 : a.confidence;
+    ordered[i] = {
+      ...ordered[i],
+      zone: donor.zone,
+      shotTag: donor.shotTag,
+      exactBadgeBg: donor.exactBadgeBg,
+      confidence: round2(clamp(neighbourConf * 0.92, 0.5, 0.97)),
+    };
+  };
+  for (let i = 1; i < n - 1; i++) {
+    const prev = src[i - 1];
+    const cur = src[i];
+    const next = src[i + 1];
+    if (prev.zone === next.zone && cur.zone !== prev.zone) {
+      // Isolated zone flip: keep it only when it is MUCH more confident than its neighbours.
+      if (cur.confidence < Math.min(0.93, Math.max(prev.confidence, next.confidence) + 0.12)) {
+        adopt(i, prev, next);
+      }
+    } else if (
+      prev.zone === cur.zone &&
+      cur.zone === next.zone &&
+      prev.shotTag === next.shotTag &&
+      cur.shotTag !== prev.shotTag &&
+      cur.confidence < Math.max(prev.confidence, next.confidence)
+    ) {
+      // Isolated shot-tag flicker inside the same zone.
+      adopt(i, prev, next);
+    }
+  }
+  // Low-confidence edge keyframes that disagree with two agreeing inner neighbours.
+  if (src[0].zone !== src[1].zone && src[1].zone === src[2].zone && src[0].confidence < 0.7) {
+    adopt(0, src[1], src[2]);
+  }
+  if (
+    src[n - 1].zone !== src[n - 2].zone &&
+    src[n - 2].zone === src[n - 3].zone &&
+    src[n - 1].confidence < 0.7
+  ) {
+    adopt(n - 1, src[n - 2], src[n - 3]);
+  }
+  return ordered;
+}
+
+/**
  * Aggregates multi-keyframe vision predictions across a video clip:
  * - Resolves dominant Exterior vs Interior zone and exact Bulgarian shot label
  * - Preserves specific recognized cabin detail features (`int_hud`, `int_camera_screen`, `int_sunroof`, `int_gauges`)
@@ -4490,7 +4603,7 @@ export function summarizeClipKeyframesVision(keyframes: ReadonlyArray<ClipKeyfra
     };
   }
 
-  const ordered = [...keyframes].sort((a, b) => a.tSec - b.tSec);
+  const ordered = smoothKeyframeVisionTimeline(keyframes);
   let extWeight = 0;
   let intWeight = 0;
   for (const kf of ordered) {
@@ -4525,8 +4638,14 @@ export function summarizeClipKeyframesVision(keyframes: ReadonlyArray<ClipKeyfra
   if (ordered.length >= 2) {
     const firstZone = ordered[0].zone;
     for (let i = 1; i < ordered.length; i++) {
+      // A genuine walkaround cut must PERSIST (next keyframe agrees) or be a confident final keyframe.
+      const persists =
+        i + 1 < ordered.length
+          ? ordered[i + 1].zone === ordered[i].zone
+          : ordered[i].confidence >= 0.7 || ordered.length === 2;
       if (
         ordered[i].zone !== firstZone &&
+        persists &&
         ordered[i].confidence >= 0.56 &&
         ordered[0].confidence >= 0.56
       ) {

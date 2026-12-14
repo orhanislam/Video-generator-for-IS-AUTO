@@ -123,18 +123,44 @@ function testTikTokSafeZonePixelLayout(): void {
     0,
     "Middle showcase compact pill must also have 0 pixels in TikTok Top Search Bar zone",
   );
-  const compactBarPixels = countOpaquePixelsInRect(rgbaMid, W, 60, 248, 1020, 312);
-  assert.ok(compactBarPixels > 6_000, "Compact floating bar Row 1 (Large Car Name + Zone) must be visible at Y=252..308");
-  const compactLeasingRowPixels = countOpaquePixelsInRect(rgbaMid, W, 60, 314, 1020, 380);
+  const topY = TIKTOK_SAFE_ZONE.topSafeY;
+  const compactBarPixels = countOpaquePixelsInRect(
+    rgbaMid,
+    W,
+    TIKTOK_SAFE_ZONE.leftSafeX,
+    topY,
+    TIKTOK_SAFE_ZONE.headerRightSafeX,
+    topY + 62,
+  );
+  assert.ok(
+    compactBarPixels > 6_000,
+    `Compact floating bar Row 1 (Large Car Name + Zone) must be visible at Y=${topY}..${topY + 62}`,
+  );
+  const compactLeasingRowPixels = countOpaquePixelsInRect(
+    rgbaMid,
+    W,
+    TIKTOK_SAFE_ZONE.leftSafeX,
+    topY + 66,
+    TIKTOK_SAFE_ZONE.headerRightSafeX,
+    topY + 132,
+  );
   assert.ok(
     compactLeasingRowPixels > 6_000,
-    "Compact floating bar Row 2 (Large Final Price + Leasing 20% & Monthly) must be visible at Y=316..376",
+    `Compact floating bar Row 2 (Large Final Price + Leasing 20% & Monthly) must be visible at Y=${topY + 66}..${topY + 132}`,
   );
-  const unobstructedShowcasePixels = countOpaquePixelsInRect(rgbaMid, W, 0, 386, W - 1, H - 1);
+  const unobstructedShowcasePixels = countOpaquePixelsInRect(rgbaMid, W, 0, topY + 140, W - 1, H - 1);
   assert.equal(
     unobstructedShowcasePixels,
     0,
-    `Middle B-roll showcase must leave Y=386..1919 (~80% of frame) 100% unobstructed, found ${unobstructedShowcasePixels} pixels`,
+    `Middle B-roll showcase must leave Y=${topY + 140}..1919 100% unobstructed, found ${unobstructedShowcasePixels} pixels`,
+  );
+  // TikTok aspect-fill zoom crops ~108px off both sides -> nothing may be drawn there
+  // (2px tolerance for the anti-aliased half of a 1.8px card outline stroked exactly on the guide line).
+  assert.equal(
+    countOpaquePixelsInRect(rgbaMid, W, 0, 0, TIKTOK_SAFE_ZONE.leftSafeX - 3, H - 1) +
+      countOpaquePixelsInRect(rgbaHero, W, 0, 0, TIKTOK_SAFE_ZONE.leftSafeX - 3, H - 1),
+    0,
+    "HUD must have ZERO pixels inside the left TikTok zoom-crop band",
   );
 
   // Phase C: Kinetic Spring-Pop Subtitles + Engine Sound Badge vs Bottom Caption & Right Action Buttons
@@ -168,7 +194,7 @@ function testTikTokSafeZonePixelLayout(): void {
     rgbaLower,
     W,
     TIKTOK_SAFE_ZONE.lowerRightSafeX + 3,
-    850,
+    TIKTOK_SAFE_ZONE.lowerZoneStartY,
     W - 1,
     H - 1,
   );
@@ -182,7 +208,7 @@ function testTikTokSafeZonePixelLayout(): void {
     rgbaLower,
     W,
     TIKTOK_SAFE_ZONE.leftSafeX,
-    1240,
+    1000,
     TIKTOK_SAFE_ZONE.lowerRightSafeX,
     TIKTOK_SAFE_ZONE.bottomSafeY,
   );

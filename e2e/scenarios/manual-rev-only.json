@@ -1,0 +1,26 @@
+{
+  "clips": [
+    "/e2e/media/ext1.mp4",
+    "/e2e/media/int1.mp4",
+    "/e2e/media/ext2.mp4"
+  ],
+  "engineUrl": "/e2e/media/engine.m4a",
+  "voiceoverText": "Представяме Mercedes-Benz G 500 в безупречно състояние. Мощният V8 двигател звучи невероятно. Интериорът е луксозен, с кожени седалки и голям дисплей. Цена тридесет и три хиляди четиристотин и осемдесет евро. Обадете се днес в IS AUTO!",
+  "useGeminiKey": true,
+  "ttsEngine": "gemini_studio",
+  "customTitle": "Mercedes-Benz G 500",
+  "customPriceEur": 33480,
+  "targetFps": 30,
+  "manualEngine": {
+    "startup": {
+      "startSec": 0.6,
+      "endSec": 2.2
+    },
+    "rev": {
+      "startSec": 5.4,
+      "endSec": 7.8
+    },
+    "useStartupPart": false,
+    "useRevPart": true
+  }
+}

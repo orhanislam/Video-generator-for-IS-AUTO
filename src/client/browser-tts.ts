@@ -21,6 +21,11 @@ import {
   createGestureFreeAudioBuffer,
   decodeAudioBufferGestureFree,
 } from "./ios-background-keepalive";
+import {
+  buildNarrationCacheKey,
+  loadCachedNarration,
+  saveCachedNarration,
+} from "./tts-narration-cache";
 
 // Offline WASM backup Bulgarian neural voice (Dimitar) from huggingface.co/rhasspy/piper-voices (lazy-loaded on demand)
 const BG_PIPER_VOICE_ID = "bg_BG-dimitar-medium";
@@ -870,6 +875,26 @@ function normalizePcmBroadcastLinear(pcm: Float32Array): { pcm: Float32Array; pe
 }
 
 /**
+ * Order-preserving async map with bounded concurrency (rejects on the first failure).
+ */
+export async function mapWithConcurrency<T, R>(
+  items: ReadonlyArray<T>,
+  limit: number,
+  fn: (item: T, idx: number) => Promise<R>,
+): Promise<R[]> {
+  const out: R[] = new Array(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, async () => {
+    while (next < items.length) {
+      const idx = next++;
+      out[idx] = await fn(items[idx], idx);
+    }
+  });
+  await Promise.all(workers);
+  return out;
+}
+
+/**
  * Sample-Locked Browser Narration Synthesizer & Aligner across ALL engines:
  * - Uses canonical single-source `DisplayToSpokenMap` so TTS and subtitles never diverge.
  * - Splits Gemini Studio / ElevenLabs into token-tracked sentence chunks (`<= 280` chars)
@@ -932,12 +957,16 @@ export async function synthesizeSampleLockedBrowserTimeline(params: {
       const voiceShort = voiceId === DEFAULT_ELEVENLABS_VOICE_ID ? "Adam" : voiceId.slice(0, 10);
       engineLabel = `ElevenLabs Multilingual v2 (${voiceShort} • SM7B Master)`;
 
-      for (const ch of chunks) {
-        const { mp3Ab, rawWords } = await fetchSingleElevenLabsChunkAudio({
+      const fetchedElChunks = await mapWithConcurrency(chunks, 3, (ch) =>
+        fetchSingleElevenLabsChunkAudio({
           chunkText: ch.spokenText,
           apiKey,
           voiceId,
-        });
+        }),
+      );
+      for (let ci = 0; ci < chunks.length; ci++) {
+        const ch = chunks[ci];
+        const { mp3Ab, rawWords } = fetchedElChunks[ci];
         const eqd = await masterAudioArrayBufferWithShureSm7b(mp3Ab, { skipTrim: true });
         const decoded = await decodeAudioBufferGestureFree(eqd.wavBuffer);
         const mono = await resampleAudioBufferMono(decoded, targetRate);
@@ -972,13 +1001,20 @@ export async function synthesizeSampleLockedBrowserTimeline(params: {
       const ttsModels = await resolveLatestGeminiModels(apiKey, "tts");
       let modelUsed = ttsModels[0] || "gemini-2.5-flash-preview-tts";
 
-      for (const ch of chunks) {
-        const single = await fetchSingleGeminiTtsChunkWav({
+      // Fetch all chunks in PARALLEL (3 concurrent requests) — sequential Gemini TTS calls take
+      // 5..50s EACH, which used to blow the render's TTS budget and silently drop the narrator!
+      const fetchedChunks = await mapWithConcurrency(chunks, 3, (ch) =>
+        fetchSingleGeminiTtsChunkWav({
           chunkText: ch.spokenText,
           apiKey,
           voice,
           ttsModels,
-        });
+        }),
+      );
+
+      for (let ci = 0; ci < chunks.length; ci++) {
+        const ch = chunks[ci];
+        const single = fetchedChunks[ci];
         modelUsed = single.modelUsed;
         const eqd = await masterAudioArrayBufferWithShureSm7b(single.wavBuffer, { skipTrim: true });
         const decoded = await decodeAudioBufferGestureFree(eqd.wavBuffer);
@@ -1578,12 +1614,15 @@ export async function synthesizeClipDirectorStudioNarration(params: {
   geminiVoiceName?: string;
   elevenLabsKey?: string;
   elevenLabsVoiceId?: string;
+  onStatus?: (msg: string) => void;
+  skipCache?: boolean;
 }): Promise<{
   audioBuffer: AudioBuffer | null;
   durationSec: number;
   label: string;
   wordTimings: WordTiming[];
   timedSegments: ScriptSegment[];
+  errorDetail?: string;
 }> {
   const isExplicitFemale =
     params.voiceChoice === "kalina" || params.voiceChoice === "gemini_female";
@@ -1613,6 +1652,7 @@ export async function synthesizeClipDirectorStudioNarration(params: {
       label: "Оригинален звук",
       wordTimings: [],
       timedSegments: [],
+      errorDetail: "Браузърът не поддържа Web Audio (OfflineAudioContext).",
     };
   }
 
@@ -1622,6 +1662,38 @@ export async function synthesizeClipDirectorStudioNarration(params: {
   const hasGemKey = cleanGemKey.length >= 12 && !cleanGemKey.includes("••••");
   const hasElKey = cleanElKey.length >= 12 && !cleanElKey.includes("••••");
   const hasCloudKey = cleanCloudKey.length >= 12 && !cleanCloudKey.includes("••••");
+
+  // 0ms path: identical narration already synthesized (preview / earlier render / before iOS reload)
+  const narrationCacheKey = buildNarrationCacheKey({
+    text: params.text,
+    voiceChoice: params.voiceChoice,
+    engine: params.photoStudioEngine,
+    voiceName: params.geminiVoiceName,
+    elevenLabsVoiceId: params.elevenLabsVoiceId,
+    googleCloudVoiceName: params.googleCloudVoiceName,
+    hasGeminiKey: hasGemKey,
+    hasElevenLabsKey: hasElKey,
+    hasGoogleCloudKey: hasCloudKey,
+  });
+  if (!params.skipCache) {
+    const cachedNarr = await loadCachedNarration(narrationCacheKey).catch(() => null);
+    if (cachedNarr) {
+      try {
+        const buf = createGestureFreeAudioBuffer(1, cachedNarr.pcm.length, cachedNarr.sampleRate);
+        buf.getChannelData(0).set(cachedNarr.pcm);
+        params.onStatus?.(`Гласът е взет от кеша (${cachedNarr.label})`);
+        return {
+          audioBuffer: buf,
+          durationSec: buf.duration,
+          label: cachedNarr.label,
+          wordTimings: cachedNarr.wordTimings,
+          timedSegments: cachedNarr.timedSegments,
+        };
+      } catch {
+        // fall through to live synthesis
+      }
+    }
+  }
   const hasAnyCloudApiKey = hasGemKey || hasElKey || hasCloudKey;
 
   const exactStudioGeminiVoice = (params.geminiVoiceName || "").trim() || "Charon";
@@ -1758,8 +1830,16 @@ export async function synthesizeClipDirectorStudioNarration(params: {
     });
   }
 
+  const engineNamesBg: Record<string, string> = {
+    gemini_studio: "Google AI Studio (Gemini) TTS",
+    elevenlabs: "ElevenLabs",
+    google_cloud: "Google Cloud TTS",
+    google_free: "Борислав Neural / офлайн Dimitar",
+  };
+  const failures: string[] = [];
   for (const plan of plans) {
     try {
+      params.onStatus?.(`Синтезирам гласа чрез ${engineNamesBg[plan.engine] || plan.engine}...`);
       const res = await synthesizeSampleLockedBrowserTimeline({
         segments,
         engine: plan.engine,
@@ -1774,6 +1854,14 @@ export async function synthesizeClipDirectorStudioNarration(params: {
         elevenLabsVoiceId: params.elevenLabsVoiceId,
         allowOfflinePiperFallback: plan.allowOfflinePiperFallback,
       });
+      void saveCachedNarration(narrationCacheKey, {
+        pcm: res.masterBuffer.getChannelData(0).slice(),
+        sampleRate: res.masterBuffer.sampleRate,
+        label: res.engineLabel,
+        wordTimings: res.wordTimings,
+        timedSegments: res.timedSegments,
+        savedAt: Date.now(),
+      }).catch(() => {});
       return {
         audioBuffer: res.masterBuffer,
         durationSec: res.masterBuffer.duration,
@@ -1781,7 +1869,10 @@ export async function synthesizeClipDirectorStudioNarration(params: {
         wordTimings: res.wordTimings,
         timedSegments: res.timedSegments,
       };
-    } catch {
+    } catch (err: any) {
+      const msg = String(err?.message || err || "неизвестна грешка").slice(0, 220);
+      failures.push(`${engineNamesBg[plan.engine] || plan.engine}: ${msg}`);
+      console.warn("[clip-director-tts] engine failed:", plan.engine, err);
       continue;
     }
   }
@@ -1791,6 +1882,7 @@ export async function synthesizeClipDirectorStudioNarration(params: {
     label: "Оригинален звук",
     wordTimings: [],
     timedSegments: [],
+    errorDetail: failures.join(" | ") || "Нито един TTS двигател не върна аудио.",
   };
 }
 

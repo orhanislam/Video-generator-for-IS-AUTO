@@ -18,6 +18,7 @@ import {
   detectSpeechIntervalsFromSamples,
   matchCarListingsFromHints,
   selectBestClipSubwindow,
+  smoothKeyframeVisionTimeline,
   summarizeClipKeyframesVision,
   type CarListingMatch,
   type ClipKeyframeVision,
@@ -1062,7 +1063,7 @@ export async function analyzeUploadedClip(
     visionSource: "heuristic",
     isMixedWalkaround: visionSummary.isMixedWalkaround,
     walkaroundTransitionSec: visionSummary.walkaroundTransitionSec,
-    keyframeVisions: heuristicKeyframes,
+    keyframeVisions: smoothKeyframeVisionTimeline(heuristicKeyframes),
     detectedInteriorFeaturesBg: Array.from(detectedInteriorSet),
     manualZoneOverride: false,
     engineEventRole: engineEvent.engineEventRole,
@@ -1316,7 +1317,7 @@ export async function reanalyzeRestoredClipMetadata(
       patch.visionSource = "heuristic";
       patch.isMixedWalkaround = visionSummary.isMixedWalkaround;
       patch.walkaroundTransitionSec = visionSummary.walkaroundTransitionSec;
-      patch.keyframeVisions = heuristicKeyframes;
+      patch.keyframeVisions = smoothKeyframeVisionTimeline(heuristicKeyframes);
       patch.detectedInteriorFeaturesBg = Array.from(detectedInteriorSet);
     }
 
@@ -1413,6 +1414,22 @@ export async function refineClipWithNeuralClipVision(
 
   const binExt = "exterior video frame of a car seen from outside showing car body, headlights, wheels, or street";
   const binInt = "interior video frame inside a car cabin showing steering wheel, dashboard, display screen, head-up projection, or seats";
+  // Prompt ENSEMBLES (averaged softmax mass per class) are far more robust than a single prompt per class.
+  const extEnsemble = [
+    binExt,
+    "a photo of the outside of a car",
+    "a car parked outdoors at a car dealership",
+    "close-up of a car wheel, rim, headlight, grille or body paint seen from outside",
+    "the rear of a car with taillights and exhaust pipes",
+  ];
+  const intEnsemble = [
+    binInt,
+    "a photo of the inside of a car",
+    "a car steering wheel and dashboard seen from the driver seat",
+    "leather car seats inside the cabin",
+    "a car infotainment touchscreen or digital instrument cluster",
+  ];
+  const zoneLabels = [...extEnsemble, ...intEnsemble];
 
   const extFeatLabels = CLIP_EXT_FEATURE_DEFS;
   const intFeatLabels = CLIP_INT_FEATURE_DEFS;
@@ -1422,13 +1439,23 @@ export async function refineClipWithNeuralClipVision(
 
   for (const kf of clip.keyframeAssets) {
     try {
-      const binPreds: Array<{ label: string; score: number }> = await classifier(kf.dataUrl, [
-        binExt,
-        binInt,
-      ]);
-      const extScore = binPreds.find((p) => p.label === binExt)?.score ?? 0.5;
+      const binPreds: Array<{ label: string; score: number }> = await classifier(kf.dataUrl, zoneLabels);
+      let extMass = 0;
+      let intMass = 0;
+      for (const p of binPreds) {
+        if (extEnsemble.includes(p.label)) extMass += p.score;
+        else if (intEnsemble.includes(p.label)) intMass += p.score;
+      }
+      const clipExtScore = extMass + intMass > 0 ? extMass / (extMass + intMass) : 0.5;
       // Preserve high-confidence optical HUD / 360° screen interior detection when street/windshield pixels cause marginal CLIP exterior bias
       const nearestOpt = (clip.keyframeVisions || []).find((v) => Math.abs(v.tSec - kf.tSec) < 0.35);
+      // Late fusion with the optical (luma / spatial-zone) classifier instead of a hard override.
+      const optExtProb = nearestOpt
+        ? nearestOpt.zone === "exterior"
+          ? nearestOpt.confidence
+          : 1 - nearestOpt.confidence
+        : null;
+      const extScore = optExtProb == null ? clipExtScore : clipExtScore * 0.76 + optExtProb * 0.24;
       const hasStrongOpticalHudOr360 =
         nearestOpt &&
         nearestOpt.zone === "interior" &&
@@ -1474,7 +1501,8 @@ export async function refineClipWithNeuralClipVision(
   }
 
   if (!neuralKeyframes.length) return null;
-  const summary = summarizeClipKeyframesVision(neuralKeyframes);
+  const smoothedNeuralKeyframes = smoothKeyframeVisionTimeline(neuralKeyframes);
+  const summary = summarizeClipKeyframesVision(smoothedNeuralKeyframes);
 
   return {
     zone: summary.zone,
@@ -1485,7 +1513,7 @@ export async function refineClipWithNeuralClipVision(
     visionSource: "clip_neural",
     isMixedWalkaround: summary.isMixedWalkaround,
     walkaroundTransitionSec: summary.walkaroundTransitionSec,
-    keyframeVisions: neuralKeyframes,
+    keyframeVisions: smoothedNeuralKeyframes,
     detectedInteriorFeaturesBg:
       summary.zone === "interior" || summary.isMixedWalkaround
         ? Array.from(interiorFeaturesSet)
@@ -1625,191 +1653,206 @@ ${JSON.stringify(catalogCompact)}
     });
 
     for (const model of models.slice(0, 3)) {
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(cleanKey)}`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            contents: [{ parts }],
-            generationConfig: {
-              temperature: 0.12,
-              responseMimeType: "application/json",
-            },
-          }),
-        },
-      );
-      if (!res.ok) continue;
-      const json: any = await res.json();
-      const rawText = json?.candidates?.[0]?.content?.parts?.[0]?.text || "";
-      const cleaned = rawText.replace(/^```json\s*/i, "").replace(/```$/i, "").trim();
-      const parsed = JSON.parse(cleaned);
-
-      const visionMatches = inventory.length
-        ? matchCarListingsFromHints(
-            inventory,
-            {
-              filenames,
-              detectedMake: parsed.detected_make,
-              detectedModel: parsed.detected_model,
-              detectedYear: Number(parsed.detected_year) || null,
-              detectedColor: parsed.detected_color_bg,
-            },
-            6,
-          )
-        : [];
-
-      const merged: CarListingMatch[] = [];
-      const seen = new Set<string>();
-      const bestIds: string[] = Array.isArray(parsed.best_car_ids) ? parsed.best_car_ids : [];
-      for (const cid of bestIds) {
-        const car = inventory.find((c) => c.id === cid);
-        if (car && !seen.has(car.id)) {
-          seen.add(car.id);
-          merged.push({
-            carId: car.id,
-            title: car.title,
-            priceText: car.priceText,
-            score: 97,
-            reasonBg: `AI Визуално съвпадение (${parsed.detected_make || ""} ${parsed.detected_model || ""})`.trim(),
-          });
+      try {
+        const res = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(cleanKey)}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              contents: [{ parts }],
+              generationConfig: {
+                temperature: 0.12,
+                responseMimeType: "application/json",
+              },
+            }),
+          },
+        );
+        if (!res.ok) continue;
+        const json: any = await res.json();
+        const rawText: string = (json?.candidates?.[0]?.content?.parts || [])
+          .map((p: any) => (typeof p?.text === "string" && !p?.thought ? p.text : ""))
+          .join("");
+        const cleaned = rawText.replace(/^```json\s*/i, "").replace(/```\s*$/i, "").trim();
+        let parsed: any;
+        try {
+          parsed = JSON.parse(cleaned);
+        } catch {
+          const firstBrace = cleaned.indexOf("{");
+          const lastBrace = cleaned.lastIndexOf("}");
+          if (firstBrace < 0 || lastBrace <= firstBrace) continue;
+          parsed = JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
         }
-      }
-      for (const m of [...visionMatches, ...localMatches]) {
-        if (!seen.has(m.carId)) {
-          seen.add(m.carId);
-          merged.push(m);
-        }
-      }
+        if (!parsed || typeof parsed !== "object") continue;
 
-      const clipVisionPatches: Record<number, Partial<LoadedDirectorClip>> = {};
-      if (Array.isArray(parsed.clips)) {
-        for (const item of parsed.clips) {
-          const idx = Number(item?.clip_index);
-          const targetClip = clips.find((c) => c.clipIndex === idx);
-          if (!targetClip || targetClip.manualZoneOverride) continue;
+        const visionMatches = inventory.length
+          ? matchCarListingsFromHints(
+              inventory,
+              {
+                filenames,
+                detectedMake: parsed.detected_make,
+                detectedModel: parsed.detected_model,
+                detectedYear: Number(parsed.detected_year) || null,
+                detectedColor: parsed.detected_color_bg,
+              },
+              6,
+            )
+          : [];
 
-          const rawTag = String(item?.shot_tag || "") as PhotoShotTag;
-          const validTag: PhotoShotTag = VALID_PHOTO_SHOT_TAGS.has(rawTag)
-            ? rawTag
-            : item?.zone === "interior"
-              ? "int_cockpit"
-              : "ext_front_34";
-          const zone: PhotoZone =
-            item?.zone === "interior" || item?.zone === "exterior"
-              ? item.zone
-              : inferZoneFromShotTag(validTag) || "exterior";
-          const exactBadgeBg = formatShortZoneBadge(
-            zone,
-            validTag,
-            typeof item?.exact_badge_bg === "string" ? item.exact_badge_bg : undefined,
-          );
-          let isWalk = Boolean(item?.is_walkaround);
-          let transSec =
-            isWalk && Number.isFinite(Number(item?.transition_sec))
-              ? Number(item.transition_sec)
-              : null;
-
-          // Parse explicit per-tile keyframes if Gemini Vision returned intra-clip shot timestamps
-          let updatedKeyframes = targetClip.keyframeVisions;
-          const parsedKfs: ClipKeyframeVision[] = [];
-          if (Array.isArray(item?.keyframes)) {
-            for (const rawKf of item.keyframes) {
-              const kt = Number(rawKf?.t_sec);
-              if (!Number.isFinite(kt) || kt < 0 || kt > targetClip.duration + 0.5) continue;
-              const kRawTag = String(rawKf?.shot_tag || "") as PhotoShotTag;
-              const kTag: PhotoShotTag = VALID_PHOTO_SHOT_TAGS.has(kRawTag) ? kRawTag : validTag;
-              const kZone: PhotoZone =
-                rawKf?.zone === "interior" || rawKf?.zone === "exterior"
-                  ? rawKf.zone
-                  : inferZoneFromShotTag(kTag) || zone;
-              parsedKfs.push({
-                tSec: Math.round(Math.min(targetClip.duration, kt) * 100) / 100,
-                zone: kZone,
-                shotTag: kTag,
-                exactBadgeBg: formatShortZoneBadge(
-                  kZone,
-                  kTag,
-                  typeof rawKf?.exact_badge_bg === "string" ? rawKf.exact_badge_bg : undefined,
-                ),
-                confidence: 0.97,
-              });
-            }
-          }
-
-          if (parsedKfs.length >= 2) {
-            parsedKfs.sort((a, b) => a.tSec - b.tSec);
-            updatedKeyframes = parsedKfs;
-            const kfSummary = summarizeClipKeyframesVision(parsedKfs);
-            if (kfSummary.isMixedWalkaround) {
-              isWalk = true;
-              if (transSec === null) transSec = kfSummary.walkaroundTransitionSec;
-            }
-          } else if (isWalk && transSec !== null && targetClip.keyframeVisions?.length) {
-            const startZone: PhotoZone = zone === "interior" ? "exterior" : "interior";
-            const endZone: PhotoZone = zone;
-            updatedKeyframes = targetClip.keyframeVisions.map((kf) => {
-              const z = kf.tSec < transSec! ? startZone : endZone;
-              const st: PhotoShotTag =
-                z === zone ? validTag : z === "interior" ? "int_cockpit" : "ext_front_34";
-              return {
-                tSec: kf.tSec,
-                zone: z,
-                shotTag: st,
-                exactBadgeBg: z === zone ? exactBadgeBg : formatShortZoneBadge(z, st),
-                confidence: 0.96,
-              };
+        const merged: CarListingMatch[] = [];
+        const seen = new Set<string>();
+        const bestIds: string[] = Array.isArray(parsed.best_car_ids) ? parsed.best_car_ids : [];
+        for (const cid of bestIds) {
+          const car = inventory.find((c) => c.id === cid);
+          if (car && !seen.has(car.id)) {
+            seen.add(car.id);
+            merged.push({
+              carId: car.id,
+              title: car.title,
+              priceText: car.priceText,
+              score: 97,
+              reasonBg: `AI Визуално съвпадение (${parsed.detected_make || ""} ${parsed.detected_model || ""})`.trim(),
             });
-          } else {
-            updatedKeyframes = (targetClip.keyframeVisions || []).map((kf) => ({
-              ...kf,
-              zone,
-              shotTag: validTag,
-              exactBadgeBg,
-              confidence: 0.96,
-            }));
           }
+        }
+        for (const m of [...visionMatches, ...localMatches]) {
+          if (!seen.has(m.carId)) {
+            seen.add(m.carId);
+            merged.push(m);
+          }
+        }
 
-          const featSet = new Set<string>(
-            Array.isArray(item?.interior_features_bg)
-              ? item.interior_features_bg.map((s: any) => String(s).trim()).filter(Boolean)
-              : targetClip.detectedInteriorFeaturesBg || [],
-          );
-          if (zone === "interior") {
-            const mapped = mapInteriorTagToFeatureBg(validTag);
-            if (mapped) featSet.add(mapped);
-          }
-          for (const kf of updatedKeyframes || []) {
-            if (kf.zone === "interior") {
-              const mapped = mapInteriorTagToFeatureBg(kf.shotTag);
+        const clipVisionPatches: Record<number, Partial<LoadedDirectorClip>> = {};
+        if (Array.isArray(parsed.clips)) {
+          for (const item of parsed.clips) {
+            const idx = Number(item?.clip_index);
+            const targetClip = clips.find((c) => c.clipIndex === idx);
+            if (!targetClip || targetClip.manualZoneOverride) continue;
+
+            const rawTag = String(item?.shot_tag || "") as PhotoShotTag;
+            const validTag: PhotoShotTag = VALID_PHOTO_SHOT_TAGS.has(rawTag)
+              ? rawTag
+              : item?.zone === "interior"
+                ? "int_cockpit"
+                : "ext_front_34";
+            const zone: PhotoZone =
+              item?.zone === "interior" || item?.zone === "exterior"
+                ? item.zone
+                : inferZoneFromShotTag(validTag) || "exterior";
+            const exactBadgeBg = formatShortZoneBadge(
+              zone,
+              validTag,
+              typeof item?.exact_badge_bg === "string" ? item.exact_badge_bg : undefined,
+            );
+            let isWalk = Boolean(item?.is_walkaround);
+            let transSec =
+              isWalk && Number.isFinite(Number(item?.transition_sec))
+                ? Number(item.transition_sec)
+                : null;
+
+            // Parse explicit per-tile keyframes if Gemini Vision returned intra-clip shot timestamps
+            let updatedKeyframes = targetClip.keyframeVisions;
+            const parsedKfs: ClipKeyframeVision[] = [];
+            if (Array.isArray(item?.keyframes)) {
+              for (const rawKf of item.keyframes) {
+                const kt = Number(rawKf?.t_sec);
+                if (!Number.isFinite(kt) || kt < 0 || kt > targetClip.duration + 0.5) continue;
+                const kRawTag = String(rawKf?.shot_tag || "") as PhotoShotTag;
+                const kTag: PhotoShotTag = VALID_PHOTO_SHOT_TAGS.has(kRawTag) ? kRawTag : validTag;
+                const kZone: PhotoZone =
+                  rawKf?.zone === "interior" || rawKf?.zone === "exterior"
+                    ? rawKf.zone
+                    : inferZoneFromShotTag(kTag) || zone;
+                parsedKfs.push({
+                  tSec: Math.round(Math.min(targetClip.duration, kt) * 100) / 100,
+                  zone: kZone,
+                  shotTag: kTag,
+                  exactBadgeBg: formatShortZoneBadge(
+                    kZone,
+                    kTag,
+                    typeof rawKf?.exact_badge_bg === "string" ? rawKf.exact_badge_bg : undefined,
+                  ),
+                  confidence: 0.97,
+                });
+              }
+            }
+
+            if (parsedKfs.length >= 2) {
+              parsedKfs.sort((a, b) => a.tSec - b.tSec);
+              updatedKeyframes = smoothKeyframeVisionTimeline(parsedKfs);
+              const kfSummary = summarizeClipKeyframesVision(parsedKfs);
+              if (kfSummary.isMixedWalkaround) {
+                isWalk = true;
+                if (transSec === null) transSec = kfSummary.walkaroundTransitionSec;
+              }
+            } else if (isWalk && transSec !== null && targetClip.keyframeVisions?.length) {
+              const startZone: PhotoZone = zone === "interior" ? "exterior" : "interior";
+              const endZone: PhotoZone = zone;
+              updatedKeyframes = targetClip.keyframeVisions.map((kf) => {
+                const z = kf.tSec < transSec! ? startZone : endZone;
+                const st: PhotoShotTag =
+                  z === zone ? validTag : z === "interior" ? "int_cockpit" : "ext_front_34";
+                return {
+                  tSec: kf.tSec,
+                  zone: z,
+                  shotTag: st,
+                  exactBadgeBg: z === zone ? exactBadgeBg : formatShortZoneBadge(z, st),
+                  confidence: 0.96,
+                };
+              });
+            } else {
+              updatedKeyframes = (targetClip.keyframeVisions || []).map((kf) => ({
+                ...kf,
+                zone,
+                shotTag: validTag,
+                exactBadgeBg,
+                confidence: 0.96,
+              }));
+            }
+
+            const featSet = new Set<string>(
+              Array.isArray(item?.interior_features_bg)
+                ? item.interior_features_bg.map((s: any) => String(s).trim()).filter(Boolean)
+                : targetClip.detectedInteriorFeaturesBg || [],
+            );
+            if (zone === "interior") {
+              const mapped = mapInteriorTagToFeatureBg(validTag);
               if (mapped) featSet.add(mapped);
             }
+            for (const kf of updatedKeyframes || []) {
+              if (kf.zone === "interior") {
+                const mapped = mapInteriorTagToFeatureBg(kf.shotTag);
+                if (mapped) featSet.add(mapped);
+              }
+            }
+
+            clipVisionPatches[idx] = {
+              zone,
+              zoneConfidence: 0.97,
+              shotTag: validTag,
+              shotLabelBg: PHOTO_SHOT_LABELS_BG[validTag],
+              exactBadgeBg,
+              visionSource: "gemini_vision",
+              isMixedWalkaround: isWalk,
+              walkaroundTransitionSec: transSec,
+              keyframeVisions: updatedKeyframes,
+              detectedInteriorFeaturesBg: Array.from(featSet).slice(0, 8),
+            };
           }
-
-          clipVisionPatches[idx] = {
-            zone,
-            zoneConfidence: 0.97,
-            shotTag: validTag,
-            shotLabelBg: PHOTO_SHOT_LABELS_BG[validTag],
-            exactBadgeBg,
-            visionSource: "gemini_vision",
-            isMixedWalkaround: isWalk,
-            walkaroundTransitionSec: transSec,
-            keyframeVisions: updatedKeyframes,
-            detectedInteriorFeaturesBg: Array.from(featSet).slice(0, 8),
-          };
         }
-      }
 
-      return {
-        matches: merged.slice(0, 6),
-        detectedSummaryBg: String(
-          parsed.summary_bg ||
-            `AI разпозна автомобила и интериора: ${parsed.detected_make || ""} ${parsed.detected_model || ""}`.trim(),
-        ),
-        usedGeminiVision: true,
-        clipVisionPatches,
-      };
+        return {
+          matches: merged.slice(0, 6),
+          detectedSummaryBg: String(
+            parsed.summary_bg ||
+              `AI разпозна автомобила и интериора: ${parsed.detected_make || ""} ${parsed.detected_model || ""}`.trim(),
+          ),
+          usedGeminiVision: true,
+          clipVisionPatches,
+        };
+      } catch {
+        // Network / quota / malformed JSON on this model -> try the next Gemini model
+      }
     }
   } catch {
     // Graceful fallback

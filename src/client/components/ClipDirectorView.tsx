@@ -254,24 +254,34 @@ function drawWaveformCanvas(
 
   const data = buffer.getChannelData(0);
   const dur = Math.max(0.01, buffer.duration);
-  const spStart = config.spliceStartupWindow;
-  const spRev = config.spliceRevWindow;
-  const hasSplice =
-    Boolean(spStart && spRev && spStart.endSec > spStart.startSec && spRev.endSec > spRev.startSec);
+  const validWin = (wnd: { startSec: number; endSec: number } | null | undefined) =>
+    wnd && wnd.endSec > wnd.startSec ? wnd : null;
+  const isManual = Boolean(config.manualEngineWindows);
+  const rawStart = validWin(config.spliceStartupWindow);
+  const rawRev = validWin(config.spliceRevWindow);
+  const startupOff = isManual && config.useStartupPart === false;
+  const revOff = isManual && config.useRevPart === false;
+  // Manual mode always shows both hand-picked windows (switched-off parts drawn greyed out).
+  const hasSplice = isManual ? Boolean(rawStart || rawRev) : Boolean(rawStart && rawRev);
+  const spStart = rawStart || { startSec: -1, endSec: -1 };
+  const spRev = rawRev || { startSec: -1, endSec: -1 };
 
   const startRatio = Math.max(0, Math.min(1, config.trimStartSec / dur));
   const endRatio = Math.max(startRatio, Math.min(1, config.trimEndSec / dur));
 
-  if (hasSplice && spStart && spRev) {
-    const s0 = Math.max(0, Math.min(1, spStart.startSec / dur)) * w;
-    const s1 = Math.max(0, Math.min(1, spStart.endSec / dur)) * w;
-    ctx.fillStyle = "rgba(56, 189, 248, 0.16)";
-    ctx.fillRect(s0, 0, Math.max(2, s1 - s0), h);
-
-    const r0 = Math.max(0, Math.min(1, spRev.startSec / dur)) * w;
-    const r1 = Math.max(0, Math.min(1, spRev.endSec / dur)) * w;
-    ctx.fillStyle = "rgba(230, 46, 61, 0.18)";
-    ctx.fillRect(r0, 0, Math.max(2, r1 - r0), h);
+  if (hasSplice) {
+    if (rawStart) {
+      const s0 = Math.max(0, Math.min(1, spStart.startSec / dur)) * w;
+      const s1 = Math.max(0, Math.min(1, spStart.endSec / dur)) * w;
+      ctx.fillStyle = startupOff ? "rgba(148, 163, 184, 0.10)" : "rgba(56, 189, 248, 0.16)";
+      ctx.fillRect(s0, 0, Math.max(2, s1 - s0), h);
+    }
+    if (rawRev) {
+      const r0 = Math.max(0, Math.min(1, spRev.startSec / dur)) * w;
+      const r1 = Math.max(0, Math.min(1, spRev.endSec / dur)) * w;
+      ctx.fillStyle = revOff ? "rgba(148, 163, 184, 0.10)" : "rgba(230, 46, 61, 0.18)";
+      ctx.fillRect(r0, 0, Math.max(2, r1 - r0), h);
+    }
   } else {
     const selX0 = startRatio * w;
     const selX1 = endRatio * w;
@@ -294,9 +304,12 @@ function drawWaveformCanvas(
     const x = i * barW;
     const tSec = ((i + 0.5) / bars) * dur;
     let barColor = "#3a4559";
-    if (hasSplice && spStart && spRev) {
-      if (tSec >= spStart.startSec && tSec <= spStart.endSec) barColor = "#38bdf8";
-      else if (tSec >= spRev.startSec && tSec <= spRev.endSec) barColor = "#e62e3d";
+    if (hasSplice) {
+      if (tSec >= spStart.startSec && tSec <= spStart.endSec) {
+        barColor = startupOff ? "#4b5567" : "#38bdf8";
+      } else if (tSec >= spRev.startSec && tSec <= spRev.endSec) {
+        barColor = revOff ? "#4b5567" : "#e62e3d";
+      }
     } else if (tSec >= config.trimStartSec && tSec <= config.trimEndSec) {
       barColor = "#e62e3d";
     }
@@ -329,6 +342,27 @@ function drawWaveformCanvas(
     ctx.textBaseline = "middle";
     ctx.fillText(label, bx + 5, yTop + 8.5);
   };
+
+  if (isManual) {
+    // Hand-picked windows: label the exact selected [🔑 Старт] and [🔥 Газ] ranges.
+    if (rawStart) {
+      drawMarkerPin(
+        spStart.startSec,
+        `${startupOff ? "✕ " : ""}СТАРТ ${spStart.startSec.toFixed(2)}–${spStart.endSec.toFixed(2)}s`,
+        startupOff ? "#94a3b8" : "#38bdf8",
+        3,
+      );
+    }
+    if (rawRev) {
+      drawMarkerPin(
+        spRev.startSec,
+        `${revOff ? "✕ " : ""}ГАЗ ${spRev.startSec.toFixed(2)}–${spRev.endSec.toFixed(2)}s`,
+        revOff ? "#94a3b8" : "#fde047",
+        rawStart && Math.abs(spRev.startSec - spStart.startSec) < dur * 0.3 ? 21 : 3,
+      );
+    }
+    return;
+  }
 
   if (config.detectedStartupSec != null) {
     drawMarkerPin(
@@ -422,7 +456,11 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   const [carSoundRawBuffer, setCarSoundRawBuffer] = useState<AudioBuffer | null>(null);
   const [carSoundLoading, setCarSoundLoading] = useState(false);
   const [carSoundNotice, setCarSoundNotice] = useState("");
-  const [auditionState, setAuditionState] = useState<"idle" | "raw" | "fx" | "processing">("idle");
+  const [auditionState, setAuditionState] = useState<
+    "idle" | "raw" | "fx" | "processing" | "startup" | "rev"
+  >("idle");
+  // Which hand-picked engine window a tap on the waveform moves ("🔑 Старт" or "🔥 Газ")
+  const [engineTapTarget, setEngineTapTarget] = useState<"startup" | "rev">("startup");
   const waveformCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   // Frame- & Atmosphere-Aware Halal Background Noise + Photo-Studio SFX state (0% music)
@@ -766,10 +804,11 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
               effectiveSoundCfg.detectedPeakGasSec != null &&
               effectiveSoundCfg.spliceRevWindow.endSec < effectiveSoundCfg.detectedPeakGasSec;
             if (
-              !pendingCp ||
-              saved.needsVisionAndAudioUpgrade ||
-              hadTruncatedSplice ||
-              !effectiveSoundCfg.analysisSummaryBg?.includes("Най-добра газ")
+              !effectiveSoundCfg.manualEngineWindows &&
+              (!pendingCp ||
+                saved.needsVisionAndAudioUpgrade ||
+                hadTruncatedSplice ||
+                !effectiveSoundCfg.analysisSummaryBg?.includes("Най-добра газ"))
             ) {
               const freshAnalysis = analyzeEngineStartupAndRevs(
                 decoded.monoSamples,
@@ -814,6 +853,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
             setCarSoundRawBuffer(clipBuf);
             if (
               !pendingCp &&
+              !effectiveSoundCfg.manualEngineWindows &&
               (saved.needsVisionAndAudioUpgrade || !effectiveSoundCfg.spliceStartupWindow)
             ) {
               const ch0 = clipBuf.getChannelData(0);
@@ -1121,6 +1161,9 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     carSoundConfig.detectedFirstGasSec,
     carSoundConfig.spliceStartupWindow,
     carSoundConfig.spliceRevWindow,
+    carSoundConfig.manualEngineWindows,
+    carSoundConfig.useStartupPart,
+    carSoundConfig.useRevPart,
   ]);
 
   // Estimate TTS duration for visual timeline preview
@@ -1879,6 +1922,9 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
       analysisSummaryBg: analysis.summaryBg,
       spliceStartupWindow: analysis.spliceStartupWindow,
       spliceRevWindow: analysis.spliceRevWindow,
+      manualEngineWindows: false,
+      useStartupPart: true,
+      useRevPart: true,
     }));
     setCarSoundNotice(`✅ Преанализиран и изрязан двигател: ${analysis.summaryBg}!`);
   };
@@ -1930,6 +1976,9 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         analysisSummaryBg: analysis.summaryBg,
         spliceStartupWindow: analysis.spliceStartupWindow,
         spliceRevWindow: analysis.spliceRevWindow,
+        manualEngineWindows: false,
+        useStartupPart: true,
+        useRevPart: true,
       }));
       setRenderError("");
       setCarSoundNotice(
@@ -1977,6 +2026,9 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         analysisSummaryBg: analysis.summaryBg,
         spliceStartupWindow: analysis.spliceStartupWindow,
         spliceRevWindow: analysis.spliceRevWindow,
+        manualEngineWindows: false,
+        useStartupPart: true,
+        useRevPart: true,
       }));
       setCarSoundNotice(
         `✅ Звукът от Клип ${clip.clipIndex + 1} е анализиран: ${analysis.summaryBg}!`,
@@ -2022,6 +2074,129 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         setAuditionState("idle");
         setRenderError(err?.message || "Грешка при аудио обработката.");
       }
+    }
+  };
+
+  // ── Manual "🔑 Старт на двигателя" + "🔥 Подаване на газ" window picker ────────────────────────────────
+  const buildManualEngineWindows = (prev: CarSoundConfig): CarSoundConfig => {
+    const dur = Math.max(0.6, prev.durationSec || carSoundRawBuffer?.duration || 0);
+    const r2 = (v: number) => Math.round(v * 100) / 100;
+    const fit = (startSec: number, len: number) => {
+      const st = Math.max(0, Math.min(startSec, dur - 0.35));
+      return { startSec: r2(st), endSec: r2(Math.min(dur, st + len)) };
+    };
+    const validOrNull = (wnd: { startSec: number; endSec: number } | null | undefined) =>
+      wnd && wnd.endSec > wnd.startSec + 0.2 ? wnd : null;
+    const startup =
+      validOrNull(prev.spliceStartupWindow) ||
+      fit(prev.detectedStartupSec ?? prev.trimStartSec ?? 0, 1.8);
+    const rev =
+      validOrNull(prev.spliceRevWindow) ||
+      fit(
+        prev.detectedFirstGasSec != null && prev.detectedFirstGasSec >= startup.endSec - 0.2
+          ? prev.detectedFirstGasSec
+          : startup.endSec + 0.2 < dur - 0.6
+            ? startup.endSec + 0.2
+            : Math.max(0, dur - 3.2),
+        3.2,
+      );
+    return {
+      ...prev,
+      manualEngineWindows: true,
+      useStartupPart: prev.manualEngineWindows ? prev.useStartupPart !== false : true,
+      useRevPart: prev.manualEngineWindows ? prev.useRevPart !== false : true,
+      spliceStartupWindow: startup,
+      spliceRevWindow: rev,
+    };
+  };
+
+  const describeManualEngineSelection = (cfg: CarSoundConfig): string => {
+    const st = cfg.spliceStartupWindow;
+    const rv = cfg.spliceRevWindow;
+    const parts: string[] = [];
+    if (st && cfg.useStartupPart !== false) {
+      parts.push(`🔑 Старт ${st.startSec.toFixed(2)}s–${st.endSec.toFixed(2)}s`);
+    }
+    if (rv && cfg.useRevPart !== false) {
+      parts.push(`🔥 Газ ${rv.startSec.toFixed(2)}s–${rv.endSec.toFixed(2)}s`);
+    }
+    return `✋ Ръчно избрано: ${parts.join(" → ") || "—"}`;
+  };
+
+  const updateManualEngineWindow = (
+    part: "startup" | "rev",
+    patch: { startSec?: number; endSec?: number; moveStartTo?: number },
+  ) => {
+    setCarSoundConfig((prev) => {
+      const base = buildManualEngineWindows(prev);
+      const dur = Math.max(0.6, base.durationSec || carSoundRawBuffer?.duration || 0);
+      const key = part === "startup" ? "spliceStartupWindow" : "spliceRevWindow";
+      const cur = base[key]!;
+      let st = cur.startSec;
+      let en = cur.endSec;
+      if (patch.moveStartTo != null) {
+        const len = en - st;
+        st = Math.max(0, Math.min(patch.moveStartTo, dur - 0.35));
+        en = Math.min(dur, st + len);
+      }
+      if (patch.startSec != null) st = Math.max(0, Math.min(patch.startSec, dur - 0.35));
+      if (patch.endSec != null) en = Math.min(dur, patch.endSec);
+      if (en < st + 0.3) {
+        if (patch.startSec != null) en = Math.min(dur, st + 0.3);
+        else st = Math.max(0, en - 0.3);
+      }
+      const next: CarSoundConfig = {
+        ...base,
+        [key]: { startSec: Math.round(st * 100) / 100, endSec: Math.round(en * 100) / 100 },
+        ...(part === "startup" ? { useStartupPart: true } : { useRevPart: true }),
+      };
+      return { ...next, analysisSummaryBg: describeManualEngineSelection(next) };
+    });
+  };
+
+  const toggleManualEnginePart = (part: "startup" | "rev", use: boolean) => {
+    setCarSoundConfig((prev) => {
+      const base = buildManualEngineWindows(prev);
+      let useStartupPart = part === "startup" ? use : base.useStartupPart !== false;
+      let useRevPart = part === "rev" ? use : base.useRevPart !== false;
+      // At least one part must stay audible.
+      if (!useStartupPart && !useRevPart) {
+        if (part === "startup") useRevPart = true;
+        else useStartupPart = true;
+      }
+      const next: CarSoundConfig = { ...base, useStartupPart, useRevPart };
+      return { ...next, analysisSummaryBg: describeManualEngineSelection(next) };
+    });
+  };
+
+  const handleWaveformTap = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!carSoundRawBuffer) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const tapSec = ratio * carSoundRawBuffer.duration;
+    updateManualEngineWindow(engineTapTarget, { moveStartTo: tapSec });
+  };
+
+  const handleAuditionEnginePart = async (part: "startup" | "rev") => {
+    if (!carSoundRawBuffer) return;
+    if (auditionState === part) {
+      stopAudioAudition();
+      setAuditionState("idle");
+      return;
+    }
+    stopAudioAudition();
+    setVoiceAuditionState("idle");
+    const cfg = buildManualEngineWindows(carSoundConfig);
+    const wnd = part === "startup" ? cfg.spliceStartupWindow : cfg.spliceRevWindow;
+    if (!wnd) return;
+    setAuditionState(part);
+    try {
+      await playAudioBufferAudition(carSoundRawBuffer, wnd.startSec, wnd.endSec, () =>
+        setAuditionState("idle"),
+      );
+    } catch {
+      setAuditionState("idle");
     }
   };
 
@@ -4196,7 +4371,198 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                     width={720}
                     height={104}
                     className="car-sound-waveform"
+                    onPointerDown={handleWaveformTap}
+                    style={{ touchAction: "manipulation", cursor: "crosshair" }}
+                    title={`Докоснете вълната, за да преместите избора за ${engineTapTarget === "startup" ? "🔑 Старт" : "🔥 Газ"}`}
                   />
+
+                  <div
+                    className="manual-engine-picker"
+                    data-testid="manual-engine-picker"
+                    style={{ display: "grid", gap: 8, margin: "8px 0" }}
+                  >
+                    <div style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+                      ✋ Ръчен избор: изберете точно кога <strong>стартира колата</strong> и отделно кога се{" "}
+                      <strong>подава газ</strong>. Изключете едната част, ако искате само другата.
+                      {carSoundConfig.manualEngineWindows ? " (ръчният избор е активен)" : ""}
+                    </div>
+                    {(() => {
+                      const mcfg = buildManualEngineWindows(carSoundConfig);
+                      const wnd = mcfg.spliceStartupWindow!;
+                      const isOn = !carSoundConfig.manualEngineWindows || carSoundConfig.useStartupPart !== false;
+                      const durHundredths = Math.max(60, Math.round((carSoundConfig.durationSec || carSoundRawBuffer.duration) * 100));
+                      return (
+                        <div
+                          className="manual-engine-part"
+                          data-testid="manual-engine-startup"
+                          style={{
+                            border: `1px solid ${isOn ? "#38bdf8" : "var(--border-strong)"}`,
+                            borderRadius: 10,
+                            padding: "8px 10px",
+                            opacity: isOn ? 1 : 0.55,
+                            display: "grid",
+                            gap: 6,
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                            <label className="toggle-pill" style={{ borderColor: "#38bdf8" }}>
+                              <input
+                                id="chk-engine-startup"
+                                type="checkbox"
+                                checked={isOn}
+                                onChange={(e) => toggleManualEnginePart("startup", e.target.checked)}
+                              />
+                              <strong>🔑 Старт на двигателя (запалване)</strong>
+                            </label>
+                            <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                              {wnd.startSec.toFixed(2)}s – {wnd.endSec.toFixed(2)}s ({(wnd.endSec - wnd.startSec).toFixed(2)}s)
+                            </span>
+                            <button
+                              id="btn-audition-engine-startup"
+                              type="button"
+                              className={`btn btn-sm ${auditionState === "startup" ? "btn-primary" : "btn-secondary"}`}
+                              onClick={() => void handleAuditionEnginePart("startup")}
+                            >
+                              {auditionState === "startup" ? <Square size={13} /> : <Play size={13} />}
+                              Чуй само старта
+                            </button>
+                            <button
+                              type="button"
+                              className={`btn btn-sm ${engineTapTarget === "startup" ? "btn-primary" : "btn-ghost"}`}
+                              onClick={() => setEngineTapTarget("startup")}
+                              title="След това докоснете вълната, за да преместите началото на избора"
+                            >
+                              👆 Докосни вълната
+                            </button>
+                          </div>
+                          <div className="fine-sliders-grid">
+                            <label className="slider-control">
+                              <div className="slider-head">
+                                <span>Начало</span>
+                                <strong>{wnd.startSec.toFixed(2)}s</strong>
+                              </div>
+                              <input
+                                id="range-engine-startup-start"
+                                type="range"
+                                min={0}
+                                max={Math.max(5, durHundredths - 30)}
+                                step={5}
+                                value={Math.round(wnd.startSec * 100)}
+                                onChange={(e) =>
+                                  updateManualEngineWindow("startup", { startSec: Number(e.target.value) / 100 })
+                                }
+                              />
+                            </label>
+                            <label className="slider-control">
+                              <div className="slider-head">
+                                <span>Край</span>
+                                <strong>{wnd.endSec.toFixed(2)}s</strong>
+                              </div>
+                              <input
+                                id="range-engine-startup-end"
+                                type="range"
+                                min={30}
+                                max={durHundredths}
+                                step={5}
+                                value={Math.round(wnd.endSec * 100)}
+                                onChange={(e) =>
+                                  updateManualEngineWindow("startup", { endSec: Number(e.target.value) / 100 })
+                                }
+                              />
+                            </label>
+                          </div>
+                        </div>
+                      );
+                    })()}
+                    {(() => {
+                      const mcfg = buildManualEngineWindows(carSoundConfig);
+                      const wnd = mcfg.spliceRevWindow!;
+                      const isOn = !carSoundConfig.manualEngineWindows || carSoundConfig.useRevPart !== false;
+                      const durHundredths = Math.max(60, Math.round((carSoundConfig.durationSec || carSoundRawBuffer.duration) * 100));
+                      return (
+                        <div
+                          className="manual-engine-part"
+                          data-testid="manual-engine-rev"
+                          style={{
+                            border: `1px solid ${isOn ? "#e62e3d" : "var(--border-strong)"}`,
+                            borderRadius: 10,
+                            padding: "8px 10px",
+                            opacity: isOn ? 1 : 0.55,
+                            display: "grid",
+                            gap: 6,
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                            <label className="toggle-pill" style={{ borderColor: "#e62e3d" }}>
+                              <input
+                                id="chk-engine-rev"
+                                type="checkbox"
+                                checked={isOn}
+                                onChange={(e) => toggleManualEnginePart("rev", e.target.checked)}
+                              />
+                              <strong>🔥 Подаване на газ (форсиране)</strong>
+                            </label>
+                            <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                              {wnd.startSec.toFixed(2)}s – {wnd.endSec.toFixed(2)}s ({(wnd.endSec - wnd.startSec).toFixed(2)}s)
+                            </span>
+                            <button
+                              id="btn-audition-engine-rev"
+                              type="button"
+                              className={`btn btn-sm ${auditionState === "rev" ? "btn-primary" : "btn-secondary"}`}
+                              onClick={() => void handleAuditionEnginePart("rev")}
+                            >
+                              {auditionState === "rev" ? <Square size={13} /> : <Play size={13} />}
+                              Чуй само газта
+                            </button>
+                            <button
+                              type="button"
+                              className={`btn btn-sm ${engineTapTarget === "rev" ? "btn-primary" : "btn-ghost"}`}
+                              onClick={() => setEngineTapTarget("rev")}
+                              title="След това докоснете вълната, за да преместите началото на избора"
+                            >
+                              👆 Докосни вълната
+                            </button>
+                          </div>
+                          <div className="fine-sliders-grid">
+                            <label className="slider-control">
+                              <div className="slider-head">
+                                <span>Начало</span>
+                                <strong>{wnd.startSec.toFixed(2)}s</strong>
+                              </div>
+                              <input
+                                id="range-engine-rev-start"
+                                type="range"
+                                min={0}
+                                max={Math.max(5, durHundredths - 30)}
+                                step={5}
+                                value={Math.round(wnd.startSec * 100)}
+                                onChange={(e) =>
+                                  updateManualEngineWindow("rev", { startSec: Number(e.target.value) / 100 })
+                                }
+                              />
+                            </label>
+                            <label className="slider-control">
+                              <div className="slider-head">
+                                <span>Край</span>
+                                <strong>{wnd.endSec.toFixed(2)}s</strong>
+                              </div>
+                              <input
+                                id="range-engine-rev-end"
+                                type="range"
+                                min={30}
+                                max={durHundredths}
+                                step={5}
+                                value={Math.round(wnd.endSec * 100)}
+                                onChange={(e) =>
+                                  updateManualEngineWindow("rev", { endSec: Number(e.target.value) / 100 })
+                                }
+                              />
+                            </label>
+                          </div>
+                        </div>
+                      );
+                    })()}
+                  </div>
 
                   <div className="fine-sliders-grid">
                     <label className="slider-control">
@@ -4217,6 +4583,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                             trimEndSec: Math.max(s + 0.4, prev.trimEndSec),
                             spliceStartupWindow: null,
                             spliceRevWindow: null,
+                            manualEngineWindows: false,
                           }));
                         }}
                       />
@@ -4238,6 +4605,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                             trimEndSec: Math.max(prev.trimStartSec + 0.4, en),
                             spliceStartupWindow: null,
                             spliceRevWindow: null,
+                            manualEngineWindows: false,
                           }));
                         }}
                       />

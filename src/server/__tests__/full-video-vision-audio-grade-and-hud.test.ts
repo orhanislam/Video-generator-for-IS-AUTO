@@ -693,7 +693,14 @@ function testCyrillicTypographyAndLeasingFinalPrices(): void {
     "Hero HUD must never enter TikTok Top Search Bar",
   );
   assert.ok(
-    countVisiblePixels(heroRgba, W, 68, 390, 1012, 520) > 14_000,
+    countVisiblePixels(
+      heroRgba,
+      W,
+      TIKTOK_SAFE_ZONE.leftSafeX,
+      TIKTOK_SAFE_ZONE.topSafeY + 60,
+      TIKTOK_SAFE_ZONE.headerRightSafeX,
+      TIKTOK_SAFE_ZONE.topSafeY + 420,
+    ) > 14_000,
     "Hero Card must render crisp Final Price pill + Net Price tag + full-width Leasing 20% & Monthly bar",
   );
 
@@ -712,17 +719,31 @@ function testCyrillicTypographyAndLeasingFinalPrices(): void {
   );
   const midRgba = (midCtx as unknown as SKRSContext2D).getImageData(0, 0, W, H).data;
   assert.ok(
-    countVisiblePixels(midRgba, W, 68, 250, 1012, 312) > 8_000,
+    countVisiblePixels(
+      midRgba,
+      W,
+      TIKTOK_SAFE_ZONE.leftSafeX,
+      TIKTOK_SAFE_ZONE.topSafeY,
+      TIKTOK_SAFE_ZONE.headerRightSafeX,
+      TIKTOK_SAFE_ZONE.topSafeY + 62,
+    ) > 8_000,
     "Middle Header Row 1 must clearly show Large Car Name + Zone",
   );
   assert.ok(
-    countVisiblePixels(midRgba, W, 68, 314, 1012, 380) > 8_000,
+    countVisiblePixels(
+      midRgba,
+      W,
+      TIKTOK_SAFE_ZONE.leftSafeX,
+      TIKTOK_SAFE_ZONE.topSafeY + 66,
+      TIKTOK_SAFE_ZONE.headerRightSafeX,
+      TIKTOK_SAFE_ZONE.topSafeY + 132,
+    ) > 8_000,
     "Middle Header Row 2 must clearly show Large Final Price + Leasing 20% + Monthly Installment",
   );
   assert.equal(
-    countVisiblePixels(midRgba, W, 0, 386, W - 1, H - 1),
+    countVisiblePixels(midRgba, W, 0, TIKTOK_SAFE_ZONE.topSafeY + 140, W - 1, H - 1),
     0,
-    "Middle Header must keep Y=386..1919 100% clear for the car",
+    "Middle Header must keep the rest of the frame 100% clear for the car",
   );
 
   // Outro Card
@@ -756,7 +777,14 @@ function testCyrillicTypographyAndLeasingFinalPrices(): void {
   drawSubtitleAtTime(subCtx, cues, 5.2);
   const subRgba = (subCtx as unknown as SKRSContext2D).getImageData(0, 0, W, H).data;
   assert.equal(
-    countVisiblePixels(subRgba, W, TIKTOK_SAFE_ZONE.lowerRightSafeX + 3, 850, W - 1, H - 1),
+    countVisiblePixels(
+      subRgba,
+      W,
+      TIKTOK_SAFE_ZONE.lowerRightSafeX + 3,
+      TIKTOK_SAFE_ZONE.lowerZoneStartY,
+      W - 1,
+      H - 1,
+    ),
     0,
     "Subtitles must stay strictly clear of TikTok right action column",
   );

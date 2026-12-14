@@ -85,19 +85,32 @@ const FONT_STACK =
   '"Montserrat", "Manrope", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
 
 /**
- * Strict TikTok / Instagram Reels / YouTube Shorts 1080x1920 UI Safe Zone:
- * - `0 .. 248px` top: iOS Dynamic Island + TikTok "Following | For You" + TikTok Top Search Bar (`🔍 Търсене...`)
- * - `1475 .. 1920px` bottom: TikTok `@creator` handle, caption lines, hashtags & sound ticker
- * - `946 .. 1080px` right (for `Y >= 850px`): TikTok Avatar, Like, Comment, Bookmark, Share & spinning disc
+ * Strict ZOOM-AWARE TikTok / Instagram Reels / YouTube Shorts 1080x1920 UI Safe Zone:
+ * - TikTok "aspect-fills" 9:16 video on modern 19.5:9 / 20:9 phones, which ZOOMS the video and CROPS
+ *   ~97px (iPhone) .. ~108px (Android 20:9) off BOTH the left and right edges → `leftSafeX = 132`.
+ * - `0 .. 330px` top: Dynamic Island / status bar + "Following | For You" tabs + TikTok Top Search Bar (`🔍 Търсене`)
+ * - `1290 .. 1920px` bottom: `@creator` handle, caption + hashtags, sound ticker, bottom "Търсене · ..." suggestion
+ *   bar and the tab bar (when the feed draws video underneath it)
+ * - `830 .. 1080px` right (for `Y >= 640px`): Avatar, Like, Comment, Bookmark, Share & spinning disc column
+ *   (incl. the zoom crop)
  */
 export const TIKTOK_SAFE_ZONE = {
-  topSafeY: 248,
-  bottomSafeY: 1475,
-  leftSafeX: 68,
-  headerRightSafeX: 1012,
-  lowerRightSafeX: 946,
-  lowerCenterX: 506,
+  topSafeY: 330,
+  bottomSafeY: 1290,
+  leftSafeX: 132,
+  headerRightSafeX: 948,
+  lowerRightSafeX: 830,
+  lowerZoneStartY: 640,
+  lowerCenterX: 481,
+  zoomCropPx: 108,
 } as const;
+
+/** Right-most safe X for an element spanning `yTop .. yTop + h` (button column starts at `lowerZoneStartY`). */
+export function tiktokSafeRightXForBox(yTop: number, h: number): number {
+  return yTop + h > TIKTOK_SAFE_ZONE.lowerZoneStartY
+    ? TIKTOK_SAFE_ZONE.lowerRightSafeX
+    : TIKTOK_SAFE_ZONE.headerRightSafeX;
+}
 
 export interface WordTimingCue {
   text: string;
@@ -179,6 +192,7 @@ export async function synthesizeOptionalNarratorTts(
     elevenLabsApiKey?: string;
     elevenLabsVoiceId?: string;
     prebundledTtsMap?: Record<string, PrebundledTtsEntry>;
+    onStatus?: (msg: string) => void;
   },
 ): Promise<{
   audioBuffer: AudioBuffer | null;
@@ -186,6 +200,7 @@ export async function synthesizeOptionalNarratorTts(
   label: string;
   wordTimings: WordTiming[];
   timedSegments: ScriptSegment[];
+  errorDetail?: string;
 }> {
   if (!text.trim() || choice === "none") {
     return {
@@ -208,6 +223,7 @@ export async function synthesizeOptionalNarratorTts(
     geminiVoiceName: extra?.geminiVoiceName,
     elevenLabsKey: extra?.elevenLabsApiKey,
     elevenLabsVoiceId: extra?.elevenLabsVoiceId,
+    onStatus: extra?.onStatus,
   });
 }
 
@@ -317,6 +333,29 @@ export function scheduleSampleLockedNarratorPlacements(params: {
     wordCues,
     lastNarratorEndSec: cursor,
   };
+}
+
+export function measureNarratorAudibilityInMix(
+  mix: AudioBuffer | null,
+  placements: ReadonlyArray<NarratorAudioPlacement>,
+): { rms: number; sampledSec: number } {
+  if (!mix || placements.length === 0) return { rms: 0, sampledSec: 0 };
+  const sr = mix.sampleRate;
+  const ch0 = mix.getChannelData(0);
+  const ch1 = mix.numberOfChannels > 1 ? mix.getChannelData(1) : ch0;
+  let sumSq = 0;
+  let count = 0;
+  for (const p of placements) {
+    const s0 = Math.max(0, Math.floor(p.outStartSec * sr));
+    const dur = Math.max(0, p.srcEndSec - p.srcStartSec);
+    const s1 = Math.min(ch0.length, Math.floor((p.outStartSec + dur) * sr));
+    for (let i = s0; i < s1; i += 4) {
+      const v = (ch0[i] + ch1[i]) * 0.5;
+      sumSq += v * v;
+      count++;
+    }
+  }
+  return { rms: count > 0 ? Math.sqrt(sumSq / count) : 0, sampledSec: (count * 4) / sr };
 }
 
 export function buildSubtitleCueGroups(timings: WordTimingCue[]): SubtitleCueGroup[] {
@@ -447,9 +486,9 @@ export function drawBrandingOverlay(
   bodyDurationSec = 20.0,
   drawAtmosphericGradients = true,
 ): void {
-  const x0 = TIKTOK_SAFE_ZONE.leftSafeX; // 68
-  const rightMaxX = TIKTOK_SAFE_ZONE.headerRightSafeX; // 1012
-  const maxColW = rightMaxX - x0; // 944
+  const x0 = TIKTOK_SAFE_ZONE.leftSafeX; // 132 (survives TikTok aspect-fill zoom crop)
+  const rightMaxX = TIKTOK_SAFE_ZONE.headerRightSafeX; // 948 (above the right action-button column)
+  const maxColW = rightMaxX - x0; // 816
 
   const entranceEase = 1 - Math.pow(1 - Math.max(0, Math.min(1, t / 0.42)), 3);
   let heroReveal = 1.0;
@@ -694,12 +733,14 @@ export function drawBrandingOverlay(
     if (quote.hasPrice) {
       const finalPriceTxt = quote.finalPriceBadgeText; // e.g. "КРАЙНА ЦЕНА: 59 880 € С ДДС"
       const netTagTxt = quote.netPriceSubText; // e.g. "49 900 € БЕЗ ДДС" when excl_vat
+      const pricePillH = 66;
+      const priceRowRightX = tiktokSafeRightXForBox(yCur, pricePillH);
+      const priceRowMaxW = priceRowRightX - x0;
 
-      const maxFinalPillW = netTagTxt ? Math.round(maxColW * 0.69) : maxColW;
+      const maxFinalPillW = netTagTxt ? Math.round(priceRowMaxW * 0.69) : priceRowMaxW;
       const fpPx = fitSingleLineFontPx(ctx, finalPriceTxt, maxFinalPillW - 40, 40, 24, 900);
       ctx.font = `900 ${fpPx}px ${FONT_STACK}`;
       const pw = Math.min(maxFinalPillW, Math.round(ctx.measureText(finalPriceTxt).width + 42));
-      const pricePillH = 66;
 
       drawRoundedRect(ctx, x0, yCur, pw, pricePillH, 15);
       ctx.fillStyle = "#e62e3d";
@@ -714,7 +755,7 @@ export function drawBrandingOverlay(
 
       if (netTagTxt) {
         const nx = x0 + pw + 10;
-        const availNetW = rightMaxX - nx;
+        const availNetW = priceRowRightX - nx;
         if (availNetW >= 160) {
           const nPx = fitSingleLineFontPx(ctx, netTagTxt, availNetW - 28, 26, 17, 800);
           ctx.font = `800 ${nPx}px ${FONT_STACK}`;
@@ -731,18 +772,19 @@ export function drawBrandingOverlay(
 
       // Dedicated 2-Line High-Visibility Leasing 20% + Monthly Installment Card (HUGE mobile-readable numbers!)
       const leaseY = yCur + pricePillH + 10;
+      const leaseCardH = 104;
+      const leaseMaxW = tiktokSafeRightXForBox(leaseY, leaseCardH) - x0;
       const leaseLine1 = `ЛИЗИНГ 20%: ${quote.downPaymentValueText}`;
       const leaseLine2 = `МЕСЕЧНА ВНОСКА: ${quote.monthlyValueText}`;
-      const l1Px = fitSingleLineFontPx(ctx, leaseLine1, maxColW - 44, 34, 23, 900);
+      const l1Px = fitSingleLineFontPx(ctx, leaseLine1, leaseMaxW - 46, 34, 22, 900);
       ctx.font = `900 ${l1Px}px ${FONT_STACK}`;
       const l1W = ctx.measureText(leaseLine1).width;
 
-      const l2Px = fitSingleLineFontPx(ctx, leaseLine2, maxColW - 44, 36, 24, 900);
+      const l2Px = fitSingleLineFontPx(ctx, leaseLine2, leaseMaxW - 46, 36, 22, 900);
       ctx.font = `900 ${l2Px}px ${FONT_STACK}`;
       const l2W = ctx.measureText(leaseLine2).width;
 
-      const lw = Math.min(maxColW, Math.round(Math.max(l1W, l2W) + 46));
-      const leaseCardH = 104;
+      const lw = Math.min(leaseMaxW, Math.round(Math.max(l1W, l2W) + 46));
 
       drawRoundedRect(ctx, x0, leaseY, lw, leaseCardH, 16);
       ctx.fillStyle = "rgba(9, 12, 19, 0.93)";
@@ -770,8 +812,14 @@ function resolveEngineBadgeState(
   schedule: NonNullable<UnifiedRenderTimeline["carSoundSchedule"]>,
   engLocalSec: number,
 ): { text: string; isGasPhase: boolean } {
-  const hasStartup = config.detectedStartupSec != null;
-  const hasGas = config.detectedFirstGasSec != null;
+  if (schedule.phaseKind === "startup_only") {
+    return { text: "СТАРТ НА ДВИГАТЕЛЯ", isGasPhase: false };
+  }
+  if (schedule.phaseKind === "rev_only") {
+    return { text: "ПОДАВАНЕ НА ГАЗ • CRACKLES", isGasPhase: true };
+  }
+  const hasStartup = config.detectedStartupSec != null || schedule.phaseKind === "splice";
+  const hasGas = config.detectedFirstGasSec != null || schedule.phaseKind === "splice";
   if (hasStartup && hasGas && schedule.gasPhaseOffsetSec != null) {
     if (engLocalSec < Math.max(0.55, schedule.gasPhaseOffsetSec)) {
       return { text: "СТАРТ НА ДВИГАТЕЛЯ", isGasPhase: false };
@@ -842,9 +890,12 @@ function resolveActiveEngineBadgeOverlay(
 }
 
 /**
- * Live Engine Startup / Throttle Rev Equalizer Pill positioned strictly inside TikTok's lower safe zone
- * (`Y = 1252 .. 1310`, `X <= 944`), clear of right-side TikTok action buttons and above subtitles.
+ * Live Engine Startup / Throttle Rev Equalizer Pill positioned strictly inside TikTok's ZOOM-AWARE lower safe
+ * zone (`Y = 1010 .. 1068`, `X = 132 .. 830`), clear of the right-side TikTok action buttons, the bottom
+ * caption/search bar, and above the subtitles.
  */
+export const ENGINE_BADGE_TOP_Y = 1010;
+export const ENGINE_BADGE_H = 58;
 export function drawEngineSoundBadge(
   ctx: CanvasRenderingContext2D,
   t: number,
@@ -855,8 +906,8 @@ export function drawEngineSoundBadge(
   if (alpha <= 0.02) return;
   const safeLeft = TIKTOK_SAFE_ZONE.leftSafeX;
   const safeRight = TIKTOK_SAFE_ZONE.lowerRightSafeX;
-  const maxSafeW = safeRight - safeLeft; // 878
-  const centerX = TIKTOK_SAFE_ZONE.lowerCenterX; // 506
+  const maxSafeW = safeRight - safeLeft; // 698
+  const centerX = TIKTOK_SAFE_ZONE.lowerCenterX; // 481
 
   ctx.save();
   ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
@@ -864,9 +915,9 @@ export function drawEngineSoundBadge(
   ctx.font = `800 ${fontPx}px ${FONT_STACK}`;
   const txtW = ctx.measureText(badgeText).width;
   const pillW = Math.min(maxSafeW, Math.max(380, Math.round(txtW + 124)));
-  const pillH = 58;
+  const pillH = ENGINE_BADGE_H;
   const x = Math.max(safeLeft, Math.min(safeRight - pillW, Math.round(centerX - pillW / 2)));
-  const y = 1252;
+  const y = ENGINE_BADGE_TOP_Y;
 
   const accent = isGasPhase ? "#e62e3d" : "#38bdf8";
   drawRoundedRect(ctx, x, y, pillW, pillH, 29);
@@ -897,7 +948,7 @@ export function drawEngineSoundBadge(
 /**
  * CapCut-Pro / Cinema Kinetic Spring-Pop Subtitles:
  * - Sample-locked to DSP Acoustic Viterbi word timings
- * - Positioned inside TikTok's bottom & right safe zone (`Y = 1335 .. 1455 < 1475`, `X = 68 .. 944 < 946`)
+ * - Positioned inside TikTok's ZOOM-AWARE bottom & right safe zone (`Y = 1080 .. 1272 < 1290`, `X = 132 .. 830`)
  * - Zero horizontal letter squishing: dynamically fits font size when a long word appears!
  */
 export function drawSubtitleAtTime(
@@ -908,11 +959,11 @@ export function drawSubtitleAtTime(
   const cue = cues.find((c) => t >= c.start && t <= c.end);
   if (!cue || cue.words.length === 0) return;
 
-  const safeLeft = TIKTOK_SAFE_ZONE.leftSafeX; // 68
-  const safeRight = TIKTOK_SAFE_ZONE.lowerRightSafeX; // 946
-  const maxOuterW = safeRight - safeLeft; // 878
-  const maxInnerW = maxOuterW - 56; // 822
-  const centerX = TIKTOK_SAFE_ZONE.lowerCenterX; // 506
+  const safeLeft = TIKTOK_SAFE_ZONE.leftSafeX; // 132
+  const safeRight = TIKTOK_SAFE_ZONE.lowerRightSafeX; // 830
+  const maxOuterW = safeRight - safeLeft; // 698
+  const maxInnerW = maxOuterW - 56; // 642
+  const centerX = TIKTOK_SAFE_ZONE.lowerCenterX; // 481
 
   const age = Math.max(0, t - cue.start);
   const popProgress = Math.min(1, age / 0.085);
@@ -974,7 +1025,11 @@ export function drawSubtitleAtTime(
     if (lw > widestLine) widestLine = lw;
   }
   const boxW = Math.min(maxOuterW, Math.round(widestLine + 54));
-  const anchorCenterY = lines.length > 1 ? 1378 : 1388;
+  // Keep the whole caption box between the engine badge (ends at Y=1068) and TikTok's bottom caption /
+  // search-suggestion bar (`bottomSafeY = 1290`), even for 3-line cues.
+  const subtitleBottomLimitY = TIKTOK_SAFE_ZONE.bottomSafeY - 18;
+  const anchorCenterY =
+    lines.length > 1 ? Math.min(1180, Math.round(subtitleBottomLimitY - boxH / 2)) : 1190;
   const clampedCenterX = Math.max(
     safeLeft + boxW / 2,
     Math.min(safeRight - boxW / 2, centerX),
@@ -1061,26 +1116,37 @@ export function drawOutroCard(
         priceText: customPriceEur > 0 ? `${customPriceEur} €` : "",
       });
 
+  // ZOOM-AWARE TikTok outro layout: everything below `lowerZoneStartY` is centered inside the
+  // `X = 132 .. 830` column (clear of the right action buttons + aspect-fill crop) and ends above
+  // `bottomSafeY = 1290` (bottom caption / search-suggestion bar). The header block (Y < 640) is centered
+  // inside `X = 132 .. 948`.
+  const headerCenterX = Math.round((TIKTOK_SAFE_ZONE.leftSafeX + TIKTOK_SAFE_ZONE.headerRightSafeX) / 2); // 540
+  const lowerCenterX = TIKTOK_SAFE_ZONE.lowerCenterX; // 481
+  const lowerMaxW = TIKTOK_SAFE_ZONE.lowerRightSafeX - TIKTOK_SAFE_ZONE.leftSafeX; // 698
+
   ctx.fillStyle = "#e62e3d";
-  ctx.fillRect(180, 420, W - 360, 6);
+  ctx.fillRect(headerCenterX - 300, 380, 600, 6);
 
   ctx.textAlign = "center";
   ctx.textBaseline = "alphabetic";
   ctx.fillStyle = "#ffffff";
   ctx.font = `900 92px ${FONT_STACK}`;
-  ctx.fillText("IS AUTO", W / 2, 540);
+  ctx.fillText("IS AUTO", headerCenterX, 490);
 
   ctx.fillStyle = "#cbd5e1";
   ctx.font = `700 34px ${FONT_STACK}`;
-  ctx.fillText("АВТОКЪЩА  •  ВАРНА", W / 2, 596);
+  ctx.fillText("АВТОКЪЩА  •  ВАРНА", headerCenterX, 545);
 
   const upperTitle = title.toUpperCase();
   let outroTitlePx = upperTitle.length > 28 ? 46 : 54;
   let carLines: string[] = [];
-  while (outroTitlePx >= 36) {
+  while (outroTitlePx >= 32) {
     ctx.font = `900 ${outroTitlePx}px ${FONT_STACK}`;
-    const wrapped = wrapLines(ctx, upperTitle, W - 136);
-    if (wrapped.length <= 2) {
+    const wrapped = wrapLines(ctx, upperTitle, lowerMaxW - 8);
+    const widestWord = upperTitle
+      .split(/\s+/)
+      .reduce((mx, w) => Math.max(mx, ctx.measureText(w).width), 0);
+    if (wrapped.length <= 2 && widestWord <= lowerMaxW - 8) {
       carLines = wrapped;
       break;
     }
@@ -1088,23 +1154,23 @@ export function drawOutroCard(
   }
   if (carLines.length === 0) {
     ctx.font = `900 ${outroTitlePx}px ${FONT_STACK}`;
-    carLines = wrapLines(ctx, upperTitle, W - 136).slice(0, 2);
+    carLines = wrapLines(ctx, upperTitle, lowerMaxW - 8).slice(0, 2);
   }
 
   ctx.fillStyle = "#ffffff";
   ctx.font = `900 ${outroTitlePx}px ${FONT_STACK}`;
-  let y = 678;
+  let y = 628;
   for (const line of carLines) {
-    ctx.fillText(line, W / 2, y);
+    ctx.fillText(line, lowerCenterX, y);
     y += Math.round(outroTitlePx * 1.18);
   }
 
   if (quote.hasPrice) {
-    y += 14;
-    const cardW = W - 128;
-    const cardX = 64;
+    y = y - Math.round(outroTitlePx * 1.18) + 30;
+    const cardW = lowerMaxW;
+    const cardX = TIKTOK_SAFE_ZONE.leftSafeX;
     const hasNetSub = Boolean(quote.netPriceSubText);
-    const cardH = hasNetSub ? 286 : 244;
+    const cardH = hasNetSub ? 270 : 230;
 
     drawRoundedRect(ctx, cardX, y, cardW, cardH, 24);
     ctx.fillStyle = "rgba(15, 19, 29, 0.96)";
@@ -1113,62 +1179,67 @@ export function drawOutroCard(
     ctx.lineWidth = 3.2;
     ctx.stroke();
 
-    const fpPx = fitSingleLineFontPx(ctx, quote.finalPriceBadgeText, cardW - 48, 52, 32, 900);
+    const fpPx = fitSingleLineFontPx(ctx, quote.finalPriceBadgeText, cardW - 48, 50, 26, 900);
     ctx.font = `900 ${fpPx}px ${FONT_STACK}`;
     ctx.fillStyle = "#ffffff";
-    ctx.fillText(quote.finalPriceBadgeText, W / 2, y + 72);
+    ctx.fillText(quote.finalPriceBadgeText, lowerCenterX, y + 68);
 
-    let downY = y + 144;
-    let monthlyY = y + 206;
+    let downY = y + 136;
+    let monthlyY = y + 196;
     if (hasNetSub) {
       ctx.fillStyle = "#cbd5e1";
       const subLabel =
         quote.vatMode === "excl_vat"
           ? `Обявена цена: ${quote.netPriceSubText} (+20% ДДС включено)`
           : quote.netPriceSubText;
-      const subPx = fitSingleLineFontPx(ctx, subLabel, cardW - 48, 28, 19, 700);
+      const subPx = fitSingleLineFontPx(ctx, subLabel, cardW - 48, 27, 16, 700);
       ctx.font = `700 ${subPx}px ${FONT_STACK}`;
-      ctx.fillText(subLabel, W / 2, y + 118);
-      downY = y + 184;
-      monthlyY = y + 246;
+      ctx.fillText(subLabel, lowerCenterX, y + 112);
+      downY = y + 176;
+      monthlyY = y + 236;
     }
 
     const downSummary = `ЛИЗИНГ 20%: ${quote.downPaymentValueText}`;
-    const downPx = fitSingleLineFontPx(ctx, downSummary, cardW - 48, 38, 26, 900);
+    const downPx = fitSingleLineFontPx(ctx, downSummary, cardW - 48, 38, 22, 900);
     ctx.font = `900 ${downPx}px ${FONT_STACK}`;
     ctx.fillStyle = "#fde047";
-    ctx.fillText(downSummary, W / 2, downY);
+    ctx.fillText(downSummary, lowerCenterX, downY);
 
     const monthlySummary = `МЕСЕЧНА ВНОСКА: ${quote.monthlyValueText}`;
-    const monthlyPx = fitSingleLineFontPx(ctx, monthlySummary, cardW - 48, 40, 27, 900);
+    const monthlyPx = fitSingleLineFontPx(ctx, monthlySummary, cardW - 48, 40, 22, 900);
     ctx.font = `900 ${monthlyPx}px ${FONT_STACK}`;
     ctx.fillStyle = "#4ade80";
-    ctx.fillText(monthlySummary, W / 2, monthlyY);
+    ctx.fillText(monthlySummary, lowerCenterX, monthlyY);
 
-    y += cardH + 28;
+    y += cardH + 18;
   } else {
-    y += 22;
+    y += 10;
     ctx.fillStyle = "#fde047";
-    ctx.font = `800 34px ${FONT_STACK}`;
-    ctx.fillText("Гъвкав лизинг  •  Оглед и тест драйв", W / 2, y);
-    y += 50;
+    const leasePitch = "Гъвкав лизинг  •  Оглед и тест драйв";
+    const lpPx = fitSingleLineFontPx(ctx, leasePitch, lowerMaxW - 16, 34, 22, 800);
+    ctx.font = `800 ${lpPx}px ${FONT_STACK}`;
+    ctx.fillText(leasePitch, lowerCenterX, y);
+    y += 40;
   }
 
   ctx.fillStyle = "#ffffff";
-  ctx.font = `900 56px ${FONT_STACK}`;
-  ctx.fillText(`Тел. ${phone}`, W / 2, y + 58);
+  const phoneTxt = `Тел. ${phone}`;
+  const phonePx = fitSingleLineFontPx(ctx, phoneTxt, lowerMaxW - 16, 54, 32, 900);
+  ctx.font = `900 ${phonePx}px ${FONT_STACK}`;
+  ctx.fillText(phoneTxt, lowerCenterX, y + 54);
 
   ctx.fillStyle = "#cbd5e1";
-  const addrPx = fitSingleLineFontPx(ctx, address, W - 140, 32, 22, 700);
+  const addrPx = fitSingleLineFontPx(ctx, address, lowerMaxW - 16, 30, 18, 700);
   ctx.font = `700 ${addrPx}px ${FONT_STACK}`;
-  ctx.fillText(address, W / 2, y + 114);
+  ctx.fillText(address, lowerCenterX, y + 104);
 
   ctx.fillStyle = "#94a3b8";
-  ctx.font = `600 28px ${FONT_STACK}`;
-  ctx.fillText(IS_AUTO_DEALER.website, W / 2, y + 160);
+  const sitePx = fitSingleLineFontPx(ctx, IS_AUTO_DEALER.website, lowerMaxW - 16, 28, 18, 600);
+  ctx.font = `600 ${sitePx}px ${FONT_STACK}`;
+  ctx.fillText(IS_AUTO_DEALER.website, lowerCenterX, y + 146);
 
   ctx.fillStyle = "#e62e3d";
-  ctx.fillRect(360, y + 190, W - 720, 5);
+  ctx.fillRect(lowerCenterX - 180, Math.min(TIKTOK_SAFE_ZONE.bottomSafeY - 10, y + 170), 360, 5);
   ctx.restore();
 }
 
@@ -3982,30 +4053,61 @@ export async function renderUnifiedClipVideo(
       timedSegments: [],
     };
 
-    if (
+    const wantsNarrator =
       input.voiceConfig.mode !== "human_only" &&
       input.voiceConfig.aiVoiceChoice !== "none" &&
-      input.voiceoverText.trim().length > 0
-    ) {
+      input.voiceoverText.trim().length > 0;
+
+    if (wantsNarrator) {
       reportProgress(9, "Синтезирам студиен български диктор (SM7B Master)...");
-      ttsResult = await awaitWithTimeout(
-        synthesizeOptionalNarratorTts(
-          input.voiceoverText,
-          input.voiceConfig.aiVoiceChoice,
-          input.geminiApiKey,
-          {
-            photoStudioTtsEngine: input.photoStudioTtsEngine,
-            googleCloudApiKey: input.googleCloudApiKey,
-            googleCloudVoiceName: input.googleCloudVoiceName,
-            geminiVoiceName: input.geminiVoiceName,
-            elevenLabsApiKey: input.elevenLabsApiKey,
-            elevenLabsVoiceId: input.elevenLabsVoiceId,
-            prebundledTtsMap: input.prebundledTtsMap,
-          },
-        ),
-        22_000,
-        ttsResult,
-      );
+      const ttsStartedAt = Date.now();
+      let lastTtsStatus = "Синтезирам студиен български диктор (SM7B Master)...";
+      // Live elapsed-time ticker so iOS keep-alive + UI never look frozen during slow cloud TTS
+      const ttsTicker = setInterval(() => {
+        const sec = Math.round((Date.now() - ttsStartedAt) / 1000);
+        reportProgress(9 + Math.min(5, Math.floor(sec / 20)), `${lastTtsStatus} (${sec}s)`);
+      }, 1000);
+      const TTS_BUDGET_MS = 240_000;
+      const timedOutResult = {
+        ...ttsResult,
+        errorDetail: `Гласът не беше синтезиран за ${Math.round(TTS_BUDGET_MS / 1000)} секунди (бавна мрежа или квота на TTS).`,
+      };
+      let synthResult: Awaited<ReturnType<typeof synthesizeOptionalNarratorTts>>;
+      try {
+        synthResult = await awaitWithTimeout(
+          synthesizeOptionalNarratorTts(
+            input.voiceoverText,
+            input.voiceConfig.aiVoiceChoice,
+            input.geminiApiKey,
+            {
+              photoStudioTtsEngine: input.photoStudioTtsEngine,
+              googleCloudApiKey: input.googleCloudApiKey,
+              googleCloudVoiceName: input.googleCloudVoiceName,
+              geminiVoiceName: input.geminiVoiceName,
+              elevenLabsApiKey: input.elevenLabsApiKey,
+              elevenLabsVoiceId: input.elevenLabsVoiceId,
+              prebundledTtsMap: input.prebundledTtsMap,
+              onStatus: (msg) => {
+                lastTtsStatus = msg;
+              },
+            },
+          ),
+          TTS_BUDGET_MS,
+          timedOutResult,
+        );
+      } finally {
+        clearInterval(ttsTicker);
+      }
+      if (input.abortSignal?.aborted) throw new Error("RENDER_ABORTED");
+      if (!synthResult.audioBuffer || synthResult.durationSec < 0.3) {
+        // NEVER silently render a mute video when the user asked for an AI narrator!
+        throw new Error(
+          `AI дикторът (TTS) не успя да генерира глас, затова рендерът е спрян, вместо да излезе видео без говор. ` +
+            `Детайли: ${synthResult.errorDetail || "няма аудио"}. ` +
+            `Проверете интернет връзката / API ключа (Настройки) и натиснете „Рендирай“ отново — вече синтезираният глас се пази в кеша.`,
+        );
+      }
+      ttsResult = synthResult;
     }
     if (input.abortSignal?.aborted) throw new Error("RENDER_ABORTED");
 
@@ -4133,6 +4235,15 @@ export async function renderUnifiedClipVideo(
     // Free per-clip raw PCM buffers immediately before 1080x1920 video encoding begins!
     clipAudioMap.clear();
     if (input.abortSignal?.aborted) throw new Error("RENDER_ABORTED");
+
+    if (ttsResult.audioBuffer && narratorPlan.placements.length > 0) {
+      const narratorAudibility = measureNarratorAudibilityInMix(masterAudio, narratorPlan.placements);
+      if (narratorAudibility.rms < 0.004) {
+        throw new Error(
+          `AI дикторът е синтезиран, но не се чува във финалния микс (RMS ${narratorAudibility.rms.toFixed(4)}). Рендерът е спрян, за да не излезе видео без говор.`,
+        );
+      }
+    }
 
     const subtitleCues =
       ttsResult.audioBuffer && narratorPlan.wordCues.length > 0

@@ -16,6 +16,7 @@ import {
   applyTransientProtectedEngineCleaner,
   buildExpandedAudioShotsFromClipTimeline,
   DEFAULT_CLIP_BACKGROUND_AUDIO_CONFIG,
+  resolveEffectiveCarSoundWindows,
   type CarSoundConfig,
   type CarSoundPresetId,
   type ClipBackgroundAudioConfig,
@@ -763,15 +764,18 @@ export async function extractRawSplicedCarSoundBuffer(
   rawBuffer: AudioBuffer,
   config: CarSoundConfig,
 ): Promise<AudioBuffer> {
-  const spStart = config.spliceStartupWindow;
-  const spRev = config.spliceRevWindow;
-  if (
-    spStart &&
-    spRev &&
-    spStart.endSec > spStart.startSec + 0.2 &&
-    spRev.endSec > spRev.startSec + 0.2
-  ) {
-    return spliceTwoAudioSlicesCrossfade(rawBuffer, spStart, spRev, 0.14);
+  const eff = resolveEffectiveCarSoundWindows(config);
+  if (eff.kind === "splice" && eff.startup && eff.rev) {
+    return spliceTwoAudioSlicesCrossfade(rawBuffer, eff.startup, eff.rev, 0.14);
+  }
+  const single = eff.kind === "startup_only" ? eff.startup : eff.kind === "rev_only" ? eff.rev : null;
+  if (single) {
+    return sliceAudioBuffer(
+      rawBuffer,
+      single.startSec,
+      Math.min(rawBuffer.duration, single.endSec),
+      MASTER_SAMPLE_RATE,
+    );
   }
   return sliceAudioBuffer(
     rawBuffer,

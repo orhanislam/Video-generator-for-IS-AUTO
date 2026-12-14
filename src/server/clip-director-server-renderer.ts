@@ -153,14 +153,23 @@ export function detectServerFfmpegGpuSupport(): Promise<ServerVideoEncoderCapabi
   return cachedGpuCapabilityPromise;
 }
 
+/** Mirrors the ZOOM-AWARE `TIKTOK_SAFE_ZONE` in `src/client/clip-director-renderer.ts` (keep in sync). */
 const TIKTOK_SAFE_ZONE = {
-  topSafeY: 248,
-  bottomSafeY: 1475,
-  leftSafeX: 68,
-  headerRightSafeX: 1012,
-  lowerRightSafeX: 946,
-  lowerCenterX: 506,
+  topSafeY: 330,
+  bottomSafeY: 1290,
+  leftSafeX: 132,
+  headerRightSafeX: 948,
+  lowerRightSafeX: 830,
+  lowerZoneStartY: 640,
+  lowerCenterX: 481,
+  zoomCropPx: 108,
 } as const;
+
+function tiktokSafeRightXForBox(yTop: number, h: number): number {
+  return yTop + h > TIKTOK_SAFE_ZONE.lowerZoneStartY
+    ? TIKTOK_SAFE_ZONE.lowerRightSafeX
+    : TIKTOK_SAFE_ZONE.headerRightSafeX;
+}
 
 export interface ServerClipRenderManifest {
   clipsMeta: ClipOpticalSummary[];
@@ -863,26 +872,37 @@ function drawServerHudFrame(params: {
       vatNote: params.car?.vatNote,
     });
 
+    // ZOOM-AWARE TikTok outro layout: everything below `lowerZoneStartY` is centered inside the
+    // `X = 132 .. 830` column (clear of the right action buttons + aspect-fill crop) and ends above
+    // `bottomSafeY = 1290` (bottom caption / search-suggestion bar). The header block (Y < 640) is centered
+    // inside `X = 132 .. 948`.
+    const headerCenterX = Math.round((TIKTOK_SAFE_ZONE.leftSafeX + TIKTOK_SAFE_ZONE.headerRightSafeX) / 2); // 540
+    const lowerCenterX = TIKTOK_SAFE_ZONE.lowerCenterX; // 481
+    const lowerMaxW = TIKTOK_SAFE_ZONE.lowerRightSafeX - TIKTOK_SAFE_ZONE.leftSafeX; // 698
+
     ctx.fillStyle = "#e62e3d";
-    ctx.fillRect(180, 420, W - 360, 6);
+    ctx.fillRect(headerCenterX - 300, 380, 600, 6);
 
     ctx.textAlign = "center";
     ctx.textBaseline = "alphabetic";
     ctx.fillStyle = "#ffffff";
     ctx.font = `900 92px ${FONT_STACK}`;
-    ctx.fillText("IS AUTO", W / 2, 540);
+    ctx.fillText("IS AUTO", headerCenterX, 490);
 
     ctx.fillStyle = "#cbd5e1";
     ctx.font = `700 34px ${FONT_STACK}`;
-    ctx.fillText("АВТОКЪЩА  •  ВАРНА", W / 2, 596);
+    ctx.fillText("АВТОКЪЩА  •  ВАРНА", headerCenterX, 545);
 
     const upperTitle = title.toUpperCase();
     let outroTitlePx = upperTitle.length > 28 ? 46 : 54;
     let carLines: string[] = [];
-    while (outroTitlePx >= 36) {
+    while (outroTitlePx >= 32) {
       ctx.font = `900 ${outroTitlePx}px ${FONT_STACK}`;
-      const wrapped = wrapLines(ctx, upperTitle, W - 136);
-      if (wrapped.length <= 2) {
+      const wrapped = wrapLines(ctx, upperTitle, lowerMaxW - 8);
+      const widestWord = upperTitle
+        .split(/\s+/)
+        .reduce((mx, w) => Math.max(mx, ctx.measureText(w).width), 0);
+      if (wrapped.length <= 2 && widestWord <= lowerMaxW - 8) {
         carLines = wrapped;
         break;
       }
@@ -890,23 +910,23 @@ function drawServerHudFrame(params: {
     }
     if (carLines.length === 0) {
       ctx.font = `900 ${outroTitlePx}px ${FONT_STACK}`;
-      carLines = wrapLines(ctx, upperTitle, W - 136).slice(0, 2);
+      carLines = wrapLines(ctx, upperTitle, lowerMaxW - 8).slice(0, 2);
     }
 
     ctx.fillStyle = "#ffffff";
     ctx.font = `900 ${outroTitlePx}px ${FONT_STACK}`;
-    let y = 678;
+    let y = 628;
     for (const line of carLines) {
-      ctx.fillText(line, W / 2, y);
+      ctx.fillText(line, lowerCenterX, y);
       y += Math.round(outroTitlePx * 1.18);
     }
 
     if (quote.hasPrice) {
-      y += 14;
-      const cardW = W - 128;
-      const cardX = 64;
+      y = y - Math.round(outroTitlePx * 1.18) + 30;
+      const cardW = lowerMaxW;
+      const cardX = TIKTOK_SAFE_ZONE.leftSafeX;
       const hasNetSub = Boolean(quote.netPriceSubText);
-      const cardH = hasNetSub ? 286 : 244;
+      const cardH = hasNetSub ? 270 : 230;
 
       drawRoundedRect(ctx, cardX, y, cardW, cardH, 24);
       ctx.fillStyle = "rgba(15, 19, 29, 0.96)";
@@ -915,62 +935,67 @@ function drawServerHudFrame(params: {
       ctx.lineWidth = 3.2;
       ctx.stroke();
 
-      const fpPx = fitSingleLineFontPx(ctx, quote.finalPriceBadgeText, cardW - 48, 52, 32, 900);
+      const fpPx = fitSingleLineFontPx(ctx, quote.finalPriceBadgeText, cardW - 48, 50, 26, 900);
       ctx.font = `900 ${fpPx}px ${FONT_STACK}`;
       ctx.fillStyle = "#ffffff";
-      ctx.fillText(quote.finalPriceBadgeText, W / 2, y + 72);
+      ctx.fillText(quote.finalPriceBadgeText, lowerCenterX, y + 68);
 
-      let downY = y + 144;
-      let monthlyY = y + 206;
+      let downY = y + 136;
+      let monthlyY = y + 196;
       if (hasNetSub) {
+        ctx.fillStyle = "#cbd5e1";
         const subLabel =
           quote.vatMode === "excl_vat"
             ? `Обявена цена: ${quote.netPriceSubText} (+20% ДДС включено)`
             : quote.netPriceSubText;
-        const subPx = fitSingleLineFontPx(ctx, subLabel, cardW - 48, 28, 19, 700);
+        const subPx = fitSingleLineFontPx(ctx, subLabel, cardW - 48, 27, 16, 700);
         ctx.font = `700 ${subPx}px ${FONT_STACK}`;
-        ctx.fillStyle = "#cbd5e1";
-        ctx.fillText(subLabel, W / 2, y + 118);
-        downY = y + 184;
-        monthlyY = y + 246;
+        ctx.fillText(subLabel, lowerCenterX, y + 112);
+        downY = y + 176;
+        monthlyY = y + 236;
       }
 
       const downSummary = `ЛИЗИНГ 20%: ${quote.downPaymentValueText}`;
-      const downPx = fitSingleLineFontPx(ctx, downSummary, cardW - 48, 38, 26, 900);
+      const downPx = fitSingleLineFontPx(ctx, downSummary, cardW - 48, 38, 22, 900);
       ctx.font = `900 ${downPx}px ${FONT_STACK}`;
       ctx.fillStyle = "#fde047";
-      ctx.fillText(downSummary, W / 2, downY);
+      ctx.fillText(downSummary, lowerCenterX, downY);
 
       const monthlySummary = `МЕСЕЧНА ВНОСКА: ${quote.monthlyValueText}`;
-      const monthlyPx = fitSingleLineFontPx(ctx, monthlySummary, cardW - 48, 40, 27, 900);
+      const monthlyPx = fitSingleLineFontPx(ctx, monthlySummary, cardW - 48, 40, 22, 900);
       ctx.font = `900 ${monthlyPx}px ${FONT_STACK}`;
       ctx.fillStyle = "#4ade80";
-      ctx.fillText(monthlySummary, W / 2, monthlyY);
+      ctx.fillText(monthlySummary, lowerCenterX, monthlyY);
 
-      y += cardH + 28;
+      y += cardH + 18;
     } else {
-      y += 22;
+      y += 10;
       ctx.fillStyle = "#fde047";
-      ctx.font = `800 34px ${FONT_STACK}`;
-      ctx.fillText("Гъвкав лизинг  •  Оглед и тест драйв", W / 2, y);
-      y += 50;
+      const leasePitch = "Гъвкав лизинг  •  Оглед и тест драйв";
+      const lpPx = fitSingleLineFontPx(ctx, leasePitch, lowerMaxW - 16, 34, 22, 800);
+      ctx.font = `800 ${lpPx}px ${FONT_STACK}`;
+      ctx.fillText(leasePitch, lowerCenterX, y);
+      y += 40;
     }
 
     ctx.fillStyle = "#ffffff";
-    ctx.font = `900 56px ${FONT_STACK}`;
-    ctx.fillText(`Тел. ${params.phone}`, W / 2, y + 58);
+    const phoneTxt = `Тел. ${params.phone}`;
+    const phonePx = fitSingleLineFontPx(ctx, phoneTxt, lowerMaxW - 16, 54, 32, 900);
+    ctx.font = `900 ${phonePx}px ${FONT_STACK}`;
+    ctx.fillText(phoneTxt, lowerCenterX, y + 54);
 
-    const addrPx = fitSingleLineFontPx(ctx, params.address, W - 140, 32, 22, 700);
     ctx.fillStyle = "#cbd5e1";
+    const addrPx = fitSingleLineFontPx(ctx, params.address, lowerMaxW - 16, 30, 18, 700);
     ctx.font = `700 ${addrPx}px ${FONT_STACK}`;
-    ctx.fillText(params.address, W / 2, y + 114);
+    ctx.fillText(params.address, lowerCenterX, y + 104);
 
     ctx.fillStyle = "#94a3b8";
-    ctx.font = `600 28px ${FONT_STACK}`;
-    ctx.fillText(IS_AUTO_DEALER.website, W / 2, y + 160);
+    const sitePx = fitSingleLineFontPx(ctx, IS_AUTO_DEALER.website, lowerMaxW - 16, 28, 18, 600);
+    ctx.font = `600 ${sitePx}px ${FONT_STACK}`;
+    ctx.fillText(IS_AUTO_DEALER.website, lowerCenterX, y + 146);
 
     ctx.fillStyle = "#e62e3d";
-    ctx.fillRect(360, y + 190, W - 720, 5);
+    ctx.fillRect(lowerCenterX - 180, Math.min(TIKTOK_SAFE_ZONE.bottomSafeY - 10, y + 170), 360, 5);
     ctx.restore();
     return;
   }
@@ -1253,11 +1278,13 @@ function drawServerHudFrame(params: {
         const finalPriceTxt = quote.finalPriceBadgeText;
         const netTagTxt = quote.netPriceSubText;
 
-        const maxFinalPillW = netTagTxt ? Math.round(maxColW * 0.69) : maxColW;
+        const pricePillH = 66;
+        const priceRowRightX = tiktokSafeRightXForBox(yCur, pricePillH);
+        const priceRowMaxW = priceRowRightX - x0;
+        const maxFinalPillW = netTagTxt ? Math.round(priceRowMaxW * 0.69) : priceRowMaxW;
         const fpPx = fitSingleLineFontPx(ctx, finalPriceTxt, maxFinalPillW - 40, 40, 24, 900);
         ctx.font = `900 ${fpPx}px ${FONT_STACK}`;
         const pw = Math.min(maxFinalPillW, Math.round(ctx.measureText(finalPriceTxt).width + 42));
-        const pricePillH = 66;
 
         drawRoundedRect(ctx, x0, yCur, pw, pricePillH, 15);
         ctx.fillStyle = "#e62e3d";
@@ -1272,7 +1299,7 @@ function drawServerHudFrame(params: {
 
         if (netTagTxt) {
           const nx = x0 + pw + 10;
-          const availNetW = rightMaxX - nx;
+          const availNetW = priceRowRightX - nx;
           if (availNetW >= 160) {
             const nPx = fitSingleLineFontPx(ctx, netTagTxt, availNetW - 28, 26, 17, 800);
             ctx.font = `800 ${nPx}px ${FONT_STACK}`;
@@ -1288,18 +1315,19 @@ function drawServerHudFrame(params: {
         }
 
         const leaseY = yCur + pricePillH + 10;
+        const leaseCardH = 104;
+        const leaseMaxW = tiktokSafeRightXForBox(leaseY, leaseCardH) - x0;
         const leaseLine1 = `ЛИЗИНГ 20%: ${quote.downPaymentValueText}`;
         const leaseLine2 = `МЕСЕЧНА ВНОСКА: ${quote.monthlyValueText}`;
-        const l1Px = fitSingleLineFontPx(ctx, leaseLine1, maxColW - 44, 34, 23, 900);
+        const l1Px = fitSingleLineFontPx(ctx, leaseLine1, leaseMaxW - 46, 34, 22, 900);
         ctx.font = `900 ${l1Px}px ${FONT_STACK}`;
         const l1W = ctx.measureText(leaseLine1).width;
 
-        const l2Px = fitSingleLineFontPx(ctx, leaseLine2, maxColW - 44, 36, 24, 900);
+        const l2Px = fitSingleLineFontPx(ctx, leaseLine2, leaseMaxW - 46, 36, 22, 900);
         ctx.font = `900 ${l2Px}px ${FONT_STACK}`;
         const l2W = ctx.measureText(leaseLine2).width;
 
-        const lw = Math.min(maxColW, Math.round(Math.max(l1W, l2W) + 46));
-        const leaseCardH = 104;
+        const lw = Math.min(leaseMaxW, Math.round(Math.max(l1W, l2W) + 46));
 
         drawRoundedRect(ctx, x0, leaseY, lw, leaseCardH, 16);
         ctx.fillStyle = "rgba(9, 12, 19, 0.93)";
@@ -1344,8 +1372,15 @@ function drawServerHudFrame(params: {
           : engLocal > engDur - 0.25
             ? (engDur - engLocal) / 0.25
             : 1;
-      const hasStartup = params.carSoundConfig.detectedStartupSec != null;
-      const hasGas = params.carSoundConfig.detectedFirstGasSec != null;
+      const phaseKind = timeline.carSoundSchedule.phaseKind;
+      const hasStartup =
+        phaseKind === "startup_only" ||
+        phaseKind === "splice" ||
+        (phaseKind !== "rev_only" && params.carSoundConfig.detectedStartupSec != null);
+      const hasGas =
+        phaseKind === "rev_only" ||
+        phaseKind === "splice" ||
+        (phaseKind !== "startup_only" && params.carSoundConfig.detectedFirstGasSec != null);
       if (hasStartup && hasGas && timeline.carSoundSchedule.gasPhaseOffsetSec != null) {
         if (engLocal < Math.max(0.55, timeline.carSoundSchedule.gasPhaseOffsetSec)) {
           badgeText = "СТАРТ НА ДВИГАТЕЛЯ";
@@ -1402,7 +1437,7 @@ function drawServerHudFrame(params: {
       const pillW = Math.min(maxSafeW, Math.max(380, Math.round(txtW + 124)));
       const pillH = 58;
       const x = Math.max(safeLeft, Math.min(safeRight - pillW, Math.round(centerX - pillW / 2)));
-      const y = 1252;
+      const y = 1010; // ENGINE_BADGE_TOP_Y (zoom-aware safe zone, above subtitles)
 
       const accent = isGasPhase ? "#e62e3d" : "#38bdf8";
       drawRoundedRect(ctx, x, y, pillW, pillH, 29);
@@ -1492,7 +1527,9 @@ function drawServerHudFrame(params: {
         if (lw > widestLine) widestLine = lw;
       }
       const boxW = Math.min(maxOuterW, Math.round(widestLine + 52));
-      const anchorCenterY = lines.length > 1 ? 1378 : 1388;
+      const subtitleBottomLimitY = TIKTOK_SAFE_ZONE.bottomSafeY - 18;
+      const anchorCenterY =
+        lines.length > 1 ? Math.min(1180, Math.round(subtitleBottomLimitY - boxH / 2)) : 1190;
       const clampedCenterX = Math.max(
         safeLeft + boxW / 2,
         Math.min(safeRight - boxW / 2, centerX),

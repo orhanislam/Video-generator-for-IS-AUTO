@@ -4,3 +4,7 @@ data/
 *.log
 .env
 .DS_Store
+
+# local e2e media (dev only)
+e2e/media
+e2e/out
