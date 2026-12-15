@@ -36,9 +36,9 @@ export interface PhotoStudioAiSceneSpec {
 export const PHOTO_STUDIO_AI_SCENES: Record<PhotoStudioAiSceneId, PhotoStudioAiSceneSpec> = {
   natural_color_pro: {
     id: "natural_color_pro",
-    nameBg: "🌿 Естествен Цвят (DSLR Натурален)",
-    taglineBg: "100% реално място и заводски цвят — само натурален баланс на светлината, бялото и чистота на снимката",
-    badgeBg: "ЕСТЕСТВЕН",
+    nameBg: "📷 Естествен Pro (Фотоапарат)",
+    taglineBg: "Реалното място и естествения цвят, но цветът изпъква с CPL блясък и f/1.8 боке като от про фотоапарат",
+    badgeBg: "ПРО КАМЕРА",
     accentHex: "#22c55e",
     recommendedZone: "any",
   },
@@ -145,10 +145,12 @@ export function buildPhotoStudioAiPrompt(opts: BuildPhotoStudioAiPromptOptions):
   switch (effectiveScene) {
     case "natural_color_pro":
       scenePrompt =
-        "Keep 100% of the exact real background, real location, real sky, and exact factory car color — do NOT replace the background or apply any stylized Instagram/HDR filter. " +
-        "Perform ONLY an ultra-clean, true-to-life natural DSLR RAW color develop: accurate neutral daylight white balance, " +
-        "gentle shadow detail recovery in tires/wheel wells/dark trim without washing out blacks, soft highlight roll-off on paint and windows, " +
-        "subtle optical glare reduction on glass, and crisp natural lens clarity. The result must look completely real, unedited, and authentic to human eyes.";
+        "Keep 100% of the exact real background, real location, real sky, and exact factory car color — do NOT replace the background or apply any fake orange/teal or Instagram tint. " +
+        "Transform the image optics and tonal depth so it looks unmistakably shot on a flagship full-frame Sony A7R V with a 50mm f/1.4 GM prime lens and a Circular Polarizer (CPL) filter: " +
+        "cut milky sky reflection haze off the clearcoat and glass so the car's REAL factory paint color pops with deep, wet, liquid-gloss richness; " +
+        "anchor deep glossy blacks in grilles, tires, and panel gaps while keeping crisp metallic detail in the alloy wheel spokes, brake calipers, headlights, and emblems; " +
+        "add natural full-frame f/1.8 shallow depth-of-field bokeh softly blurring the distant background behind the car while keeping the entire vehicle and immediate asphalt under the tires tack-sharp; " +
+        "deliver balanced 15-stop RAW dynamic range with natural cloud texture and clean neutral daylight white balance.";
       break;
     case "dealership_luxury_showroom":
       scenePrompt =

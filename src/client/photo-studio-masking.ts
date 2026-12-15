@@ -1425,25 +1425,38 @@ export function computeMaskedPhotoAutoTelemetry(
     skyMeanLuma > 0.62 &&
     skyMeanSat < 0.13;
 
-  // Target ideal showroom car median luminance (~0.47 exterior, ~0.43 luxury interior)
-  const targetMedian = shotZone === "interior" ? 0.43 : 0.47;
-  let autoExposureEv = clamp(
-    Math.log2(Math.max(0.14, targetMedian) / Math.max(0.14, carMedianLuma)) * 0.55,
-    -0.28,
-    0.42,
-  );
-  // Protect white/silver cars from clipping clearcoat highlights
-  if (carP90Luma > 0.88 && autoExposureEv > 0.06) {
-    autoExposureEv = Math.min(autoExposureEv, 0.06);
+  // Scene-aware Pro Camera Exposure Metering:
+  // For exteriors, blend subject, ground/lot brightness, and highlight headroom so naturally dark
+  // paint (black, dark blue, dark gray) stays deep and glossy instead of being pushed to 50% gray!
+  let autoExposureEv: number;
+  if (shotZone === "interior") {
+    const targetInterior = 0.43;
+    autoExposureEv = clamp(
+      Math.log2(targetInterior / Math.max(0.14, carMedianLuma)) * 0.5,
+      -0.24,
+      0.38,
+    );
+  } else {
+    const sceneMeter =
+      carMedianLuma * 0.35 + bgMeanLuma * 0.45 + Math.min(0.76, carP90Luma) * 0.2;
+    const targetScene = 0.46;
+    autoExposureEv = clamp(
+      Math.log2(targetScene / Math.max(0.16, sceneMeter)) * 0.48,
+      -0.24,
+      0.34,
+    );
+    // Protect bright white/silver clearcoat highlights from clipping
+    if (carP90Luma > 0.86 && autoExposureEv > 0.04) {
+      autoExposureEv = Math.min(autoExposureEv, 0.04);
+    }
   }
 
-  // Lift dark wheel wells, black grilles, and dark leather cabins automatically
-  const shadowDeficit = clamp01((0.24 - carP10Luma) / 0.2);
-  const autoShadows = clamp(
-    (shotZone === "interior" ? 0.18 : 0.1) + shadowDeficit * 0.28,
-    0.06,
-    0.42,
-  );
+  // Lift dark wheel wells, alloy spokes, and dark leather cabins cleanly while preserving glossy blacks
+  const shadowDeficit = clamp01((0.22 - carP10Luma) / 0.18);
+  const autoShadows =
+    shotZone === "interior"
+      ? clamp(0.18 + shadowDeficit * 0.22, 0.18, 0.4)
+      : clamp(0.05 + shadowDeficit * 0.16, 0.04, 0.22);
 
   // Recover bright clearcoat speculars & overcast sky blowouts
   const highlightExcess = clamp01((Math.max(carP90Luma, skyMeanLuma) - 0.72) / 0.26);

@@ -63,28 +63,28 @@ export interface PhotoStudioPresetSpec {
 export const PHOTO_STUDIO_PRESETS: Record<PhotoStudioPresetId, PhotoStudioPresetSpec> = {
   natural_true_color: {
     id: "natural_true_color",
-    nameBg: "🌿 Естествен Цвят",
-    taglineBg: "100% реални натурални цветове без стилизация — чист дневен баланс, меки сенки и натурална острота",
-    swatches: ["#334155", "#22c55e", "#f8fafc"],
-    exposure: 0.02,
-    contrast: 1.04,
-    highlights: -0.1,
+    nameBg: "📷 Естествен Pro",
+    taglineBg: "100% естествен реален цвят, който изпъква с дълбок лак, f/1.8 DSLR боке на фона и острота като от про фотоапарат",
+    swatches: ["#0f172a", "#22c55e", "#f8fafc"],
+    exposure: 0.03,
+    contrast: 1.11,
+    highlights: -0.2,
     shadows: 0.14,
     temperature: 0.0,
     tint: 0.0,
-    vibrance: 0.06,
-    saturation: 1.0,
-    filmic: 0.26,
-    vignette: 0.0,
+    vibrance: 0.18,
+    saturation: 1.03,
+    filmic: 0.56,
+    vignette: 0.08,
     shadowTintRgb: [0, 0, 0],
     highlightTintRgb: [0, 0, 0],
-    defaultCarPop: 0.26,
-    defaultBgSeparation: 0.06,
-    defaultSkyDrama: 0.12,
-    defaultGroundAnchor: 0.04,
-    defaultDehaze: 0.12,
-    defaultSharpness: 0.34,
-    defaultFoliageCalm: 0.0,
+    defaultCarPop: 0.76,
+    defaultBgSeparation: 0.56,
+    defaultSkyDrama: 0.38,
+    defaultGroundAnchor: 0.26,
+    defaultDehaze: 0.34,
+    defaultSharpness: 0.66,
+    defaultFoliageCalm: 0.14,
     defaultOvercastSkyRescue: 0.0,
   },
   is_auto_signature: {
@@ -418,11 +418,11 @@ export function resolvePhotoStudioUniforms(
   const k = clamp(settings.intensity, 0, 1.35);
   const tel = masks.telemetry;
 
-  const autoEv = settings.autoToneEnabled ? tel.autoExposureEv * (isNatural ? 0.55 : 0.78) : 0;
-  const autoSh = settings.autoToneEnabled ? tel.autoShadows * (isNatural ? 0.5 : 0.65) : 0;
-  const autoHi = settings.autoToneEnabled ? tel.autoHighlights * (isNatural ? 0.5 : 0.65) : 0;
-  const autoTemp = settings.autoToneEnabled ? tel.autoTemperature * (isNatural ? 0.62 : 0.72) : 0;
-  const autoTint = settings.autoToneEnabled ? tel.autoTint * (isNatural ? 0.62 : 0.72) : 0;
+  const autoEv = settings.autoToneEnabled ? tel.autoExposureEv * (isNatural ? 0.65 : 0.78) : 0;
+  const autoSh = settings.autoToneEnabled ? tel.autoShadows * (isNatural ? 0.55 : 0.65) : 0;
+  const autoHi = settings.autoToneEnabled ? tel.autoHighlights * (isNatural ? 0.6 : 0.65) : 0;
+  const autoTemp = settings.autoToneEnabled ? tel.autoTemperature * (isNatural ? 0.65 : 0.72) : 0;
+  const autoTint = settings.autoToneEnabled ? tel.autoTint * (isNatural ? 0.65 : 0.72) : 0;
 
   const carPop = clamp01(settings.carPop) * Math.min(1.15, k);
   const bgSep =
@@ -438,7 +438,11 @@ export function resolvePhotoStudioUniforms(
     (isInterior ? 0 : clamp01(settings.foliageCalm ?? spec.defaultFoliageCalm)) * Math.min(1.15, k);
   const rawSkyRescue = clamp01(settings.overcastSkyRescue ?? spec.defaultOvercastSkyRescue);
   const overcastSkyRescue =
-    isInterior || !tel.isOvercastSky ? rawSkyRescue * (isInterior ? 0 : 0.22) : rawSkyRescue * skyDrama;
+    isInterior || isNatural || !tel.isOvercastSky
+      ? isInterior || isNatural
+        ? 0
+        : rawSkyRescue * 0.22
+      : rawSkyRescue * skyDrama;
 
   // Never cut out interior cabin photos into an exterior showroom floor
   const effectiveBackdropCode: 0 | 1 | 2 | 3 | 4 = isInterior
@@ -479,24 +483,22 @@ export function resolvePhotoStudioUniforms(
       spec.highlightTintRgb[1] * k,
       spec.highlightTintRgb[2] * k,
     ],
-    carClarity: isNatural
-      ? clamp(0.04 + carPop * 0.28, 0, 0.48)
-      : clamp(0.1 + carPop * 0.42, 0, 0.64),
-    casStrength: clamp(sharpness * 0.85, 0, 0.9),
-    dehazeStrength: clamp(dehaze * 0.55, 0, 0.65),
+    carClarity: clamp(0.1 + carPop * 0.42, 0, 0.64),
+    casStrength: clamp(sharpness * 0.88, 0, 0.92),
+    dehazeStrength: clamp(dehaze * 0.58, 0, 0.68),
     foliageCalm: clamp(foliageCalm, 0, 1),
-    carExposureBoost: isInterior ? carPop * 0.05 : carPop * (isNatural ? 0.05 : 0.09),
+    carExposureBoost: isInterior ? carPop * 0.05 : carPop * (isNatural ? 0.06 : 0.09),
     carShadowBoost: carPop * (isNatural ? 0.16 : 0.22),
-    carVibranceBoost: carPop * (isNatural ? 0.06 : 0.16),
-    carGlareCut: clamp(carPop * (isNatural ? 0.1 : 0.18) + dehaze * 0.22, 0, 0.44),
-    bgExposureDrop: bgSep * 0.22,
-    bgDesaturation: bgSep * 0.28,
+    carVibranceBoost: carPop * (isNatural ? 0.22 : 0.16),
+    carGlareCut: clamp(carPop * 0.22 + dehaze * 0.24, 0, 0.48),
+    bgExposureDrop: bgSep * (isNatural ? 0.12 : 0.22),
+    bgDesaturation: bgSep * (isNatural ? 0.14 : 0.28),
     bgBlurRadiusPx:
-      effectiveBackdropCode > 0 || isInterior || bgSep < 0.08 ? 0 : bgSep * 3.8 * scaleFactor,
-    skyExposureDrop: skyDrama * (0.16 + tel.autoSkyRecovery * 0.24),
+      effectiveBackdropCode > 0 || isInterior || bgSep < 0.05 ? 0 : bgSep * 5.8 * scaleFactor,
+    skyExposureDrop: skyDrama * (0.14 + tel.autoSkyRecovery * 0.22),
     skyBlueBoost: isInterior || isNatural ? 0 : skyDrama * 0.26,
     overcastSkyRescue: clamp(overcastSkyRescue, 0, 0.88),
-    groundGradient: gndAnchor * 0.26,
+    groundGradient: gndAnchor * 0.24,
     contactShadowAnchor: gndAnchor * 0.34,
     effectiveBackdropCode,
     carMinX: masks.carBBox.minX,
@@ -778,43 +780,86 @@ const FRAGMENT_SHADER_SRC = `
 
     vec3 col = orig;
 
-    // 1. Halo-Free Background Optical Depth Bokeh (strictly outside carMask!)
-    if (u_bgBlurRadiusPx > 0.15 && bgM > 0.03 && u_backdropMode < 0.5) {
-      vec2 rStep = u_texelSize * u_bgBlurRadiusPx;
-      vec3 blurAcc = orig * 1.4;
-      float wAcc = 1.4;
+    // 1. Perspective-Aware Full-Frame f/1.8 Optical Lens Bokeh (17-tap interleaved Gaussian dual-ring disc, strictly outside carMask!)
+    // Keeps foreground asphalt under the tires tack-sharp while smoothly melting distant lot/fences/cars with zero ringing!
+    if (u_bgBlurRadiusPx > 0.2 && bgM > 0.03 && u_backdropMode < 0.5) {
+      float focalPlaneY = u_carBounds.w;
+      // Objects behind the car's tire contact plane receive full optical bokeh; foreground asphalt stays sharp!
+      float perspectiveDepth = 1.0 - smoothstep(focalPlaneY - 0.10, focalPlaneY + 0.08, v_uv.y);
+      // Slight creamy softening on very close front foreground edges (out-of-focus foreground falloff)
+      float frontForeground = smoothstep(focalPlaneY + 0.12, 1.0, v_uv.y) * 0.32;
+      float lensDepth = clamp(max(perspectiveDepth, frontForeground), 0.0, 1.0);
 
-      vec2 offs1 = vec2(rStep.x, 0.0);
-      vec2 offs2 = vec2(-rStep.x, 0.0);
-      vec2 offs3 = vec2(0.0, rStep.y);
-      vec2 offs4 = vec2(0.0, -rStep.y);
-      vec2 offs5 = vec2(rStep.x * 0.72, rStep.y * 0.72);
-      vec2 offs6 = vec2(-rStep.x * 0.72, rStep.y * 0.72);
-      vec2 offs7 = vec2(rStep.x * 0.72, -rStep.y * 0.72);
-      vec2 offs8 = vec2(-rStep.x * 0.72, -rStep.y * 0.72);
+      if (lensDepth > 0.04) {
+        vec2 rOuter = u_texelSize * (u_bgBlurRadiusPx * (0.42 + 0.58 * lensDepth));
+        vec2 rInner = rOuter * 0.54;
+        vec3 blurAcc = orig * 1.65;
+        float wAcc = 1.65;
 
-      float w1 = 1.0 - texture2D(u_maskTex, v_uv + offs1).r * 0.96;
-      float w2 = 1.0 - texture2D(u_maskTex, v_uv + offs2).r * 0.96;
-      float w3 = 1.0 - texture2D(u_maskTex, v_uv + offs3).r * 0.96;
-      float w4 = 1.0 - texture2D(u_maskTex, v_uv + offs4).r * 0.96;
-      float w5 = (1.0 - texture2D(u_maskTex, v_uv + offs5).r * 0.96) * 0.75;
-      float w6 = (1.0 - texture2D(u_maskTex, v_uv + offs6).r * 0.96) * 0.75;
-      float w7 = (1.0 - texture2D(u_maskTex, v_uv + offs7).r * 0.96) * 0.75;
-      float w8 = (1.0 - texture2D(u_maskTex, v_uv + offs8).r * 0.96) * 0.75;
+        // Inner 8-tap ring (0/45/90/135 deg) — Gaussian weight ~1.12
+        vec2 i1 = vec2(rInner.x, 0.0);
+        vec2 i2 = vec2(-rInner.x, 0.0);
+        vec2 i3 = vec2(0.0, rInner.y);
+        vec2 i4 = vec2(0.0, -rInner.y);
+        vec2 i5 = vec2(rInner.x * 0.7071, rInner.y * 0.7071);
+        vec2 i6 = vec2(-rInner.x * 0.7071, rInner.y * 0.7071);
+        vec2 i7 = vec2(rInner.x * 0.7071, -rInner.y * 0.7071);
+        vec2 i8 = vec2(-rInner.x * 0.7071, -rInner.y * 0.7071);
 
-      blurAcc += texture2D(u_photoTex, v_uv + offs1).rgb * w1;
-      blurAcc += texture2D(u_photoTex, v_uv + offs2).rgb * w2;
-      blurAcc += texture2D(u_photoTex, v_uv + offs3).rgb * w3;
-      blurAcc += texture2D(u_photoTex, v_uv + offs4).rgb * w4;
-      blurAcc += texture2D(u_photoTex, v_uv + offs5).rgb * w5;
-      blurAcc += texture2D(u_photoTex, v_uv + offs6).rgb * w6;
-      blurAcc += texture2D(u_photoTex, v_uv + offs7).rgb * w7;
-      blurAcc += texture2D(u_photoTex, v_uv + offs8).rgb * w8;
-      wAcc += w1 + w2 + w3 + w4 + w5 + w6 + w7 + w8;
+        float wi1 = (1.0 - texture2D(u_maskTex, v_uv + i1).r * 0.98) * 1.12;
+        float wi2 = (1.0 - texture2D(u_maskTex, v_uv + i2).r * 0.98) * 1.12;
+        float wi3 = (1.0 - texture2D(u_maskTex, v_uv + i3).r * 0.98) * 1.12;
+        float wi4 = (1.0 - texture2D(u_maskTex, v_uv + i4).r * 0.98) * 1.12;
+        float wi5 = (1.0 - texture2D(u_maskTex, v_uv + i5).r * 0.98) * 1.12;
+        float wi6 = (1.0 - texture2D(u_maskTex, v_uv + i6).r * 0.98) * 1.12;
+        float wi7 = (1.0 - texture2D(u_maskTex, v_uv + i7).r * 0.98) * 1.12;
+        float wi8 = (1.0 - texture2D(u_maskTex, v_uv + i8).r * 0.98) * 1.12;
 
-      vec3 bgBlurred = blurAcc / max(0.01, wAcc);
-      float depthFactor = bgM * (1.0 - contactM * 0.85) * (1.0 - gndM * smoothstep(0.75, 1.0, v_uv.y) * 0.65);
-      col = mix(col, bgBlurred, clamp(depthFactor, 0.0, 1.0));
+        blurAcc += texture2D(u_photoTex, v_uv + i1).rgb * wi1;
+        blurAcc += texture2D(u_photoTex, v_uv + i2).rgb * wi2;
+        blurAcc += texture2D(u_photoTex, v_uv + i3).rgb * wi3;
+        blurAcc += texture2D(u_photoTex, v_uv + i4).rgb * wi4;
+        blurAcc += texture2D(u_photoTex, v_uv + i5).rgb * wi5;
+        blurAcc += texture2D(u_photoTex, v_uv + i6).rgb * wi6;
+        blurAcc += texture2D(u_photoTex, v_uv + i7).rgb * wi7;
+        blurAcc += texture2D(u_photoTex, v_uv + i8).rgb * wi8;
+        wAcc += wi1 + wi2 + wi3 + wi4 + wi5 + wi6 + wi7 + wi8;
+
+        // Outer 8-tap ring rotated 22.5 deg (cos=0.9239, sin=0.3827) — tapered Gaussian weight 0.50
+        vec2 oA = vec2(rOuter.x * 0.9239, rOuter.y * 0.3827);
+        vec2 oB = vec2(rOuter.x * 0.3827, rOuter.y * 0.9239);
+        vec2 o1 = vec2(oA.x, oA.y);
+        vec2 o2 = vec2(-oA.x, oA.y);
+        vec2 o3 = vec2(oA.x, -oA.y);
+        vec2 o4 = vec2(-oA.x, -oA.y);
+        vec2 o5 = vec2(oB.x, oB.y);
+        vec2 o6 = vec2(-oB.x, oB.y);
+        vec2 o7 = vec2(oB.x, -oB.y);
+        vec2 o8 = vec2(-oB.x, -oB.y);
+
+        float wo1 = (1.0 - texture2D(u_maskTex, v_uv + o1).r * 0.98) * 0.50;
+        float wo2 = (1.0 - texture2D(u_maskTex, v_uv + o2).r * 0.98) * 0.50;
+        float wo3 = (1.0 - texture2D(u_maskTex, v_uv + o3).r * 0.98) * 0.50;
+        float wo4 = (1.0 - texture2D(u_maskTex, v_uv + o4).r * 0.98) * 0.50;
+        float wo5 = (1.0 - texture2D(u_maskTex, v_uv + o5).r * 0.98) * 0.50;
+        float wo6 = (1.0 - texture2D(u_maskTex, v_uv + o6).r * 0.98) * 0.50;
+        float wo7 = (1.0 - texture2D(u_maskTex, v_uv + o7).r * 0.98) * 0.50;
+        float wo8 = (1.0 - texture2D(u_maskTex, v_uv + o8).r * 0.98) * 0.50;
+
+        blurAcc += texture2D(u_photoTex, v_uv + o1).rgb * wo1;
+        blurAcc += texture2D(u_photoTex, v_uv + o2).rgb * wo2;
+        blurAcc += texture2D(u_photoTex, v_uv + o3).rgb * wo3;
+        blurAcc += texture2D(u_photoTex, v_uv + o4).rgb * wo4;
+        blurAcc += texture2D(u_photoTex, v_uv + o5).rgb * wo5;
+        blurAcc += texture2D(u_photoTex, v_uv + o6).rgb * wo6;
+        blurAcc += texture2D(u_photoTex, v_uv + o7).rgb * wo7;
+        blurAcc += texture2D(u_photoTex, v_uv + o8).rgb * wo8;
+        wAcc += wo1 + wo2 + wo3 + wo4 + wo5 + wo6 + wo7 + wo8;
+
+        vec3 bgBlurred = blurAcc / max(0.01, wAcc);
+        float depthFactor = bgM * lensDepth * (1.0 - contactM * 0.92);
+        col = mix(col, bgBlurred, clamp(depthFactor, 0.0, 1.0));
+      }
     }
 
     // 2. AMD FidelityFX-style Contrast-Adaptive Sharpening (CAS) + Clearcoat Micro-Clarity (focused on carM)
@@ -882,9 +927,10 @@ const FRAGMENT_SHADER_SRC = `
       col = clamp(dehazed, 0.0, 1.0);
     }
 
-    // 5. Selective Car Shadow Lift, Highlight Recovery & CPL Polarizer Glare Tamer
+    // 5. Selective Car Shadow Lift (with Glossy Black Anchor!), Highlight Recovery & CPL Polarizer Glare Tamer
     float lum = getLuma(col);
-    float shadowCurve = pow(1.0 - smoothstep(0.0, 0.56, lum), 1.45);
+    float blackAnchor = mix(1.0, smoothstep(0.018, 0.11, lum), carM * 0.75);
+    float shadowCurve = pow(1.0 - smoothstep(0.0, 0.56, lum), 1.45) * blackAnchor;
     float highlightCurve = smoothstep(0.42, 0.88, lum) * (1.0 - 0.78 * smoothstep(0.91, 1.0, lum));
 
     float effShadows = u_shadows + carM * u_carShadowBoost;
@@ -1352,11 +1398,50 @@ export function applyMaskedPhotoGradeCpuRgba(
     return xg / Math.max(1e-6, xg + ps * omg);
   };
 
+  const bokehEnabled = u.bgBlurRadiusPx > 0.2 && u.effectiveBackdropCode === 0;
+  const tapDx = new Int32Array(16);
+  const tapDy = new Int32Array(16);
+  const tapW = new Float32Array([
+    1.12, 1.12, 1.12, 1.12, 1.12, 1.12, 1.12, 1.12,
+    0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5,
+  ]);
+
   for (let y = 0; y < height; y++) {
     const uvY = (y + 0.5) / height;
     const my = clamp(Math.floor(uvY * mh), 0, mh - 1);
     const yUp = Math.max(0, y - 1);
     const yDn = Math.min(height - 1, y + 1);
+    let rowLensDepth = 0;
+    if (bokehEnabled) {
+      const perspDepth = 1 - smoothstepCpu(floorY - 0.1, floorY + 0.08, uvY);
+      const frontFg = smoothstepCpu(floorY + 0.12, 1, uvY) * 0.32;
+      rowLensDepth = clamp01(Math.max(perspDepth, frontFg));
+      if (rowLensDepth > 0.04) {
+        const radF = u.bgBlurRadiusPx * (0.42 + 0.58 * rowLensDepth);
+        const ri = Math.max(1, Math.round(radF * 0.54));
+        const rdi = Math.max(1, Math.round(radF * 0.54 * 0.7071));
+        const oa = Math.max(1, Math.round(radF * 0.9239));
+        const ob = Math.max(1, Math.round(radF * 0.3827));
+        // Inner 8-tap ring (0/45/90/135 deg)
+        tapDx[0] = ri;   tapDy[0] = 0;
+        tapDx[1] = -ri;  tapDy[1] = 0;
+        tapDx[2] = 0;    tapDy[2] = ri;
+        tapDx[3] = 0;    tapDy[3] = -ri;
+        tapDx[4] = rdi;  tapDy[4] = rdi;
+        tapDx[5] = -rdi; tapDy[5] = rdi;
+        tapDx[6] = rdi;  tapDy[6] = -rdi;
+        tapDx[7] = -rdi; tapDy[7] = -rdi;
+        // Outer 8-tap ring rotated 22.5 deg (cos=0.9239, sin=0.3827)
+        tapDx[8] = oa;   tapDy[8] = ob;
+        tapDx[9] = -oa;  tapDy[9] = ob;
+        tapDx[10] = oa;  tapDy[10] = -ob;
+        tapDx[11] = -oa; tapDy[11] = -ob;
+        tapDx[12] = ob;  tapDy[12] = oa;
+        tapDx[13] = -ob; tapDy[13] = oa;
+        tapDx[14] = ob;  tapDy[14] = -oa;
+        tapDx[15] = -ob; tapDy[15] = -oa;
+      }
+    }
     for (let x = 0; x < width; x++) {
       const idx = (y * width + x) * 4;
       const origR = srcRgba[idx] / 255;
@@ -1405,7 +1490,31 @@ export function applyMaskedPhotoGradeCpuRgba(
       let g = origG;
       let b = origB;
 
-      // Subtle CPU CAS micro-sharpening inside carM
+      // 1. CPU Perspective-Aware Full-Frame Optical Bokeh (17-tap interleaved Gaussian disc matching WebGL!)
+      if (rowLensDepth > 0.04 && bgM > 0.03) {
+        let accR = origR * 1.65;
+        let accG = origG * 1.65;
+        let accB = origB * 1.65;
+        let accW = 1.65;
+        for (let k = 0; k < 16; k++) {
+          const sx = clamp(x + tapDx[k], 0, width - 1);
+          const sy = clamp(y + tapDy[k], 0, height - 1);
+          const smx = clamp(Math.floor(((sx + 0.5) / width) * mw), 0, mw - 1);
+          const smy = clamp(Math.floor(((sy + 0.5) / height) * mh), 0, mh - 1);
+          const wSample = (1 - masks.carMask[smy * mw + smx] * 0.98) * tapW[k];
+          const sOff = (sy * width + sx) * 4;
+          accR += (srcRgba[sOff] / 255) * wSample;
+          accG += (srcRgba[sOff + 1] / 255) * wSample;
+          accB += (srcRgba[sOff + 2] / 255) * wSample;
+          accW += wSample;
+        }
+        const depthFactor = clamp01(bgM * rowLensDepth * (1 - contactM * 0.92));
+        r = r * (1 - depthFactor) + (accR / Math.max(0.01, accW)) * depthFactor;
+        g = g * (1 - depthFactor) + (accG / Math.max(0.01, accW)) * depthFactor;
+        b = b * (1 - depthFactor) + (accB / Math.max(0.01, accW)) * depthFactor;
+      }
+
+      // 2. CPU CAS micro-sharpening & clarity focused inside carM
       const localCas = u.casStrength * (0.12 + 0.88 * carM) * (1 - skyM * 0.9);
       if (localCas > 0.05) {
         const xL = Math.max(0, x - 1);
@@ -1417,7 +1526,7 @@ export function applyMaskedPhotoGradeCpuRgba(
         const avgR = (srcRgba[oL] + srcRgba[oR] + srcRgba[oU] + srcRgba[oD]) / (4 * 255);
         const avgG = (srcRgba[oL + 1] + srcRgba[oR + 1] + srcRgba[oU + 1] + srcRgba[oD + 1]) / (4 * 255);
         const avgB = (srcRgba[oL + 2] + srcRgba[oR + 2] + srcRgba[oU + 2] + srcRgba[oD + 2]) / (4 * 255);
-        const casGain = localCas * 0.52;
+        const casGain = localCas * 0.56;
         r = clamp01(r + clamp((r - avgR) * casGain, -0.1, 0.1));
         g = clamp01(g + clamp((g - avgG) * casGain, -0.1, 0.1));
         b = clamp01(b + clamp((b - avgB) * casGain, -0.1, 0.1));
@@ -1450,7 +1559,8 @@ export function applyMaskedPhotoGradeCpuRgba(
       }
 
       const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-      const shMask = Math.pow(1 - smoothstepCpu(0, 0.56, lum), 1.45);
+      const blackAnchor = 1 * (1 - carM * 0.75) + smoothstepCpu(0.018, 0.11, lum) * (carM * 0.75);
+      const shMask = Math.pow(1 - smoothstepCpu(0, 0.56, lum), 1.45) * blackAnchor;
       const hiMask = smoothstepCpu(0.42, 0.88, lum) * (1 - 0.78 * smoothstepCpu(0.91, 1, lum));
       const shGain = 1 + (u.shadows + carM * u.carShadowBoost) * 0.52 * shMask;
       const hiGain = 1 + (u.highlights - skyM * u.skyExposureDrop * 0.45) * 0.28 * hiMask;
@@ -1458,6 +1568,20 @@ export function applyMaskedPhotoGradeCpuRgba(
       r = clamp01(r * shGain * hiGain);
       g = clamp01(g * shGain * hiGain);
       b = clamp01(b * shGain * hiGain);
+
+      // CPL Polarizer Glare Cut inside carMask (reveals deep rich clearcoat color!)
+      if (u.carGlareCut > 0.01 && carM > 0.1) {
+        const curSat0 = Math.max(r, g, b) - Math.min(r, g, b);
+        const curL0 = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        const hazeZone =
+          smoothstepCpu(0.35, 0.78, curL0) *
+          (1 - smoothstepCpu(0.86, 0.98, curL0)) *
+          (1 - smoothstepCpu(0.04, 0.22, curSat0));
+        const glareMul = 1 - carM * u.carGlareCut * 0.26 * hazeZone;
+        r *= glareMul;
+        g *= glareMul;
+        b *= glareMul;
+      }
 
       if (skyM > 0.04 && u.effectiveBackdropCode === 0) {
         if (u.skyBlueBoost > 0.01) {

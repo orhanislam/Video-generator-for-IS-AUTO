@@ -314,12 +314,13 @@ async function runTests() {
   const natDefault = createDefaultPhotoEditSettings();
   assert.equal(natDefault.preset, "natural_true_color", "Default Photo Studio preset must be natural_true_color");
   const natUniforms = resolvePhotoStudioUniforms(natDefault, extMasks, extH);
-  assert.deepEqual(natUniforms.shadowTintRgb, [0, 0, 0], "Natural filter must apply zero artificial shadow color tint");
-  assert.deepEqual(natUniforms.highlightTintRgb, [0, 0, 0], "Natural filter must apply zero artificial highlight color tint");
-  assert.equal(natUniforms.vignette, 0, "Natural filter must not darken corners with vignette");
-  assert.equal(natUniforms.overcastSkyRescue, 0, "Natural filter must not paint artificial sky color");
-  assert.equal(natUniforms.foliageCalm, 0, "Natural filter must preserve natural green foliage tones");
-  assert.equal(natUniforms.bgBlurRadiusPx, 0, "Natural filter must not artificially blur the real background");
+  assert.deepEqual(natUniforms.shadowTintRgb, [0, 0, 0], "Natural Pro filter must apply zero artificial shadow color tint");
+  assert.deepEqual(natUniforms.highlightTintRgb, [0, 0, 0], "Natural Pro filter must apply zero artificial highlight color tint");
+  assert.equal(natUniforms.overcastSkyRescue, 0, "Natural Pro filter must not paint artificial sky color");
+  assert.equal(natUniforms.skyBlueBoost, 0, "Natural Pro filter must not add fake blue tint to sky");
+  assert.ok(natUniforms.bgBlurRadiusPx > 3.0, `Natural Pro filter must apply full-frame f/1.8 background bokeh > 3px, got ${natUniforms.bgBlurRadiusPx}`);
+  assert.ok(natUniforms.carVibranceBoost >= 0.14, `Natural Pro filter must make car paint color pop richly, got ${natUniforms.carVibranceBoost}`);
+  assert.ok(natUniforms.casStrength >= 0.5, `Natural Pro filter must apply crisp prime-lens CAS sharpness, got ${natUniforms.casStrength}`);
 
   const natOut = applyMaskedPhotoGradeCpuRgba(extRgba, extW, extH, extMasks, natUniforms, "edited");
   assert.equal(natOut.length, extRgba.length);
