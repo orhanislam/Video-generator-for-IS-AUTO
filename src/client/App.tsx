@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import {
   Bot,
   Camera,
@@ -31,17 +31,34 @@ import {
 } from "../shared/price-tracker";
 import { studioApi, type ClientCarListing } from "./api";
 import { clearClipStudioSessionInIdb } from "./clip-session-store";
-import { ArchiveAndSettingsView } from "./components/ArchiveAndSettingsView";
-import { AutopilotView } from "./components/AutopilotView";
-import {
-  ClipDirectorView,
-  type LiveClipRenderProgress,
-  type LiveClipUploadProgress,
+import type {
+  LiveClipRenderProgress,
+  LiveClipUploadProgress,
 } from "./components/ClipDirectorView";
-import { InventoryView } from "./components/InventoryView";
-import { PhotoStudioView } from "./components/PhotoStudioView";
-import { PriceChangesView } from "./components/PriceChangesView";
-import { StudioEditorView } from "./components/StudioEditorView";
+
+const ArchiveAndSettingsView = lazy(() =>
+  import("./components/ArchiveAndSettingsView").then((m) => ({
+    default: m.ArchiveAndSettingsView,
+  })),
+);
+const AutopilotView = lazy(() =>
+  import("./components/AutopilotView").then((m) => ({ default: m.AutopilotView })),
+);
+const ClipDirectorView = lazy(() =>
+  import("./components/ClipDirectorView").then((m) => ({ default: m.ClipDirectorView })),
+);
+const InventoryView = lazy(() =>
+  import("./components/InventoryView").then((m) => ({ default: m.InventoryView })),
+);
+const PhotoStudioView = lazy(() =>
+  import("./components/PhotoStudioView").then((m) => ({ default: m.PhotoStudioView })),
+);
+const PriceChangesView = lazy(() =>
+  import("./components/PriceChangesView").then((m) => ({ default: m.PriceChangesView })),
+);
+const StudioEditorView = lazy(() =>
+  import("./components/StudioEditorView").then((m) => ({ default: m.StudioEditorView })),
+);
 import {
   canAutoResumeCheckpoint,
   clearPendingRenderCheckpoint,
@@ -177,6 +194,24 @@ export const App: React.FC = () => {
   const showEmbeddedClipDirector =
     (activeTab === "inventory" && inlineRendererOpen) ||
     (activeTab === "studio" && studioSourceMode === "video_clips");
+
+  // Lazy-mount heavy video & photo studios ONLY when visited (prevents iOS Safari OOM when opening ?tab=photos
+  // without loading hidden ClipDirectorView + 100-400 MB of saved video clips in background!)
+  const [hasMountedClipDirector, setHasMountedClipDirector] = useState(
+    () => activeTab === "inventory" || activeTab === "studio",
+  );
+  const [hasMountedPhotoStudio, setHasMountedPhotoStudio] = useState(
+    () => activeTab === "photo_studio",
+  );
+
+  useEffect(() => {
+    if (activeTab === "photo_studio" && !hasMountedPhotoStudio) {
+      setHasMountedPhotoStudio(true);
+    }
+    if ((showEmbeddedClipDirector || activeTab === "inventory" || activeTab === "studio") && !hasMountedClipDirector) {
+      setHasMountedClipDirector(true);
+    }
+  }, [activeTab, showEmbeddedClipDirector, hasMountedClipDirector, hasMountedPhotoStudio]);
 
   const loadBootstrap = async () => {
     try {
@@ -418,10 +453,12 @@ export const App: React.FC = () => {
   }, [scanState.running]);
 
   // Continuous background watcher live-refresh:
-  // IMPORTANT: Pause heavy background bootstrap.json re-fetches while user has the Video Clip Renderer open
-  // so mobile Safari never spikes RAM or interrupts scrolling/editing!
+  // IMPORTANT: Pause heavy background bootstrap.json re-fetches while user has the Video Clip Renderer
+  // or Photo Studio open so mobile Safari never spikes RAM or interrupts scrolling/editing!
   useEffect(() => {
-    if (loading || !watcher?.enabled || showEmbeddedClipDirector) return;
+    if (loading || !watcher?.enabled || showEmbeddedClipDirector || activeTab === "photo_studio") {
+      return;
+    }
     const intervalMs = runtimeMode === "node_server" ? 20_000 : 90_000;
     const timer = window.setInterval(async () => {
       if (scanState.running) return;
@@ -473,6 +510,7 @@ export const App: React.FC = () => {
     scanState.running,
     inventory.length,
     showEmbeddedClipDirector,
+    activeTab,
   ]);
 
   const handleRunWatcherScan = async (mode: "watch_new" | "full_all_pages") => {
@@ -1296,139 +1334,151 @@ export const App: React.FC = () => {
               </div>
             )}
 
-            {/* Single persistent embedded ClipDirectorView: renders inline right above the 155 listings on Автопарк OR inside Видео Студио without ever losing uploaded clips */}
-            <div
-              style={{
-                display: showEmbeddedClipDirector ? "block" : "none",
-                marginBottom: activeTab === "inventory" && inlineRendererOpen ? 22 : 0,
-              }}
+            <Suspense
+              fallback={
+                <div className="panel" style={{ padding: 36, textAlign: "center", color: "var(--text-secondary)" }}>
+                  Зареждане на модула...
+                </div>
+              }
             >
-              <ClipDirectorView
-                selectedCar={selectedCar}
-                inventory={inventory}
-                settings={settings}
-                onSelectCar={(c) => setSelectedCarId(c ? c.id : null)}
-                onSaveSettings={handleSaveSettings}
-                embeddedInInventory={activeTab === "inventory"}
-                onCollapseInline={() => setInlineRendererOpen(false)}
-                onAutoRestoreInline={(restoredCarId) => {
-                  if (restoredCarId) setSelectedCarId(restoredCarId);
-                  setInlineRendererOpen(true);
-                }}
-                onJobCompleted={(job) => {
-                  setJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)]);
-                  setDismissedReadyJobId(null);
-                }}
-                onRenderProgressNotify={setClipRenderProgress}
-                onUploadProgressNotify={setClipUploadProgress}
-                resetStudioSignal={studioResetNonce}
-                readyDownloadsCount={readyVideoJobs.length}
-                onClearAllDownloads={handleClearAllDownloads}
-                onDeleteJob={handleDeleteJob}
-              />
-            </div>
-
-            {/* Persistent Photo Studio instance so uploaded & graded car photos survive tab switches */}
-            <div style={{ display: activeTab === "photo_studio" ? "block" : "none" }}>
-              <PhotoStudioView
-                selectedCar={selectedCar}
-                settings={settings}
-                onNotify={showTemporaryNotice}
-              />
-            </div>
-
-            {activeTab === "photo_studio" ? null : activeTab === "inventory" ? (
-              <InventoryView
-                inventory={inventory}
-                diagnostics={diagnostics}
-                watcher={watcher}
-                runtimeMode={runtimeMode}
-                scanState={scanState}
-                printedMap={printedMap}
-                activeSelectedCarId={selectedCar?.id || null}
-                inlineRendererOpen={inlineRendererOpen}
-                onToggleInlineRenderer={() => setInlineRendererOpen((v) => !v)}
-                onOpenPricesTab={() => setActiveTab("prices")}
-                onRunWatcherScan={handleRunWatcherScan}
-                onSaveWatcherConfig={handleSaveWatcherConfig}
-                onSelectCarForClips={handleSelectCarForClips}
-                onSelectCarForStudio={handleSelectCarForStudio}
-                onQuickRenderCar={handleQuickRenderCar}
-                onImportListing={handleImportListing}
-                onToggleOutdoorManual={handleToggleOutdoorManual}
-              />
-            ) : activeTab === "prices" ? (
-              <PriceChangesView
-                inventory={inventory}
-                runtimeMode={runtimeMode}
-                printedMap={printedMap}
-                onTogglePrinted={handleTogglePrinted}
-                onMarkManyPrinted={handleMarkManyPrinted}
-                onCheckPricesNow={handleCheckPricesNow}
-                onSelectCarForStudio={handleSelectCarForStudio}
-              />
-            ) : activeTab === "studio" ? (
-              studioSourceMode === "listing_photos" ? (
-                <StudioEditorView
-                  car={selectedCar}
-                  allCars={inventory}
-                  settings={settings}
-                  latestJobForCar={latestJobForSelectedCar}
-                  onSelectCar={(c) => setSelectedCarId(c.id)}
-                  onOpenPricesTab={() => setActiveTab("prices")}
-                  onCarUpdated={(updated) =>
-                    setInventory((prev) => prev.map((c) => (c.id === updated.id ? updated : c)))
-                  }
-                  onJobCompleted={(job) => {
-                    setJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)]);
-                    setDismissedReadyJobId(null);
+              {/* Single persistent embedded ClipDirectorView: mounts ONLY once Автопарк or Видео Студио is visited (never on ?tab=photos!) */}
+              {hasMountedClipDirector && (
+                <div
+                  style={{
+                    display: showEmbeddedClipDirector ? "block" : "none",
+                    marginBottom: activeTab === "inventory" && inlineRendererOpen ? 22 : 0,
                   }}
-                  onSettingsSaved={(s) => setSettings(s)}
-                  onPublishJob={handlePublishJob}
-                  resetStudioSignal={studioResetNonce}
-                  readyDownloadsCount={readyVideoJobs.length}
-                  onClearAllDownloads={handleClearAllDownloads}
-                  onResetVideoStudio={handleResetEntireVideoStudio}
-                  onDeleteJob={handleDeleteJob}
+                >
+                  <ClipDirectorView
+                    selectedCar={selectedCar}
+                    inventory={inventory}
+                    settings={settings}
+                    onSelectCar={(c) => setSelectedCarId(c ? c.id : null)}
+                    onSaveSettings={handleSaveSettings}
+                    embeddedInInventory={activeTab === "inventory"}
+                    onCollapseInline={() => setInlineRendererOpen(false)}
+                    onAutoRestoreInline={(restoredCarId) => {
+                      if (restoredCarId) setSelectedCarId(restoredCarId);
+                      setInlineRendererOpen(true);
+                    }}
+                    onJobCompleted={(job) => {
+                      setJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)]);
+                      setDismissedReadyJobId(null);
+                    }}
+                    onRenderProgressNotify={setClipRenderProgress}
+                    onUploadProgressNotify={setClipUploadProgress}
+                    resetStudioSignal={studioResetNonce}
+                    readyDownloadsCount={readyVideoJobs.length}
+                    onClearAllDownloads={handleClearAllDownloads}
+                    onDeleteJob={handleDeleteJob}
+                  />
+                </div>
+              )}
+
+              {/* Persistent Photo Studio instance: mounts ONLY once Фото Студио is opened, then survives tab switches */}
+              {hasMountedPhotoStudio && (
+                <div style={{ display: activeTab === "photo_studio" ? "block" : "none" }}>
+                  <PhotoStudioView
+                    selectedCar={selectedCar}
+                    settings={settings}
+                    onNotify={showTemporaryNotice}
+                  />
+                </div>
+              )}
+
+              {activeTab === "photo_studio" ? null : activeTab === "inventory" ? (
+                <InventoryView
+                  inventory={inventory}
+                  diagnostics={diagnostics}
+                  watcher={watcher}
+                  runtimeMode={runtimeMode}
+                  scanState={scanState}
+                  printedMap={printedMap}
+                  activeSelectedCarId={selectedCar?.id || null}
+                  inlineRendererOpen={inlineRendererOpen}
+                  onToggleInlineRenderer={() => setInlineRendererOpen((v) => !v)}
+                  onOpenPricesTab={() => setActiveTab("prices")}
+                  onRunWatcherScan={handleRunWatcherScan}
+                  onSaveWatcherConfig={handleSaveWatcherConfig}
+                  onSelectCarForClips={handleSelectCarForClips}
+                  onSelectCarForStudio={handleSelectCarForStudio}
+                  onQuickRenderCar={handleQuickRenderCar}
+                  onImportListing={handleImportListing}
+                  onToggleOutdoorManual={handleToggleOutdoorManual}
                 />
-              ) : null
-            ) : activeTab === "autopilot" ? (
-          <AutopilotView
-            autopilot={autopilot}
-            sofiaTimeText={sofiaTimeText}
-            autopilotBusy={autopilotBusy}
-            ledger={ledger}
-            outdoorReadyCount={outdoorReadyCount}
-            onSaveAutopilot={async (patch) => {
-              const res = await studioApi.saveAutopilot(patch);
-              setAutopilot(res.autopilot);
-            }}
-            onRunAutopilotNow={async () => {
-              const res = await studioApi.runAutopilotNow();
-              setAutopilot(res.autopilot);
-              setJobs(res.jobs);
-              setLedger(res.ledger);
-              setInventory(res.inventory);
-              setDismissedReadyJobId(null);
-              if (!res.ok) throw new Error(res.message);
-            }}
-            onUnlockCar={async (carId) => {
-              const res = await studioApi.unlockLedgerCar(carId);
-              setLedger(res.ledger);
-              setInventory(res.inventory);
-            }}
-          />
-            ) : (
-              <ArchiveAndSettingsView
-                jobs={jobs}
-                settings={settings}
-                onSaveSettings={handleSaveSettings}
-                onPublishJob={handlePublishJob}
-                onDeleteJob={handleDeleteJob}
-                onClearAllJobs={handleClearAllDownloads}
-                onResetVideoStudio={handleResetEntireVideoStudio}
-              />
-            )}
+              ) : activeTab === "prices" ? (
+                <PriceChangesView
+                  inventory={inventory}
+                  runtimeMode={runtimeMode}
+                  printedMap={printedMap}
+                  onTogglePrinted={handleTogglePrinted}
+                  onMarkManyPrinted={handleMarkManyPrinted}
+                  onCheckPricesNow={handleCheckPricesNow}
+                  onSelectCarForStudio={handleSelectCarForStudio}
+                />
+              ) : activeTab === "studio" ? (
+                studioSourceMode === "listing_photos" ? (
+                  <StudioEditorView
+                    car={selectedCar}
+                    allCars={inventory}
+                    settings={settings}
+                    latestJobForCar={latestJobForSelectedCar}
+                    onSelectCar={(c) => setSelectedCarId(c.id)}
+                    onOpenPricesTab={() => setActiveTab("prices")}
+                    onCarUpdated={(updated) =>
+                      setInventory((prev) => prev.map((c) => (c.id === updated.id ? updated : c)))
+                    }
+                    onJobCompleted={(job) => {
+                      setJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)]);
+                      setDismissedReadyJobId(null);
+                    }}
+                    onSettingsSaved={(s) => setSettings(s)}
+                    onPublishJob={handlePublishJob}
+                    resetStudioSignal={studioResetNonce}
+                    readyDownloadsCount={readyVideoJobs.length}
+                    onClearAllDownloads={handleClearAllDownloads}
+                    onResetVideoStudio={handleResetEntireVideoStudio}
+                    onDeleteJob={handleDeleteJob}
+                  />
+                ) : null
+              ) : activeTab === "autopilot" ? (
+                <AutopilotView
+                  autopilot={autopilot}
+                  sofiaTimeText={sofiaTimeText}
+                  autopilotBusy={autopilotBusy}
+                  ledger={ledger}
+                  outdoorReadyCount={outdoorReadyCount}
+                  onSaveAutopilot={async (patch) => {
+                    const res = await studioApi.saveAutopilot(patch);
+                    setAutopilot(res.autopilot);
+                  }}
+                  onRunAutopilotNow={async () => {
+                    const res = await studioApi.runAutopilotNow();
+                    setAutopilot(res.autopilot);
+                    setJobs(res.jobs);
+                    setLedger(res.ledger);
+                    setInventory(res.inventory);
+                    setDismissedReadyJobId(null);
+                    if (!res.ok) throw new Error(res.message);
+                  }}
+                  onUnlockCar={async (carId) => {
+                    const res = await studioApi.unlockLedgerCar(carId);
+                    setLedger(res.ledger);
+                    setInventory(res.inventory);
+                  }}
+                />
+              ) : (
+                <ArchiveAndSettingsView
+                  jobs={jobs}
+                  settings={settings}
+                  onSaveSettings={handleSaveSettings}
+                  onPublishJob={handlePublishJob}
+                  onDeleteJob={handleDeleteJob}
+                  onClearAllJobs={handleClearAllDownloads}
+                  onResetVideoStudio={handleResetEntireVideoStudio}
+                />
+              )}
+            </Suspense>
           </>
         )}
       </main>

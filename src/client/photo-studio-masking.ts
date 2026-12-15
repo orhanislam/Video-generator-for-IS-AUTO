@@ -17,7 +17,14 @@
  *   4. Interactive Manual Mask Refinement Brush (`+ Car` / `- Background` + Reset) with instant BBox & Contact-Shadow recompute.
  */
 
-import { isMobileConstrainedBrowser } from "./clip-analyzer";
+function isMobileConstrainedBrowser(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent || "";
+  if (/iPhone|iPad|iPod|Android|Mobile/i.test(ua)) return true;
+  const maxTouch = Number((navigator as any).maxTouchPoints || 0);
+  if (maxTouch > 1 && /Mac/i.test(ua)) return true;
+  return false;
+}
 
 export interface NormalizedCarBBox {
   minX: number;
@@ -1983,7 +1990,7 @@ export async function segmentCarPhotoSource(
   srcHeight: number,
   options?: SegmentCarPhotoOptions,
 ): Promise<CarPhotoSemanticMasks> {
-  const maxDim = options?.maxMaskDimension ?? 640;
+  const maxDim = options?.maxMaskDimension ?? (isMobileConstrainedBrowser() ? 384 : 640);
   const preferNeural = options?.preferNeuralAi ?? true;
   const timeoutMs = options?.neuralTimeoutMs ?? 26000;
 

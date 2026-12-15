@@ -215,16 +215,28 @@ const LiveRgbHistogram: React.FC<{ data: PhotoHistogramData | null }> = React.me
   );
 });
 
+function isCompactMobileDevice(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent || "";
+  if (/iPhone|iPad|iPod|Android|Mobile/i.test(ua)) return true;
+  const maxTouch = Number((navigator as any).maxTouchPoints || 0);
+  if (maxTouch > 1 && /Mac/i.test(ua)) return true;
+  return false;
+}
+
 export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
   selectedCar,
   settings: appSettings,
   onNotify,
 }) => {
+  const isCompactMobile = useMemo(() => isCompactMobileDevice(), []);
   const [items, setItems] = useState<StudioPhotoItem[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [inspectorTab, setInspectorTab] = useState<InspectorTabId>("ai_studio");
   const [exportFormat, setExportFormat] = useState<PhotoExportFormat>("jpeg");
-  const [exportResolution, setExportResolution] = useState<PhotoExportResolutionPreset>("full_4k");
+  const [exportResolution, setExportResolution] = useState<PhotoExportResolutionPreset>(() =>
+    isCompactMobileDevice() ? "mobile_bg_hd" : "full_4k",
+  );
   const [viewMode, setViewMode] = useState<PhotoPreviewViewMode>("edited");
   const [holdingOriginal, setHoldingOriginal] = useState(false);
   const [splitX, setSplitX] = useState<number>(0.5);
@@ -261,11 +273,33 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
       (appSettings?.geminiApiKey && appSettings.geminiApiKey.trim().length > 8),
   );
 
+  // Lazy WebGL creation: zero GPU allocation when simply opening ?tab=photos on iOS Safari!
+  const getOrCreateGrader = useCallback((): PhotoStudioWebGlGrader | null => {
+    if (!graderRef.current) {
+      graderRef.current = isCompactMobile
+        ? new PhotoStudioWebGlGrader(640, 480)
+        : new PhotoStudioWebGlGrader(1280, 960);
+    }
+    return graderRef.current;
+  }, [isCompactMobile]);
+
   useEffect(() => {
-    graderRef.current = new PhotoStudioWebGlGrader(1600, 1200);
     return () => {
       graderRef.current?.dispose();
       graderRef.current = null;
+      for (const it of itemsRef.current) {
+        for (const c of [
+          it.sourceCanvas,
+          it.previewCanvas,
+          it.aiEnhancedCanvas,
+          it.aiEnhancedPreviewCanvas,
+        ]) {
+          if (c) {
+            c.width = 1;
+            c.height = 1;
+          }
+        }
+      }
     };
   }, []);
 
@@ -308,7 +342,7 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
     ): string => {
       const tmp = document.createElement("canvas");
       renderCompleteStudioPhotoToCanvas({
-        grader: graderRef.current,
+        grader: getOrCreateGrader(),
         sourceCanvas: previewCanvas,
         aiEnhancedCanvas: aiEnhancedPreviewCanvas,
         useAiEnhanced,
@@ -325,7 +359,7 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
       tmp.height = 1;
       return url;
     },
-    [],
+    [getOrCreateGrader],
   );
 
   // Live 60 FPS WebGL + Overlays render whenever active photo, sliders, extras, masks, viewMode, or splitX changes
@@ -335,12 +369,12 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
 
     const effectiveView: PhotoPreviewViewMode = holdingOriginal ? "original" : viewMode;
     renderCompleteStudioPhotoToCanvas({
-      grader: graderRef.current,
+      grader: getOrCreateGrader(),
       sourceCanvas: activeItem.previewCanvas,
       aiEnhancedCanvas: activeItem.aiEnhancedPreviewCanvas,
       useAiEnhanced: activeItem.useAiEnhanced,
       targetCanvas: canvas,
-      maxLongEdge: 1680,
+      maxLongEdge: isCompactMobile ? 1080 : 1680,
       masks: activeItem.masks,
       settings: activeItem.settings,
       extras: activeItem.extras,
@@ -414,7 +448,7 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
             )
           : "";
         const { blob, width, height } = await exportEditedPhotoBlob({
-          grader: graderRef.current,
+          grader: getOrCreateGrader(),
           sourceCanvas: snapSource,
           aiEnhancedCanvas: snapAiCanvas,
           useAiEnhanced: snapUseAi,
@@ -472,7 +506,7 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
         return item.editedBlob;
       }
       const { blob, width, height } = await exportEditedPhotoBlob({
-        grader: graderRef.current,
+        grader: getOrCreateGrader(),
         sourceCanvas: item.sourceCanvas,
         aiEnhancedCanvas: item.aiEnhancedCanvas,
         useAiEnhanced: item.useAiEnhanced,
@@ -599,7 +633,7 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
             defaultExtras,
           );
           const exported = await exportEditedPhotoBlob({
-            grader: graderRef.current,
+            grader: getOrCreateGrader(),
             sourceCanvas: decoded.sourceCanvas,
             masks,
             settings: tunedSettings,
@@ -1076,7 +1110,7 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
             )
           : it.editedThumbUrl;
         const exported = await exportEditedPhotoBlob({
-          grader: graderRef.current,
+          grader: getOrCreateGrader(),
           sourceCanvas: it.sourceCanvas,
           aiEnhancedCanvas: it.aiEnhancedCanvas,
           useAiEnhanced: false,
@@ -1163,7 +1197,7 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
             )
           : it.editedThumbUrl;
         const exported = await exportEditedPhotoBlob({
-          grader: graderRef.current,
+          grader: getOrCreateGrader(),
           sourceCanvas: it.sourceCanvas,
           aiEnhancedCanvas: it.aiEnhancedCanvas,
           useAiEnhanced: it.useAiEnhanced,

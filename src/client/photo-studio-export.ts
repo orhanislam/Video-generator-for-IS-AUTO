@@ -418,8 +418,10 @@ export async function exportEditedPhotoBlob(params: {
   jpegQuality?: number;
   maxExportDimension?: number;
 }): Promise<{ blob: Blob; width: number; height: number }> {
-  const maxGpu = params.grader?.maxTextureSize || 4096;
-  const maxDim = Math.min(maxGpu, params.maxExportDimension ?? 4096);
+  const isIos = isIosOrIpadOsDevice();
+  const maxGpu = params.grader?.maxTextureSize || (isIos ? 2048 : 4096);
+  const mobileCap = isIos ? 2048 : 4096;
+  const maxDim = Math.min(maxGpu, mobileCap, params.maxExportDimension ?? mobileCap);
 
   const outCanvas = document.createElement("canvas");
   const { width: outW, height: outH } = renderCompleteStudioPhotoToCanvas({
@@ -450,9 +452,10 @@ export async function exportEditedPhotoBlob(params: {
         : (params.jpegQuality ?? 0.95);
   const blob = await canvasToBlobAsync(outCanvas, mimeType, quality);
 
-  // Release temporary full-res canvas backing store immediately (prevents iOS WebKit memory accumulation)
+  // Release temporary full-res canvas & mobile WebGL backing store immediately (prevents iOS WebKit OOM)
   outCanvas.width = 1;
   outCanvas.height = 1;
+  params.grader?.shrinkBackingStore();
 
   return { blob, width: outW, height: outH };
 }
@@ -583,7 +586,7 @@ export async function shareMultiplePhotosToGallery(
 
 /**
  * Decodes an uploaded File/Blob into an EXIF-orientation-normalized HTMLCanvasElement
- * capped safely at `maxSourceDim` (default 4096px UHD) + a fast preview thumbnail data URL.
+ * capped safely at `maxSourceDim` (4096px Desktop / 2048px iOS Safari) + a lightweight preview canvas.
  */
 export async function decodeImageBlobToNormalizedCanvas(
   blob: Blob,
@@ -595,6 +598,8 @@ export async function decodeImageBlobToNormalizedCanvas(
   naturalWidth: number;
   naturalHeight: number;
 }> {
+  const isIos = isIosOrIpadOsDevice();
+  const safeMaxDim = isIos ? Math.min(maxSourceDim, 2048) : maxSourceDim;
   let naturalW = 0;
   let naturalH = 0;
   const sourceCanvas = document.createElement("canvas");
@@ -604,7 +609,7 @@ export async function decodeImageBlobToNormalizedCanvas(
       const bmp = await createImageBitmap(blob, { imageOrientation: "from-image" });
       naturalW = bmp.width;
       naturalH = bmp.height;
-      const scale = Math.min(1, maxSourceDim / Math.max(1, Math.max(naturalW, naturalH)));
+      const scale = Math.min(1, safeMaxDim / Math.max(1, Math.max(naturalW, naturalH)));
       const w = Math.max(16, Math.round(naturalW * scale));
       const h = Math.max(16, Math.round(naturalH * scale));
       sourceCanvas.width = w;
@@ -632,7 +637,7 @@ export async function decodeImageBlobToNormalizedCanvas(
       });
       naturalW = img.naturalWidth || img.width;
       naturalH = img.naturalHeight || img.height;
-      const scale = Math.min(1, maxSourceDim / Math.max(1, Math.max(naturalW, naturalH)));
+      const scale = Math.min(1, safeMaxDim / Math.max(1, Math.max(naturalW, naturalH)));
       const w = Math.max(16, Math.round(naturalW * scale));
       const h = Math.max(16, Math.round(naturalH * scale));
       sourceCanvas.width = w;
@@ -645,8 +650,8 @@ export async function decodeImageBlobToNormalizedCanvas(
     }
   }
 
-  // Build lightweight 1600px interactive stage canvas for 60 FPS live slider adjustments
-  const previewMax = 1680;
+  // Build lightweight interactive stage canvas (1080px on iOS Safari to stay well under canvas memory cap!)
+  const previewMax = isIos ? 1080 : 1680;
   const pScale = Math.min(
     1,
     previewMax / Math.max(1, Math.max(sourceCanvas.width, sourceCanvas.height)),

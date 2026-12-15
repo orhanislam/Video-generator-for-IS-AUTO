@@ -465,10 +465,49 @@ function openVaultDb(timeoutMs = 3500): Promise<IDBDatabase | null> {
   });
 }
 
+function isCompactMobileRamBrowser(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent || "";
+  if (/iPhone|iPad|iPod|Android|Mobile/i.test(ua)) return true;
+  const maxTouch = Number((navigator as any).maxTouchPoints || 0);
+  if (maxTouch > 1 && /Mac/i.test(ua)) return true;
+  return false;
+}
+
+function readSingleRawRecordFromDb(
+  db: IDBDatabase,
+  id: string,
+  timeoutMs = 4500,
+): Promise<PersistedRenderedVideoRecord | null> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (rec: PersistedRenderedVideoRecord | null) => {
+      if (settled) return;
+      settled = true;
+      globalThis.clearTimeout(tid);
+      resolve(rec);
+    };
+    const tid = globalThis.setTimeout(() => finish(null), timeoutMs);
+    try {
+      const tx = db.transaction(STORE_VIDEOS, "readonly");
+      tx.onabort = () => finish(null);
+      tx.onerror = () => finish(null);
+      const req = tx.objectStore(STORE_VIDEOS).get(id);
+      req.onsuccess = () => {
+        finish((req.result as PersistedRenderedVideoRecord | undefined) || null);
+      };
+      req.onerror = () => finish(null);
+    } catch {
+      finish(null);
+    }
+  });
+}
+
 function readAllRawRecordsFromDb(
   db: IDBDatabase,
   timeoutMs = 5000,
 ): Promise<PersistedRenderedVideoRecord[]> {
+  const mobileCap = isCompactMobileRamBrowser();
   return new Promise((resolve) => {
     let settled = false;
     const finish = (list: PersistedRenderedVideoRecord[]) => {
@@ -482,15 +521,65 @@ function readAllRawRecordsFromDb(
       const tx = db.transaction(STORE_VIDEOS, "readonly");
       tx.onabort = () => finish([]);
       tx.onerror = () => finish([]);
-      const req = tx.objectStore(STORE_VIDEOS).getAll();
-      req.onsuccess = () => {
-        const list = Array.isArray(req.result)
-          ? (req.result as PersistedRenderedVideoRecord[])
-          : [];
-        list.sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0));
-        finish(list);
+      const store = tx.objectStore(STORE_VIDEOS);
+
+      if (!mobileCap) {
+        const req = store.getAll();
+        req.onsuccess = () => {
+          const list = Array.isArray(req.result)
+            ? (req.result as PersistedRenderedVideoRecord[])
+            : [];
+          list.sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0));
+          finish(list);
+        };
+        req.onerror = () => finish([]);
+        return;
+      }
+
+      // On iOS/mobile Safari, stream one record at a time via cursor and keep at most the
+      // 2 newest video binary buffers in RAM (older records stay safely on disk in IndexedDB
+      // and hydrate on-demand via readSingleRawRecordFromDb when opened/downloaded).
+      const list: PersistedRenderedVideoRecord[] = [];
+      const curReq = store.openCursor();
+      curReq.onsuccess = () => {
+        const cursor = curReq.result;
+        if (!cursor) {
+          list.sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0));
+          // Release heavy ArrayBuffers on older mobile records beyond the 2 newest
+          for (let i = 2; i < list.length; i++) {
+            const old = list[i];
+            list[i] = {
+              ...old,
+              videoBytes: undefined,
+              videoBlob: new Blob([], { type: cleanMediaMimeType(old.videoMimeType, old.ext) }),
+            };
+          }
+          finish(list);
+          return;
+        }
+        const rec = cursor.value as PersistedRenderedVideoRecord | undefined;
+        if (rec?.id) {
+          // Keep payload while collecting, then trim older ArrayBuffers once sorted
+          // If already holding > 4 heavy items during cursor scan, evict oldest immediately to stay low-RAM
+          list.push(rec);
+          if (list.length > 4) {
+            list.sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0));
+            for (let i = 2; i < list.length; i++) {
+              if (list[i].videoBytes) {
+                list[i] = {
+                  ...list[i],
+                  videoBytes: undefined,
+                  videoBlob: new Blob([], {
+                    type: cleanMediaMimeType(list[i].videoMimeType, list[i].ext),
+                  }),
+                };
+              }
+            }
+          }
+        }
+        cursor.continue();
       };
-      req.onerror = () => finish([]);
+      curReq.onerror = () => finish(list);
     } catch {
       finish([]);
     }
@@ -698,47 +787,80 @@ export async function saveRenderedVideoToVault(params: {
   return hydrateVideoRecord(memoryRecord);
 }
 
+let inFlightLoadPersistedPromise: Promise<HydratedRenderedVideo[]> | null = null;
+
 /**
  * Loads all persisted rendered videos from IndexedDB (sorted newest first) with stable, un-revoked playable `blob:` URLs.
+ * Deduplicates concurrent startup calls so mobile Safari never loads the vault twice in parallel.
  */
 export async function loadPersistedRenderedVideos(): Promise<HydratedRenderedVideo[]> {
-  const db = await openVaultDb();
-  let records: PersistedRenderedVideoRecord[] = [];
-  if (db) {
-    try {
-      records = await readAllRawRecordsFromDb(db);
-    } finally {
-      db.close();
+  if (inFlightLoadPersistedPromise) return inFlightLoadPersistedPromise;
+  const run = (async () => {
+    const db = await openVaultDb();
+    let records: PersistedRenderedVideoRecord[] = [];
+    if (db) {
+      try {
+        records = await readAllRawRecordsFromDb(db);
+      } finally {
+        db.close();
+      }
     }
-  }
 
-  // Merge persisted IDB records with any live in-process RAM records
-  const byId = new Map<string, PersistedRenderedVideoRecord>();
-  for (const r of records) {
-    const hasPayload = Boolean(
-      (r?.videoBytes && r.videoBytes.byteLength > 0) ||
-      (r?.videoBlob && r.videoBlob.size > 0),
-    );
-    if (r?.id && hasPayload) {
-      byId.set(r.id, r);
+    // Merge persisted IDB records with any live in-process RAM records
+    const byId = new Map<string, PersistedRenderedVideoRecord>();
+    for (const r of records) {
+      const hasPayload = Boolean(
+        (r?.videoBytes && r.videoBytes.byteLength > 0) ||
+        (r?.videoBlob && r.videoBlob.size > 0),
+      );
+      if (r?.id && hasPayload) {
+        byId.set(r.id, r);
+      }
     }
-  }
-  for (const [id, r] of fallbackVideosStore.entries()) {
-    if (!byId.has(id) && (r?.videoBlob || r?.videoBytes)) {
-      byId.set(id, r);
+    for (const [id, r] of fallbackVideosStore.entries()) {
+      if (!byId.has(id) && (r?.videoBlob || r?.videoBytes)) {
+        byId.set(id, r);
+      }
     }
-  }
 
-  return Array.from(byId.values())
-    .sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0))
-    .map(hydrateVideoRecord);
+    return Array.from(byId.values())
+      .sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0))
+      .map(hydrateVideoRecord);
+  })();
+  inFlightLoadPersistedPromise = run;
+  try {
+    return await run;
+  } finally {
+    if (inFlightLoadPersistedPromise === run) {
+      inFlightLoadPersistedPromise = null;
+    }
+  }
 }
 
 export async function getPersistedRenderedVideoById(
   jobId: string,
 ): Promise<HydratedRenderedVideo | null> {
-  const all = await loadPersistedRenderedVideos();
-  return all.find((v) => v.id === jobId) || null;
+  if (!jobId) return null;
+  const fb = fallbackVideosStore.get(jobId);
+  if (fb && ((fb.videoBytes && fb.videoBytes.byteLength > 0) || (fb.videoBlob && fb.videoBlob.size > 0))) {
+    return hydrateVideoRecord(fb);
+  }
+  const db = await openVaultDb();
+  if (db) {
+    try {
+      const single = await readSingleRawRecordFromDb(db, jobId);
+      if (
+        single &&
+        ((single.videoBytes && single.videoBytes.byteLength > 0) ||
+          (single.videoBlob && single.videoBlob.size > 0))
+      ) {
+        return hydrateVideoRecord(single);
+      }
+    } finally {
+      db.close();
+    }
+  }
+  return null;
 }
 
 export async function getLatestPersistedClipDirectorVideo(): Promise<HydratedRenderedVideo | null> {

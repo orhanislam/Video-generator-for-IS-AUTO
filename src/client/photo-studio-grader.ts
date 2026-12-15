@@ -1458,6 +1458,15 @@ const FRAGMENT_SHADER_SRC = `
   }
 `;
 
+function isCompactMobileGpu(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent || "";
+  if (/iPhone|iPad|iPod|Android|Mobile/i.test(ua)) return true;
+  const maxTouch = Number((navigator as any).maxTouchPoints || 0);
+  if (maxTouch > 1 && /Mac/i.test(ua)) return true;
+  return false;
+}
+
 export class PhotoStudioWebGlGrader {
   private canvas: HTMLCanvasElement;
   private gl: WebGLRenderingContext | null = null;
@@ -1467,20 +1476,29 @@ export class PhotoStudioWebGlGrader {
   private uniforms: Record<string, WebGLUniformLocation | null> = {};
   private lastPhotoSource: TexImageSource | null = null;
   private lastMaskBuffer: Uint8ClampedArray | null = null;
+  private contextLost = false;
+  private readonly onContextLost = (e: Event) => {
+    e.preventDefault();
+    this.contextLost = true;
+    this.lastPhotoSource = null;
+    this.lastMaskBuffer = null;
+  };
   public readonly ready: boolean = false;
 
-  constructor(width = 1280, height = 960) {
+  constructor(width = 640, height = 480) {
     this.canvas = document.createElement("canvas");
-    this.canvas.width = width;
-    this.canvas.height = height;
+    this.canvas.width = Math.max(1, width);
+    this.canvas.height = Math.max(1, height);
+    this.canvas.addEventListener("webglcontextlost", this.onContextLost, false);
 
     try {
+      const mobile = isCompactMobileGpu();
       const gl =
         (this.canvas.getContext("webgl2", {
           preserveDrawingBuffer: true,
           alpha: false,
           antialias: false,
-          powerPreference: "high-performance",
+          powerPreference: mobile ? "default" : "high-performance",
         }) as WebGLRenderingContext | null) ||
         (this.canvas.getContext("webgl", {
           preserveDrawingBuffer: true,
@@ -1597,11 +1615,20 @@ export class PhotoStudioWebGlGrader {
   }
 
   public get maxTextureSize(): number {
-    if (!this.gl) return 4096;
+    const cap = isCompactMobileGpu() ? 2048 : 4096;
+    if (!this.gl) return cap;
     try {
-      return Number(this.gl.getParameter(this.gl.MAX_TEXTURE_SIZE)) || 4096;
+      return Math.min(cap, Number(this.gl.getParameter(this.gl.MAX_TEXTURE_SIZE)) || cap);
     } catch {
-      return 4096;
+      return cap;
+    }
+  }
+
+  public shrinkBackingStore(): void {
+    if (!isCompactMobileGpu()) return;
+    if (this.canvas.width > 1 || this.canvas.height > 1) {
+      this.canvas.width = 1;
+      this.canvas.height = 1;
     }
   }
 
@@ -1615,9 +1642,21 @@ export class PhotoStudioWebGlGrader {
     splitX = 0.5,
     forceReupload = false,
   ): HTMLCanvasElement | null {
-    if (!this.ready || !this.gl || !this.program || !this.photoTex || !this.maskTex) return null;
+    if (
+      !this.ready ||
+      this.contextLost ||
+      !this.gl ||
+      !this.program ||
+      !this.photoTex ||
+      !this.maskTex
+    ) {
+      return null;
+    }
     const gl = this.gl;
-    if (gl.isContextLost()) return null;
+    if (gl.isContextLost()) {
+      this.contextLost = true;
+      return null;
+    }
 
     if (this.canvas.width !== outWidth || this.canvas.height !== outHeight) {
       this.canvas.width = outWidth;
@@ -1730,11 +1769,17 @@ export class PhotoStudioWebGlGrader {
   }
 
   public dispose(): void {
+    this.canvas.removeEventListener("webglcontextlost", this.onContextLost, false);
     if (this.gl) {
-      if (this.photoTex) this.gl.deleteTexture(this.photoTex);
-      if (this.maskTex) this.gl.deleteTexture(this.maskTex);
-      if (this.program) this.gl.deleteProgram(this.program);
+      try {
+        if (this.photoTex) this.gl.deleteTexture(this.photoTex);
+        if (this.maskTex) this.gl.deleteTexture(this.maskTex);
+        if (this.program) this.gl.deleteProgram(this.program);
+        this.gl.getExtension("WEBGL_lose_context")?.loseContext();
+      } catch {}
     }
+    this.canvas.width = 1;
+    this.canvas.height = 1;
     this.gl = null;
     this.program = null;
     this.photoTex = null;
