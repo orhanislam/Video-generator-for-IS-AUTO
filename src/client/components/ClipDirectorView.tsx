@@ -540,6 +540,13 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
       return [paragraphs[0], paragraphs[1], paragraphs.slice(2).join(" ")];
     }
     if (paragraphs.length === 2) {
+      const p1LooksClosing =
+        /(?:цена\s*:|лизинг|първоначална\s+вноска|месечна\s+вноска|очакваме\s+ви|бизнес\s+парк|сграда\s+[бb]\s*6|под\s+капака\s+и\s+на\s+пътя)/iu.test(
+          paragraphs[1],
+        );
+      if (p1LooksClosing) {
+        return [paragraphs[0], "", paragraphs[1]];
+      }
       return [paragraphs[0], paragraphs[1], ""];
     }
     return [paragraphs[0] || "", "", ""];
@@ -2027,6 +2034,10 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     setShotPlan(res.rows);
     setShotPlanVoiceover(res.voiceoverText);
     const parts: string[] = [];
+    if (res.deduplicated.length)
+      parts.push(`Премахнати дублирани: ${res.deduplicated.length}`);
+    if (res.reordered)
+      parts.push("Подреден ред: Екстериор → Интериор → Цена и финал");
     if (res.removed.length)
       parts.push(`Премахнати (няма кадър): ${res.removed.map((t) => `„${t}“`).join(" ")}`);
     if (res.added.length) parts.push(`Добавени (за кадри без текст): ${res.added.join(" ")}`);
@@ -2369,6 +2380,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
               photos: [],
             };
 
+        const orderedClipsForPrompt = sortClipsExteriorThenInterior(clips);
         const generated = await generateBulgarianScriptWithGeminiChoice({
           car: promptCar,
           apiKey: cleanGemKey,
@@ -2376,7 +2388,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
           preset: chosenStyle,
           previousHookText: splitVoiceoverIntoThreeScenes(voiceoverText)[0],
           recognizedInteriorFeaturesBg: allDetectedInteriorFeatures,
-          recognizedClipShotsBg: buildClipShotLabelsBg(clips),
+          recognizedClipShotsBg: buildClipShotLabelsBg(orderedClipsForPrompt),
           throwOnError: true,
         });
         if (generated) {
@@ -2391,7 +2403,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
           randomize: true,
           previousHookText: splitVoiceoverIntoThreeScenes(voiceoverText)[0],
           geminiTextModel: chosenModel,
-          clipShotTags: collectClipShotTags(clips),
+          clipShotTags: collectClipShotTags(sortClipsExteriorThenInterior(clips)),
         });
         modelUsed = (res.hookMeta?.modelUsed || chosenModel) as GeminiTextModelChoice;
         nextSegmentsText = (res.segments || [])

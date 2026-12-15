@@ -423,7 +423,7 @@ export function detectVisualFeatureFromText(
     };
   }
   if (
-    /профил|силует|линии|окачван|suspension|airmatic|pasm|4x4|4matic|xdrive|quattro|4motion|awd|shadow\s+line|нощен\s+пакет|m\s+пакет|mpack/i.test(
+    /профил|силует|страничн\p{L}*\s+линии|окачван|suspension|airmatic|pasm|4x4|4matic|xdrive|quattro|4motion|awd|shadow\s+line|нощен\s+пакет|m\s+пакет|mpack/iu.test(
       low,
     )
   ) {
@@ -519,7 +519,7 @@ export function detectVisualFeatureFromText(
       preferredTags: ["int_audio", "int_door_panel", "int_detail", "int_front_seats"],
     };
   }
-  if (/вакуум|soft\s*close|кора\s+на\s+врат|бутони\s+на\s+врат/i.test(low)) {
+  if (/вакуум|soft\s*close|кора\s+на\s+врат|бутони\p{L}*\s+на\s+врат/iu.test(low)) {
     return {
       featureKey: "door_panel",
       zone: "interior",
@@ -540,7 +540,7 @@ export function detectVisualFeatureFromText(
       preferredTags: ["int_key_fob", "int_detail", "int_cockpit", "int_screen_console"],
     };
   }
-  if (/задн[иа]\s+седалк|втори\s+ред|трети\s+ред|isofix|изофикс|задна.*щора/i.test(low)) {
+  if (/задн\p{L}*\s+седалк|втори\s+ред|трети\s+ред|isofix|изофикс|задна.*щора/iu.test(low)) {
     return {
       featureKey: "rear_seats",
       zone: "interior",
@@ -1753,7 +1753,18 @@ export function buildBulgarianScriptWithMeta(
   const extPackPhrase =
     extHighlights.length > 0 ? extBridgeFn(extHighlights.slice(0, 3).join(", ")) : extFallback;
 
-  const clipDetailMentions = buildClipDetailMentionsBg(options?.clipShotTags || [], 3);
+  const extHighlightFeatureKeys = new Set(
+    extHighlights
+      .slice(0, 3)
+      .map((h) => detectVisualFeatureFromText(h, "exterior").featureKey)
+      .filter((k): k is string => Boolean(k)),
+  );
+  const clipDetailMentions = buildClipDetailMentionsBg(options?.clipShotTags || [], 6)
+    .filter((m) => {
+      const fk = detectVisualFeatureFromText(m, "exterior").featureKey;
+      return !fk || !extHighlightFeatureKeys.has(fk);
+    })
+    .slice(0, 3);
   const clipDetailPhrase =
     clipDetailMentions.length >= 2
       ? ` Вижте отблизо ${clipDetailMentions.join(", ").replace(/, ([^,]*)$/, " и $1")}.`

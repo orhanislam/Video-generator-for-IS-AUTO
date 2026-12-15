@@ -68,14 +68,157 @@ export function buildAutoShotPlan(params: Omit<TimelineParams, "shotPlan">): Sho
 }
 
 const TERMINAL_PUNCT = /[.!?…,;:—–]$/u;
+const SENTENCE_END_PUNCT = /[.!?…]$/u;
 
-/** Joins plan rows into the full voiceover (each block always ends in punctuation → clean TTS cuts). */
+type NarrativeSection =
+  | "opening"
+  | "exterior"
+  | "interior"
+  | "closing_specs"
+  | "closing_price"
+  | "closing_cta";
+
+const SECTION_RANK: Record<NarrativeSection, number> = {
+  opening: 0,
+  exterior: 1,
+  interior: 2,
+  closing_specs: 3,
+  closing_price: 4,
+  closing_cta: 5,
+};
+
+const CLOSING_CTA_RX =
+  /очакваме\s+ви|елате\s+за\s+оглед|обадете\s+се|заповядайте\s+в|свържете\s+се\s+с|не\s+чакайте|проверете\s+го\s+на\s+място|ключовете\s+ви\s+чакат|бизнес\s+парк|сграда\s+[бb]\s*6|\b0899\b/iu;
+
+const OPENING_HOOK_RX =
+  /^(?:спрете\s+да\s+скролвате|вярвате\s+ли|оценете\s+този|ново\s+попълнение|търсите\s+(?:автомобил|проверен)|представете\s+си|забравете\s+скучните|ако\s+търсите|наличен\s+във\s+варна|погледнете\s+(?:отблизо|външната|го\s+отблизо)|вижте\s+(?:този|тази|това|какво)|представяме\s+ви|безупречен\s+стил|истинският\s+лукс|когато\s+престижът|някои\s+коли|класа,\s+която|изтънчен\s+характер|мечтаете\s+за|гъвкаво\s+одобрение|с\s+едва\s+20%|прозрачни\s+условия|време\s+е\s+за\s+ъпгрейд)|запознайте\s+се\s+с\s+този|разгледайте\s+този/iu;
+
+const CLOSING_PRICE_RX =
+  /(?:^|\s)цена\s*:|цената\s+е|предлага\s+се\s+с\s+гъвкав\s+лизинг|лизинг\s+с\s+20%|първоначална\s+вноска|месечна\s+вноска|възможност\s+за\s+бартер|\bбез\s+ддс\b|\bс\s+ддс\b|\d[\d\s.,]*\s*(?:евро|eur|€)/iu;
+
+const CLOSING_SPECS_RX =
+  /^(?:под\s+капака\s+и\s+на\s+пътя|техническите\s+данни|за\s+динамиката\s+се\s+грижат|на\s+пътя\s+разчитате|автомобилът\s+съчетава|ето\s+и\s+фактите\s+под\s+капака|автомобилът\s+предлага\s+отлична\s+динамика)/iu;
+
+const CLOSING_HISTORY_FACT_RX =
+  /първи\s+собственик|един\s+собственик|сервизна\s+история|реален\s+пробег|потвърден\s+пробег|пълно\s+обслужване|всички\s+фактури/iu;
+
+const EXTERIOR_BRIDGE_RX =
+  /^(?:отвън\s+впечатлява|външната\s+визия|екстериорът\s+(?:веднага|впечатлява)|само\s+погледнете\s+външните|отвън\s+(?:автомобилът|силуетът)|линиите\s+на\s+купето)/iu;
+
+const INTERIOR_OPENING_RX =
+  /^(?:влизаме\s+вътре|отваряме\s+вратата|вътре\s+(?:в\s+(?:салона|кабината)|ви\s+посреща|има)|погледнете\s+интериора|а\s+вътре\s+в\s+салона|настанете\s+се\s+удобно|отвътре\s+автомобилът|в\s+интериора)/iu;
+
+function normalizeSentenceKey(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+}
+
+function classifySentenceSection(
+  text: string,
+  opts: {
+    zone: PhotoZone;
+    featureKey: string | null;
+    isFirstInScript: boolean;
+    inClosingParagraph: boolean;
+    isTemplate: boolean;
+  },
+): NarrativeSection {
+  if (CLOSING_CTA_RX.test(text)) return "closing_cta";
+  if (!opts.isTemplate && opts.zone !== "interior") {
+    if (OPENING_HOOK_RX.test(text)) return "opening";
+    if (
+      opts.isFirstInScript &&
+      !CLOSING_PRICE_RX.test(text) &&
+      !CLOSING_SPECS_RX.test(text) &&
+      opts.featureKey === null
+    ) {
+      return "opening";
+    }
+  }
+  if (CLOSING_PRICE_RX.test(text)) return "closing_price";
+  if (CLOSING_SPECS_RX.test(text)) return "closing_specs";
+  if (
+    !opts.isTemplate &&
+    opts.zone !== "interior" &&
+    ((opts.inClosingParagraph &&
+      (opts.featureKey === null || opts.featureKey === "power" || opts.featureKey === "engine")) ||
+      (opts.featureKey === null && CLOSING_HISTORY_FACT_RX.test(text)))
+  ) {
+    return "closing_specs";
+  }
+  if (opts.zone === "interior") return "interior";
+  return "exterior";
+}
+
+function sceneBucketForRow(
+  row: Pick<ShotPlanRow, "text" | "zone">,
+  rowIndex: number,
+): "exterior" | "interior" | "closing" {
+  const t = row.text.replace(/\s+/g, " ").trim();
+  const feat = detectVisualFeatureFromText(t, row.zone ?? "exterior");
+  const sec = classifySentenceSection(t, {
+    zone: feat.featureKey ? feat.zone : (row.zone ?? feat.zone),
+    featureKey: feat.featureKey,
+    isFirstInScript: rowIndex === 0,
+    inClosingParagraph: false,
+    isTemplate: false,
+  });
+  if (sec === "interior") return "interior";
+  if (sec === "closing_specs" || sec === "closing_price" || sec === "closing_cta") return "closing";
+  return "exterior";
+}
+
+/**
+ * Joins plan rows into the full voiceover:
+ * - preserves mid-sentence clause splits (no spurious `.` before lowercase continuations like "и ..." / "с ...");
+ * - ends complete blocks with punctuation for clean TTS cuts;
+ * - keeps `\n\n` breaks between Exterior, Interior, and Closing sections so the 3-scene editor stays intact.
+ */
 export function joinShotPlanText(rows: ReadonlyArray<ShotPlanRow>): string {
-  return rows
-    .map((r) => r.text.replace(/\s+/g, " ").trim())
-    .filter(Boolean)
-    .map((t) => (TERMINAL_PUNCT.test(t) ? t : `${t}.`))
-    .join(" ");
+  const cleaned = rows
+    .map((r, i) => ({
+      text: r.text.replace(/\s+/g, " ").trim(),
+      bucket: sceneBucketForRow(r, i),
+    }))
+    .filter((item) => item.text.length > 0);
+  if (cleaned.length === 0) return "";
+
+  let out = "";
+  for (let i = 0; i < cleaned.length; i++) {
+    const cur = cleaned[i];
+    const next = cleaned[i + 1];
+    const nextContinuesSentence = Boolean(
+      next && !TERMINAL_PUNCT.test(cur.text) && /^[\p{Ll}]/u.test(next.text),
+    );
+    const piece = nextContinuesSentence || TERMINAL_PUNCT.test(cur.text) ? cur.text : `${cur.text}.`;
+    out += piece;
+    if (next) {
+      const breakParagraph =
+        !nextContinuesSentence &&
+        SENTENCE_END_PUNCT.test(piece) &&
+        cur.bucket !== next.bucket;
+      out += breakParagraph ? "\n\n" : " ";
+    }
+  }
+  return out;
+}
+
+/** Returns 0-based indices of rows whose text duplicates an earlier row in the shot plan. */
+export function findDuplicateShotPlanRowIndices(rows: ReadonlyArray<ShotPlanRow>): number[] {
+  const seen = new Set<string>();
+  const dups: number[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    const key = normalizeSentenceKey(rows[i].text);
+    if (key.length < 4) continue;
+    if (seen.has(key)) {
+      dups.push(i);
+    } else {
+      seen.add(key);
+    }
+  }
+  return dups;
 }
 
 function collapse(t: string): string {
@@ -345,7 +488,7 @@ export function formatShotPlanAsText(
 /** Neutral Bulgarian sentence per recognised shot — used when a clip has nothing said about it yet. */
 export const SHOT_TEMPLATE_SENTENCES_BG: Partial<Record<PhotoShotTag, string>> = {
   ext_front_hero: "Строгият и динамичен дизайн отпред веднага привлича погледа.",
-  ext_front_34: "Автомобилът впечатлява с изразителни линии и силно присъствие на пътя.",
+  ext_front_34: "Автомобилът впечатлява с динамична визия и силно присъствие на пътя.",
   ext_side_profile: "Страничният профил подчертава елегантния силует на автомобила.",
   ext_rear: "Отзад колата изглежда също толкова внушително.",
   ext_rear_34: "Отзад линиите са завършени и добре балансирани.",
@@ -355,7 +498,7 @@ export const SHOT_TEMPLATE_SENTENCES_BG: Partial<Record<PhotoShotTag, string>> =
   ext_taillight: "Задните стопове придават запомнящ се нощен силует.",
   ext_grille: "Предната решетка добавя характер на лицето на автомобила.",
   ext_mirror: "Външните огледала са удобни и добре интегрирани в дизайна.",
-  ext_roof: "Покривът допълва чистите линии на автомобила.",
+  ext_roof: "Панорамният покрив допълва елегантния облик на автомобила.",
   ext_engine: "Под капака работи надежден двигател.",
   ext_exhaust: "Ауспусите и дифузьорът допълват силуета отзад.",
   ext_detail: "Всеки детайл по екстериора е изпипан.",
@@ -368,13 +511,94 @@ export const SHOT_TEMPLATE_SENTENCES_BG: Partial<Record<PhotoShotTag, string>> =
   int_climate: "Климатроникът поддържа комфортна температура в салона.",
   int_front_seats: "Предните седалки са удобни и добре поддържат тялото.",
   int_rear_seats: "Задните седалки предлагат комфорт за пътниците.",
-  int_door_panel: "Вратите са с удобни и лесно достъпни бутони.",
+  int_door_panel: "Бутоните на вратите в салона са удобно и ергономично разположени.",
   int_audio: "Озвучителната система предлага богат и ясен звук.",
   int_ambient: "Амбиентното осветление създава уютна атмосфера в салона.",
   int_sunroof: "Панорамата отвътре прави салона светъл и просторен.",
   int_trunk: "Багажникът е просторен и практичен.",
   int_key_fob: "Автомобилът се предава с ключове и документи.",
   int_detail: "Интериорът е изпипан до най-малкия детайл.",
+};
+
+/** Legacy template sentences (kept for deduplicating previously saved scripts). */
+const LEGACY_TEMPLATE_KEY_TO_TAG: Array<[string, PhotoShotTag]> = [
+  ["Автомобилът впечатлява с изразителни линии и силно присъствие на пътя.", "ext_front_34"],
+  ["Покривът допълва чистите линии на автомобила.", "ext_roof"],
+  ["Вратите са с удобни и лесно достъпни бутони.", "int_door_panel"],
+];
+
+const TEMPLATE_KEY_TO_TAG = new Map<string, PhotoShotTag>([
+  ...LEGACY_TEMPLATE_KEY_TO_TAG.map(
+    ([sentence, tag]) => [normalizeSentenceKey(sentence), tag] as const,
+  ),
+  ...(Object.entries(SHOT_TEMPLATE_SENTENCES_BG) as Array<[PhotoShotTag, string | undefined]>)
+    .filter((entry): entry is [PhotoShotTag, string] => Boolean(entry[1]))
+    .map(([tag, sentence]) => [normalizeSentenceKey(sentence), tag] as const),
+]);
+
+/** Natural automotive walkaround order (Front → Side → Wheels/Brakes → Rear → Cabin → Trunk). */
+const TAG_WALKAROUND_RANK: Record<PhotoShotTag, number> = {
+  ext_front_hero: 1,
+  ext_front_34: 2,
+  ext_grille: 3,
+  ext_headlight: 4,
+  ext_side_profile: 5,
+  ext_mirror: 5.5,
+  ext_wheel: 6,
+  ext_brakes: 6.5,
+  ext_rear_34: 7,
+  ext_rear: 8,
+  ext_taillight: 9,
+  ext_exhaust: 10,
+  ext_engine: 11,
+  ext_roof: 12,
+  ext_detail: 13,
+  int_cockpit: 20,
+  int_hud: 21,
+  int_gauges: 22,
+  int_screen_console: 23,
+  int_camera_screen: 24,
+  int_gear_climate: 25,
+  int_climate: 25.5,
+  int_front_seats: 26,
+  int_door_panel: 27,
+  int_audio: 28,
+  int_ambient: 28.5,
+  int_sunroof: 29,
+  int_rear_seats: 30,
+  int_trunk: 31,
+  int_key_fob: 31.5,
+  int_detail: 32,
+};
+
+const FEATURE_WALKAROUND_RANK: Record<string, number> = {
+  grille: 3,
+  headlights: 4,
+  side_profile: 5,
+  mirrors: 5.5,
+  wheels: 6,
+  brakes: 6.5,
+  rear_ext: 7.5,
+  taillights: 9,
+  exhaust: 10,
+  engine: 11,
+  power: 11,
+  roof: 12,
+  cockpit: 20,
+  head_up: 21,
+  gauges: 22,
+  screen_media: 23,
+  camera_screen: 24,
+  gear_climate: 25,
+  climate: 25.5,
+  front_seats: 26,
+  door_panel: 27,
+  door_audio_memory: 28,
+  ambient: 28.5,
+  sunroof_interior: 29,
+  rear_seats: 30,
+  trunk: 31,
+  keys: 31.5,
 };
 
 /** Wide full-car exterior shots — they illustrate any generic exterior sentence. */
@@ -396,13 +620,267 @@ function clipAcceptsFeature(
   return clipMatchesSpokenFeature(feat, clip, bestCloseness);
 }
 
+const CLAUSE_SPLIT_CONNECTORS = new Set([
+  "и",
+  "плюс",
+  "както",
+  "също",
+  "с",
+  "със",
+  "а",
+  "като",
+  "но",
+]);
+
+type VisualClause = {
+  text: string;
+  feat: ReturnType<typeof detectVisualFeatureFromText>;
+};
+
+function splitPhraseByDistinctVisualFeatures(
+  phrase: string,
+  baseZone: PhotoZone,
+): VisualClause[] {
+  const tokens = phrase.trim().split(/\s+/).filter(Boolean);
+  if (tokens.length >= 3) {
+    for (let k = 1; k < tokens.length - 1; k++) {
+      const rawTok = tokens[k].trim();
+      const cleanTok = rawTok.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "").toLowerCase();
+      const isSepSym = /^[-–—/+]$/.test(rawTok);
+      if (CLAUSE_SPLIT_CONNECTORS.has(cleanTok) || isSepSym) {
+        const prevClean = tokens[k - 1].replace(/[^\p{L}\p{N}]/gu, "").toLowerCase();
+        if (
+          cleanTok === "и" &&
+          /^(?:сто|двеста|триста|четиристотин|петстотин|хиляда|хиляди|\d+)$/iu.test(prevClean)
+        ) {
+          continue;
+        }
+        const leftText = tokens.slice(0, k).join(" ");
+        const rightText = tokens.slice(k).join(" ");
+        const leftFeat = detectVisualFeatureFromText(leftText, baseZone);
+        const rightFeat = detectVisualFeatureFromText(rightText, leftFeat.zone);
+        const distinctFeatures =
+          leftFeat.featureKey !== null &&
+          rightFeat.featureKey !== null &&
+          leftFeat.featureKey !== rightFeat.featureKey;
+        const introThenFeature =
+          (cleanTok === "с" || cleanTok === "със" || cleanTok === "и") &&
+          k >= 4 &&
+          tokens.length - k >= 2 &&
+          leftFeat.featureKey === null &&
+          rightFeat.featureKey !== null;
+        if (distinctFeatures || introThenFeature) {
+          return [
+            { text: leftText, feat: leftFeat },
+            ...splitPhraseByDistinctVisualFeatures(rightText, leftFeat.zone),
+          ];
+        }
+      }
+    }
+  }
+  return [{ text: phrase.trim(), feat: detectVisualFeatureFromText(phrase, baseZone) }];
+}
+
+function extractSentenceVisualClauses(sentence: string, fallbackZone: PhotoZone): VisualClause[] {
+  const rough = sentence
+    .split(/(?<=[,;—–:]+)\s+/u)
+    .map((c) => c.trim())
+    .filter(Boolean);
+  let zone = fallbackZone;
+  const out: VisualClause[] = [];
+  for (const rc of rough) {
+    const subs = splitPhraseByDistinctVisualFeatures(rc, zone);
+    for (const s of subs) {
+      zone = s.feat.zone;
+      out.push(s);
+    }
+  }
+  return out;
+}
+
+const LIST_LEAD_IN_RX =
+  /^(.*?(?:впечатлява\s+с(?:ъс)?|изпъква\s+с(?:ъс)?|хваща\s+окото\s+с(?:ъс)?|оборудван\s+с(?:ъс)?|се\s+допълват\s+отлично\s+от|външните\s+детайли\s*[—–\-:]|разполагате\s+с(?:ъс)?|ви\s+очакват|имате|салон\p{L}*\s+(?:е\s+)?с(?:ъс)?|получавате|ви\s+посрещат|на\s+разположение\s+са|технологии\s*:|вижте\s+отблизо|има|предлага))\s+(.+)$/iu;
+
+function splitListItemOnDistinctConjunction(item: string, baseZone: PhotoZone): string[] {
+  const trimmed = item.trim();
+  if (!trimmed) return [];
+  const words = trimmed.split(/\s+/);
+  if (words.length < 3) return [trimmed];
+  for (let k = 1; k < words.length - 1; k++) {
+    const clean = words[k].replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "").toLowerCase();
+    if (clean !== "и" && clean !== "плюс" && clean !== "с" && clean !== "със") continue;
+    const prev = words[k - 1].replace(/[^\p{L}\p{N}]/gu, "").toLowerCase();
+    if (
+      clean === "и" &&
+      /^(?:сто|двеста|триста|четиристотин|петстотин|хиляда|хиляди|\d+)$/iu.test(prev)
+    ) {
+      continue;
+    }
+    const left = words.slice(0, k).join(" ").trim();
+    const right = words.slice(k + 1).join(" ").trim();
+    if (!left || !right) continue;
+    const lf = detectVisualFeatureFromText(left, baseZone);
+    const rf = detectVisualFeatureFromText(right, lf.zone);
+    if (lf.featureKey && rf.featureKey && lf.featureKey !== rf.featureKey) {
+      return [left, ...splitListItemOnDistinctConjunction(right, lf.zone)];
+    }
+  }
+  return [trimmed];
+}
+
+function fixPrepositionBeforeWord(prefix: string, nextPhrase: string): string {
+  const startsWithSZ = /^[сзs]/iu.test(nextPhrase.trim());
+  if (/\sсъс$/iu.test(prefix) && !startsWithSZ) {
+    return prefix.replace(/\sсъс$/iu, " с");
+  }
+  if (/\sс$/iu.test(prefix) && startsWithSZ) {
+    return prefix.replace(/\sс$/iu, " със");
+  }
+  return prefix;
+}
+
+function allFeatureClausesSupported(
+  sentence: string,
+  fallbackZone: PhotoZone,
+  clips: ReadonlyArray<AlignClip>,
+  bestCloseness: number,
+): boolean {
+  const clauses = extractSentenceVisualClauses(sentence, fallbackZone);
+  return clauses.every(
+    (cl) => !cl.feat.featureKey || clips.some((c) => clipAcceptsFeature(cl.feat, c, bestCloseness)),
+  );
+}
+
+/**
+ * Checks a sentence's visual features against uploaded clips:
+ * - if all mentioned features are shown, keeps the sentence intact;
+ * - if none are shown, drops the sentence;
+ * - if it's a multi-feature list with a mix of shown & unshown features, cleanly prunes only the unshown items.
+ */
+function pruneUnsupportedFeaturesFromSentence(
+  sentence: string,
+  fallbackZone: PhotoZone,
+  clips: ReadonlyArray<AlignClip>,
+  bestCloseness: number,
+): { text: string | null; removed: string[] } {
+  const clauses = extractSentenceVisualClauses(sentence, fallbackZone);
+  const featClauses = clauses.filter((cl) => cl.feat.featureKey !== null);
+  if (featClauses.length === 0) return { text: sentence, removed: [] };
+
+  const supported = featClauses.filter((cl) =>
+    clips.some((c) => clipAcceptsFeature(cl.feat, c, bestCloseness)),
+  );
+  if (supported.length === featClauses.length) return { text: sentence, removed: [] };
+  if (supported.length === 0) return { text: null, removed: [sentence] };
+
+  const endPunct = sentence.match(/[.!?…]+$/)?.[0] || ".";
+  const body = sentence.replace(/[.!?…]+$/, "").trim();
+
+  const listMatch = body.match(LIST_LEAD_IN_RX);
+  if (listMatch) {
+    const rawPrefix = listMatch[1].trim();
+    const rawRest = listMatch[2].trim();
+    const rawItems = rawRest
+      .split(/\s*,\s*|\s+както\s+и\s+/iu)
+      .map((x) => x.trim())
+      .filter(Boolean)
+      .flatMap((x) => splitListItemOnDistinctConjunction(x, fallbackZone));
+
+    if (rawItems.length >= 2) {
+      const keptItems: string[] = [];
+      const droppedItems: string[] = [];
+      for (const item of rawItems) {
+        if (allFeatureClausesSupported(item, fallbackZone, clips, bestCloseness)) {
+          keptItems.push(item);
+        } else {
+          droppedItems.push(item);
+        }
+      }
+      if (keptItems.length > 0 && droppedItems.length > 0) {
+        const joinedItems =
+          keptItems.length === 1
+            ? keptItems[0]
+            : `${keptItems.slice(0, -1).join(", ")} и ${keptItems[keptItems.length - 1]}`;
+        const fixedPrefix = fixPrepositionBeforeWord(rawPrefix, joinedItems);
+        const rebuilt = `${fixedPrefix} ${joinedItems}${endPunct}`.replace(/\s{2,}/g, " ").trim();
+        if (allFeatureClausesSupported(rebuilt, fallbackZone, clips, bestCloseness)) {
+          return { text: rebuilt, removed: droppedItems };
+        }
+      }
+    }
+  }
+
+  // Fallback for two independent clauses separated by `;`, `—`, or `, а `
+  const parts = body
+    .split(/\s*[;—–]\s*|\s*,\s+(?=а\s|докато\s)/iu)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length >= 2) {
+    const keptParts: string[] = [];
+    const droppedParts: string[] = [];
+    for (const p of parts) {
+      if (allFeatureClausesSupported(p, fallbackZone, clips, bestCloseness)) {
+        keptParts.push(p);
+      } else {
+        droppedParts.push(p);
+      }
+    }
+    if (keptParts.length > 0 && droppedParts.length > 0) {
+      const cleanedFirst = keptParts[0].replace(/^(?:а|и|но|докато)\s+/iu, "").trim();
+      if (cleanedFirst.split(/\s+/).filter(Boolean).length >= 2) {
+        const cap = cleanedFirst.charAt(0).toUpperCase() + cleanedFirst.slice(1);
+        const rebuilt = [cap, ...keptParts.slice(1)].join(" — ") + endPunct;
+        if (allFeatureClausesSupported(rebuilt, fallbackZone, clips, bestCloseness)) {
+          return { text: rebuilt, removed: droppedParts };
+        }
+      }
+    }
+  }
+
+  return { text: null, removed: [sentence] };
+}
+
+function computeSentenceOrderRank(
+  text: string,
+  section: NarrativeSection,
+  featureKey: string | null,
+  shotTag?: PhotoShotTag,
+): number {
+  if (section === "opening") return 0;
+  if (section === "exterior") {
+    if (EXTERIOR_BRIDGE_RX.test(text)) return 2.5;
+    if (shotTag && TAG_WALKAROUND_RANK[shotTag] !== undefined) return TAG_WALKAROUND_RANK[shotTag];
+    if (featureKey && FEATURE_WALKAROUND_RANK[featureKey] !== undefined) {
+      return FEATURE_WALKAROUND_RANK[featureKey];
+    }
+    return 13;
+  }
+  if (section === "interior") {
+    if (INTERIOR_OPENING_RX.test(text) && !TEMPLATE_KEY_TO_TAG.has(normalizeSentenceKey(text))) {
+      return 19;
+    }
+    if (shotTag && TAG_WALKAROUND_RANK[shotTag] !== undefined) return TAG_WALKAROUND_RANK[shotTag];
+    if (featureKey && FEATURE_WALKAROUND_RANK[featureKey] !== undefined) {
+      return FEATURE_WALKAROUND_RANK[featureKey];
+    }
+    return 32;
+  }
+  if (section === "closing_specs") return 40;
+  if (section === "closing_price") return 50;
+  return 60;
+}
+
 export interface AlignTextResult {
   rows: ShotPlanRow[];
   voiceoverText: string;
   /** Sentences written for clips that had nothing said about them. */
   added: string[];
-  /** Sentences removed because no uploaded clip shows what they talk about. */
+  /** Sentences (or list items) removed because no uploaded clip shows what they talk about. */
   removed: string[];
+  /** Duplicate or redundant template sentences cleaned up during alignment. */
+  deduplicated: string[];
+  /** True when kept sentences were reordered into proper Exterior → Interior → Closing narrative order. */
+  reordered: boolean;
   /** Clips the recogniser could not identify (no sentence can be written for them). */
   unrecognizedClips: number;
   /** Rows whose clip still does not match the words after alignment (should be 0). */
@@ -410,10 +888,14 @@ export interface AlignTextResult {
 }
 
 /**
- * Rewrites the narration so it only talks about what the uploaded clips show:
- *  - sentences about a feature that no clip shows are removed (reported, nothing silently lost);
- *  - every recognised clip that has no sentence gets a neutral one (e.g. ambient lighting → "Амбиентното осветление…");
- *  - the result is bound to the clips again via the automatic shot plan.
+ * Rewrites and orders the narration so it cleanly follows the uploaded clips:
+ *  - removes duplicate / redundant sentences (never repeats the same shot sentence twice);
+ *  - removes sentences (or unsupported list items) about features no clip shows;
+ *  - adds at most ONE unique neutral sentence per uncovered visual feature / shot tag (never duplicates
+ *    when several clips show the same angle, e.g. multiple rear clips);
+ *  - orders all sentences into the natural car-reel arc: Opening Hook → Exterior walkaround →
+ *    Interior tour → Specs & History → Price & Leasing → Call-to-Action (always last);
+ *  - preserves 3-scene `\n\n` paragraph breaks and binds the result to clips via the automatic shot plan.
  */
 export function alignScriptTextToClips(
   params: Omit<TimelineParams, "shotPlan"> & { powerHp?: number | null },
@@ -425,70 +907,310 @@ export function alignScriptTextToClips(
     ...clips.map((c) => rankClipCloseness(c.shotTag, c.subjectWidthRatio)),
     0,
   );
-  const sentences = (params.voiceoverText || "")
-    .split(/(?<=[.!?…])\s+/u)
-    .map((s) => s.trim())
+
+  // Parse paragraphs & sentences while preserving paragraph zone context
+  const rawParagraphs = (params.voiceoverText || "")
+    .split(/\n{2,}/)
+    .map((p) => p.trim())
     .filter(Boolean);
 
-  // 1) drop sentences that talk about something no clip shows
-  const kept: string[] = [];
-  const removed: string[] = [];
-  for (const s of sentences) {
-    const feat = detectVisualFeatureFromText(s, "exterior");
-    if (feat.featureKey && !clips.some((c) => clipAcceptsFeature(feat, c, bestCloseness))) {
-      removed.push(s);
-    } else {
-      kept.push(s);
+  interface ParsedSentence {
+    text: string;
+    fallbackZone: PhotoZone;
+    isFirstInScript: boolean;
+    inClosingParagraph: boolean;
+    origIdx: number;
+  }
+
+  const parsedSentences: ParsedSentence[] = [];
+  let runningZone: PhotoZone = "exterior";
+  for (let pIdx = 0; pIdx < rawParagraphs.length; pIdx++) {
+    const inClosingParagraph = rawParagraphs.length >= 3 && pIdx === rawParagraphs.length - 1;
+    if (inClosingParagraph) runningZone = "exterior";
+    const sents = rawParagraphs[pIdx]
+      .split(/(?<=[.!?…])\s+/u)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const s of sents) {
+      const detected = detectVisualFeatureFromText(s, runningZone);
+      const sentenceZone = detected.zone;
+      parsedSentences.push({
+        text: s,
+        fallbackZone: sentenceZone,
+        isFirstInScript: parsedSentences.length === 0,
+        inClosingParagraph,
+        origIdx: parsedSentences.length,
+      });
+      runningZone = sentenceZone;
     }
   }
 
-  // 2) which clips are already illustrated by a kept sentence?
-  const feats = kept.map((s) => ({ s, feat: detectVisualFeatureFromText(s, "exterior") }));
-  const genericExt = feats.filter((f) => !f.feat.featureKey && f.feat.zone === "exterior").length;
-  const covered = new Set<string>();
-  for (const c of clips) {
-    if (feats.some((f) => clipAcceptsFeature(f.feat, c, bestCloseness))) covered.add(c.clipId);
+  interface OrderedSentence {
+    text: string;
+    zone: PhotoZone;
+    section: NarrativeSection;
+    orderRank: number;
+    clauses: VisualClause[];
+    featureKey: string | null;
+    templateTag?: PhotoShotTag;
+    origIdx: number;
+    isAdded: boolean;
   }
-  let unrecognizedClips = 0;
-  const added: Array<{ zone: PhotoZone; text: string }> = [];
+
+  // 1) Drop exact duplicates & remove/prune spoken features that no uploaded clip shows
+  const keptRaw: OrderedSentence[] = [];
+  const removed: string[] = [];
+  const deduplicated: string[] = [];
+  const seenNormalized = new Set<string>();
+
+  for (const ps of parsedSentences) {
+    const rawKey = normalizeSentenceKey(ps.text);
+    if (!rawKey) continue;
+    if (seenNormalized.has(rawKey)) {
+      deduplicated.push(ps.text);
+      continue;
+    }
+
+    const templateTag = TEMPLATE_KEY_TO_TAG.get(rawKey);
+    const primaryFeat = detectVisualFeatureFromText(ps.text, ps.fallbackZone);
+    const initialSection = classifySentenceSection(ps.text, {
+      zone: templateTag ? (inferZoneFromShotTag(templateTag) ?? primaryFeat.zone) : primaryFeat.zone,
+      featureKey: primaryFeat.featureKey,
+      isFirstInScript: ps.isFirstInScript,
+      inClosingParagraph: ps.inClosingParagraph,
+      isTemplate: Boolean(templateTag),
+    });
+
+    // Opening hooks, price/leasing offers & CTAs are protected from accidental deletion
+    const protectSentence =
+      initialSection === "opening" ||
+      initialSection === "closing_price" ||
+      initialSection === "closing_cta";
+
+    let finalText: string | null = ps.text;
+    if (!protectSentence) {
+      const pruned = pruneUnsupportedFeaturesFromSentence(
+        ps.text,
+        ps.fallbackZone,
+        clips,
+        bestCloseness,
+      );
+      finalText = pruned.text;
+      if (pruned.removed.length > 0) removed.push(...pruned.removed);
+    }
+    if (!finalText) continue;
+
+    const finalKey = normalizeSentenceKey(finalText);
+    if (!finalKey) continue;
+    if (seenNormalized.has(finalKey)) {
+      deduplicated.push(finalText);
+      continue;
+    }
+    seenNormalized.add(finalKey);
+
+    const finalTemplateTag = TEMPLATE_KEY_TO_TAG.get(finalKey);
+    const clauses = extractSentenceVisualClauses(finalText, ps.fallbackZone);
+    const firstFeatureClause = clauses.find((cl) => cl.feat.featureKey !== null);
+    const zone: PhotoZone = finalTemplateTag
+      ? (inferZoneFromShotTag(finalTemplateTag) ?? ps.fallbackZone)
+      : (firstFeatureClause?.feat.zone ??
+        detectVisualFeatureFromText(finalText, ps.fallbackZone).zone);
+    const featureKey = firstFeatureClause?.feat.featureKey ?? null;
+    const section = classifySentenceSection(finalText, {
+      zone,
+      featureKey,
+      isFirstInScript: ps.isFirstInScript,
+      inClosingParagraph: ps.inClosingParagraph,
+      isTemplate: Boolean(finalTemplateTag),
+    });
+    const orderRank = computeSentenceOrderRank(finalText, section, featureKey, finalTemplateTag);
+
+    keptRaw.push({
+      text: finalText,
+      zone,
+      section,
+      orderRank,
+      clauses,
+      featureKey,
+      templateTag: finalTemplateTag,
+      origIdx: ps.origIdx,
+      isAdded: false,
+    });
+  }
+
+  // 1b) Remove redundant template sentences whose visual feature or tag is already covered
+  //     by a richer custom sentence OR an earlier template sentence (e.g. both ext_rear & ext_rear_34 templates!)
+  const richFeatureKeys = new Set<string>();
+  for (const item of keptRaw) {
+    if (item.templateTag) continue;
+    for (const cl of item.clauses) {
+      if (cl.feat.featureKey) richFeatureKeys.add(cl.feat.featureKey);
+    }
+  }
+  const seenTemplateFeatures = new Set<string>();
+  const seenTemplateTags = new Set<PhotoShotTag>();
+  const kept: OrderedSentence[] = [];
+  for (const item of keptRaw) {
+    if (item.templateTag) {
+      const dupByRich = Boolean(item.featureKey && richFeatureKeys.has(item.featureKey));
+      const dupByTemplateFeature = Boolean(
+        item.featureKey && seenTemplateFeatures.has(item.featureKey),
+      );
+      const dupByTemplateTag = seenTemplateTags.has(item.templateTag);
+      if (dupByRich || dupByTemplateFeature || dupByTemplateTag) {
+        deduplicated.push(item.text);
+        continue;
+      }
+      if (item.featureKey) seenTemplateFeatures.add(item.featureKey);
+      seenTemplateTags.add(item.templateTag);
+    }
+    kept.push(item);
+  }
+
+  // 2) Determine which clips & features are ALREADY covered by kept sentences (at clause level!)
+  const coveredClipIds = new Set<string>();
+  const coveredFeatureKeys = new Set<string>();
+  const coveredTags = new Set<PhotoShotTag>();
+  const seenFinalNorms = new Set<string>();
+
+  for (const item of kept) {
+    seenFinalNorms.add(normalizeSentenceKey(item.text));
+    if (item.templateTag) {
+      coveredTags.add(item.templateTag);
+      for (const c of clips) {
+        if (c.shotTag === item.templateTag) coveredClipIds.add(c.clipId);
+      }
+    }
+    for (const cl of item.clauses) {
+      if (cl.feat.featureKey) {
+        coveredFeatureKeys.add(cl.feat.featureKey);
+        for (const c of clips) {
+          if (clipAcceptsFeature(cl.feat, c, bestCloseness)) coveredClipIds.add(c.clipId);
+        }
+      }
+    }
+  }
+
+  const genericExt = kept.filter((item) => !item.featureKey && item.zone === "exterior").length;
   let wideLeft = genericExt;
-  for (const c of clips) {
-    if (covered.has(c.clipId)) continue;
+
+  // Iterate clips in natural walkaround order so wide-slot consumption & added sentences follow Front → Rear → Cabin
+  const clipsInWalkaroundOrder = [...clips].sort((a, b) => {
+    const ra = a.shotTag ? (TAG_WALKAROUND_RANK[a.shotTag] ?? 15) : 99;
+    const rb = b.shotTag ? (TAG_WALKAROUND_RANK[b.shotTag] ?? 15) : 99;
+    if (ra !== rb) return ra - rb;
+    return a.clipIndex - b.clipIndex;
+  });
+
+  let unrecognizedClips = 0;
+  const added: OrderedSentence[] = [];
+  for (const c of clipsInWalkaroundOrder) {
+    if (coveredClipIds.has(c.clipId)) continue;
     if (!c.shotTag) {
       unrecognizedClips++;
       continue;
     }
-    if (WIDE_EXTERIOR_TAGS.has(c.shotTag)) {
-      if (wideLeft > 0) {
-        wideLeft--;
-        continue;
-      }
+    if (coveredTags.has(c.shotTag)) {
+      coveredClipIds.add(c.clipId);
+      continue;
     }
+    if (WIDE_EXTERIOR_TAGS.has(c.shotTag) && wideLeft > 0) {
+      wideLeft--;
+      coveredClipIds.add(c.clipId);
+      continue;
+    }
+
     let text = SHOT_TEMPLATE_SENTENCES_BG[c.shotTag];
     if (!text) continue;
     if (c.shotTag === "ext_engine" && params.powerHp && params.powerHp > 0) {
       text = `Под капака работи двигател с ${Math.round(params.powerHp)} конски сили.`;
     }
-    added.push({ zone: inferZoneFromShotTag(c.shotTag) ?? "exterior", text });
-  }
+    const norm = normalizeSentenceKey(text);
+    const zone: PhotoZone = inferZoneFromShotTag(c.shotTag) ?? "exterior";
+    const addedFeat = detectVisualFeatureFromText(text, zone);
 
-  // 3) insert the new sentences where their zone is spoken about
-  const out = feats.map((f) => ({ text: f.s, zone: f.feat.zone }));
-  for (const a of added) {
-    let at = -1;
-    for (let i = out.length - 1; i >= 0; i--) {
-      if (out[i].zone === a.zone) {
-        at = i + 1;
-        break;
+    // Never add a duplicate sentence or a second sentence for an already-covered visual feature
+    if (seenFinalNorms.has(norm)) {
+      coveredTags.add(c.shotTag);
+      coveredClipIds.add(c.clipId);
+      continue;
+    }
+    if (addedFeat.featureKey && coveredFeatureKeys.has(addedFeat.featureKey)) {
+      coveredTags.add(c.shotTag);
+      coveredClipIds.add(c.clipId);
+      continue;
+    }
+
+    const section: NarrativeSection = zone === "interior" ? "interior" : "exterior";
+    const orderRank = computeSentenceOrderRank(text, section, addedFeat.featureKey, c.shotTag);
+    added.push({
+      text,
+      zone,
+      section,
+      orderRank,
+      clauses: [{ text, feat: addedFeat }],
+      featureKey: addedFeat.featureKey,
+      templateTag: c.shotTag,
+      origIdx: 10_000 + added.length,
+      isAdded: true,
+    });
+
+    // Immediately mark this tag, feature, and ALL matching clips as covered so no duplicate sentence is added
+    seenFinalNorms.add(norm);
+    coveredTags.add(c.shotTag);
+    coveredClipIds.add(c.clipId);
+    for (const other of clips) {
+      if (other.shotTag === c.shotTag) coveredClipIds.add(other.clipId);
+    }
+    if (addedFeat.featureKey) {
+      coveredFeatureKeys.add(addedFeat.featureKey);
+      for (const other of clips) {
+        if (clipAcceptsFeature(addedFeat, other, bestCloseness)) coveredClipIds.add(other.clipId);
       }
     }
-    if (at < 0) {
-      at = a.zone === "exterior" ? 0 : Math.max(0, out.length - (out.length > 1 ? 1 : 0));
-    }
-    out.splice(at, 0, { text: a.text, zone: a.zone });
   }
 
-  const voiceoverText = out.map((o) => o.text).join(" ");
+  // 3) Order all sentences cleanly: Opening → Exterior walkaround → Interior tour → Specs → Price → CTA
+  const combined = [...kept, ...added];
+  combined.sort((a, b) => {
+    const sa = SECTION_RANK[a.section];
+    const sb = SECTION_RANK[b.section];
+    if (sa !== sb) return sa - sb;
+    if (a.section === "exterior" || a.section === "interior") {
+      if (a.orderRank !== b.orderRank) return a.orderRank - b.orderRank;
+    }
+    return a.origIdx - b.origIdx;
+  });
+
+  const keptOrigAfterSort = combined.filter((x) => !x.isAdded).map((x) => x.origIdx);
+  let reordered = false;
+  for (let i = 1; i < keptOrigAfterSort.length; i++) {
+    if (keptOrigAfterSort[i] < keptOrigAfterSort[i - 1]) {
+      reordered = true;
+      break;
+    }
+  }
+
+  // Assemble into clean 3-scene paragraphs (Exterior \n\n Interior \n\n Closing)
+  const extSceneText = combined
+    .filter((x) => x.section === "opening" || x.section === "exterior")
+    .map((x) => x.text)
+    .join(" ");
+  const intSceneText = combined
+    .filter((x) => x.section === "interior")
+    .map((x) => x.text)
+    .join(" ");
+  const closingSceneText = combined
+    .filter(
+      (x) =>
+        x.section === "closing_specs" ||
+        x.section === "closing_price" ||
+        x.section === "closing_cta",
+    )
+    .map((x) => x.text)
+    .join(" ");
+
+  const voiceoverText = [extSceneText, intSceneText, closingSceneText].filter(Boolean).join("\n\n");
   const rows = buildAutoShotPlan({ ...params, voiceoverText });
   const mismatches = rows.filter(
     (r) => evaluateShotRowMatch(r, params.clips as ReadonlyArray<MatchClip>).status === "mismatch",
@@ -498,6 +1220,8 @@ export function alignScriptTextToClips(
     voiceoverText: joinShotPlanText(rows) || voiceoverText,
     added: added.map((a) => a.text),
     removed,
+    deduplicated,
+    reordered,
     unrecognizedClips,
     mismatches,
   };

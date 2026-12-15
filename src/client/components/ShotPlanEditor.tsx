@@ -15,7 +15,12 @@ import {
 } from "lucide-react";
 import { useState } from "react";
 import { PHOTO_SHOT_LABELS_BG } from "../../shared/photo-shot-tags";
-import { evaluateShotRowMatch, formatShotPlanAsText, type ShotPlanRow } from "../../shared/shot-plan";
+import {
+  evaluateShotRowMatch,
+  findDuplicateShotPlanRowIndices,
+  formatShotPlanAsText,
+  type ShotPlanRow,
+} from "../../shared/shot-plan";
 import type { LoadedDirectorClip } from "../clip-analyzer";
 
 interface ShotPlanEditorProps {
@@ -65,6 +70,7 @@ export function ShotPlanEditor(props: ShotPlanEditorProps) {
     const mainId = r.clipIds[0];
     if (mainId) clipUseCounts.set(mainId, (clipUseCounts.get(mainId) || 0) + 1);
   }
+  const duplicateRowIndices = new Set(findDuplicateShotPlanRowIndices(rows));
   let cumulative = 0;
   const [copied, setCopied] = useState(false);
   const handleCopy = async () => {
@@ -176,6 +182,23 @@ export function ShotPlanEditor(props: ShotPlanEditorProps) {
           <span>
             {missingClipCount} клип(а) не са в плана и ще бъдат вмъкнати автоматично. „Обнови
             автоматично“ ги добавя в списъка.
+          </span>
+        </div>
+      )}
+      {duplicateRowIndices.size > 0 && (
+        <div
+          style={{
+            display: "flex",
+            gap: 6,
+            alignItems: "flex-start",
+            fontSize: 11.5,
+            color: "hsl(35, 95%, 62%)",
+          }}
+        >
+          <TriangleAlert size={13} style={{ flexShrink: 0, marginTop: 1 }} />
+          <span>
+            Открити са {duplicateRowIndices.size} дублирани текста — натисни „Подравни текста към
+            клиповете“, за да ги изчистиш и подредиш автоматично.
           </span>
         </div>
       )}
@@ -365,6 +388,19 @@ export function ShotPlanEditor(props: ShotPlanEditorProps) {
                     {match.status === "match"
                       ? `Съвпада: ${match.spokenBg}${mainUseCount > 1 ? " (дублиран клип)" : ""}`
                       : `Текстът е за „${match.spokenBg}“, а клипът е ${match.clipBg ?? "неразпознат"} — смени клипа`}
+                  </span>
+                )}
+                {duplicateRowIndices.has(i) && (
+                  <span
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 4,
+                      fontSize: 11,
+                      color: "hsl(35, 95%, 62%)",
+                    }}
+                  >
+                    <TriangleAlert size={12} /> Дублиран текст — редактирай, изтрий или натисни „Подравни текста към клиповете“
                   </span>
                 )}
                 <textarea

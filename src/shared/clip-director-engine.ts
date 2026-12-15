@@ -3075,15 +3075,15 @@ function extractSpokenVisualSlotsForDirector(params: {
     }
   }
 
-  // Coalesce tiny un-featured filler clauses (< 1.15s) into adjacent clauses of the same zone
-  // while keeping EVERY specific feature clause (`brakes`, `wheels`, `camera_screen`, `head_up`, etc.) intact!
+  // Coalesce tiny un-featured filler clauses (< 1.15s) or trailing-colon labels (e.g. "Цена:")
+  // into adjacent clauses of the same zone while keeping EVERY specific feature clause intact!
   const cleaned: SpokenDirectorVisualSlot[] = [];
   for (let i = 0; i < rawSlots.length; i++) {
     const s = { ...rawSlots[i] };
     if (s.outEnd - s.outStart < 0.2) s.outEnd = round2(s.outStart + 0.2);
+    const endsWithColon = /:\s*$/.test(s.text);
     if (
-      s.featureKey === null &&
-      s.outEnd - s.outStart < 1.15 &&
+      (endsWithColon || (s.featureKey === null && s.outEnd - s.outStart < 1.15)) &&
       i + 1 < rawSlots.length &&
       rawSlots[i + 1].zone === s.zone
     ) {
@@ -3096,6 +3096,7 @@ function extractSpokenVisualSlotsForDirector(params: {
     }
     if (
       cleaned.length > 0 &&
+      !endsWithColon &&
       s.featureKey === null &&
       cleaned[cleaned.length - 1].featureKey === null &&
       cleaned[cleaned.length - 1].zone === s.zone &&
@@ -3896,12 +3897,31 @@ export function buildAllClipsTimeline(params: {
         matchedShotTag: PhotoShotTag | undefined;
       }> = [];
 
+      const bestBrollCloseness = Math.max(
+        ...brollClips.map((c) => rankClipCloseness(c.shotTag, c.subjectWidthRatio)),
+        0,
+      );
+      const meetsFeatureThreshold = (
+        sl: SpokenDirectorVisualSlot,
+        cl: ClipOpticalSummary,
+        ev: ReturnType<typeof scoreClipAgainstSpokenSlot>,
+      ): boolean => {
+        if (ev.score < 115) return false;
+        if (sl.featureKey === "power") {
+          return (
+            rankClipCloseness(ev.matchedShotTag ?? cl.shotTag, cl.subjectWidthRatio) >=
+            bestBrollCloseness - 0.03
+          );
+        }
+        return true;
+      };
+
       for (let si = 0; si < allSlots.length; si++) {
         const sl = allSlots[si];
         if (!sl.featureKey) continue;
         for (const cl of brollClips) {
           const ev = scoreClipAgainstSpokenSlot(cl, sl);
-          if (ev.score >= 115) {
+          if (meetsFeatureThreshold(sl, cl, ev)) {
             featureCandidates.push({
               slotIdx: si,
               clip: cl,
@@ -3951,7 +3971,7 @@ export function buildAllClipsTimeline(params: {
           if (cl.duration < 2.2 || !cl.keyframeVisions || cl.keyframeVisions.length < 2) continue;
           const usedAnchors = usedAnchorsByClip.get(cl.clipIndex) || [];
           const ev = scoreClipAgainstSpokenSlot(cl, sl, usedAnchors);
-          if (ev.score >= 135 && ev.anchorSec !== null) {
+          if (ev.score >= 135 && ev.anchorSec !== null && meetsFeatureThreshold(sl, cl, ev)) {
             if (!bestIntra || ev.score > bestIntra.score) {
               bestIntra = {
                 clip: cl,
@@ -4014,10 +4034,10 @@ export function buildAllClipsTimeline(params: {
           const usedAnchors = usedAnchorsByClip.get(cl.clipIndex) || [];
           // Try unused intra-clip anchor first; if none reaches feature threshold, allow reusing full clip!
           let ev = scoreClipAgainstSpokenSlot(cl, sl, usedAnchors);
-          if (ev.score < 115) {
+          if (!meetsFeatureThreshold(sl, cl, ev)) {
             ev = scoreClipAgainstSpokenSlot(cl, sl);
           }
-          if (ev.score >= 115) {
+          if (meetsFeatureThreshold(sl, cl, ev)) {
             const rankMetric =
               ev.score -
               assignedCount(cl.clipIndex) * 10 -

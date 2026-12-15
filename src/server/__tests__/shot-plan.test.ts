@@ -12,12 +12,14 @@ import {
   clearShotPlanRowTrim,
   duplicateShotPlanRow,
   evaluateShotRowMatch,
+  findDuplicateShotPlanRowIndices,
   formatShotPlanAsText,
   isShotPlanInSync,
   joinShotPlanText,
   moveShotPlanRow,
   removeShotPlanRow,
   setShotPlanRowTrim,
+  SHOT_TEMPLATE_SENTENCES_BG,
   toEngineShotPlan,
   type ShotPlanRow,
 } from "../../shared/shot-plan";
@@ -25,7 +27,7 @@ import {
   buildClauseSyncedShotTimeline,
   detectVisualFeatureFromText,
 } from "../../shared/script-sync";
-import type { ClassifiedPhoto, ScriptSegment, WordTiming } from "../../shared/types";
+import type { ClassifiedPhoto, PhotoShotTag, ScriptSegment, WordTiming } from "../../shared/types";
 
 function makeClip(idx: number, overrides: Partial<ClipOpticalSummary> = {}): ClipOpticalSummary {
   return {
@@ -611,6 +613,168 @@ function testManualClipAndPerRowTrimLocks() {
   console.log("   ✔ Manual per-clip and per-shot-row [От–До] locks strictly honored across all timeline passes.");
 }
 
+function testNoDuplicateSentencesAndProperNarrativeOrder() {
+  console.log("11. Zero duplicate texts across multiple rear clips + proper Exterior → Interior → Closing order + idempotency...");
+  const multiRearClips = [
+    makeClip(0, { zone: "exterior", shotTag: "ext_front_34" }),
+    makeClip(1, { zone: "exterior", shotTag: "ext_front_hero" }),
+    makeClip(2, { zone: "exterior", shotTag: "ext_rear" }),
+    makeClip(3, { zone: "exterior", shotTag: "ext_rear" }),
+    makeClip(4, { zone: "exterior", shotTag: "ext_wheel" }),
+    makeClip(5, { zone: "exterior", shotTag: "ext_rear_34" }),
+    makeClip(6, { zone: "exterior", shotTag: "ext_rear" }),
+    makeClip(7, { zone: "interior", shotTag: "int_cockpit" }),
+    makeClip(8, { zone: "interior", shotTag: "int_front_seats" }),
+    makeClip(9, { zone: "interior", shotTag: "int_ambient" }),
+  ];
+
+  const fullScript =
+    "Спрете да скролвате за секунда — вижте какво току-що паркира пред ИС АУТО Варна: Audi RS6 в черен металик! " +
+    "Отвън впечатлява с панорамен покрив и 22-цолови алуминиеви джанти.\n\n" +
+    "Влизаме вътре в интериора, където комфортът е на първо място — разполагате с Head-Up дисплей, кожен салон, мултифункционален волан и 360-градусови камери.\n\n" +
+    "Под капака и на пътя получавате бензинов двигател, 600 конски сили, 2022 година. " +
+    "Цена: 115 000 евро. Очакваме ви в Автокъща ИС АУТО Варна, Бизнес Парк, сграда Б 6!";
+
+  const res = alignScriptTextToClips({
+    clips: multiRearClips,
+    voiceConfig: DEFAULT_VOICE_MIX_CONFIG,
+    carSoundConfig: DEFAULT_CAR_SOUND_CONFIG,
+    ttsDurationSec: 28,
+    outroEnabled: false,
+    voiceoverText: fullScript,
+  });
+
+  // 1) Zero duplicate rows and AT MOST ONE "Отзад..." sentence despite 4 rear clips!
+  assert.equal(findDuplicateShotPlanRowIndices(res.rows).length, 0, "no duplicate rows allowed");
+  const rearRows = res.rows.filter((r) => /отзад/i.test(r.text));
+  assert.equal(rearRows.length, 1, `expected exactly 1 rear sentence across 4 rear clips, got ${rearRows.length}`);
+
+  // 2) Unsupported features cleanly pruned without losing the rest of the sentence!
+  assert.ok(!/панорам/i.test(res.voiceoverText), "unsupported panoramic roof pruned from exterior list");
+  assert.ok(/джанти/i.test(res.voiceoverText), "supported wheels kept in exterior list");
+  assert.ok(!/head-up|360/i.test(res.voiceoverText), "unsupported HUD & 360° pruned from interior list");
+  assert.ok(/кожен салон/i.test(res.voiceoverText), "supported leather seats kept in interior list");
+  assert.ok(/волан/i.test(res.voiceoverText), "supported steering wheel kept in interior list");
+  assert.ok(/амбиентн/i.test(res.voiceoverText), "uncovered ambient clip gets its sentence");
+
+  // 3) Proper narrative order: Opening Hook → Exterior (Wheels, Rear) → Interior (Seats/Steering, Ambient) → Specs → Price → CTA (LAST!)
+  const idxHook = res.voiceoverText.search(/Спрете да скролвате/i);
+  const idxWheels = res.voiceoverText.search(/джанти/i);
+  const idxRear = res.voiceoverText.search(/Отзад/i);
+  const idxInterior = res.voiceoverText.search(/Влизаме вътре/i);
+  const idxAmbient = res.voiceoverText.search(/Амбиентното/i);
+  const idxSpecs = res.voiceoverText.search(/Под капака/i);
+  const idxPrice = res.voiceoverText.search(/Цена:/i);
+  const idxCta = res.voiceoverText.search(/Очакваме ви/i);
+  assert.ok(
+    idxHook >= 0 &&
+      idxHook < idxWheels &&
+      idxWheels < idxRear &&
+      idxRear < idxInterior &&
+      idxInterior < idxAmbient &&
+      idxAmbient < idxSpecs &&
+      idxSpecs < idxPrice &&
+      idxPrice < idxCta,
+    `Expected Opening < Wheels < Rear < Interior < Ambient < Specs < Price < CTA, got:\n${res.voiceoverText}`,
+  );
+  assert.equal(res.voiceoverText.split("\n\n").length, 3, "preserves 3-scene paragraph separation");
+  assert.equal(res.mismatches, 0, "zero mismatches after alignment");
+
+  // 4) Idempotency: clicking Align a second time changes NOTHING and adds 0 duplicates!
+  const res2 = alignScriptTextToClips({
+    clips: multiRearClips,
+    voiceConfig: DEFAULT_VOICE_MIX_CONFIG,
+    carSoundConfig: DEFAULT_CAR_SOUND_CONFIG,
+    ttsDurationSec: 28,
+    outroEnabled: false,
+    voiceoverText: res.voiceoverText,
+  });
+  assert.equal(res2.added.length, 0, "second align adds nothing");
+  assert.equal(res2.removed.length, 0, "second align removes nothing");
+  assert.equal(res2.deduplicated.length, 0, "second align finds zero duplicates");
+  assert.equal(res2.reordered, false, "second align does not reorder");
+  assert.equal(res2.voiceoverText, res.voiceoverText, "alignScriptTextToClips must be idempotent");
+  console.log("   ✔ 4 rear clips → 1 rear sentence, clean clause pruning, exact Exterior → Interior → CTA order, idempotent.");
+}
+
+function testHealPreviouslyDuplicatedAndScrambledScript() {
+  console.log("12. Healing a previously duplicated & scrambled script (exact screenshot scenario)...");
+  const clipsScenario = [
+    makeClip(0, { zone: "exterior", shotTag: "ext_front_34" }),
+    makeClip(1, { zone: "exterior", shotTag: "ext_rear" }),
+    makeClip(2, { zone: "exterior", shotTag: "ext_rear" }),
+    makeClip(3, { zone: "exterior", shotTag: "ext_rear_34" }),
+    makeClip(4, { zone: "exterior", shotTag: "ext_rear" }),
+    makeClip(5, { zone: "interior", shotTag: "int_cockpit" }),
+  ];
+
+  // Simulates an already-broken saved script where CTA came before 4 duplicated rear sentences + interior after rear
+  const brokenScript =
+    "Погледнете отблизо този Audi RS6! " +
+    "Очакваме ви в Автокъща ИС АУТО Варна, Бизнес Парк, сграда Б 6! " +
+    "Отзад колата изглежда също толкова внушително. " +
+    "Отзад линиите са завършени и добре балансирани. " +
+    "Отзад линиите са завършени и добре балансирани. " +
+    "Отзад колата изглежда също толкова внушително. " +
+    "Вътре ви посреща удобен волан и модерно табло.";
+
+  const healed = alignScriptTextToClips({
+    clips: clipsScenario,
+    voiceConfig: DEFAULT_VOICE_MIX_CONFIG,
+    carSoundConfig: DEFAULT_CAR_SOUND_CONFIG,
+    ttsDurationSec: 20,
+    outroEnabled: false,
+    voiceoverText: brokenScript,
+  });
+
+  assert.equal(healed.deduplicated.length, 3, "all 3 duplicate/redundant rear sentences cleaned up");
+  assert.equal(healed.reordered, true, "scrambled script is flagged as reordered");
+  assert.equal(findDuplicateShotPlanRowIndices(healed.rows).length, 0, "zero duplicate rows remain");
+  const idxHook = healed.voiceoverText.search(/Погледнете/i);
+  const idxRear = healed.voiceoverText.search(/Отзад/i);
+  const idxInt = healed.voiceoverText.search(/волан/i);
+  const idxCta = healed.voiceoverText.search(/Очакваме ви/i);
+  assert.ok(
+    idxHook < idxRear && idxRear < idxInt && idxInt < idxCta,
+    `Expected Hook < Rear < Interior < CTA after healing, got:\n${healed.voiceoverText}`,
+  );
+  assert.equal(healed.mismatches, 0);
+  console.log("   ✔ previously duplicated & scrambled script healed cleanly.");
+}
+
+function testEveryShotTemplateMatchesItsOwnTagAndMidSentenceJoin() {
+  console.log("13. Every SHOT_TEMPLATE_SENTENCES_BG entry matches its own tag & joinShotPlanText preserves split clauses...");
+  for (const [tag, sentence] of Object.entries(SHOT_TEMPLATE_SENTENCES_BG) as Array<[PhotoShotTag, string]>) {
+    const zone = tag.startsWith("int_") ? "interior" : "exterior";
+    const c = makeClip(0, { zone, shotTag: tag });
+    const match = evaluateShotRowMatch({ text: sentence, clipIds: [c.clipId], zone }, [c]);
+    assert.notEqual(
+      match.status,
+      "mismatch",
+      `Template for ${tag} ("${sentence}") must NOT mismatch its own clip!`,
+    );
+    const detected = detectVisualFeatureFromText(sentence, "exterior");
+    assert.equal(
+      detected.zone,
+      zone,
+      `Template for ${tag} ("${sentence}") must detect zone=${zone}, got ${detected.zone}`,
+    );
+  }
+
+  // Mid-sentence split rows must NOT receive an artificial period before lowercase connector
+  const splitRows: ShotPlanRow[] = [
+    { id: "a", clipIds: ["clip_0"], text: "Отвън има 21-цолови джанти", autoText: "", zone: "exterior" },
+    { id: "b", clipIds: ["clip_1"], text: "с керамични спирачки.", autoText: "", zone: "exterior" },
+    { id: "c", clipIds: ["clip_2"], text: "Вътре има кожен салон", autoText: "", zone: "interior" },
+  ];
+  const joined = joinShotPlanText(splitRows);
+  assert.equal(
+    joined,
+    "Отвън има 21-цолови джанти с керамични спирачки.\n\nВътре има кожен салон.",
+  );
+  console.log("   ✔ all 31 shot templates match their own tag/zone; split-clause join verified.");
+}
+
 testAutoPlanCoversWholeScript();
 testUserForcedPlanWins();
 testReorderAndEditText();
@@ -621,4 +785,7 @@ testCeramicBrakesAndPerDetailShotChanges();
 testClipDuplicationForEveryDetail();
 testPhotoStudioPerDetailAndDuplication();
 testManualClipAndPerRowTrimLocks();
+testNoDuplicateSentencesAndProperNarrativeOrder();
+testHealPreviouslyDuplicatedAndScrambledScript();
+testEveryShotTemplateMatchesItsOwnTagAndMidSentenceJoin();
 console.log("\nAll shot-plan tests passed.");
