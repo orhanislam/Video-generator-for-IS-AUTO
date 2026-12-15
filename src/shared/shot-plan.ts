@@ -27,6 +27,14 @@ export interface ShotPlanRow {
   zone?: PhotoZone;
   /** Human-readable shot label, e.g. "Интериор • Head-Up Дисплей". */
   label?: string;
+  /** User-chosen source start second ("От") locked specifically for this shot row. */
+  trimStartSec?: number;
+  /** User-chosen source end second ("До") locked specifically for this shot row. */
+  trimEndSec?: number;
+  /** Auto-director's chosen start second for this row (shown as preview hint in the UI). */
+  autoTrimStartSec?: number;
+  /** Auto-director's chosen end second for this row (shown as preview hint in the UI). */
+  autoTrimEndSec?: number;
 }
 
 type TimelineParams = Parameters<typeof buildAllClipsTimeline>[0];
@@ -48,6 +56,8 @@ export function buildAutoShotPlan(params: Omit<TimelineParams, "shotPlan">): Sho
         autoText: seg.narrationText.trim(),
         zone: seg.zone,
         label: tag ? PHOTO_SHOT_LABELS_BG[tag] : undefined,
+        autoTrimStartSec: seg.startSec,
+        autoTrimEndSec: seg.endSec,
       };
       bySlot.set(seg.narrationSlot, row);
       rows.push(row);
@@ -89,7 +99,17 @@ export function toEngineShotPlan(
       .map((id) => idxById.get(id))
       .filter((v): v is number => typeof v === "number");
     if (r.text.trim()) {
-      out.push({ clipIndices, text: r.text.replace(/\s+/g, " ").trim() });
+      const hasRowTrim =
+        typeof r.trimStartSec === "number" &&
+        typeof r.trimEndSec === "number" &&
+        Number.isFinite(r.trimStartSec) &&
+        Number.isFinite(r.trimEndSec) &&
+        r.trimEndSec > r.trimStartSec + 0.25;
+      out.push({
+        clipIndices,
+        text: r.text.replace(/\s+/g, " ").trim(),
+        ...(hasRowTrim ? { trimStartSec: r.trimStartSec, trimEndSec: r.trimEndSec } : {}),
+      });
     }
   }
   return out;
@@ -113,7 +133,42 @@ export function assignClipToShotRow(
   rowIndex: number,
   clipId: string,
 ): ShotPlanRow[] {
-  return rows.map((r, i) => (i === rowIndex ? { ...r, clipIds: [clipId] } : r));
+  return rows.map((r, i) => {
+    if (i !== rowIndex) return r;
+    const sameClip = r.clipIds[0] === clipId;
+    return sameClip
+      ? { ...r, clipIds: [clipId] }
+      : {
+          ...r,
+          clipIds: [clipId],
+          trimStartSec: undefined,
+          trimEndSec: undefined,
+          autoTrimStartSec: undefined,
+          autoTrimEndSec: undefined,
+        };
+  });
+}
+
+/** Locks a specific [trimStartSec, trimEndSec] source window onto one shot plan row. */
+export function setShotPlanRowTrim(
+  rows: ReadonlyArray<ShotPlanRow>,
+  rowIndex: number,
+  trimStartSec: number,
+  trimEndSec: number,
+): ShotPlanRow[] {
+  const s = Math.max(0, Math.round(trimStartSec * 100) / 100);
+  const e = Math.max(s + 0.3, Math.round(trimEndSec * 100) / 100);
+  return rows.map((r, i) => (i === rowIndex ? { ...r, trimStartSec: s, trimEndSec: e } : r));
+}
+
+/** Clears any per-row manual trim override so the row falls back to the clip's own trim/auto timing. */
+export function clearShotPlanRowTrim(
+  rows: ReadonlyArray<ShotPlanRow>,
+  rowIndex: number,
+): ShotPlanRow[] {
+  return rows.map((r, i) =>
+    i === rowIndex ? { ...r, trimStartSec: undefined, trimEndSec: undefined } : r,
+  );
 }
 
 /** Duplicates a shot row right below itself so the user can split details or reuse the same clip for another detail. */
@@ -136,6 +191,8 @@ export function duplicateShotPlanRow(
     clipIds: [...src.clipIds],
     text: src.text,
     autoText: src.autoText,
+    trimStartSec: undefined,
+    trimEndSec: undefined,
   };
   const next = [...rows];
   next.splice(rowIndex + 1, 0, copy);

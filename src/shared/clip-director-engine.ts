@@ -317,6 +317,8 @@ export interface ClipOpticalSummary {
   optimalStartSec?: number;
   optimalEndSec?: number;
   autoTrimApplied?: boolean;
+  /** Set true when the user manually selected [trimStartSec, trimEndSec] in the clip player or trim inputs. */
+  manualTrimLocked?: boolean;
   // Video & Interior Vision Recognition fields
   zone?: PhotoZone;
   zoneConfidence?: number;
@@ -566,6 +568,10 @@ export interface DirectorCutSegment {
 export interface DirectorShotPlanRow {
   clipIndices: number[];
   text: string;
+  /** Optional user-picked source clip start second ("От") locked for this specific shot row. */
+  trimStartSec?: number;
+  /** Optional user-picked source clip end second ("До") locked for this specific shot row. */
+  trimEndSec?: number;
 }
 
 export interface CarSoundSchedule {
@@ -2435,6 +2441,7 @@ export function selectBestClipSubwindow(
     | "subjectCenterY"
     | "qualityTimeline"
     | "autoTrimApplied"
+    | "manualTrimLocked"
   >,
   desiredSpanSec: number,
   opts?: {
@@ -2449,15 +2456,20 @@ export function selectBestClipSubwindow(
   windowScore: number;
 } {
   const dur = Math.max(0.4, clip.duration);
+  const hasExplicitManualBounds =
+    Boolean(clip.manualTrimLocked) ||
+    (clip.autoTrimApplied === false &&
+      !(clip.trimStartSec <= 0.03 && Math.abs((clip.trimEndSec || dur) - dur) <= 0.06));
   const useFullClip =
-    Boolean(opts?.ignoreAutoTrimBounds && clip.autoTrimApplied) ||
-    (clip.trimStartSec <= 0.03 && Math.abs((clip.trimEndSec || dur) - dur) <= 0.06);
+    !hasExplicitManualBounds &&
+    (Boolean(opts?.ignoreAutoTrimBounds && clip.autoTrimApplied) ||
+      (clip.trimStartSec <= 0.03 && Math.abs((clip.trimEndSec || dur) - dur) <= 0.06));
 
-  const boundMin = useFullClip ? 0 : clamp(clip.trimStartSec, 0, Math.max(0, dur - 0.4));
+  const boundMin = useFullClip ? 0 : clamp(clip.trimStartSec, 0, Math.max(0, dur - 0.3));
   const boundMax = useFullClip
     ? dur
     : clamp(
-        clip.trimEndSec > boundMin + 0.3 ? clip.trimEndSec : dur,
+        clip.trimEndSec > boundMin + 0.25 ? clip.trimEndSec : dur,
         boundMin + 0.3,
         dur,
       );
@@ -2465,8 +2477,8 @@ export function selectBestClipSubwindow(
   const fallbackX = clamp(clip.subjectCenterX ?? 0.5, 0.12, 0.88);
   const fallbackY = clamp(clip.subjectCenterY ?? 0.52, 0.24, 0.76);
 
-  const headSafePad = dur >= 2.2 ? Math.min(0.24, availSpan * 0.1) : 0;
-  const tailSafePad = dur >= 2.2 ? Math.min(0.22, availSpan * 0.09) : 0;
+  const headSafePad = !hasExplicitManualBounds && dur >= 2.2 ? Math.min(0.24, availSpan * 0.1) : 0;
+  const tailSafePad = !hasExplicitManualBounds && dur >= 2.2 ? Math.min(0.22, availSpan * 0.09) : 0;
   const cleanMin = Math.min(boundMax - 0.35, boundMin + headSafePad);
   const cleanMax = Math.max(cleanMin + 0.35, boundMax - tailSafePad);
   const cleanAvail = Math.max(0.35, cleanMax - cleanMin);
@@ -3338,8 +3350,46 @@ export function buildAllClipsTimeline(params: {
     return Math.max(0.5, s1 - s0);
   };
 
-  type RawCutSeg = Omit<DirectorCutSegment, "idx" | "outStart" | "outEnd">;
+  type RawCutSeg = Omit<DirectorCutSegment, "idx" | "outStart" | "outEnd"> & {
+    lockedTrimBounds?: { startSec: number; endSec: number };
+  };
   const rawSegments: RawCutSeg[] = [];
+
+  const getManualClipTrimBounds = (
+    clip: ClipOpticalSummary,
+  ): { startSec: number; endSec: number } | null => {
+    const dur = Math.max(0.4, clip.duration);
+    const s = clamp(clip.trimStartSec, 0, Math.max(0, dur - 0.3));
+    const e = clamp(clip.trimEndSec > s + 0.25 ? clip.trimEndSec : dur, s + 0.3, dur);
+    const untouched = clip.trimStartSec <= 0.03 && Math.abs(e - dur) <= 0.06;
+    if (clip.manualTrimLocked || (clip.autoTrimApplied === false && !untouched)) {
+      return { startSec: round2(s), endSec: round2(e) };
+    }
+    return null;
+  };
+
+  const resolveCropInWindow = (
+    clip: ClipOpticalSummary,
+    winStart: number,
+    winEnd: number,
+  ): { cropXRatio: number; cropYRatio: number } => {
+    const fallbackX = clamp(clip.subjectCenterX ?? 0.5, 0.12, 0.88);
+    const fallbackY = clamp(clip.subjectCenterY ?? 0.52, 0.24, 0.76);
+    const qt = clip.qualityTimeline;
+    if (!qt || qt.length < 2) return { cropXRatio: round2(fallbackX), cropYRatio: round2(fallbackY) };
+    const inside = qt.filter((q) => q.tSec >= winStart - 0.2 && q.tSec <= winEnd + 0.2);
+    const list = inside.length > 0 ? inside : qt;
+    let sumX = 0;
+    let sumY = 0;
+    for (const q of list) {
+      sumX += q.centerX;
+      sumY += q.centerY;
+    }
+    return {
+      cropXRatio: round2(clamp(sumX / list.length, 0.12, 0.88)),
+      cropYRatio: round2(clamp(sumY / list.length, 0.24, 0.76)),
+    };
+  };
 
   const idealBrollSpanSec =
     enabledClips.length >= 14
@@ -3377,6 +3427,7 @@ export function buildAllClipsTimeline(params: {
       anchorKeyframeSec?: number | null;
       overrideZone?: PhotoZone;
       overrideShotTag?: PhotoShotTag;
+      overrideTrimRange?: { startSec: number; endSec: number };
       isContinuationCut?: boolean;
       altCropOffset?: number;
       avoidRanges?: ReadonlyArray<{ startSec: number; endSec: number }>;
@@ -3390,15 +3441,26 @@ export function buildAllClipsTimeline(params: {
       !clipIsSpeech;
     const clipIsCarSound = !opts?.isContinuationCut && isClipCarSound(clip);
 
-    const userMinStart = clamp(clip.trimStartSec, 0, Math.max(0, clip.duration - 0.4));
+    const userMinStart = clamp(clip.trimStartSec, 0, Math.max(0, clip.duration - 0.3));
     const userMaxEnd = clamp(
-      clip.trimEndSec > userMinStart + 0.3 ? clip.trimEndSec : clip.duration,
+      clip.trimEndSec > userMinStart + 0.25 ? clip.trimEndSec : clip.duration,
       userMinStart + 0.3,
       clip.duration,
     );
     const userUntouchedTrim =
       clip.trimStartSec <= 0.03 && Math.abs(userMaxEnd - clip.duration) <= 0.06;
-    const isAutoManagedTrim = userUntouchedTrim || Boolean(clip.autoTrimApplied);
+    const manualClipBounds = getManualClipTrimBounds(clip);
+    const effectiveOverrideBounds =
+      opts?.overrideTrimRange &&
+      opts.overrideTrimRange.endSec > opts.overrideTrimRange.startSec + 0.25
+        ? (() => {
+            const os = clamp(opts.overrideTrimRange!.startSec, 0, Math.max(0, clip.duration - 0.3));
+            const oe = clamp(opts.overrideTrimRange!.endSec, os + 0.3, clip.duration);
+            return { startSec: round2(os), endSec: round2(oe) };
+          })()
+        : null;
+    const lockedBounds = effectiveOverrideBounds ?? manualClipBounds;
+    const isAutoManagedTrim = !lockedBounds && (userUntouchedTrim || Boolean(clip.autoTrimApplied));
 
     // Special case: Single video clip containing BOTH Cold Startup AND Throttle Rev separated by idle gap (or reversed!)
     if (
@@ -3464,15 +3526,15 @@ export function buildAllClipsTimeline(params: {
       }
     }
 
-    let startSec = userMinStart;
-    let endSec = userMaxEnd;
+    let startSec = lockedBounds ? lockedBounds.startSec : userMinStart;
+    let endSec = lockedBounds ? lockedBounds.endSec : userMaxEnd;
     let speed = 1.0;
     let segCropX = clamp(ai?.cropXRatio ?? clip.subjectCenterX, 0.12, 0.88);
     let segCropY = clamp(clip.subjectCenterY ?? 0.52, 0.24, 0.76);
     const wantSpan = opts?.desiredSpanSec ?? idealBrollSpanSec;
 
     if (clipIsSpeech) {
-      if (clip.speechIntervals.length > 0 && params.voiceConfig.preserveAllSpeech) {
+      if (clip.speechIntervals.length > 0 && params.voiceConfig.preserveAllSpeech && !lockedBounds) {
         const firstSpeech = clip.speechIntervals[0].startSec;
         const lastSpeech = clip.speechIntervals[clip.speechIntervals.length - 1].endSec;
         startSec = Math.max(userMinStart, Math.min(startSec, Math.max(0, firstSpeech - 0.25)));
@@ -3483,7 +3545,8 @@ export function buildAllClipsTimeline(params: {
       if (
         params.carSoundConfig.enabled &&
         params.carSoundConfig.sourceMode === "from_clip" &&
-        params.carSoundConfig.sourceClipIndex === clip.clipIndex
+        params.carSoundConfig.sourceClipIndex === clip.clipIndex &&
+        !effectiveOverrideBounds
       ) {
         startSec = clamp(params.carSoundConfig.trimStartSec, 0, Math.max(0, clip.duration - 0.4));
         endSec = clamp(params.carSoundConfig.trimEndSec, startSec + 0.5, clip.duration);
@@ -3497,12 +3560,18 @@ export function buildAllClipsTimeline(params: {
         endSec = clamp(clip.optimalEndSec, startSec + 0.5, clip.duration);
       }
       if (clip.qualityTimeline && clip.qualityTimeline.length >= 3) {
-        const refined = selectBestClipSubwindow(clip, Math.max(0.6, endSec - startSec), {
-          ignoreAutoTrimBounds: false,
-        });
+        const refined = resolveCropInWindow(clip, startSec, endSec);
         segCropX = refined.cropXRatio;
         segCropY = refined.cropYRatio;
       }
+      speed = 1.0;
+    } else if (lockedBounds) {
+      // User explicitly picked [От, До] for this shot row or clip — honor exact seconds verbatim!
+      startSec = lockedBounds.startSec;
+      endSec = lockedBounds.endSec;
+      const refined = resolveCropInWindow(clip, startSec, endSec);
+      segCropX = refined.cropXRatio;
+      segCropY = refined.cropYRatio;
       speed = 1.0;
     } else if (ai && !opts?.isContinuationCut) {
       startSec = clamp(ai.startSec, userMinStart, Math.max(userMinStart, userMaxEnd - 0.6));
@@ -3525,9 +3594,7 @@ export function buildAllClipsTimeline(params: {
       speed = 1.0;
     } else {
       if (clip.qualityTimeline && clip.qualityTimeline.length >= 3) {
-        const refined = selectBestClipSubwindow(clip, userMaxEnd - userMinStart, {
-          ignoreAutoTrimBounds: false,
-        });
+        const refined = resolveCropInWindow(clip, userMinStart, userMaxEnd);
         segCropX = refined.cropXRatio;
         segCropY = refined.cropYRatio;
       }
@@ -3538,7 +3605,7 @@ export function buildAllClipsTimeline(params: {
       segCropX = round2(clamp(segCropX + opts.altCropOffset, 0.15, 0.85));
     }
 
-    if (endSec - startSec < 0.4) {
+    if (endSec - startSec < 0.3) {
       startSec = 0;
       endSec = Math.max(0.4, clip.duration);
     }
@@ -3602,6 +3669,7 @@ export function buildAllClipsTimeline(params: {
                 ? "whip_zoom"
                 : "dissolve",
         isContinuationCut: opts?.isContinuationCut,
+        lockedTrimBounds: lockedBounds ?? undefined,
       },
     ];
   };
@@ -3750,6 +3818,7 @@ export function buildAllClipsTimeline(params: {
         anchorSec: number | null;
         zone: PhotoZone;
         shotTag: PhotoShotTag | undefined;
+        overrideTrimRange?: { startSec: number; endSec: number };
         isContinuation: boolean;
       }
 
@@ -3769,7 +3838,15 @@ export function buildAllClipsTimeline(params: {
       for (let si = 0; si < allSlots.length; si++) {
         const ri = slotRow[si];
         if (ri < 0) continue;
-        for (const wantedIdx of planRows[ri].clipIndices) {
+        const planRow = planRows[ri];
+        const hasRowTrim =
+          typeof planRow.trimStartSec === "number" &&
+          typeof planRow.trimEndSec === "number" &&
+          Number.isFinite(planRow.trimStartSec) &&
+          Number.isFinite(planRow.trimEndSec) &&
+          planRow.trimEndSec > planRow.trimStartSec + 0.25;
+        for (let ciIdx = 0; ciIdx < planRow.clipIndices.length; ciIdx++) {
+          const wantedIdx = planRow.clipIndices[ciIdx];
           const cl = brollClips.find((c) => c.clipIndex === wantedIdx);
           if (!cl) continue;
           const alreadyPrimary = usedPrimaryClips.has(cl.clipIndex);
@@ -3781,13 +3858,28 @@ export function buildAllClipsTimeline(params: {
             allSlots[si],
             usedAnchorsByClip.get(cl.clipIndex) || [],
           );
+          const rowOverrideTrim =
+            hasRowTrim && ciIdx === 0
+              ? {
+                  startSec: clamp(planRow.trimStartSec!, 0, Math.max(0, cl.duration - 0.3)),
+                  endSec: clamp(
+                    planRow.trimEndSec!,
+                    clamp(planRow.trimStartSec!, 0, Math.max(0, cl.duration - 0.3)) + 0.3,
+                    cl.duration,
+                  ),
+                }
+              : undefined;
           usedPrimaryClips.add(cl.clipIndex);
-          recordAnchorUse(cl.clipIndex, ev.anchorSec);
+          recordAnchorUse(
+            cl.clipIndex,
+            rowOverrideTrim ? (rowOverrideTrim.startSec + rowOverrideTrim.endSec) / 2 : ev.anchorSec,
+          );
           slotAssignments[si].push({
             clip: cl,
             anchorSec: ev.anchorSec,
             zone: cl.zone || inferZoneFromShotTag(cl.shotTag) || allSlots[si].zone,
             shotTag: ev.matchedShotTag ?? cl.shotTag,
+            overrideTrimRange: rowOverrideTrim,
             isContinuation: alreadyPrimary,
           });
         }
@@ -4207,6 +4299,7 @@ export function buildAllClipsTimeline(params: {
             anchorKeyframeSec: entry.anchorSec,
             overrideZone: entry.zone,
             overrideShotTag: entry.shotTag,
+            overrideTrimRange: entry.overrideTrimRange,
             isContinuationCut: entry.isContinuation,
             altCropOffset: entry.isContinuation
               ? continuationCounter++ % 2 === 0
@@ -4225,10 +4318,12 @@ export function buildAllClipsTimeline(params: {
             let rawSpan = Math.max(0.4, seg.endSec - seg.startSec);
             // If `targetEntryOutDur` needs more seconds than `rawSpan / 0.74`, first expand `seg` cleanly
             // within the clip's steady bounds BEFORE ever adding a duplicate jump cut!
+            // NEVER expand outside user-locked [От, До] trim bounds!
             if (
               targetEntryOutDur > rawSpan / 0.78 + 0.18 &&
               !seg.hasHumanSpeech &&
-              seg.audioRole !== "car_sound"
+              seg.audioRole !== "car_sound" &&
+              !seg.lockedTrimBounds
             ) {
               const safeHead = entry.clip.duration >= 2.2 ? 0.18 : 0;
               const safeTail = entry.clip.duration >= 2.2 ? 0.18 : 0;
@@ -4265,12 +4360,13 @@ export function buildAllClipsTimeline(params: {
           );
           while (rem > 0.55 && padGuard < (lockedSlot ? 4 : 2) && brollClips.length > 0) {
             if (lockedSlot) {
-              // Keep the matched footage on screen: another part of the SAME clip, slowed down if needed
+              // Keep the matched footage on screen: another part of the SAME clip (or same locked range), slowed down if needed
               const selfSegs = buildStandardClipSegments(entry.clip, {
                 desiredSpanSec: clamp(rem * 0.9, 0.85, Math.max(0.85, entry.clip.duration - 0.15)),
                 anchorKeyframeSec: entry.anchorSec,
                 overrideZone: entry.zone,
                 overrideShotTag: entry.shotTag,
+                overrideTrimRange: entry.overrideTrimRange,
                 isContinuationCut: true,
                 altCropOffset: (continuationCounter + padGuard) % 2 === 0 ? 0.08 : -0.08,
                 avoidRanges: usedSourceRangesByClip.get(entry.clip.clipIndex),
@@ -4386,10 +4482,11 @@ export function buildAllClipsTimeline(params: {
     let deficit = targetBody - calcBodyDur();
 
     // Pass 1: Extend non-speech B-roll trims outward while preserving head/tail button-shake safety margins!
+    // NEVER alter segments locked by the user's explicit [От, До] selection!
     if (deficit > 0.25) {
       for (const seg of rawSegments) {
         if (deficit <= 0.1) break;
-        if (seg.hasHumanSpeech || seg.audioRole === "car_sound") continue;
+        if (seg.hasHumanSpeech || seg.audioRole === "car_sound" || seg.lockedTrimBounds) continue;
         const clip = enabledClips.find((c) => c.clipIndex === seg.clipIndex);
         if (!clip) continue;
         const safeHead = clip.duration >= 2.2 ? 0.2 : 0;
@@ -4437,13 +4534,22 @@ export function buildAllClipsTimeline(params: {
       let passIdx = 0;
       while (deficit > 0.3 && passIdx < 12 && fallbackPool.length > 0) {
         const srcClip = fallbackPool[passIdx % fallbackPool.length];
-        const maxClipSpan = Math.max(0.6, srcClip.duration);
+        const manualBounds = getManualClipTrimBounds(srcClip);
+        const maxClipSpan = manualBounds
+          ? Math.max(0.35, manualBounds.endSec - manualBounds.startSec)
+          : Math.max(0.6, srcClip.duration);
         const speed = 0.86;
         const takeDurOut = Math.min(maxClipSpan / speed, Math.max(1.2, deficit));
         const takeSpanSrc = Math.min(maxClipSpan, round2(takeDurOut * speed));
-        const subWin = selectBestClipSubwindow(srcClip, takeSpanSrc, {
-          ignoreAutoTrimBounds: true,
-        });
+        const subWin = manualBounds
+          ? {
+              startSec: manualBounds.startSec,
+              endSec: manualBounds.endSec,
+              ...resolveCropInWindow(srcClip, manualBounds.startSec, manualBounds.endSec),
+            }
+          : selectBestClipSubwindow(srcClip, takeSpanSrc, {
+              ignoreAutoTrimBounds: true,
+            });
         const altCrop = clamp(
           subWin.cropXRatio + (passIdx % 2 === 0 ? 0.07 : -0.07),
           0.16,
@@ -4453,7 +4559,7 @@ export function buildAllClipsTimeline(params: {
           clipIndex: srcClip.clipIndex,
           clipId: srcClip.clipId,
           startSec: subWin.startSec,
-          endSec: Math.max(round2(subWin.startSec + 0.5), subWin.endSec),
+          endSec: Math.max(round2(subWin.startSec + 0.35), subWin.endSec),
           speed,
           zone: srcClip.zone || "exterior",
           shotTag: srcClip.shotTag,
@@ -4468,6 +4574,7 @@ export function buildAllClipsTimeline(params: {
           keepOriginalAudio: false,
           transitionIn: useSpeedRamps ? "whip_zoom" : "dissolve",
           isContinuationCut: true,
+          lockedTrimBounds: manualBounds ?? undefined,
         });
         passIdx++;
         deficit = targetBody - calcBodyDur();
@@ -4502,7 +4609,8 @@ export function buildAllClipsTimeline(params: {
       }
     }
 
-    return { ...seg, speedRamp, idx, outStart, outEnd };
+    const { lockedTrimBounds: _lb, ...cleanSeg } = seg;
+    return { ...cleanSeg, speedRamp, idx, outStart, outEnd };
   });
 
   const bodyDurationSec = round2(cursor);

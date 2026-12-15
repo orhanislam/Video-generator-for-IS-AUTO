@@ -77,14 +77,17 @@ import {
   assignClipToShotRow,
   alignScriptTextToClips,
   buildAutoShotPlan,
+  clearShotPlanRowTrim,
   duplicateShotPlanRow,
   joinShotPlanText,
   moveShotPlanRow,
   pruneShotPlan,
   removeShotPlanRow,
+  setShotPlanRowTrim,
   toEngineShotPlan,
   type ShotPlanRow,
 } from "../../shared/shot-plan";
+import { ClipTrimPlayer } from "./ClipTrimPlayer";
 import { ShotPlanEditor } from "./ShotPlanEditor";
 import {
   analyzeVideoAtmosphereForAudio,
@@ -476,6 +479,9 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   const [visionBusy, setVisionBusy] = useState(false);
   const [smartTrimBusy, setSmartTrimBusy] = useState(false);
   const [previewClipIdx, setPreviewClipIdx] = useState(0);
+  const [clipPlayerCollapsed, setClipPlayerCollapsed] = useState(false);
+  const [shotTrimModalRowIdx, setShotTrimModalRowIdx] = useState<number | null>(null);
+  const clipPlayerRef = useRef<HTMLDivElement | null>(null);
   const sessionHydratedRef = useRef(false);
   const skipNextAutoScriptSyncRef = useRef(false);
 
@@ -836,6 +842,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
               const untouched =
                 c.trimStartSec <= 0.03 && Math.abs((c.trimEndSec || c.duration) - c.duration) <= 0.06;
               if (
+                !c.manualTrimLocked &&
                 ((saved.voiceConfig?.mode ?? "tts_only") === "tts_only"
                   ? c.audioRole !== "car_sound"
                   : !c.hasHumanSpeech && c.audioRole === "broll") &&
@@ -2077,6 +2084,48 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     commitShotPlanText(next);
   };
 
+  const handleShotPlanRowTrimChange = (
+    rowIndex: number,
+    nextStartSec: number,
+    nextEndSec: number,
+    opts: { manualLocked: boolean; autoTrimApplied: boolean },
+  ) => {
+    setShotPlan((prev) => {
+      if (!prev || !prev[rowIndex]) return prev;
+      return opts.manualLocked
+        ? setShotPlanRowTrim(prev, rowIndex, nextStartSec, nextEndSec)
+        : clearShotPlanRowTrim(prev, rowIndex);
+    });
+  };
+
+  const handleShotPlanClearRowTrim = (rowIndex: number) => {
+    setShotPlan((prev) => (prev ? clearShotPlanRowTrim(prev, rowIndex) : prev));
+  };
+
+  const focusClipInPlayer = (clipIdx: number) => {
+    setPreviewClipIdx(clipIdx);
+    setClipPlayerCollapsed(false);
+    if (typeof window !== "undefined") {
+      window.requestAnimationFrame(() => {
+        clipPlayerRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      });
+    }
+  };
+
+  const handleClipTrimChange = (
+    clipIdx: number,
+    nextStartSec: number,
+    nextEndSec: number,
+    opts: { manualLocked: boolean; autoTrimApplied: boolean },
+  ) => {
+    updateClip(clipIdx, {
+      trimStartSec: nextStartSec,
+      trimEndSec: nextEndSec,
+      manualTrimLocked: opts.manualLocked,
+      autoTrimApplied: opts.autoTrimApplied,
+    });
+  };
+
   // Keep the plan consistent when clips are removed after it was built
   useEffect(() => {
     setShotPlan((prev) => {
@@ -2086,6 +2135,13 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
       return needsPrune ? pruneShotPlan(prev, ids) : prev;
     });
   }, [clips]);
+
+  // Close shot-trim modal automatically if its row no longer exists
+  useEffect(() => {
+    if (shotTrimModalRowIdx !== null && (!shotPlan || !shotPlan[shotTrimModalRowIdx])) {
+      setShotTrimModalRowIdx(null);
+    }
+  }, [shotPlan, shotTrimModalRowIdx]);
 
   const shotPlanMissingClipCount = useMemo(() => {
     if (!shotPlan) return 0;
@@ -2134,6 +2190,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     clipsRef.current = [];
     setClips([]);
     setPreviewClipIdx(0);
+    setShotTrimModalRowIdx(null);
     setAnalyzingMsg("");
     setSmartTrimBusy(false);
     setVisionBusy(false);
@@ -2184,7 +2241,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
           ignoreHumanSpeech: voiceConfig.mode === "tts_only",
         });
         if (analysisAbortGenRef.current !== myGen) return;
-        updated.push({ ...c, ...patch, clipIndex: i });
+        updated.push({ ...c, ...patch, manualTrimLocked: false, clipIndex: i });
       }
       if (analysisAbortGenRef.current === myGen) {
         setClips(updated);
@@ -4024,229 +4081,292 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                   />
                 </label>
               ) : (
-                <div className="clips-list">
-                  {clips.map((clip, i) => {
-                    const isInterior = clip.zone === "interior";
-                    const badgeText =
-                      clip.exactBadgeBg ||
-                      formatShortZoneBadge(clip.zone || "exterior", clip.shotTag);
-                    return (
-                      <div
-                        key={clip.clipId}
-                        className={`clip-row-card ${!clip.included ? "muted" : ""} ${previewClipIdx === i ? "preview-active" : ""}`}
-                      >
+                <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                  {activePreviewClip && (
+                    <ClipTrimPlayer
+                      clip={activePreviewClip}
+                      clips={clips}
+                      activeClipIndex={activePreviewClip.clipIndex}
+                      onSelectClipIndex={(idx) => setPreviewClipIdx(idx)}
+                      trimStartSec={activePreviewClip.trimStartSec}
+                      trimEndSec={activePreviewClip.trimEndSec}
+                      isManualLocked={
+                        Boolean(activePreviewClip.manualTrimLocked) ||
+                        (activePreviewClip.autoTrimApplied === false &&
+                          !(
+                            activePreviewClip.trimStartSec <= 0.03 &&
+                            Math.abs((activePreviewClip.trimEndSec || activePreviewClip.duration) - activePreviewClip.duration) <= 0.06
+                          ))
+                      }
+                      onTrimChange={(nextStart, nextEnd, opts) =>
+                        handleClipTrimChange(activePreviewClip.clipIndex, nextStart, nextEnd, opts)
+                      }
+                      mode="docked"
+                      collapsed={clipPlayerCollapsed || shotTrimModalRowIdx !== null}
+                      onToggleCollapse={() => setClipPlayerCollapsed((v) => !v)}
+                      containerRef={clipPlayerRef}
+                    />
+                  )}
+
+                  <div className="clips-list">
+                    {clips.map((clip, i) => {
+                      const isInterior = clip.zone === "interior";
+                      const badgeText =
+                        clip.exactBadgeBg ||
+                        formatShortZoneBadge(clip.zone || "exterior", clip.shotTag);
+                      const isManualClipTrim =
+                        Boolean(clip.manualTrimLocked) ||
+                        (clip.autoTrimApplied === false &&
+                          !(
+                            clip.trimStartSec <= 0.03 &&
+                            Math.abs((clip.trimEndSec || clip.duration) - clip.duration) <= 0.06
+                          ));
+                      return (
                         <div
-                          className="clip-row-thumb-wrap"
-                          onClick={() => setPreviewClipIdx(i)}
-                          title="Кликни за преглед на Color Grading върху този клип"
+                          key={clip.clipId}
+                          className={`clip-row-card ${!clip.included ? "muted" : ""} ${previewClipIdx === i ? "preview-active" : ""}`}
                         >
-                          <img src={clip.thumbDataUrl} alt={clip.filename} className="clip-row-thumb" />
-                          <span className="clip-num-badge">#{i + 1}</span>
-                          <span className={`clip-zone-corner ${isInterior ? "interior" : "exterior"}`}>
-                            {isInterior ? "ИНТЕРИОР" : "ЕКСТЕРИОР"}
-                          </span>
-                          <span className="clip-dur-badge">{clip.duration.toFixed(1)}s</span>
-                        </div>
-
-                        <div className="clip-row-body">
-                          <div className="clip-row-top">
-                            <label className="clip-include-check">
-                              <input
-                                type="checkbox"
-                                checked={clip.included}
-                                onChange={(e) => updateClip(i, { included: e.target.checked })}
-                              />
-                              <strong title={clip.filename}>{clip.filename}</strong>
-                            </label>
-                            <div className="clip-row-badges">
-                              <span
-                                className={`clip-vision-pill ${isInterior ? "interior" : "exterior"}`}
-                                title={`Разпознато чрез ${
-                                  clip.visionSource === "gemini_vision"
-                                    ? `Gemini HD Vision${clip.visionModelUsed ? ` (${clip.visionModelUsed})` : ""}`
-                                    : clip.visionSource === "siglip2_neural"
-                                      ? "SigLIP 2 Vision AI (384px)"
-                                      : clip.visionSource === "clip_neural"
-                                        ? "CLIP Vision AI"
-                                        : clip.visionSource === "manual"
-                                          ? "ръчен избор"
-                                          : "оптичен анализ"
-                                }${clip.visionDescriptionBg ? ` — ${clip.visionDescriptionBg}` : ""}`}
-                              >
-                                {isInterior ? "🛋️ " : "☀ "}
-                                {badgeText}
-                                {clip.zoneConfidence ? ` (${Math.round(clip.zoneConfidence * 100)}%)` : ""}
+                          <div
+                            className="clip-row-thumb-wrap"
+                            onClick={() => focusClipInPlayer(i)}
+                            title="Кликни, за да гледаш този клип в плеъра и да избереш от–до секунди"
+                          >
+                            <img src={clip.thumbDataUrl} alt={clip.filename} className="clip-row-thumb" />
+                            <span className="clip-row-play-overlay" aria-hidden="true">
+                              <span className="clip-row-play-circle">
+                                <Play size={13} fill="currentColor" />
                               </span>
-
-                              {clip.isMixedWalkaround && (
-                                <span className="clip-walkaround-pill">
-                                  🔄 Преход към интериор ({clip.walkaroundTransitionSec?.toFixed(1) || "~"}s)
-                                </span>
-                              )}
-
-                              {clip.hasHumanSpeech ? (
-                                voiceConfig.mode === "tts_only" ? (
-                                  <span
-                                    className="clip-audio-pill"
-                                    title="Открит е говор в клипа, но е заглушен по подразбиране (режим «Само Премиум TTS»). Изберете «Видео с човек» в Секция 4 или натиснете «Говор», ако снимате видео с човек."
-                                  >
-                                    🔇 Говор заглушен (TTS)
-                                  </span>
-                                ) : (
-                                  <span className="clip-speech-pill">
-                                    <Mic size={11} /> Говор (
-                                    {clip.speechIntervals[0]?.startSec.toFixed(1)}s–
-                                    {clip.speechIntervals[clip.speechIntervals.length - 1]?.endSec.toFixed(1)}s)
-                                  </span>
-                                )
-                              ) : clip.engineEventRole === "startup" ? (
-                                <span className="clip-speech-pill" title="Открито запалване на двигателя (автоматично се поставя преди подаване на газ)">
-                                  🔑 Запалване (48kHz)
-                                </span>
-                              ) : clip.engineEventRole === "rev" ? (
-                                <span className="clip-speech-pill" title="Открито подаване на газ (автоматично се поставя след запалване)">
-                                  🔥 Подаване на газ (48kHz)
-                                </span>
-                              ) : clip.engineEventRole === "startup_and_rev" ? (
-                                <span className="clip-speech-pill" title="Открити запалване и подаване на газ (подредени: 1. Запалване → 2. Газ)">
-                                  🔑+🔥 Запалване → Газ (48kHz)
-                                </span>
-                              ) : clip.hasAudioTrack ? (
-                                <span className="clip-audio-pill">🔊 Аудио</span>
-                              ) : (
-                                <span className="clip-audio-pill">🔇 Без звук</span>
-                              )}
-                            </div>
+                            </span>
+                            <span className="clip-num-badge">#{i + 1}</span>
+                            <span className={`clip-zone-corner ${isInterior ? "interior" : "exterior"}`}>
+                              {isInterior ? "ИНТЕРИОР" : "ЕКСТЕРИОР"}
+                            </span>
+                            <span className="clip-dur-badge">{clip.duration.toFixed(1)}s</span>
                           </div>
 
-                          {clip.visionDescriptionBg && (
-                            <div
-                              style={{
-                                fontSize: 11.5,
-                                color: "rgba(226, 232, 240, 0.78)",
-                                marginTop: 2,
-                                marginBottom: 4,
-                                lineHeight: 1.35,
-                              }}
-                              title="AI визуално описание на кадъра (2-стъпково HD разпознаване)"
-                            >
-                              👁️ {clip.visionDescriptionBg}
-                            </div>
-                          )}
-
-                          {/* Interior / Exterior Vision Controls + Audio Role + Trim */}
-                          <div className="clip-row-controls">
-                            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                              <button
-                                type="button"
-                                className="btn btn-ghost btn-sm"
-                                onClick={() => handleToggleClipZone(clip)}
-                                title="Смени Екстериор ↔ Интериор с 1 клик"
-                              >
-                                <ArrowLeftRight size={12} />{" "}
-                                {isInterior ? "Към Екстериор" : "Към Интериор"}
-                              </button>
-
-                              <select
-                                aria-label="Точен кадър (Екстериор / Интериор)"
-                                className="clip-shot-select"
-                                value={clip.shotTag || (isInterior ? "int_cockpit" : "ext_front_34")}
-                                onChange={(e) =>
-                                  handleChangeClipShotTag(clip, e.target.value as PhotoShotTag)
-                                }
-                              >
-                                {QUICK_SHOT_TAG_OPTIONS.map((opt) => (
-                                  <option key={opt.tag} value={opt.tag}>
-                                    {opt.label}
-                                  </option>
-                                ))}
-                              </select>
-
-                              <button
-                                type="button"
-                                className="btn btn-ghost btn-sm"
-                                onClick={() => handleEditCustomClipBadge(clip)}
-                                title="Редактирай точния надпис за горния индикатор"
-                              >
-                                <Pencil size={12} />
-                              </button>
-                            </div>
-
-                            <div className="role-segment-group">
-                              {(
-                                [
-                                  { id: "speech", label: "🎙️ Говор" },
-                                  { id: "broll", label: "🎬 Кадър" },
-                                  { id: "car_sound", label: "🏎️ Двигател" },
-                                ] as Array<{ id: ClipAudioRole; label: string }>
-                              ).map((r) => (
-                                <button
-                                  key={r.id}
-                                  type="button"
-                                  className={`role-chip ${clip.audioRole === r.id ? "active" : ""}`}
-                                  onClick={() => {
-                                    updateClip(i, { audioRole: r.id });
-                                    if (r.id === "speech" && voiceConfig.mode === "tts_only") {
-                                      setVoiceConfig((prev) => ({
-                                        ...prev,
-                                        mode: "smart_human_first",
-                                      }));
-                                      setCarSoundNotice(
-                                        `🎙️ Включен е гласът на човека за Клип ${i + 1} (режим „Видео с човек + Премиум TTS“). Можете да изберете „Само гласът на човека“ или обратно „Само Премиум TTS“ в Секция 4.`,
-                                      );
-                                    }
-                                    if (r.id === "car_sound" && clip.audioBuffer) {
-                                      handleUseClipAsCarSound(clip);
-                                    }
-                                  }}
+                          <div className="clip-row-body">
+                            <div className="clip-row-top">
+                              <label className="clip-include-check">
+                                <input
+                                  type="checkbox"
+                                  checked={clip.included}
+                                  onChange={(e) => updateClip(i, { included: e.target.checked })}
+                                />
+                                <strong title={clip.filename}>{clip.filename}</strong>
+                              </label>
+                              <div className="clip-row-badges">
+                                <span
+                                  className={`clip-vision-pill ${isInterior ? "interior" : "exterior"}`}
+                                  title={`Разпознато чрез ${
+                                    clip.visionSource === "gemini_vision"
+                                      ? `Gemini HD Vision${clip.visionModelUsed ? ` (${clip.visionModelUsed})` : ""}`
+                                      : clip.visionSource === "siglip2_neural"
+                                        ? "SigLIP 2 Vision AI (384px)"
+                                        : clip.visionSource === "clip_neural"
+                                          ? "CLIP Vision AI"
+                                          : clip.visionSource === "manual"
+                                            ? "ръчен избор"
+                                            : "оптичен анализ"
+                                  }${clip.visionDescriptionBg ? ` — ${clip.visionDescriptionBg}` : ""}`}
                                 >
-                                  {r.label}
-                                </button>
-                              ))}
+                                  {isInterior ? "🛋️ " : "☀ "}
+                                  {badgeText}
+                                  {clip.zoneConfidence ? ` (${Math.round(clip.zoneConfidence * 100)}%)` : ""}
+                                </span>
+
+                                {clip.isMixedWalkaround && (
+                                  <span className="clip-walkaround-pill">
+                                    🔄 Преход към интериор ({clip.walkaroundTransitionSec?.toFixed(1) || "~"}s)
+                                  </span>
+                                )}
+
+                                {clip.hasHumanSpeech ? (
+                                  voiceConfig.mode === "tts_only" ? (
+                                    <span
+                                      className="clip-audio-pill"
+                                      title="Открит е говор в клипа, но е заглушен по подразбиране (режим «Само Премиум TTS»). Изберете «Видео с човек» в Секция 4 или натиснете «Говор», ако снимате видео с човек."
+                                    >
+                                      🔇 Говор заглушен (TTS)
+                                    </span>
+                                  ) : (
+                                    <span className="clip-speech-pill">
+                                      <Mic size={11} /> Говор (
+                                      {clip.speechIntervals[0]?.startSec.toFixed(1)}s–
+                                      {clip.speechIntervals[clip.speechIntervals.length - 1]?.endSec.toFixed(1)}s)
+                                    </span>
+                                  )
+                                ) : clip.engineEventRole === "startup" ? (
+                                  <span className="clip-speech-pill" title="Открито запалване на двигателя (автоматично се поставя преди подаване на газ)">
+                                    🔑 Запалване (48kHz)
+                                  </span>
+                                ) : clip.engineEventRole === "rev" ? (
+                                  <span className="clip-speech-pill" title="Открито подаване на газ (автоматично се поставя след запалване)">
+                                    🔥 Подаване на газ (48kHz)
+                                  </span>
+                                ) : clip.engineEventRole === "startup_and_rev" ? (
+                                  <span className="clip-speech-pill" title="Открити запалване и подаване на газ (подредени: 1. Запалване → 2. Газ)">
+                                    🔑+🔥 Запалване → Газ (48kHz)
+                                  </span>
+                                ) : clip.hasAudioTrack ? (
+                                  <span className="clip-audio-pill">🔊 Аудио</span>
+                                ) : (
+                                  <span className="clip-audio-pill">🔇 Без звук</span>
+                                )}
+                              </div>
                             </div>
 
-                            <div className="clip-trim-inputs">
-                              <label>
-                                От
-                                <input
-                                  type="number"
-                                  step="0.1"
-                                  min={0}
-                                  max={Math.max(0, clip.duration - 0.3)}
-                                  value={clip.trimStartSec}
+                            {clip.visionDescriptionBg && (
+                              <div
+                                style={{
+                                  fontSize: 11.5,
+                                  color: "rgba(226, 232, 240, 0.78)",
+                                  marginTop: 2,
+                                  marginBottom: 4,
+                                  lineHeight: 1.35,
+                                }}
+                                title="AI визуално описание на кадъра (2-стъпково HD разпознаване)"
+                              >
+                                👁️ {clip.visionDescriptionBg}
+                              </div>
+                            )}
+
+                            {/* Interior / Exterior Vision Controls + Audio Role + Trim */}
+                            <div className="clip-row-controls">
+                              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                <button
+                                  type="button"
+                                  className="btn btn-ghost btn-sm"
+                                  onClick={() => handleToggleClipZone(clip)}
+                                  title="Смени Екстериор ↔ Интериор с 1 клик"
+                                >
+                                  <ArrowLeftRight size={12} />{" "}
+                                  {isInterior ? "Към Екстериор" : "Към Интериор"}
+                                </button>
+
+                                <select
+                                  aria-label="Точен кадър (Екстериор / Интериор)"
+                                  className="clip-shot-select"
+                                  value={clip.shotTag || (isInterior ? "int_cockpit" : "ext_front_34")}
                                   onChange={(e) =>
-                                    updateClip(i, {
-                                      trimStartSec: Math.max(
-                                        0,
-                                        Math.min(clip.trimEndSec - 0.3, Number(e.target.value) || 0),
-                                      ),
-                                      autoTrimApplied: false,
-                                    })
+                                    handleChangeClipShotTag(clip, e.target.value as PhotoShotTag)
                                   }
-                                />
-                                s
-                              </label>
-                              <label>
-                                До
-                                <input
-                                  type="number"
-                                  step="0.1"
-                                  min={0.3}
-                                  max={clip.duration}
-                                  value={clip.trimEndSec}
-                                  onChange={(e) =>
-                                    updateClip(i, {
-                                      trimEndSec: Math.max(
-                                        clip.trimStartSec + 0.3,
-                                        Math.min(clip.duration, Number(e.target.value) || clip.duration),
-                                      ),
-                                      autoTrimApplied: false,
-                                    })
-                                  }
-                                />
-                                s
-                              </label>
-                            </div>
+                                >
+                                  {QUICK_SHOT_TAG_OPTIONS.map((opt) => (
+                                    <option key={opt.tag} value={opt.tag}>
+                                      {opt.label}
+                                    </option>
+                                  ))}
+                                </select>
+
+                                <button
+                                  type="button"
+                                  className="btn btn-ghost btn-sm"
+                                  onClick={() => handleEditCustomClipBadge(clip)}
+                                  title="Редактирай точния надпис за горния индикатор"
+                                >
+                                  <Pencil size={12} />
+                                </button>
+                              </div>
+
+                              <div className="role-segment-group">
+                                {(
+                                  [
+                                    { id: "speech", label: "🎙️ Говор" },
+                                    { id: "broll", label: "🎬 Кадър" },
+                                    { id: "car_sound", label: "🏎️ Двигател" },
+                                  ] as Array<{ id: ClipAudioRole; label: string }>
+                                ).map((r) => (
+                                  <button
+                                    key={r.id}
+                                    type="button"
+                                    className={`role-chip ${clip.audioRole === r.id ? "active" : ""}`}
+                                    onClick={() => {
+                                      updateClip(i, { audioRole: r.id });
+                                      if (r.id === "speech" && voiceConfig.mode === "tts_only") {
+                                        setVoiceConfig((prev) => ({
+                                          ...prev,
+                                          mode: "smart_human_first",
+                                        }));
+                                        setCarSoundNotice(
+                                          `🎙️ Включен е гласът на човека за Клип ${i + 1} (режим „Видео с човек + Премиум TTS“). Можете да изберете „Само гласът на човека“ или обратно „Само Премиум TTS“ в Секция 4.`,
+                                        );
+                                      }
+                                      if (r.id === "car_sound" && clip.audioBuffer) {
+                                        handleUseClipAsCarSound(clip);
+                                      }
+                                    }}
+                                  >
+                                    {r.label}
+                                  </button>
+                                ))}
+                              </div>
+
+                              <div className="clip-trim-inputs">
+                                <button
+                                  type="button"
+                                  id={`btn-watch-trim-clip-${i}`}
+                                  className={`btn btn-sm ${previewClipIdx === i && !clipPlayerCollapsed ? "btn-primary" : "btn-secondary"}`}
+                                  style={{ padding: "3px 8px", fontSize: 11.5 }}
+                                  onClick={() => focusClipInPlayer(i)}
+                                  title="Отвори клипа в плеъра отгоре и избери точно от коя до коя секунда"
+                                >
+                                  <Play size={11} fill="currentColor" /> Гледай / Изрежи
+                                </button>
+                                <label>
+                                  От
+                                  <input
+                                    type="number"
+                                    step="0.1"
+                                    min={0}
+                                    max={Math.max(0, clip.duration - 0.3)}
+                                    value={clip.trimStartSec}
+                                    onChange={(e) =>
+                                      updateClip(i, {
+                                        trimStartSec: Math.max(
+                                          0,
+                                          Math.min(clip.trimEndSec - 0.3, Number(e.target.value) || 0),
+                                        ),
+                                        autoTrimApplied: false,
+                                        manualTrimLocked: true,
+                                      })
+                                    }
+                                  />
+                                  s
+                                </label>
+                                <label>
+                                  До
+                                  <input
+                                    type="number"
+                                    step="0.1"
+                                    min={0.3}
+                                    max={clip.duration}
+                                    value={clip.trimEndSec}
+                                    onChange={(e) =>
+                                      updateClip(i, {
+                                        trimEndSec: Math.max(
+                                          clip.trimStartSec + 0.3,
+                                          Math.min(clip.duration, Number(e.target.value) || clip.duration),
+                                        ),
+                                        autoTrimApplied: false,
+                                        manualTrimLocked: true,
+                                      })
+                                    }
+                                  />
+                                  s
+                                </label>
+                                {isManualClipTrim && (
+                                  <span
+                                    title="Заключено ръчно изрязване — рендерът ще използва точно тези секунди"
+                                    style={{
+                                      fontSize: 10.5,
+                                      fontWeight: 700,
+                                      color: "var(--status-emerald)",
+                                    }}
+                                  >
+                                    🔒
+                                  </span>
+                                )}
+                              </div>
 
                             <div className="clip-order-btns">
                               {clip.audioBuffer && (
@@ -4291,6 +4411,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                       </div>
                     );
                   })}
+                  </div>
                 </div>
               )}
             </div>
@@ -6495,21 +6616,72 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                 voiceConfig.aiVoiceChoice !== "none" &&
                 includedClipsCount > 0 &&
                 (shotPlan && shotPlan.length > 0 ? (
-                  <ShotPlanEditor
-                    rows={shotPlan}
-                    clips={clips}
-                    active={isShotPlanActive}
-                    disabled={rendering}
-                    missingClipCount={shotPlanMissingClipCount}
-                    onTextChange={handleShotPlanTextChange}
-                    onMove={handleShotPlanMove}
-                    onClipChange={handleShotPlanClipChange}
-                    onDuplicateRow={handleShotPlanDuplicateRow}
-                    onRemoveRow={handleShotPlanRemoveRow}
-                    onResetRowText={handleShotPlanResetRowText}
-                    onRebuild={handleBuildShotPlan}
-                    onAlignText={handleAlignTextToClips}
-                  />
+                  <>
+                    <ShotPlanEditor
+                      rows={shotPlan}
+                      clips={clips}
+                      active={isShotPlanActive}
+                      disabled={rendering}
+                      missingClipCount={shotPlanMissingClipCount}
+                      onTextChange={handleShotPlanTextChange}
+                      onMove={handleShotPlanMove}
+                      onClipChange={handleShotPlanClipChange}
+                      onOpenTrimPlayer={(rowIdx) => setShotTrimModalRowIdx(rowIdx)}
+                      onClearRowTrim={handleShotPlanClearRowTrim}
+                      onDuplicateRow={handleShotPlanDuplicateRow}
+                      onRemoveRow={handleShotPlanRemoveRow}
+                      onResetRowText={handleShotPlanResetRowText}
+                      onRebuild={handleBuildShotPlan}
+                      onAlignText={handleAlignTextToClips}
+                    />
+                    {shotTrimModalRowIdx !== null &&
+                      shotPlan[shotTrimModalRowIdx] &&
+                      (() => {
+                        const modalRow = shotPlan[shotTrimModalRowIdx];
+                        const modalClip = clips.find((c) => c.clipId === modalRow.clipIds[0]);
+                        if (!modalClip) return null;
+                        const hasRowTrim =
+                          typeof modalRow.trimStartSec === "number" &&
+                          typeof modalRow.trimEndSec === "number" &&
+                          modalRow.trimEndSec > modalRow.trimStartSec + 0.25;
+                        const initialStart = hasRowTrim
+                          ? modalRow.trimStartSec!
+                          : modalClip.manualTrimLocked
+                            ? modalClip.trimStartSec
+                            : (modalRow.autoTrimStartSec ?? modalClip.trimStartSec);
+                        const initialEnd = hasRowTrim
+                          ? modalRow.trimEndSec!
+                          : modalClip.manualTrimLocked
+                            ? modalClip.trimEndSec
+                            : (modalRow.autoTrimEndSec ?? modalClip.trimEndSec);
+                        const words = modalRow.text.trim().split(/\s+/).filter(Boolean).length;
+                        const estDur = Math.max(0.5, Math.round((words / 2.45) * 10) / 10);
+                        return (
+                          <ClipTrimPlayer
+                            mode="modal"
+                            clip={modalClip}
+                            trimStartSec={initialStart}
+                            trimEndSec={initialEnd}
+                            isManualLocked={hasRowTrim}
+                            onTrimChange={(nextStart, nextEnd, opts) =>
+                              handleShotPlanRowTrimChange(
+                                shotTrimModalRowIdx,
+                                nextStart,
+                                nextEnd,
+                                opts,
+                              )
+                            }
+                            onResetAuto={() => handleShotPlanClearRowTrim(shotTrimModalRowIdx)}
+                            shotContext={{
+                              rowNumber: shotTrimModalRowIdx + 1,
+                              narrationText: modalRow.text,
+                              estimatedDurationSec: estDur,
+                            }}
+                            onClose={() => setShotTrimModalRowIdx(null)}
+                          />
+                        );
+                      })()}
+                  </>
                 ) : (
                   <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                   <button

@@ -9,6 +9,7 @@ import {
   alignScriptTextToClips,
   assignClipToShotRow,
   buildAutoShotPlan,
+  clearShotPlanRowTrim,
   duplicateShotPlanRow,
   evaluateShotRowMatch,
   formatShotPlanAsText,
@@ -16,7 +17,9 @@ import {
   joinShotPlanText,
   moveShotPlanRow,
   removeShotPlanRow,
+  setShotPlanRowTrim,
   toEngineShotPlan,
+  type ShotPlanRow,
 } from "../../shared/shot-plan";
 import {
   buildClauseSyncedShotTimeline,
@@ -487,6 +490,127 @@ function testPhotoStudioPerDetailAndDuplication() {
   console.log("   ✔ Photo Studio splits details, matches exactBadgeBg, and duplicates when needed.");
 }
 
+function testManualClipAndPerRowTrimLocks() {
+  console.log("10. Manual per-clip trim lock & per-shot-row trim windows on duplicated clip...");
+
+  // Case A: User manually trimmed a 10s clip to [2.3s .. 4.9s] — even with long voiceover and
+  // keyframes at 0.5s & 8.5s, the engine MUST NEVER bleed outside [2.3s .. 4.9s]!
+  const manualClip = makeClip(0, {
+    duration: 10.0,
+    trimStartSec: 2.3,
+    trimEndSec: 4.9,
+    autoTrimApplied: false,
+    manualTrimLocked: true,
+    zone: "exterior",
+    shotTag: "ext_headlight",
+    keyframeVisions: [
+      { tSec: 0.5, zone: "exterior", shotTag: "ext_front_hero", exactBadgeBg: "ПРЕДНА ЧАСТ", confidence: 0.9 },
+      { tSec: 3.5, zone: "exterior", shotTag: "ext_headlight", exactBadgeBg: "ФАРОВЕ", confidence: 0.95 },
+      { tSec: 8.5, zone: "exterior", shotTag: "ext_wheel", exactBadgeBg: "ДЖАНТИ", confidence: 0.92 },
+    ],
+  });
+  const tlManual = buildAllClipsTimeline({
+    clips: [manualClip],
+    voiceConfig: DEFAULT_VOICE_MIX_CONFIG,
+    carSoundConfig: DEFAULT_CAR_SOUND_CONFIG,
+    ttsDurationSec: 12,
+    outroEnabled: false,
+    voiceoverText: "Уникални матрични фарове и невероятен спортен силует, който грабва погледа.",
+  });
+  assert.ok(tlManual.segments.length >= 1);
+  for (const seg of tlManual.segments) {
+    assert.ok(
+      seg.startSec >= 2.29 && seg.endSec <= 4.91,
+      `Manual clip trim [2.3..4.9] must stay locked even under TTS extension; got [${seg.startSec}..${seg.endSec}]`,
+    );
+  }
+
+  // Case B: User explicitly clicked "Цял клип" (0.0 .. 8.5s, manualTrimLocked: true) — engine must keep [0 .. 8.5]
+  const fullLockedClip = makeClip(0, {
+    duration: 8.5,
+    trimStartSec: 0,
+    trimEndSec: 8.5,
+    autoTrimApplied: false,
+    manualTrimLocked: true,
+    zone: "exterior",
+    shotTag: "ext_front_34",
+  });
+  const tlFull = buildAllClipsTimeline({
+    clips: [fullLockedClip],
+    voiceConfig: { ...DEFAULT_VOICE_MIX_CONFIG, aiVoiceChoice: "none" },
+    carSoundConfig: DEFAULT_CAR_SOUND_CONFIG,
+    ttsDurationSec: 0,
+    outroEnabled: false,
+  });
+  assert.equal(tlFull.segments[0].startSec, 0, "Full-clip manual lock starts at 0.0s");
+  assert.equal(tlFull.segments[0].endSec, 8.5, "Full-clip manual lock ends at 8.5s");
+
+  // Case C: One 12s walkaround clip duplicated into TWO shot-plan rows with DIFFERENT exact [От, До] ranges!
+  const walkClip = makeClip(0, {
+    duration: 12.0,
+    trimStartSec: 0,
+    trimEndSec: 12.0,
+    zone: "exterior",
+    shotTag: "ext_front_34",
+  });
+  const otherClip = makeClip(1, {
+    duration: 6.0,
+    trimStartSec: 0,
+    trimEndSec: 6.0,
+    zone: "interior",
+    shotTag: "int_cockpit",
+  });
+  let rows: ShotPlanRow[] = [
+    {
+      id: "r1",
+      clipIds: ["clip_0"],
+      text: "Вижте предните фарове отблизо.",
+      autoText: "Вижте предните фарове отблизо.",
+      zone: "exterior",
+    },
+    {
+      id: "r2",
+      clipIds: ["clip_0"],
+      text: "А сега вижте джантите и профила.",
+      autoText: "А сега вижте джантите и профила.",
+      zone: "exterior",
+    },
+  ];
+  rows = setShotPlanRowTrim(rows, 0, 1.1, 3.4);
+  rows = setShotPlanRowTrim(rows, 1, 6.2, 8.7);
+  const enginePlan = toEngineShotPlan(rows, [walkClip, otherClip]);
+  assert.equal(enginePlan[0].trimStartSec, 1.1);
+  assert.equal(enginePlan[0].trimEndSec, 3.4);
+  assert.equal(enginePlan[1].trimStartSec, 6.2);
+  assert.equal(enginePlan[1].trimEndSec, 8.7);
+
+  const tlRows = buildAllClipsTimeline({
+    clips: [walkClip, otherClip],
+    voiceConfig: DEFAULT_VOICE_MIX_CONFIG,
+    carSoundConfig: DEFAULT_CAR_SOUND_CONFIG,
+    ttsDurationSec: 12,
+    outroEnabled: false,
+    voiceoverText: joinShotPlanText(rows),
+    shotPlan: enginePlan,
+  });
+  const segRow1 = tlRows.segments.find((s) => s.narrationText && /фарове/.test(s.narrationText));
+  const segRow2 = tlRows.segments.find((s) => s.narrationText && /джантите/.test(s.narrationText));
+  assert.ok(segRow1 && segRow2, "both shot plan rows exist in timeline");
+  assert.equal(segRow1!.startSec, 1.1, "Row 1 starts at exact 1.1s");
+  assert.equal(segRow1!.endSec, 3.4, "Row 1 ends at exact 3.4s");
+  assert.equal(segRow2!.startSec, 6.2, "Row 2 (same clip!) starts at exact 6.2s");
+  assert.equal(segRow2!.endSec, 8.7, "Row 2 (same clip!) ends at exact 8.7s");
+
+  // Switching clip on row 0 clears stale trim; clearShotPlanRowTrim clears row 1 trim
+  const swapped = assignClipToShotRow(rows, 0, "clip_1");
+  assert.equal(swapped[0].trimStartSec, undefined, "Swapping clip clears old row trimStartSec");
+  assert.equal(swapped[0].trimEndSec, undefined, "Swapping clip clears old row trimEndSec");
+  const cleared = clearShotPlanRowTrim(swapped, 1);
+  assert.equal(cleared[1].trimStartSec, undefined, "clearShotPlanRowTrim clears row trimStartSec");
+  assert.equal(cleared[1].trimEndSec, undefined, "clearShotPlanRowTrim clears row trimEndSec");
+  console.log("   ✔ Manual per-clip and per-shot-row [От–До] locks strictly honored across all timeline passes.");
+}
+
 testAutoPlanCoversWholeScript();
 testUserForcedPlanWins();
 testReorderAndEditText();
@@ -496,4 +620,5 @@ testAlignTextToClipsAndAmbientSlowMo();
 testCeramicBrakesAndPerDetailShotChanges();
 testClipDuplicationForEveryDetail();
 testPhotoStudioPerDetailAndDuplication();
+testManualClipAndPerRowTrimLocks();
 console.log("\nAll shot-plan tests passed.");

@@ -5,7 +5,10 @@ import {
   Clapperboard,
   Copy,
   CopyPlus,
+  Lock,
+  Play,
   RotateCcw,
+  Scissors,
   Sparkles,
   Trash2,
   TriangleAlert,
@@ -26,6 +29,8 @@ interface ShotPlanEditorProps {
   onTextChange: (rowIndex: number, text: string) => void;
   onMove: (rowIndex: number, dir: -1 | 1) => void;
   onClipChange: (rowIndex: number, clipId: string) => void;
+  onOpenTrimPlayer?: (rowIndex: number) => void;
+  onClearRowTrim?: (rowIndex: number) => void;
   onDuplicateRow?: (rowIndex: number) => void;
   onRemoveRow?: (rowIndex: number) => void;
   onResetRowText: (rowIndex: number) => void;
@@ -47,8 +52,9 @@ function estSeconds(text: string): number {
 
 /**
  * "Сценарий по кадри" — shows, BEFORE rendering, which narration text is spoken over each uploaded
- * clip. The user can edit the text, swap or duplicate clips across multiple detail rows, and reorder
- * shots; the render then follows this plan exactly (picture is locked to the spoken words).
+ * clip. The user can edit the text, swap or duplicate clips across multiple detail rows, watch any
+ * shot in the video player to pick exact start/end seconds, and reorder shots; the render then
+ * follows this plan exactly (picture is locked to the spoken words).
  */
 export function ShotPlanEditor(props: ShotPlanEditorProps) {
   const { rows, clips, active, disabled, missingClipCount } = props;
@@ -134,9 +140,9 @@ export function ShotPlanEditor(props: ShotPlanEditorProps) {
       </div>
 
       <div style={{ fontSize: 11.5, lineHeight: 1.4, color: "var(--text-secondary)" }}>
-        За всеки детайл кадърът се сменя автоматично, а един и същ клип може да се дублира в
-        няколко кадъра, за да показва точно това, за което говори дикторът. Промени текста, избери
-        клип, дублирай кадър или подреди с ↑ ↓.
+        Кликни върху видеото или бутона <strong>„Гледай / Избери сек“</strong> на всеки кадър, за да
+        отвориш плеъра и да зададеш точно от коя до коя секунда да се покаже. Можеш да променяш
+        текста, да дублираш клип за различни секунди или да подредиш с ↑ ↓.
       </div>
 
       {!active && (
@@ -186,6 +192,20 @@ export function ShotPlanEditor(props: ShotPlanEditorProps) {
           const mainUseCount = main ? clipUseCounts.get(main.clipId) || 1 : 0;
           const edited = row.text.trim() !== row.autoText.trim();
           const match = evaluateShotRowMatch(row, clips);
+          const hasRowCustomTrim =
+            typeof row.trimStartSec === "number" &&
+            typeof row.trimEndSec === "number" &&
+            row.trimEndSec > row.trimStartSec + 0.25;
+          const displaySrcStart = hasRowCustomTrim
+            ? row.trimStartSec!
+            : main?.manualTrimLocked
+              ? main.trimStartSec
+              : (row.autoTrimStartSec ?? main?.trimStartSec ?? 0);
+          const displaySrcEnd = hasRowCustomTrim
+            ? row.trimEndSec!
+            : main?.manualTrimLocked
+              ? main.trimEndSec
+              : (row.autoTrimEndSec ?? main?.trimEndSec ?? main?.duration ?? 0);
           return (
             <div
               key={row.id}
@@ -202,16 +222,17 @@ export function ShotPlanEditor(props: ShotPlanEditorProps) {
               }}
             >
               <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                <div
-                  style={{
-                    position: "relative",
-                    width: 86,
-                    aspectRatio: "9 / 16",
-                    maxHeight: 132,
-                    borderRadius: 6,
-                    overflow: "hidden",
-                    background: "#000",
-                  }}
+                <button
+                  type="button"
+                  className="shot-plan-thumb-btn"
+                  disabled={disabled || !main || !props.onOpenTrimPlayer}
+                  onClick={() => props.onOpenTrimPlayer?.(i)}
+                  title={
+                    main
+                      ? `Гледай ${clipLabel(main)} в плеъра и избери от коя до коя секунда`
+                      : "Избери клип"
+                  }
+                  aria-label={`Отвори плеър за кадър ${i + 1}`}
                 >
                   {main?.thumbDataUrl ? (
                     <img
@@ -220,6 +241,13 @@ export function ShotPlanEditor(props: ShotPlanEditorProps) {
                       style={{ width: "100%", height: "100%", objectFit: "cover" }}
                     />
                   ) : null}
+                  {main && props.onOpenTrimPlayer && (
+                    <span className="shot-plan-thumb-play" aria-hidden="true">
+                      <span>
+                        <Play size={13} fill="currentColor" />
+                      </span>
+                    </span>
+                  )}
                   <span
                     style={{
                       position: "absolute",
@@ -269,28 +297,60 @@ export function ShotPlanEditor(props: ShotPlanEditorProps) {
                       +{rowClips.length - 1}
                     </span>
                   )}
-                </div>
+                </button>
                 <span style={{ fontSize: 10.5, color: "var(--text-secondary)" }}>
                   ~{start.toFixed(1)}–{(start + dur).toFixed(1)}с
                 </span>
               </div>
 
               <div style={{ display: "flex", flexDirection: "column", gap: 5, minWidth: 0 }}>
-                <select
-                  className="form-select"
-                  aria-label={`Клип за кадър ${i + 1}`}
-                  disabled={disabled}
-                  value={main?.clipId || ""}
-                  onChange={(e) => props.onClipChange(i, e.target.value)}
-                  style={{ fontSize: 11.5, padding: "3px 6px" }}
-                >
-                  {!main && <option value="">— избери клип —</option>}
-                  {selectable.map((c) => (
-                    <option key={c.clipId} value={c.clipId}>
-                      {clipLabel(c)}
-                    </option>
-                  ))}
-                </select>
+                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                  <select
+                    className="form-select"
+                    aria-label={`Клип за кадър ${i + 1}`}
+                    disabled={disabled}
+                    value={main?.clipId || ""}
+                    onChange={(e) => props.onClipChange(i, e.target.value)}
+                    style={{ fontSize: 11.5, padding: "3px 6px", flex: "1 1 165px", minWidth: 0 }}
+                  >
+                    {!main && <option value="">— избери клип —</option>}
+                    {selectable.map((c) => (
+                      <option key={c.clipId} value={c.clipId}>
+                        {clipLabel(c)}
+                      </option>
+                    ))}
+                  </select>
+
+                  {main && props.onOpenTrimPlayer && (
+                    <button
+                      type="button"
+                      id={`btn-shot-row-trim-${i}`}
+                      className={`btn btn-sm ${hasRowCustomTrim ? "btn-primary" : "btn-secondary"}`}
+                      style={{ padding: "3px 8px", fontSize: 11.5, whiteSpace: "nowrap" }}
+                      disabled={disabled}
+                      onClick={() => props.onOpenTrimPlayer?.(i)}
+                      title="Отвори видео плеъра за този кадър и избери точно от коя до коя секунда"
+                    >
+                      {hasRowCustomTrim ? <Lock size={11} /> : <Scissors size={11} />}
+                      {hasRowCustomTrim
+                        ? `${displaySrcStart.toFixed(1)}–${displaySrcEnd.toFixed(1)}s`
+                        : `Гледай / Избери сек (${displaySrcStart.toFixed(1)}–${displaySrcEnd.toFixed(1)}s)`}
+                    </button>
+                  )}
+
+                  {hasRowCustomTrim && props.onClearRowTrim && (
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      style={{ padding: "2px 6px", fontSize: 11 }}
+                      disabled={disabled}
+                      onClick={() => props.onClearRowTrim?.(i)}
+                      title="Махни ръчните секунди за този кадър"
+                    >
+                      <RotateCcw size={11} />
+                    </button>
+                  )}
+                </div>
                 {match.status !== "generic" && (
                   <span
                     style={{
