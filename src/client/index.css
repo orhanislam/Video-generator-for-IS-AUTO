@@ -3441,6 +3441,366 @@ a {
   cursor: pointer;
 }
 
+/* Photo Studio Pro v2 Additions */
+.photo-pro-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  background: linear-gradient(135deg, #e11d48, #be123c);
+  color: #ffffff;
+  box-shadow: 0 2px 10px hsla(355, 81%, 54%, 0.42);
+}
+
+.photo-res-select {
+  height: 36px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.photo-res-select:focus {
+  outline: none;
+  border-color: var(--brand-crimson);
+}
+
+.btn.active-tool {
+  border-color: var(--brand-crimson);
+  background: hsla(355, 81%, 54%, 0.16);
+  color: #fecdd3;
+}
+
+.photo-studio-hud-chip.ai-active {
+  background: linear-gradient(135deg, hsla(355, 81%, 48%, 0.9), hsla(330, 81%, 42%, 0.9));
+  border-color: hsla(355, 90%, 72%, 0.55);
+  color: #ffffff;
+}
+
+.photo-studio-hud-chip.brush-active {
+  background: rgba(14, 165, 233, 0.88);
+  border-color: rgba(125, 211, 252, 0.65);
+  color: #ffffff;
+}
+
+.photo-studio-ai-loading-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  background: rgba(6, 9, 15, 0.78);
+  backdrop-filter: blur(8px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 24px;
+  text-align: center;
+  color: #ffffff;
+}
+
+.photo-studio-ai-loading-overlay strong {
+  font-size: 15px;
+  font-weight: 800;
+}
+
+.photo-studio-ai-loading-overlay span {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  max-width: 380px;
+}
+
+.photo-batch-status.ai-pro {
+  background: linear-gradient(135deg, hsla(355, 81%, 46%, 0.94), hsla(280, 74%, 44%, 0.92));
+  color: #ffffff;
+  border-color: rgba(255, 255, 255, 0.35);
+}
+
+/* 3-Tab Pro Inspector Switcher */
+.photo-inspector-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+  padding: 8px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: rgba(8, 11, 18, 0.55);
+}
+
+.photo-inspector-tabs button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 8px 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 700;
+  transition: all 140ms ease;
+  cursor: pointer;
+}
+
+.photo-inspector-tabs button:hover {
+  color: var(--text-primary);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.photo-inspector-tabs button.active {
+  color: #ffffff;
+  background: var(--bg-elevated);
+  border-color: var(--brand-crimson);
+  box-shadow: inset 0 0 0 1px hsla(355, 81%, 54%, 0.25);
+}
+
+/* Gemini AI Studio Scene Grid & Toggle */
+.filter-segmented.compact button {
+  padding: 3px 9px;
+  font-size: 11px;
+}
+
+.photo-ai-source-toggle {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  margin-bottom: 10px;
+  padding: 4px;
+  border-radius: var(--radius-sm);
+  background: rgba(7, 10, 16, 0.7);
+  border: 1px solid var(--border-subtle);
+}
+
+.photo-ai-source-toggle button {
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 140ms ease;
+}
+
+.photo-ai-source-toggle button.active {
+  background: var(--brand-crimson);
+  color: #ffffff;
+}
+
+.photo-ai-scene-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+}
+
+.photo-ai-scene-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  padding: 9px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.photo-ai-scene-btn:hover {
+  background: var(--bg-elevated);
+  border-color: var(--border-strong);
+}
+
+.photo-ai-scene-btn.active {
+  background: var(--bg-elevated);
+  border-color: var(--brand-crimson);
+  box-shadow: inset 0 0 0 1px hsla(355, 81%, 54%, 0.3);
+}
+
+.photo-ai-scene-badge {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 9.5px;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  border: 1px solid currentColor;
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.photo-ai-scene-btn strong {
+  font-size: 11.8px;
+  font-weight: 700;
+  line-height: 1.25;
+  color: var(--text-primary);
+}
+
+.photo-checkbox-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.photo-hint-note {
+  margin: 8px 0 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.photo-inline-error {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: rgba(185, 28, 28, 0.16);
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  color: #fecaca;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+/* Interactive Mask Brush Bar & Aspect Grid */
+.photo-brush-bar {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.photo-brush-bar button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 7px 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 130ms ease;
+}
+
+.photo-brush-bar button:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.photo-brush-bar button.active {
+  background: var(--bg-elevated);
+  border-color: var(--brand-crimson);
+  color: #ffffff;
+}
+
+.photo-aspect-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 7px;
+}
+
+.photo-aspect-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 8px 6px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  text-align: center;
+  cursor: pointer;
+  transition: all 130ms ease;
+}
+
+.photo-aspect-btn:hover {
+  background: var(--bg-elevated);
+  border-color: var(--border-strong);
+}
+
+.photo-aspect-btn.active {
+  background: var(--bg-elevated);
+  border-color: var(--brand-crimson);
+  box-shadow: inset 0 0 0 1px hsla(355, 81%, 54%, 0.25);
+}
+
+.photo-aspect-btn strong {
+  font-size: 12px;
+  font-weight: 800;
+  color: var(--text-primary);
+}
+
+.photo-aspect-btn span {
+  font-size: 10px;
+  color: var(--text-secondary);
+}
+
+.photo-text-input {
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 700;
+}
+
+.photo-text-input:focus {
+  outline: none;
+  border-color: var(--brand-crimson);
+}
+
+/* Live RGB Histogram */
+.photo-histogram-box {
+  padding: 9px 11px 8px;
+  border-radius: var(--radius-sm);
+  background: #070a11;
+  border: 1px solid var(--border-subtle);
+}
+
+.photo-histogram-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-secondary);
+  margin-bottom: 6px;
+}
+
+.photo-histogram-clips {
+  display: inline-flex;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+.photo-histogram-clips span.warn {
+  color: var(--status-amber);
+}
+
+.photo-histogram-svg {
+  display: block;
+  width: 100%;
+  height: 62px;
+  border-radius: 4px;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.03), transparent);
+}
+
 @media (max-width: 1160px) {
   .photo-studio-workspace {
     grid-template-columns: 1fr;
@@ -3457,7 +3817,8 @@ a {
   .photo-studio-viewport {
     min-height: 290px;
   }
-  .photo-preset-grid {
+  .photo-preset-grid,
+  .photo-ai-scene-grid {
     grid-template-columns: 1fr 1fr;
   }
 }

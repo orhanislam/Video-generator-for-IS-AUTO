@@ -55,6 +55,14 @@ import {
   mergeJobsWithPersistedVault,
 } from "./rendered-videos-store";
 import { serverlessStudioApi } from "./serverless-engine";
+import {
+  detectLicensePlateBoxWithGeminiVision,
+  enhanceCarPhotoWithGeminiAi,
+  type DetectedLicensePlateBox,
+  type GeminiAiPhotoEnhanceResult,
+  type PhotoStudioAiQualityTier,
+  type PhotoStudioAiSceneId,
+} from "../shared/photo-studio-ai";
 
 let runtimeMode: "unknown" | "node_server" | "static_cloud" = "unknown";
 
@@ -422,5 +430,87 @@ export const studioApi = {
     } catch {
       return null;
     }
+  },
+
+  photoStudioAiEnhance: async (payload: {
+    imageBase64: string;
+    mimeType?: string;
+    sceneId: PhotoStudioAiSceneId;
+    qualityTier?: PhotoStudioAiQualityTier;
+    shotZone?: "exterior" | "interior";
+    replaceLicensePlate?: boolean;
+    plateText?: string;
+    carTitleHint?: string;
+    apiKey?: string;
+  }): Promise<GeminiAiPhotoEnhanceResult> => {
+    const mode = await detectMode();
+    if (mode === "node_server") {
+      try {
+        return await requestJson<GeminiAiPhotoEnhanceResult>("/api/photo-studio/ai-enhance", {
+          method: "POST",
+          body: JSON.stringify({
+            ...payload,
+            apiKeyOverride: payload.apiKey,
+          }),
+        });
+      } catch (err: any) {
+        // Fallback to direct Gemini call if user supplied a fresh client key
+        if (payload.apiKey && payload.apiKey.length >= 12 && !payload.apiKey.includes("••••")) {
+          return enhanceCarPhotoWithGeminiAi({
+            ...payload,
+            apiKey: payload.apiKey,
+          });
+        }
+        return {
+          ok: false,
+          latencyMs: 0,
+          error: err?.message || "Грешка при връзка с AI Studio сървъра",
+        };
+      }
+    }
+    const boot = await serverlessStudioApi.bootstrap();
+    const resolvedKey =
+      (payload.apiKey && !payload.apiKey.includes("••••") ? payload.apiKey : "") ||
+      boot.settings.geminiApiKey ||
+      "";
+    return enhanceCarPhotoWithGeminiAi({
+      ...payload,
+      apiKey: resolvedKey,
+    });
+  },
+
+  photoStudioDetectPlate: async (payload: {
+    imageBase64: string;
+    mimeType?: string;
+    apiKey?: string;
+  }): Promise<DetectedLicensePlateBox> => {
+    const mode = await detectMode();
+    if (mode === "node_server") {
+      try {
+        return await requestJson<DetectedLicensePlateBox & { ok: boolean }>(
+          "/api/photo-studio/detect-plate",
+          {
+            method: "POST",
+            body: JSON.stringify({
+              imageBase64: payload.imageBase64,
+              mimeType: payload.mimeType,
+              apiKeyOverride: payload.apiKey,
+            }),
+          },
+        );
+      } catch {
+        // fall through to direct key if available
+      }
+    }
+    const boot = await serverlessStudioApi.bootstrap();
+    const resolvedKey =
+      (payload.apiKey && !payload.apiKey.includes("••••") ? payload.apiKey : "") ||
+      boot.settings.geminiApiKey ||
+      "";
+    return detectLicensePlateBoxWithGeminiVision({
+      imageBase64: payload.imageBase64,
+      mimeType: payload.mimeType,
+      apiKey: resolvedKey,
+    });
   },
 };

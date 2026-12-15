@@ -1330,7 +1330,11 @@ export const App: React.FC = () => {
 
             {/* Persistent Photo Studio instance so uploaded & graded car photos survive tab switches */}
             <div style={{ display: activeTab === "photo_studio" ? "block" : "none" }}>
-              <PhotoStudioView selectedCar={selectedCar} onNotify={showTemporaryNotice} />
+              <PhotoStudioView
+                selectedCar={selectedCar}
+                settings={settings}
+                onNotify={showTemporaryNotice}
+              />
             </div>
 
             {activeTab === "photo_studio" ? null : activeTab === "inventory" ? (

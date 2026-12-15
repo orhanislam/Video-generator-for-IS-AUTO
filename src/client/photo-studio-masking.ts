@@ -1,19 +1,20 @@
 /**
- * IS AUTO Varna — Pro Automotive Photo Semantic Masking & Auto-Analysis Engine
+ * IS AUTO Varna — Pro Automotive Photo Semantic Masking & Auto-Analysis Engine (v2 Pro)
  *
  * Generates multi-zone semantic alpha masks for every uploaded car photo:
- *   - R channel: Car Subject Mask (body panels, glass, rims, tires — interior-filled & edge-snapped)
- *   - G channel: Sky / Window Blowout Mask (outdoor sky or bright cabin window openings)
- *   - B channel: Ground / Asphalt / Floor Mask
+ *   - R channel: Hero Car Subject Mask (body panels, glass, rims, tires — hole-filled, pole-pruned & edge-snapped)
+ *   - G channel: Sky / Window Blowout Mask (outdoor blue/overcast sky or bright cabin window openings)
+ *   - B channel: Ground / Asphalt / Floor Mask (texture-tolerant smoothed geodesic flood)
  *   - A channel: Under-Car Tire & Sill Contact Shadow Mask (for 3D grounding & Virtual Studio floor shadows)
  *
- * Two-Tier Hybrid Architecture:
- *   1. Desktop Neural AI (`Xenova/segformer-b0-finetuned-ade-512-512` via `@huggingface/transformers`)
- *      extracts semantic vehicle, sky, and road/ground probabilities in a single pass.
- *   2. Instant Optical + Geodesic Flood + 3-Channel Variance-Weighted RGB Guided Filter (He et al.)
- *      provides < 30ms zero-key mobile/offline segmentation, automatically detects Exterior vs Interior
- *      cabin shots, fills windshield/window holes inside the car silhouette, and snaps every mask
- *      onto 1-pixel metal/glass edges without halos.
+ * Three-Tier Pro Hybrid Architecture:
+ *   1. Primary Neural Salient Foreground Matting (`briaai/RMBG-1.4` 1024x1024 q8 via `@huggingface/transformers`)
+ *      isolates the HERO car cleanly even in crowded dealership lots, followed by hero-component isolation,
+ *      above-roof lamppost/pole protrusion pruning, border-flood interior hole filling, and RGB Guided Matting.
+ *   2. Secondary Semantic Fallback (`Xenova/segformer-b0-finetuned-ade-512-512`) if RMBG is unavailable.
+ *   3. Instant Smoothed-Channel Optical + Geodesic Asphalt/Sky Flood + 3-Channel Variance-Weighted RGB Guided Filter
+ *      (< 30ms zero-key mobile/offline segmentation with Exterior vs Interior cabin auto-detection).
+ *   4. Interactive Manual Mask Refinement Brush (`+ Car` / `- Background` + Reset) with instant BBox & Contact-Shadow recompute.
  */
 
 import { isMobileConstrainedBrowser } from "./clip-analyzer";
@@ -39,12 +40,20 @@ export interface MaskedPhotoAutoTelemetry {
   autoTemperature: number; // -0.25 .. +0.25
   autoTint: number; // -0.20 .. +0.20
   autoSkyRecovery: number; // 0.0 .. 1.0
+  isOvercastSky: boolean; // true when sky is gray/white washed-out overcast
 }
+
+export type MaskEngineKind =
+  | "neural_rmbg_guided"
+  | "neural_segformer_guided"
+  | "optical_guided";
 
 export interface CarPhotoSemanticMasks {
   width: number;
   height: number;
   carMask: Float32Array;
+  /** Immutable snapshot of original AI car mask so manual brush strokes can be reset anytime. */
+  originalCarMask: Float32Array;
   skyMask: Float32Array;
   groundMask: Float32Array;
   contactShadowMask: Float32Array;
@@ -52,10 +61,16 @@ export interface CarPhotoSemanticMasks {
   rgbaMaskPixels: Uint8ClampedArray;
   carBBox: NormalizedCarBBox;
   shotZone: "exterior" | "interior";
-  engineUsed: "neural_segformer_guided" | "optical_guided";
+  engineUsed: MaskEngineKind;
   skyCoverage: number;
   groundCoverage: number;
   telemetry: MaskedPhotoAutoTelemetry;
+  /** Cached downscaled linear RGB planes for instant interactive brush re-telemetry & guided snapping */
+  guideR?: Float32Array;
+  guideG?: Float32Array;
+  guideB?: Float32Array;
+  guideLuma?: Float32Array;
+  manuallyRefined?: boolean;
 }
 
 export interface SegmentCarPhotoOptions {
@@ -192,7 +207,7 @@ export function guidedFilterRgb(
   return out;
 }
 
-function resampleFloatMaskBilinear(
+export function resampleFloatMaskBilinear(
   src: ArrayLike<number>,
   srcW: number,
   srcH: number,
@@ -230,16 +245,328 @@ function resampleFloatMaskBilinear(
 }
 
 /**
- * Fills interior glass / grille / badge holes strictly enclosed between left & right car body edges
- * on each scanline and vertical column so windshields and dark windows remain 100% inside `carMask`.
+ * Isolates the primary HERO vehicle connected component in crowded dealership lots so distant
+ * parked cars, light-pole islands, and stray background blobs are removed from `carMask`.
  */
-function fillEnclosedVehicleSilhouetteHoles(
+export function isolateHeroCarComponent(
+  carMask: Float32Array,
+  w: number,
+  h: number,
+  threshold = 0.42,
+): Float32Array {
+  const n = w * h;
+  const labels = new Int32Array(n);
+  const queue = new Int32Array(n);
+
+  interface CompStats {
+    id: number;
+    area: number;
+    sumX: number;
+    sumY: number;
+    minX: number;
+    maxX: number;
+    minY: number;
+    maxY: number;
+    score: number;
+  }
+
+  const comps: CompStats[] = [];
+  let nextId = 1;
+
+  for (let i = 0; i < n; i++) {
+    if (carMask[i] < threshold || labels[i] !== 0) continue;
+    const id = nextId++;
+    let qHead = 0;
+    let qTail = 0;
+    queue[qTail++] = i;
+    labels[i] = id;
+
+    let area = 0;
+    let sumX = 0;
+    let sumY = 0;
+    let minX = w;
+    let maxX = -1;
+    let minY = h;
+    let maxY = -1;
+
+    while (qHead < qTail) {
+      const curr = queue[qHead++];
+      const cy = Math.floor(curr / w);
+      const cx = curr - cy * w;
+      area++;
+      sumX += cx;
+      sumY += cy;
+      if (cx < minX) minX = cx;
+      if (cx > maxX) maxX = cx;
+      if (cy < minY) minY = cy;
+      if (cy > maxY) maxY = cy;
+
+      const n0 = cy > 0 ? curr - w : -1;
+      const n1 = cy + 1 < h ? curr + w : -1;
+      const n2 = cx > 0 ? curr - 1 : -1;
+      const n3 = cx + 1 < w ? curr + 1 : -1;
+
+      if (n0 >= 0 && labels[n0] === 0 && carMask[n0] >= threshold) {
+        labels[n0] = id;
+        queue[qTail++] = n0;
+      }
+      if (n1 >= 0 && labels[n1] === 0 && carMask[n1] >= threshold) {
+        labels[n1] = id;
+        queue[qTail++] = n1;
+      }
+      if (n2 >= 0 && labels[n2] === 0 && carMask[n2] >= threshold) {
+        labels[n2] = id;
+        queue[qTail++] = n2;
+      }
+      if (n3 >= 0 && labels[n3] === 0 && carMask[n3] >= threshold) {
+        labels[n3] = id;
+        queue[qTail++] = n3;
+      }
+    }
+
+    const cxNorm = sumX / Math.max(1, area) / w;
+    const cyNorm = sumY / Math.max(1, area) / h;
+    const centerProx = Math.exp(
+      -(((cxNorm - 0.5) * (cxNorm - 0.5)) / 0.14 + ((cyNorm - 0.57) * (cyNorm - 0.57)) / 0.16),
+    );
+    const score = area * (0.35 + 0.65 * centerProx);
+    comps.push({ id, area, sumX, sumY, minX, maxX, minY, maxY, score });
+  }
+
+  if (comps.length <= 1) return new Float32Array(carMask);
+
+  comps.sort((a, b) => b.score - a.score);
+  const hero = comps[0];
+  const padX = Math.round((hero.maxX - hero.minX) * 0.08);
+  const padY = Math.round((hero.maxY - hero.minY) * 0.08);
+
+  const keepIds = new Set<number>([hero.id]);
+  for (let k = 1; k < comps.length; k++) {
+    const c = comps[k];
+    const insideHeroBBox =
+      c.minX >= hero.minX - padX &&
+      c.maxX <= hero.maxX + padX &&
+      c.minY >= hero.minY - padY &&
+      c.maxY <= hero.maxY + padY;
+    if (insideHeroBBox && c.area >= hero.area * 0.04) {
+      keepIds.add(c.id);
+    }
+  }
+
+  const keepBinary = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    if (keepIds.has(labels[i])) keepBinary[i] = 1;
+  }
+
+  // Dilate kept region by 2px so soft anti-aliased edge alpha values right outside threshold survive intact
+  const out = new Float32Array(n);
+  for (let y = 0; y < h; y++) {
+    const off = y * w;
+    for (let x = 0; x < w; x++) {
+      const i = off + x;
+      if (keepBinary[i]) {
+        out[i] = carMask[i];
+        continue;
+      }
+      if (carMask[i] > 0.02 && carMask[i] < threshold) {
+        let nearKeep = false;
+        for (let dy = -2; dy <= 2 && !nearKeep; dy++) {
+          const ny = y + dy;
+          if (ny < 0 || ny >= h) continue;
+          const nOff = ny * w;
+          for (let dx = -2; dx <= 2; dx++) {
+            const nx = x + dx;
+            if (nx >= 0 && nx < w && keepBinary[nOff + nx]) {
+              nearKeep = true;
+              break;
+            }
+          }
+        }
+        if (nearKeep) out[i] = carMask[i];
+      }
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Shaves off thin vertical background protrusions (parking-lot light poles, street lamps, signposts,
+ * distant tree tips) that stick up above the vehicle roofline in neural foreground mattes,
+ * while preserving the car roof, side mirrors, spoilers, and wheels 100% intact.
+ */
+export function pruneThinVerticalProtrusions(
+  carMask: Float32Array,
+  w: number,
+  h: number,
+): Float32Array {
+  const out = new Float32Array(carMask);
+
+  // 1. Measure widest solid horizontal vehicle span across the image
+  let maxRowSpan = 0;
+  const rowMaxRun = new Int32Array(h);
+
+  for (let y = 0; y < h; y++) {
+    const off = y * w;
+    let run = 0;
+    let best = 0;
+    for (let x = 0; x < w; x++) {
+      if (out[off + x] >= 0.42) {
+        run++;
+        if (run > best) best = run;
+      } else {
+        run = 0;
+      }
+    }
+    rowMaxRun[y] = best;
+    if (best > maxRowSpan) maxRowSpan = best;
+  }
+
+  if (maxRowSpan < 16) return out;
+
+  // 2. Find highest solid roofline row (contiguous span >= 20% of total car width)
+  const solidRoofThreshold = Math.max(12, Math.round(maxRowSpan * 0.2));
+  let yRoof = -1;
+  for (let y = 0; y < h; y++) {
+    if (rowMaxRun[y] >= solidRoofThreshold) {
+      yRoof = y;
+      break;
+    }
+  }
+  if (yRoof <= 0) return out;
+
+  // 3. Above roofline (plus a small 3px collar), zero out narrow pole-like horizontal runs (< 13% of car width)
+  const poleMaxWidth = Math.max(8, Math.round(maxRowSpan * 0.13));
+  const collarEnd = Math.min(h - 1, yRoof + 3);
+  for (let y = 0; y <= collarEnd; y++) {
+    const off = y * w;
+    let x = 0;
+    while (x < w) {
+      if (out[off + x] < 0.08) {
+        x++;
+        continue;
+      }
+      const start = x;
+      while (x < w && out[off + x] >= 0.08) x++;
+      const runLen = x - start;
+      if (runLen < poleMaxWidth) {
+        for (let px = start; px < x; px++) {
+          out[off + px] = 0;
+        }
+      }
+    }
+  }
+
+  // 4. Also prune small detached/narrow background-car "ears" peeking off the upper cabin edge
+  // (e.g. a distant parked car behind the windshield corner attached by a thin horizontal neck)
+  const upperBandEnd = Math.min(h - 1, yRoof + Math.round(h * 0.16));
+  const earWidthLimit = Math.max(10, Math.round(maxRowSpan * 0.11));
+  for (let y = yRoof; y <= upperBandEnd; y++) {
+    const off = y * w;
+    // Find all runs on this row; keep the widest main cabin run and prune tiny disconnected side islands
+    const runs: Array<{ s: number; e: number; len: number }> = [];
+    let x = 0;
+    while (x < w) {
+      if (out[off + x] < 0.2) {
+        x++;
+        continue;
+      }
+      const s = x;
+      while (x < w && out[off + x] >= 0.2) x++;
+      runs.push({ s, e: x, len: x - s });
+    }
+    if (runs.length > 1) {
+      let mainLen = 0;
+      for (const r of runs) if (r.len > mainLen) mainLen = r.len;
+      for (const r of runs) {
+        if (r.len < earWidthLimit && r.len < mainLen * 0.25) {
+          for (let px = r.s; px < r.e; px++) out[off + px] = 0;
+        }
+      }
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Fills interior glass, grille, and bumper air-intake holes strictly enclosed inside the vehicle
+ * silhouette using BOTH exact border-connected exterior BFS flood-fill AND interior span bridging
+ * so windshields, dark side windows, and lower bumper air vents remain 100% solid inside `carMask`.
+ */
+export function fillEnclosedVehicleSilhouetteHoles(
   carMask: Float32Array,
   skyMask: Float32Array,
   w: number,
   h: number,
 ): Float32Array {
+  const n = w * h;
   const out = new Float32Array(carMask);
+
+  // Pass 1: Exact 4-connected exterior BFS from all 4 image boundaries
+  const exterior = new Uint8Array(n);
+  const queue = new Int32Array(n);
+  let qHead = 0;
+  let qTail = 0;
+
+  const enqueueBorder = (idx: number) => {
+    if (!exterior[idx] && out[idx] < 0.44) {
+      exterior[idx] = 1;
+      queue[qTail++] = idx;
+    }
+  };
+
+  for (let x = 0; x < w; x++) {
+    enqueueBorder(x);
+    enqueueBorder((h - 1) * w + x);
+  }
+  for (let y = 0; y < h; y++) {
+    enqueueBorder(y * w);
+    enqueueBorder(y * w + (w - 1));
+  }
+
+  while (qHead < qTail) {
+    const curr = queue[qHead++];
+    const cy = Math.floor(curr / w);
+    const cx = curr - cy * w;
+    if (cy > 0) {
+      const ni = curr - w;
+      if (!exterior[ni] && out[ni] < 0.44) {
+        exterior[ni] = 1;
+        queue[qTail++] = ni;
+      }
+    }
+    if (cy + 1 < h) {
+      const ni = curr + w;
+      if (!exterior[ni] && out[ni] < 0.44) {
+        exterior[ni] = 1;
+        queue[qTail++] = ni;
+      }
+    }
+    if (cx > 0) {
+      const ni = curr - 1;
+      if (!exterior[ni] && out[ni] < 0.44) {
+        exterior[ni] = 1;
+        queue[qTail++] = ni;
+      }
+    }
+    if (cx + 1 < w) {
+      const ni = curr + 1;
+      if (!exterior[ni] && out[ni] < 0.44) {
+        exterior[ni] = 1;
+        queue[qTail++] = ni;
+      }
+    }
+  }
+
+  for (let i = 0; i < n; i++) {
+    if (!exterior[i] && out[i] < 0.96 && skyMask[i] < 0.65) {
+      out[i] = 0.96;
+    }
+  }
+
+  // Pass 2: Guarded horizontal+vertical scanline bridge (handles dark lower bumper intakes where
+  // a 1-2px thin front lip dipped slightly below 0.44 alpha)
   const rowSpanLeft = new Int32Array(h).fill(-1);
   const rowSpanRight = new Int32Array(h).fill(-1);
 
@@ -249,7 +576,7 @@ function fillEnclosedVehicleSilhouetteHoles(
     let last = -1;
     let activeCount = 0;
     for (let x = 0; x < w; x++) {
-      if (carMask[off + x] >= 0.48) {
+      if (out[off + x] >= 0.46) {
         if (first < 0) first = x;
         last = x;
         activeCount++;
@@ -257,8 +584,7 @@ function fillEnclosedVehicleSilhouetteHoles(
     }
     if (first >= 0 && last > first + 4) {
       const span = last - first + 1;
-      // Only bridge rows where the car already occupies a solid share of its horizontal span
-      if (activeCount / span >= 0.36) {
+      if (activeCount / span >= 0.42) {
         rowSpanLeft[y] = first;
         rowSpanRight[y] = last;
       }
@@ -272,7 +598,7 @@ function fillEnclosedVehicleSilhouetteHoles(
     let last = -1;
     let activeCount = 0;
     for (let y = 0; y < h; y++) {
-      if (carMask[y * w + x] >= 0.48) {
+      if (out[y * w + x] >= 0.46) {
         if (first < 0) first = y;
         last = y;
         activeCount++;
@@ -280,30 +606,28 @@ function fillEnclosedVehicleSilhouetteHoles(
     }
     if (first >= 0 && last > first + 4) {
       const span = last - first + 1;
-      if (activeCount / span >= 0.34) {
+      if (activeCount / span >= 0.36) {
         colSpanTop[x] = first;
         colSpanBot[x] = last;
       }
     }
   }
 
-  // A pixel enclosed horizontally AND vertically inside the vehicle hull (and not clear open sky above the roof)
-  // is an interior windshield / side window / dark grille hole -> lift smoothly into the car silhouette!
   for (let y = 1; y < h - 1; y++) {
     const lx = rowSpanLeft[y];
     const rx = rowSpanRight[y];
     if (lx < 0 || rx < 0) continue;
     const off = y * w;
-    const marginX = Math.max(2, Math.round((rx - lx) * 0.06));
+    const marginX = Math.max(2, Math.round((rx - lx) * 0.04));
     for (let x = lx + marginX; x <= rx - marginX; x++) {
       const ty = colSpanTop[x];
       const by = colSpanBot[x];
       if (ty < 0 || by < 0) continue;
-      const marginY = Math.max(2, Math.round((by - ty) * 0.07));
+      const marginY = Math.max(1, Math.round((by - ty) * 0.03));
       if (y >= ty + marginY && y <= by - marginY) {
         const idx = off + x;
-        if (skyMask[idx] < 0.65 && out[idx] < 0.88) {
-          out[idx] = Math.max(out[idx], 0.9);
+        if (skyMask[idx] < 0.65 && out[idx] < 0.92) {
+          out[idx] = Math.max(out[idx], 0.94);
         }
       }
     }
@@ -362,7 +686,7 @@ function computeCarBBoxAndContactShadow(
 
   // Smooth the bottom contour across columns so wheel arches & bumper gaps form a natural floor shadow footprint
   const smoothedBottom = new Float32Array(w).fill(-1);
-  const win = Math.max(3, Math.round(w * 0.035));
+  const win = Math.max(3, Math.round(w * 0.032));
   for (let x = minX; x <= maxX; x++) {
     let acc = 0;
     let cnt = 0;
@@ -370,7 +694,7 @@ function computeCarBBoxAndContactShadow(
       const nx = x + dx;
       if (nx >= 0 && nx < w && bottomProfileY[nx] > 0) {
         // Favor lower contact points (tires touching asphalt)
-        const weight = bottomProfileY[nx] > 0 ? 1 + bottomProfileY[nx] : 1;
+        const weight = 1 + bottomProfileY[nx] * 1.4;
         acc += bottomProfileY[nx] * weight;
         cnt += weight;
       }
@@ -388,31 +712,31 @@ function computeCarBBoxAndContactShadow(
 
     for (let x = 0; x < w; x++) {
       const normX = (x + 0.5) / w;
-      const horizDist = Math.abs(normX - centerNormX) / (carSpanX * 0.56);
-      if (horizDist > 1.28) continue;
+      const horizDist = Math.abs(normX - centerNormX) / (carSpanX * 0.55);
+      if (horizDist > 1.24) continue;
 
       const colIndex = clamp(Math.round(normX * (w - 1)), minX, maxX);
       const localBottomY =
         smoothedBottom[colIndex] > 0
-          ? smoothedBottom[colIndex] * 0.72 + globalFloorY * 0.28
+          ? smoothedBottom[colIndex] * 0.78 + globalFloorY * 0.22
           : globalFloorY;
 
-      const horizFalloff = Math.exp(-horizDist * horizDist * 2.1);
+      const horizFalloff = Math.exp(-horizDist * horizDist * 2.25);
 
       for (let y = 0; y < h; y++) {
         const normY = (y + 0.5) / h;
         const dy = normY - localBottomY;
-        if (dy < -0.025 || dy > 0.14) continue;
+        if (dy < -0.025 || dy > 0.13) continue;
 
         // Dual-layer physically grounded shadow:
         // 1) Tight ambient occlusion right under tires & rocker panels
-        const tightAo = Math.exp(-(dy * dy) / (2 * 0.011 * 0.011)) * (horizDist <= 1.02 ? 1 : 0.35);
+        const tightAo = Math.exp(-(dy * dy) / (2 * 0.01 * 0.01)) * (horizDist <= 1.02 ? 1 : 0.3);
         // 2) Soft showroom softbox floor penumbra below the car
         const softFloor =
-          dy >= -0.008 ? Math.exp(-(dy * dy) / (2 * 0.046 * 0.046)) * 0.58 : 0;
+          dy >= -0.006 ? Math.exp(-(dy * dy) / (2 * 0.042 * 0.042)) * 0.56 : 0;
 
-        const insideCarSuppress = 1 - smoothstep(0.55, 0.92, carMask[y * w + x]);
-        const shadowVal = clamp01((tightAo * 0.85 + softFloor) * horizFalloff * insideCarSuppress);
+        const insideCarSuppress = 1 - smoothstep(0.5, 0.9, carMask[y * w + x]);
+        const shadowVal = clamp01((tightAo * 0.88 + softFloor) * horizFalloff * insideCarSuppress);
         contactShadow[y * w + x] = shadowVal;
       }
     }
@@ -432,8 +756,9 @@ function computeCarBBoxAndContactShadow(
 }
 
 /**
- * Tier 1 Instant Optical + Geodesic Flood Segmenter (< 25ms, zero network/WASM dependencies).
- * Detects Exterior vs Interior shots and extracts coarse Car, Sky/Window, and Ground masks.
+ * Tier 3 Instant Smoothed-Channel Optical + Geodesic Asphalt/Sky Flood Segmenter (< 30ms).
+ * Pre-smooths color channels before gradient/flooding so coarse asphalt pebble noise never blocks
+ * road detection, and floods background parking lots cleanly from all outer margins!
  */
 function computeOpticalCoarseMasks(
   rCh: Float32Array,
@@ -449,7 +774,14 @@ function computeOpticalCoarseMasks(
   shotZone: "exterior" | "interior";
 } {
   const n = w * h;
+  const smoothRad = Math.max(2, Math.min(5, Math.round(Math.min(w, h) * 0.008)));
+  const sR = boxMean2D(rCh, w, h, smoothRad);
+  const sG = boxMean2D(gCh, w, h, smoothRad);
+  const sB = boxMean2D(bCh, w, h, smoothRad);
+  const sLuma = boxMean2D(luma, w, h, smoothRad);
+
   const grad = new Float32Array(n);
+  const sGrad = new Float32Array(n);
   const sat = new Float32Array(n);
 
   for (let y = 0; y < h; y++) {
@@ -460,13 +792,25 @@ function computeOpticalCoarseMasks(
       const i = off + x;
       const xL = Math.max(0, x - 1);
       const xR = Math.min(w - 1, x + 1);
-      const gx = Math.abs(luma[off + xR] - luma[off + xL]) +
+      const gx =
+        Math.abs(luma[off + xR] - luma[off + xL]) +
         0.5 * Math.abs(rCh[off + xR] - rCh[off + xL]) +
         0.5 * Math.abs(bCh[off + xR] - bCh[off + xL]);
-      const gy = Math.abs(luma[yDn + x] - luma[yUp + x]) +
+      const gy =
+        Math.abs(luma[yDn + x] - luma[yUp + x]) +
         0.5 * Math.abs(rCh[yDn + x] - rCh[yUp + x]) +
         0.5 * Math.abs(bCh[yDn + x] - bCh[yUp + x]);
       grad[i] = Math.min(1, Math.hypot(gx, gy));
+
+      const sgx =
+        Math.abs(sLuma[off + xR] - sLuma[off + xL]) +
+        0.65 * Math.abs(sR[off + xR] - sR[off + xL]) +
+        0.65 * Math.abs(sB[off + xR] - sB[off + xL]);
+      const sgy =
+        Math.abs(sLuma[yDn + x] - sLuma[yUp + x]) +
+        0.65 * Math.abs(sR[yDn + x] - sR[yUp + x]) +
+        0.65 * Math.abs(sB[yDn + x] - sB[yUp + x]);
+      sGrad[i] = Math.min(1, Math.hypot(sgx, sgy));
 
       const mx = Math.max(rCh[i], gCh[i], bCh[i]);
       const mn = Math.min(rCh[i], gCh[i], bCh[i]);
@@ -474,7 +818,7 @@ function computeOpticalCoarseMasks(
     }
   }
 
-  // 1. Top-connected atmospheric sky flood
+  // 1. Top-connected atmospheric sky flood (smoothed channels handle both blue & overcast clouds)
   const skyVisited = new Uint8Array(n);
   const skyCoarse = new Float32Array(n);
   const queue = new Int32Array(n);
@@ -491,22 +835,22 @@ function computeOpticalCoarseMasks(
     const off = y * w;
     for (let x = 0; x < w; x++) {
       const i = off + x;
-      const isBlueSky = bCh[i] > rCh[i] * 1.03 && bCh[i] >= gCh[i] * 0.94 && luma[i] > 0.24;
-      const isBrightOvercast = luma[i] > 0.56 && sat[i] < 0.22 && grad[i] < 0.12;
-      if ((isBlueSky || isBrightOvercast) && grad[i] < 0.16) {
+      const isBlueSky = sB[i] > sR[i] * 1.03 && sB[i] >= sG[i] * 0.94 && sLuma[i] > 0.24;
+      const isBrightOvercast = sLuma[i] > 0.56 && sat[i] < 0.22 && sGrad[i] < 0.1;
+      if ((isBlueSky || isBrightOvercast) && sGrad[i] < 0.13) {
         skyVisited[i] = 1;
         skyCoarse[i] = 1;
         queue[qTail++] = i;
-        seedR += rCh[i];
-        seedG += gCh[i];
-        seedB += bCh[i];
+        seedR += sR[i];
+        seedG += sG[i];
+        seedB += sB[i];
         seedCount++;
       }
     }
   }
 
-  const maxSkyY = Math.round(h * 0.64);
-  if (seedCount > w * 0.18) {
+  const maxSkyY = Math.round(h * 0.62);
+  if (seedCount > w * 0.16) {
     const meanSkyR = seedR / seedCount;
     const meanSkyG = seedG / seedCount;
     const meanSkyB = seedB / seedCount;
@@ -528,15 +872,15 @@ function computeOpticalCoarseMasks(
         const ni = neighbors[k];
         if (ni < 0 || skyVisited[ni]) continue;
         const stepDiff =
-          Math.abs(rCh[ni] - rCh[curr]) +
-          Math.abs(gCh[ni] - gCh[curr]) +
-          Math.abs(bCh[ni] - bCh[curr]);
+          Math.abs(sR[ni] - sR[curr]) +
+          Math.abs(sG[ni] - sG[curr]) +
+          Math.abs(sB[ni] - sB[curr]);
         const seedDiff =
-          Math.abs(rCh[ni] - meanSkyR) +
-          Math.abs(gCh[ni] - meanSkyG) +
-          Math.abs(bCh[ni] - meanSkyB);
-        const isBlueish = bCh[ni] >= rCh[ni] * 0.92;
-        if (stepDiff < 0.13 && seedDiff < 0.52 && grad[ni] < 0.17 && luma[ni] > 0.22 && isBlueish) {
+          Math.abs(sR[ni] - meanSkyR) +
+          Math.abs(sG[ni] - meanSkyG) +
+          Math.abs(sB[ni] - meanSkyB);
+        const isBlueish = sB[ni] >= sR[ni] * 0.91;
+        if (stepDiff < 0.14 && seedDiff < 0.52 && sGrad[ni] < 0.14 && sLuma[ni] > 0.22 && isBlueish) {
           skyVisited[ni] = 1;
           skyCoarse[ni] = 1;
           queue[qTail++] = ni;
@@ -551,9 +895,7 @@ function computeOpticalCoarseMasks(
   }
   const skyFrac = skyCount / n;
 
-  // 2. Detect Interior Cabin vs Exterior Car Shot:
-  // Cabin shots have virtually no connected top sky, dark lower+mid leather/dashboard density,
-  // and peripheral cabin framing along left/right pillars.
+  // 2. Detect Interior Cabin vs Exterior Car Shot
   let darkMidCab = 0;
   let midCount = 0;
   let darkTopCorners = 0;
@@ -591,9 +933,6 @@ function computeOpticalCoarseMasks(
     windowRatio < 0.38;
 
   if (isInterior) {
-    // Interior Cabin Mode:
-    // - `skyCoarse` captures bright overexposed window / windshield glass openings
-    // - `carCoarse` captures the entire leather/dashboard/steering-wheel cabin interior (`1 - window`)
     const winMask = new Float32Array(n);
     const cabMask = new Float32Array(n);
     const footMask = new Float32Array(n);
@@ -619,7 +958,7 @@ function computeOpticalCoarseMasks(
     };
   }
 
-  // 3. Bottom-connected road / asphalt / lot ground flood
+  // 3. Smoothed Texture-Tolerant Asphalt / Ground / Lot Flood (from bottom AND lower side margins!)
   const groundVisited = new Uint8Array(n);
   const groundCoarse = new Float32Array(n);
   qHead = 0;
@@ -629,29 +968,48 @@ function computeOpticalCoarseMasks(
   let gndB = 0;
   let gndSeedCnt = 0;
 
-  const botStartRow = Math.max(0, h - Math.max(2, Math.round(h * 0.07)));
+  const botStartRow = Math.max(0, h - Math.max(3, Math.round(h * 0.08)));
   for (let y = botStartRow; y < h; y++) {
     const off = y * w;
     for (let x = 0; x < w; x++) {
       const i = off + x;
-      if (grad[i] < 0.22) {
+      if (sGrad[i] < 0.14 && sat[i] < 0.22) {
         groundVisited[i] = 1;
         groundCoarse[i] = 1;
         queue[qTail++] = i;
-        gndR += rCh[i];
-        gndG += gCh[i];
-        gndB += bCh[i];
+        gndR += sR[i];
+        gndG += sG[i];
+        gndB += sB[i];
         gndSeedCnt++;
       }
     }
   }
 
-  const minGroundY = Math.round(h * 0.48);
-  if (gndSeedCnt > 0) {
-    const meanGr = gndR / gndSeedCnt;
-    const meanGg = gndG / gndSeedCnt;
-    const meanGb = gndB / gndSeedCnt;
+  // Also seed left/right outer margins below horizon if they match the bottom asphalt color
+  const meanGr = gndSeedCnt > 0 ? gndR / gndSeedCnt : 0.45;
+  const meanGg = gndSeedCnt > 0 ? gndG / gndSeedCnt : 0.45;
+  const meanGb = gndSeedCnt > 0 ? gndB / gndSeedCnt : 0.45;
 
+  const sideBandStart = Math.round(h * 0.48);
+  const sideMargin = Math.max(2, Math.round(w * 0.04));
+  for (let y = sideBandStart; y < botStartRow; y++) {
+    const off = y * w;
+    for (let x = 0; x < w; x++) {
+      if (x >= sideMargin && x < w - sideMargin) continue;
+      const i = off + x;
+      if (groundVisited[i] || skyCoarse[i] > 0.5) continue;
+      const d =
+        Math.abs(sR[i] - meanGr) + Math.abs(sG[i] - meanGg) + Math.abs(sB[i] - meanGb);
+      if (d < 0.28 && sGrad[i] < 0.1 && sat[i] < 0.18) {
+        groundVisited[i] = 1;
+        groundCoarse[i] = 1;
+        queue[qTail++] = i;
+      }
+    }
+  }
+
+  const minGroundY = Math.round(h * 0.46);
+  if (qTail > 0) {
     while (qHead < qTail) {
       const curr = queue[qHead++];
       const cy = Math.floor(curr / w);
@@ -669,15 +1027,24 @@ function computeOpticalCoarseMasks(
         const ni = neighbors[k];
         if (ni < 0 || groundVisited[ni] || skyCoarse[ni] > 0.5) continue;
         const stepDiff =
-          Math.abs(rCh[ni] - rCh[curr]) +
-          Math.abs(gCh[ni] - gCh[curr]) +
-          Math.abs(bCh[ni] - bCh[curr]);
+          Math.abs(sR[ni] - sR[curr]) +
+          Math.abs(sG[ni] - sG[curr]) +
+          Math.abs(sB[ni] - sB[curr]);
         const seedDiff =
-          Math.abs(rCh[ni] - meanGr) +
-          Math.abs(gCh[ni] - meanGg) +
-          Math.abs(bCh[ni] - meanGb);
-        // Stop cleanly at the dark under-car shadow & bumper boundary!
-        if (stepDiff < 0.12 && seedDiff < 0.38 && grad[ni] < 0.16 && luma[ni] > 0.07) {
+          Math.abs(sR[ni] - meanGr) +
+          Math.abs(sG[ni] - meanGg) +
+          Math.abs(sB[ni] - meanGb);
+        const sSat = Math.max(sR[ni], sG[ni], sB[ni]) - Math.min(sR[ni], sG[ni], sB[ni]);
+        const ny = cy / h;
+        const gradLimit = ny < 0.6 ? 0.075 : 0.105;
+        // Stop cleanly at dark tires, under-car shadow, or glossy car paint/glass edges!
+        if (
+          stepDiff < 0.1 &&
+          seedDiff < 0.35 &&
+          sGrad[ni] < gradLimit &&
+          sLuma[ni] > 0.11 &&
+          sSat < 0.18
+        ) {
           groundVisited[ni] = 1;
           groundCoarse[ni] = 1;
           queue[qTail++] = ni;
@@ -686,7 +1053,7 @@ function computeOpticalCoarseMasks(
     }
   }
 
-  // 4. Outer Border Background Color Clusters (left/right/top outer margins)
+  // 4. Outer Border Background Swatches (using smoothed RGB to ignore asphalt grain)
   const bgSamplesR: number[] = [];
   const bgSamplesG: number[] = [];
   const bgSamplesB: number[] = [];
@@ -696,73 +1063,70 @@ function computeOpticalCoarseMasks(
   for (let y = 0; y < h; y += 2) {
     const off = y * w;
     for (let x = 0; x < w; x += 2) {
-      const isBorder = x < marginX || x >= w - marginX || y < marginY;
+      const isBorder = x < marginX || x >= w - marginX || y < marginY || y >= h - marginY;
       if (!isBorder) continue;
       const i = off + x;
-      bgSamplesR.push(rCh[i]);
-      bgSamplesG.push(gCh[i]);
-      bgSamplesB.push(bCh[i]);
+      bgSamplesR.push(sR[i]);
+      bgSamplesG.push(sG[i]);
+      bgSamplesB.push(sB[i]);
     }
   }
 
-  // Subsample up to 48 representative border swatches for fast O(48) background dissimilarity
-  const stride = Math.max(1, Math.floor(bgSamplesR.length / 48));
+  const stride = Math.max(1, Math.floor(bgSamplesR.length / 56));
   const swatchR: number[] = [];
   const swatchG: number[] = [];
   const swatchB: number[] = [];
-  for (let s = 0; s < bgSamplesR.length && swatchR.length < 48; s += stride) {
+  for (let s = 0; s < bgSamplesR.length && swatchR.length < 56; s += stride) {
     swatchR.push(bgSamplesR[s]);
     swatchG.push(bgSamplesG[s]);
     swatchB.push(bgSamplesB[s]);
   }
 
-  // Local edge density highlights grilles, headlights, rims, emblems & cabin lines
-  const localEdgeEnergy = boxMean2D(grad, w, h, Math.max(3, Math.round(Math.min(w, h) * 0.035)));
+  // Local edge density on smoothed channels highlights real car contours (not asphalt pebbles)
+  const localEdgeEnergy = boxMean2D(sGrad, w, h, Math.max(3, Math.round(Math.min(w, h) * 0.025)));
 
   const carCoarse = new Float32Array(n);
   for (let y = 0; y < h; y++) {
     const ny = (y + 0.5) / h;
     const off = y * w;
-    // Typical automotive framing prior (centered vehicle occupying ~18%..86% height)
-    const dy = (ny - 0.55) / 0.34;
+    const dy = (ny - 0.54) / 0.33;
     for (let x = 0; x < w; x++) {
       const nx = (x + 0.5) / w;
       const i = off + x;
-      if (skyCoarse[i] > 0.65) {
+      if (skyCoarse[i] > 0.65 || groundCoarse[i] > 0.75) {
         carCoarse[i] = 0;
         continue;
       }
 
-      const dx = (nx - 0.5) / 0.43;
-      const spatialPrior = clamp01(1.18 - (dx * dx * 0.62 + dy * dy * 0.68));
-      if (spatialPrior <= 0.04) {
+      const dx = (nx - 0.5) / 0.42;
+      const spatialPrior = clamp01(1.12 - (dx * dx * 0.65 + dy * dy * 0.72));
+      if (spatialPrior <= 0.06) {
         carCoarse[i] = 0;
         continue;
       }
 
       let minBgDist = 999;
-      const pr = rCh[i];
-      const pg = gCh[i];
-      const pb = bCh[i];
+      const pr = sR[i];
+      const pg = sG[i];
+      const pb = sB[i];
       for (let s = 0; s < swatchR.length; s++) {
         const d =
           Math.abs(pr - swatchR[s]) + Math.abs(pg - swatchG[s]) + Math.abs(pb - swatchB[s]);
         if (d < minBgDist) minBgDist = d;
       }
 
-      const colorContrast = smoothstep(0.11, 0.42, minBgDist);
-      const structureScore = smoothstep(0.035, 0.16, localEdgeEnergy[i]);
-      // Dark tire / wheel-well / lower grille boost in lower-mid car zone
+      const colorContrast = smoothstep(0.14, 0.44, minBgDist);
+      const structureScore = smoothstep(0.032, 0.14, localEdgeEnergy[i]);
       const wheelZoneBoost =
-        ny > 0.44 && ny < 0.86 && nx > 0.1 && nx < 0.9 && luma[i] < 0.16 ? 0.35 : 0;
+        ny > 0.44 && ny < 0.85 && nx > 0.12 && nx < 0.88 && sLuma[i] < 0.15 ? 0.42 : 0;
 
-      const groundPenalty = groundCoarse[i] * (ny > 0.84 ? 0.95 : 0.72);
+      const groundPenalty = groundCoarse[i] * 0.98;
       const rawScore =
-        (colorContrast * 0.52 + structureScore * 0.34 + spatialPrior * 0.32 + wheelZoneBoost) *
-          smoothstep(0.05, 0.45, spatialPrior) -
+        (colorContrast * 0.56 + structureScore * 0.30 + spatialPrior * 0.24 + wheelZoneBoost) *
+          smoothstep(0.08, 0.48, spatialPrior) -
         groundPenalty;
 
-      carCoarse[i] = clamp01(smoothstep(0.26, 0.58, rawScore));
+      carCoarse[i] = clamp01(smoothstep(0.32, 0.62, rawScore));
     }
   }
 
@@ -774,7 +1138,49 @@ function computeOpticalCoarseMasks(
   };
 }
 
+let sharedRmbgBundlePromise: Promise<{ model: any; processor: any; RawImage: any } | null> | null =
+  null;
 let sharedSegformerPipelinePromise: Promise<any | null> | null = null;
+
+async function getBrowserRmbgBundle(): Promise<{
+  model: any;
+  processor: any;
+  RawImage: any;
+} | null> {
+  if (typeof window === "undefined") return null;
+  if (isMobileConstrainedBrowser()) return null;
+  if (!sharedRmbgBundlePromise) {
+    sharedRmbgBundlePromise = (async () => {
+      try {
+        const { AutoModel, AutoProcessor, RawImage, env } = await import(
+          "@huggingface/transformers"
+        );
+        env.allowLocalModels = false;
+        const [model, processor] = await Promise.all([
+          AutoModel.from_pretrained("briaai/RMBG-1.4", { dtype: "q8" }),
+          AutoProcessor.from_pretrained("briaai/RMBG-1.4", {
+            config: {
+              do_normalize: true,
+              do_pad: false,
+              do_rescale: true,
+              do_resize: true,
+              image_mean: [0.5, 0.5, 0.5],
+              feature_extractor_type: "ImageFeatureExtractor",
+              image_std: [1, 1, 1],
+              resample: 2,
+              rescale_factor: 0.00392156862745098,
+              size: { width: 1024, height: 1024 },
+            },
+          }),
+        ]);
+        return { model, processor, RawImage };
+      } catch {
+        return null;
+      }
+    })();
+  }
+  return sharedRmbgBundlePromise;
+}
 
 async function getBrowserSegformerPipeline(): Promise<any | null> {
   if (typeof window === "undefined") return null;
@@ -797,14 +1203,63 @@ async function getBrowserSegformerPipeline(): Promise<any | null> {
   return sharedSegformerPipelinePromise;
 }
 
-interface NeuralSegMasks {
+export interface NeuralSegMasks {
   car: Float32Array;
-  sky: Float32Array;
-  ground: Float32Array;
+  sky?: Float32Array;
+  ground?: Float32Array;
   vehicleCoverage: number;
+  engineKind: "neural_rmbg_guided" | "neural_segformer_guided";
 }
 
-async function runNeuralSegmentationWithTimeout(
+async function runRmbgMattingWithTimeout(
+  canvasDataUrl: string,
+  dstW: number,
+  dstH: number,
+  timeoutMs: number,
+): Promise<NeuralSegMasks | null> {
+  try {
+    const bundle = await Promise.race([
+      getBrowserRmbgBundle(),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs)),
+    ]);
+    if (!bundle) return null;
+
+    const result: Float32Array | null = await Promise.race([
+      (async () => {
+        const image = await bundle.RawImage.fromURL(canvasDataUrl);
+        const { pixel_values } = await bundle.processor(image);
+        const { output } = await bundle.model({ input: pixel_values });
+        const maskImg = await bundle.RawImage.fromTensor(
+          output[0].mul(255).to("uint8"),
+        ).resize(dstW, dstH);
+        const raw = maskImg.data as Uint8Array | Uint8ClampedArray;
+        const out = new Float32Array(dstW * dstH);
+        for (let i = 0; i < out.length; i++) {
+          out[i] = clamp01(raw[i] / 255);
+        }
+        return out;
+      })(),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs)),
+    ]);
+    if (!result) return null;
+
+    let sumCar = 0;
+    for (let i = 0; i < result.length; i++) sumCar += result[i];
+    const vehicleCoverage = sumCar / Math.max(1, result.length);
+    // Reject pathological empty/full-frame masks (e.g. interior shots where RMBG flags 95% of frame)
+    if (vehicleCoverage < 0.04 || vehicleCoverage > 0.88) return null;
+
+    return {
+      car: result,
+      vehicleCoverage,
+      engineKind: "neural_rmbg_guided",
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function runSegformerFallbackWithTimeout(
   canvasDataUrl: string,
   dstW: number,
   dstH: number,
@@ -839,7 +1294,8 @@ async function runNeuralSegmentationWithTimeout(
       if (!isVehicle && !isSky && !isGround) continue;
 
       const rawData = maskObj.data as Uint8Array | Uint8ClampedArray;
-      const channels = maskObj.channels || Math.max(1, Math.round(rawData.length / (maskObj.width * maskObj.height)));
+      const channels =
+        maskObj.channels || Math.max(1, Math.round(rawData.length / (maskObj.width * maskObj.height)));
       let singleChannel: ArrayLike<number> = rawData;
       if (channels > 1) {
         const gray = new Uint8Array(maskObj.width * maskObj.height);
@@ -873,6 +1329,7 @@ async function runNeuralSegmentationWithTimeout(
       sky,
       ground,
       vehicleCoverage: sumCar / Math.max(1, n),
+      engineKind: "neural_segformer_guided",
     };
   } catch {
     return null;
@@ -881,7 +1338,7 @@ async function runNeuralSegmentationWithTimeout(
 
 /**
  * Analyzes per-zone histograms (Car Subject vs Sky vs Background) to compute optimal
- * Lightroom-style Auto-Exposure, Shadow Lift, Highlight Recovery, and Neutral White Balance!
+ * Lightroom-style Auto-Exposure, Shadow Lift, Highlight Recovery, Overcast Sky detection, and Neutral White Balance!
  */
 export function computeMaskedPhotoAutoTelemetry(
   rCh: Float32Array,
@@ -896,6 +1353,7 @@ export function computeMaskedPhotoAutoTelemetry(
   const carHist = new Float64Array(64);
   let carWeightSum = 0;
   let skyLumaSum = 0;
+  let skySatSum = 0;
   let skyWeightSum = 0;
   let bgLumaSum = 0;
   let bgWeightSum = 0;
@@ -912,6 +1370,11 @@ export function computeMaskedPhotoAutoTelemetry(
     const sm = skyMask[i];
     const bm = clamp01(1 - cm - sm);
 
+    const r = rCh[i];
+    const g = gCh[i];
+    const b = bCh[i];
+    const sat = Math.max(r, g, b) - Math.min(r, g, b);
+
     if (cm > 0.25) {
       const bin = Math.min(63, Math.floor(l * 64));
       carHist[bin] += cm;
@@ -919,6 +1382,7 @@ export function computeMaskedPhotoAutoTelemetry(
     }
     if (sm > 0.25) {
       skyLumaSum += l * sm;
+      skySatSum += sat * sm;
       skyWeightSum += sm;
     }
     if (bm > 0.2) {
@@ -926,10 +1390,6 @@ export function computeMaskedPhotoAutoTelemetry(
       bgWeightSum += bm;
     }
 
-    const r = rCh[i];
-    const g = gCh[i];
-    const b = bCh[i];
-    const sat = Math.max(r, g, b) - Math.min(r, g, b);
     if (sm < 0.3 && sat < 0.14 && l > 0.14 && l < 0.86) {
       const wNeutral = (1 - sat / 0.14) * (0.4 + 0.6 * cm);
       wbRSum += r * wNeutral;
@@ -956,7 +1416,14 @@ export function computeMaskedPhotoAutoTelemetry(
   const carMedianLuma = percentileFromHist(0.5);
   const carP90Luma = percentileFromHist(0.9);
   const skyMeanLuma = skyWeightSum > 1e-4 ? skyLumaSum / skyWeightSum : 0.62;
+  const skyMeanSat = skyWeightSum > 1e-4 ? skySatSum / skyWeightSum : 0.18;
   const bgMeanLuma = bgWeightSum > 1e-4 ? bgLumaSum / bgWeightSum : 0.45;
+
+  const isOvercastSky =
+    shotZone === "exterior" &&
+    skyWeightSum / Math.max(1, n) > 0.04 &&
+    skyMeanLuma > 0.62 &&
+    skyMeanSat < 0.13;
 
   // Target ideal showroom car median luminance (~0.47 exterior, ~0.43 luxury interior)
   const targetMedian = shotZone === "interior" ? 0.43 : 0.47;
@@ -989,9 +1456,7 @@ export function computeMaskedPhotoAutoTelemetry(
     const mr = wbRSum / wbWeight;
     const mg = wbGSum / wbWeight;
     const mb = wbBSum / wbWeight;
-    // If mb > mr (cold blue cast), positive temperature warms it back to neutral daylight
     autoTemperature = clamp((mb - mr) * 1.15, -0.22, 0.22);
-    // If mg > 0.5*(mr+mb) (green lot/tree cast), positive tint shifts toward clean neutral
     const rbAvg = 0.5 * (mr + mb);
     autoTint = clamp((mg - rbAvg) * 1.1, -0.16, 0.16);
   }
@@ -1011,7 +1476,26 @@ export function computeMaskedPhotoAutoTelemetry(
     autoTemperature,
     autoTint,
     autoSkyRecovery,
+    isOvercastSky,
   };
+}
+
+function packRgbaMaskPixels(
+  carMask: Float32Array,
+  skyMask: Float32Array,
+  groundMask: Float32Array,
+  contactShadowMask: Float32Array,
+): Uint8ClampedArray {
+  const n = carMask.length;
+  const rgbaMaskPixels = new Uint8ClampedArray(n * 4);
+  for (let i = 0; i < n; i++) {
+    const o = i * 4;
+    rgbaMaskPixels[o] = Math.round(clamp01(carMask[i]) * 255);
+    rgbaMaskPixels[o + 1] = Math.round(clamp01(skyMask[i]) * 255);
+    rgbaMaskPixels[o + 2] = Math.round(clamp01(groundMask[i]) * 255);
+    rgbaMaskPixels[o + 3] = Math.round(clamp01(contactShadowMask[i]) * 255);
+  }
+  return rgbaMaskPixels;
 }
 
 /**
@@ -1046,30 +1530,61 @@ export function segmentCarPhotoFromRgba(
   let coarseSky = optical.skyCoarse;
   let coarseGround = optical.groundCoarse;
   let shotZone = optical.shotZone;
-  let engineUsed: "neural_segformer_guided" | "optical_guided" = "optical_guided";
+  let engineUsed: MaskEngineKind = "optical_guided";
 
-  if (neuralOverride && neuralOverride.vehicleCoverage >= 0.045) {
-    engineUsed = "neural_segformer_guided";
+  // Keep interior photos in interior mode even if RMBG ran (cabin shots shouldn't be cut out!)
+  if (neuralOverride && neuralOverride.vehicleCoverage >= 0.045 && shotZone === "exterior") {
+    engineUsed = neuralOverride.engineKind || "neural_segformer_guided";
     shotZone = "exterior";
-    coarseCar = neuralOverride.car;
+    coarseCar = new Float32Array(neuralOverride.car);
+
     // Fuse neural sky & ground with optical top/bottom connectivity so stray reflections aren't mislabeled
     coarseSky = new Float32Array(n);
     coarseGround = new Float32Array(n);
+    const hasNeuralSky = Boolean(neuralOverride.sky);
+    const hasNeuralGround = Boolean(neuralOverride.ground);
     for (let i = 0; i < n; i++) {
-      coarseSky[i] = clamp01(Math.max(neuralOverride.sky[i], optical.skyCoarse[i] * 0.55) * (1 - coarseCar[i]));
+      const notCar = 1 - coarseCar[i];
+      coarseSky[i] = clamp01(
+        (hasNeuralSky
+          ? Math.max(neuralOverride.sky![i], optical.skyCoarse[i] * 0.65)
+          : optical.skyCoarse[i]) * notCar,
+      );
       coarseGround[i] = clamp01(
-        Math.max(neuralOverride.ground[i], optical.groundCoarse[i] * 0.5) * (1 - coarseCar[i]),
+        (hasNeuralGround
+          ? Math.max(neuralOverride.ground![i], optical.groundCoarse[i] * 0.65)
+          : optical.groundCoarse[i]) * notCar,
       );
     }
   }
 
   if (shotZone === "exterior") {
+    // 1. Keep ONLY the hero car (eliminates distant parked cars & stray lot clutter)
+    coarseCar = isolateHeroCarComponent(coarseCar, width, height, 0.42);
+    // 2. Shave off thin lampposts / light poles / flagpoles sticking out above the roof
+    coarseCar = pruneThinVerticalProtrusions(coarseCar, width, height);
+    // 3. Re-isolate after pole pruning in case a lamppost head became detached
+    coarseCar = isolateHeroCarComponent(coarseCar, width, height, 0.42);
+    // 4. Fill enclosed windshield, window, grille, and bumper air-intake holes cleanly
     coarseCar = fillEnclosedVehicleSilhouetteHoles(coarseCar, coarseSky, width, height);
   }
 
-  const guideRadius = Math.max(4, Math.round(Math.min(width, height) * 0.016));
-  const guidedCarRaw = guidedFilterRgb(rCh, gCh, bCh, coarseCar, width, height, guideRadius, 0.0016);
-  const guidedSkyRaw = guidedFilterRgb(rCh, gCh, bCh, coarseSky, width, height, guideRadius, 0.0022);
+  // RMBG already outputs a sharp 1024x1024 alpha matte, so use a tighter edge-preserving guided radius
+  const guideRadius =
+    engineUsed === "neural_rmbg_guided"
+      ? Math.max(3, Math.round(Math.min(width, height) * 0.008))
+      : Math.max(4, Math.round(Math.min(width, height) * 0.014));
+  const guidedCarRaw = guidedFilterRgb(
+    rCh,
+    gCh,
+    bCh,
+    coarseCar,
+    width,
+    height,
+    guideRadius,
+    engineUsed === "neural_rmbg_guided" ? 0.001 : 0.0016,
+  );
+  const guidedSkyRaw = guidedFilterRgb(rCh, gCh, bCh, coarseSky, width, height, guideRadius + 1, 0.0022);
   const guidedGroundRaw = guidedFilterRgb(
     rCh,
     gCh,
@@ -1121,19 +1636,13 @@ export function segmentCarPhotoFromRgba(
     shotZone,
   );
 
-  const rgbaMaskPixels = new Uint8ClampedArray(n * 4);
-  for (let i = 0; i < n; i++) {
-    const o = i * 4;
-    rgbaMaskPixels[o] = Math.round(carMask[i] * 255);
-    rgbaMaskPixels[o + 1] = Math.round(skyMask[i] * 255);
-    rgbaMaskPixels[o + 2] = Math.round(groundMask[i] * 255);
-    rgbaMaskPixels[o + 3] = Math.round(contactShadow[i] * 255);
-  }
+  const rgbaMaskPixels = packRgbaMaskPixels(carMask, skyMask, groundMask, contactShadow);
 
   return {
     width,
     height,
     carMask,
+    originalCarMask: new Float32Array(carMask),
     skyMask,
     groundMask,
     contactShadowMask: contactShadow,
@@ -1144,13 +1653,134 @@ export function segmentCarPhotoFromRgba(
     skyCoverage: skySum / Math.max(1, n),
     groundCoverage: groundSum / Math.max(1, n),
     telemetry,
+    guideR: rCh,
+    guideG: gCh,
+    guideB: bCh,
+    guideLuma: luma,
+    manuallyRefined: false,
+  };
+}
+
+/**
+ * Applies an interactive manual refinement brush stroke (`add` -> +Car, `erase` -> -Car / Background)
+ * in normalized image coordinates `(normX, normY) in [0..1]` and returns a new immutable `CarPhotoSemanticMasks`
+ * snapshot with updated `rgbaMaskPixels`, `carBBox`, `contactShadowMask`, and `telemetry`.
+ */
+export function applyManualMaskBrushStroke(
+  masks: CarPhotoSemanticMasks,
+  params: {
+    normX: number;
+    normY: number;
+    radiusNorm: number; // e.g. 0.035
+    mode: "add" | "erase";
+    hardness?: number; // 0..1 (default 0.65)
+    strength?: number; // 0..1 (default 0.92)
+  },
+): CarPhotoSemanticMasks {
+  const { width: w, height: h } = masks;
+  const nextCar = new Float32Array(masks.carMask);
+  const cx = clamp01(params.normX) * w;
+  const cy = clamp01(params.normY) * h;
+  const radiusPx = Math.max(3, clamp(params.radiusNorm, 0.006, 0.25) * Math.max(w, h));
+  const hardness = clamp(params.hardness ?? 0.65, 0.1, 0.98);
+  const strength = clamp(params.strength ?? 0.92, 0.1, 1.0);
+  const innerR = radiusPx * hardness;
+  const targetVal = params.mode === "add" ? 1 : 0;
+
+  const x0 = Math.max(0, Math.floor(cx - radiusPx - 1));
+  const x1 = Math.min(w - 1, Math.ceil(cx + radiusPx + 1));
+  const y0 = Math.max(0, Math.floor(cy - radiusPx - 1));
+  const y1 = Math.min(h - 1, Math.ceil(cy + radiusPx + 1));
+
+  for (let y = y0; y <= y1; y++) {
+    const dy = y + 0.5 - cy;
+    const off = y * w;
+    for (let x = x0; x <= x1; x++) {
+      const dx = x + 0.5 - cx;
+      const dist = Math.hypot(dx, dy);
+      if (dist >= radiusPx) continue;
+      const falloff =
+        dist <= innerR ? 1 : 1 - smoothstep(innerR, radiusPx, dist);
+      const alpha = falloff * strength;
+      const idx = off + x;
+      nextCar[idx] = clamp01(nextCar[idx] * (1 - alpha) + targetVal * alpha);
+    }
+  }
+
+  return rebuildDerivedMasksFromCarMask(masks, nextCar, true);
+}
+
+/**
+ * Resets any manual brush strokes back to the original AI-generated `originalCarMask`.
+ */
+export function resetManualMaskEdits(masks: CarPhotoSemanticMasks): CarPhotoSemanticMasks {
+  return rebuildDerivedMasksFromCarMask(masks, new Float32Array(masks.originalCarMask), false);
+}
+
+function rebuildDerivedMasksFromCarMask(
+  masks: CarPhotoSemanticMasks,
+  nextCarMask: Float32Array,
+  manuallyRefined: boolean,
+): CarPhotoSemanticMasks {
+  const { width: w, height: h, shotZone } = masks;
+  const n = w * h;
+  const nextSky = new Float32Array(n);
+  const nextGround = new Float32Array(n);
+  let skySum = 0;
+  let groundSum = 0;
+
+  for (let i = 0; i < n; i++) {
+    const availBg = 1 - nextCarMask[i] * (shotZone === "interior" ? 0.35 : 0.96);
+    const sm = clamp01(masks.skyMask[i] * availBg);
+    const gm = clamp01(masks.groundMask[i] * availBg * (1 - sm));
+    nextSky[i] = sm;
+    nextGround[i] = gm;
+    skySum += sm;
+    groundSum += gm;
+  }
+
+  const { bbox, contactShadow } = computeCarBBoxAndContactShadow(
+    nextCarMask,
+    w,
+    h,
+    shotZone === "interior",
+  );
+
+  const telemetry =
+    masks.guideR && masks.guideG && masks.guideB && masks.guideLuma
+      ? computeMaskedPhotoAutoTelemetry(
+          masks.guideR,
+          masks.guideG,
+          masks.guideB,
+          masks.guideLuma,
+          nextCarMask,
+          nextSky,
+          shotZone,
+        )
+      : masks.telemetry;
+
+  const rgbaMaskPixels = packRgbaMaskPixels(nextCarMask, nextSky, nextGround, contactShadow);
+
+  return {
+    ...masks,
+    carMask: nextCarMask,
+    skyMask: nextSky,
+    groundMask: nextGround,
+    contactShadowMask: contactShadow,
+    rgbaMaskPixels,
+    carBBox: bbox,
+    skyCoverage: skySum / Math.max(1, n),
+    groundCoverage: groundSum / Math.max(1, n),
+    telemetry,
+    manuallyRefined,
   };
 }
 
 /**
  * Browser entry point: downscales any HTMLImageElement / HTMLCanvasElement / ImageBitmap to an
- * optimal semantic working resolution (default 576px long edge), runs Neural SegFormer-B0 +
- * 3-Channel RGB Edge-Guided Matting, and returns WebGL-ready RGBA semantic masks + auto-telemetry.
+ * optimal semantic working resolution (default 640px long edge), runs Neural RMBG-1.4 Hero-Car
+ * Matting (fallback SegFormer-B0) + Post-Processing + 3-Channel RGB Edge-Guided Matting, and returns
+ * WebGL-ready RGBA semantic masks + auto-telemetry.
  */
 export async function segmentCarPhotoSource(
   source: CanvasImageSource,
@@ -1158,9 +1788,9 @@ export async function segmentCarPhotoSource(
   srcHeight: number,
   options?: SegmentCarPhotoOptions,
 ): Promise<CarPhotoSemanticMasks> {
-  const maxDim = options?.maxMaskDimension ?? 576;
+  const maxDim = options?.maxMaskDimension ?? 640;
   const preferNeural = options?.preferNeuralAi ?? true;
-  const timeoutMs = options?.neuralTimeoutMs ?? 6500;
+  const timeoutMs = options?.neuralTimeoutMs ?? 26000;
 
   const scale = Math.min(1, maxDim / Math.max(1, Math.max(srcWidth, srcHeight)));
   const maskW = Math.max(32, Math.round(srcWidth * scale));
@@ -1178,9 +1808,20 @@ export async function segmentCarPhotoSource(
 
   let neuralMasks: NeuralSegMasks | null = null;
   if (preferNeural && !isMobileConstrainedBrowser()) {
-    const dataUrl = workCanvas.toDataURL("image/jpeg", 0.86);
-    neuralMasks = await runNeuralSegmentationWithTimeout(dataUrl, maskW, maskH, timeoutMs);
+    const dataUrl = workCanvas.toDataURL("image/jpeg", 0.9);
+    neuralMasks = await runRmbgMattingWithTimeout(dataUrl, maskW, maskH, timeoutMs);
+    if (!neuralMasks) {
+      neuralMasks = await runSegformerFallbackWithTimeout(
+        dataUrl,
+        maskW,
+        maskH,
+        Math.min(timeoutMs, 14000),
+      );
+    }
   }
+
+  workCanvas.width = 1;
+  workCanvas.height = 1;
 
   return segmentCarPhotoFromRgba(imgData.data, maskW, maskH, neuralMasks);
 }

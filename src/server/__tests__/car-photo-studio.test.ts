@@ -3,21 +3,40 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import sharp from "sharp";
 import {
   buildStoreZipBytes,
   computeCrc32,
   deduplicateBatchFilenames,
+  resolveExportMaxDimension,
   sanitizePhotoExportFilename,
 } from "../../client/photo-studio-export";
 import {
   applyMaskedPhotoGradeCpuRgba,
   createDefaultPhotoEditSettings,
+  PHOTO_STUDIO_PRESET_LIST,
   resolvePhotoStudioUniforms,
+  type PhotoBackdropMode,
 } from "../../client/photo-studio-grader";
 import {
+  applyManualMaskBrushStroke,
+  fillEnclosedVehicleSilhouetteHoles,
   guidedFilterRgb,
+  isolateHeroCarComponent,
+  pruneThinVerticalProtrusions,
+  resetManualMaskEdits,
   segmentCarPhotoFromRgba,
 } from "../../client/photo-studio-masking";
+import {
+  computeFramedOutputGeometry,
+  computeRgbaHistogram,
+  createDefaultPhotoFraming,
+} from "../../client/photo-studio-overlays";
+import { rankGeminiModels } from "../../shared/gemini-model-resolver";
+import {
+  buildPhotoStudioAiPrompt,
+  PHOTO_STUDIO_AI_SCENE_LIST,
+} from "../../shared/photo-studio-ai";
 
 function createSyntheticExteriorCarPhoto(w: number, h: number): Uint8ClampedArray {
   const rgba = new Uint8ClampedArray(w * h * 4);
@@ -48,17 +67,14 @@ function createSyntheticExteriorCarPhoto(w: number, h: number): Uint8ClampedArra
       const inCarBody = nx >= 0.2 && nx <= 0.8 && ny >= 0.44 && ny <= 0.75;
       const inCarCabin = nx >= 0.31 && nx <= 0.69 && ny >= 0.34 && ny < 0.45;
       if (inCarBody || inCarCabin) {
-        // Glossy crimson car paint
         r = 205;
         g = 24;
         b = 42;
-        // Enclosed dark tinted windshield inside cabin
         if (nx >= 0.36 && nx <= 0.64 && ny >= 0.37 && ny <= 0.46) {
           r = 38;
           g = 46;
           b = 58;
         }
-        // Dark tires at bottom left & bottom right of car
         const leftTire = Math.hypot((nx - 0.31) * 1.2, (ny - 0.73) * 1.6) < 0.085;
         const rightTire = Math.hypot((nx - 0.69) * 1.2, (ny - 0.73) * 1.6) < 0.085;
         if (leftTire || rightTire) {
@@ -84,12 +100,10 @@ function createSyntheticInteriorCabinPhoto(w: number, h: number): Uint8ClampedAr
     for (let x = 0; x < w; x++) {
       const nx = x / w;
       const o = (y * w + x) * 4;
-      // Dark charcoal leather & dashboard cabin everywhere, with small bright windshield window center-top
       let r = 36;
       let g = 38;
       let b = 42;
       if (ny >= 0.08 && ny <= 0.32 && nx >= 0.26 && nx <= 0.74) {
-        // Bright exterior window blowout seen through windshield
         r = 236;
         g = 240;
         b = 244;
@@ -106,7 +120,6 @@ function createSyntheticInteriorCabinPhoto(w: number, h: number): Uint8ClampedAr
 async function runTests() {
   console.log("1. Testing 3-Channel Variance-Weighted RGB Edge-Preserving Guided Filter...");
   {
-    // Equi-luminant red foreground vs green background where grayscale luminance alone would fail!
     const w = 64;
     const h = 48;
     const n = w * h;
@@ -122,13 +135,11 @@ async function runTests() {
         rCh[i] = trueFg ? 0.85 : 0.15;
         gCh[i] = trueFg ? 0.15 : 0.85;
         bCh[i] = 0.2;
-        // Sloppy coarse mask shifted by 3 pixels across the true boundary (x=21..27)
         sloppyCoarse[i] = x >= 21 ? 1.0 : 0.0;
       }
     }
 
     const snapped = guidedFilterRgb(rCh, gCh, bCh, sloppyCoarse, w, h, 5, 0.001);
-    // At x=22 (left of true red boundary x=24, still green!), guided filter should pull sloppy 1.0 down sharply
     const bgSideLeak = snapped[24 * w + 22];
     const fgSideSolid = snapped[24 * w + 26];
     assert.ok(
@@ -137,7 +148,54 @@ async function runTests() {
     );
   }
 
-  console.log("2. Testing Exterior Car + Sky + Ground Semantic Masking & Windshield Hole Filling...");
+  console.log("2. Testing Hero-Car Component Isolation, Lamppost Pruning & Exact Hole Filling...");
+  {
+    const w = 120;
+    const h = 90;
+    const mask = new Float32Array(w * h);
+    const sky = new Float32Array(w * h);
+
+    // Main hero car body (x: 24..96, y: 38..72)
+    for (let y = 38; y <= 72; y++) {
+      for (let x = 24; x <= 96; x++) {
+        mask[y * w + x] = 1;
+      }
+    }
+    // Enclosed dark air intake hole inside bumper (x: 34..46, y: 60..68)
+    for (let y = 60; y <= 68; y++) {
+      for (let x = 34; x <= 46; x++) {
+        mask[y * w + x] = 0;
+      }
+    }
+    // Thin street lamppost sticking straight up from roof (x: 59..61, y: 10..37)
+    for (let y = 10; y < 38; y++) {
+      for (let x = 59; x <= 61; x++) {
+        mask[y * w + x] = 1;
+      }
+    }
+    // Distant background parked car on far left edge (x: 2..14, y: 32..42)
+    for (let y = 32; y <= 42; y++) {
+      for (let x = 2; x <= 14; x++) {
+        mask[y * w + x] = 1;
+      }
+    }
+
+    const isolated = isolateHeroCarComponent(mask, w, h);
+    assert.equal(isolated[36 * w + 8], 0, "Distant parked background car must be isolated out");
+    assert.equal(isolated[55 * w + 60], 1, "Hero car center must be preserved");
+
+    const pruned = pruneThinVerticalProtrusions(isolated, w, h);
+    assert.equal(pruned[18 * w + 60], 0, "Thin vertical lamppost above roof must be shaved off");
+    assert.equal(pruned[55 * w + 60], 1, "Main car body below roof must stay solid");
+
+    const filled = fillEnclosedVehicleSilhouetteHoles(pruned, sky, w, h);
+    assert.ok(
+      filled[64 * w + 40] >= 0.9,
+      `Enclosed bumper air intake hole must be filled >= 0.9, got ${filled[64 * w + 40]}`,
+    );
+  }
+
+  console.log("3. Testing Exterior Car + Sky + Ground Semantic Masking & Real BMW M5 Asphalt Tolerance...");
   const extW = 160;
   const extH = 120;
   const extRgba = createSyntheticExteriorCarPhoto(extW, extH);
@@ -153,26 +211,82 @@ async function runTests() {
     `Expected car bbox coverage in [0.12..0.65], got ${extMasks.carBBox.coverage.toFixed(3)}`,
   );
 
-  // Verify sky pixel at top-center has high skyMask and zero carMask
   const topSkyIdx = 8 * extW + Math.floor(extW * 0.5);
   assert.ok(extMasks.skyMask[topSkyIdx] > 0.8, "Top sky pixel must be strongly masked as sky");
   assert.ok(extMasks.carMask[topSkyIdx] < 0.1, "Top sky pixel must not bleed into car mask");
 
-  // Verify car center body pixel has strong carMask
   const carCenterIdx = Math.floor(extH * 0.58) * extW + Math.floor(extW * 0.5);
   assert.ok(
     extMasks.carMask[carCenterIdx] > 0.75,
     `Car center body must be masked > 0.75, got ${extMasks.carMask[carCenterIdx].toFixed(3)}`,
   );
 
-  // Verify under-car contact shadow exists right below carFloorY
   let maxContact = 0;
   for (let i = 0; i < extMasks.contactShadowMask.length; i++) {
     if (extMasks.contactShadowMask[i] > maxContact) maxContact = extMasks.contactShadowMask[i];
   }
   assert.ok(maxContact > 0.35, `Expected grounded tire contact shadow > 0.35, got ${maxContact}`);
 
-  console.log("3. Testing Interior Cabin Auto-Detection & Cutout Protection Guard...");
+  // Real BMW M5 outdoor photo regression test (must detect textured asphalt > 20% and overcast sky!)
+  const demoPhotoPath = path.resolve(
+    process.cwd(),
+    "src/client/assets/sample-car-demo.jpg",
+  );
+  if (fs.existsSync(demoPhotoPath)) {
+    const { data: realBuf, info: realInfo } = await sharp(demoPhotoPath)
+      .resize({ width: 320 })
+      .ensureAlpha()
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+    const realRgba = new Uint8ClampedArray(realBuf.buffer, realBuf.byteOffset, realBuf.byteLength);
+    const realMasks = segmentCarPhotoFromRgba(realRgba, realInfo.width, realInfo.height);
+    assert.equal(realMasks.shotZone, "exterior");
+    assert.ok(
+      realMasks.groundCoverage > 0.2,
+      `Real textured asphalt must achieve groundCoverage > 0.20, got ${realMasks.groundCoverage.toFixed(3)}`,
+    );
+    assert.equal(
+      realMasks.telemetry.isOvercastSky,
+      true,
+      "Gray overcast sky on BMW M5 demo photo must trigger isOvercastSky telemetry",
+    );
+    assert.ok(
+      realMasks.carBBox.minX > 0.05 && realMasks.carBBox.maxX < 0.96,
+      `Hero car bbox must not swallow full frame width, got [${realMasks.carBBox.minX.toFixed(2)}..${realMasks.carBBox.maxX.toFixed(2)}]`,
+    );
+  }
+
+  console.log("4. Testing Interactive Manual Mask Brush & Reset...");
+  {
+    const painted = applyManualMaskBrushStroke(extMasks, {
+      normX: 0.1,
+      normY: 0.2,
+      radiusNorm: 0.06,
+      mode: "add",
+      strength: 1.0,
+    });
+    assert.equal(painted.manuallyRefined, true);
+    const sampleIdx = Math.floor(0.2 * extH) * extW + Math.floor(0.1 * extW);
+    assert.ok(painted.carMask[sampleIdx] > 0.8, "Add brush must lift carMask at painted stroke");
+
+    const erased = applyManualMaskBrushStroke(painted, {
+      normX: 0.1,
+      normY: 0.2,
+      radiusNorm: 0.06,
+      mode: "erase",
+      strength: 1.0,
+    });
+    assert.ok(erased.carMask[sampleIdx] < 0.2, "Erase brush must clear carMask at erased stroke");
+
+    const reset = resetManualMaskEdits(painted);
+    assert.equal(reset.manuallyRefined, false);
+    assert.ok(
+      Math.abs(reset.carMask[sampleIdx] - extMasks.carMask[sampleIdx]) < 0.001,
+      "Reset must restore exact original AI mask",
+    );
+  }
+
+  console.log("5. Testing Interior Cabin Auto-Detection & Cutout Protection Guard...");
   const intRgba = createSyntheticInteriorCabinPhoto(120, 90);
   const intMasks = segmentCarPhotoFromRgba(intRgba, 120, 90);
   assert.equal(intMasks.shotZone, "interior", "Dark leather cabin with windshield must classify as interior");
@@ -182,7 +296,7 @@ async function runTests() {
   );
 
   const studioAttemptOnInterior = createDefaultPhotoEditSettings("is_auto_signature");
-  studioAttemptOnInterior.backdropMode = "studio_obsidian";
+  studioAttemptOnInterior.backdropMode = "studio_architectural";
   const intUniforms = resolvePhotoStudioUniforms(studioAttemptOnInterior, intMasks, 1080);
   assert.equal(
     intUniforms.effectiveBackdropCode,
@@ -190,20 +304,27 @@ async function runTests() {
     "Interior cabin photos must automatically stay protected from exterior showroom floor cutout!",
   );
 
-  console.log("4. Testing Multi-Zone Selective Grade, Split View & Virtual Showroom Compositor...");
+  console.log("6. Testing All 8 Pro Presets, 5 Virtual Showrooms, CAS/Dehaze & Live Histogram...");
+  assert.equal(PHOTO_STUDIO_PRESET_LIST.length, 8, "Must provide all 8 curated automotive presets");
+  const allBackdrops: PhotoBackdropMode[] = [
+    "selective_grade",
+    "studio_architectural",
+    "studio_obsidian",
+    "studio_cyclorama",
+    "studio_sunset_coast",
+  ];
+  for (const backdrop of allBackdrops) {
+    const s = createDefaultPhotoEditSettings("mobile_bg_boost");
+    s.backdropMode = backdrop;
+    const u = resolvePhotoStudioUniforms(s, extMasks, extH);
+    const out = applyMaskedPhotoGradeCpuRgba(extRgba, extW, extH, extMasks, u, "edited");
+    assert.equal(out.length, extRgba.length);
+  }
+
   const extSettings = createDefaultPhotoEditSettings("is_auto_signature");
   const extUniforms = resolvePhotoStudioUniforms(extSettings, extMasks, extH);
-  const gradedSelective = applyMaskedPhotoGradeCpuRgba(
-    extRgba,
-    extW,
-    extH,
-    extMasks,
-    extUniforms,
-    "edited",
-  );
-  assert.equal(gradedSelective.length, extRgba.length);
 
-  // Split mode must keep exact original pixels on the left half (x < 0.5 * W)
+  // Split mode must keep exact original pixels on the left half
   const splitOut = applyMaskedPhotoGradeCpuRgba(
     extRgba,
     extW,
@@ -218,12 +339,12 @@ async function runTests() {
   assert.equal(splitOut[leftSampleOffset + 1], extRgba[leftSampleOffset + 1]);
   assert.equal(splitOut[leftSampleOffset + 2], extRgba[leftSampleOffset + 2]);
 
-  // Virtual Studio Cyclorama mode must replace blue sky background with bright neutral studio wall (> 210 RGB)
-  const cycloramaSettings = {
-    ...extSettings,
-    backdropMode: "studio_cyclorama" as const,
-  };
-  const cycloramaUniforms = resolvePhotoStudioUniforms(cycloramaSettings, extMasks, extH);
+  // White OEM Cyclorama replaces blue sky with bright studio wall
+  const cycloramaUniforms = resolvePhotoStudioUniforms(
+    { ...extSettings, backdropMode: "studio_cyclorama" },
+    extMasks,
+    extH,
+  );
   assert.equal(cycloramaUniforms.effectiveBackdropCode, 2);
   const cycloramaOut = applyMaskedPhotoGradeCpuRgba(
     extRgba,
@@ -239,14 +360,77 @@ async function runTests() {
     `Expected white cyclorama studio wall replacing sky, got RGB(${cycloramaOut[skyOff]}, ${cycloramaOut[skyOff + 1]}, ${cycloramaOut[skyOff + 2]})`,
   );
 
-  console.log("5. Testing PKZIP Archive Integrity, Filename Transliteration & Duplicate Disambiguation...");
-  const cleanName = sanitizePhotoExportFilename("БМВ Х5 Варна.JPG", "jpeg", "IS_AUTO_pro");
-  assert.equal(cleanName, "BMV_H5_Varna_IS_AUTO_pro.jpg");
+  // Architectural Concrete Showroom resolves code 3 & renders matte architectural tones
+  const archUniforms = resolvePhotoStudioUniforms(
+    { ...extSettings, backdropMode: "studio_architectural" },
+    extMasks,
+    extH,
+  );
+  assert.equal(archUniforms.effectiveBackdropCode, 3);
+
+  // Live RGB Histogram returns 64 normalized bins
+  const hist = computeRgbaHistogram(cycloramaOut, 2);
+  assert.equal(hist.r.length, 64);
+  assert.equal(hist.luma.length, 64);
+  assert.ok(hist.luma.some((v) => v > 0.5), "Histogram must contain populated tonal bins");
+
+  console.log("7. Testing Crop Aspect Geometry, Horizon Rotation Auto-Zoom & Gemini 3 Pro Image Resolver...");
+  {
+    const f43 = { ...createDefaultPhotoFraming(), aspectRatio: "4:3" as const, rotationDeg: 4 };
+    const geom = computeFramedOutputGeometry(1920, 1080, f43, 1920);
+    assert.ok(
+      Math.abs(geom.outWidth / geom.outHeight - 4 / 3) < 0.02,
+      `4:3 crop geometry must match 1.333, got ${(geom.outWidth / geom.outHeight).toFixed(3)}`,
+    );
+    assert.ok(
+      geom.effectiveScale > 1.08,
+      "Horizon rotation must auto-zoom past 1.0 to eliminate empty black corner triangles",
+    );
+
+    const rankedPro = rankGeminiModels(
+      ["models/gemini-2.5-flash-image", "models/gemini-3.1-flash-image", "models/gemini-3-pro-image"],
+      "image_pro",
+    );
+    assert.equal(rankedPro[0], "gemini-3-pro-image", "image_pro must prioritize gemini-3-pro-image");
+
+    const rankedFast = rankGeminiModels(
+      ["models/gemini-2.5-flash-image", "models/gemini-3.1-flash-image", "models/gemini-3-pro-image"],
+      "image_fast",
+    );
+    assert.equal(
+      rankedFast[0],
+      "gemini-3.1-flash-image",
+      "image_fast must prioritize gemini-3.1-flash-image",
+    );
+
+    assert.equal(PHOTO_STUDIO_AI_SCENE_LIST.length, 6);
+    const pExterior = buildPhotoStudioAiPrompt({
+      sceneId: "dealership_luxury_showroom",
+      shotZone: "exterior",
+      replaceLicensePlate: true,
+      plateText: "IS AUTO",
+    });
+    assert.ok(pExterior.includes("STRICT FIDELITY RULE"));
+    assert.ok(pExterior.includes("IS AUTO"));
+
+    // Interior safeguard: never places an interior cabin shot onto an exterior showroom floor
+    const pInterior = buildPhotoStudioAiPrompt({
+      sceneId: "dealership_luxury_showroom",
+      shotZone: "interior",
+    });
+    assert.ok(pInterior.includes("automotive interior HDR retouch"));
+  }
+
+  console.log("8. Testing WebP/JPG/PNG Filenames, Resolution Presets & PKZIP Archive Integrity...");
+  assert.equal(sanitizePhotoExportFilename("БМВ Х5 Варна.JPG", "jpeg", "IS_AUTO_pro"), "BMV_H5_Varna_IS_AUTO_pro.jpg");
+  assert.equal(sanitizePhotoExportFilename("Mercedes S500.png", "webp", "IS_AUTO_pro"), "Mercedes_S500_IS_AUTO_pro.webp");
+  assert.equal(resolveExportMaxDimension("full_4k"), 4096);
+  assert.equal(resolveExportMaxDimension("mobile_bg_hd"), 1920);
+  assert.equal(resolveExportMaxDimension("web_social"), 1600);
 
   const deduped = deduplicateBatchFilenames(["IMG_01.jpg", "IMG_01.jpg", "IMG_01.jpg"]);
   assert.deepEqual(deduped, ["IMG_01.jpg", "IMG_01_2.jpg", "IMG_01_3.jpg"]);
 
-  // Standard IEEE CRC-32 test vector: "123456789" -> 0xCBF43926
   const testVec = new TextEncoder().encode("123456789");
   assert.equal(computeCrc32(testVec), 0xcbf43926);
 
@@ -254,7 +438,7 @@ async function runTests() {
   const fileB = new TextEncoder().encode("IS AUTO Varna Pro Photo Studio Manifest");
   const zipBytes = buildStoreZipBytes([
     { fileName: "IMG_001_pro.jpg", data: fileA },
-    { fileName: "IMG_001_pro.jpg", data: fileB }, // duplicate name -> auto-disambiguated!
+    { fileName: "IMG_001_pro.jpg", data: fileB },
   ]);
 
   const tmpZipPath = path.join(os.tmpdir(), `is_auto_photo_test_${Date.now()}.zip`);
@@ -284,7 +468,7 @@ print("ZIP_VERIFIED_OK")
     fs.rmSync(tmpZipPath, { force: true });
   }
 
-  console.log("ALL CAR PHOTO STUDIO ENGINE TESTS PASSED!");
+  console.log("ALL CAR PHOTO STUDIO PRO v2 TESTS PASSED!");
 }
 
 runTests().catch((err) => {

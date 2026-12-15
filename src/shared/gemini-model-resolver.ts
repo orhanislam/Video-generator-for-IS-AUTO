@@ -5,7 +5,7 @@
  * endpoints are always selected automatically without breaking when preview models retire.
  */
 
-export type GeminiModelSurface = "tts" | "chat" | "chat_pro" | "vision";
+export type GeminiModelSurface = "tts" | "chat" | "chat_pro" | "vision" | "image_pro" | "image_fast";
 
 export interface TextScriptModelOptionBg {
   id: string;
@@ -134,6 +134,26 @@ export const FALLBACK_GEMINI_VISION_MODELS = [
   "gemini-3.5-flash-lite",
 ];
 
+/**
+ * Photorealistic native image editing / automotive studio generation models.
+ * Prioritizes Gemini 3 Pro Image (highest visual & car-identity fidelity) with Flash Image fallback.
+ */
+export const FALLBACK_GEMINI_IMAGE_PRO_MODELS = [
+  "gemini-3-pro-image",
+  "gemini-3-pro-image-preview",
+  "gemini-3.1-flash-image",
+  "gemini-3.1-flash-image-preview",
+  "gemini-2.5-flash-image",
+];
+
+export const FALLBACK_GEMINI_IMAGE_FAST_MODELS = [
+  "gemini-3.1-flash-image",
+  "gemini-3.1-flash-image-preview",
+  "gemini-2.5-flash-image",
+  "gemini-3-pro-image",
+  "gemini-3-pro-image-preview",
+];
+
 function extractModelVersionScore(modelId: string, surface?: GeminiModelSurface): number {
   const m = modelId.match(/gemini-(\d+)(?:\.(\d+))?/i);
   const base = !m
@@ -158,6 +178,30 @@ export function rankGeminiModels(
   const clean = discovered
     .map((n) => n.replace(/^models\//, "").trim())
     .filter((n) => /^gemini-/i.test(n) && !/embedding|aqa|bison|gecko|learnlm/i.test(n));
+
+  if (surface === "image_pro" || surface === "image_fast") {
+    const imageModels = clean.filter(
+      (n) => /-image\b/i.test(n) && !/tts|audio|live|veo|embedding/i.test(n),
+    );
+    const proImage = imageModels
+      .filter((n) => /\bpro\b|\bultra\b/i.test(n) && !/\blite\b/i.test(n))
+      .sort((a, b) => extractModelVersionScore(b, surface) - extractModelVersionScore(a, surface));
+    const flashImage = imageModels
+      .filter((n) => /\bflash\b/i.test(n) && !/\bpro\b|\blite\b/i.test(n))
+      .sort((a, b) => extractModelVersionScore(b, surface) - extractModelVersionScore(a, surface));
+    const liteImage = imageModels
+      .filter((n) => /\blite\b/i.test(n))
+      .sort((a, b) => extractModelVersionScore(b, surface) - extractModelVersionScore(a, surface));
+
+    if (surface === "image_pro") {
+      return Array.from(
+        new Set([...proImage, ...FALLBACK_GEMINI_IMAGE_PRO_MODELS, ...flashImage, ...liteImage]),
+      );
+    }
+    return Array.from(
+      new Set([...flashImage, ...FALLBACK_GEMINI_IMAGE_FAST_MODELS, ...proImage, ...liteImage]),
+    );
+  }
 
   if (surface === "tts") {
     const tts = clean.filter((n) => /tts/i.test(n));
@@ -226,6 +270,8 @@ export async function resolveLatestGeminiModels(
     if (surface === "tts") return [...FALLBACK_GEMINI_TTS_MODELS];
     if (surface === "chat_pro") return [...FALLBACK_GEMINI_PRO_TEXT_MODELS];
     if (surface === "vision") return [...FALLBACK_GEMINI_VISION_MODELS];
+    if (surface === "image_pro") return [...FALLBACK_GEMINI_IMAGE_PRO_MODELS];
+    if (surface === "image_fast") return [...FALLBACK_GEMINI_IMAGE_FAST_MODELS];
     return [...FALLBACK_GEMINI_CHAT_MODELS];
   }
 

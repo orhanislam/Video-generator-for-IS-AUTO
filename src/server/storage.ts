@@ -209,7 +209,10 @@ export async function saveSettings(patch: Partial<StudioSettings>): Promise<Stud
 
 export function toClientSafeSettings(s: StudioSettings): StudioSettings {
   const hasCloud = Boolean(s.googleCloudTtsApiKey && s.googleCloudTtsApiKey.trim().length > 0);
-  const hasGemini = Boolean(s.geminiApiKey && s.geminiApiKey.trim().length > 0);
+  const hasGemini = Boolean(
+    (s.geminiApiKey && s.geminiApiKey.trim().length > 0) ||
+      (process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 0),
+  );
   const hasEleven = Boolean(s.elevenLabsApiKey && s.elevenLabsApiKey.trim().length > 0);
   const hasGh = Boolean(s.githubCloudRenderToken && s.githubCloudRenderToken.trim().length > 0);
   return {

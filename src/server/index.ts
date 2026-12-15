@@ -24,6 +24,12 @@ import {
   type ClipVisionBatchItem,
   type CompactCatalogEntryForVision,
 } from "../shared/vision-recognition.js";
+import {
+  detectLicensePlateBoxWithGeminiVision,
+  enhanceCarPhotoWithGeminiAi,
+  type PhotoStudioAiQualityTier,
+  type PhotoStudioAiSceneId,
+} from "../shared/photo-studio-ai.js";
 import { reclassifyCachedCarGalleryPhotos } from "./photo-classifier.js";
 import { isAutopilotBusy, runAutopilotCycle, startAutopilotScheduler } from "./autopilot.js";
 import { importSingleListing, syncOutdoorCarPricesAndDates } from "./scraper.js";
@@ -545,6 +551,103 @@ app.post("/api/vision/analyze-clips", async (req, res) => {
     });
   } catch (err: any) {
     res.status(500).json({ ok: false, error: err?.message || String(err) });
+  }
+});
+
+// 4d. Photo Studio Pro — Gemini 3 Pro Image AI Showroom / Retouch & AI License Plate Detector
+app.post("/api/photo-studio/ai-enhance", async (req, res) => {
+  try {
+    const settings = await readSettings();
+    const body = (req.body || {}) as {
+      imageBase64?: string;
+      mimeType?: string;
+      sceneId?: PhotoStudioAiSceneId;
+      qualityTier?: PhotoStudioAiQualityTier;
+      shotZone?: "exterior" | "interior";
+      replaceLicensePlate?: boolean;
+      plateText?: string;
+      carTitleHint?: string;
+      apiKeyOverride?: string;
+    };
+
+    const overrideKey = String(body.apiKeyOverride || "").trim();
+    const geminiApiKey =
+      overrideKey && !overrideKey.includes("••••")
+        ? overrideKey
+        : String(settings.geminiApiKey || process.env.GEMINI_API_KEY || "").trim();
+
+    if (!geminiApiKey || geminiApiKey.length < 12 || geminiApiKey.includes("••••")) {
+      res.status(400).json({
+        ok: false,
+        error: "Липсва конфигуриран GEMINI_API_KEY на сървъра или в Настройки.",
+      });
+      return;
+    }
+
+    if (!body.imageBase64 || body.imageBase64.length < 100) {
+      res.status(400).json({ ok: false, error: "Липсват данни на снимката (imageBase64)." });
+      return;
+    }
+
+    const result = await enhanceCarPhotoWithGeminiAi({
+      imageBase64: body.imageBase64,
+      mimeType: body.mimeType || "image/jpeg",
+      apiKey: geminiApiKey,
+      sceneId: body.sceneId || "dealership_luxury_showroom",
+      qualityTier: body.qualityTier === "fast" ? "fast" : "pro",
+      shotZone: body.shotZone === "interior" ? "interior" : "exterior",
+      replaceLicensePlate: Boolean(body.replaceLicensePlate),
+      plateText: body.plateText,
+      carTitleHint: body.carTitleHint,
+    });
+
+    if (!result.ok) {
+      res.status(502).json(result);
+      return;
+    }
+    res.json(result);
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err?.message || String(err) });
+  }
+});
+
+app.post("/api/photo-studio/detect-plate", async (req, res) => {
+  try {
+    const settings = await readSettings();
+    const body = (req.body || {}) as {
+      imageBase64?: string;
+      mimeType?: string;
+      apiKeyOverride?: string;
+    };
+
+    const overrideKey = String(body.apiKeyOverride || "").trim();
+    const geminiApiKey =
+      overrideKey && !overrideKey.includes("••••")
+        ? overrideKey
+        : String(settings.geminiApiKey || process.env.GEMINI_API_KEY || "").trim();
+
+    if (!geminiApiKey || geminiApiKey.length < 12 || geminiApiKey.includes("••••")) {
+      res.status(400).json({
+        ok: false,
+        found: false,
+        error: "Липсва конфигуриран GEMINI_API_KEY за AI откриване на номер.",
+      });
+      return;
+    }
+
+    if (!body.imageBase64 || body.imageBase64.length < 100) {
+      res.status(400).json({ ok: false, found: false, error: "Липсват данни на снимката." });
+      return;
+    }
+
+    const box = await detectLicensePlateBoxWithGeminiVision({
+      imageBase64: body.imageBase64,
+      mimeType: body.mimeType || "image/jpeg",
+      apiKey: geminiApiKey,
+    });
+    res.json({ ok: true, ...box });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, found: false, error: err?.message || String(err) });
   }
 });
 

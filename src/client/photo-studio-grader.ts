@@ -1,25 +1,34 @@
 /**
- * IS AUTO Varna — Multi-Zone Masked WebGL Pro Automotive Color Grader & Virtual Showroom Compositor
+ * IS AUTO Varna — Multi-Zone Masked WebGL Pro Automotive Color Grader & Virtual Showroom Compositor (v2 Pro)
  *
- * Combines semantic Car / Sky / Ground / Contact-Shadow masks (`CarPhotoSemanticMasks`) with
- * Linear-Light color science, per-zone selective grading, halo-free background optical depth,
- * and an optional 3D Cyclorama Virtual Showroom backdrop with floor reflection & contact shadow.
+ * Combines semantic Car / Sky / Ground / Contact-Shadow masks (`CarPhotoSemanticMasks`) with:
+ * - Linear-Light physical exposure & luminance-preserving white balance
+ * - AMD FidelityFX-style Contrast-Adaptive Sharpening (CAS) focused on hero car rims/headlights/badges
+ * - Dehaze / CPL Glare Polarizer & Overcast Sky Atmospheric Rescue
+ * - Automotive Cinema Selective Hue Sculpting (parking-lot foliage calm, crimson taillight/caliper pop, OEM white/silver lock)
+ * - Inward-Gradient Alpha Edge Color Decontamination (zero sky/asphalt halo fringe!)
+ * - 5 Photorealistic Backdrop Modes: Real Masked Pro, Modern Architectural Showroom (Concrete + LED Softbox),
+ *   Dark Obsidian VIP Studio, Bright OEM White Cyclorama, and Golden Sunset Coastal Horizon.
  */
 
 import type { CarPhotoSemanticMasks } from "./photo-studio-masking";
 
 export type PhotoStudioPresetId =
   | "is_auto_signature"
+  | "mobile_bg_boost"
   | "showroom_crisp"
   | "cpl_polarizer"
   | "sunset_editorial"
   | "stealth_amg"
+  | "night_neon_vip"
   | "interior_luxury";
 
 export type PhotoBackdropMode =
   | "selective_grade"
+  | "studio_architectural"
   | "studio_obsidian"
-  | "studio_cyclorama";
+  | "studio_cyclorama"
+  | "studio_sunset_coast";
 
 export type PhotoPreviewViewMode = "edited" | "split" | "mask_overlay" | "original";
 
@@ -44,34 +53,68 @@ export interface PhotoStudioPresetSpec {
   defaultBgSeparation: number;
   defaultSkyDrama: number;
   defaultGroundAnchor: number;
+  defaultDehaze: number;
+  defaultSharpness: number;
+  defaultFoliageCalm: number;
+  defaultOvercastSkyRescue: number;
 }
 
 export const PHOTO_STUDIO_PRESETS: Record<PhotoStudioPresetId, PhotoStudioPresetSpec> = {
   is_auto_signature: {
     id: "is_auto_signature",
     nameBg: "IS AUTO Signature Pro",
-    taglineBg: "Дълбок лак, остри джанти и фарове, 3D отделяне от фона и възстановено небе",
+    taglineBg: "Дълбок лак, CAS остри джанти и фарове, 3D отделяне от фона и спасено небе",
     swatches: ["#0f172a", "#e11d48", "#f8fafc"],
     exposure: 0.04,
-    contrast: 1.11,
-    highlights: -0.18,
-    shadows: 0.16,
+    contrast: 1.12,
+    highlights: -0.19,
+    shadows: 0.17,
     temperature: 0.02,
     tint: 0.0,
-    vibrance: 0.2,
+    vibrance: 0.21,
     saturation: 1.03,
-    filmic: 0.68,
-    vignette: 0.15,
+    filmic: 0.7,
+    vignette: 0.14,
     shadowTintRgb: [-0.018, -0.004, 0.024],
     highlightTintRgb: [0.016, 0.008, -0.008],
-    defaultCarPop: 0.74,
+    defaultCarPop: 0.76,
     defaultBgSeparation: 0.58,
-    defaultSkyDrama: 0.64,
+    defaultSkyDrama: 0.66,
     defaultGroundAnchor: 0.48,
+    defaultDehaze: 0.34,
+    defaultSharpness: 0.56,
+    defaultFoliageCalm: 0.68,
+    defaultOvercastSkyRescue: 0.58,
+  },
+  mobile_bg_boost: {
+    id: "mobile_bg_boost",
+    nameBg: "mobile.bg Click-Magnet",
+    taglineBg: "Максимална кликаемост в обявите: чиста ярка визия, реална боя и детайлни джанти",
+    swatches: ["#0ea5e9", "#10b981", "#ffffff"],
+    exposure: 0.09,
+    contrast: 1.08,
+    highlights: -0.16,
+    shadows: 0.28,
+    temperature: 0.03,
+    tint: 0.0,
+    vibrance: 0.24,
+    saturation: 1.04,
+    filmic: 0.5,
+    vignette: 0.06,
+    shadowTintRgb: [-0.006, 0.0, 0.012],
+    highlightTintRgb: [0.012, 0.008, 0.0],
+    defaultCarPop: 0.78,
+    defaultBgSeparation: 0.48,
+    defaultSkyDrama: 0.72,
+    defaultGroundAnchor: 0.36,
+    defaultDehaze: 0.38,
+    defaultSharpness: 0.62,
+    defaultFoliageCalm: 0.52,
+    defaultOvercastSkyRescue: 0.74,
   },
   showroom_crisp: {
     id: "showroom_crisp",
-    nameBg: "Чист Шоурум",
+    nameBg: "Чист OEM Шоурум",
     taglineBg: "100% точни заводски цветове, отворени сенки в подкалниците и чисто бяло",
     swatches: ["#1e293b", "#38bdf8", "#ffffff"],
     exposure: 0.07,
@@ -83,13 +126,17 @@ export const PHOTO_STUDIO_PRESETS: Record<PhotoStudioPresetId, PhotoStudioPreset
     vibrance: 0.14,
     saturation: 1.02,
     filmic: 0.46,
-    vignette: 0.09,
+    vignette: 0.08,
     shadowTintRgb: [-0.008, 0.0, 0.014],
     highlightTintRgb: [0.006, 0.006, 0.008],
     defaultCarPop: 0.68,
     defaultBgSeparation: 0.46,
     defaultSkyDrama: 0.52,
     defaultGroundAnchor: 0.36,
+    defaultDehaze: 0.26,
+    defaultSharpness: 0.52,
+    defaultFoliageCalm: 0.55,
+    defaultOvercastSkyRescue: 0.48,
   },
   cpl_polarizer: {
     id: "cpl_polarizer",
@@ -105,13 +152,17 @@ export const PHOTO_STUDIO_PRESETS: Record<PhotoStudioPresetId, PhotoStudioPreset
     vibrance: 0.26,
     saturation: 1.06,
     filmic: 0.76,
-    vignette: 0.18,
+    vignette: 0.17,
     shadowTintRgb: [-0.024, 0.002, 0.032],
     highlightTintRgb: [0.014, 0.01, -0.004],
-    defaultCarPop: 0.82,
+    defaultCarPop: 0.84,
     defaultBgSeparation: 0.62,
-    defaultSkyDrama: 0.88,
+    defaultSkyDrama: 0.9,
     defaultGroundAnchor: 0.52,
+    defaultDehaze: 0.56,
+    defaultSharpness: 0.64,
+    defaultFoliageCalm: 0.74,
+    defaultOvercastSkyRescue: 0.85,
   },
   sunset_editorial: {
     id: "sunset_editorial",
@@ -130,10 +181,14 @@ export const PHOTO_STUDIO_PRESETS: Record<PhotoStudioPresetId, PhotoStudioPreset
     vignette: 0.22,
     shadowTintRgb: [-0.036, 0.004, 0.038],
     highlightTintRgb: [0.056, 0.026, -0.032],
-    defaultCarPop: 0.72,
+    defaultCarPop: 0.74,
     defaultBgSeparation: 0.65,
     defaultSkyDrama: 0.68,
     defaultGroundAnchor: 0.56,
+    defaultDehaze: 0.34,
+    defaultSharpness: 0.54,
+    defaultFoliageCalm: 0.76,
+    defaultOvercastSkyRescue: 0.42,
   },
   stealth_amg: {
     id: "stealth_amg",
@@ -143,19 +198,49 @@ export const PHOTO_STUDIO_PRESETS: Record<PhotoStudioPresetId, PhotoStudioPreset
     exposure: -0.04,
     contrast: 1.22,
     highlights: -0.14,
-    shadows: 0.04,
+    shadows: 0.05,
     temperature: -0.09,
     tint: 0.01,
-    vibrance: 0.12,
-    saturation: 0.94,
+    vibrance: 0.13,
+    saturation: 0.95,
     filmic: 0.88,
-    vignette: 0.28,
+    vignette: 0.26,
     shadowTintRgb: [-0.028, -0.008, 0.042],
     highlightTintRgb: [-0.008, 0.004, 0.022],
     defaultCarPop: 0.88,
-    defaultBgSeparation: 0.72,
-    defaultSkyDrama: 0.7,
+    defaultBgSeparation: 0.74,
+    defaultSkyDrama: 0.72,
     defaultGroundAnchor: 0.68,
+    defaultDehaze: 0.48,
+    defaultSharpness: 0.72,
+    defaultFoliageCalm: 0.85,
+    defaultOvercastSkyRescue: 0.5,
+  },
+  night_neon_vip: {
+    id: "night_neon_vip",
+    nameBg: "Нощен VIP / LED Акцент",
+    taglineBg: "Дълбок гланцов черен тон, студени сенки и светещи LED фарове и стопове",
+    swatches: ["#030712", "#6366f1", "#f43f5e"],
+    exposure: -0.02,
+    contrast: 1.2,
+    highlights: -0.1,
+    shadows: 0.14,
+    temperature: -0.12,
+    tint: 0.03,
+    vibrance: 0.28,
+    saturation: 1.07,
+    filmic: 0.86,
+    vignette: 0.28,
+    shadowTintRgb: [-0.034, -0.006, 0.048],
+    highlightTintRgb: [0.02, 0.008, 0.028],
+    defaultCarPop: 0.86,
+    defaultBgSeparation: 0.76,
+    defaultSkyDrama: 0.62,
+    defaultGroundAnchor: 0.64,
+    defaultDehaze: 0.44,
+    defaultSharpness: 0.68,
+    defaultFoliageCalm: 0.82,
+    defaultOvercastSkyRescue: 0.32,
   },
   interior_luxury: {
     id: "interior_luxury",
@@ -168,25 +253,31 @@ export const PHOTO_STUDIO_PRESETS: Record<PhotoStudioPresetId, PhotoStudioPreset
     shadows: 0.34,
     temperature: 0.01,
     tint: 0.0,
-    vibrance: 0.14,
+    vibrance: 0.15,
     saturation: 1.01,
     filmic: 0.54,
     vignette: 0.1,
     shadowTintRgb: [-0.006, 0.0, 0.01],
     highlightTintRgb: [0.01, 0.006, 0.0],
-    defaultCarPop: 0.66,
-    defaultBgSeparation: 0.2,
+    defaultCarPop: 0.68,
+    defaultBgSeparation: 0.18,
     defaultSkyDrama: 0.78,
-    defaultGroundAnchor: 0.2,
+    defaultGroundAnchor: 0.18,
+    defaultDehaze: 0.24,
+    defaultSharpness: 0.58,
+    defaultFoliageCalm: 0.2,
+    defaultOvercastSkyRescue: 0.0,
   },
 };
 
 export const PHOTO_STUDIO_PRESET_LIST: PhotoStudioPresetSpec[] = [
   PHOTO_STUDIO_PRESETS.is_auto_signature,
+  PHOTO_STUDIO_PRESETS.mobile_bg_boost,
   PHOTO_STUDIO_PRESETS.showroom_crisp,
   PHOTO_STUDIO_PRESETS.cpl_polarizer,
   PHOTO_STUDIO_PRESETS.sunset_editorial,
   PHOTO_STUDIO_PRESETS.stealth_amg,
+  PHOTO_STUDIO_PRESETS.night_neon_vip,
   PHOTO_STUDIO_PRESETS.interior_luxury,
 ];
 
@@ -199,12 +290,17 @@ export interface PhotoStudioEditSettings {
   bgSeparation: number; // 0..1
   skyDrama: number; // 0..1
   groundAnchor: number; // 0..1
+  dehaze?: number; // 0..1
+  sharpness?: number; // 0..1 (CAS Pro sharpening)
+  foliageCalm?: number; // 0..1 (3D-LUT selective color science)
+  overcastSkyRescue?: number; // 0..1 (natural clear-sky recovery on flat gray clouds)
   exposureOffset: number; // -0.6..+0.6
   contrastOffset: number; // -0.3..+0.3
   shadowsOffset: number; // -0.5..+0.5
   highlightsOffset: number; // -0.5..+0.5
   temperatureOffset: number; // -0.5..+0.5
   vibranceOffset: number; // -0.4..+0.5
+  vignetteOffset?: number; // -0.25..+0.35
 }
 
 export function createDefaultPhotoEditSettings(
@@ -220,12 +316,17 @@ export function createDefaultPhotoEditSettings(
     bgSeparation: spec.defaultBgSeparation,
     skyDrama: spec.defaultSkyDrama,
     groundAnchor: spec.defaultGroundAnchor,
+    dehaze: spec.defaultDehaze,
+    sharpness: spec.defaultSharpness,
+    foliageCalm: spec.defaultFoliageCalm,
+    overcastSkyRescue: spec.defaultOvercastSkyRescue,
     exposureOffset: 0,
     contrastOffset: 0,
     shadowsOffset: 0,
     highlightsOffset: 0,
     temperatureOffset: 0,
     vibranceOffset: 0,
+    vignetteOffset: 0,
   };
 }
 
@@ -242,8 +343,11 @@ export interface ResolvedMaskedPhotoUniforms {
   vignette: number;
   shadowTintRgb: [number, number, number];
   highlightTintRgb: [number, number, number];
-  // Selective Mask Parameters
+  // Selective Mask & Pro Optical Parameters
   carClarity: number;
+  casStrength: number;
+  dehazeStrength: number;
+  foliageCalm: number;
   carExposureBoost: number;
   carShadowBoost: number;
   carVibranceBoost: number;
@@ -253,10 +357,12 @@ export interface ResolvedMaskedPhotoUniforms {
   bgBlurRadiusPx: number;
   skyExposureDrop: number;
   skyBlueBoost: number;
+  overcastSkyRescue: number;
   groundGradient: number;
   contactShadowAnchor: number;
   // Virtual Studio Parameters
-  effectiveBackdropCode: 0 | 1 | 2; // 0 = real masked bg, 1 = dark obsidian studio, 2 = light cyclorama studio
+  // 0 = real masked bg, 1 = dark obsidian, 2 = light cyclorama, 3 = architectural concrete showroom, 4 = sunset coast
+  effectiveBackdropCode: 0 | 1 | 2 | 3 | 4;
   carMinX: number;
   carMaxX: number;
   carMinY: number;
@@ -277,10 +383,9 @@ export function resolvePhotoStudioUniforms(
   renderHeightPx: number,
 ): ResolvedMaskedPhotoUniforms {
   const isInterior = masks.shotZone === "interior";
-  // Automatically apply interior-tuned baseline if user left default signature preset on an interior cabin photo
   const effectivePresetId: PhotoStudioPresetId =
     isInterior && settings.preset === "is_auto_signature" ? "interior_luxury" : settings.preset;
-  const spec = PHOTO_STUDIO_PRESETS[effectivePresetId];
+  const spec = PHOTO_STUDIO_PRESETS[effectivePresetId] || PHOTO_STUDIO_PRESETS.is_auto_signature;
   const k = clamp(settings.intensity, 0, 1.35);
   const tel = masks.telemetry;
 
@@ -291,18 +396,33 @@ export function resolvePhotoStudioUniforms(
   const autoTint = settings.autoToneEnabled ? tel.autoTint * 0.72 : 0;
 
   const carPop = clamp01(settings.carPop) * Math.min(1.15, k);
-  const bgSep = (isInterior ? clamp01(settings.bgSeparation) * 0.25 : clamp01(settings.bgSeparation)) * Math.min(1.15, k);
+  const bgSep =
+    (isInterior ? clamp01(settings.bgSeparation) * 0.25 : clamp01(settings.bgSeparation)) *
+    Math.min(1.15, k);
   const skyDrama = clamp01(settings.skyDrama) * Math.min(1.15, k);
-  const gndAnchor = (isInterior ? clamp01(settings.groundAnchor) * 0.3 : clamp01(settings.groundAnchor)) * Math.min(1.15, k);
+  const gndAnchor =
+    (isInterior ? clamp01(settings.groundAnchor) * 0.3 : clamp01(settings.groundAnchor)) *
+    Math.min(1.15, k);
+  const dehaze = clamp01(settings.dehaze ?? spec.defaultDehaze) * Math.min(1.15, k);
+  const sharpness = clamp01(settings.sharpness ?? spec.defaultSharpness) * Math.min(1.15, k);
+  const foliageCalm =
+    (isInterior ? 0 : clamp01(settings.foliageCalm ?? spec.defaultFoliageCalm)) * Math.min(1.15, k);
+  const rawSkyRescue = clamp01(settings.overcastSkyRescue ?? spec.defaultOvercastSkyRescue);
+  const overcastSkyRescue =
+    isInterior || !tel.isOvercastSky ? rawSkyRescue * (isInterior ? 0 : 0.22) : rawSkyRescue * skyDrama;
 
   // Never cut out interior cabin photos into an exterior showroom floor
-  const effectiveBackdropCode: 0 | 1 | 2 = isInterior
+  const effectiveBackdropCode: 0 | 1 | 2 | 3 | 4 = isInterior
     ? 0
     : settings.backdropMode === "studio_obsidian"
       ? 1
       : settings.backdropMode === "studio_cyclorama"
         ? 2
-        : 0;
+        : settings.backdropMode === "studio_architectural"
+          ? 3
+          : settings.backdropMode === "studio_sunset_coast"
+            ? 4
+            : 0;
 
   const scaleFactor = Math.max(1, renderHeightPx / 1080);
 
@@ -316,7 +436,10 @@ export function resolvePhotoStudioUniforms(
     vibrance: clamp(spec.vibrance * k + settings.vibranceOffset, -0.5, 0.75),
     saturation: clamp(1 + (spec.saturation - 1) * k + settings.vibranceOffset * 0.22, 0.55, 1.45),
     filmic: clamp01(spec.filmic * k),
-    vignette: effectiveBackdropCode > 0 ? 0.08 : clamp(spec.vignette * k, 0, 0.48),
+    vignette:
+      effectiveBackdropCode > 0
+        ? clamp(0.08 + (settings.vignetteOffset ?? 0), 0, 0.45)
+        : clamp(spec.vignette * k + (settings.vignetteOffset ?? 0), 0, 0.52),
     shadowTintRgb: [
       spec.shadowTintRgb[0] * k,
       spec.shadowTintRgb[1] * k,
@@ -327,18 +450,22 @@ export function resolvePhotoStudioUniforms(
       spec.highlightTintRgb[1] * k,
       spec.highlightTintRgb[2] * k,
     ],
-    carClarity: clamp(0.12 + carPop * 0.46, 0, 0.68),
+    carClarity: clamp(0.1 + carPop * 0.42, 0, 0.64),
+    casStrength: clamp(sharpness * 0.85, 0, 0.9),
+    dehazeStrength: clamp(dehaze * 0.55, 0, 0.65),
+    foliageCalm: clamp(foliageCalm, 0, 1),
     carExposureBoost: isInterior ? carPop * 0.05 : carPop * 0.09,
     carShadowBoost: carPop * 0.22,
     carVibranceBoost: carPop * 0.16,
-    carGlareCut: carPop * 0.18,
+    carGlareCut: clamp(carPop * 0.18 + dehaze * 0.22, 0, 0.44),
     bgExposureDrop: bgSep * 0.22,
-    bgDesaturation: bgSep * 0.26,
-    bgBlurRadiusPx: effectiveBackdropCode > 0 || isInterior ? 0 : bgSep * 3.4 * scaleFactor,
-    skyExposureDrop: skyDrama * (0.16 + tel.autoSkyRecovery * 0.22),
-    skyBlueBoost: isInterior ? 0 : skyDrama * 0.24,
+    bgDesaturation: bgSep * 0.28,
+    bgBlurRadiusPx: effectiveBackdropCode > 0 || isInterior ? 0 : bgSep * 3.8 * scaleFactor,
+    skyExposureDrop: skyDrama * (0.16 + tel.autoSkyRecovery * 0.24),
+    skyBlueBoost: isInterior ? 0 : skyDrama * 0.26,
+    overcastSkyRescue: clamp(overcastSkyRescue, 0, 0.88),
     groundGradient: gndAnchor * 0.26,
-    contactShadowAnchor: gndAnchor * 0.32,
+    contactShadowAnchor: gndAnchor * 0.34,
     effectiveBackdropCode,
     carMinX: masks.carBBox.minX,
     carMaxX: masks.carBBox.maxX,
@@ -381,8 +508,11 @@ const FRAGMENT_SHADER_SRC = `
   uniform vec3 u_shadowTint;
   uniform vec3 u_highlightTint;
 
-  // Zone Masking Uniforms
+  // Zone Masking & Pro Optical Uniforms
   uniform float u_carClarity;
+  uniform float u_casStrength;
+  uniform float u_dehazeStrength;
+  uniform float u_foliageCalm;
   uniform float u_carExposureBoost;
   uniform float u_carShadowBoost;
   uniform float u_carVibranceBoost;
@@ -392,10 +522,11 @@ const FRAGMENT_SHADER_SRC = `
   uniform float u_bgBlurRadiusPx;
   uniform float u_skyExposureDrop;
   uniform float u_skyBlueBoost;
+  uniform float u_overcastSkyRescue;
   uniform float u_groundGradient;
   uniform float u_contactShadowAnchor;
 
-  // Virtual Studio Uniforms (0 = real bg, 1 = dark obsidian, 2 = light cyclorama)
+  // Virtual Studio Uniforms (0=real bg, 1=obsidian, 2=cyclorama, 3=architectural showroom, 4=sunset coast)
   uniform float u_backdropMode;
   uniform vec4 u_carBounds; // (minX, maxX, minY, floorY)
 
@@ -444,54 +575,110 @@ const FRAGMENT_SHADER_SRC = `
     );
   }
 
+  float hash12(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+  }
+
   vec3 renderVirtualShowroom(vec2 uv, float contactMask, float mode) {
     float minX = u_carBounds.x;
     float maxX = u_carBounds.y;
     float floorY = u_carBounds.w;
     float centerX = 0.5 * (minX + maxX);
     float halfSpanX = max(0.18, 0.5 * (maxX - minX));
-    float horizonY = clamp(floorY - 0.11, 0.42, 0.78);
+    float horizonY = clamp(floorY - 0.12, 0.42, 0.76);
 
     vec3 bg;
     if (mode < 1.5) {
       // Mode 1: Dark Obsidian Luxury Dealership Studio
       float wallT = clamp(uv.y / max(0.05, horizonY), 0.0, 1.0);
-      vec3 wallTop = vec3(0.055, 0.064, 0.082);
-      vec3 wallHorizon = vec3(0.145, 0.162, 0.195);
-      // Soft overhead studio softbox glow behind vehicle
-      float softboxX = exp(-pow((uv.x - centerX) / (halfSpanX * 1.15), 2.0) * 1.4);
-      float softboxY = exp(-pow((uv.y - horizonY * 0.68) / 0.34, 2.0) * 1.5);
+      vec3 wallTop = vec3(0.042, 0.050, 0.068);
+      vec3 wallHorizon = vec3(0.135, 0.152, 0.185);
+      float softboxX = exp(-pow((uv.x - centerX) / (halfSpanX * 1.15), 2.0) * 1.45);
+      float softboxY = exp(-pow((uv.y - horizonY * 0.64) / 0.34, 2.0) * 1.5);
+      // Overhead linear LED light bar reflection hint near top
+      float ledStrip = exp(-pow((uv.y - 0.09) / 0.045, 2.0)) * exp(-pow((uv.x - centerX) / (halfSpanX * 1.3), 2.0));
       vec3 wall = mix(wallTop, wallHorizon, smoothstep(0.0, 1.0, wallT)) +
-        vec3(0.085, 0.095, 0.115) * softboxX * softboxY;
+        vec3(0.095, 0.108, 0.132) * softboxX * softboxY +
+        vec3(0.16, 0.18, 0.22) * ledStrip;
 
       float floorT = clamp((uv.y - horizonY) / max(0.05, 1.0 - horizonY), 0.0, 1.0);
-      vec3 floorNearHorizon = vec3(0.125, 0.138, 0.165);
-      vec3 floorFront = vec3(0.048, 0.054, 0.068);
-      float spotPool = exp(-pow((uv.x - centerX) / (halfSpanX * 1.25), 2.0) * 1.35) * (1.0 - floorT * 0.55);
-      vec3 floorCol = mix(floorNearHorizon, floorFront, pow(floorT, 0.78)) + vec3(0.06, 0.068, 0.082) * spotPool;
+      vec3 floorNearHorizon = vec3(0.118, 0.132, 0.160);
+      vec3 floorFront = vec3(0.042, 0.048, 0.062);
+      float spotPool = exp(-pow((uv.x - centerX) / (halfSpanX * 1.25), 2.0) * 1.3) * (1.0 - floorT * 0.52);
+      vec3 floorCol = mix(floorNearHorizon, floorFront, pow(floorT, 0.76)) + vec3(0.068, 0.076, 0.092) * spotPool;
 
-      float seam = smoothstep(horizonY - 0.015, horizonY + 0.015, uv.y);
+      float seam = smoothstep(horizonY - 0.012, horizonY + 0.012, uv.y);
       bg = mix(wall, floorCol, seam);
-    } else {
-      // Mode 2: Bright White / Pearl-Gray OEM Cyclorama Studio
+    } else if (mode < 2.5) {
+      // Mode 2: Bright White / Pearl-Gray OEM Cyclorama Studio (BMW / Mercedes catalog look)
       float wallT = clamp(uv.y / max(0.05, horizonY), 0.0, 1.0);
-      vec3 wallTop = vec3(0.945, 0.952, 0.964);
-      vec3 wallHorizon = vec3(0.845, 0.858, 0.880);
-      vec3 wall = mix(wallTop, wallHorizon, smoothstep(0.0, 1.0, wallT));
+      vec3 wallTop = vec3(0.952, 0.958, 0.968);
+      vec3 wallHorizon = vec3(0.852, 0.864, 0.884);
+      float centerGlow = exp(-pow((uv.x - centerX) / (halfSpanX * 1.4), 2.0)) * (1.0 - wallT * 0.5);
+      vec3 wall = mix(wallTop, wallHorizon, smoothstep(0.0, 1.0, wallT)) + vec3(0.025) * centerGlow;
 
       float floorT = clamp((uv.y - horizonY) / max(0.05, 1.0 - horizonY), 0.0, 1.0);
-      vec3 floorHorizon = vec3(0.850, 0.862, 0.884);
-      vec3 floorFront = vec3(0.955, 0.960, 0.970);
+      vec3 floorHorizon = vec3(0.858, 0.870, 0.890);
+      vec3 floorFront = vec3(0.956, 0.962, 0.972);
       vec3 floorCol = mix(floorHorizon, floorFront, pow(floorT, 0.72));
 
-      float seam = smoothstep(horizonY - 0.022, horizonY + 0.022, uv.y);
+      float seam = smoothstep(horizonY - 0.024, horizonY + 0.024, uv.y);
       bg = mix(wall, floorCol, seam);
+    } else if (mode < 3.5) {
+      // Mode 3: Modern European Architectural Showroom (Matte Concrete + Recessed Wall Panels + Overhead Softbox)
+      float wallT = clamp(uv.y / max(0.05, horizonY), 0.0, 1.0);
+      vec3 archTop = vec3(0.115, 0.125, 0.145);
+      vec3 archMid = vec3(0.185, 0.198, 0.220);
+      // Subtle vertical architectural wall panels / pilasters
+      float panelWave = smoothstep(0.92, 0.985, abs(sin((uv.x - 0.5) * 3.14159 * 5.0)));
+      float ceilingSoftbox = (1.0 - smoothstep(0.02, 0.26, uv.y)) * exp(-pow((uv.x - centerX) / (halfSpanX * 1.15), 2.0) * 1.3);
+      float horizonGlow = exp(-pow((uv.y - horizonY * 0.88) / 0.18, 2.0)) * exp(-pow((uv.x - centerX) / (halfSpanX * 1.45), 2.0));
+      vec3 wall = mix(archTop, archMid, smoothstep(0.0, 1.0, wallT));
+      wall -= vec3(0.022) * panelWave * smoothstep(0.15, 0.4, wallT);
+      wall += vec3(0.28, 0.295, 0.32) * ceilingSoftbox * 0.85;
+      wall += vec3(0.055, 0.062, 0.074) * horizonGlow;
+      // Dark architectural baseboard trim right along horizon
+      float baseboard = smoothstep(horizonY - 0.018, horizonY - 0.008, uv.y) * (1.0 - smoothstep(horizonY - 0.002, horizonY + 0.006, uv.y));
+      wall *= (1.0 - baseboard * 0.38);
+
+      // Matte micro-cement concrete showroom floor with realistic perspective tile sheen & micro grain
+      float floorT = clamp((uv.y - horizonY) / max(0.05, 1.0 - horizonY), 0.0, 1.0);
+      vec3 concFar = vec3(0.225, 0.236, 0.255);
+      vec3 concNear = vec3(0.142, 0.150, 0.165);
+      float floorSpot = exp(-pow((uv.x - centerX) / (halfSpanX * 1.32), 2.0) * 1.15) * (1.0 - floorT * 0.45);
+      float microGrain = (hash12(floor(uv * vec2(420.0, 260.0))) - 0.5) * 0.016;
+      vec3 floorCol = mix(concFar, concNear, pow(floorT, 0.72)) + vec3(0.075, 0.082, 0.094) * floorSpot + vec3(microGrain);
+
+      float seam = smoothstep(horizonY - 0.006, horizonY + 0.008, uv.y);
+      bg = mix(wall, floorCol, seam);
+    } else {
+      // Mode 4: Golden Sunset Coastal Promenade (Varna Editorial Horizon)
+      float skyT = clamp(uv.y / max(0.05, horizonY), 0.0, 1.0);
+      vec3 zenithCol = vec3(0.11, 0.19, 0.36);
+      vec3 midSkyCol = vec3(0.38, 0.41, 0.54);
+      vec3 horizCol = vec3(0.95, 0.62, 0.36);
+      vec3 skyCol = mix(zenithCol, midSkyCol, smoothstep(0.0, 0.62, skyT));
+      skyCol = mix(skyCol, horizCol, smoothstep(0.45, 1.0, skyT));
+      // Warm sun glow near horizon
+      float sunGlow = exp(-pow((uv.x - (centerX + 0.14)) / 0.32, 2.0) - pow((uv.y - horizonY * 0.92) / 0.24, 2.0));
+      skyCol += vec3(0.28, 0.16, 0.06) * sunGlow;
+
+      float floorT = clamp((uv.y - horizonY) / max(0.05, 1.0 - horizonY), 0.0, 1.0);
+      vec3 roadFar = vec3(0.28, 0.24, 0.25);
+      vec3 roadNear = vec3(0.095, 0.10, 0.12);
+      float warmRoadSheen = exp(-pow((uv.x - centerX) / (halfSpanX * 1.4), 2.0)) * (1.0 - floorT * 0.65);
+      vec3 floorCol = mix(roadFar, roadNear, pow(floorT, 0.68)) + vec3(0.11, 0.072, 0.042) * warmRoadSheen;
+
+      float seam = smoothstep(horizonY - 0.012, horizonY + 0.014, uv.y);
+      bg = mix(skyCol, floorCol, seam);
     }
 
-    // Subtle polished showroom floor reflection of lower bumper & tires
+    // Polished showroom floor reflection of lower bumper & rims
     if (uv.y > floorY - 0.015) {
       float dy = uv.y - floorY;
-      float reflY = clamp(floorY - dy * 1.15 - 0.008, 0.0, 1.0);
+      float reflY = clamp(floorY - dy * 1.15 - 0.006, 0.0, 1.0);
       vec2 reflUv1 = vec2(uv.x, reflY);
       vec2 reflUv2 = vec2(clamp(uv.x - u_texelSize.x * 4.0, 0.0, 1.0), reflY);
       vec2 reflUv3 = vec2(clamp(uv.x + u_texelSize.x * 4.0, 0.0, 1.0), reflY);
@@ -506,18 +693,19 @@ const FRAGMENT_SHADER_SRC = `
           texture2D(u_photoTex, reflUv2).rgb +
           texture2D(u_photoTex, reflUv3).rgb
         ) / 3.0;
-        float reflFade = exp(-dy * 15.0) * rMask * (mode < 1.5 ? 0.24 : 0.14);
-        bg = mix(bg, rCol, clamp(reflFade, 0.0, 0.3));
+        float reflStr = mode < 1.5 ? 0.25 : mode < 2.5 ? 0.13 : mode < 3.5 ? 0.19 : 0.16;
+        float reflFade = exp(-dy * 15.5) * rMask * reflStr;
+        bg = mix(bg, rCol, clamp(reflFade, 0.0, 0.30));
       }
     }
 
     // Dual-layer physically grounded chassis & tire contact shadow
-    float ellX = (uv.x - centerX) / (halfSpanX * 1.02);
-    float ellY = (uv.y - (floorY - 0.006)) / 0.052;
-    float chassisEllipse = exp(-(ellX * ellX * 1.35 + ellY * ellY * 1.8)) *
-      smoothstep(floorY - 0.055, floorY - 0.004, uv.y);
-    float totalShadow = clamp(contactMask * 0.88 + chassisEllipse * 0.56, 0.0, 0.92);
-    float shadowStrength = mode < 1.5 ? 0.86 : 0.68;
+    float ellX = (uv.x - centerX) / (halfSpanX * 1.01);
+    float ellY = (uv.y - (floorY - 0.005)) / 0.048;
+    float chassisEllipse = exp(-(ellX * ellX * 1.38 + ellY * ellY * 1.85)) *
+      smoothstep(floorY - 0.052, floorY - 0.004, uv.y);
+    float totalShadow = clamp(contactMask * 0.90 + chassisEllipse * 0.54, 0.0, 0.93);
+    float shadowStrength = mode < 1.5 ? 0.88 : mode < 2.5 ? 0.70 : 0.84;
     bg *= (1.0 - totalShadow * shadowStrength);
 
     return clamp(bg, 0.0, 1.0);
@@ -544,21 +732,21 @@ const FRAGMENT_SHADER_SRC = `
       float mR = texture2D(u_maskTex, v_uv + vec2(u_texelSize.x * 2.0, 0.0)).r;
       float mU = texture2D(u_maskTex, v_uv - vec2(0.0, u_texelSize.y * 2.0)).r;
       float mD = texture2D(u_maskTex, v_uv + vec2(0.0, u_texelSize.y * 2.0)).r;
-      float edge = clamp((abs(mR - mL) + abs(mD - mU)) * 2.4, 0.0, 1.0);
+      float edge = clamp((abs(mR - mL) + abs(mD - mU)) * 2.5, 0.0, 1.0);
 
       vec3 baseGray = mix(vec3(getLuma(orig) * 0.72), orig, 0.35);
       vec3 overlay = baseGray;
       overlay = mix(overlay, vec3(0.08, 0.68, 0.96), skyM * 0.54);
       overlay = mix(overlay, vec3(0.10, 0.78, 0.52), gndM * 0.44);
       overlay = mix(overlay, vec3(0.94, 0.18, 0.32), carM * 0.58);
-      overlay = mix(overlay, vec3(1.0, 0.96, 0.84), smoothstep(0.18, 0.65, edge) * 0.9);
+      overlay = mix(overlay, vec3(1.0, 0.96, 0.84), smoothstep(0.18, 0.65, edge) * 0.92);
       gl_FragColor = vec4(clamp(overlay, 0.0, 1.0), 1.0);
       return;
     }
 
     vec3 col = orig;
 
-    // 1. Halo-Free Background Optical Depth Softening (strictly outside carMask!)
+    // 1. Halo-Free Background Optical Depth Bokeh (strictly outside carMask!)
     if (u_bgBlurRadiusPx > 0.15 && bgM > 0.03 && u_backdropMode < 0.5) {
       vec2 rStep = u_texelSize * u_bgBlurRadiusPx;
       vec3 blurAcc = orig * 1.4;
@@ -593,14 +781,14 @@ const FRAGMENT_SHADER_SRC = `
       wAcc += w1 + w2 + w3 + w4 + w5 + w6 + w7 + w8;
 
       vec3 bgBlurred = blurAcc / max(0.01, wAcc);
-      // Keep lower immediate tire contact sharp while softening distant mid/upper background clutter
       float depthFactor = bgM * (1.0 - contactM * 0.85) * (1.0 - gndM * smoothstep(0.75, 1.0, v_uv.y) * 0.65);
       col = mix(col, bgBlurred, clamp(depthFactor, 0.0, 1.0));
     }
 
-    // 2. Selective Car Clearcoat & Rim Micro-Clarity (9-tap halo-guarded unsharp mask focused on carM)
-    float localClarity = u_carClarity * (0.18 + 0.82 * carM);
-    if (localClarity > 0.01) {
+    // 2. AMD FidelityFX-style Contrast-Adaptive Sharpening (CAS) + Clearcoat Micro-Clarity (focused on carM)
+    float localClarity = u_carClarity * (0.16 + 0.84 * carM);
+    float localCas = u_casStrength * (0.12 + 0.88 * carM) * (1.0 - skyM * 0.9);
+    if (localClarity > 0.01 || localCas > 0.01) {
       vec2 tx = vec2(u_texelSize.x, 0.0);
       vec2 ty = vec2(0.0, u_texelSize.y);
       vec3 cL = texture2D(u_photoTex, v_uv - tx).rgb;
@@ -611,12 +799,26 @@ const FRAGMENT_SHADER_SRC = `
       vec3 cUR = texture2D(u_photoTex, v_uv + tx - ty).rgb;
       vec3 cDL = texture2D(u_photoTex, v_uv - tx + ty).rgb;
       vec3 cDR = texture2D(u_photoTex, v_uv + tx + ty).rgb;
+
+      // Halo-guarded micro-clarity
       vec3 localBlur = (cL + cR + cU + cD) * 0.16 + (cUL + cUR + cDL + cDR) * 0.09;
       float curL = getLuma(col);
       float detail = curL - getLuma(localBlur);
       float haloGuard = (1.0 - smoothstep(0.85, 0.985, curL) * 0.74) * smoothstep(0.02, 0.09, curL);
-      float sharpDelta = clamp(detail * (localClarity * 1.65) * haloGuard, -0.15, 0.15);
+      float sharpDelta = clamp(detail * (localClarity * 1.55) * haloGuard, -0.14, 0.14);
       col = clamp(col + vec3(sharpDelta), 0.0, 1.0);
+
+      // Contrast-Adaptive Sharpening (amplifies fine rim/emblem detail while suppressing high-contrast ringing)
+      if (localCas > 0.01) {
+        vec3 mnRgb = min(col, min(min(cL, cR), min(cU, cD)));
+        vec3 mxRgb = max(col, max(max(cL, cR), max(cU, cD)));
+        vec3 amp = clamp(min(mnRgb, 1.0 - mxRgb) / max(mxRgb, vec3(0.001)), 0.0, 1.0);
+        amp = sqrt(amp);
+        float peak = -1.0 / mix(8.5, 4.8, localCas);
+        vec3 w = amp * peak;
+        vec3 casOut = (col + (cL + cR + cU + cD) * w) / max(vec3(0.001), 1.0 + 4.0 * w);
+        col = clamp(mix(col, casOut, localCas * 0.85), 0.0, 1.0);
+      }
     }
 
     // 3. Multi-Zone Linear-Light Exposure & Luminance-Preserving White Balance
@@ -639,7 +841,16 @@ const FRAGMENT_SHADER_SRC = `
     lin = rolloffSuperWhitesLinear(lin, u_filmic);
     col = linearToSrgb(lin);
 
-    // 4. Selective Car Shadow Lift, Highlight Recovery & CPL Polarizer Glare Tamer
+    // 4. Physical Atmospheric Dehaze (dark-channel haze veil removal — cuts overcast gray wash!)
+    if (u_dehazeStrength > 0.01) {
+      float darkCh = min(col.r, min(col.g, col.b));
+      float hazeAmt = u_dehazeStrength * (0.65 + 0.35 * carM) * (1.0 - skyM * 0.35);
+      float blackFloor = smoothstep(0.06, 0.42, darkCh) * (1.0 - smoothstep(0.72, 0.96, darkCh));
+      vec3 dehazed = (col - vec3(darkCh * 0.36 * hazeAmt * blackFloor)) / max(0.55, 1.0 - 0.34 * hazeAmt * blackFloor);
+      col = clamp(dehazed, 0.0, 1.0);
+    }
+
+    // 5. Selective Car Shadow Lift, Highlight Recovery & CPL Polarizer Glare Tamer
     float lum = getLuma(col);
     float shadowCurve = pow(1.0 - smoothstep(0.0, 0.56, lum), 1.45);
     float highlightCurve = smoothstep(0.42, 0.88, lum) * (1.0 - 0.78 * smoothstep(0.91, 1.0, lum));
@@ -656,11 +867,24 @@ const FRAGMENT_SHADER_SRC = `
       col *= 1.0 - carM * u_carGlareCut * 0.26 * hazeZone;
     }
 
-    // Natural Atmospheric Sky Depth Enhancement (only affects cool/neutral sky pixels inside skyM)
-    if (u_skyBlueBoost > 0.01 && skyM > 0.05) {
-      float coolSky = smoothstep(-0.04, 0.10, col.b - col.r);
-      vec3 skyTint = vec3(-0.06, -0.01, 0.085) * u_skyBlueBoost * skyM * coolSky;
-      col = clamp(col + skyTint, 0.0, 1.0);
+    // 6. Natural Sky Sculpting + Overcast Gray Sky Atmospheric Rescue
+    if (skyM > 0.04 && u_backdropMode < 0.5) {
+      if (u_skyBlueBoost > 0.01) {
+        float coolSky = smoothstep(-0.04, 0.10, col.b - col.r);
+        vec3 skyTint = vec3(-0.06, -0.01, 0.09) * u_skyBlueBoost * skyM * coolSky;
+        col = clamp(col + skyTint, 0.0, 1.0);
+      }
+      if (u_overcastSkyRescue > 0.01) {
+        float skySat = max(col.r, max(col.g, col.b)) - min(col.r, min(col.g, col.b));
+        float overcastGate = (1.0 - smoothstep(0.06, 0.22, skySat)) * smoothstep(0.42, 0.75, getLuma(col));
+        float skyGrad = clamp(v_uv.y / 0.45, 0.0, 1.0);
+        // Natural European clear-daylight zenith-to-horizon sky modulated by real cloud brightness!
+        vec3 crispSky = mix(vec3(0.34, 0.58, 0.88), vec3(0.76, 0.86, 0.96), smoothstep(0.0, 1.0, skyGrad));
+        float cloudMod = clamp(0.78 + (getLuma(col) - 0.65) * 0.75, 0.65, 1.12);
+        vec3 rescuedSky = clamp(crispSky * cloudMod, 0.0, 1.0);
+        float blendAmt = u_overcastSkyRescue * skyM * overcastGate * 0.58;
+        col = mix(col, rescuedSky, clamp(blendAmt, 0.0, 0.68));
+      }
     }
 
     // Showroom Ground Gradient & Tire Contact Grounding (in real-background mode)
@@ -672,19 +896,39 @@ const FRAGMENT_SHADER_SRC = `
 
     col = clamp(col, 0.0, 1.0);
 
-    // 5. Anchored Filmic S-Contrast (slightly punchier on the car subject)
+    // 7. Anchored Filmic S-Contrast (slightly punchier on the car subject)
     float zoneContrast = u_contrast * (1.0 + 0.075 * u_filmic + carM * 0.035);
     if (abs(zoneContrast - 1.0) > 0.004) {
       col = anchoredContrast(col, zoneContrast, 0.46);
     }
 
-    // 6. Neutral-Safe 3-Way Cinema Split Toning
+    // 8. Neutral-Safe 3-Way Cinema Split Toning
     float l2 = getLuma(col);
     float sWeight = smoothstep(0.025, 0.15, l2) * (1.0 - smoothstep(0.24, 0.54, l2));
     float hWeight = smoothstep(0.46, 0.74, l2) * (1.0 - smoothstep(0.84, 0.985, l2));
     col = clamp(col + u_shadowTint * sWeight + u_highlightTint * hWeight, 0.0, 1.0);
 
-    // 7. Selective Car Paint Vibrance vs Background Calm Desaturation
+    // 9. Automotive 3D-LUT Selective Color Science (calm lot foliage in bgM, enrich crimson calipers/taillights)
+    if (u_foliageCalm > 0.01) {
+      float maxC0 = max(col.r, max(col.g, col.b));
+      float minC0 = min(col.r, min(col.g, col.b));
+      float sat0 = maxC0 - minC0;
+      // Parking lot green foliage suppression strictly in background (protects green cars!)
+      float isGreenFoliage = smoothstep(0.04, 0.16, col.g - max(col.r, col.b) * 0.92) * smoothstep(0.08, 0.24, sat0);
+      float bgGreenAmt = isGreenFoliage * bgM * u_foliageCalm * 0.42;
+      if (bgGreenAmt > 0.005) {
+        float lg = getLuma(col);
+        col = mix(col, vec3(lg * 0.95, lg * 0.97, lg * 0.94), bgGreenAmt);
+      }
+      // Crimson taillight / brake caliper / red paint richness inside carM
+      float isCrimson = smoothstep(0.10, 0.28, col.r - max(col.g, col.b)) * carM * u_foliageCalm;
+      if (isCrimson > 0.005) {
+        float lr = getLuma(col);
+        col = clamp(mix(vec3(lr), col, 1.0 + isCrimson * 0.16), 0.0, 1.0);
+      }
+    }
+
+    // 10. Selective Car Paint Vibrance vs Background Calm Desaturation
     float maxC = max(col.r, max(col.g, col.b));
     float minC = min(col.r, min(col.g, col.b));
     float curSat = maxC - minC;
@@ -693,17 +937,32 @@ const FRAGMENT_SHADER_SRC = `
     float l3 = getLuma(col);
     col = clamp(mix(vec3(l3), col, zoneSat), 0.0, 1.0);
 
-    // 8. Virtual Studio Backdrop Replacement (with 1px sky-spill edge cleanup!)
+    // 11. Virtual Studio Backdrop Replacement with Inward-Gradient Color Decontamination (zero halo!)
     if (u_backdropMode > 0.5) {
       float edgeBand = 4.0 * carM * (1.0 - carM);
-      float carLuma = getLuma(col);
-      // Remove outer sky/tree chromatic fringe on the 1px anti-aliased boundary
-      vec3 edgeCleanCar = mix(col, vec3(carLuma), edgeBand * 0.55);
+      vec3 edgeCleanCar = col;
+      if (edgeBand > 0.04) {
+        float mL = texture2D(u_maskTex, v_uv - vec2(u_texelSize.x * 2.0, 0.0)).r;
+        float mR = texture2D(u_maskTex, v_uv + vec2(u_texelSize.x * 2.0, 0.0)).r;
+        float mU = texture2D(u_maskTex, v_uv - vec2(0.0, u_texelSize.y * 2.0)).r;
+        float mD = texture2D(u_maskTex, v_uv + vec2(0.0, u_texelSize.y * 2.0)).r;
+        vec2 inward = vec2(mR - mL, mD - mU);
+        float lenIn = length(inward);
+        if (lenIn > 0.02) {
+          vec2 dir = inward / lenIn;
+          vec2 innerUv = clamp(v_uv + dir * u_texelSize * 2.5, vec2(0.0), vec2(1.0));
+          vec3 innerCol = texture2D(u_photoTex, innerUv).rgb;
+          edgeCleanCar = mix(col, innerCol, edgeBand * 0.62);
+        } else {
+          float carLuma = getLuma(col);
+          edgeCleanCar = mix(col, vec3(carLuma), edgeBand * 0.45);
+        }
+      }
       vec3 studioBg = renderVirtualShowroom(v_uv, contactM, u_backdropMode);
-      col = mix(studioBg, edgeCleanCar, smoothstep(0.04, 0.96, carM));
+      col = mix(studioBg, edgeCleanCar, smoothstep(0.06, 0.94, carM));
     }
 
-    // 9. Optical Cinema Vignette
+    // 12. Optical Cinema Vignette
     if (u_vignette > 0.01) {
       vec2 centered = (v_uv - 0.5) * vec2(1.0, 1.1);
       float dist = length(centered);
@@ -797,6 +1056,9 @@ export class PhotoStudioWebGlGrader {
         "u_shadowTint",
         "u_highlightTint",
         "u_carClarity",
+        "u_casStrength",
+        "u_dehazeStrength",
+        "u_foliageCalm",
         "u_carExposureBoost",
         "u_carShadowBoost",
         "u_carVibranceBoost",
@@ -806,6 +1068,7 @@ export class PhotoStudioWebGlGrader {
         "u_bgBlurRadiusPx",
         "u_skyExposureDrop",
         "u_skyBlueBoost",
+        "u_overcastSkyRescue",
         "u_groundGradient",
         "u_contactShadowAnchor",
         "u_backdropMode",
@@ -919,8 +1182,7 @@ export class PhotoStudioWebGlGrader {
       }
     }
 
-    const viewCode =
-      viewMode === "original" ? 2 : viewMode === "mask_overlay" ? 1 : 0;
+    const viewCode = viewMode === "original" ? 2 : viewMode === "mask_overlay" ? 1 : 0;
     const effSplitX = viewMode === "split" ? clamp01(splitX) : -1;
 
     gl.uniform1i(this.uniforms.u_photoTex, 0);
@@ -953,6 +1215,9 @@ export class PhotoStudioWebGlGrader {
     );
 
     gl.uniform1f(this.uniforms.u_carClarity, uniforms.carClarity);
+    gl.uniform1f(this.uniforms.u_casStrength, uniforms.casStrength);
+    gl.uniform1f(this.uniforms.u_dehazeStrength, uniforms.dehazeStrength);
+    gl.uniform1f(this.uniforms.u_foliageCalm, uniforms.foliageCalm);
     gl.uniform1f(this.uniforms.u_carExposureBoost, uniforms.carExposureBoost);
     gl.uniform1f(this.uniforms.u_carShadowBoost, uniforms.carShadowBoost);
     gl.uniform1f(this.uniforms.u_carVibranceBoost, uniforms.carVibranceBoost);
@@ -962,6 +1227,7 @@ export class PhotoStudioWebGlGrader {
     gl.uniform1f(this.uniforms.u_bgBlurRadiusPx, uniforms.bgBlurRadiusPx);
     gl.uniform1f(this.uniforms.u_skyExposureDrop, uniforms.skyExposureDrop);
     gl.uniform1f(this.uniforms.u_skyBlueBoost, uniforms.skyBlueBoost);
+    gl.uniform1f(this.uniforms.u_overcastSkyRescue, uniforms.overcastSkyRescue);
     gl.uniform1f(this.uniforms.u_groundGradient, uniforms.groundGradient);
     gl.uniform1f(this.uniforms.u_contactShadowAnchor, uniforms.contactShadowAnchor);
     gl.uniform1f(this.uniforms.u_backdropMode, uniforms.effectiveBackdropCode);
@@ -1008,7 +1274,7 @@ function linToSrgbCpu(c: number): number {
 }
 
 /**
- * Pure RGBA CPU implementation of our Multi-Zone Masked Grader & Virtual Showroom Compositor.
+ * Pure RGBA CPU implementation of our Multi-Zone Masked Grader & 5-Mode Virtual Showroom Compositor.
  * Serves both as a 100% fallback when WebGL is unavailable and for deterministic Node unit verification!
  */
 export function applyMaskedPhotoGradeCpuRgba(
@@ -1041,7 +1307,7 @@ export function applyMaskedPhotoGradeCpuRgba(
   const centerX = 0.5 * (u.carMinX + u.carMaxX);
   const halfSpanX = Math.max(0.18, 0.5 * (u.carMaxX - u.carMinX));
   const floorY = u.carFloorY;
-  const horizonY = clamp(floorY - 0.11, 0.42, 0.78);
+  const horizonY = clamp(floorY - 0.12, 0.42, 0.76);
 
   const anchoredContrast1 = (x: number, gamma: number): number => {
     const xc = clamp01(x);
@@ -1057,6 +1323,8 @@ export function applyMaskedPhotoGradeCpuRgba(
   for (let y = 0; y < height; y++) {
     const uvY = (y + 0.5) / height;
     const my = clamp(Math.floor(uvY * mh), 0, mh - 1);
+    const yUp = Math.max(0, y - 1);
+    const yDn = Math.min(height - 1, y + 1);
     for (let x = 0; x < width; x++) {
       const idx = (y * width + x) * 4;
       const origR = srcRgba[idx] / 255;
@@ -1101,6 +1369,28 @@ export function applyMaskedPhotoGradeCpuRgba(
         continue;
       }
 
+      let r = origR;
+      let g = origG;
+      let b = origB;
+
+      // Subtle CPU CAS micro-sharpening inside carM
+      const localCas = u.casStrength * (0.12 + 0.88 * carM) * (1 - skyM * 0.9);
+      if (localCas > 0.05) {
+        const xL = Math.max(0, x - 1);
+        const xR = Math.min(width - 1, x + 1);
+        const oL = (y * width + xL) * 4;
+        const oR = (y * width + xR) * 4;
+        const oU = (yUp * width + x) * 4;
+        const oD = (yDn * width + x) * 4;
+        const avgR = (srcRgba[oL] + srcRgba[oR] + srcRgba[oU] + srcRgba[oD]) / (4 * 255);
+        const avgG = (srcRgba[oL + 1] + srcRgba[oR + 1] + srcRgba[oU + 1] + srcRgba[oD + 1]) / (4 * 255);
+        const avgB = (srcRgba[oL + 2] + srcRgba[oR + 2] + srcRgba[oU + 2] + srcRgba[oD + 2]) / (4 * 255);
+        const casGain = localCas * 0.52;
+        r = clamp01(r + clamp((r - avgR) * casGain, -0.1, 0.1));
+        g = clamp01(g + clamp((g - avgG) * casGain, -0.1, 0.1));
+        b = clamp01(b + clamp((b - avgB) * casGain, -0.1, 0.1));
+      }
+
       const zoneEv =
         u.exposure +
         carM * u.carExposureBoost -
@@ -1111,9 +1401,21 @@ export function applyMaskedPhotoGradeCpuRgba(
       const roll = (lin: number) =>
         lin <= 0.78 ? Math.max(0, lin) : clamp01(lin / (1 + rollK * Math.max(0, lin - 1)));
 
-      let r = linToSrgbCpu(roll(srgbToLinCpu(origR) * evMul * wbNormR));
-      let g = linToSrgbCpu(roll(srgbToLinCpu(origG) * evMul * wbNormG));
-      let b = linToSrgbCpu(roll(srgbToLinCpu(origB) * evMul * wbNormB));
+      r = linToSrgbCpu(roll(srgbToLinCpu(r) * evMul * wbNormR));
+      g = linToSrgbCpu(roll(srgbToLinCpu(g) * evMul * wbNormG));
+      b = linToSrgbCpu(roll(srgbToLinCpu(b) * evMul * wbNormB));
+
+      if (u.dehazeStrength > 0.01) {
+        const darkCh = Math.min(r, g, b);
+        const hazeAmt = u.dehazeStrength * (0.65 + 0.35 * carM) * (1 - skyM * 0.35);
+        const blackFloor =
+          smoothstepCpu(0.06, 0.42, darkCh) * (1 - smoothstepCpu(0.72, 0.96, darkCh));
+        const denom = Math.max(0.55, 1 - 0.34 * hazeAmt * blackFloor);
+        const sub = darkCh * 0.36 * hazeAmt * blackFloor;
+        r = clamp01((r - sub) / denom);
+        g = clamp01((g - sub) / denom);
+        b = clamp01((b - sub) / denom);
+      }
 
       const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
       const shMask = Math.pow(1 - smoothstepCpu(0, 0.56, lum), 1.45);
@@ -1125,12 +1427,29 @@ export function applyMaskedPhotoGradeCpuRgba(
       g = clamp01(g * shGain * hiGain);
       b = clamp01(b * shGain * hiGain);
 
-      if (u.skyBlueBoost > 0.01 && skyM > 0.05) {
-        const coolSky = smoothstepCpu(-0.04, 0.1, b - r);
-        const amt = u.skyBlueBoost * skyM * coolSky;
-        r = clamp01(r - 0.06 * amt);
-        g = clamp01(g - 0.01 * amt);
-        b = clamp01(b + 0.085 * amt);
+      if (skyM > 0.04 && u.effectiveBackdropCode === 0) {
+        if (u.skyBlueBoost > 0.01) {
+          const coolSky = smoothstepCpu(-0.04, 0.1, b - r);
+          const amt = u.skyBlueBoost * skyM * coolSky;
+          r = clamp01(r - 0.06 * amt);
+          g = clamp01(g - 0.01 * amt);
+          b = clamp01(b + 0.09 * amt);
+        }
+        if (u.overcastSkyRescue > 0.01) {
+          const skySat = Math.max(r, g, b) - Math.min(r, g, b);
+          const curLum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+          const overcastGate =
+            (1 - smoothstepCpu(0.06, 0.22, skySat)) * smoothstepCpu(0.42, 0.75, curLum);
+          const skyGrad = smoothstepCpu(0, 1, clamp01(uvY / 0.45));
+          const cR = 0.34 + (0.76 - 0.34) * skyGrad;
+          const cG = 0.58 + (0.86 - 0.58) * skyGrad;
+          const cB = 0.88 + (0.96 - 0.88) * skyGrad;
+          const cloudMod = clamp(0.78 + (curLum - 0.65) * 0.75, 0.65, 1.12);
+          const blendAmt = clamp(u.overcastSkyRescue * skyM * overcastGate * 0.58, 0, 0.68);
+          r = clamp01(r * (1 - blendAmt) + clamp01(cR * cloudMod) * blendAmt);
+          g = clamp01(g * (1 - blendAmt) + clamp01(cG * cloudMod) * blendAmt);
+          b = clamp01(b * (1 - blendAmt) + clamp01(cB * cloudMod) * blendAmt);
+        }
       }
 
       if (u.effectiveBackdropCode === 0) {
@@ -1157,6 +1476,27 @@ export function applyMaskedPhotoGradeCpuRgba(
       g = clamp01(g + u.shadowTintRgb[1] * sW + u.highlightTintRgb[1] * hW);
       b = clamp01(b + u.shadowTintRgb[2] * sW + u.highlightTintRgb[2] * hW);
 
+      if (u.foliageCalm > 0.01) {
+        const sat0 = Math.max(r, g, b) - Math.min(r, g, b);
+        const isGreen =
+          smoothstepCpu(0.04, 0.16, g - Math.max(r, b) * 0.92) * smoothstepCpu(0.08, 0.24, sat0);
+        const bgGreenAmt = isGreen * bgM * u.foliageCalm * 0.42;
+        if (bgGreenAmt > 0.005) {
+          const lg = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+          r = r * (1 - bgGreenAmt) + lg * 0.95 * bgGreenAmt;
+          g = g * (1 - bgGreenAmt) + lg * 0.97 * bgGreenAmt;
+          b = b * (1 - bgGreenAmt) + lg * 0.94 * bgGreenAmt;
+        }
+        const isCrimson = smoothstepCpu(0.1, 0.28, r - Math.max(g, b)) * carM * u.foliageCalm;
+        if (isCrimson > 0.005) {
+          const lr = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+          const boost = 1 + isCrimson * 0.16;
+          r = clamp01(lr + (r - lr) * boost);
+          g = clamp01(lr + (g - lr) * boost);
+          b = clamp01(lr + (b - lr) * boost);
+        }
+      }
+
       const curSat = Math.max(r, g, b) - Math.min(r, g, b);
       const zoneVib = (u.vibrance + carM * u.carVibranceBoost) * (1 - curSat * 0.82);
       const zoneSat = Math.max(
@@ -1173,33 +1513,106 @@ export function applyMaskedPhotoGradeCpuRgba(
         let bgG = 0.09;
         let bgB = 0.11;
         if (u.effectiveBackdropCode === 1) {
-          const t = uvY < horizonY ? uvY / Math.max(0.05, horizonY) : 1 - (uvY - horizonY) / Math.max(0.05, 1 - horizonY);
-          bgR = 0.055 + 0.085 * t;
-          bgG = 0.064 + 0.092 * t;
-          bgB = 0.082 + 0.105 * t;
+          // Dark Obsidian Studio
+          const t =
+            uvY < horizonY
+              ? uvY / Math.max(0.05, horizonY)
+              : 1 - (uvY - horizonY) / Math.max(0.05, 1 - horizonY);
+          const led =
+            Math.exp(-Math.pow((uvY - 0.09) / 0.045, 2)) *
+            Math.exp(-Math.pow((uvX - centerX) / (halfSpanX * 1.3), 2));
+          bgR = 0.045 + 0.09 * t + 0.15 * led;
+          bgG = 0.054 + 0.098 * t + 0.17 * led;
+          bgB = 0.072 + 0.11 * t + 0.21 * led;
+        } else if (u.effectiveBackdropCode === 2) {
+          // White OEM Cyclorama
+          const seamDist = Math.abs(uvY - horizonY) * 2;
+          bgR = 0.95 - 0.092 * Math.max(0, 1 - seamDist);
+          bgG = 0.956 - 0.09 * Math.max(0, 1 - seamDist);
+          bgB = 0.968 - 0.082 * Math.max(0, 1 - seamDist);
+        } else if (u.effectiveBackdropCode === 3) {
+          // Modern Architectural Concrete Showroom
+          if (uvY < horizonY) {
+            const wallT = clamp01(uvY / Math.max(0.05, horizonY));
+            const panel = smoothstepCpu(
+              0.92,
+              0.985,
+              Math.abs(Math.sin((uvX - 0.5) * Math.PI * 5)),
+            );
+            const softbox =
+              (1 - smoothstepCpu(0.02, 0.26, uvY)) *
+              Math.exp(-Math.pow((uvX - centerX) / (halfSpanX * 1.15), 2) * 1.3);
+            bgR = 0.115 + 0.07 * wallT - 0.022 * panel + 0.24 * softbox;
+            bgG = 0.125 + 0.073 * wallT - 0.022 * panel + 0.25 * softbox;
+            bgB = 0.145 + 0.075 * wallT - 0.022 * panel + 0.27 * softbox;
+          } else {
+            const floorT = clamp01((uvY - horizonY) / Math.max(0.05, 1 - horizonY));
+            const spot =
+              Math.exp(-Math.pow((uvX - centerX) / (halfSpanX * 1.32), 2) * 1.15) *
+              (1 - floorT * 0.45);
+            const p = Math.pow(floorT, 0.72);
+            bgR = 0.225 + (0.142 - 0.225) * p + 0.075 * spot;
+            bgG = 0.236 + (0.15 - 0.236) * p + 0.082 * spot;
+            bgB = 0.255 + (0.165 - 0.255) * p + 0.094 * spot;
+          }
         } else {
-          const t = uvY < horizonY ? uvY / Math.max(0.05, horizonY) : (uvY - horizonY) / Math.max(0.05, 1 - horizonY);
-          bgR = 0.94 - 0.09 * (1 - Math.abs(uvY - horizonY) * 2);
-          bgG = 0.948 - 0.09 * (1 - Math.abs(uvY - horizonY) * 2);
-          bgB = 0.962 - 0.085 * (1 - Math.abs(uvY - horizonY) * 2) + 0.002 * t;
+          // Mode 4: Sunset Coastal Horizon
+          if (uvY < horizonY) {
+            const skyT = clamp01(uvY / Math.max(0.05, horizonY));
+            const t1 = smoothstepCpu(0, 0.62, skyT);
+            const t2 = smoothstepCpu(0.45, 1, skyT);
+            const sr = 0.11 + (0.38 - 0.11) * t1;
+            const sg = 0.19 + (0.41 - 0.19) * t1;
+            const sb = 0.36 + (0.54 - 0.36) * t1;
+            bgR = sr + (0.95 - sr) * t2;
+            bgG = sg + (0.62 - sg) * t2;
+            bgB = sb + (0.36 - sb) * t2;
+          } else {
+            const floorT = clamp01((uvY - horizonY) / Math.max(0.05, 1 - horizonY));
+            const p = Math.pow(floorT, 0.68);
+            bgR = 0.28 + (0.095 - 0.28) * p;
+            bgG = 0.24 + (0.1 - 0.24) * p;
+            bgB = 0.25 + (0.12 - 0.25) * p;
+          }
         }
-        const ellX = (uvX - centerX) / (halfSpanX * 1.02);
-        const ellY = (uvY - (floorY - 0.006)) / 0.052;
+
+        const ellX = (uvX - centerX) / (halfSpanX * 1.01);
+        const ellY = (uvY - (floorY - 0.005)) / 0.048;
         const chassisEll =
-          Math.exp(-(ellX * ellX * 1.35 + ellY * ellY * 1.8)) *
-          smoothstepCpu(floorY - 0.055, floorY - 0.004, uvY);
-        const sh = clamp(contactM * 0.88 + chassisEll * 0.56, 0, 0.92);
-        const shMul = 1 - sh * (u.effectiveBackdropCode === 1 ? 0.86 : 0.68);
+          Math.exp(-(ellX * ellX * 1.38 + ellY * ellY * 1.85)) *
+          smoothstepCpu(floorY - 0.052, floorY - 0.004, uvY);
+        const sh = clamp(contactM * 0.9 + chassisEll * 0.54, 0, 0.93);
+        const shStrength =
+          u.effectiveBackdropCode === 1 ? 0.88 : u.effectiveBackdropCode === 2 ? 0.7 : 0.84;
+        const shMul = 1 - sh * shStrength;
         bgR = clamp01(bgR * shMul);
         bgG = clamp01(bgG * shMul);
         bgB = clamp01(bgB * shMul);
 
+        // Inward color decontamination along the 1.5px anti-aliased edge
         const edgeBand = 4 * carM * (1 - carM);
-        const cLum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        const er = r * (1 - edgeBand * 0.55) + cLum * edgeBand * 0.55;
-        const eg = g * (1 - edgeBand * 0.55) + cLum * edgeBand * 0.55;
-        const eb = b * (1 - edgeBand * 0.55) + cLum * edgeBand * 0.55;
-        const alpha = smoothstepCpu(0.04, 0.96, carM);
+        let er = r;
+        let eg = g;
+        let eb = b;
+        if (edgeBand > 0.04) {
+          const mL = masks.carMask[my * mw + Math.max(0, mx - 2)];
+          const mR = masks.carMask[my * mw + Math.min(mw - 1, mx + 2)];
+          const mU = masks.carMask[Math.max(0, my - 2) * mw + mx];
+          const mD = masks.carMask[Math.min(mh - 1, my + 2) * mw + mx];
+          const gx = mR - mL;
+          const gy = mD - mU;
+          const glen = Math.hypot(gx, gy);
+          if (glen > 0.02) {
+            const ix = clamp(Math.round(x + (gx / glen) * 2.5), 0, width - 1);
+            const iy = clamp(Math.round(y + (gy / glen) * 2.5), 0, height - 1);
+            const iOff = (iy * width + ix) * 4;
+            const kDec = edgeBand * 0.62;
+            er = r * (1 - kDec) + (srcRgba[iOff] / 255) * kDec;
+            eg = g * (1 - kDec) + (srcRgba[iOff + 1] / 255) * kDec;
+            eb = b * (1 - kDec) + (srcRgba[iOff + 2] / 255) * kDec;
+          }
+        }
+        const alpha = smoothstepCpu(0.06, 0.94, carM);
         r = bgR * (1 - alpha) + er * alpha;
         g = bgG * (1 - alpha) + eg * alpha;
         b = bgB * (1 - alpha) + eb * alpha;

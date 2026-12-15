@@ -12,11 +12,25 @@ import { isIosOrIpadOsDevice, sanitizeDownloadFilename } from "./video-download"
 import {
   PhotoStudioWebGlGrader,
   renderEditedPhotoToCanvas,
+  type PhotoPreviewViewMode,
   type PhotoStudioEditSettings,
 } from "./photo-studio-grader";
 import type { CarPhotoSemanticMasks } from "./photo-studio-masking";
+import {
+  drawFramedCanvas,
+  drawLicensePlateOverlayOnCanvas,
+  drawWatermarkBadgeOnCanvas,
+  type PhotoStudioCompositionExtras,
+} from "./photo-studio-overlays";
 
-export type PhotoExportFormat = "jpeg" | "png";
+export type PhotoExportFormat = "jpeg" | "webp" | "png";
+export type PhotoExportResolutionPreset = "full_4k" | "mobile_bg_hd" | "web_social";
+
+export function resolveExportMaxDimension(preset: PhotoExportResolutionPreset): number {
+  if (preset === "web_social") return 1600;
+  if (preset === "mobile_bg_hd") return 1920;
+  return 4096;
+}
 
 export interface ZipEntryInput {
   fileName: string;
@@ -49,7 +63,7 @@ export function sanitizePhotoExportFilename(
   format: PhotoExportFormat,
   suffix = "pro",
 ): string {
-  const ext = format === "png" ? "png" : "jpg";
+  const ext = format === "png" ? "png" : format === "webp" ? "webp" : "jpg";
   const baseCleaned = sanitizeDownloadFilename(rawName || "IS_AUTO_car", "jpg").replace(
     /\.jpg$/i,
     "",
@@ -237,43 +251,203 @@ function canvasToBlobAsync(
 }
 
 /**
+ * Unified WYSIWYG compositor used identically for the live interactive stage canvas AND full-res export:
+ * 1) Renders WebGL/CPU graded image (or Gemini AI Studio Pro enhanced canvas with optional fine grade)
+ * 2) Applies Horizon Straightening + Aspect Ratio Crop + Zoom/Pan
+ * 3) Draws Dealership IS AUTO License Plate Cover & optional Corner Watermark Badge
+ */
+export function renderCompleteStudioPhotoToCanvas(params: {
+  grader: PhotoStudioWebGlGrader | null;
+  sourceCanvas: HTMLCanvasElement;
+  aiEnhancedCanvas?: HTMLCanvasElement | null;
+  useAiEnhanced?: boolean;
+  targetCanvas: HTMLCanvasElement;
+  maxLongEdge: number;
+  masks: CarPhotoSemanticMasks;
+  settings: PhotoStudioEditSettings;
+  extras?: PhotoStudioCompositionExtras;
+  viewMode?: PhotoPreviewViewMode;
+  splitX?: number;
+}): { width: number; height: number } {
+  const viewMode = params.viewMode ?? "edited";
+  const splitX = params.splitX ?? 0.5;
+  const activeSource =
+    params.useAiEnhanced && params.aiEnhancedCanvas ? params.aiEnhancedCanvas : params.sourceCanvas;
+
+  const srcW = activeSource.width;
+  const srcH = activeSource.height;
+  const baseScale = Math.min(1, params.maxLongEdge / Math.max(1, Math.max(srcW, srcH)));
+  const workW = Math.max(16, Math.round(srcW * baseScale));
+  const workH = Math.max(16, Math.round(srcH * baseScale));
+
+  // Scratch graded canvas before geometric framing & overlays
+  const gradedCanvas = document.createElement("canvas");
+  gradedCanvas.width = workW;
+  gradedCanvas.height = workH;
+
+  if (params.useAiEnhanced && params.aiEnhancedCanvas && viewMode !== "mask_overlay") {
+    const gCtx = gradedCanvas.getContext("2d");
+    if (gCtx) {
+      if (viewMode === "original") {
+        gCtx.drawImage(params.sourceCanvas, 0, 0, workW, workH);
+      } else if (viewMode === "split") {
+        // Left side = original raw photo, Right side = Gemini AI Studio Pro result!
+        gCtx.drawImage(params.aiEnhancedCanvas, 0, 0, workW, workH);
+        const splitPx = Math.max(0, Math.min(workW, Math.round(splitX * workW)));
+        if (splitPx > 0) {
+          gCtx.save();
+          gCtx.beginPath();
+          gCtx.rect(0, 0, splitPx, workH);
+          gCtx.clip();
+          gCtx.drawImage(params.sourceCanvas, 0, 0, workW, workH);
+          gCtx.restore();
+        }
+      } else {
+        // Apply any user fine-tuning exposure/contrast/vibrance tweaks cleanly or copy direct AI result
+        const hasManualColorTrim =
+          Math.abs(params.settings.exposureOffset) > 0.01 ||
+          Math.abs(params.settings.contrastOffset) > 0.01 ||
+          Math.abs(params.settings.shadowsOffset) > 0.01 ||
+          Math.abs(params.settings.highlightsOffset) > 0.01 ||
+          Math.abs(params.settings.temperatureOffset) > 0.01 ||
+          Math.abs(params.settings.vibranceOffset) > 0.01;
+        if (hasManualColorTrim) {
+          const fineOnlySettings: PhotoStudioEditSettings = {
+            ...params.settings,
+            backdropMode: "selective_grade",
+            autoToneEnabled: false,
+            intensity: 0.25,
+            carPop: 0.18,
+            bgSeparation: 0,
+            skyDrama: 0,
+            groundAnchor: 0,
+            dehaze: 0,
+            sharpness: 0.2,
+            foliageCalm: 0,
+            overcastSkyRescue: 0,
+          };
+          renderEditedPhotoToCanvas(
+            params.grader,
+            params.aiEnhancedCanvas,
+            gradedCanvas,
+            workW,
+            workH,
+            params.masks,
+            fineOnlySettings,
+            "edited",
+            0.5,
+          );
+        } else {
+          gCtx.drawImage(params.aiEnhancedCanvas, 0, 0, workW, workH);
+        }
+      }
+    }
+  } else {
+    renderEditedPhotoToCanvas(
+      params.grader,
+      params.sourceCanvas,
+      gradedCanvas,
+      workW,
+      workH,
+      params.masks,
+      params.settings,
+      viewMode,
+      splitX,
+    );
+  }
+
+  let outW = workW;
+  let outH = workH;
+  if (params.extras?.framing) {
+    const framed = drawFramedCanvas(
+      gradedCanvas,
+      params.targetCanvas,
+      params.extras.framing,
+      params.maxLongEdge,
+    );
+    outW = framed.outWidth;
+    outH = framed.outHeight;
+  } else {
+    if (params.targetCanvas.width !== workW || params.targetCanvas.height !== workH) {
+      params.targetCanvas.width = workW;
+      params.targetCanvas.height = workH;
+    }
+    const tCtx = params.targetCanvas.getContext("2d");
+    tCtx?.drawImage(gradedCanvas, 0, 0, workW, workH);
+  }
+
+  // Release scratch canvas immediately
+  gradedCanvas.width = 1;
+  gradedCanvas.height = 1;
+
+  // Draw crisp vector overlays (License Plate Privacy Cover & Corner Dealership Badge)
+  if (params.extras && viewMode !== "original" && viewMode !== "mask_overlay") {
+    const tCtx = params.targetCanvas.getContext("2d");
+    if (tCtx) {
+      const splitMinX = viewMode === "split" ? Math.round(splitX * outW) : undefined;
+      if (params.extras.licensePlate?.enabled) {
+        drawLicensePlateOverlayOnCanvas(
+          tCtx,
+          outW,
+          outH,
+          params.extras.licensePlate,
+          splitMinX,
+        );
+      }
+      if (params.extras.watermark?.enabled) {
+        drawWatermarkBadgeOnCanvas(tCtx, outW, outH, params.extras.watermark, splitMinX);
+      }
+    }
+  }
+
+  return { width: outW, height: outH };
+}
+
+/**
  * Renders an edited photo at full native resolution (up to 4096px long edge) and returns its ready-to-download Blob.
  */
 export async function exportEditedPhotoBlob(params: {
   grader: PhotoStudioWebGlGrader | null;
   sourceCanvas: HTMLCanvasElement;
+  aiEnhancedCanvas?: HTMLCanvasElement | null;
+  useAiEnhanced?: boolean;
   masks: CarPhotoSemanticMasks;
   settings: PhotoStudioEditSettings;
+  extras?: PhotoStudioCompositionExtras;
   format: PhotoExportFormat;
   jpegQuality?: number;
   maxExportDimension?: number;
 }): Promise<{ blob: Blob; width: number; height: number }> {
   const maxGpu = params.grader?.maxTextureSize || 4096;
   const maxDim = Math.min(maxGpu, params.maxExportDimension ?? 4096);
-  const srcW = params.sourceCanvas.width;
-  const srcH = params.sourceCanvas.height;
-  const scale = Math.min(1, maxDim / Math.max(1, Math.max(srcW, srcH)));
-  const outW = Math.max(16, Math.round(srcW * scale));
-  const outH = Math.max(16, Math.round(srcH * scale));
 
   const outCanvas = document.createElement("canvas");
-  outCanvas.width = outW;
-  outCanvas.height = outH;
+  const { width: outW, height: outH } = renderCompleteStudioPhotoToCanvas({
+    grader: params.grader,
+    sourceCanvas: params.sourceCanvas,
+    aiEnhancedCanvas: params.aiEnhancedCanvas,
+    useAiEnhanced: params.useAiEnhanced,
+    targetCanvas: outCanvas,
+    maxLongEdge: maxDim,
+    masks: params.masks,
+    settings: params.settings,
+    extras: params.extras,
+    viewMode: "edited",
+    splitX: 0.5,
+  });
 
-  renderEditedPhotoToCanvas(
-    params.grader,
-    params.sourceCanvas,
-    outCanvas,
-    outW,
-    outH,
-    params.masks,
-    params.settings,
-    "edited",
-    0.5,
-  );
-
-  const mimeType = params.format === "png" ? "image/png" : "image/jpeg";
-  const quality = params.format === "png" ? undefined : (params.jpegQuality ?? 0.95);
+  const mimeType =
+    params.format === "png"
+      ? "image/png"
+      : params.format === "webp"
+        ? "image/webp"
+        : "image/jpeg";
+  const quality =
+    params.format === "png"
+      ? undefined
+      : params.format === "webp"
+        ? (params.jpegQuality ?? 0.92)
+        : (params.jpegQuality ?? 0.95);
   const blob = await canvasToBlobAsync(outCanvas, mimeType, quality);
 
   // Release temporary full-res canvas backing store immediately (prevents iOS WebKit memory accumulation)
