@@ -83,8 +83,10 @@ import {
   computeSpeechMatchedTrimWindow,
   duplicateShotPlanRow,
   estimateRowSpeechDurationSec,
+  findLiveSegmentForShotRow,
   joinShotPlanText,
   moveShotPlanRow,
+  preserveShotPlanUserEdits,
   pruneShotPlan,
   removeShotPlanRow,
   resolveShotRowNarrationWindow,
@@ -2093,7 +2095,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
       setAiScriptNotice({ ok: false, text: "Няма клипове, към които да се вържат думите." });
       return;
     }
-    setShotPlan(rows);
+    setShotPlan(preserveShotPlanUserEdits(shotPlanRef.current, rows));
     setShotPlanVoiceover(voiceoverText);
   };
 
@@ -2121,7 +2123,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
       return;
     }
     applyManualVoiceoverEdit(res.voiceoverText);
-    setShotPlan(res.rows);
+    setShotPlan(preserveShotPlanUserEdits(shotPlanRef.current, res.rows));
     setShotPlanVoiceover(res.voiceoverText);
     const parts: string[] = [];
     if (res.deduplicated.length)
@@ -2216,9 +2218,9 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     });
     // Mirror single-use primary row trim back onto the clip so Docked Player matches and markings survive voiceover edits
     if (row && getSinglePrimaryShotPlanRowIndex(curPlan, row.clipIds[0]) === rowIndex) {
-      const clipIdx = clipsRef.current.findIndex((c) => c.clipId === row.clipIds[0]);
-      if (clipIdx >= 0) {
-        updateClip(clipIdx, {
+      const targetClip = clipsRef.current.find((c) => c.clipId === row.clipIds[0]);
+      if (targetClip) {
+        updateClip(targetClip.clipIndex, {
           trimStartSec: nextStartSec,
           trimEndSec: nextEndSec,
           manualTrimLocked: opts.manualLocked,
@@ -2233,8 +2235,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     const row = curPlan?.[rowIndex];
     setShotPlan((prev) => (prev ? clearShotPlanRowTrim(prev, rowIndex) : prev));
     if (row && getSinglePrimaryShotPlanRowIndex(curPlan, row.clipIds[0]) === rowIndex) {
-      const clipIdx = clipsRef.current.findIndex((c) => c.clipId === row.clipIds[0]);
-      const targetClip = clipIdx >= 0 ? clipsRef.current[clipIdx] : null;
+      const targetClip = clipsRef.current.find((c) => c.clipId === row.clipIds[0]);
       if (targetClip) {
         const dur = Math.max(0.4, targetClip.duration || 0.4);
         const optS =
@@ -2245,7 +2246,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
           targetClip.optimalEndSec != null && targetClip.optimalEndSec > optS + 0.3
             ? Math.min(dur, targetClip.optimalEndSec)
             : dur;
-        updateClip(clipIdx, {
+        updateClip(targetClip.clipIndex, {
           trimStartSec: Math.round(optS * 10) / 10,
           trimEndSec: Math.round(optE * 10) / 10,
           manualTrimLocked: false,
@@ -4557,8 +4558,11 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                                 activePreviewClip.duration,
                             ) <= 0.06
                           ));
+                      const liveDockedSeg = !isDockedManualTrim
+                        ? timeline.segments.find((s) => s.clipId === activePreviewClip.clipId) ?? null
+                        : null;
                       const dockedSpeechDefault =
-                        !isDockedManualTrim && canNarrateDocked && dockedSpeechDur > 0.1
+                        !isDockedManualTrim && !liveDockedSeg && canNarrateDocked && dockedSpeechDur > 0.1
                           ? computeSpeechMatchedTrimWindow({
                               clipDurationSec: activePreviewClip.duration,
                               speechDurationSec: dockedSpeechDur,
@@ -4579,16 +4583,23 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                           trimStartSec={
                             isDockedManualTrim
                               ? activePreviewClip.trimStartSec
-                              : (dockedSpeechDefault?.startSec ?? activePreviewClip.trimStartSec)
+                              : (liveDockedSeg?.startSec ??
+                                  dockedSpeechDefault?.startSec ??
+                                  activePreviewClip.trimStartSec)
                           }
                           trimEndSec={
                             isDockedManualTrim
                               ? activePreviewClip.trimEndSec
-                              : (dockedSpeechDefault?.endSec ?? activePreviewClip.trimEndSec)
+                              : (liveDockedSeg?.endSec ??
+                                  dockedSpeechDefault?.endSec ??
+                                  activePreviewClip.trimEndSec)
                           }
                           isManualLocked={isDockedManualTrim}
                           onTrimChange={(nextStart, nextEnd, opts) =>
                             handleClipTrimChange(activePreviewClip.clipIndex, nextStart, nextEnd, opts)
+                          }
+                          onDurationResolved={(realDur) =>
+                            updateClip(activePreviewClip.clipIndex, { duration: realDur })
                           }
                           speed={activePreviewClip.customSpeed}
                           autoSpeed={matchedSlot?.speed}
@@ -7176,6 +7187,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                     <ShotPlanEditor
                       rows={shotPlan}
                       clips={clips}
+                      timelineSegments={timeline.segments}
                       active={isShotPlanActive}
                       disabled={rendering}
                       missingClipCount={shotPlanMissingClipCount}
@@ -7224,32 +7236,38 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                                 Number.isFinite(modalClip.customSpeed)
                               ? modalClip.customSpeed
                               : 1.0;
-                        const modalSpeechDefault = !hasRowTrim
-                          ? computeSpeechMatchedTrimWindow({
-                              clipDurationSec: modalClip.duration,
-                              speechDurationSec: estDur,
-                              speed: modalEffectiveSpeed,
-                              anchorCenterSec:
-                                modalRow.autoTrimStartSec != null && modalRow.autoTrimEndSec != null
-                                  ? (modalRow.autoTrimStartSec + modalRow.autoTrimEndSec) / 2
-                                  : modalClip.optimalStartSec != null &&
-                                      modalClip.optimalEndSec != null
-                                    ? (modalClip.optimalStartSec + modalClip.optimalEndSec) / 2
-                                    : undefined,
-                            })
+                        const liveModalSeg = !hasRowTrim
+                          ? findLiveSegmentForShotRow(timeline.segments, shotPlan, shotTrimModalRowIdx)
                           : null;
+                        const modalSpeechDefault =
+                          !hasRowTrim && !liveModalSeg
+                            ? computeSpeechMatchedTrimWindow({
+                                clipDurationSec: modalClip.duration,
+                                speechDurationSec: estDur,
+                                speed: modalEffectiveSpeed,
+                                anchorCenterSec:
+                                  modalRow.autoTrimStartSec != null && modalRow.autoTrimEndSec != null
+                                    ? (modalRow.autoTrimStartSec + modalRow.autoTrimEndSec) / 2
+                                    : modalClip.optimalStartSec != null &&
+                                        modalClip.optimalEndSec != null
+                                      ? (modalClip.optimalStartSec + modalClip.optimalEndSec) / 2
+                                      : undefined,
+                              })
+                            : null;
                         const initialStart = hasRowTrim
                           ? modalRow.trimStartSec!
                           : modalClip.manualTrimLocked
                             ? modalClip.trimStartSec
-                            : (modalSpeechDefault?.startSec ??
+                            : (liveModalSeg?.startSec ??
+                                modalSpeechDefault?.startSec ??
                                 modalRow.autoTrimStartSec ??
                                 modalClip.trimStartSec);
                         const initialEnd = hasRowTrim
                           ? modalRow.trimEndSec!
                           : modalClip.manualTrimLocked
                             ? modalClip.trimEndSec
-                            : (modalSpeechDefault?.endSec ??
+                            : (liveModalSeg?.endSec ??
+                                modalSpeechDefault?.endSec ??
                                 modalRow.autoTrimEndSec ??
                                 modalClip.trimEndSec);
                         const prevRowIdx = findAdjacentPlayableShotRow(shotTrimModalRowIdx, -1);
@@ -7268,6 +7286,9 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                                 nextEnd,
                                 opts,
                               )
+                            }
+                            onDurationResolved={(realDur) =>
+                              updateClip(modalClip.clipIndex, { duration: realDur })
                             }
                             onResetAuto={() => handleShotPlanClearRowTrim(shotTrimModalRowIdx)}
                             speed={modalRow.speed}

@@ -3638,9 +3638,15 @@ export function buildAllClipsTimeline(params: {
       segCropX = round2(clamp(segCropX + opts.altCropOffset, 0.15, 0.85));
     }
 
-    if (endSec - startSec < 0.3) {
-      startSec = 0;
-      endSec = Math.max(0.4, clip.duration);
+    if (endSec - startSec < 0.25) {
+      const safeClipDur = Math.max(0.4, clip.duration || 0.4);
+      const anchorEnd = clamp(
+        Number.isFinite(endSec) && endSec > 0.25 ? endSec : safeClipDur,
+        Math.min(safeClipDur, 0.3),
+        safeClipDur,
+      );
+      startSec = Math.max(0, round2(anchorEnd - 0.3));
+      endSec = Math.min(safeClipDur, round2(Math.max(anchorEnd, startSec + 0.3)));
     }
 
     const keepOriginalAudio =

@@ -16,12 +16,14 @@ import {
   Tv,
 } from "lucide-react";
 import { useState } from "react";
+import type { DirectorCutSegment } from "../../shared/clip-director-engine";
 import { PHOTO_SHOT_LABELS_BG } from "../../shared/photo-shot-tags";
 import {
   computeSpeechMatchedTrimWindow,
   estimateRowSpeechDurationSec,
   evaluateShotRowMatch,
   findDuplicateShotPlanRowIndices,
+  findLiveSegmentForShotRow,
   formatShotPlanAsText,
   formatSpeedLabelBg,
   type ShotPlanRow,
@@ -31,6 +33,8 @@ import type { LoadedDirectorClip } from "../clip-analyzer";
 interface ShotPlanEditorProps {
   rows: ShotPlanRow[];
   clips: LoadedDirectorClip[];
+  /** Live timeline segments so unlocked shots show the exact seconds Full Player & Renderer use. */
+  timelineSegments?: ReadonlyArray<DirectorCutSegment>;
   /** True while the plan still describes exactly the current voiceover. */
   active: boolean;
   disabled?: boolean;
@@ -244,8 +248,11 @@ export function ShotPlanEditor(props: ShotPlanEditorProps) {
               : typeof main?.customSpeed === "number" && Number.isFinite(main.customSpeed)
                 ? main.customSpeed
                 : 1.0;
+          const liveSeg = !hasRowCustomTrim
+            ? findLiveSegmentForShotRow(props.timelineSegments, rows, i)
+            : null;
           const speechDefaultWin =
-            !hasRowCustomTrim && main && dur > 0
+            !hasRowCustomTrim && !liveSeg && main && dur > 0
               ? computeSpeechMatchedTrimWindow({
                   clipDurationSec: main.duration,
                   speechDurationSec: dur,
@@ -262,12 +269,12 @@ export function ShotPlanEditor(props: ShotPlanEditorProps) {
             ? row.trimStartSec!
             : main?.manualTrimLocked
               ? main.trimStartSec
-              : (speechDefaultWin?.startSec ?? row.autoTrimStartSec ?? main?.trimStartSec ?? 0);
+              : (liveSeg?.startSec ?? speechDefaultWin?.startSec ?? row.autoTrimStartSec ?? main?.trimStartSec ?? 0);
           const displaySrcEnd = hasRowCustomTrim
             ? row.trimEndSec!
             : main?.manualTrimLocked
               ? main.trimEndSec
-              : (speechDefaultWin?.endSec ?? row.autoTrimEndSec ?? main?.trimEndSec ?? main?.duration ?? 0);
+              : (liveSeg?.endSec ?? speechDefaultWin?.endSec ?? row.autoTrimEndSec ?? main?.trimEndSec ?? main?.duration ?? 0);
           return (
             <div
               key={row.id}

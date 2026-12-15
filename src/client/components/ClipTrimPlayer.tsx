@@ -225,6 +225,8 @@ export interface ClipTrimPlayerProps {
   onLoadShotNarration?: () => Promise<ShotNarrationAudioSlice | null>;
   /** Opens the full multi-shot preview player for the whole video. */
   onOpenFullPlayer?: () => void;
+  /** Called if the live `<video>` element reports a more accurate duration than initial upload analysis. */
+  onDurationResolved?: (realDurationSec: number) => void;
   onClose?: () => void;
   collapsed?: boolean;
   onToggleCollapse?: () => void;
@@ -255,6 +257,7 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
   shotNavigation,
   onLoadShotNarration,
   onOpenFullPlayer,
+  onDurationResolved,
   onClose,
   collapsed = false,
   onToggleCollapse,
@@ -266,6 +269,10 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
   const audioCtxRef = useRef<AudioContext | null>(null);
   const narrationSourceRef = useRef<AudioBufferSourceNode | null>(null);
   const narrationSliceCacheRef = useRef<{ key: string; slice: ShotNarrationAudioSlice } | null>(null);
+  const onDurationResolvedRef = useRef(onDurationResolved);
+  onDurationResolvedRef.current = onDurationResolved;
+  const clipDurationRef = useRef(clip.duration);
+  clipDurationRef.current = clip.duration;
 
   const [videoDuration, setVideoDuration] = useState<number>(Math.max(0.4, clip.duration || 0.4));
   const [currentTime, setCurrentTime] = useState<number>(
@@ -501,7 +508,7 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
   // Bind a single active blob URL for the currently watched clip and release immediately on switch/unmount (iOS WebKit safe)
   useEffect(() => {
     stopNarrationAudio();
-    const fallbackDur = Math.max(0.4, clip.duration || 0.4);
+    const fallbackDur = Math.max(0.4, clipDurationRef.current || 0.4);
     const startGuess = clamp(trimStartRef.current, 0, Math.max(0, fallbackDur - 0.05));
     setVideoDuration(fallbackDur);
     durationRef.current = fallbackDur;
@@ -524,13 +531,16 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
     const onLoadedMeta = () => {
       if (metaApplied) return;
       metaApplied = true;
-      const realDur =
-        Number.isFinite(video.duration) && video.duration > 0.3
-          ? Math.round(video.duration * 100) / 100
-          : fallbackDur;
+      const hasRealDur = Number.isFinite(video.duration) && video.duration > 0.3;
+      const realDur = hasRealDur
+        ? Math.round(video.duration * 100) / 100
+        : fallbackDur;
       durationRef.current = realDur;
       setVideoDuration(realDur);
       setVideoReady(true);
+      if (hasRealDur && Math.abs(realDur - (clipDurationRef.current || 0)) > 0.12) {
+        onDurationResolvedRef.current?.(realDur);
+      }
       const initialSeek = clamp(trimStartRef.current, 0, Math.max(0, realDur - 0.05));
       currentTimeRef.current = initialSeek;
       setCurrentTime(initialSeek);
@@ -602,7 +612,7 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
         URL.revokeObjectURL(blobUrl);
       } catch {}
     };
-  }, [clip.clipId, clip.file, clip.duration, collapsed, startNarrationAudioAt, stopNarrationAudio]);
+  }, [clip.clipId, clip.file, collapsed, startNarrationAudioAt, stopNarrationAudio]);
 
   // Keep <video muted / volume / playbackRate> synchronized live when user adjusts slow-mo/fast-mo or audio!
   useEffect(() => {
@@ -1287,6 +1297,12 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
               className="btn btn-secondary btn-sm"
               onClick={() => {
                 pausePlayback();
+                if (
+                  !isManualLockedRef.current &&
+                  (userPositionedWindowRef.current || userResizedHandlesRef.current)
+                ) {
+                  commitManualTrim(trimStartRef.current, trimEndRef.current);
+                }
                 onOpenFullPlayer();
               }}
               title="Отвори целия плеър за преглед на цялото видео"

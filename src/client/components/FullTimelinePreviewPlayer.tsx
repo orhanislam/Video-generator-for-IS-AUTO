@@ -69,6 +69,21 @@ export interface FullTimelinePreviewPlayerProps {
 interface VideoSlotMeta {
   clipId: string | null;
   blobUrl: string | null;
+  pendingSeekSec: number | null;
+  lastSeekTargetSec: number;
+  lastSeekIssuedAt: number;
+  cleanupListeners: (() => void) | null;
+}
+
+function createEmptySlotMeta(): VideoSlotMeta {
+  return {
+    clipId: null,
+    blobUrl: null,
+    pendingSeekSec: null,
+    lastSeekTargetSec: -1,
+    lastSeekIssuedAt: 0,
+    cleanupListeners: null,
+  };
 }
 
 function clamp(v: number, lo: number, hi: number): number {
@@ -182,8 +197,8 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
   const videoARef = useRef<HTMLVideoElement | null>(null);
   const videoBRef = useRef<HTMLVideoElement | null>(null);
   const slotMetaRef = useRef<[VideoSlotMeta, VideoSlotMeta]>([
-    { clipId: null, blobUrl: null },
-    { clipId: null, blobUrl: null },
+    createEmptySlotMeta(),
+    createEmptySlotMeta(),
   ]);
   const activeSlotRef = useRef<0 | 1>(0);
   const activeSegIdxRef = useRef<number>(-1);
@@ -265,23 +280,78 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
     return slot === 0 ? videoARef.current : videoBRef.current;
   }, []);
 
+  const issueSlotSeek = useCallback(
+    (
+      slot: 0 | 1,
+      video: HTMLVideoElement,
+      targetSec: number,
+      clipDuration: number,
+      force = false,
+    ) => {
+      const meta = slotMetaRef.current[slot];
+      const dur =
+        Number.isFinite(video.duration) && video.duration > 0.2 ? video.duration : clipDuration;
+      const clampedTarget = clamp(targetSec, 0, Math.max(0, dur - 0.04));
+      const now = performance.now();
+
+      if (!force) {
+        // NEVER cancel an in-flight hardware seek toward the same target on every 16ms rAF tick!
+        if (
+          video.seeking &&
+          meta.lastSeekTargetSec >= 0 &&
+          Math.abs(clampedTarget - meta.lastSeekTargetSec) < 0.65 &&
+          now - meta.lastSeekIssuedAt < 1100
+        ) {
+          return;
+        }
+        if (
+          !video.seeking &&
+          video.readyState >= 1 &&
+          Math.abs(video.currentTime - clampedTarget) <= 0.1
+        ) {
+          meta.pendingSeekSec = null;
+          return;
+        }
+      }
+
+      meta.pendingSeekSec = clampedTarget;
+      meta.lastSeekTargetSec = clampedTarget;
+      meta.lastSeekIssuedAt = now;
+      if (video.readyState >= 1) {
+        try {
+          video.currentTime = clampedTarget;
+        } catch {}
+      }
+    },
+    [],
+  );
+
   const loadClipIntoSlot = useCallback(
-    (slot: 0 | 1, clip: LoadedDirectorClip | undefined, initialSeekSec: number) => {
+    (
+      slot: 0 | 1,
+      clip: LoadedDirectorClip | undefined,
+      initialSeekSec: number,
+      isStandbyPreload = false,
+    ) => {
       const video = getVideoEl(slot);
       const meta = slotMetaRef.current[slot];
       if (!video || !clip || !clip.file) return;
 
       if (meta.clipId === clip.clipId && meta.blobUrl) {
-        // Already loaded in this slot — seek gently if far away
-        if (video.readyState >= 1 && Math.abs(video.currentTime - initialSeekSec) > 0.14) {
-          try {
-            video.currentTime = clamp(initialSeekSec, 0, Math.max(0, (video.duration || clip.duration) - 0.04));
-          } catch {}
+        // Already loaded in this slot:
+        // - For standby preload, seek ONCE if the upcoming segment's startSec differs (never cancel on every rAF tick!).
+        // - For the active slot, `syncVideosForTime` manages seeking cleanly below.
+        if (
+          isStandbyPreload &&
+          (meta.lastSeekTargetSec < 0 || Math.abs(meta.lastSeekTargetSec - initialSeekSec) > 0.14)
+        ) {
+          issueSlotSeek(slot, video, initialSeekSec, clip.duration, false);
         }
         return;
       }
 
-      // Release previous blob URL cleanly for iOS WebKit RAM safety
+      // Cleanly detach previous listeners & release previous blob URL for iOS WebKit RAM safety
+      meta.cleanupListeners?.();
       if (meta.blobUrl) {
         try {
           video.pause();
@@ -294,27 +364,107 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
       }
 
       const nextUrl = URL.createObjectURL(clip.file);
-      slotMetaRef.current[slot] = { clipId: clip.clipId, blobUrl: nextUrl };
-
-      const targetSeek = clamp(initialSeekSec, 0, Math.max(0, clip.duration - 0.04));
-      const onMeta = () => {
-        video.removeEventListener("loadedmetadata", onMeta);
-        try {
-          video.currentTime = clamp(targetSeek, 0, Math.max(0, (video.duration || clip.duration) - 0.04));
-        } catch {}
+      const effectiveDur = Math.max(clip.duration || 0, initialSeekSec + 0.05);
+      const targetSeek = clamp(initialSeekSec, 0, Math.max(0, effectiveDur - 0.04));
+      const nextMeta: VideoSlotMeta = {
+        clipId: clip.clipId,
+        blobUrl: nextUrl,
+        pendingSeekSec: targetSeek,
+        lastSeekTargetSec: targetSeek,
+        lastSeekIssuedAt: performance.now(),
+        cleanupListeners: null,
       };
-      video.addEventListener("loadedmetadata", onMeta);
+      slotMetaRef.current[slot] = nextMeta;
+
+      const tryStartActivePlaybackIfReady = () => {
+        if (
+          slot === activeSlotRef.current &&
+          isPlayingRef.current &&
+          video.paused &&
+          video.readyState >= 2
+        ) {
+          void video.play().catch(() => {
+            try {
+              video.muted = true;
+              void video.play();
+            } catch {}
+          });
+        }
+      };
+
+      const applyPendingSeek = () => {
+        const curMeta = slotMetaRef.current[slot];
+        if (curMeta.blobUrl !== nextUrl) return;
+        const desired = curMeta.pendingSeekSec;
+        if (desired === null) return;
+        const dur =
+          Number.isFinite(video.duration) && video.duration > 0.2
+            ? video.duration
+            : Math.max(clip.duration || 0, desired + 0.05);
+        const clampedTarget = clamp(desired, 0, Math.max(0, dur - 0.04));
+        if (Math.abs(video.currentTime - clampedTarget) > 0.08) {
+          const now = performance.now();
+          if (!video.seeking || now - curMeta.lastSeekIssuedAt > 900) {
+            curMeta.lastSeekTargetSec = clampedTarget;
+            curMeta.lastSeekIssuedAt = now;
+            try {
+              video.currentTime = clampedTarget;
+            } catch {}
+          }
+        } else if (video.readyState >= 2) {
+          curMeta.pendingSeekSec = null;
+          tryStartActivePlaybackIfReady();
+        }
+      };
+
+      const onSeeked = () => {
+        const curMeta = slotMetaRef.current[slot];
+        if (curMeta.blobUrl !== nextUrl) return;
+        const desired = curMeta.pendingSeekSec;
+        if (desired === null) {
+          tryStartActivePlaybackIfReady();
+          return;
+        }
+        const dur =
+          Number.isFinite(video.duration) && video.duration > 0.2
+            ? video.duration
+            : Math.max(clip.duration || 0, desired + 0.05);
+        const clampedTarget = clamp(desired, 0, Math.max(0, dur - 0.04));
+        if (Math.abs(video.currentTime - clampedTarget) <= 0.45) {
+          curMeta.pendingSeekSec = null;
+          tryStartActivePlaybackIfReady();
+        } else if (!video.seeking) {
+          // Stale `seeked` event from initial 0.0s load on iOS Safari — re-issue seek to real target!
+          curMeta.lastSeekTargetSec = clampedTarget;
+          curMeta.lastSeekIssuedAt = performance.now();
+          try {
+            video.currentTime = clampedTarget;
+          } catch {}
+        }
+      };
+
+      video.addEventListener("loadedmetadata", applyPendingSeek);
+      video.addEventListener("loadeddata", applyPendingSeek);
+      video.addEventListener("canplay", applyPendingSeek);
+      video.addEventListener("seeked", onSeeked);
+      nextMeta.cleanupListeners = () => {
+        video.removeEventListener("loadedmetadata", applyPendingSeek);
+        video.removeEventListener("loadeddata", applyPendingSeek);
+        video.removeEventListener("canplay", applyPendingSeek);
+        video.removeEventListener("seeked", onSeeked);
+      };
+
       video.src = nextUrl;
       video.load();
       if (video.readyState >= 1) {
-        onMeta();
+        applyPendingSeek();
       }
     },
-    [getVideoEl],
+    [getVideoEl, issueSlotSeek],
   );
 
   const syncVideosForTime = useCallback(
-    (t: number, shouldPlay: boolean) => {
+    (t: number, shouldPlay: boolean, explicitSeek = false) => {
       const segIdx = findSegmentIndexAt(t);
       const inOutro =
         outroEnabled &&
@@ -340,7 +490,8 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
 
       const localT = Math.max(0, t - seg.outStart);
       const ramp = evaluateCinemaSpeedRamp(seg, localT);
-      const targetSrcT = clamp(ramp.srcT, 0, Math.max(0, clip.duration - 0.03));
+      const effectiveClipDur = Math.max(clip.duration || 0, seg.endSec || 0);
+      const targetSrcT = clamp(ramp.srcT, 0, Math.max(0, effectiveClipDur - 0.03));
       const targetRate = clamp(ramp.instantaneousVelocity, 0.25, 3.0);
 
       // Check whether this clip is already preloaded in the standby slot for 0ms cut swap!
@@ -359,7 +510,7 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
       const activeVideo = getVideoEl(curSlot);
       const standbyVideo = getVideoEl(nextStandby);
 
-      loadClipIntoSlot(curSlot, clip, targetSrcT);
+      loadClipIntoSlot(curSlot, clip, targetSrcT, false);
 
       // Pause standby video and preload the NEXT distinct clip seamlessly!
       if (standbyVideo && !standbyVideo.paused) {
@@ -371,7 +522,7 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
       if (nextSeg && nextSeg.clipId !== clip.clipId) {
         const nextClip = clipById.get(nextSeg.clipId);
         if (nextClip) {
-          loadClipIntoSlot(nextStandby, nextClip, nextSeg.startSec);
+          loadClipIntoSlot(nextStandby, nextClip, nextSeg.startSec, true);
         }
       }
 
@@ -396,21 +547,54 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
           (activeVideo as unknown as { preservesPitch?: boolean; webkitPreservesPitch?: boolean }).webkitPreservesPitch = true;
         } catch {}
 
+        const curMeta = slotMetaRef.current[curSlot];
         const segChanged = activeSegIdxRef.current !== segIdx;
-        if (activeVideo.readyState >= 1) {
-          const drift = Math.abs(activeVideo.currentTime - targetSrcT);
-          if (!shouldPlay || segChanged || drift > 0.28) {
+
+        if (segChanged || explicitSeek) {
+          const farFromTarget =
+            activeVideo.readyState < 2 || Math.abs(activeVideo.currentTime - targetSrcT) > 0.3;
+          if (farFromTarget && !activeVideo.paused) {
             try {
-              activeVideo.currentTime = clamp(
-                targetSrcT,
-                0,
-                Math.max(0, (activeVideo.duration || clip.duration) - 0.04),
-              );
+              activeVideo.pause();
             } catch {}
+          }
+          issueSlotSeek(curSlot, activeVideo, targetSrcT, effectiveClipDur, farFromTarget || explicitSeek);
+        } else if (!shouldPlay) {
+          // Paused or scrubbing: seek cleanly without aborting an in-flight seek toward the same position
+          issueSlotSeek(curSlot, activeVideo, targetSrcT, effectiveClipDur, false);
+        } else {
+          // Playing continuously: keep `pendingSeekSec` fresh if waiting on a slow 4K seek,
+          // and NEVER cancel an active `video.seeking` operation every 16ms!
+          const now = performance.now();
+          if (curMeta.pendingSeekSec !== null) {
+            curMeta.pendingSeekSec = targetSrcT;
+            const landed =
+              activeVideo.readyState >= 2 &&
+              !activeVideo.seeking &&
+              Math.abs(activeVideo.currentTime - targetSrcT) <= 0.45;
+            if (landed) {
+              curMeta.pendingSeekSec = null;
+            } else if (
+              activeVideo.readyState >= 1 &&
+              !activeVideo.seeking &&
+              now - curMeta.lastSeekIssuedAt > 250
+            ) {
+              issueSlotSeek(curSlot, activeVideo, targetSrcT, effectiveClipDur, false);
+            }
+          } else if (activeVideo.readyState >= 2 && !activeVideo.seeking) {
+            const drift = Math.abs(activeVideo.currentTime - targetSrcT);
+            if (drift > 0.45 && now - curMeta.lastSeekIssuedAt > 500) {
+              issueSlotSeek(curSlot, activeVideo, targetSrcT, effectiveClipDur, false);
+            }
           }
         }
 
-        if (shouldPlay) {
+        const waitingForTargetSeek =
+          curMeta.pendingSeekSec !== null &&
+          (activeVideo.readyState < 2 ||
+            Math.abs(activeVideo.currentTime - curMeta.pendingSeekSec) > 0.45);
+
+        if (shouldPlay && !waitingForTargetSeek) {
           if (activeVideo.paused) {
             void activeVideo.play().catch(() => {
               try {
@@ -432,6 +616,7 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
       clipById,
       findSegmentIndexAt,
       getVideoEl,
+      issueSlotSeek,
       loadClipIntoSlot,
       outroEnabled,
       segments,
@@ -605,7 +790,7 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
       setCurrentTime(startAt);
       lastFrameWallMsRef.current = performance.now();
       setIsPlaying(true);
-      syncVideosForTime(startAt, true);
+      syncVideosForTime(startAt, true, true);
       scheduleAudioTracksFrom(startAt, bundle);
     },
     [
@@ -625,11 +810,11 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
       setCurrentTime(clamped);
       lastFrameWallMsRef.current = performance.now();
       if (keepPlayingState) {
-        syncVideosForTime(clamped, true);
+        syncVideosForTime(clamped, true, true);
         scheduleAudioTracksFrom(clamped, narrationBundleRef.current);
       } else {
         stopScheduledAudio();
-        syncVideosForTime(clamped, false);
+        syncVideosForTime(clamped, false, true);
       }
     },
     [scheduleAudioTracksFrom, stopScheduledAudio, syncVideosForTime, totalDuration],
@@ -647,9 +832,9 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
     [outroEnabled, seekFullTimeline, segments, timeline.bodyDurationSec, timeline.outroDurationSec],
   );
 
-  // Initial mount: prime first & second clip frames immediately
+  // Initial mount / timeline sync: prime active & next clip frames cleanly at current position
   useEffect(() => {
-    syncVideosForTime(0, false);
+    syncVideosForTime(currentTimeRef.current, isPlayingRef.current, true);
   }, [syncVideosForTime]);
 
   // Cleanup blob URLs, decoders, timers & AudioContext on unmount
@@ -668,14 +853,13 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
         audioCtxRef.current = null;
       }
       const [mA, mB] = slotMetaRef.current;
+      mA.cleanupListeners?.();
+      mB.cleanupListeners?.();
       if (videoARef.current) releaseVideoElementDecoder(videoARef.current, mA.blobUrl ?? undefined);
       else if (mA.blobUrl) URL.revokeObjectURL(mA.blobUrl);
       if (videoBRef.current) releaseVideoElementDecoder(videoBRef.current, mB.blobUrl ?? undefined);
       else if (mB.blobUrl) URL.revokeObjectURL(mB.blobUrl);
-      slotMetaRef.current = [
-        { clipId: null, blobUrl: null },
-        { clipId: null, blobUrl: null },
-      ];
+      slotMetaRef.current = [createEmptySlotMeta(), createEmptySlotMeta()];
     };
   }, [stopScheduledAudio]);
 
@@ -1072,7 +1256,7 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
                   {isOutroActive
                     ? "🏁 Финална визитка IS AUTO"
                     : activeSeg
-                      ? `🎬 Кадър #${activeSeg.idx + 1} • ${activeSeg.shotLabelBg}`
+                      ? `🎬 Кадър #${activeSeg.idx + 1} • ${activeSeg.shotLabelBg} (${activeSeg.startSec.toFixed(1)}–${activeSeg.endSec.toFixed(1)}s)`
                       : "Готов за преглед"}
                 </span>
                 <span className="full-player-clock">
@@ -1293,6 +1477,7 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
                       type="button"
                       className={`full-player-shot-card ${isActive ? "active" : ""}`}
                       onClick={() => jumpToSegment(i)}
+                      title={`Кадър #${i + 1} (${tagText}) • Във видеото: ${seg.outStart.toFixed(1)}–${seg.outEnd.toFixed(1)}s • От клипа: ${seg.startSec.toFixed(1)}–${seg.endSec.toFixed(1)}s`}
                     >
                       <div className="full-player-shot-thumb-wrap">
                         {cl?.thumbDataUrl && (
@@ -1312,7 +1497,7 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
                       <div className="full-player-shot-meta">
                         <span className="full-player-shot-tag">{tagText}</span>
                         <span className="full-player-shot-time">
-                          {seg.outStart.toFixed(1)}–{seg.outEnd.toFixed(1)}s
+                          {seg.outStart.toFixed(1)}–{seg.outEnd.toFixed(1)}s • клип {seg.startSec.toFixed(1)}–{seg.endSec.toFixed(1)}s
                         </span>
                       </div>
                     </button>

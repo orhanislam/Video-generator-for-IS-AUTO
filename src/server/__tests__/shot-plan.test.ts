@@ -16,11 +16,13 @@ import {
   estimateRowSpeechDurationSec,
   evaluateShotRowMatch,
   findDuplicateShotPlanRowIndices,
+  findLiveSegmentForShotRow,
   formatShotPlanAsText,
   formatSpeedLabelBg,
   isShotPlanInSync,
   joinShotPlanText,
   moveShotPlanRow,
+  preserveShotPlanUserEdits,
   removeShotPlanRow,
   resolveShotRowNarrationWindow,
   setShotPlanRowSpeed,
@@ -1329,6 +1331,126 @@ function testShotPlanMarkedTrimsSurviveRealTtsWordExpansionAndEngineTags() {
   console.log("   ✔ All marked trims/speeds survived real TTS expansion & engine-tag auto-overrides!");
 }
 
+function testNearEndTrimNeverResetsToZeroAndShot6StaysAtEnd() {
+  console.log("19. Regression: near-end 0.3s IEEE-754 trims & Shot #6 near-end trim stay anchored (never reset to 0.0s)...");
+
+  // 19A: IEEE-754 float trap — 9.7 - 9.4 = 0.29999999999999893 < 0.3 previously slammed startSec back to 0!
+  const floatTrapPairs: Array<[number, number]> = [
+    [9.4, 9.7],
+    [8.9, 9.2],
+    [7.1, 7.4],
+  ];
+  for (const [s, e] of floatTrapPairs) {
+    const c = makeClip(0, {
+      duration: 10.0,
+      trimStartSec: s,
+      trimEndSec: e,
+      manualTrimLocked: true,
+      autoTrimApplied: false,
+    });
+    const tl = buildAllClipsTimeline({
+      clips: [c],
+      voiceConfig: { ...DEFAULT_VOICE_MIX_CONFIG, aiVoiceChoice: "none" },
+      carSoundConfig: DEFAULT_CAR_SOUND_CONFIG,
+      ttsDurationSec: 0,
+      outroEnabled: false,
+    });
+    assert.equal(tl.segments.length, 1);
+    assert.equal(tl.segments[0].startSec, s, `Trim [${s}..${e}] must NEVER reset startSec to 0`);
+    assert.equal(tl.segments[0].endSec, e, `Trim [${s}..${e}] must preserve endSec`);
+  }
+
+  // 19B: 8-shot shotPlan where Shot #6 (index 5) is set toward the end of an 11.0s clip (8.2..10.8)
+  const eightClips = Array.from({ length: 8 }, (_, idx) =>
+    makeClip(idx, {
+      duration: 11.0,
+      zone: idx < 4 ? "exterior" : "interior",
+      shotTag: idx < 4 ? "ext_front_34" : "int_cockpit",
+      trimStartSec: 0,
+      trimEndSec: 11.0,
+    }),
+  );
+  const eightRows: ShotPlanRow[] = [
+    { id: "s1", clipIds: ["clip_0"], text: "Вижте този впечатляващ автомобил.", autoText: "Вижте този впечатляващ автомобил.", zone: "exterior" },
+    { id: "s2", clipIds: ["clip_1"], text: "Спортен дизайн отпред.", autoText: "Спортен дизайн отпред.", zone: "exterior" },
+    { id: "s3", clipIds: ["clip_2"], text: "Динамична странична линия.", autoText: "Динамична странична линия.", zone: "exterior" },
+    { id: "s4", clipIds: ["clip_3"], text: "Агресивна задна част.", autoText: "Агресивна задна част.", zone: "exterior" },
+    { id: "s5", clipIds: ["clip_4"], text: "Премиум интериор с кожа.", autoText: "Премиум интериор с кожа.", zone: "interior" },
+    {
+      id: "s6",
+      clipIds: ["clip_5"],
+      text: "Дигитален кокпит и амбиентно осветление.",
+      autoText: "Дигитален кокпит и амбиентно осветление.",
+      zone: "interior",
+      trimStartSec: 8.2,
+      trimEndSec: 10.8,
+      speed: 0.75,
+    },
+    { id: "s7", clipIds: ["clip_6"], text: "Просторни задни седалки.", autoText: "Просторни задни седалки.", zone: "interior" },
+    { id: "s8", clipIds: ["clip_7"], text: "Очакваме ви в ИС АУТО Варна.", autoText: "Очакваме ви в ИС АУТО Варна.", zone: "interior" },
+  ];
+  const fullText = joinShotPlanText(eightRows);
+  const enginePlan = toEngineShotPlan(eightRows, eightClips);
+
+  // Preview timeline (before real TTS wordTimings)
+  const previewTl = buildAllClipsTimeline({
+    clips: eightClips,
+    voiceConfig: DEFAULT_VOICE_MIX_CONFIG,
+    carSoundConfig: DEFAULT_CAR_SOUND_CONFIG,
+    ttsDurationSec: 20.0,
+    outroEnabled: false,
+    voiceoverText: fullText,
+    shotPlan: enginePlan,
+  });
+  const shot6PreviewSeg = findLiveSegmentForShotRow(previewTl.segments, eightRows, 5);
+  assert.ok(shot6PreviewSeg, "findLiveSegmentForShotRow must resolve Shot #6");
+  assert.equal(shot6PreviewSeg!.clipId, "clip_5");
+  assert.equal(shot6PreviewSeg!.startSec, 8.2, "Shot #6 preview must start at 8.2s, NOT 0.0s");
+  assert.equal(shot6PreviewSeg!.endSec, 10.8, "Shot #6 preview must end at 10.8s");
+  assert.equal(shot6PreviewSeg!.speed, 0.75, "Shot #6 preview must preserve 0.75x speed");
+
+  // Render timeline (with real TTS wordTimings)
+  const words = fullText.split(/\s+/).filter(Boolean);
+  const mockWordTimings = words.map((w, wi) => ({
+    word: w,
+    start: wi * 0.45,
+    end: (wi + 1) * 0.45,
+    segmentId: `tts_${wi < 12 ? 0 : 1}`,
+    zone: (wi < 12 ? "exterior" : "interior") as "exterior" | "interior",
+  }));
+  const renderTl = buildAllClipsTimeline({
+    clips: eightClips,
+    voiceConfig: DEFAULT_VOICE_MIX_CONFIG,
+    carSoundConfig: DEFAULT_CAR_SOUND_CONFIG,
+    ttsDurationSec: words.length * 0.45,
+    outroEnabled: false,
+    voiceoverText: fullText,
+    wordTimings: mockWordTimings,
+    shotPlan: enginePlan,
+  });
+  const shot6RenderSeg = findLiveSegmentForShotRow(renderTl.segments, eightRows, 5);
+  assert.ok(shot6RenderSeg, "findLiveSegmentForShotRow must resolve Shot #6 in render timeline");
+  assert.equal(shot6RenderSeg!.clipId, "clip_5");
+  assert.equal(shot6RenderSeg!.startSec, 8.2, "Shot #6 render must start at 8.2s, NOT 0.0s");
+  assert.equal(shot6RenderSeg!.endSec, 10.8, "Shot #6 render must end at 10.8s");
+  assert.equal(shot6RenderSeg!.speed, 0.75, "Shot #6 render must preserve 0.75x speed");
+
+  // 19C: preserveShotPlanUserEdits keeps Shot #6's near-end trim & speed when plan is rebuilt
+  const freshRebuiltRows: ShotPlanRow[] = eightRows.map((r) => ({
+    id: `rebuilt_${r.id}`,
+    clipIds: [...r.clipIds],
+    text: r.text,
+    autoText: r.autoText,
+    zone: r.zone,
+  }));
+  const merged = preserveShotPlanUserEdits(eightRows, freshRebuiltRows);
+  assert.equal(merged[5].trimStartSec, 8.2, "Rebuilt shotPlan must preserve Shot #6 trimStartSec=8.2");
+  assert.equal(merged[5].trimEndSec, 10.8, "Rebuilt shotPlan must preserve Shot #6 trimEndSec=10.8");
+  assert.equal(merged[5].speed, 0.75, "Rebuilt shotPlan must preserve Shot #6 speed=0.75");
+
+  console.log("   ✔ IEEE-754 near-end trims, Shot #6 preview/render alignment, and rebuild preservation verified!");
+}
+
 testAutoPlanCoversWholeScript();
 testUserForcedPlanWins();
 testReorderAndEditText();
@@ -1347,4 +1469,5 @@ testPerShotNarrationWindowSlicing();
 testButterSmoothServerFfmpegFilters();
 testSpeechMatchedDefaultTrimWindows();
 testShotPlanMarkedTrimsSurviveRealTtsWordExpansionAndEngineTags();
+testNearEndTrimNeverResetsToZeroAndShot6StaysAtEnd();
 console.log("\nAll shot-plan tests passed.");

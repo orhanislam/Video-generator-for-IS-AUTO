@@ -2112,11 +2112,11 @@ export class WebCodecsSegmentVideoReader {
     }
 
     // Forward multi-GOP jump optimization: ONLY when advancing between two segments (`this.hasPaintedAnyFrame === true`),
-    // never overriding `initAndSeekTo`'s explicit fallback cascade keyframe selection!
+    // delegating to `initAndSeekTo` so Open-GOP CRA keyframes get full fallback cascade + target PTS verification!
     if (this.hasPaintedAnyFrame && requiredDecodeIdx - this.nextDecodeIdx > 24) {
       const jumpKeyIdx = this.findKeyframeBeforeDecodeIdx(requiredDecodeIdx, targetUs);
       if (jumpKeyIdx > this.nextDecodeIdx + 16) {
-        if (!this.resetDecoderAtKeyframe(jumpKeyIdx)) return false;
+        return this.initAndSeekTo(targetSec);
       }
     }
 

@@ -145,6 +145,7 @@ function installMockIosLowPowerDom(opts?: { hangPlayForever?: boolean; requireNo
       });
 
       Object.defineProperty(el, "currentTime", {
+        configurable: true,
         get() {
           return el._currentTime;
         },
@@ -390,6 +391,165 @@ async function testWebCodecsRealtimeH264AndQueueWatchdogs() {
   console.log("   ✔ Realtime H.264 config, queue-stall watchdog, abort cancellation & flush timeout verified.");
 }
 
+async function testNearEndSeekRejectsStale0001SeekedAndNudgesDirectlyToTarget() {
+  console.log("6. Regression: near-end shot (8.5s) rejects stale 0.001s seeked event, handles NaN duration & wakes directly to 8.5s...");
+  installMockIosLowPowerDom({ hangPlayForever: false, requireNonZeroSeekFromMetadata: true });
+
+  // 6A: Stale `seeked` event arriving at currentTime=0.001 while seeking to 8.5s must be IGNORED!
+  const staleVideo: any = createCleanDecoderVideoElement();
+  staleVideo.src = "blob:mock/shot6";
+  staleVideo.duration = 11.2;
+  staleVideo.readyState = 4;
+  let assignedTimes: number[] = [];
+  let staleFiredOnce = false;
+  let realCurrentTime = 0.001;
+  Object.defineProperty(staleVideo, "currentTime", {
+    get() {
+      return realCurrentTime;
+    },
+    set(target: number) {
+      assignedTimes.push(target);
+      if (!staleFiredOnce && target > 5) {
+        staleFiredOnce = true;
+        // Simulate a stale queued `seeked` from the earlier 0.001s nudge firing FIRST!
+        staleVideo.seeking = false;
+        realCurrentTime = 0.001;
+        setTimeout(() => {
+          staleVideo.dispatchEvent("seeked");
+        }, 4);
+        return;
+      }
+      staleVideo.seeking = true;
+      setTimeout(() => {
+        realCurrentTime = target;
+        staleVideo.seeking = false;
+        staleVideo.readyState = 4;
+        staleVideo.dispatchEvent("seeked");
+      }, 10);
+    },
+  });
+
+  const okStale = await seekFastForRender(staleVideo, 8.5, true, undefined, 900);
+  assert.equal(okStale, true, "seekFastForRender must recover from stale 0.001s seeked and land at 8.5s");
+  assert.ok(
+    Math.abs(staleVideo.currentTime - 8.5) <= 0.1,
+    `Expected currentTime near 8.5s after ignoring stale 0.001s seeked, got ${staleVideo.currentTime}s`,
+  );
+  assert.ok(
+    assignedTimes.filter((x) => Math.abs(x - 8.5) <= 0.1).length >= 2,
+    "Expected retry seek to 8.5s after rejecting stale 0.001s seeked",
+  );
+
+  // 6B: Unknown/NaN video.duration must NEVER clamp 8.5s down to 0.96s!
+  const nanDurVideo = createCleanDecoderVideoElement();
+  nanDurVideo.src = "blob:mock/nan_dur";
+  (nanDurVideo as any).duration = Number.NaN;
+  (nanDurVideo as any).readyState = 1;
+  const okNan = await seekFastForRender(nanDurVideo, 8.5, true, undefined, 600);
+  assert.equal(okNan, true, "seekFastForRender must succeed even if video.duration is NaN");
+  assert.ok(
+    Math.abs(nanDurVideo.currentTime - 8.5) <= 0.1,
+    `Expected 8.5s NOT clamped to 0.96s when duration is NaN, got ${nanDurVideo.currentTime}s`,
+  );
+
+  // 6C: wakeSingleVideoDecoderOnIos(clip, 8.5) must nudge directly to 8.5s (NEVER to 0.001s!)
+  const releasedEl = createCleanDecoderVideoElement();
+  releasedEl.removeAttribute("src");
+  releasedEl.remove();
+
+  // Spy on video elements created by document.createElement("video")
+  const origCreate = (globalThis as any).document.createElement;
+  const wakeSeeks: number[] = [];
+  (globalThis as any).document.createElement = (tag: string) => {
+    const el = origCreate(tag);
+    if (tag === "video") {
+      el.duration = 11.2;
+      const origDesc = Object.getOwnPropertyDescriptor(el, "currentTime")!;
+      Object.defineProperty(el, "currentTime", {
+        get() {
+          return origDesc.get!.call(el);
+        },
+        set(val: number) {
+          wakeSeeks.push(val);
+          origDesc.set!.call(el, val);
+        },
+      });
+    } else if (tag === "canvas") {
+      el.getContext = () => ({
+        clearRect() {},
+        drawImage() {},
+        fillRect() {},
+        getImageData(_x: number, _y: number, w: number, h: number) {
+          // Return non-black pixels when video readyState >= 2 so probeSourceHasVisiblePixels passes
+          const buf = new Uint8ClampedArray(w * h * 4);
+          for (let i = 0; i < buf.length; i += 4) {
+            buf[i] = 110;
+            buf[i + 1] = 120;
+            buf[i + 2] = 130;
+            buf[i + 3] = 255;
+          }
+          return { data: buf };
+        },
+      });
+    }
+    return el;
+  };
+
+  const nearEndClip: LoadedDirectorClip = {
+    clipIndex: 5,
+    clipId: "clip_5_shot6",
+    filename: "IMG_6245_shot6.MOV",
+    file: new File([new Uint8Array([0, 1, 2, 3])], "IMG_6245_shot6.MOV", { type: "video/quicktime" }),
+    objectUrl: "",
+    videoEl: releasedEl,
+    heroCanvas: (globalThis as any).document.createElement("canvas"),
+    thumbDataUrl: "",
+    contactSheetB64: "",
+    keyframeAssets: [],
+    audioBuffer: null,
+    duration: 11.2,
+    width: 1080,
+    height: 1920,
+    orientation: "vertical",
+    meanLuma: 115,
+    stdLuma: 35,
+    p5Luma: 12,
+    p95Luma: 190,
+    meanSaturation: 45,
+    warmthBias: 0,
+    sharpnessScore: 80,
+    subjectCenterX: 0.5,
+    subjectWidthRatio: 0.65,
+    recommendedFraming: "smart_crop",
+    autoExposureOffset: 0,
+    autoTempOffset: 0,
+    autoShadowsLift: 0,
+    autoHighlightsRecover: 0,
+    hasAudioTrack: true,
+    hasHumanSpeech: false,
+    speechRatio: 0,
+    speechIntervals: [],
+    peakAudioDb: -24,
+    audioRole: "broll",
+    included: true,
+    trimStartSec: 8.5,
+    trimEndSec: 10.9,
+    manualTrimLocked: true,
+    zone: "interior",
+  };
+
+  await wakeSingleVideoDecoderOnIos(nearEndClip, 8.5);
+  assert.ok(
+    wakeSeeks.every((t) => t > 1.0),
+    `wakeSingleVideoDecoderOnIos(clip, 8.5) must NEVER issue a 0.001s seek! Saw: [${wakeSeeks.join(", ")}]`,
+  );
+  assert.ok(
+    Math.abs(nearEndClip.videoEl.currentTime - 8.5) <= 0.1,
+    `Expected woken videoEl.currentTime near 8.5s, got ${nearEndClip.videoEl.currentTime}s`,
+  );
+  console.log("   ✔ Near-end seek rejected stale 0.001s seeked, avoided NaN clamping, and woke directly at 8.5s.");
+}
+
 async function runAll() {
   console.log("=== Running iOS 31% Multi-Clip Render Freeze Regression Tests ===");
   await testInViewportDecodeHost();
@@ -397,6 +557,7 @@ async function runAll() {
   await testZeroTimestampWebKitNoOpSeekFix();
   await testClipK1ToClipK2TransitionNeverFreezesAt31Percent();
   await testWebCodecsRealtimeH264AndQueueWatchdogs();
+  await testNearEndSeekRejectsStale0001SeekedAndNudgesDirectlyToTarget();
   console.log("\n✅ ALL iOS 31% MULTI-CLIP RENDER FREEZE REGRESSION TESTS PASSED!");
 }
 

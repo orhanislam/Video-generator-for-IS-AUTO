@@ -1636,9 +1636,10 @@ export async function seekFastForRender(
 ): Promise<boolean> {
   if (abortSignal?.aborted) return false;
 
-  // CRITICAL: If a previous 4K60 HEVC GOP seek is still finishing in iOS GPU Process, let it finish instead of aborting it!
-  if (video.seeking && !isCutBoundary) {
-    await waitForInFlightSeekToSettle(video, abortSignal, 650);
+  // CRITICAL: If a previous 4K60 HEVC GOP seek (or initial metadata nudge) is still finishing in iOS GPU Process,
+  // let it finish instead of aborting it or catching its stale `seeked` event as our target!
+  if (video.seeking) {
+    await waitForInFlightSeekToSettle(video, abortSignal, isCutBoundary ? 450 : 650);
     if (abortSignal?.aborted) return false;
   }
 
@@ -1649,8 +1650,11 @@ export async function seekFastForRender(
     }
 
     const beforeSeekTime = video.currentTime;
-    const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 1;
-    let clamped = Math.max(0, Math.min(t, Math.max(0, dur - 0.04)));
+    const hasFiniteDur = Number.isFinite(video.duration) && video.duration > 0;
+    const dur = hasFiniteDur ? video.duration : Math.max(1, t + 0.05);
+    let clamped = hasFiniteDur
+      ? Math.max(0, Math.min(t, Math.max(0, video.duration - 0.04)))
+      : Math.max(0, t);
     // Sub-frame 4ms threshold ensures 0.74x slow-motion decodes every unique 30fps/60fps source frame smoothly!
     if (!isCutBoundary && Math.abs(beforeSeekTime - clamped) < 0.004 && video.readyState >= 2) {
       resolve(true);
@@ -1665,9 +1669,15 @@ export async function seekFastForRender(
     }
 
     let done = false;
+    let staleSeekRetries = 0;
     let cancelDataTimer: (() => void) | null = null;
     let cancelSettleCheckTimer: (() => void) | null = null;
     let cancelMainTimer: (() => void) | null = null;
+
+    const matchesTarget = () => {
+      const ct = video.currentTime;
+      return Number.isFinite(ct) && Math.abs(ct - clamped) <= 0.45;
+    };
 
     const finalize = (seekSucceeded: boolean) => {
       if (done) return;
@@ -1714,24 +1724,37 @@ export async function seekFastForRender(
     const onErrorOrAbort = () => finalize(false);
 
     const onDataReady = () => {
-      if (!video.seeking && video.readyState >= 2) {
+      if (!video.seeking && video.readyState >= 2 && matchesTarget()) {
         finalize(true);
       }
     };
 
     const onSeeked = () => {
+      if (!matchesTarget()) {
+        // Stale `seeked` event from an earlier 0.0s / 0.001s load — ignore and re-issue target seek if idle!
+        if (!video.seeking && staleSeekRetries < 2) {
+          staleSeekRetries++;
+          try {
+            video.currentTime = clamped;
+          } catch {}
+        }
+        return;
+      }
       if (video.readyState >= 2) {
         finalize(true);
       } else {
         video.addEventListener("loadeddata", onDataReady, { once: true });
         video.addEventListener("canplay", onDataReady, { once: true });
-        cancelDataTimer = scheduleUnthrottledTimeout(() => finalize(video.readyState >= 2), 220);
+        cancelDataTimer = scheduleUnthrottledTimeout(
+          () => finalize(video.readyState >= 2 && matchesTarget()),
+          220,
+        );
       }
     };
 
-    const timeoutMs = maxWaitMs ?? (isCutBoundary ? 1200 : 850);
+    const timeoutMs = maxWaitMs ?? (isCutBoundary ? 2200 : 850);
     cancelMainTimer = scheduleUnthrottledTimeout(() => finalize(false), timeoutMs);
-    video.addEventListener("seeked", onSeeked, { once: true });
+    video.addEventListener("seeked", onSeeked);
     video.addEventListener("error", onErrorOrAbort, { once: true });
     abortSignal?.addEventListener("abort", onErrorOrAbort, { once: true });
 
@@ -1742,14 +1765,14 @@ export async function seekFastForRender(
       // already-decoded frame without firing `seeked`), settle in 40ms instead of hanging 650-850ms!
       if (!video.seeking) {
         cancelSettleCheckTimer = scheduleUnthrottledTimeout(() => {
-          if (!done && !video.seeking && video.readyState >= 2) {
+          if (!done && !video.seeking && video.readyState >= 2 && matchesTarget()) {
             finalize(true);
           }
         }, 40);
       } else if (!isCutBoundary) {
         // Guard against backgrounded WebKit dropping the `seeked` DOM event AFTER `video.seeking` finished (`-> false`)
         cancelSettleCheckTimer = scheduleUnthrottledTimeout(() => {
-          if (!done && !video.seeking && video.readyState >= 2) {
+          if (!done && !video.seeking && video.readyState >= 2 && matchesTarget()) {
             finalize(true);
           }
         }, 180);
@@ -1771,12 +1794,14 @@ async function advanceVideoForwardViaPlay(
   abortSignal?: AbortSignal,
 ): Promise<boolean> {
   if (abortSignal?.aborted) return false;
-  const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 1;
-  const clampedTarget = Math.max(0, Math.min(targetSec, Math.max(0, dur - 0.025)));
+  const hasFiniteDur = Number.isFinite(video.duration) && video.duration > 0;
+  const clampedTarget = hasFiniteDur
+    ? Math.max(0, Math.min(targetSec, Math.max(0, video.duration - 0.025)))
+    : Math.max(0, targetSec);
   const delta = clampedTarget - video.currentTime;
   if (delta <= 0.004) return true;
   if (delta > 0.95) {
-    return seekFastForRender(video, clampedTarget, false, abortSignal, 750);
+    return seekFastForRender(video, clampedTarget, false, abortSignal, 1200);
   }
 
   try {
@@ -1963,12 +1988,13 @@ class SequentialHtmlVideoSegmentReader {
       meanFrameDurSec = Math.max(0.008, track.meanSampleDurationUs / 1_000_000);
     }
 
-    const estDur =
+    const rawEstDur =
       (Number.isFinite(clip.videoEl.duration) && clip.videoEl.duration > 0
         ? clip.videoEl.duration
         : clip.duration) ||
       track?.durationSec ||
       1;
+    const estDur = Math.max(rawEstDur, initialStartSec + 0.05);
     const initTarget = resolveCanonicalPtsFrameTarget(
       sortedPtsSec,
       meanFrameDurSec,
@@ -1994,7 +2020,7 @@ class SequentialHtmlVideoSegmentReader {
       sortedPtsSec,
       meanFrameDurSec,
     );
-    reader.snapshotCurrentVideoFrame(initTarget.frameIndex);
+    reader.snapshotCurrentVideoFrame(initTarget.frameIndex, initTarget.seekTargetSec);
     return reader;
   }
 
@@ -2004,7 +2030,10 @@ class SequentialHtmlVideoSegmentReader {
     return Math.max(0.1, this.clip.duration || 1);
   }
 
-  private snapshotCurrentVideoFrame(targetFrameIndex: number): boolean {
+  private snapshotCurrentVideoFrame(
+    targetFrameIndex: number,
+    expectedTargetSec?: number,
+  ): boolean {
     const v = this.clip.videoEl;
     if (!v || v.readyState < 2) return false;
     const rawW = v.videoWidth || this.clip.width || W;
@@ -2028,10 +2057,14 @@ class SequentialHtmlVideoSegmentReader {
         v.currentTime,
         this.getVideoDurationSec(),
       );
-      this.cachedFrameIndex = Math.max(
-        targetFrameIndex,
-        Math.min(targetFrameIndex + 1, actual.frameIndex),
-      );
+      const farFromExpected =
+        expectedTargetSec !== undefined &&
+        Math.abs(v.currentTime - expectedTargetSec) > Math.max(0.45, this.meanFrameDurSec * 4);
+      // NEVER lie and label a stale 0.001s frame as `targetFrameIndex` — preserve `actual.frameIndex`
+      // so the next `decodeForwardTo()` immediately re-seeks to the user's real near-end timestamp!
+      this.cachedFrameIndex = farFromExpected
+        ? actual.frameIndex
+        : Math.max(targetFrameIndex, Math.min(targetFrameIndex + 1, actual.frameIndex));
       this.cachedVideoTimeSec = v.currentTime;
       this.hasCachedFrame = true;
       return true;
@@ -2046,7 +2079,7 @@ class SequentialHtmlVideoSegmentReader {
     abortSignal?: AbortSignal,
   ): Promise<HTMLCanvasElement | null> {
     if (abortSignal?.aborted) return null;
-    const dur = this.getVideoDurationSec();
+    const dur = Math.max(this.getVideoDurationSec(), targetSec + 0.05);
     const target = resolveCanonicalPtsFrameTarget(
       this.sortedPtsSec,
       this.meanFrameDurSec,
@@ -2083,14 +2116,20 @@ class SequentialHtmlVideoSegmentReader {
         target.seekTargetSec,
         isCutBoundary,
         abortSignal,
-        isCutBoundary ? 1100 : 700,
+        isCutBoundary ? 2600 : 1600,
       );
+      if (
+        !abortSignal?.aborted &&
+        Math.abs(v.currentTime - target.seekTargetSec) > 0.45
+      ) {
+        await seekFastForRender(v, target.seekTargetSec, true, abortSignal, 1800);
+      }
     } else if (deltaSec > 0.003) {
       // Pure monotonic PTS-aligned seek (no play()/pause() overshoot oscillation on iOS Safari!)
-      await seekFastForRender(v, target.seekTargetSec, false, abortSignal, 480);
+      await seekFastForRender(v, target.seekTargetSec, false, abortSignal, 550);
     }
 
-    if (this.snapshotCurrentVideoFrame(target.frameIndex)) {
+    if (this.snapshotCurrentVideoFrame(target.frameIndex, target.seekTargetSec)) {
       return this.canvas;
     }
     return this.hasCachedFrame ? this.canvas : null;
@@ -2138,7 +2177,20 @@ export async function wakeSingleVideoDecoderOnIos(
     v.setAttribute("webkit-playsinline", "true");
   }
 
-  if (v.readyState >= 2 && Math.abs(v.currentTime - targetStartSec) < 0.025) {
+  const resolveClampedTarget = () => {
+    const dur =
+      Number.isFinite(v.duration) && v.duration > 0
+        ? v.duration
+        : Math.max(clip.duration || 0, targetStartSec + 0.05, 1);
+    return Math.max(0, Math.min(targetStartSec, Math.max(0, dur - 0.04)));
+  };
+
+  const isNearTarget = () => {
+    const expected = resolveClampedTarget();
+    return Number.isFinite(v.currentTime) && Math.abs(v.currentTime - expected) <= 0.45;
+  };
+
+  if (v.readyState >= 2 && Math.abs(v.currentTime - resolveClampedTarget()) < 0.025) {
     if (probeSourceHasVisiblePixels(v, clip.meanLuma)) {
       return;
     }
@@ -2164,21 +2216,14 @@ export async function wakeSingleVideoDecoderOnIos(
           return;
         }
         // In iOS Low Power Mode, loadedmetadata stops at readyState=1 until currentTime is nudged > 0.
-        // Nudge to 0.001s (IDR keyframe 0) rather than targetStartSec so subsequent seekFastForRender(targetStartSec)
-        // is guaranteed to execute a full delta seek and fire `seeked`!
+        // Nudge DIRECTLY to `Math.max(0.001, clampedTarget)` instead of `0.001` so near-end trims NEVER
+        // decode frame 0 or emit a stale `seeked` event at 0.001s!
         try {
-          const dur =
-            Number.isFinite(v.duration) && v.duration > 0
-              ? v.duration
-              : Math.max(1, clip.duration || 1);
-          const nudgeT =
-            targetStartSec > 0.03
-              ? 0.001
-              : Math.max(0.001, Math.min(targetStartSec || 0.001, Math.max(0.001, dur - 0.04)));
-          v.currentTime = nudgeT;
+          const directTarget = Math.max(0.001, resolveClampedTarget());
+          v.currentTime = directTarget;
         } catch {}
       };
-      const tid = globalThis.setTimeout(done, 1600);
+      const tid = globalThis.setTimeout(done, 2400);
       v.addEventListener("loadedmetadata", onMeta, { once: true });
       v.addEventListener("loadeddata", done, { once: true });
       v.addEventListener("canplay", done, { once: true });
@@ -2194,8 +2239,16 @@ export async function wakeSingleVideoDecoderOnIos(
 
   if (abortSignal?.aborted) return;
 
-  await seekFastForRender(v, targetStartSec, true, abortSignal, 1200);
-  if (abortSignal?.aborted || probeSourceHasVisiblePixels(v, clip.meanLuma)) {
+  if (v.seeking) {
+    await waitForInFlightSeekToSettle(v, abortSignal, 1200);
+    if (abortSignal?.aborted) return;
+  }
+
+  const clampedTarget = resolveClampedTarget();
+  if (!isNearTarget() || !probeSourceHasVisiblePixels(v, clip.meanLuma)) {
+    await seekFastForRender(v, clampedTarget, true, abortSignal, 2400);
+  }
+  if (abortSignal?.aborted || (isNearTarget() && probeSourceHasVisiblePixels(v, clip.meanLuma))) {
     return;
   }
 
@@ -2225,19 +2278,21 @@ export async function wakeSingleVideoDecoderOnIos(
   }
 
   if (abortSignal?.aborted) return;
-  await seekFastForRender(v, targetStartSec, true, abortSignal, 550);
-  if (abortSignal?.aborted || probeSourceHasVisiblePixels(v, clip.meanLuma)) {
+  await seekFastForRender(v, clampedTarget, true, abortSignal, 1800);
+  if (abortSignal?.aborted || (isNearTarget() && probeSourceHasVisiblePixels(v, clip.meanLuma))) {
     return;
   }
 
-  // Final progressive GOP micro-step nudge (+35ms / -35ms) to force stubborn 4K HEVC B/P-frame materialization
+  // Final progressive GOP micro-step nudge (+36ms / -36ms) to force stubborn 4K HEVC B/P-frame materialization
   const dur =
-    Number.isFinite(v.duration) && v.duration > 0 ? v.duration : Math.max(1, clip.duration || 1);
+    Number.isFinite(v.duration) && v.duration > 0
+      ? v.duration
+      : Math.max(clip.duration || 0, clampedTarget + 0.05, 1);
   const altT =
-    targetStartSec + 0.04 < dur - 0.04
-      ? targetStartSec + 0.036
-      : Math.max(0.005, targetStartSec - 0.036);
-  await seekFastForRender(v, altT, true, abortSignal, 260);
+    clampedTarget + 0.04 < dur - 0.04
+      ? clampedTarget + 0.036
+      : Math.max(0.005, clampedTarget - 0.036);
+  await seekFastForRender(v, altT, true, abortSignal, 450);
 }
 
 /**

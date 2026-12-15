@@ -10,6 +10,7 @@ import {
   buildAllClipsTimeline,
   rankClipCloseness,
   type ClipOpticalSummary,
+  type DirectorCutSegment,
   type DirectorShotPlanRow,
 } from "./clip-director-engine";
 import { detectVisualFeatureFromText } from "./script-sync";
@@ -1527,3 +1528,121 @@ export function alignScriptTextToClips(
     mismatches,
   };
 }
+
+/**
+ * Preserves user-locked per-row trim windows (`trimStartSec`, `trimEndSec`) and playback speed (`speed`)
+ * when rebuilding or realigning a shot plan, matching rows by `(primaryClipId, occurrenceIndex)`.
+ */
+export function preserveShotPlanUserEdits(
+  prevRows: ReadonlyArray<ShotPlanRow> | null | undefined,
+  nextRows: ShotPlanRow[],
+): ShotPlanRow[] {
+  if (!prevRows || prevRows.length === 0 || nextRows.length === 0) return nextRows;
+
+  type SavedEdit = { trimStartSec?: number; trimEndSec?: number; speed?: number };
+  const editsByClip = new Map<string, SavedEdit[]>();
+  for (const r of prevRows) {
+    const cid = r.clipIds[0];
+    if (!cid) continue;
+    const hasTrim =
+      typeof r.trimStartSec === "number" &&
+      typeof r.trimEndSec === "number" &&
+      r.trimEndSec > r.trimStartSec + 0.25;
+    const hasSpeed =
+      typeof r.speed === "number" && Number.isFinite(r.speed) && r.speed >= 0.25 && r.speed <= 3.0;
+    const list = editsByClip.get(cid) || [];
+    list.push({
+      trimStartSec: hasTrim ? r.trimStartSec : undefined,
+      trimEndSec: hasTrim ? r.trimEndSec : undefined,
+      speed: hasSpeed ? r.speed : undefined,
+    });
+    editsByClip.set(cid, list);
+  }
+
+  const seenCountByClip = new Map<string, number>();
+  return nextRows.map((row) => {
+    const cid = row.clipIds[0];
+    if (!cid) return row;
+    const occ = seenCountByClip.get(cid) || 0;
+    seenCountByClip.set(cid, occ + 1);
+    const savedList = editsByClip.get(cid);
+    if (!savedList || savedList.length === 0) return row;
+    const saved = savedList[occ] ?? (savedList.length === 1 ? savedList[0] : undefined);
+    if (!saved) return row;
+    const nextHasTrim =
+      typeof row.trimStartSec === "number" &&
+      typeof row.trimEndSec === "number" &&
+      row.trimEndSec > row.trimStartSec + 0.25;
+    const nextHasSpeed = typeof row.speed === "number" && Number.isFinite(row.speed);
+    if (
+      (nextHasTrim || saved.trimStartSec === undefined) &&
+      (nextHasSpeed || saved.speed === undefined)
+    ) {
+      return row;
+    }
+    return {
+      ...row,
+      ...(!nextHasTrim && saved.trimStartSec !== undefined && saved.trimEndSec !== undefined
+        ? { trimStartSec: saved.trimStartSec, trimEndSec: saved.trimEndSec }
+        : {}),
+      ...(!nextHasSpeed && saved.speed !== undefined ? { speed: saved.speed } : {}),
+    };
+  });
+}
+
+/**
+ * Resolves the exact live `DirectorCutSegment` in `timeline.segments` corresponding to `rows[rowIndex]`,
+ * ensuring ShotPlanEditor, Modal ClipTrimPlayer, FullTimelinePreviewPlayer, and the Renderer all agree 1:1.
+ */
+export function findLiveSegmentForShotRow(
+  segments: ReadonlyArray<DirectorCutSegment> | null | undefined,
+  rows: ReadonlyArray<ShotPlanRow> | null | undefined,
+  rowIndex: number,
+): DirectorCutSegment | null {
+  if (!segments || segments.length === 0 || !rows || rowIndex < 0 || rowIndex >= rows.length) {
+    return null;
+  }
+  const row = rows[rowIndex];
+  const primaryClipId = row.clipIds[0];
+
+  // Primary match: align k-th non-empty shot plan row to k-th distinct spoken `narrationSlot` in timeline
+  if (row.text.trim().length > 0) {
+    let spokenOrdinal = 0;
+    for (let i = 0; i < rowIndex; i++) {
+      if (rows[i].text.trim().length > 0) spokenOrdinal++;
+    }
+    const distinctSlots: number[] = [];
+    for (const seg of segments) {
+      if (
+        typeof seg.narrationSlot === "number" &&
+        !distinctSlots.includes(seg.narrationSlot)
+      ) {
+        distinctSlots.push(seg.narrationSlot);
+      }
+    }
+    const targetSlot = distinctSlots[spokenOrdinal];
+    if (targetSlot !== undefined) {
+      const exactClipInSlot = segments.find(
+        (s) => s.narrationSlot === targetSlot && (!primaryClipId || s.clipId === primaryClipId),
+      );
+      if (exactClipInSlot) return exactClipInSlot;
+      const anyInSlot = segments.find((s) => s.narrationSlot === targetSlot);
+      if (anyInSlot) return anyInSlot;
+    }
+  }
+
+  // Fallback: match by `(primaryClipId, occurrenceIndex)`
+  if (primaryClipId) {
+    let occ = 0;
+    for (let i = 0; i < rowIndex; i++) {
+      if (rows[i].clipIds[0] === primaryClipId) occ++;
+    }
+    const matches = segments.filter((s) => s.clipId === primaryClipId);
+    if (matches.length > 0) {
+      return matches[Math.min(occ, matches.length - 1)] ?? null;
+    }
+  }
+
+  return null;
+}
+
