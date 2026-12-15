@@ -101,6 +101,7 @@ export interface ServerProFxCapabilities {
   hasXfade: boolean;
   hasTmix: boolean;
   hasFramerate: boolean;
+  hasMinterpolate: boolean;
   hasRifeGpu: boolean;
   rifeBin: string | null;
   rifeModelDir: string | null;
@@ -179,6 +180,7 @@ export function detectServerFfmpegFilters(): Promise<ServerProFxCapabilities> {
       hasXfade: /\bxfade\b/.test(filterText),
       hasTmix: /\btmix\b/.test(filterText),
       hasFramerate: /\bframerate\b/.test(filterText),
+      hasMinterpolate: /\bminterpolate\b/.test(filterText),
       hasRifeGpu: Boolean(rifeBin && rifeModelDir),
       rifeBin,
       rifeModelDir,
@@ -201,6 +203,7 @@ export function detectServerFfmpegGpuSupport(): Promise<ServerVideoEncoderCapabi
       hasXfade: false,
       hasTmix: false,
       hasFramerate: false,
+      hasMinterpolate: false,
       hasRifeGpu: false,
       rifeBin: null,
       rifeModelDir: null,
@@ -1962,11 +1965,12 @@ function buildGradeOnlyFilter(
 }
 
 /**
- * Builds a comma-free smooth analytical FFmpeg `settb=1/90000,setpts=...` + optical temporal blender
- * (`framerate`) + optional sub-pixel Gimbal camera zoom/pan (`zoompan=d=1`) + whip-edge 180° shutter
- * motion blur (`tmix` timeline-enabled ONLY during fast ramp edges) + `tpad` exact-frame guarantee.
+ * Builds a comma-free smooth analytical FFmpeg `settb=1/90000,setpts=...` + butter-smooth slow-mo
+ * optical-flow (`minterpolate` MCI/AOBMC or full-range `framerate` blend) + pre-decimation fast-mo
+ * 180° cinema shutter motion blur (`tmix` BEFORE `fps`) + optional sub-pixel Gimbal camera zoom/pan
+ * (`zoompan=d=1`) + whip-edge shutter motion blur + `tpad` exact-frame guarantee.
  */
-function buildServerSpeedRampTimingFilter(
+export function buildServerSpeedRampTimingFilter(
   seg: DirectorCutSegment,
   srcDur: number,
   renderOutDur: number,
@@ -1974,26 +1978,73 @@ function buildServerSpeedRampTimingFilter(
   options?: {
     tailPadSec?: number;
     hasFramerate?: boolean;
+    hasMinterpolate?: boolean;
     hasTmix?: boolean;
+    usedRife?: boolean;
     motionBlurOnRamps?: boolean;
     dynamicCameraMotion?: boolean;
     segRenderFrames?: number;
   },
-): { preFilter: string; postFilter: string; canRamp: boolean } {
-  const effSpeed = Math.max(0.35, Math.min(3.0, srcDur / Math.max(0.15, renderOutDur)));
+): {
+  preFilter: string;
+  postFilter: string;
+  canRamp: boolean;
+  interpolationMode: "mci_slowmo" | "blend_slowmo" | "blur_fastmo" | "ramp" | "linear";
+} {
+  const effSpeed = Math.max(0.25, Math.min(3.0, srcDur / Math.max(0.15, renderOutDur)));
   const style = seg.speedRamp || "none";
   const canRamp =
     style !== "none" &&
+    !seg.manualSpeedLocked &&
     !seg.hasHumanSpeech &&
     seg.audioRole !== "car_sound" &&
     renderOutDur >= 1.1 &&
     srcDur >= 0.85;
 
   const padDur = Math.max(0.18, (options?.tailPadSec || 0) + 0.35).toFixed(3);
-  const useTemporalBlend = Boolean(options?.hasFramerate && (canRamp || effSpeed < 0.94));
-  const rateFilter = useTemporalBlend
-    ? `framerate=fps=${fps}:interp_start=15:interp_end=240:scene=8.2`
-    : `fps=${fps}`;
+  const useOpticalFlowSlowMo = Boolean(
+    !canRamp &&
+      !seg.hasHumanSpeech &&
+      seg.audioRole !== "car_sound" &&
+      seg.manualSpeedLocked &&
+      effSpeed <= 0.88 &&
+      options?.hasMinterpolate &&
+      !options?.usedRife &&
+      renderOutDur <= 8.0,
+  );
+  const useTemporalBlend = Boolean(
+    !useOpticalFlowSlowMo && options?.hasFramerate && (canRamp || effSpeed < 0.94),
+  );
+  const useFastMoShutterBlur = Boolean(
+    !canRamp &&
+      !seg.hasHumanSpeech &&
+      seg.audioRole !== "car_sound" &&
+      effSpeed > 1.15 &&
+      options?.hasTmix,
+  );
+
+  let rateFilter: string;
+  let interpolationMode: "mci_slowmo" | "blend_slowmo" | "blur_fastmo" | "ramp" | "linear";
+  if (useOpticalFlowSlowMo) {
+    // True bidirectional motion-compensated optical flow (MCI + AOBMC) synthesizes intermediate frames
+    // so 30fps phone footage slowed down to 0.25x-0.85x plays butter-smooth at 60fps with zero stepping.
+    rateFilter = `minterpolate=fps=${fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:me=epzs:mb_size=16:search_param=16:vsbmc=1:scd=fdiff`;
+    interpolationMode = "mci_slowmo";
+  } else if (useTemporalBlend) {
+    rateFilter = `framerate=fps=${fps}:interp_start=0:interp_end=255:scene=8.2`;
+    interpolationMode = canRamp ? "ramp" : "blend_slowmo";
+  } else if (useFastMoShutterBlur) {
+    // Integrate skipped intermediate frames into 180° cinema shutter motion blur BEFORE `fps=${fps}` decimation!
+    const tmixFilter =
+      effSpeed >= 2.15
+        ? `tmix=frames=5:weights='0.10 0.22 0.36 0.22 0.10'`
+        : `tmix=frames=3:weights='0.22 0.56 0.22'`;
+    rateFilter = `${tmixFilter},fps=${fps}`;
+    interpolationMode = "blur_fastmo";
+  } else {
+    rateFilter = `fps=${fps}`;
+    interpolationMode = canRamp ? "ramp" : "linear";
+  }
 
   const postParts: string[] = [rateFilter, `tpad=stop_mode=clone:stop_duration=${padDur}`];
 
@@ -2031,6 +2082,7 @@ function buildServerSpeedRampTimingFilter(
       preFilter: `settb=1/90000,setpts=${ptsFactor}*(PTS-STARTPTS)`,
       postFilter: postParts.join(","),
       canRamp: false,
+      interpolationMode,
     };
   }
 
@@ -2051,6 +2103,7 @@ function buildServerSpeedRampTimingFilter(
     preFilter: `settb=1/90000,setpts='(${od}*${uExpr})/TB'`,
     postFilter: postParts.join(","),
     canRamp: true,
+    interpolationMode,
   };
 }
 
@@ -3001,7 +3054,7 @@ async function executeServerClipRenderPipeline(
           : 0;
       const segRenderFrames = segOutFrames + tailPadFrames;
       const renderOutDur = segRenderFrames / targetFps;
-      const effBaseSpeed = Math.max(0.45, Math.min(2.6, srcDur / outDur));
+      const effBaseSpeed = Math.max(0.25, Math.min(3.0, srcDur / outDur));
       const renderSrcDur = srcDur + (tailPadFrames / targetFps) * effBaseSpeed;
       const readSrcDur = renderSrcDur + 0.22;
 
@@ -3033,7 +3086,7 @@ async function executeServerClipRenderPipeline(
         fxCap.hasRifeGpu &&
         fxCap.rifeBin &&
         fxCap.rifeModelDir &&
-        targetFps >= 50 &&
+        (targetFps >= 50 || (seg.manualSpeedLocked && effBaseSpeed < 0.9)) &&
         !seg.hasHumanSpeech &&
         (effBaseSpeed < 0.94 || Boolean(seg.speedRamp && seg.speedRamp !== "none"));
       if (shouldTryRife && fxCap.rifeBin && fxCap.rifeModelDir) {
@@ -3102,7 +3155,7 @@ async function executeServerClipRenderPipeline(
           useCas: fxCap.hasCas,
         },
       );
-      const { preFilter, postFilter } = buildServerSpeedRampTimingFilter(
+      const { preFilter, postFilter, interpolationMode } = buildServerSpeedRampTimingFilter(
         seg,
         renderSrcDur,
         renderOutDur,
@@ -3110,7 +3163,9 @@ async function executeServerClipRenderPipeline(
         {
           tailPadSec: tailPadFrames / targetFps,
           hasFramerate: fxCap.hasFramerate,
+          hasMinterpolate: fxCap.hasMinterpolate,
           hasTmix: fxCap.hasTmix,
+          usedRife: effectiveInputPath !== clipPath,
           motionBlurOnRamps: proEdit.motionBlurOnRamps,
           dynamicCameraMotion: proEdit.dynamicCameraMotion,
           segRenderFrames,
@@ -3151,6 +3206,8 @@ async function executeServerClipRenderPipeline(
       if (lutFilePath) fxTags.push("3D LUT");
       if (stabPrefix) fxTags.push("Stabilizer");
       if (effectiveInputPath !== clipPath) fxTags.push("RIFE 2×");
+      if (interpolationMode === "mci_slowmo") fxTags.push("Slow-Mo MCI");
+      else if (interpolationMode === "blur_fastmo") fxTags.push("Fast-Mo Blur");
       const fxSuffix = fxTags.length > 0 ? ` • ${fxTags.join("+")}` : "";
 
       updateState({

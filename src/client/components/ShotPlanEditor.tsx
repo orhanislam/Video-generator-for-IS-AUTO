@@ -5,6 +5,7 @@ import {
   Clapperboard,
   Copy,
   CopyPlus,
+  Gauge,
   Lock,
   Play,
   RotateCcw,
@@ -12,6 +13,7 @@ import {
   Sparkles,
   Trash2,
   TriangleAlert,
+  Tv,
 } from "lucide-react";
 import { useState } from "react";
 import { PHOTO_SHOT_LABELS_BG } from "../../shared/photo-shot-tags";
@@ -19,6 +21,7 @@ import {
   evaluateShotRowMatch,
   findDuplicateShotPlanRowIndices,
   formatShotPlanAsText,
+  formatSpeedLabelBg,
   type ShotPlanRow,
 } from "../../shared/shot-plan";
 import type { LoadedDirectorClip } from "../clip-analyzer";
@@ -36,6 +39,8 @@ interface ShotPlanEditorProps {
   onClipChange: (rowIndex: number, clipId: string) => void;
   onOpenTrimPlayer?: (rowIndex: number) => void;
   onClearRowTrim?: (rowIndex: number) => void;
+  onSpeedChange?: (rowIndex: number, speed: number | undefined) => void;
+  onOpenFullPlayer?: () => void;
   onDuplicateRow?: (rowIndex: number) => void;
   onRemoveRow?: (rowIndex: number) => void;
   onResetRowText: (rowIndex: number) => void;
@@ -58,8 +63,8 @@ function estSeconds(text: string): number {
 /**
  * "Сценарий по кадри" — shows, BEFORE rendering, which narration text is spoken over each uploaded
  * clip. The user can edit the text, swap or duplicate clips across multiple detail rows, watch any
- * shot in the video player to pick exact start/end seconds, and reorder shots; the render then
- * follows this plan exactly (picture is locked to the spoken words).
+ * shot in the video player to pick exact start/end seconds and slow/fast motion speed, and reorder
+ * shots; the render then follows this plan exactly (picture is locked to the spoken words).
  */
 export function ShotPlanEditor(props: ShotPlanEditorProps) {
   const { rows, clips, active, disabled, missingClipCount } = props;
@@ -111,6 +116,19 @@ export function ShotPlanEditor(props: ShotPlanEditorProps) {
             ({rows.length} кадъра)
           </span>
         </strong>
+        {props.onOpenFullPlayer && (
+          <button
+            type="button"
+            id="btn-shot-plan-full-player"
+            className="btn btn-primary btn-sm"
+            style={{ padding: "4px 10px", fontSize: 11.5 }}
+            disabled={disabled || clips.length === 0}
+            onClick={props.onOpenFullPlayer}
+            title="Пусни целия плеър с всички кадри, Slow/Fast-Mo, субтитри и диктор"
+          >
+            <Tv size={12} /> Цял плеър (Преглед)
+          </button>
+        )}
         <button
           type="button"
           id="btn-shot-plan-align-text"
@@ -147,8 +165,8 @@ export function ShotPlanEditor(props: ShotPlanEditorProps) {
 
       <div style={{ fontSize: 11.5, lineHeight: 1.4, color: "var(--text-secondary)" }}>
         Кликни върху видеото или бутона <strong>„Гледай / Избери сек“</strong> на всеки кадър, за да
-        отвориш плеъра и да зададеш точно от коя до коя секунда да се покаже. Можеш да променяш
-        текста, да дублираш клип за различни секунди или да подредиш с ↑ ↓.
+        отвориш плеъра с <strong>Slow-Mo / Fast-Mo</strong>, глас на диктора и преминаване към
+        следващия кадър — или натисни <strong>„Цял плеър“</strong> за преглед на цялото видео.
       </div>
 
       {!active && (
@@ -352,13 +370,81 @@ export function ShotPlanEditor(props: ShotPlanEditorProps) {
                       style={{ padding: "3px 8px", fontSize: 11.5, whiteSpace: "nowrap" }}
                       disabled={disabled}
                       onClick={() => props.onOpenTrimPlayer?.(i)}
-                      title="Отвори видео плеъра за този кадър и избери точно от коя до коя секунда"
+                      title="Отвори видео плеъра за този кадър, чуй диктора, избери Slow/Fast-Mo и секунди"
                     >
                       {hasRowCustomTrim ? <Lock size={11} /> : <Scissors size={11} />}
                       {hasRowCustomTrim
                         ? `${displaySrcStart.toFixed(1)}–${displaySrcEnd.toFixed(1)}s`
                         : `Гледай / Избери сек (${displaySrcStart.toFixed(1)}–${displaySrcEnd.toFixed(1)}s)`}
                     </button>
+                  )}
+
+                  {main && props.onSpeedChange && main.audioRole !== "car_sound" && !main.hasHumanSpeech && (
+                    <label
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 4,
+                        fontSize: 11,
+                        padding: "2px 6px",
+                        borderRadius: 6,
+                        background:
+                          typeof row.speed === "number"
+                            ? row.speed < 0.95
+                              ? "rgba(56, 189, 248, 0.16)"
+                              : row.speed > 1.15
+                                ? "rgba(245, 158, 11, 0.16)"
+                                : "rgba(255,255,255,0.08)"
+                            : "rgba(255,255,255,0.04)",
+                        border: `1px solid ${
+                          typeof row.speed === "number"
+                            ? row.speed < 0.95
+                              ? "rgba(56, 189, 248, 0.45)"
+                              : row.speed > 1.15
+                                ? "rgba(245, 158, 11, 0.45)"
+                                : "rgba(255,255,255,0.16)"
+                            : "rgba(255,255,255,0.1)"
+                        }`,
+                      }}
+                      title="Butter-Smooth скорост на този кадър (Slow-Mo или Fast-Mo)"
+                    >
+                      <Gauge size={11} style={{ color: typeof row.speed === "number" && row.speed < 0.95 ? "#38bdf8" : typeof row.speed === "number" && row.speed > 1.15 ? "#f59e0b" : "var(--text-secondary)" }} />
+                      <select
+                        aria-label={`Скорост за кадър ${i + 1}`}
+                        disabled={disabled}
+                        value={typeof row.speed === "number" ? String(row.speed) : "auto"}
+                        onChange={(e) => {
+                          const v = e.target.value;
+                          props.onSpeedChange?.(i, v === "auto" ? undefined : Number(v));
+                        }}
+                        style={{
+                          background: "transparent",
+                          border: "none",
+                          color: "inherit",
+                          fontSize: 11,
+                          fontWeight: typeof row.speed === "number" ? 700 : 500,
+                          outline: "none",
+                          cursor: "pointer",
+                        }}
+                      >
+                        <option value="auto" style={{ color: "#111" }}>
+                          Авто{typeof row.autoSpeed === "number" && Math.abs(row.autoSpeed - 1) >= 0.08 ? ` (${row.autoSpeed.toFixed(2).replace(/0$/, "")}×)` : ""}
+                        </option>
+                        <option value="0.35" style={{ color: "#111" }}>0.35× Slow-Mo</option>
+                        <option value="0.5" style={{ color: "#111" }}>0.5× Slow-Mo</option>
+                        <option value="0.75" style={{ color: "#111" }}>0.75× Slow-Mo</option>
+                        <option value="1" style={{ color: "#111" }}>1.0× Нормална</option>
+                        <option value="1.5" style={{ color: "#111" }}>1.5× Fast-Mo</option>
+                        <option value="2" style={{ color: "#111" }}>2.0× Fast-Mo</option>
+                        <option value="2.5" style={{ color: "#111" }}>2.5× Fast-Mo</option>
+                        {typeof row.speed === "number" &&
+                          ![0.35, 0.5, 0.75, 1, 1.5, 2, 2.5].includes(row.speed) && (
+                            <option value={String(row.speed)} style={{ color: "#111" }}>
+                              {formatSpeedLabelBg(row.speed)}
+                            </option>
+                          )}
+                      </select>
+                    </label>
                   )}
 
                   {hasRowCustomTrim && props.onClearRowTrim && (

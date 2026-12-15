@@ -14,7 +14,7 @@ import {
 } from "./clip-director-engine";
 import { detectVisualFeatureFromText } from "./script-sync";
 import { PHOTO_SHOT_LABELS_BG, inferZoneFromShotTag } from "./photo-shot-tags";
-import type { PhotoShotTag, PhotoZone } from "./types";
+import type { PhotoShotTag, PhotoZone, WordTiming } from "./types";
 
 export interface ShotPlanRow {
   id: string;
@@ -35,6 +35,27 @@ export interface ShotPlanRow {
   autoTrimStartSec?: number;
   /** Auto-director's chosen end second for this row (shown as preview hint in the UI). */
   autoTrimEndSec?: number;
+  /** Optional user-chosen playback speed (0.25x..3.0x) for butter-smooth slow-mo or fast-mo on this shot row. */
+  speed?: number;
+  /** Auto-director's computed playback speed for this row (shown as preview hint in the UI). */
+  autoSpeed?: number;
+}
+
+export const MIN_SHOT_SPEED = 0.25;
+export const MAX_SHOT_SPEED = 3.0;
+
+export function clampShotSpeed(speed: number): number {
+  const safe = Number.isFinite(speed) ? speed : 1.0;
+  return Math.round(Math.max(MIN_SHOT_SPEED, Math.min(MAX_SHOT_SPEED, safe)) * 100) / 100;
+}
+
+export function formatSpeedLabelBg(speed?: number | null): string {
+  if (typeof speed !== "number" || !Number.isFinite(speed)) return "Авто";
+  const rounded = Math.round(speed * 100) / 100;
+  const text = rounded.toFixed(rounded * 10 === Math.round(rounded * 10) ? 1 : 2);
+  if (rounded < 0.95) return `${text}× Slow-Mo`;
+  if (rounded > 1.15) return `${text}× Fast-Mo`;
+  return `${text}×`;
 }
 
 type TimelineParams = Parameters<typeof buildAllClipsTimeline>[0];
@@ -58,6 +79,7 @@ export function buildAutoShotPlan(params: Omit<TimelineParams, "shotPlan">): Sho
         label: tag ? PHOTO_SHOT_LABELS_BG[tag] : undefined,
         autoTrimStartSec: seg.startSec,
         autoTrimEndSec: seg.endSec,
+        autoSpeed: seg.speed,
       };
       bySlot.set(seg.narrationSlot, row);
       rows.push(row);
@@ -248,10 +270,16 @@ export function toEngineShotPlan(
         Number.isFinite(r.trimStartSec) &&
         Number.isFinite(r.trimEndSec) &&
         r.trimEndSec > r.trimStartSec + 0.25;
+      const hasRowSpeed =
+        typeof r.speed === "number" &&
+        Number.isFinite(r.speed) &&
+        r.speed >= MIN_SHOT_SPEED &&
+        r.speed <= MAX_SHOT_SPEED;
       out.push({
         clipIndices,
         text: r.text.replace(/\s+/g, " ").trim(),
         ...(hasRowTrim ? { trimStartSec: r.trimStartSec, trimEndSec: r.trimEndSec } : {}),
+        ...(hasRowSpeed ? { speed: clampShotSpeed(r.speed!) } : {}),
       });
     }
   }
@@ -312,6 +340,159 @@ export function clearShotPlanRowTrim(
   return rows.map((r, i) =>
     i === rowIndex ? { ...r, trimStartSec: undefined, trimEndSec: undefined } : r,
   );
+}
+
+/** Locks a butter-smooth slow-motion / fast-motion speed (0.25x..3.0x) onto one shot plan row. */
+export function setShotPlanRowSpeed(
+  rows: ReadonlyArray<ShotPlanRow>,
+  rowIndex: number,
+  speed: number,
+): ShotPlanRow[] {
+  const clamped = clampShotSpeed(speed);
+  return rows.map((r, i) => (i === rowIndex ? { ...r, speed: clamped } : r));
+}
+
+/** Clears any per-row manual speed override so the row falls back to automatic cinema speed. */
+export function clearShotPlanRowSpeed(
+  rows: ReadonlyArray<ShotPlanRow>,
+  rowIndex: number,
+): ShotPlanRow[] {
+  return rows.map((r, i) => (i === rowIndex ? { ...r, speed: undefined } : r));
+}
+
+function tokenizeWordsForTiming(text: string): string[] {
+  return text
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+function speechWeightForText(text: string): number {
+  const clean = text.replace(/\s+/g, " ").trim();
+  if (!clean) return 0;
+  const sentenceStops = (clean.match(/[.!?…]/g) || []).length;
+  const commas = (clean.match(/[,;:—–]/g) || []).length;
+  return clean.length + sentenceStops * 6 + commas * 3;
+}
+
+/**
+ * Resolves the exact `[startSec, endSec]` slice inside the full synthesized AI narrator audio
+ * that speaks `rows[rowIndex].text`. Uses TTS `wordTimings` alignment when available and falls back
+ * to punctuation-weighted character pacing so every shot row can play its own voiceover in the player.
+ */
+export function resolveShotRowNarrationWindow(
+  rows: ReadonlyArray<Pick<ShotPlanRow, "text">>,
+  rowIndex: number,
+  totalAudioDurSec: number,
+  wordTimings?: ReadonlyArray<WordTiming>,
+): { startSec: number; endSec: number; matchedByTimings: boolean } | null {
+  if (
+    rowIndex < 0 ||
+    rowIndex >= rows.length ||
+    !Number.isFinite(totalAudioDurSec) ||
+    totalAudioDurSec <= 0.05
+  ) {
+    return null;
+  }
+  const targetText = (rows[rowIndex].text || "").replace(/\s+/g, " ").trim();
+  if (!targetText) return null;
+
+  const round2 = (v: number) => Math.round(v * 100) / 100;
+  const clampT = (v: number) => Math.max(0, Math.min(totalAudioDurSec, v));
+
+  // Primary: align rows sequentially against real TTS word timings
+  const validTimings = (wordTimings || []).filter(
+    (w) =>
+      typeof w.start === "number" &&
+      typeof w.end === "number" &&
+      Number.isFinite(w.start) &&
+      Number.isFinite(w.end) &&
+      w.end >= w.start,
+  );
+  if (validTimings.length > 0) {
+    const wtWords = validTimings.map((w) => tokenizeWordsForTiming(w.word)[0] || "");
+    const rowWordsList = rows.map((r) => tokenizeWordsForTiming(r.text || ""));
+    const totalRowWords = rowWordsList.reduce((sum, arr) => sum + arr.length, 0);
+
+    if (totalRowWords > 0) {
+      let cursor = 0;
+      let cumWords = 0;
+      const ranges: Array<{ startIdx: number; endIdx: number } | null> = [];
+
+      for (let i = 0; i < rows.length; i++) {
+        const rw = rowWordsList[i];
+        if (rw.length === 0) {
+          ranges.push(null);
+          continue;
+        }
+        const expectedStart = Math.min(
+          validTimings.length - 1,
+          Math.max(cursor, Math.round((cumWords / totalRowWords) * validTimings.length)),
+        );
+        // Find best match for first word of row near expectedStart
+        const firstTok = rw[0];
+        let startIdx = expectedStart;
+        const loS = Math.max(cursor, expectedStart - 6);
+        const hiS = Math.min(validTimings.length - 1, expectedStart + 8);
+        for (let k = loS; k <= hiS; k++) {
+          if (
+            wtWords[k] === firstTok ||
+            (firstTok.length >= 4 && wtWords[k].startsWith(firstTok.slice(0, 4)))
+          ) {
+            startIdx = k;
+            break;
+          }
+        }
+        const expectedEnd = Math.min(
+          validTimings.length - 1,
+          Math.max(startIdx, startIdx + rw.length - 1),
+        );
+        const lastTok = rw[rw.length - 1];
+        let endIdx = expectedEnd;
+        const loE = Math.max(startIdx, expectedEnd - 5);
+        const hiE = Math.min(validTimings.length - 1, expectedEnd + 7);
+        for (let k = loE; k <= hiE; k++) {
+          if (
+            wtWords[k] === lastTok ||
+            (lastTok.length >= 4 && wtWords[k].startsWith(lastTok.slice(0, 4)))
+          ) {
+            endIdx = k;
+            break;
+          }
+        }
+        ranges.push({ startIdx, endIdx });
+        cursor = Math.min(validTimings.length - 1, endIdx + 1);
+        cumWords += rw.length;
+      }
+
+      const mine = ranges[rowIndex];
+      if (mine) {
+        const nextRange = ranges.slice(rowIndex + 1).find((x) => x !== null) || null;
+        const rawStart = validTimings[mine.startIdx].start;
+        const rawEnd = validTimings[mine.endIdx].end;
+        const nextStart = nextRange ? validTimings[nextRange.startIdx].start : totalAudioDurSec;
+        const startSec = clampT(Math.max(0, rawStart - 0.03));
+        const endLimit = Math.max(rawEnd + 0.04, Math.min(totalAudioDurSec, nextStart));
+        const endSec = clampT(Math.max(startSec + 0.25, Math.min(endLimit, rawEnd + 0.14)));
+        return { startSec: round2(startSec), endSec: round2(endSec), matchedByTimings: true };
+      }
+    }
+  }
+
+  // Fallback: punctuation-weighted character pacing across all rows
+  const weights = rows.map((r) => speechWeightForText(r.text || ""));
+  const totalWeight = weights.reduce((a, b) => a + b, 0);
+  if (totalWeight <= 0) return null;
+  let before = 0;
+  for (let i = 0; i < rowIndex; i++) before += weights[i];
+  const mineW = weights[rowIndex];
+  const startSec = clampT((before / totalWeight) * totalAudioDurSec);
+  const endSec = clampT(
+    Math.max(startSec + 0.3, ((before + mineW) / totalWeight) * totalAudioDurSec),
+  );
+  return { startSec: round2(startSec), endSec: round2(endSec), matchedByTimings: false };
 }
 
 /** Duplicates a shot row right below itself so the user can split details or reuse the same clip for another detail. */

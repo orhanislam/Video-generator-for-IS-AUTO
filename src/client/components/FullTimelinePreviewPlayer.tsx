@@ -1,0 +1,1330 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import {
+  ChevronLeft,
+  ChevronRight,
+  Flame,
+  Gauge,
+  Loader2,
+  Mic,
+  MicOff,
+  Pause,
+  Play,
+  RotateCcw,
+  Scissors,
+  SkipBack,
+  SkipForward,
+  Subtitles,
+  Tv,
+  Volume2,
+  VolumeX,
+  X,
+} from "lucide-react";
+import {
+  evaluateCinemaSpeedRamp,
+  IS_AUTO_DEALER,
+  resolveClipActiveVisionAtTime,
+  resolveEffectiveColorGrade,
+  resolveEffectiveCarSoundWindows,
+  type CarSoundConfig,
+  type ColorGradeConfig,
+  type DirectorCutSegment,
+  type UnifiedRenderTimeline,
+  type VoiceMixConfig,
+} from "../../shared/clip-director-engine";
+import { formatShortZoneBadge, PHOTO_SHOT_LABELS_BG } from "../../shared/photo-shot-tags";
+import { formatSpeedLabelBg, type ShotPlanRow } from "../../shared/shot-plan";
+import type { CarListing, WordTiming } from "../../shared/types";
+import { releaseVideoElementDecoder, type LoadedDirectorClip } from "../clip-analyzer";
+
+export interface FullNarrationBundle {
+  audioBuffer: AudioBuffer;
+  durationSec: number;
+  wordTimings: WordTiming[];
+  label: string;
+}
+
+export interface FullTimelinePreviewPlayerProps {
+  timeline: UnifiedRenderTimeline;
+  clips: LoadedDirectorClip[];
+  shotPlan?: ShotPlanRow[] | null;
+  colorGrade: ColorGradeConfig;
+  voiceConfig: VoiceMixConfig;
+  voiceoverText: string;
+  carSoundConfig: CarSoundConfig;
+  carSoundRawBuffer: AudioBuffer | null;
+  outroEnabled: boolean;
+  customTitle: string;
+  customPriceEur: number;
+  selectedCar: CarListing | null;
+  zoneIndicatorEnabled: boolean;
+  subtitlesEnabled: boolean;
+  brandingEnabled: boolean;
+  onLoadFullNarration: () => Promise<FullNarrationBundle | null>;
+  onEditShotRow?: (rowIndex: number) => void;
+  onEditClip?: (clipIndex: number) => void;
+  onClose: () => void;
+}
+
+interface VideoSlotMeta {
+  clipId: string | null;
+  blobUrl: string | null;
+}
+
+function clamp(v: number, lo: number, hi: number): number {
+  return Math.max(lo, Math.min(hi, v));
+}
+
+function formatClock(sec: number): string {
+  const safe = Math.max(0, Number.isFinite(sec) ? sec : 0);
+  const m = Math.floor(safe / 60);
+  const s = safe - m * 60;
+  return `${m}:${s < 10 ? "0" : ""}${s.toFixed(1)}`;
+}
+
+function buildCssGradeFilter(
+  grade: ColorGradeConfig,
+  clip: LoadedDirectorClip | undefined,
+  zone: "exterior" | "interior",
+): { filter: string; vignetteOpacity: number } {
+  const u = resolveEffectiveColorGrade(grade, clip ?? null, zone);
+  if (!u.enabled) return { filter: "none", vignetteOpacity: 0 };
+  const brightness = clamp(1 + u.exposure * 0.52 + u.shadows * 0.14 + u.highlights * 0.06, 0.72, 1.38);
+  const contrast = clamp(u.contrast + u.clarity * 0.14 + u.filmicScurve * 0.06, 0.78, 1.45);
+  const saturate = clamp(u.saturation + u.vibrance * 0.35, 0.65, 1.55);
+  const sepia = u.temperature > 0.04 ? clamp(u.temperature * 0.22, 0, 0.22) : 0;
+  const hueRot = u.temperature < -0.04 ? clamp(u.temperature * 14, -12, 0) : 0;
+  const parts = [
+    `brightness(${brightness.toFixed(3)})`,
+    `contrast(${contrast.toFixed(3)})`,
+    `saturate(${saturate.toFixed(3)})`,
+  ];
+  if (sepia > 0.005) parts.push(`sepia(${sepia.toFixed(3)})`);
+  if (Math.abs(hueRot) > 0.2) parts.push(`hue-rotate(${hueRot.toFixed(1)}deg)`);
+  return { filter: parts.join(" "), vignetteOpacity: clamp(u.vignette * 0.9, 0, 0.55) };
+}
+
+function buildFallbackWordTimings(text: string, totalDurSec: number): WordTiming[] {
+  const words = text
+    .replace(/\s+/g, " ")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (words.length === 0 || totalDurSec <= 0.1) return [];
+  const weights = words.map((w) => {
+    const endPause = /[.!?…]$/.test(w) ? 5 : /[,;:—–]$/.test(w) ? 2.5 : 0;
+    return Math.max(2, w.length) + endPause;
+  });
+  const totalW = weights.reduce((a, b) => a + b, 0);
+  let cursor = 0;
+  return words.map((word, idx) => {
+    const start = (cursor / totalW) * totalDurSec;
+    cursor += weights[idx];
+    const end = (cursor / totalW) * totalDurSec;
+    return { word, start, end, zone: "exterior", segmentId: "preview" };
+  });
+}
+
+function findActiveSubtitleChunk(
+  timings: ReadonlyArray<WordTiming>,
+  narratorLocalSec: number,
+): { words: string[]; activeWordIdx: number } | null {
+  if (timings.length === 0 || narratorLocalSec < -0.08) return null;
+  const lastEnd = timings[timings.length - 1].end;
+  if (narratorLocalSec > lastEnd + 0.35) return null;
+
+  let activeIdx = 0;
+  for (let i = 0; i < timings.length; i++) {
+    if (narratorLocalSec >= timings[i].start - 0.04) {
+      activeIdx = i;
+    } else {
+      break;
+    }
+  }
+  const chunkSize = 4;
+  const chunkStart = Math.floor(activeIdx / chunkSize) * chunkSize;
+  const chunkEnd = Math.min(timings.length, chunkStart + chunkSize);
+  return {
+    words: timings.slice(chunkStart, chunkEnd).map((w) => w.word),
+    activeWordIdx: activeIdx - chunkStart,
+  };
+}
+
+/**
+ * Complete Full-Timeline Reels Preview Player.
+ *
+ * Plays ALL assembled shots in exact timeline order with chosen trims, butter-smooth Slow-Mo /
+ * Fast-Mo playback speeds, live color grade approximation, HUD badges, animated word-synced
+ * subtitles, IS AUTO Outro card, AND synchronized Web Audio AI Narrator + Car Engine audio —
+ * while capping active `<video>` decoders to 2 (active + preloaded next) for iOS Safari RAM safety.
+ */
+export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps> = ({
+  timeline,
+  clips,
+  shotPlan,
+  colorGrade,
+  voiceConfig,
+  voiceoverText,
+  carSoundConfig,
+  carSoundRawBuffer,
+  outroEnabled,
+  customTitle,
+  customPriceEur,
+  selectedCar,
+  zoneIndicatorEnabled,
+  subtitlesEnabled,
+  brandingEnabled,
+  onLoadFullNarration,
+  onEditShotRow,
+  onEditClip,
+  onClose,
+}) => {
+  const videoARef = useRef<HTMLVideoElement | null>(null);
+  const videoBRef = useRef<HTMLVideoElement | null>(null);
+  const slotMetaRef = useRef<[VideoSlotMeta, VideoSlotMeta]>([
+    { clipId: null, blobUrl: null },
+    { clipId: null, blobUrl: null },
+  ]);
+  const activeSlotRef = useRef<0 | 1>(0);
+  const activeSegIdxRef = useRef<number>(-1);
+
+  const scrubberRef = useRef<HTMLDivElement | null>(null);
+  const stripCardRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const rafRef = useRef<number | null>(null);
+  const lastFrameWallMsRef = useRef<number>(0);
+
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const activeAudioNodesRef = useRef<AudioBufferSourceNode[]>([]);
+  const narrationBundleRef = useRef<FullNarrationBundle | null>(null);
+
+  const [activeSlot, setActiveSlot] = useState<0 | 1>(0);
+  const [currentTime, setCurrentTime] = useState<number>(0);
+  const [isPlaying, setIsPlaying] = useState<boolean>(false);
+  const [isScrubbing, setIsScrubbing] = useState<boolean>(false);
+  const [narrationLoading, setNarrationLoading] = useState<boolean>(false);
+  const [narrationBundle, setNarrationBundle] = useState<FullNarrationBundle | null>(null);
+  const [narrationError, setNarrationError] = useState<string>("");
+
+  const hasNarrationOption =
+    voiceConfig.mode !== "human_only" &&
+    voiceConfig.aiVoiceChoice !== "none" &&
+    voiceoverText.trim().length > 0;
+  const hasEngineOption = Boolean(
+    carSoundConfig.enabled && carSoundRawBuffer && timeline.carSoundSchedule,
+  );
+
+  const [narratorAudioOn, setNarratorAudioOn] = useState<boolean>(hasNarrationOption);
+  const [engineAudioOn, setEngineAudioOn] = useState<boolean>(hasEngineOption);
+  const [clipAudioOn, setClipAudioOn] = useState<boolean>(true);
+  const [showSubtitles, setShowSubtitles] = useState<boolean>(subtitlesEnabled);
+
+  const currentTimeRef = useRef(currentTime);
+  const isPlayingRef = useRef(isPlaying);
+  const narratorAudioOnRef = useRef(narratorAudioOn);
+  const engineAudioOnRef = useRef(engineAudioOn);
+  const clipAudioOnRef = useRef(clipAudioOn);
+  const playSessionIdRef = useRef(0);
+
+  currentTimeRef.current = currentTime;
+  isPlayingRef.current = isPlaying;
+  narratorAudioOnRef.current = narratorAudioOn;
+  engineAudioOnRef.current = engineAudioOn;
+  clipAudioOnRef.current = clipAudioOn;
+
+  const clipById = useMemo(() => new Map(clips.map((c) => [c.clipId, c] as const)), [clips]);
+  const totalDuration = Math.max(0.4, timeline.totalDurationSec || timeline.bodyDurationSec || 0.4);
+  const segments = timeline.segments;
+
+  const findSegmentIndexAt = useCallback(
+    (t: number): number => {
+      if (segments.length === 0) return -1;
+      if (outroEnabled && timeline.outroDurationSec > 0 && t >= timeline.bodyDurationSec) {
+        return segments.length; // Outro pseudo-index
+      }
+      for (let i = 0; i < segments.length; i++) {
+        if (t >= segments[i].outStart && t < segments[i].outEnd) return i;
+      }
+      return t < segments[0].outStart ? 0 : segments.length - 1;
+    },
+    [outroEnabled, segments, timeline.bodyDurationSec, timeline.outroDurationSec],
+  );
+
+  const activeSegIdx = findSegmentIndexAt(currentTime);
+  const isOutroActive =
+    outroEnabled &&
+    timeline.outroDurationSec > 0 &&
+    currentTime >= timeline.bodyDurationSec &&
+    segments.length > 0;
+  const activeSeg: DirectorCutSegment | null =
+    !isOutroActive && activeSegIdx >= 0 && activeSegIdx < segments.length
+      ? segments[activeSegIdx]
+      : null;
+  const activeClip = activeSeg ? clipById.get(activeSeg.clipId) : undefined;
+
+  const getVideoEl = useCallback((slot: 0 | 1): HTMLVideoElement | null => {
+    return slot === 0 ? videoARef.current : videoBRef.current;
+  }, []);
+
+  const loadClipIntoSlot = useCallback(
+    (slot: 0 | 1, clip: LoadedDirectorClip | undefined, initialSeekSec: number) => {
+      const video = getVideoEl(slot);
+      const meta = slotMetaRef.current[slot];
+      if (!video || !clip || !clip.file) return;
+
+      if (meta.clipId === clip.clipId && meta.blobUrl) {
+        // Already loaded in this slot — seek gently if far away
+        if (video.readyState >= 1 && Math.abs(video.currentTime - initialSeekSec) > 0.14) {
+          try {
+            video.currentTime = clamp(initialSeekSec, 0, Math.max(0, (video.duration || clip.duration) - 0.04));
+          } catch {}
+        }
+        return;
+      }
+
+      // Release previous blob URL cleanly for iOS WebKit RAM safety
+      if (meta.blobUrl) {
+        try {
+          video.pause();
+          video.removeAttribute("src");
+          video.load();
+        } catch {}
+        try {
+          URL.revokeObjectURL(meta.blobUrl);
+        } catch {}
+      }
+
+      const nextUrl = URL.createObjectURL(clip.file);
+      slotMetaRef.current[slot] = { clipId: clip.clipId, blobUrl: nextUrl };
+
+      const targetSeek = clamp(initialSeekSec, 0, Math.max(0, clip.duration - 0.04));
+      const onMeta = () => {
+        video.removeEventListener("loadedmetadata", onMeta);
+        try {
+          video.currentTime = clamp(targetSeek, 0, Math.max(0, (video.duration || clip.duration) - 0.04));
+        } catch {}
+      };
+      video.addEventListener("loadedmetadata", onMeta);
+      video.src = nextUrl;
+      video.load();
+      if (video.readyState >= 1) {
+        onMeta();
+      }
+    },
+    [getVideoEl],
+  );
+
+  const syncVideosForTime = useCallback(
+    (t: number, shouldPlay: boolean) => {
+      const segIdx = findSegmentIndexAt(t);
+      const inOutro =
+        outroEnabled &&
+        timeline.outroDurationSec > 0 &&
+        t >= timeline.bodyDurationSec &&
+        segments.length > 0;
+
+      const vA = videoARef.current;
+      const vB = videoBRef.current;
+
+      if (inOutro || segIdx < 0 || segIdx >= segments.length) {
+        try {
+          vA?.pause();
+          vB?.pause();
+        } catch {}
+        activeSegIdxRef.current = segIdx;
+        return;
+      }
+
+      const seg = segments[segIdx];
+      const clip = clipById.get(seg.clipId);
+      if (!clip) return;
+
+      const localT = Math.max(0, t - seg.outStart);
+      const ramp = evaluateCinemaSpeedRamp(seg, localT);
+      const targetSrcT = clamp(ramp.srcT, 0, Math.max(0, clip.duration - 0.03));
+      const targetRate = clamp(ramp.instantaneousVelocity, 0.25, 3.0);
+
+      // Check whether this clip is already preloaded in the standby slot for 0ms cut swap!
+      let curSlot = activeSlotRef.current;
+      const standbySlot: 0 | 1 = curSlot === 0 ? 1 : 0;
+      if (
+        slotMetaRef.current[curSlot].clipId !== clip.clipId &&
+        slotMetaRef.current[standbySlot].clipId === clip.clipId
+      ) {
+        curSlot = standbySlot;
+        activeSlotRef.current = curSlot;
+        setActiveSlot(curSlot);
+      }
+
+      const nextStandby: 0 | 1 = curSlot === 0 ? 1 : 0;
+      const activeVideo = getVideoEl(curSlot);
+      const standbyVideo = getVideoEl(nextStandby);
+
+      loadClipIntoSlot(curSlot, clip, targetSrcT);
+
+      // Pause standby video and preload the NEXT distinct clip seamlessly!
+      if (standbyVideo && !standbyVideo.paused) {
+        try {
+          standbyVideo.pause();
+        } catch {}
+      }
+      const nextSeg = segments[segIdx + 1];
+      if (nextSeg && nextSeg.clipId !== clip.clipId) {
+        const nextClip = clipById.get(nextSeg.clipId);
+        if (nextClip) {
+          loadClipIntoSlot(nextStandby, nextClip, nextSeg.startSec);
+        }
+      }
+
+      if (activeVideo) {
+        // Decide clip audio mute/volume: keep speech & car_sound clips audible, duck B-roll when narrator is speaking
+        const wantsRawAudio =
+          clipAudioOnRef.current &&
+          clip.hasAudioTrack &&
+          (seg.keepOriginalAudio || seg.hasHumanSpeech || seg.audioRole === "car_sound" || !narratorAudioOnRef.current);
+        activeVideo.muted = !wantsRawAudio;
+        try {
+          activeVideo.volume =
+            seg.hasHumanSpeech || seg.audioRole === "car_sound"
+              ? 1.0
+              : narratorAudioOnRef.current
+                ? 0.16
+                : 0.72;
+          if (Math.abs(activeVideo.playbackRate - targetRate) > 0.04) {
+            activeVideo.playbackRate = targetRate;
+          }
+          (activeVideo as unknown as { preservesPitch?: boolean; webkitPreservesPitch?: boolean }).preservesPitch = true;
+          (activeVideo as unknown as { preservesPitch?: boolean; webkitPreservesPitch?: boolean }).webkitPreservesPitch = true;
+        } catch {}
+
+        const segChanged = activeSegIdxRef.current !== segIdx;
+        if (activeVideo.readyState >= 1) {
+          const drift = Math.abs(activeVideo.currentTime - targetSrcT);
+          if (!shouldPlay || segChanged || drift > 0.28) {
+            try {
+              activeVideo.currentTime = clamp(
+                targetSrcT,
+                0,
+                Math.max(0, (activeVideo.duration || clip.duration) - 0.04),
+              );
+            } catch {}
+          }
+        }
+
+        if (shouldPlay) {
+          if (activeVideo.paused) {
+            void activeVideo.play().catch(() => {
+              try {
+                activeVideo.muted = true;
+                void activeVideo.play();
+              } catch {}
+            });
+          }
+        } else if (!activeVideo.paused) {
+          try {
+            activeVideo.pause();
+          } catch {}
+        }
+      }
+
+      activeSegIdxRef.current = segIdx;
+    },
+    [
+      clipById,
+      findSegmentIndexAt,
+      getVideoEl,
+      loadClipIntoSlot,
+      outroEnabled,
+      segments,
+      timeline.bodyDurationSec,
+      timeline.outroDurationSec,
+    ],
+  );
+
+  // Web Audio helpers for synchronized Narrator + Car Engine tracks
+  const ensureAudioCtx = useCallback((): AudioContext | null => {
+    if (typeof window === "undefined") return null;
+    const AudioCtxCtor =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtxCtor) return null;
+    if (!audioCtxRef.current || audioCtxRef.current.state === "closed") {
+      audioCtxRef.current = new AudioCtxCtor();
+    }
+    if (audioCtxRef.current.state === "suspended") {
+      void audioCtxRef.current.resume().catch(() => {});
+    }
+    return audioCtxRef.current;
+  }, []);
+
+  const stopScheduledAudio = useCallback(() => {
+    for (const node of activeAudioNodesRef.current) {
+      try {
+        node.stop();
+        node.disconnect();
+      } catch {}
+    }
+    activeAudioNodesRef.current = [];
+  }, []);
+
+  const scheduleAudioTracksFrom = useCallback(
+    (startTimelineSec: number, bundle: FullNarrationBundle | null) => {
+      stopScheduledAudio();
+      const ctx = ensureAudioCtx();
+      if (!ctx || ctx.state === "closed") return;
+      const nowCtx = ctx.currentTime;
+
+      // 1. Schedule AI Narrator audio at exact `timeline.narratorStartSec`
+      if (narratorAudioOnRef.current && bundle?.audioBuffer) {
+        const narStart = timeline.narratorStartSec ?? 0.1;
+        const narBuf = bundle.audioBuffer;
+        const narEnd = narStart + narBuf.duration;
+        if (startTimelineSec < narEnd - 0.05) {
+          try {
+            const src = ctx.createBufferSource();
+            src.buffer = narBuf;
+            const gain = ctx.createGain();
+            gain.gain.value = clamp(voiceConfig.voiceBoost || 1.15, 0.6, 1.5);
+            src.connect(gain);
+            gain.connect(ctx.destination);
+            if (startTimelineSec <= narStart) {
+              src.start(nowCtx + (narStart - startTimelineSec), 0);
+            } else {
+              const offset = startTimelineSec - narStart;
+              src.start(nowCtx, offset, Math.max(0.05, narBuf.duration - offset));
+            }
+            activeAudioNodesRef.current.push(src);
+          } catch {}
+        }
+      }
+
+      // 2. Schedule Car Engine / Exhaust audio at exact `timeline.carSoundSchedule`
+      if (engineAudioOnRef.current && carSoundRawBuffer && timeline.carSoundSchedule?.enabled) {
+        const sched = timeline.carSoundSchedule;
+        const effWin = resolveEffectiveCarSoundWindows(carSoundConfig);
+        const engineGainVal = clamp(carSoundConfig.volume || 1.0, 0.25, 1.4);
+
+        const schedulePiece = (
+          outStartSec: number,
+          srcStartSec: number,
+          srcEndSec: number,
+        ) => {
+          const pieceDur = Math.max(0.1, srcEndSec - srcStartSec);
+          const pieceOutEnd = outStartSec + pieceDur;
+          if (startTimelineSec >= pieceOutEnd - 0.04) return;
+          try {
+            const src = ctx.createBufferSource();
+            src.buffer = carSoundRawBuffer;
+            const gain = ctx.createGain();
+            gain.gain.value = engineGainVal;
+            src.connect(gain);
+            gain.connect(ctx.destination);
+            if (startTimelineSec <= outStartSec) {
+              src.start(nowCtx + (outStartSec - startTimelineSec), srcStartSec, pieceDur);
+            } else {
+              const delta = startTimelineSec - outStartSec;
+              src.start(nowCtx, srcStartSec + delta, Math.max(0.05, pieceDur - delta));
+            }
+            activeAudioNodesRef.current.push(src);
+          } catch {}
+        };
+
+        if (effWin.kind === "splice" && effWin.startup && effWin.rev) {
+          const stDur = Math.max(0.2, effWin.startup.endSec - effWin.startup.startSec);
+          schedulePiece(sched.outStart, effWin.startup.startSec, effWin.startup.endSec);
+          schedulePiece(
+            sched.outStart + Math.max(0.1, stDur - 0.12),
+            effWin.rev.startSec,
+            effWin.rev.endSec,
+          );
+        } else {
+          schedulePiece(sched.outStart, sched.srcTrimStart, sched.srcTrimEnd);
+        }
+      }
+    },
+    [
+      carSoundConfig,
+      carSoundRawBuffer,
+      ensureAudioCtx,
+      stopScheduledAudio,
+      timeline.carSoundSchedule,
+      timeline.narratorStartSec,
+      voiceConfig.voiceBoost,
+    ],
+  );
+
+  const pauseFullPlayback = useCallback(() => {
+    playSessionIdRef.current++;
+    stopScheduledAudio();
+    try {
+      videoARef.current?.pause();
+      videoBRef.current?.pause();
+    } catch {}
+    setIsPlaying(false);
+  }, [stopScheduledAudio]);
+
+  const startFullPlayback = useCallback(
+    async (fromSec?: number) => {
+      const startAt =
+        fromSec !== undefined
+          ? clamp(fromSec, 0, Math.max(0, totalDuration - 0.05))
+          : currentTimeRef.current >= totalDuration - 0.12
+            ? 0
+            : currentTimeRef.current;
+
+      const mySession = ++playSessionIdRef.current;
+      // Unlock Web Audio synchronously inside click/tap gesture (critical for iOS Safari!)
+      const ctx = ensureAudioCtx();
+
+      let bundle = narrationBundleRef.current;
+      if (narratorAudioOnRef.current && hasNarrationOption && !bundle) {
+        setNarrationLoading(true);
+        setNarrationError("");
+        try {
+          bundle = await onLoadFullNarration();
+          if (bundle) {
+            narrationBundleRef.current = bundle;
+            setNarrationBundle(bundle);
+          }
+        } catch (err) {
+          setNarrationError(
+            err instanceof Error ? err.message : "Грешка при зареждане на гласа на диктора.",
+          );
+        } finally {
+          setNarrationLoading(false);
+        }
+      }
+
+      if (playSessionIdRef.current !== mySession) return;
+      if (ctx && ctx.state === "suspended") {
+        try {
+          await ctx.resume();
+        } catch {}
+      }
+
+      currentTimeRef.current = startAt;
+      setCurrentTime(startAt);
+      lastFrameWallMsRef.current = performance.now();
+      setIsPlaying(true);
+      syncVideosForTime(startAt, true);
+      scheduleAudioTracksFrom(startAt, bundle);
+    },
+    [
+      ensureAudioCtx,
+      hasNarrationOption,
+      onLoadFullNarration,
+      scheduleAudioTracksFrom,
+      syncVideosForTime,
+      totalDuration,
+    ],
+  );
+
+  const seekFullTimeline = useCallback(
+    (targetSec: number, keepPlayingState = isPlayingRef.current) => {
+      const clamped = clamp(targetSec, 0, totalDuration);
+      currentTimeRef.current = clamped;
+      setCurrentTime(clamped);
+      lastFrameWallMsRef.current = performance.now();
+      if (keepPlayingState) {
+        syncVideosForTime(clamped, true);
+        scheduleAudioTracksFrom(clamped, narrationBundleRef.current);
+      } else {
+        stopScheduledAudio();
+        syncVideosForTime(clamped, false);
+      }
+    },
+    [scheduleAudioTracksFrom, stopScheduledAudio, syncVideosForTime, totalDuration],
+  );
+
+  const jumpToSegment = useCallback(
+    (targetIdx: number) => {
+      if (segments.length === 0) return;
+      const maxIdx = outroEnabled && timeline.outroDurationSec > 0 ? segments.length : segments.length - 1;
+      const clampedIdx = clamp(targetIdx, 0, maxIdx);
+      const targetSec =
+        clampedIdx >= segments.length ? timeline.bodyDurationSec + 0.02 : segments[clampedIdx].outStart + 0.01;
+      seekFullTimeline(targetSec, isPlayingRef.current);
+    },
+    [outroEnabled, seekFullTimeline, segments, timeline.bodyDurationSec, timeline.outroDurationSec],
+  );
+
+  // Initial mount: prime first & second clip frames immediately
+  useEffect(() => {
+    syncVideosForTime(0, false);
+  }, [syncVideosForTime]);
+
+  // Cleanup blob URLs, decoders, timers & AudioContext on unmount
+  useEffect(() => {
+    return () => {
+      playSessionIdRef.current++;
+      if (rafRef.current !== null) {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      stopScheduledAudio();
+      if (audioCtxRef.current) {
+        try {
+          void audioCtxRef.current.close();
+        } catch {}
+        audioCtxRef.current = null;
+      }
+      const [mA, mB] = slotMetaRef.current;
+      if (videoARef.current) releaseVideoElementDecoder(videoARef.current, mA.blobUrl ?? undefined);
+      else if (mA.blobUrl) URL.revokeObjectURL(mA.blobUrl);
+      if (videoBRef.current) releaseVideoElementDecoder(videoBRef.current, mB.blobUrl ?? undefined);
+      else if (mB.blobUrl) URL.revokeObjectURL(mB.blobUrl);
+      slotMetaRef.current = [
+        { clipId: null, blobUrl: null },
+        { clipId: null, blobUrl: null },
+      ];
+    };
+  }, [stopScheduledAudio]);
+
+  // Master 60fps playback clock
+  useEffect(() => {
+    if (!isPlaying) {
+      if (rafRef.current !== null) {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      return;
+    }
+
+    lastFrameWallMsRef.current = performance.now();
+    const tick = (nowMs: number) => {
+      const dt = Math.min(0.12, Math.max(0, (nowMs - lastFrameWallMsRef.current) / 1000));
+      lastFrameWallMsRef.current = nowMs;
+      const nextT = currentTimeRef.current + dt;
+      if (nextT >= totalDuration) {
+        currentTimeRef.current = totalDuration;
+        setCurrentTime(totalDuration);
+        pauseFullPlayback();
+        return;
+      }
+      currentTimeRef.current = nextT;
+      setCurrentTime(nextT);
+      syncVideosForTime(nextT, true);
+      rafRef.current = window.requestAnimationFrame(tick);
+    };
+
+    rafRef.current = window.requestAnimationFrame(tick);
+    return () => {
+      if (rafRef.current !== null) {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+    };
+  }, [isPlaying, pauseFullPlayback, syncVideosForTime, totalDuration]);
+
+  // Re-sync live audio immediately if user toggles Narrator / Engine / Clip Audio while playing
+  useEffect(() => {
+    if (!isPlayingRef.current) return;
+    if (narratorAudioOn && hasNarrationOption && !narrationBundleRef.current) {
+      void startFullPlayback(currentTimeRef.current);
+    } else {
+      scheduleAudioTracksFrom(currentTimeRef.current, narrationBundleRef.current);
+      syncVideosForTime(currentTimeRef.current, true);
+    }
+  }, [narratorAudioOn, engineAudioOn, clipAudioOn, hasNarrationOption, scheduleAudioTracksFrom, startFullPlayback, syncVideosForTime]);
+
+  // Auto-scroll active shot card into view cleanly
+  useEffect(() => {
+    const card = stripCardRefs.current[activeSegIdx];
+    if (card && typeof card.scrollIntoView === "function") {
+      try {
+        card.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
+      } catch {}
+    }
+  }, [activeSegIdx]);
+
+  // Keyboard shortcuts (Escape = close, Space = play/pause, ←/→ = prev/next shot)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        pauseFullPlayback();
+        onClose();
+      } else if (e.code === "Space") {
+        e.preventDefault();
+        if (isPlayingRef.current) pauseFullPlayback();
+        else void startFullPlayback();
+      } else if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        jumpToSegment(Math.max(0, activeSegIdxRef.current - 1));
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        jumpToSegment(activeSegIdxRef.current + 1);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [jumpToSegment, onClose, pauseFullPlayback, startFullPlayback]);
+
+  // Pointer scrubbing on multi-shot timeline bar
+  const clientXToTimelineSec = useCallback(
+    (clientX: number): number => {
+      const el = scrubberRef.current;
+      if (!el) return 0;
+      const rect = el.getBoundingClientRect();
+      const ratio = clamp((clientX - rect.left) / Math.max(1, rect.width), 0, 1);
+      return ratio * totalDuration;
+    },
+    [totalDuration],
+  );
+
+  const handleScrubDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setIsScrubbing(true);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {}
+    seekFullTimeline(clientXToTimelineSec(e.clientX), isPlayingRef.current);
+  };
+
+  const handleScrubMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!isScrubbing) return;
+    e.preventDefault();
+    seekFullTimeline(clientXToTimelineSec(e.clientX), isPlayingRef.current);
+  };
+
+  const handleScrubUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!isScrubbing) return;
+    setIsScrubbing(false);
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {}
+  };
+
+  // Resolve visual overlays for current frame
+  const activeRamp = useMemo(() => {
+    if (!activeSeg) return null;
+    return evaluateCinemaSpeedRamp(activeSeg, Math.max(0, currentTime - activeSeg.outStart));
+  }, [activeSeg, currentTime]);
+
+  const activeVision = useMemo(() => {
+    if (!activeSeg || !activeClip) return null;
+    return resolveClipActiveVisionAtTime(activeClip, activeRamp?.srcT ?? activeSeg.startSec);
+  }, [activeClip, activeRamp, activeSeg]);
+
+  const activeZone: "exterior" | "interior" =
+    activeVision?.zone === "interior" || activeSeg?.zone === "interior" ? "interior" : "exterior";
+
+  const cssGrade = useMemo(
+    () => buildCssGradeFilter(colorGrade, activeClip, activeZone),
+    [activeClip, activeZone, colorGrade],
+  );
+
+  const liveWordTimings = useMemo(() => {
+    if (narrationBundle?.wordTimings && narrationBundle.wordTimings.length > 0) {
+      return narrationBundle.wordTimings;
+    }
+    const narStart = timeline.narratorStartSec ?? 0.1;
+    const estDur = Math.max(1.5, timeline.bodyDurationSec - narStart - 0.25);
+    return buildFallbackWordTimings(voiceoverText, estDur);
+  }, [narrationBundle, timeline.bodyDurationSec, timeline.narratorStartSec, voiceoverText]);
+
+  const activeSubtitleChunk = useMemo(() => {
+    if (!showSubtitles || isOutroActive || !hasNarrationOption) return null;
+    const narStart = timeline.narratorStartSec ?? 0.1;
+    return findActiveSubtitleChunk(liveWordTimings, currentTime - narStart);
+  }, [currentTime, hasNarrationOption, isOutroActive, liveWordTimings, showSubtitles, timeline.narratorStartSec]);
+
+  // Subtle entrance transition & cinema zoom motion per segment
+  const segLocalT = activeSeg ? Math.max(0, currentTime - activeSeg.outStart) : 0;
+  const enterProgress = activeSeg && activeSeg.transitionIn !== "none" ? clamp(segLocalT / 0.22, 0, 1) : 1;
+  const kenBurnsScale = activeRamp
+    ? 1.0 + activeRamp.normalizedProgress * 0.045 + (1 - enterProgress) * (activeSeg?.transitionIn === "whip_zoom" ? 0.06 : 0)
+    : 1;
+  const videoTransform = `scale(${kenBurnsScale.toFixed(4)})`;
+  const videoObjectPos = activeSeg
+    ? `${Math.round(clamp(activeSeg.cropXRatio ?? 0.5, 0.1, 0.9) * 100)}% ${Math.round(clamp(activeSeg.cropYRatio ?? 0.52, 0.2, 0.8) * 100)}%`
+    : "50% 50%";
+
+  const playheadPct = clamp((currentTime / totalDuration) * 100, 0, 100);
+  const totalShotCount = segments.length + (outroEnabled && timeline.outroDurationSec > 0 ? 1 : 0);
+
+  // Map current segment back to ShotPlan row index (for 1-tap "Редактирай този кадър")
+  const activeShotPlanRowIdx = useMemo(() => {
+    if (!activeSeg || !shotPlan || shotPlan.length === 0) return -1;
+    if (
+      typeof activeSeg.narrationSlot === "number" &&
+      activeSeg.narrationSlot >= 0 &&
+      activeSeg.narrationSlot < shotPlan.length
+    ) {
+      return activeSeg.narrationSlot;
+    }
+    return shotPlan.findIndex((r) => r.clipIds.includes(activeSeg.clipId));
+  }, [activeSeg, shotPlan]);
+
+  const displayTitle = customTitle.trim() || selectedCar?.title || IS_AUTO_DEALER.name;
+  const displayPrice =
+    customPriceEur > 0
+      ? `${Math.round(customPriceEur).toLocaleString("bg-BG")} €`
+      : selectedCar?.priceEur
+        ? `${Math.round(selectedCar.priceEur).toLocaleString("bg-BG")} €`
+        : "";
+
+  const modalContent = (
+    <div
+      id="full-timeline-player-backdrop"
+      className="full-player-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Цял видео плеър — преглед на цялото видео"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) {
+          pauseFullPlayback();
+          onClose();
+        }
+      }}
+    >
+      <div id="full-timeline-player-card" className="full-player-card">
+        {/* Top Header */}
+        <div className="full-player-header">
+          <div className="full-player-title-group">
+            <div className="full-player-title">
+              <Tv size={16} style={{ color: "var(--brand-crimson)", flexShrink: 0 }} />
+              <strong>Цял видео плеър — Пълен преглед</strong>
+              <span className="full-player-meta-pill">
+                {segments.length} кадъра • {totalDuration.toFixed(1)}s
+              </span>
+            </div>
+            <span className="full-player-subtitle">
+              Всички кадри, Slow-Mo / Fast-Mo, цветове, субтитри и глас на диктора в реално време
+            </span>
+          </div>
+
+          <div className="full-player-header-actions">
+            {activeSeg && (onEditShotRow || onEditClip) && (
+              <button
+                type="button"
+                id="btn-full-player-edit-active-shot"
+                className="btn btn-secondary btn-sm"
+                onClick={() => {
+                  pauseFullPlayback();
+                  onClose();
+                  if (activeShotPlanRowIdx >= 0 && onEditShotRow) {
+                    onEditShotRow(activeShotPlanRowIdx);
+                  } else if (onEditClip) {
+                    onEditClip(activeSeg.clipIndex);
+                  }
+                }}
+                title="Отвори този кадър за фина настройка на секунди и скорост"
+              >
+                <Scissors size={13} /> Редактирай кадър #{activeSeg.idx + 1}
+              </button>
+            )}
+            <button
+              type="button"
+              id="btn-close-full-player"
+              className="btn btn-ghost btn-sm"
+              onClick={() => {
+                pauseFullPlayback();
+                onClose();
+              }}
+              aria-label="Затвори целия плеър"
+            >
+              <X size={16} />
+            </button>
+          </div>
+        </div>
+
+        {/* Main 9:16 Reels Viewport + Side/Bottom Controls */}
+        <div className="full-player-body">
+          <div className="full-player-stage-col">
+            <div
+              className="full-player-viewport"
+              onClick={() => {
+                if (isPlaying) pauseFullPlayback();
+                else void startFullPlayback();
+              }}
+            >
+              {/* Dual-Video Pool (max 2 hardware decoders for iOS Safari safety) */}
+              <video
+                ref={videoARef}
+                className="full-player-video"
+                playsInline
+                preload="auto"
+                style={{
+                  opacity: !isOutroActive && activeSlot === 0 ? Math.max(0.25, enterProgress) : 0,
+                  zIndex: activeSlot === 0 ? 2 : 1,
+                  filter: cssGrade.filter,
+                  transform: activeSlot === 0 ? videoTransform : "none",
+                  objectPosition: videoObjectPos,
+                }}
+              />
+              <video
+                ref={videoBRef}
+                className="full-player-video"
+                playsInline
+                preload="auto"
+                style={{
+                  opacity: !isOutroActive && activeSlot === 1 ? Math.max(0.25, enterProgress) : 0,
+                  zIndex: activeSlot === 1 ? 2 : 1,
+                  filter: cssGrade.filter,
+                  transform: activeSlot === 1 ? videoTransform : "none",
+                  objectPosition: videoObjectPos,
+                }}
+              />
+
+              {/* Cinema Vignette */}
+              {!isOutroActive && cssGrade.vignetteOpacity > 0.02 && (
+                <div
+                  className="full-player-vignette"
+                  style={{
+                    background: `radial-gradient(circle at center, transparent 52%, rgba(0,0,0,${cssGrade.vignetteOpacity.toFixed(2)}) 100%)`,
+                  }}
+                />
+              )}
+
+              {/* IS AUTO Outro Card Preview */}
+              {isOutroActive && (
+                <div className="full-player-outro">
+                  <span className="full-player-outro-brand">{IS_AUTO_DEALER.name}</span>
+                  <h3 className="full-player-outro-title">{displayTitle}</h3>
+                  {displayPrice && <div className="full-player-outro-price">{displayPrice}</div>}
+                  <div className="full-player-outro-divider" />
+                  <div className="full-player-outro-contact">{IS_AUTO_DEALER.phone}</div>
+                  <div className="full-player-outro-addr">{IS_AUTO_DEALER.address}</div>
+                </div>
+              )}
+
+              {/* Top HUD inside 9:16 frame */}
+              {!isOutroActive && activeSeg && (
+                <div className="full-player-hud-top">
+                  <div className="full-player-hud-left">
+                    {brandingEnabled && (
+                      <span className="full-player-brand-pill">IS AUTO</span>
+                    )}
+                    {zoneIndicatorEnabled && (
+                      <span className={`full-player-zone-pill ${activeZone}`}>
+                        {activeZone === "interior" ? "🛋️" : "☀"}{" "}
+                        {activeVision?.exactBadgeBg ||
+                          formatShortZoneBadge(activeZone, activeSeg.shotTag)}
+                      </span>
+                    )}
+                  </div>
+                  <div className="full-player-hud-right">
+                    <span className="full-player-shot-pill">
+                      {activeSegIdx + 1}/{segments.length}
+                    </span>
+                    {activeRamp && Math.abs(activeRamp.instantaneousVelocity - 1.0) >= 0.08 && (
+                      <span
+                        className={`full-player-speed-hud ${
+                          activeRamp.instantaneousVelocity < 0.95 ? "slow" : "fast"
+                        }`}
+                      >
+                        {formatSpeedLabelBg(activeRamp.instantaneousVelocity)}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Live Animated Reels Subtitles */}
+              {activeSubtitleChunk && (
+                <div className="full-player-subtitles" aria-live="polite">
+                  {activeSubtitleChunk.words.map((w, wi) => (
+                    <span
+                      key={`${w}-${wi}`}
+                      className={
+                        wi === activeSubtitleChunk.activeWordIdx
+                          ? "full-player-sub-word active"
+                          : "full-player-sub-word"
+                      }
+                    >
+                      {w}
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              {/* Center Play / Loading Overlay */}
+              {!isPlaying && !narrationLoading && (
+                <button
+                  type="button"
+                  className="full-player-center-play"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void startFullPlayback();
+                  }}
+                  aria-label="Пусни цялото видео"
+                >
+                  <Play size={30} fill="currentColor" />
+                </button>
+              )}
+
+              {narrationLoading && (
+                <div className="full-player-loading-badge">
+                  <Loader2 size={15} className="spin" /> Синтезирам гласа на диктора...
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Right / Bottom Timeline, Controls & Clickable Shot Strip */}
+          <div className="full-player-controls-col">
+            {/* Active Shot Info Card */}
+            <div className="full-player-now-playing">
+              <div className="full-player-now-row">
+                <span className="full-player-now-label">
+                  {isOutroActive
+                    ? "🏁 Финална визитка IS AUTO"
+                    : activeSeg
+                      ? `🎬 Кадър #${activeSeg.idx + 1} • ${activeSeg.shotLabelBg}`
+                      : "Готов за преглед"}
+                </span>
+                <span className="full-player-clock">
+                  {formatClock(currentTime)} / {formatClock(totalDuration)}
+                </span>
+              </div>
+              {activeSeg?.narrationText && (
+                <p className="full-player-now-narration">„{activeSeg.narrationText}“</p>
+              )}
+              {narrationError && <p className="full-player-err">{narrationError}</p>}
+            </div>
+
+            {/* Proportional Color-Coded Multi-Shot Timeline Scrubber */}
+            <div className="full-player-scrubber-wrap">
+              <div
+                ref={scrubberRef}
+                id="full-player-timeline-scrubber"
+                className={`full-player-scrubber ${isScrubbing ? "dragging" : ""}`}
+                onPointerDown={handleScrubDown}
+                onPointerMove={handleScrubMove}
+                onPointerUp={handleScrubUp}
+                onPointerCancel={handleScrubUp}
+                role="slider"
+                aria-label="Времева линия на цялото видео"
+                aria-valuemin={0}
+                aria-valuemax={Math.round(totalDuration * 10) / 10}
+                aria-valuenow={Math.round(currentTime * 10) / 10}
+              >
+                {segments.map((seg) => {
+                  const leftPct = (seg.outStart / totalDuration) * 100;
+                  const widthPct = Math.max(1.2, ((seg.outEnd - seg.outStart) / totalDuration) * 100);
+                  const kind =
+                    seg.audioRole === "car_sound"
+                      ? "engine"
+                      : seg.zone === "interior"
+                        ? "interior"
+                        : "exterior";
+                  const isActiveSeg = !isOutroActive && activeSeg?.idx === seg.idx;
+                  return (
+                    <div
+                      key={`${seg.idx}-${seg.clipId}`}
+                      className={`full-player-seg-block ${kind} ${isActiveSeg ? "active" : ""}`}
+                      style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                      title={`#${seg.idx + 1} ${seg.shotLabelBg} (${seg.outStart.toFixed(1)}–${seg.outEnd.toFixed(1)}s • ${seg.speed}×)`}
+                    >
+                      <span>{seg.idx + 1}</span>
+                    </div>
+                  );
+                })}
+                {outroEnabled && timeline.outroDurationSec > 0 && (
+                  <div
+                    className={`full-player-seg-block outro ${isOutroActive ? "active" : ""}`}
+                    style={{
+                      left: `${(timeline.bodyDurationSec / totalDuration) * 100}%`,
+                      width: `${Math.max(2, (timeline.outroDurationSec / totalDuration) * 100)}%`,
+                    }}
+                    title="IS AUTO Визитка"
+                  >
+                    <span>END</span>
+                  </div>
+                )}
+                <div className="full-player-playhead" style={{ left: `${playheadPct}%` }}>
+                  <span className="full-player-playhead-dot" />
+                </div>
+              </div>
+            </div>
+
+            {/* Primary Transport Row with Prev/Next Shot */}
+            <div className="full-player-transport">
+              <button
+                type="button"
+                id="btn-full-player-restart"
+                className="btn btn-ghost btn-sm"
+                onClick={() => seekFullTimeline(0, isPlaying)}
+                title="Върни от началото (0:00)"
+              >
+                <RotateCcw size={14} />
+              </button>
+
+              <button
+                type="button"
+                id="btn-full-player-prev-shot"
+                className="btn btn-secondary btn-sm"
+                disabled={activeSegIdx <= 0}
+                onClick={() => jumpToSegment(activeSegIdx - 1)}
+                title="Предишен кадър (←)"
+              >
+                <SkipBack size={14} /> Предишен
+              </button>
+
+              <button
+                type="button"
+                id="btn-full-player-play-toggle"
+                className="btn btn-primary btn-sm full-player-play-btn"
+                disabled={narrationLoading || segments.length === 0}
+                onClick={() => {
+                  if (isPlaying) pauseFullPlayback();
+                  else void startFullPlayback();
+                }}
+              >
+                {narrationLoading ? (
+                  <>
+                    <Loader2 size={15} className="spin" /> Зареждам...
+                  </>
+                ) : isPlaying ? (
+                  <>
+                    <Pause size={15} /> Пауза
+                  </>
+                ) : (
+                  <>
+                    <Play size={15} fill="currentColor" /> Пусни цялото видео
+                  </>
+                )}
+              </button>
+
+              <button
+                type="button"
+                id="btn-full-player-next-shot"
+                className="btn btn-secondary btn-sm"
+                disabled={activeSegIdx >= totalShotCount - 1}
+                onClick={() => jumpToSegment(activeSegIdx + 1)}
+                title="Следващ кадър (→)"
+              >
+                Следващ <SkipForward size={14} />
+              </button>
+            </div>
+
+            {/* Audio & Overlay Track Toggles */}
+            <div className="full-player-audio-toggles">
+              {hasNarrationOption && (
+                <button
+                  type="button"
+                  className={`btn btn-sm ${narratorAudioOn ? "btn-secondary" : "btn-ghost"}`}
+                  onClick={() => setNarratorAudioOn((v) => !v)}
+                  title="Включи/изключи гласа на AI диктора"
+                >
+                  {narratorAudioOn ? <Mic size={13} /> : <MicOff size={13} />}
+                  Диктор: {narratorAudioOn ? "ВКЛ" : "ИЗКЛ"}
+                </button>
+              )}
+
+              {hasEngineOption && (
+                <button
+                  type="button"
+                  className={`btn btn-sm ${engineAudioOn ? "btn-secondary" : "btn-ghost"}`}
+                  onClick={() => setEngineAudioOn((v) => !v)}
+                  title="Включи/изключи звука на двигателя"
+                >
+                  <Flame size={13} />
+                  Двигател: {engineAudioOn ? "ВКЛ" : "ИЗКЛ"}
+                </button>
+              )}
+
+              <button
+                type="button"
+                className={`btn btn-sm ${clipAudioOn ? "btn-secondary" : "btn-ghost"}`}
+                onClick={() => setClipAudioOn((v) => !v)}
+                title="Включи/изключи оригиналния звук на клиповете"
+              >
+                {clipAudioOn ? <Volume2 size={13} /> : <VolumeX size={13} />}
+                Клип звук: {clipAudioOn ? "ВКЛ" : "ИЗКЛ"}
+              </button>
+
+              {hasNarrationOption && (
+                <button
+                  type="button"
+                  className={`btn btn-sm ${showSubtitles ? "btn-secondary" : "btn-ghost"}`}
+                  onClick={() => setShowSubtitles((v) => !v)}
+                  title="Покажи/скрий субтитрите в прегледа"
+                >
+                  <Subtitles size={13} />
+                  Субтитри: {showSubtitles ? "ВКЛ" : "ИЗКЛ"}
+                </button>
+              )}
+            </div>
+
+            {/* Scrollable Interactive Shot Cards Strip */}
+            <div className="full-player-strip-wrap">
+              <div className="full-player-strip-header">
+                <span>Кадри във видеото ({segments.length}) — кликни за скок:</span>
+                <div className="full-player-strip-arrows">
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    disabled={activeSegIdx <= 0}
+                    onClick={() => jumpToSegment(activeSegIdx - 1)}
+                    aria-label="Предишен кадър"
+                  >
+                    <ChevronLeft size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    disabled={activeSegIdx >= totalShotCount - 1}
+                    onClick={() => jumpToSegment(activeSegIdx + 1)}
+                    aria-label="Следващ кадър"
+                  >
+                    <ChevronRight size={13} />
+                  </button>
+                </div>
+              </div>
+
+              <div className="full-player-shot-strip">
+                {segments.map((seg, i) => {
+                  const cl = clipById.get(seg.clipId);
+                  const isActive = !isOutroActive && activeSegIdx === i;
+                  const speedText =
+                    seg.manualSpeedLocked || Math.abs(seg.speed - 1.0) >= 0.08
+                      ? formatSpeedLabelBg(seg.speed)
+                      : null;
+                  const tagText = seg.shotTag ? PHOTO_SHOT_LABELS_BG[seg.shotTag] : `Клип #${seg.clipIndex + 1}`;
+                  return (
+                    <button
+                      key={`${seg.idx}-${seg.clipId}`}
+                      ref={(el) => {
+                        stripCardRefs.current[i] = el;
+                      }}
+                      type="button"
+                      className={`full-player-shot-card ${isActive ? "active" : ""}`}
+                      onClick={() => jumpToSegment(i)}
+                    >
+                      <div className="full-player-shot-thumb-wrap">
+                        {cl?.thumbDataUrl && (
+                          <img src={cl.thumbDataUrl} alt="" className="full-player-shot-thumb" />
+                        )}
+                        <span className="full-player-shot-num">#{i + 1}</span>
+                        {speedText && (
+                          <span
+                            className={`full-player-shot-speed ${
+                              seg.speed < 0.95 ? "slow" : seg.speed > 1.15 ? "fast" : "normal"
+                            }`}
+                          >
+                            <Gauge size={9} /> {speedText.replace(" Slow-Mo", "").replace(" Fast-Mo", "")}
+                          </span>
+                        )}
+                      </div>
+                      <div className="full-player-shot-meta">
+                        <span className="full-player-shot-tag">{tagText}</span>
+                        <span className="full-player-shot-time">
+                          {seg.outStart.toFixed(1)}–{seg.outEnd.toFixed(1)}s
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+
+  return typeof document !== "undefined" ? createPortal(modalContent, document.body) : modalContent;
+};

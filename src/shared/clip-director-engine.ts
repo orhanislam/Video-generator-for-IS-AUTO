@@ -319,6 +319,8 @@ export interface ClipOpticalSummary {
   autoTrimApplied?: boolean;
   /** Set true when the user manually selected [trimStartSec, trimEndSec] in the clip player or trim inputs. */
   manualTrimLocked?: boolean;
+  /** Optional user-picked playback speed (0.25x..3.0x) for butter-smooth slow-mo or fast-mo on this clip. */
+  customSpeed?: number;
   // Video & Interior Vision Recognition fields
   zone?: PhotoZone;
   zoneConfidence?: number;
@@ -538,6 +540,8 @@ export interface DirectorCutSegment {
   startSec: number;
   endSec: number;
   speed: number;
+  /** True when the user explicitly locked slow-mo / fast-mo speed for this shot or clip. */
+  manualSpeedLocked?: boolean;
   speedRamp?: SpeedRampStyle;
   zone?: PhotoZone;
   shotTag?: PhotoShotTag;
@@ -572,6 +576,8 @@ export interface DirectorShotPlanRow {
   trimStartSec?: number;
   /** Optional user-picked source clip end second ("До") locked for this specific shot row. */
   trimEndSec?: number;
+  /** Optional user-picked playback speed (0.25x..3.0x) for butter-smooth slow-mo or fast-mo on this shot row. */
+  speed?: number;
 }
 
 export interface CarSoundSchedule {
@@ -3429,6 +3435,7 @@ export function buildAllClipsTimeline(params: {
       overrideZone?: PhotoZone;
       overrideShotTag?: PhotoShotTag;
       overrideTrimRange?: { startSec: number; endSec: number };
+      overrideSpeed?: number;
       isContinuationCut?: boolean;
       altCropOffset?: number;
       avoidRanges?: ReadonlyArray<{ startSec: number; endSec: number }>;
@@ -3441,6 +3448,28 @@ export function buildAllClipsTimeline(params: {
       Boolean(clip.engineEventRole && clip.engineEventRole !== "none") &&
       !clipIsSpeech;
     const clipIsCarSound = !opts?.isContinuationCut && isClipCarSound(clip);
+
+    const resolveManualSpeed = (): number | undefined => {
+      if (clipIsSpeech || clipIsCarSound) return undefined;
+      if (
+        typeof opts?.overrideSpeed === "number" &&
+        Number.isFinite(opts.overrideSpeed) &&
+        opts.overrideSpeed >= 0.25 &&
+        opts.overrideSpeed <= 3.0
+      ) {
+        return round2(clamp(opts.overrideSpeed, 0.25, 3.0));
+      }
+      if (
+        typeof clip.customSpeed === "number" &&
+        Number.isFinite(clip.customSpeed) &&
+        clip.customSpeed >= 0.25 &&
+        clip.customSpeed <= 3.0
+      ) {
+        return round2(clamp(clip.customSpeed, 0.25, 3.0));
+      }
+      return undefined;
+    };
+    const manualSpeed = resolveManualSpeed();
 
     const userMinStart = clamp(clip.trimStartSec, 0, Math.max(0, clip.duration - 0.3));
     const userMaxEnd = clamp(
@@ -3573,11 +3602,11 @@ export function buildAllClipsTimeline(params: {
       const refined = resolveCropInWindow(clip, startSec, endSec);
       segCropX = refined.cropXRatio;
       segCropY = refined.cropYRatio;
-      speed = 1.0;
+      speed = manualSpeed ?? 1.0;
     } else if (ai && !opts?.isContinuationCut) {
       startSec = clamp(ai.startSec, userMinStart, Math.max(userMinStart, userMaxEnd - 0.6));
       endSec = clamp(ai.endSec, startSec + 0.6, userMaxEnd);
-      speed = clamp(ai.speed ?? 1.0, 0.85, 1.25);
+      speed = manualSpeed ?? clamp(ai.speed ?? 1.0, 0.85, 1.25);
     } else if (isAutoManagedTrim || opts?.isContinuationCut || opts?.anchorKeyframeSec != null) {
       const bestWin = selectFeatureMatchedSubwindow(
         clip,
@@ -3592,14 +3621,14 @@ export function buildAllClipsTimeline(params: {
       endSec = bestWin.endSec;
       segCropX = bestWin.cropXRatio;
       segCropY = bestWin.cropYRatio;
-      speed = 1.0;
+      speed = manualSpeed ?? 1.0;
     } else {
       if (clip.qualityTimeline && clip.qualityTimeline.length >= 3) {
         const refined = resolveCropInWindow(clip, userMinStart, userMaxEnd);
         segCropX = refined.cropXRatio;
         segCropY = refined.cropYRatio;
       }
-      speed = 1.0;
+      speed = manualSpeed ?? 1.0;
     }
 
     if (opts?.altCropOffset) {
@@ -3642,6 +3671,7 @@ export function buildAllClipsTimeline(params: {
         startSec: round2(startSec),
         endSec: round2(endSec),
         speed: round2(speed),
+        ...(manualSpeed !== undefined ? { manualSpeedLocked: true } : {}),
         zone: resolvedZone,
         shotTag: resolvedTag,
         framing: ai?.framing || clip.recommendedFraming,
@@ -3820,6 +3850,7 @@ export function buildAllClipsTimeline(params: {
         zone: PhotoZone;
         shotTag: PhotoShotTag | undefined;
         overrideTrimRange?: { startSec: number; endSec: number };
+        overrideSpeed?: number;
         isContinuation: boolean;
       }
 
@@ -3846,6 +3877,14 @@ export function buildAllClipsTimeline(params: {
           Number.isFinite(planRow.trimStartSec) &&
           Number.isFinite(planRow.trimEndSec) &&
           planRow.trimEndSec > planRow.trimStartSec + 0.25;
+        const hasRowSpeed =
+          typeof planRow.speed === "number" &&
+          Number.isFinite(planRow.speed) &&
+          planRow.speed >= 0.25 &&
+          planRow.speed <= 3.0;
+        const rowOverrideSpeed = hasRowSpeed
+          ? round2(clamp(planRow.speed!, 0.25, 3.0))
+          : undefined;
         for (let ciIdx = 0; ciIdx < planRow.clipIndices.length; ciIdx++) {
           const wantedIdx = planRow.clipIndices[ciIdx];
           const cl = brollClips.find((c) => c.clipIndex === wantedIdx);
@@ -3881,6 +3920,7 @@ export function buildAllClipsTimeline(params: {
             zone: cl.zone || inferZoneFromShotTag(cl.shotTag) || allSlots[si].zone,
             shotTag: ev.matchedShotTag ?? cl.shotTag,
             overrideTrimRange: rowOverrideTrim,
+            overrideSpeed: rowOverrideSpeed,
             isContinuation: alreadyPrimary,
           });
         }
@@ -4308,11 +4348,26 @@ export function buildAllClipsTimeline(params: {
           const targetEntryOutDur = Math.max(rawPerEntryDur, minPrimaryOutDur);
 
           // Request enough source span up front so a single smooth pass covers `targetEntryOutDur` without duplicate jump cuts
-          const desiredSrcSpan = clamp(
-            Math.max(targetEntryOutDur * 0.92, idealBrollSpanSec * 0.75),
-            0.85,
-            Math.max(0.85, entry.clip.duration - 0.14),
-          );
+          const entryManualSpeed =
+            entry.overrideSpeed ??
+            (typeof entry.clip.customSpeed === "number" &&
+            Number.isFinite(entry.clip.customSpeed) &&
+            entry.clip.customSpeed >= 0.25 &&
+            entry.clip.customSpeed <= 3.0
+              ? round2(clamp(entry.clip.customSpeed, 0.25, 3.0))
+              : undefined);
+          const desiredSrcSpan =
+            entryManualSpeed !== undefined
+              ? clamp(
+                  targetEntryOutDur * entryManualSpeed,
+                  0.45,
+                  Math.max(0.45, entry.clip.duration - 0.14),
+                )
+              : clamp(
+                  Math.max(targetEntryOutDur * 0.92, idealBrollSpanSec * 0.75),
+                  0.85,
+                  Math.max(0.85, entry.clip.duration - 0.14),
+                );
           const priorRanges = usedSourceRangesByClip.get(entry.clip.clipIndex);
           const built = buildStandardClipSegments(entry.clip, {
             desiredSpanSec: desiredSrcSpan,
@@ -4320,6 +4375,7 @@ export function buildAllClipsTimeline(params: {
             overrideZone: entry.zone,
             overrideShotTag: entry.shotTag,
             overrideTrimRange: entry.overrideTrimRange,
+            overrideSpeed: entryManualSpeed,
             isContinuationCut: entry.isContinuation,
             altCropOffset: entry.isContinuation
               ? continuationCounter++ % 2 === 0
@@ -4336,11 +4392,13 @@ export function buildAllClipsTimeline(params: {
               seg.narrationSlot = ci;
             }
             let rawSpan = Math.max(0.4, seg.endSec - seg.startSec);
-            // If `targetEntryOutDur` needs more seconds than `rawSpan / 0.74`, first expand `seg` cleanly
+            // If `targetEntryOutDur` needs more seconds than `rawSpan / speed`, first expand `seg` cleanly
             // within the clip's steady bounds BEFORE ever adding a duplicate jump cut!
             // NEVER expand outside user-locked [От, До] trim bounds!
+            const expandTriggerSpeed = seg.manualSpeedLocked ? seg.speed : 0.78;
+            const expandFillSpeed = seg.manualSpeedLocked ? seg.speed : 0.84;
             if (
-              targetEntryOutDur > rawSpan / 0.78 + 0.18 &&
+              targetEntryOutDur > rawSpan / expandTriggerSpeed + 0.18 &&
               !seg.hasHumanSpeech &&
               seg.audioRole !== "car_sound" &&
               !seg.lockedTrimBounds
@@ -4349,7 +4407,7 @@ export function buildAllClipsTimeline(params: {
               const safeTail = entry.clip.duration >= 2.2 ? 0.18 : 0;
               const cleanMaxEnd = Math.max(seg.endSec, entry.clip.duration - safeTail);
               const cleanMinStart = Math.min(seg.startSec, safeHead);
-              const neededSrc = Math.max(0, targetEntryOutDur * 0.84 - rawSpan);
+              const neededSrc = Math.max(0, targetEntryOutDur * expandFillSpeed - rawSpan);
               if (neededSrc > 0.05) {
                 const addEnd = Math.min(Math.max(0, cleanMaxEnd - seg.endSec), neededSrc);
                 seg.endSec = round2(seg.endSec + addEnd);
@@ -4362,9 +4420,12 @@ export function buildAllClipsTimeline(params: {
               }
             }
 
-            // Fit output duration of `seg` to `targetEntryOutDur` within smooth B-roll speed bounds [0.74x .. 1.22x]
-            const fittedSpeed = clamp(rawSpan / Math.max(0.45, targetEntryOutDur), minFitSpeed, 1.22);
-            seg.speed = round2(fittedSpeed);
+            // Fit output duration of `seg` to `targetEntryOutDur` within smooth B-roll speed bounds,
+            // EXCEPT when the user explicitly locked Slow-Mo / Fast-Mo speed for this shot or clip!
+            if (!seg.manualSpeedLocked) {
+              const fittedSpeed = clamp(rawSpan / Math.max(0.45, targetEntryOutDur), minFitSpeed, 1.22);
+              seg.speed = round2(fittedSpeed);
+            }
             seg.transitionIn = rawSegments.length === 0 ? "none" : seg.transitionIn;
             rawSegments.push(seg);
             recordSourceRangeUse(seg.clipIndex, seg.startSec, seg.endSec);
@@ -4382,11 +4443,15 @@ export function buildAllClipsTimeline(params: {
             if (lockedSlot) {
               // Keep the matched footage on screen: another part of the SAME clip (or same locked range), slowed down if needed
               const selfSegs = buildStandardClipSegments(entry.clip, {
-                desiredSpanSec: clamp(rem * 0.9, 0.85, Math.max(0.85, entry.clip.duration - 0.15)),
+                desiredSpanSec:
+                  entryManualSpeed !== undefined
+                    ? clamp(rem * entryManualSpeed, 0.45, Math.max(0.45, entry.clip.duration - 0.15))
+                    : clamp(rem * 0.9, 0.85, Math.max(0.85, entry.clip.duration - 0.15)),
                 anchorKeyframeSec: entry.anchorSec,
                 overrideZone: entry.zone,
                 overrideShotTag: entry.shotTag,
                 overrideTrimRange: entry.overrideTrimRange,
+                overrideSpeed: entryManualSpeed,
                 isContinuationCut: true,
                 altCropOffset: (continuationCounter + padGuard) % 2 === 0 ? 0.08 : -0.08,
                 avoidRanges: usedSourceRangesByClip.get(entry.clip.clipIndex),
@@ -4397,7 +4462,9 @@ export function buildAllClipsTimeline(params: {
                   pSeg.narrationSlot = ci;
                 }
                 const pSpan = Math.max(0.4, pSeg.endSec - pSeg.startSec);
-                pSeg.speed = round2(clamp(pSpan / Math.max(0.45, rem), 0.5, 1.16));
+                if (!pSeg.manualSpeedLocked) {
+                  pSeg.speed = round2(clamp(pSpan / Math.max(0.45, rem), 0.5, 1.16));
+                }
                 pSeg.transitionIn = rawSegments.length === 0 ? "none" : pSeg.transitionIn;
                 rawSegments.push(pSeg);
                 recordSourceRangeUse(pSeg.clipIndex, pSeg.startSec, pSeg.endSec);
@@ -4526,11 +4593,12 @@ export function buildAllClipsTimeline(params: {
     }
 
     // Pass 2: Smooth luxury slow-motion (down to 0.74x) on non-speech B-roll if extra seconds needed
+    // NEVER alter segments whose slow-mo / fast-mo speed was explicitly chosen by the user!
     deficit = targetBody - calcBodyDur();
     if (deficit > 0.25) {
       for (const seg of rawSegments) {
         if (deficit <= 0.1) break;
-        if (seg.hasHumanSpeech || seg.audioRole === "car_sound") continue;
+        if (seg.hasHumanSpeech || seg.audioRole === "car_sound" || seg.manualSpeedLocked) continue;
         const rawSpan = Math.max(0.4, seg.endSec - seg.startSec);
         const curDur = rawSpan / seg.speed;
         const minSpeed = 0.74;
@@ -4614,6 +4682,7 @@ export function buildAllClipsTimeline(params: {
     let speedRamp: SpeedRampStyle = "none";
     if (
       useSpeedRamps &&
+      !seg.manualSpeedLocked &&
       !seg.hasHumanSpeech &&
       seg.audioRole !== "car_sound" &&
       (!seg.engineEventRole || seg.engineEventRole === "none") &&

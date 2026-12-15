@@ -7,8 +7,12 @@ import {
   ChevronRight,
   ChevronUp,
   Film,
+  Gauge,
+  Loader2,
   Lock,
   Maximize2,
+  Mic,
+  MicOff,
   Pause,
   Play,
   Repeat,
@@ -16,12 +20,19 @@ import {
   Scissors,
   Sparkles,
   Square,
+  Tv,
   Volume2,
   VolumeX,
   X,
 } from "lucide-react";
 import { resolveClipActiveVisionAtTime } from "../../shared/clip-director-engine";
 import { formatShortZoneBadge, PHOTO_SHOT_LABELS_BG } from "../../shared/photo-shot-tags";
+import {
+  clampShotSpeed,
+  formatSpeedLabelBg,
+  MAX_SHOT_SPEED,
+  MIN_SHOT_SPEED,
+} from "../../shared/shot-plan";
 import {
   isMobileConstrainedBrowser,
   releaseVideoElementDecoder,
@@ -31,6 +42,17 @@ import {
 const MIN_TRIM_SPAN_SEC = 0.3;
 const FILMSTRIP_CACHE_MAX = 14;
 const filmstripCache = new Map<string, string[]>();
+
+const SPEED_PRESETS: ReadonlyArray<{ label: string; value: number | undefined; kind: "auto" | "slow" | "normal" | "fast" }> = [
+  { label: "Авто", value: undefined, kind: "auto" },
+  { label: "0.35×", value: 0.35, kind: "slow" },
+  { label: "0.5×", value: 0.5, kind: "slow" },
+  { label: "0.75×", value: 0.75, kind: "slow" },
+  { label: "1.0×", value: 1.0, kind: "normal" },
+  { label: "1.5×", value: 1.5, kind: "fast" },
+  { label: "2.0×", value: 2.0, kind: "fast" },
+  { label: "2.5×", value: 2.5, kind: "fast" },
+];
 
 function clamp(v: number, lo: number, hi: number): number {
   return Math.max(lo, Math.min(hi, v));
@@ -156,6 +178,22 @@ export interface ClipTrimPlayerShotContext {
   estimatedDurationSec: number;
 }
 
+export interface ClipTrimPlayerShotNavigation {
+  currentIndex: number;
+  totalCount: number;
+  hasPrev: boolean;
+  hasNext: boolean;
+  onPrev: () => void;
+  onNext: () => void;
+}
+
+export interface ShotNarrationAudioSlice {
+  audioBuffer: AudioBuffer;
+  startSec: number;
+  endSec: number;
+  label?: string;
+}
+
 export interface ClipTrimPlayerProps {
   clip: LoadedDirectorClip;
   clips?: LoadedDirectorClip[];
@@ -170,8 +208,18 @@ export interface ClipTrimPlayerProps {
     opts: { manualLocked: boolean; autoTrimApplied: boolean },
   ) => void;
   onResetAuto?: () => void;
+  /** Optional user-picked playback speed (0.25x..3.0x); undefined = Automatic cinema speed. */
+  speed?: number;
+  /** Optional auto-computed speed hint shown when `speed` is undefined. */
+  autoSpeed?: number;
+  onSpeedChange?: (nextSpeed: number | undefined) => void;
   mode?: "docked" | "modal";
   shotContext?: ClipTrimPlayerShotContext;
+  shotNavigation?: ClipTrimPlayerShotNavigation;
+  /** Loads the real synthesized Bulgarian AI narrator audio slice for this shot row. */
+  onLoadShotNarration?: () => Promise<ShotNarrationAudioSlice | null>;
+  /** Opens the full multi-shot preview player for the whole video. */
+  onOpenFullPlayer?: () => void;
   onClose?: () => void;
   collapsed?: boolean;
   onToggleCollapse?: () => void;
@@ -181,11 +229,8 @@ export interface ClipTrimPlayerProps {
 type DragTarget = "scrub" | "start" | "end" | "window" | null;
 
 /**
- * Interactive Video Clip Player & Dual-Handle Range Trimmer ("От – До сек").
- *
- * Lets the user watch every uploaded clip in real time, scrub frame-by-frame across a visual
- * filmstrip + AI-recognized keyframe markers, drag start/end handles (mouse + touch) or click
- * "Задай НАЧАЛО" / "Задай КРАЙ" at the exact live frame, and audition only the trimmed window.
+ * Interactive Video Clip Player, Dual-Handle Range Trimmer ("От – До сек"), Butter-Smooth
+ * Slow-Mo / Fast-Mo Speed Controller, Shot Switcher, and Synchronized Voiceover Audition Player.
  */
 export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
   clip,
@@ -197,8 +242,14 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
   isManualLocked,
   onTrimChange,
   onResetAuto,
+  speed,
+  autoSpeed,
+  onSpeedChange,
   mode = "docked",
   shotContext,
+  shotNavigation,
+  onLoadShotNarration,
+  onOpenFullPlayer,
   onClose,
   collapsed = false,
   onToggleCollapse,
@@ -207,9 +258,14 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const trackRef = useRef<HTMLDivElement | null>(null);
   const rafRef = useRef<number | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const narrationSourceRef = useRef<AudioBufferSourceNode | null>(null);
+  const narrationSliceCacheRef = useRef<{ key: string; slice: ShotNarrationAudioSlice } | null>(null);
 
   const [videoDuration, setVideoDuration] = useState<number>(Math.max(0.4, clip.duration || 0.4));
-  const [currentTime, setCurrentTime] = useState<number>(clamp(trimStartSec, 0, Math.max(0, (clip.duration || 0.4) - 0.05)));
+  const [currentTime, setCurrentTime] = useState<number>(
+    clamp(trimStartSec, 0, Math.max(0, (clip.duration || 0.4) - 0.05)),
+  );
   const [playMode, setPlayMode] = useState<"paused" | "range" | "full">("paused");
   const [loopRange, setLoopRange] = useState<boolean>(true);
   const [muted, setMuted] = useState<boolean>(false);
@@ -218,6 +274,13 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
   const [filmstripThumbs, setFilmstripThumbs] = useState<string[]>([]);
   const [activeDrag, setActiveDrag] = useState<DragTarget>(null);
 
+  // Synchronized AI narrator voiceover audition state inside the player
+  const [narratorEnabled, setNarratorEnabled] = useState<boolean>(Boolean(onLoadShotNarration));
+  const [narratorLoading, setNarratorLoading] = useState<boolean>(false);
+  const [narratorPlaying, setNarratorPlaying] = useState<boolean>(false);
+  const [narratorError, setNarratorError] = useState<string>("");
+  const [narratorSliceDur, setNarratorSliceDur] = useState<number | null>(null);
+
   // Refs to keep rAF loop, rapid step clicks, and pointer drag handlers reading fresh values synchronously
   const trimStartRef = useRef(trimStartSec);
   const trimEndRef = useRef(trimEndSec);
@@ -225,6 +288,7 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
   const durationRef = useRef(videoDuration);
   const playModeRef = useRef(playMode);
   const loopRangeRef = useRef(loopRange);
+  const narratorEnabledRef = useRef(narratorEnabled);
   const dragModeRef = useRef<DragTarget>(null);
   const windowDragOffsetRef = useRef<{ offsetSec: number; spanSec: number }>({
     offsetSec: 0,
@@ -240,14 +304,149 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
   );
   const selectedSpan = Math.max(0.1, clampedEnd - clampedStart);
 
+  const isSpeedProtectedClip = clip.audioRole === "car_sound" || clip.hasHumanSpeech;
+  const hasManualSpeed =
+    !isSpeedProtectedClip &&
+    typeof speed === "number" &&
+    Number.isFinite(speed) &&
+    speed >= MIN_SHOT_SPEED &&
+    speed <= MAX_SHOT_SPEED;
+  const effectiveSpeed = hasManualSpeed
+    ? clampShotSpeed(speed!)
+    : !isSpeedProtectedClip && typeof autoSpeed === "number" && Number.isFinite(autoSpeed)
+      ? clampShotSpeed(autoSpeed)
+      : 1.0;
+  const effectiveSpeedRef = useRef(effectiveSpeed);
+  effectiveSpeedRef.current = effectiveSpeed;
+  const outputSpanSec = selectedSpan / Math.max(0.25, effectiveSpeed);
+
+  const shotNarrationKey = `${shotContext?.rowNumber ?? -1}:${shotContext?.narrationText ?? ""}`;
+
   trimStartRef.current = clampedStart;
   trimEndRef.current = clampedEnd;
   durationRef.current = safeDur;
   playModeRef.current = playMode;
   loopRangeRef.current = loopRange;
+  narratorEnabledRef.current = narratorEnabled && Boolean(onLoadShotNarration);
+
+  const ensureAudioContextUnlocked = useCallback((): AudioContext | null => {
+    if (typeof window === "undefined") return null;
+    const AudioCtxCtor =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtxCtor) return null;
+    if (!audioCtxRef.current || audioCtxRef.current.state === "closed") {
+      audioCtxRef.current = new AudioCtxCtor();
+    }
+    if (audioCtxRef.current.state === "suspended") {
+      void audioCtxRef.current.resume().catch(() => {});
+    }
+    return audioCtxRef.current;
+  }, []);
+
+  const stopNarrationAudio = useCallback(() => {
+    if (narrationSourceRef.current) {
+      try {
+        narrationSourceRef.current.onended = null;
+        narrationSourceRef.current.stop();
+        narrationSourceRef.current.disconnect();
+      } catch {}
+      narrationSourceRef.current = null;
+    }
+    setNarratorPlaying(false);
+  }, []);
+
+  const loadNarrationSlice = useCallback(async (): Promise<ShotNarrationAudioSlice | null> => {
+    if (!onLoadShotNarration) return null;
+    if (narrationSliceCacheRef.current?.key === shotNarrationKey) {
+      return narrationSliceCacheRef.current.slice;
+    }
+    setNarratorLoading(true);
+    setNarratorError("");
+    try {
+      const slice = await onLoadShotNarration();
+      if (!slice) {
+        setNarratorError("Няма текст за диктор за този кадър.");
+        return null;
+      }
+      narrationSliceCacheRef.current = { key: shotNarrationKey, slice };
+      setNarratorSliceDur(Math.max(0.1, slice.endSec - slice.startSec));
+      return slice;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Грешка при зареждане на диктора.";
+      setNarratorError(msg);
+      return null;
+    } finally {
+      setNarratorLoading(false);
+    }
+  }, [onLoadShotNarration, shotNarrationKey]);
+
+  const startNarrationAudioAt = useCallback(
+    async (offsetWithinShotSec = 0) => {
+      if (!onLoadShotNarration) return;
+      const ctx = ensureAudioContextUnlocked();
+      if (!ctx) return;
+      stopNarrationAudio();
+
+      const slice = await loadNarrationSlice();
+      if (!slice) return;
+      // If user paused/switched while loading, abort cleanly
+      if (ctx.state === "closed") return;
+      if (ctx.state === "suspended") {
+        try {
+          await ctx.resume();
+        } catch {}
+      }
+
+      const sliceLen = Math.max(0.1, slice.endSec - slice.startSec);
+      const safeOffset = clamp(offsetWithinShotSec, 0, Math.max(0, sliceLen - 0.05));
+      const playDur = Math.max(0.05, sliceLen - safeOffset);
+      try {
+        const src = ctx.createBufferSource();
+        src.buffer = slice.audioBuffer;
+        src.connect(ctx.destination);
+        src.onended = () => {
+          if (narrationSourceRef.current === src) {
+            narrationSourceRef.current = null;
+            setNarratorPlaying(false);
+          }
+        };
+        narrationSourceRef.current = src;
+        setNarratorPlaying(true);
+        src.start(0, slice.startSec + safeOffset, playDur);
+      } catch {
+        setNarratorPlaying(false);
+      }
+    },
+    [ensureAudioContextUnlocked, loadNarrationSlice, onLoadShotNarration, stopNarrationAudio],
+  );
+
+  // Stop narration audio when switching shots or closing
+  useEffect(() => {
+    stopNarrationAudio();
+    setNarratorError("");
+    setNarratorSliceDur(null);
+    if (narrationSliceCacheRef.current?.key !== shotNarrationKey) {
+      narrationSliceCacheRef.current = null;
+    }
+  }, [shotNarrationKey, stopNarrationAudio]);
+
+  // Clean up Web Audio context on unmount
+  useEffect(() => {
+    return () => {
+      stopNarrationAudio();
+      if (audioCtxRef.current) {
+        try {
+          void audioCtxRef.current.close();
+        } catch {}
+        audioCtxRef.current = null;
+      }
+    };
+  }, [stopNarrationAudio]);
 
   // Bind a single active blob URL for the currently watched clip and release immediately on switch/unmount (iOS WebKit safe)
   useEffect(() => {
+    stopNarrationAudio();
     const fallbackDur = Math.max(0.4, clip.duration || 0.4);
     const startGuess = clamp(trimStartRef.current, 0, Math.max(0, fallbackDur - 0.05));
     setVideoDuration(fallbackDur);
@@ -282,6 +481,9 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
       currentTimeRef.current = initialSeek;
       setCurrentTime(initialSeek);
       try {
+        video.playbackRate = effectiveSpeedRef.current;
+        (video as unknown as { preservesPitch?: boolean; webkitPreservesPitch?: boolean }).preservesPitch = true;
+        (video as unknown as { preservesPitch?: boolean; webkitPreservesPitch?: boolean }).webkitPreservesPitch = true;
         video.currentTime = initialSeek;
       } catch {
         // Ignore seek-before-ready on strict browsers
@@ -299,15 +501,21 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
           video.currentTime = trimStartRef.current;
           currentTimeRef.current = trimStartRef.current;
           setCurrentTime(trimStartRef.current);
+          video.playbackRate = effectiveSpeedRef.current;
           void video.play();
+          if (narratorEnabledRef.current) {
+            void startNarrationAudioAt(0);
+          }
           return;
         } catch {}
       }
+      stopNarrationAudio();
       setPlayMode("paused");
     };
 
     const onError = () => {
       setVideoLoadError("Браузърът не успя да декодира този видео формат за преглед.");
+      stopNarrationAudio();
       setPlayMode("paused");
     };
 
@@ -340,13 +548,40 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
         URL.revokeObjectURL(blobUrl);
       } catch {}
     };
-  }, [clip.clipId, clip.file, clip.duration, collapsed]);
+  }, [clip.clipId, clip.file, clip.duration, collapsed, startNarrationAudioAt, stopNarrationAudio]);
 
-  // Keep <video muted> attribute synchronized
+  // Keep <video muted / volume / playbackRate> synchronized live when user adjusts slow-mo/fast-mo or audio!
   useEffect(() => {
     const v = videoRef.current;
-    if (v) v.muted = muted;
-  }, [muted]);
+    if (!v) return;
+    v.muted = muted;
+    try {
+      v.volume = narratorEnabled && onLoadShotNarration ? 0.2 : 1.0;
+      v.playbackRate = effectiveSpeed;
+      (v as unknown as { preservesPitch?: boolean; webkitPreservesPitch?: boolean }).preservesPitch = true;
+      (v as unknown as { preservesPitch?: boolean; webkitPreservesPitch?: boolean }).webkitPreservesPitch = true;
+    } catch {}
+  }, [muted, effectiveSpeed, narratorEnabled, onLoadShotNarration]);
+
+  // When switching between two shot rows that reuse the SAME clip, jump playhead smoothly to the new row's trimStartSec
+  useEffect(() => {
+    if (!shotContext) return;
+    const v = videoRef.current;
+    if (v && !v.paused) {
+      try {
+        v.pause();
+      } catch {}
+    }
+    setPlayMode("paused");
+    const target = clamp(trimStartSec, 0, Math.max(0, durationRef.current - 0.05));
+    currentTimeRef.current = target;
+    setCurrentTime(target);
+    if (v && v.readyState >= 1) {
+      try {
+        v.currentTime = target;
+      } catch {}
+    }
+  }, [shotContext?.rowNumber]);
 
   // Populate scrubber filmstrip instantly from keyframeAssets, then upgrade lazily with evenly spaced frames
   useEffect(() => {
@@ -383,7 +618,7 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
     };
   }, [clip.clipId, clip.file, clip.thumbDataUrl, clip.keyframeAssets, collapsed]);
 
-  // Smooth 60fps playhead loop + exact trimEndSec range stop / loop enforcement
+  // Smooth 60fps playhead loop + exact trimEndSec range stop / loop enforcement (keeps narration audio in sync on loop!)
   useEffect(() => {
     if (playMode === "paused" || collapsed) {
       if (rafRef.current !== null) {
@@ -403,12 +638,16 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
             v.currentTime = trimStartRef.current;
             currentTimeRef.current = trimStartRef.current;
             setCurrentTime(trimStartRef.current);
+            if (narratorEnabledRef.current) {
+              void startNarrationAudioAt(0);
+            }
           } catch {}
         } else {
           try {
             v.pause();
             v.currentTime = trimEndRef.current;
           } catch {}
+          stopNarrationAudio();
           currentTimeRef.current = trimEndRef.current;
           setCurrentTime(trimEndRef.current);
           setPlayMode("paused");
@@ -421,6 +660,7 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
       if (!v.paused && !v.ended) {
         rafRef.current = window.requestAnimationFrame(tick);
       } else {
+        stopNarrationAudio();
         setPlayMode("paused");
       }
     };
@@ -432,7 +672,7 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
         rafRef.current = null;
       }
     };
-  }, [playMode, collapsed]);
+  }, [playMode, collapsed, startNarrationAudioAt, stopNarrationAudio]);
 
   // Close modal on Escape key
   useEffect(() => {
@@ -440,12 +680,13 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
+        stopNarrationAudio();
         onClose();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [mode, onClose]);
+  }, [mode, onClose, stopNarrationAudio]);
 
   const seekTo = useCallback((sec: number) => {
     const target = clamp(sec, 0, Math.max(0, durationRef.current - 0.02));
@@ -466,8 +707,9 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
         v.pause();
       } catch {}
     }
+    stopNarrationAudio();
     setPlayMode("paused");
-  }, []);
+  }, [stopNarrationAudio]);
 
   const startPlayback = useCallback(
     async (targetMode: "range" | "full") => {
@@ -477,30 +719,81 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
         pausePlayback();
         return;
       }
+      // Unlock Web Audio synchronously inside tap/click gesture before any await (critical on iOS Safari!)
+      if (narratorEnabledRef.current) {
+        ensureAudioContextUnlocked();
+      }
+      let startPoint = Number.isFinite(v.currentTime) ? v.currentTime : 0;
       if (targetMode === "range") {
-        const cur = Number.isFinite(v.currentTime) ? v.currentTime : 0;
-        if (cur < trimStartRef.current - 0.05 || cur >= trimEndRef.current - 0.15) {
-          seekTo(trimStartRef.current);
+        if (startPoint < trimStartRef.current - 0.05 || startPoint >= trimEndRef.current - 0.15) {
+          startPoint = trimStartRef.current;
+          seekTo(startPoint);
         }
-      } else if (v.ended || v.currentTime >= durationRef.current - 0.06) {
+      } else if (v.ended || startPoint >= durationRef.current - 0.06) {
+        startPoint = 0;
         seekTo(0);
       }
       setPlayMode(targetMode);
       try {
         v.muted = muted;
+        v.volume = narratorEnabledRef.current ? 0.2 : 1.0;
+        v.playbackRate = effectiveSpeedRef.current;
         await v.play();
+        if (narratorEnabledRef.current) {
+          const shotOffsetSec =
+            targetMode === "range"
+              ? Math.max(0, (startPoint - trimStartRef.current) / Math.max(0.25, effectiveSpeedRef.current))
+              : 0;
+          void startNarrationAudioAt(shotOffsetSec);
+        }
       } catch {
-        // Autoplay / audio policy fallback: mute and retry cleanly
+        // Autoplay / audio policy fallback: mute clip video and retry cleanly
         try {
           v.muted = true;
           setMuted(true);
+          v.playbackRate = effectiveSpeedRef.current;
           await v.play();
+          if (narratorEnabledRef.current) {
+            void startNarrationAudioAt(0);
+          }
         } catch {
+          stopNarrationAudio();
           setPlayMode("paused");
         }
       }
     },
-    [muted, pausePlayback, seekTo, videoLoadError],
+    [
+      ensureAudioContextUnlocked,
+      muted,
+      pausePlayback,
+      seekTo,
+      startNarrationAudioAt,
+      stopNarrationAudio,
+      videoLoadError,
+    ],
+  );
+
+  const handleToggleAuditionNarrationOnly = useCallback(() => {
+    if (narratorPlaying && playModeRef.current === "paused") {
+      stopNarrationAudio();
+      return;
+    }
+    ensureAudioContextUnlocked();
+    void startNarrationAudioAt(0);
+  }, [ensureAudioContextUnlocked, narratorPlaying, startNarrationAudioAt, stopNarrationAudio]);
+
+  const handleNavigateShot = useCallback(
+    (dir: -1 | 1) => {
+      pausePlayback();
+      if (shotNavigation) {
+        if (dir < 0 && shotNavigation.hasPrev) shotNavigation.onPrev();
+        else if (dir > 0 && shotNavigation.hasNext) shotNavigation.onNext();
+      } else if (clips && clips.length > 1 && onSelectClipIndex) {
+        const nextIdx = clamp(activeClipIndex + dir, 0, clips.length - 1);
+        if (nextIdx !== activeClipIndex) onSelectClipIndex(nextIdx);
+      }
+    },
+    [activeClipIndex, clips, onSelectClipIndex, pausePlayback, shotNavigation],
   );
 
   const commitManualTrim = useCallback(
@@ -642,7 +935,7 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
     } catch {}
   }, []);
 
-  // Keyboard shortcuts when player has focus (Space = play/pause, I = start, O = end, ←/→ = ±0.1s)
+  // Keyboard shortcuts when player has focus (Space = play/pause, I = start, O = end, ←/→ = ±0.1s, [/] = prev/next shot)
   const handlePlayerKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLDivElement>) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
@@ -656,6 +949,12 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
       } else if (e.key === "o" || e.key === "O" || e.key === "о" || e.key === "О") {
         e.preventDefault();
         handleMarkEndHere();
+      } else if (e.key === "[" || (e.altKey && e.key === "ArrowLeft")) {
+        e.preventDefault();
+        handleNavigateShot(-1);
+      } else if (e.key === "]" || (e.altKey && e.key === "ArrowRight")) {
+        e.preventDefault();
+        handleNavigateShot(1);
       } else if (e.key === "ArrowLeft") {
         e.preventDefault();
         handleStep(e.shiftKey ? -0.5 : -0.1);
@@ -664,7 +963,7 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
         handleStep(e.shiftKey ? 0.5 : 0.1);
       }
     },
-    [handleMarkEndHere, handleMarkStartHere, handleStep, startPlayback],
+    [handleMarkEndHere, handleMarkStartHere, handleNavigateShot, handleStep, startPlayback],
   );
 
   // Live AI recognition label at the current playhead timestamp
@@ -722,8 +1021,8 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
             <Film size={16} style={{ color: "var(--brand-crimson)", flexShrink: 0 }} />
             <strong>
               {shotContext
-                ? `Кадър #${shotContext.rowNumber} — Избор на секунди (От – До)`
-                : "Плеър и избор на кадри (От – До сек)"}
+                ? `Кадър #${shotContext.rowNumber} — Плеър, Скорост & Секунди`
+                : "Плеър, Скорост & Избор на кадри"}
             </strong>
             <span className={`clip-trim-lock-badge ${isManualLocked ? "manual" : "auto"}`}>
               {isManualLocked ? (
@@ -736,20 +1035,59 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
                 </>
               )}
             </span>
+            {hasManualSpeed && (
+              <span
+                className={`clip-trim-speed-pill ${
+                  effectiveSpeed < 0.95 ? "slow" : effectiveSpeed > 1.15 ? "fast" : "normal"
+                }`}
+              >
+                <Gauge size={10} /> {formatSpeedLabelBg(effectiveSpeed)}
+              </span>
+            )}
           </div>
           <span className="clip-trim-player-subtitle">
-            Гледай клипа, превърти до точния момент и избери от коя до коя секунда да влезе във видеото
+            Гледай кадъра със звука на диктора, нагласи Butter-Smooth Slow-Mo / Fast-Mo и премини към следващия кадър
           </span>
         </div>
 
         <div className="clip-trim-header-actions">
+          {shotNavigation && shotNavigation.totalCount > 1 && (
+            <div className="clip-trim-prevnext">
+              <button
+                type="button"
+                id="btn-header-prev-shot"
+                className="btn btn-ghost btn-sm"
+                disabled={!shotNavigation.hasPrev}
+                onClick={() => handleNavigateShot(-1)}
+                title="Предишен кадър ([)"
+                aria-label="Предишен кадър"
+              >
+                <ChevronLeft size={14} />
+              </button>
+              <span className="clip-trim-counter">
+                Кадър {shotNavigation.currentIndex + 1} / {shotNavigation.totalCount}
+              </span>
+              <button
+                type="button"
+                id="btn-header-next-shot"
+                className="btn btn-ghost btn-sm"
+                disabled={!shotNavigation.hasNext}
+                onClick={() => handleNavigateShot(1)}
+                title="Следващ кадър (])"
+                aria-label="Следващ кадър"
+              >
+                <ChevronRight size={14} />
+              </button>
+            </div>
+          )}
+
           {mode === "docked" && clips && clips.length > 1 && onSelectClipIndex && (
             <div className="clip-trim-prevnext">
               <button
                 type="button"
                 className="btn btn-ghost btn-sm"
                 disabled={activeClipIndex <= 0}
-                onClick={() => onSelectClipIndex(Math.max(0, activeClipIndex - 1))}
+                onClick={() => handleNavigateShot(-1)}
                 title="Предишен клип"
                 aria-label="Предишен клип"
               >
@@ -762,13 +1100,28 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
                 type="button"
                 className="btn btn-ghost btn-sm"
                 disabled={activeClipIndex >= clips.length - 1}
-                onClick={() => onSelectClipIndex(Math.min(clips.length - 1, activeClipIndex + 1))}
+                onClick={() => handleNavigateShot(1)}
                 title="Следващ клип"
                 aria-label="Следващ клип"
               >
                 <ChevronRight size={14} />
               </button>
             </div>
+          )}
+
+          {onOpenFullPlayer && (
+            <button
+              type="button"
+              id="btn-player-open-full"
+              className="btn btn-secondary btn-sm"
+              onClick={() => {
+                pausePlayback();
+                onOpenFullPlayer();
+              }}
+              title="Отвори целия плеър за преглед на цялото видео"
+            >
+              <Tv size={13} /> Цял плеър
+            </button>
           )}
 
           {mode === "docked" && onToggleCollapse && (
@@ -796,7 +1149,10 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
               type="button"
               id="btn-close-shot-trim-modal"
               className="btn btn-ghost btn-sm"
-              onClick={onClose}
+              onClick={() => {
+                pausePlayback();
+                onClose();
+              }}
               aria-label="Затвори плеъра"
             >
               <X size={16} />
@@ -805,13 +1161,61 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
         </div>
       </div>
 
-      {/* Shot Narration Context Banner (when opened from ShotPlanEditor) */}
+      {/* Shot Narration Context Banner + Live AI Narrator Audio Controls */}
       {shotContext && (
         <div className="clip-trim-shot-context">
-          <span className="clip-trim-shot-context-tag">
-            Дикторът казва (~{shotContext.estimatedDurationSec.toFixed(1)}s):
-          </span>
-          <span className="clip-trim-shot-context-text">„{shotContext.narrationText}“</span>
+          <div className="clip-trim-shot-context-copy">
+            <span className="clip-trim-shot-context-tag">
+              Дикторът казва (~
+              {(narratorSliceDur ?? shotContext.estimatedDurationSec).toFixed(1)}s):
+            </span>
+            <span className="clip-trim-shot-context-text">„{shotContext.narrationText}“</span>
+            {narratorError && (
+              <span className="clip-trim-shot-context-err">{narratorError}</span>
+            )}
+          </div>
+          {onLoadShotNarration && (
+            <div className="clip-trim-shot-audio-actions">
+              <button
+                type="button"
+                id="btn-audition-shot-narration"
+                className={`btn btn-sm ${narratorPlaying ? "btn-primary" : "btn-secondary"}`}
+                disabled={narratorLoading}
+                onClick={handleToggleAuditionNarrationOnly}
+                title="Чуй точно какво казва дикторът върху този кадър"
+              >
+                {narratorLoading ? (
+                  <>
+                    <Loader2 size={13} className="spin" /> Зареждам гласа...
+                  </>
+                ) : narratorPlaying ? (
+                  <>
+                    <Square size={12} /> Спри диктора
+                  </>
+                ) : (
+                  <>
+                    <Mic size={13} /> Чуй говора
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                id="btn-toggle-shot-narration-sync"
+                className={`btn btn-sm ${narratorEnabled ? "btn-secondary" : "btn-ghost"}`}
+                onClick={() => {
+                  setNarratorEnabled((prev) => {
+                    const next = !prev;
+                    if (!next) stopNarrationAudio();
+                    return next;
+                  });
+                }}
+                title="Включи или изключи гласа на диктора докато гледаш видеото в плеъра"
+              >
+                {narratorEnabled ? <Mic size={12} /> : <MicOff size={12} />}
+                {narratorEnabled ? "Диктор: ВКЛ" : "Диктор: ИЗКЛ"}
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -829,7 +1233,10 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
                 role="tab"
                 aria-selected={active}
                 className={`clip-trim-switcher-pill ${active ? "active" : ""} ${!c.included ? "excluded" : ""}`}
-                onClick={() => onSelectClipIndex(idx)}
+                onClick={() => {
+                  pausePlayback();
+                  onSelectClipIndex(idx);
+                }}
                 title={`Клип #${idx + 1}: ${c.filename} (${c.trimStartSec.toFixed(1)}–${c.trimEndSec.toFixed(1)}s)`}
               >
                 <span className="clip-trim-switcher-num">#{idx + 1}</span>
@@ -838,6 +1245,7 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
                 </span>
                 <span className="clip-trim-switcher-range">
                   {c.trimStartSec.toFixed(1)}–{c.trimEndSec.toFixed(1)}s{cManual ? " 🔒" : ""}
+                  {typeof c.customSpeed === "number" ? ` • ${c.customSpeed.toFixed(2).replace(/0$/, "")}×` : ""}
                 </span>
               </button>
             );
@@ -855,7 +1263,11 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
               playsInline
               preload="metadata"
               poster={clip.thumbDataUrl || undefined}
-              onClick={() => void startPlayback(playMode === "range" ? "range" : "full")}
+              onClick={() =>
+                void startPlayback(
+                  playMode === "range" ? "range" : shotContext ? "range" : "full",
+                )
+              }
             />
 
             {/* Top HUD inside viewport */}
@@ -866,6 +1278,7 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
               <span className={`clip-trim-hud-time ${playheadInsideSelection ? "inside" : "outside"}`}>
                 <span className="clip-trim-hud-dot" />
                 {formatSecClock(currentTime)} / {formatSecClock(safeDur)}
+                {Math.abs(effectiveSpeed - 1.0) >= 0.04 ? ` • ${effectiveSpeed.toFixed(2).replace(/\.?0+$/, "")}×` : ""}
               </span>
             </div>
 
@@ -874,9 +1287,9 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
               <button
                 type="button"
                 className="clip-trim-center-play"
-                onClick={() => void startPlayback("full")}
+                onClick={() => void startPlayback(shotContext ? "range" : "full")}
                 aria-label="Пусни видеото"
-                title="Пусни / Пауза (Space)"
+                title={shotContext ? "Пусни кадъра с диктора (Space)" : "Пусни / Пауза (Space)"}
               >
                 <Play size={26} fill="currentColor" />
               </button>
@@ -886,7 +1299,11 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
             <div className="clip-trim-hud-bottom">
               <span className="clip-trim-hud-window">
                 <Scissors size={11} /> Избран кадър: <strong>{clampedStart.toFixed(1)}s</strong> →{" "}
-                <strong>{clampedEnd.toFixed(1)}s</strong> ({selectedSpan.toFixed(1)}s)
+                <strong>{clampedEnd.toFixed(1)}s</strong> ({selectedSpan.toFixed(1)}s
+                {Math.abs(effectiveSpeed - 1.0) >= 0.04
+                  ? ` @ ${effectiveSpeed.toFixed(2).replace(/\.?0+$/, "")}× = ${outputSpanSec.toFixed(1)}s`
+                  : ""}
+                )
               </span>
               <button
                 type="button"
@@ -896,7 +1313,7 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
                   setMuted((m) => !m);
                 }}
                 title={muted ? "Включи звука на клипа" : "Заглуши звука на клипа"}
-                aria-label={muted ? "Включи звука" : "Заглуши звука"}
+                aria-label={muted ? "Включи звука на клипа" : "Заглуши звука на клипа"}
               >
                 {muted ? <VolumeX size={14} /> : <Volume2 size={14} />}
               </button>
@@ -1109,6 +1526,84 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
             </div>
           </div>
 
+          {/* Butter-Smooth Slow-Motion & Fast-Motion Speed Control Bar */}
+          {onSpeedChange && (
+            <div className="clip-trim-speed-bar" aria-label="Контрол за скорост Slow-Mo и Fast-Mo">
+              <div className="clip-trim-speed-bar-top">
+                <span className="clip-trim-speed-title">
+                  <Gauge size={13} /> Скорост на кадъра:
+                  <strong>{hasManualSpeed ? formatSpeedLabelBg(effectiveSpeed) : `Авто (${effectiveSpeed.toFixed(2).replace(/\.?0+$/, "")}×)`}</strong>
+                </span>
+                <span
+                  className={`clip-trim-speed-mode-badge ${
+                    effectiveSpeed < 0.95 ? "slow" : effectiveSpeed > 1.15 ? "fast" : "normal"
+                  }`}
+                >
+                  {isSpeedProtectedClip
+                    ? "🔒 Оригинално аудио (1.0×)"
+                    : effectiveSpeed < 0.95
+                      ? `✨ Butter-Smooth Optical Slow-Mo • ${outputSpanSec.toFixed(1)}s изход`
+                      : effectiveSpeed > 1.15
+                        ? `⚡ Butter-Smooth Motion Blur Fast-Mo • ${outputSpanSec.toFixed(1)}s изход`
+                        : `🎬 Плавно 60 FPS • ${outputSpanSec.toFixed(1)}s изход`}
+                </span>
+              </div>
+
+              {!isSpeedProtectedClip && (
+                <>
+                  <div className="clip-trim-speed-presets" role="group" aria-label="Готови скорости">
+                    {SPEED_PRESETS.map((preset) => {
+                      const isActive =
+                        preset.value === undefined
+                          ? !hasManualSpeed
+                          : hasManualSpeed && Math.abs(effectiveSpeed - preset.value) < 0.025;
+                      return (
+                        <button
+                          key={preset.label}
+                          type="button"
+                          className={`clip-trim-speed-chip ${preset.kind} ${isActive ? "active" : ""}`}
+                          onClick={() => onSpeedChange(preset.value)}
+                          title={
+                            preset.value === undefined
+                              ? "Автоматична скорост според текста"
+                              : preset.kind === "slow"
+                                ? `Butter-Smooth Slow Motion (${preset.label})`
+                                : preset.kind === "fast"
+                                  ? `Butter-Smooth Fast Motion (${preset.label})`
+                                  : "Нормална скорост (1.0×)"
+                          }
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="clip-trim-speed-slider-row">
+                    <span className="clip-trim-speed-end-label">0.25× Slow</span>
+                    <input
+                      id="input-player-speed-slider"
+                      type="range"
+                      min={MIN_SHOT_SPEED}
+                      max={MAX_SHOT_SPEED}
+                      step={0.05}
+                      value={effectiveSpeed}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        if (Number.isFinite(val)) {
+                          onSpeedChange(clampShotSpeed(val));
+                        }
+                      }}
+                      className="clip-trim-speed-slider"
+                      aria-label="Прецизна скорост на кадъра"
+                    />
+                    <span className="clip-trim-speed-end-label">3.0× Fast</span>
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+
           {/* One-Tap Mark IN ("От") & Mark OUT ("До") Action Row */}
           <div className="clip-trim-mark-row">
             <button
@@ -1186,7 +1681,8 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
               </label>
 
               <span className="clip-trim-span-pill">
-                Дължина: <strong>{selectedSpan.toFixed(1)}s</strong> / {safeDur.toFixed(1)}s
+                Дължина: <strong>{selectedSpan.toFixed(1)}s</strong>
+                {Math.abs(effectiveSpeed - 1.0) >= 0.04 ? ` → ${outputSpanSec.toFixed(1)}s` : ""} / {safeDur.toFixed(1)}s
               </span>
             </div>
 
@@ -1213,14 +1709,57 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
                 <button
                   type="button"
                   id="btn-confirm-shot-trim"
-                  className="btn btn-primary btn-sm"
-                  onClick={onClose}
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => {
+                    pausePlayback();
+                    onClose();
+                  }}
                 >
                   <Check size={14} /> Готово ({clampedStart.toFixed(1)}–{clampedEnd.toFixed(1)}s)
                 </button>
               )}
             </div>
           </div>
+
+          {/* Dedicated Next / Previous Shot Navigation Bar */}
+          {((shotNavigation && shotNavigation.totalCount > 1) ||
+            (mode === "docked" && clips && clips.length > 1 && onSelectClipIndex)) && (
+            <div className="clip-trim-shot-nav-bar">
+              <button
+                type="button"
+                id="btn-player-prev-shot"
+                className="btn btn-secondary btn-sm clip-trim-nav-btn"
+                disabled={
+                  shotNavigation ? !shotNavigation.hasPrev : activeClipIndex <= 0
+                }
+                onClick={() => handleNavigateShot(-1)}
+              >
+                <ChevronLeft size={15} />
+                {shotNavigation ? "Предишен кадър" : "Предишен клип"}
+              </button>
+
+              <span className="clip-trim-shot-nav-counter">
+                {shotNavigation
+                  ? `Кадър ${shotNavigation.currentIndex + 1} от ${shotNavigation.totalCount}`
+                  : `Клип ${activeClipIndex + 1} от ${clips?.length || 1}`}
+              </span>
+
+              <button
+                type="button"
+                id="btn-player-next-shot"
+                className="btn btn-primary btn-sm clip-trim-nav-btn"
+                disabled={
+                  shotNavigation
+                    ? !shotNavigation.hasNext
+                    : activeClipIndex >= (clips?.length || 1) - 1
+                }
+                onClick={() => handleNavigateShot(1)}
+              >
+                {shotNavigation ? "Следващ кадър" : "Следващ клип"}
+                <ChevronRight size={15} />
+              </button>
+            </div>
+          )}
         </>
       )}
     </div>
@@ -1233,9 +1772,12 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
         className="clip-trim-modal-backdrop"
         role="dialog"
         aria-modal="true"
-        aria-label="Плеър за избор на секунди за кадъра"
+        aria-label="Плеър за кадъра"
         onClick={(e) => {
-          if (e.target === e.currentTarget && onClose) onClose();
+          if (e.target === e.currentTarget && onClose) {
+            pausePlayback();
+            onClose();
+          }
         }}
       >
         {playerBody}

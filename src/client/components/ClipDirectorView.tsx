@@ -28,6 +28,7 @@ import {
   Square,
   Sun,
   Trash2,
+  Tv,
   Upload,
   Volume2,
   Wand2,
@@ -77,17 +78,24 @@ import {
   assignClipToShotRow,
   alignScriptTextToClips,
   buildAutoShotPlan,
+  clearShotPlanRowSpeed,
   clearShotPlanRowTrim,
   duplicateShotPlanRow,
   joinShotPlanText,
   moveShotPlanRow,
   pruneShotPlan,
   removeShotPlanRow,
+  resolveShotRowNarrationWindow,
+  setShotPlanRowSpeed,
   setShotPlanRowTrim,
   toEngineShotPlan,
   type ShotPlanRow,
 } from "../../shared/shot-plan";
-import { ClipTrimPlayer } from "./ClipTrimPlayer";
+import { ClipTrimPlayer, type ShotNarrationAudioSlice } from "./ClipTrimPlayer";
+import {
+  FullTimelinePreviewPlayer,
+  type FullNarrationBundle,
+} from "./FullTimelinePreviewPlayer";
 import { ShotPlanEditor } from "./ShotPlanEditor";
 import {
   analyzeVideoAtmosphereForAudio,
@@ -481,6 +489,12 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   const [previewClipIdx, setPreviewClipIdx] = useState(0);
   const [clipPlayerCollapsed, setClipPlayerCollapsed] = useState(false);
   const [shotTrimModalRowIdx, setShotTrimModalRowIdx] = useState<number | null>(null);
+  const [fullPlayerOpen, setFullPlayerOpen] = useState(false);
+  const playerNarrationCacheRef = useRef<{ key: string; bundle: FullNarrationBundle } | null>(null);
+  const playerNarrationPendingRef = useRef<{
+    key: string;
+    promise: Promise<FullNarrationBundle | null>;
+  } | null>(null);
   const clipPlayerRef = useRef<HTMLDivElement | null>(null);
   const sessionHydratedRef = useRef(false);
   const skipNextAutoScriptSyncRef = useRef(false);
@@ -2135,6 +2149,121 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
       manualTrimLocked: opts.manualLocked,
       autoTrimApplied: opts.autoTrimApplied,
     });
+  };
+
+  const handleShotPlanRowSpeedChange = (rowIndex: number, speed: number | undefined) => {
+    setShotPlan((prev) => {
+      if (!prev || !prev[rowIndex]) return prev;
+      return typeof speed === "number"
+        ? setShotPlanRowSpeed(prev, rowIndex, speed)
+        : clearShotPlanRowSpeed(prev, rowIndex);
+    });
+  };
+
+  const handleClipSpeedChange = (clipIdx: number, speed: number | undefined) => {
+    updateClip(clipIdx, { customSpeed: speed });
+  };
+
+  const findAdjacentPlayableShotRow = (fromIdx: number, dir: -1 | 1): number | null => {
+    if (!shotPlan || shotPlan.length === 0) return null;
+    for (let i = fromIdx + dir; i >= 0 && i < shotPlan.length; i += dir) {
+      const mainId = shotPlan[i].clipIds[0];
+      if (mainId && clips.some((c) => c.clipId === mainId)) {
+        return i;
+      }
+    }
+    return null;
+  };
+
+  // Shared cached Bulgarian AI narrator synthesis for both ClipTrimPlayer (per-shot voiceover) and FullTimelinePreviewPlayer
+  const loadFullNarrationForPlayer = async (): Promise<FullNarrationBundle | null> => {
+    if (voiceConfig.mode === "human_only" || voiceConfig.aiVoiceChoice === "none") {
+      return null;
+    }
+    const text = (
+      isShotPlanActive && shotPlan && shotPlan.length > 0
+        ? joinShotPlanText(shotPlan)
+        : voiceoverText
+    ).trim();
+    if (!text) return null;
+
+    const cacheKey = [
+      text,
+      voiceConfig.aiVoiceChoice,
+      settings.ttsEngine,
+      settings.googleCloudVoiceName,
+      settings.geminiVoiceName,
+      settings.elevenLabsVoiceId,
+      selectedCar?.id || "",
+    ].join("::");
+
+    if (playerNarrationCacheRef.current?.key === cacheKey) {
+      return playerNarrationCacheRef.current.bundle;
+    }
+    if (playerNarrationPendingRef.current?.key === cacheKey) {
+      return playerNarrationPendingRef.current.promise;
+    }
+
+    const promise = (async (): Promise<FullNarrationBundle | null> => {
+      const staticBundle = selectedCar
+        ? await loadStaticCarBundle(selectedCar.id).catch(() => null)
+        : null;
+      const res = await synthesizeClipDirectorStudioNarration({
+        text,
+        voiceChoice: voiceConfig.aiVoiceChoice,
+        photoStudioEngine: settings.ttsEngine,
+        prebundledTtsMap: staticBundle?.tts,
+        googleCloudKey: settings.googleCloudTtsApiKey,
+        googleCloudVoiceName: settings.googleCloudVoiceName,
+        geminiKey: settings.geminiApiKey,
+        geminiVoiceName: settings.geminiVoiceName,
+        elevenLabsKey: settings.elevenLabsApiKey,
+        elevenLabsVoiceId: settings.elevenLabsVoiceId,
+      });
+      if (!res.audioBuffer) {
+        if (res.errorDetail) throw new Error(res.errorDetail);
+        return null;
+      }
+      const bundle: FullNarrationBundle = {
+        audioBuffer: res.audioBuffer,
+        durationSec: res.durationSec || res.audioBuffer.duration,
+        wordTimings: res.wordTimings || [],
+        label: res.label,
+      };
+      playerNarrationCacheRef.current = { key: cacheKey, bundle };
+      setLastAuditionedVoiceLabel(res.label);
+      return bundle;
+    })();
+
+    playerNarrationPendingRef.current = { key: cacheKey, promise };
+    try {
+      return await promise;
+    } finally {
+      if (playerNarrationPendingRef.current?.promise === promise) {
+        playerNarrationPendingRef.current = null;
+      }
+    }
+  };
+
+  const loadShotNarrationSlice = async (
+    rowsForSlice: ReadonlyArray<{ text: string }>,
+    rowIdx: number,
+  ): Promise<ShotNarrationAudioSlice | null> => {
+    const bundle = await loadFullNarrationForPlayer();
+    if (!bundle) return null;
+    const win = resolveShotRowNarrationWindow(
+      rowsForSlice,
+      rowIdx,
+      bundle.durationSec,
+      bundle.wordTimings,
+    );
+    if (!win) return null;
+    return {
+      audioBuffer: bundle.audioBuffer,
+      startSec: win.startSec,
+      endSec: win.endSec,
+      label: bundle.label,
+    };
   };
 
   // Keep the plan consistent when clips are removed after it was built
@@ -4094,31 +4223,99 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                 </label>
               ) : (
                 <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                  {activePreviewClip && (
-                    <ClipTrimPlayer
-                      clip={activePreviewClip}
-                      clips={clips}
-                      activeClipIndex={activePreviewClip.clipIndex}
-                      onSelectClipIndex={(idx) => setPreviewClipIdx(idx)}
-                      trimStartSec={activePreviewClip.trimStartSec}
-                      trimEndSec={activePreviewClip.trimEndSec}
-                      isManualLocked={
-                        Boolean(activePreviewClip.manualTrimLocked) ||
-                        (activePreviewClip.autoTrimApplied === false &&
-                          !(
-                            activePreviewClip.trimStartSec <= 0.03 &&
-                            Math.abs((activePreviewClip.trimEndSec || activePreviewClip.duration) - activePreviewClip.duration) <= 0.06
-                          ))
+                  {activePreviewClip &&
+                    (() => {
+                      const narratedSlots: Array<{ clipId: string; text: string; speed: number }> = [];
+                      if (isShotPlanActive && shotPlan && shotPlan.length > 0) {
+                        for (const r of shotPlan) {
+                          if (r.text.trim()) {
+                            narratedSlots.push({
+                              clipId: r.clipIds[0] || "",
+                              text: r.text.trim(),
+                              speed: r.autoSpeed ?? 1.0,
+                            });
+                          }
+                        }
+                      } else {
+                        const seenSlot = new Set<number>();
+                        for (const seg of timeline.segments) {
+                          if (seg.narrationSlot !== undefined && seg.narrationText && !seenSlot.has(seg.narrationSlot)) {
+                            seenSlot.add(seg.narrationSlot);
+                            narratedSlots.push({
+                              clipId: seg.clipId,
+                              text: seg.narrationText.trim(),
+                              speed: seg.speed,
+                            });
+                          }
+                        }
                       }
-                      onTrimChange={(nextStart, nextEnd, opts) =>
-                        handleClipTrimChange(activePreviewClip.clipIndex, nextStart, nextEnd, opts)
-                      }
-                      mode="docked"
-                      collapsed={clipPlayerCollapsed || shotTrimModalRowIdx !== null}
-                      onToggleCollapse={() => setClipPlayerCollapsed((v) => !v)}
-                      containerRef={clipPlayerRef}
-                    />
-                  )}
+                      const matchedSlotIdx = narratedSlots.findIndex(
+                        (s) => s.clipId === activePreviewClip.clipId,
+                      );
+                      const matchedSlot = matchedSlotIdx >= 0 ? narratedSlots[matchedSlotIdx] : null;
+                      const canNarrateDocked =
+                        Boolean(matchedSlot) &&
+                        voiceConfig.mode !== "human_only" &&
+                        voiceConfig.aiVoiceChoice !== "none";
+                      const dockedWords = matchedSlot
+                        ? matchedSlot.text.split(/\s+/).filter(Boolean).length
+                        : 0;
+                      const dockedEstDur = Math.max(0.5, Math.round((dockedWords / 2.45) * 10) / 10);
+                      return (
+                        <ClipTrimPlayer
+                          clip={activePreviewClip}
+                          clips={clips}
+                          activeClipIndex={activePreviewClip.clipIndex}
+                          onSelectClipIndex={(idx) => setPreviewClipIdx(idx)}
+                          trimStartSec={activePreviewClip.trimStartSec}
+                          trimEndSec={activePreviewClip.trimEndSec}
+                          isManualLocked={
+                            Boolean(activePreviewClip.manualTrimLocked) ||
+                            (activePreviewClip.autoTrimApplied === false &&
+                              !(
+                                activePreviewClip.trimStartSec <= 0.03 &&
+                                Math.abs(
+                                  (activePreviewClip.trimEndSec || activePreviewClip.duration) -
+                                    activePreviewClip.duration,
+                                ) <= 0.06
+                              ))
+                          }
+                          onTrimChange={(nextStart, nextEnd, opts) =>
+                            handleClipTrimChange(activePreviewClip.clipIndex, nextStart, nextEnd, opts)
+                          }
+                          speed={activePreviewClip.customSpeed}
+                          autoSpeed={matchedSlot?.speed}
+                          onSpeedChange={(nextSpeed) =>
+                            handleClipSpeedChange(activePreviewClip.clipIndex, nextSpeed)
+                          }
+                          shotContext={
+                            canNarrateDocked && matchedSlot
+                              ? {
+                                  rowNumber: matchedSlotIdx + 1,
+                                  narrationText: matchedSlot.text,
+                                  estimatedDurationSec: dockedEstDur,
+                                }
+                              : undefined
+                          }
+                          onLoadShotNarration={
+                            canNarrateDocked
+                              ? () => loadShotNarrationSlice(narratedSlots, matchedSlotIdx)
+                              : undefined
+                          }
+                          onOpenFullPlayer={
+                            includedClipsCount > 0 ? () => setFullPlayerOpen(true) : undefined
+                          }
+                          mode="docked"
+                          collapsed={
+                            clipPlayerCollapsed ||
+                            shotTrimModalRowIdx !== null ||
+                            fullPlayerOpen
+                          }
+                          onToggleCollapse={() => setClipPlayerCollapsed((v) => !v)}
+                          containerRef={clipPlayerRef}
+                        />
+                      );
+                    })()}
 
                   <div className="clips-list">
                     {clips.map((clip, i) => {
@@ -6623,6 +6820,28 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                 </div>
               )}
 
+              {/* Always-available Full Video Preview Player launch button */}
+              {includedClipsCount > 0 && (
+                <button
+                  id="btn-open-full-video-player"
+                  type="button"
+                  className="btn btn-primary"
+                  style={{
+                    width: "100%",
+                    padding: "11px 14px",
+                    fontWeight: 800,
+                    background: "linear-gradient(135deg, #0284c7 0%, #2563eb 100%)",
+                    borderColor: "rgba(56, 189, 248, 0.5)",
+                  }}
+                  disabled={rendering || timeline.segments.length === 0}
+                  onClick={() => setFullPlayerOpen(true)}
+                  title="Отвори целия плеър: гледай цялото видео с всички кадри, Slow/Fast-Mo, субтитри и диктор"
+                >
+                  <Tv size={16} /> Цял плеър — Гледай цялото видео ({timeline.segments.length} кадъра •{" "}
+                  {timeline.totalDurationSec.toFixed(1)}s)
+                </button>
+              )}
+
               {/* Shot ↔ narration plan: see & edit which text is spoken over each clip BEFORE rendering */}
               {voiceConfig.mode !== "human_only" &&
                 voiceConfig.aiVoiceChoice !== "none" &&
@@ -6640,6 +6859,8 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                       onClipChange={handleShotPlanClipChange}
                       onOpenTrimPlayer={(rowIdx) => setShotTrimModalRowIdx(rowIdx)}
                       onClearRowTrim={handleShotPlanClearRowTrim}
+                      onSpeedChange={handleShotPlanRowSpeedChange}
+                      onOpenFullPlayer={() => setFullPlayerOpen(true)}
                       onDuplicateRow={handleShotPlanDuplicateRow}
                       onRemoveRow={handleShotPlanRemoveRow}
                       onResetRowText={handleShotPlanResetRowText}
@@ -6668,6 +6889,8 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                             : (modalRow.autoTrimEndSec ?? modalClip.trimEndSec);
                         const words = modalRow.text.trim().split(/\s+/).filter(Boolean).length;
                         const estDur = Math.max(0.5, Math.round((words / 2.45) * 10) / 10);
+                        const prevRowIdx = findAdjacentPlayableShotRow(shotTrimModalRowIdx, -1);
+                        const nextRowIdx = findAdjacentPlayableShotRow(shotTrimModalRowIdx, 1);
                         return (
                           <ClipTrimPlayer
                             mode="modal"
@@ -6684,10 +6907,34 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                               )
                             }
                             onResetAuto={() => handleShotPlanClearRowTrim(shotTrimModalRowIdx)}
+                            speed={modalRow.speed}
+                            autoSpeed={modalRow.autoSpeed ?? modalClip.customSpeed}
+                            onSpeedChange={(nextSpeed) =>
+                              handleShotPlanRowSpeedChange(shotTrimModalRowIdx, nextSpeed)
+                            }
                             shotContext={{
                               rowNumber: shotTrimModalRowIdx + 1,
                               narrationText: modalRow.text,
                               estimatedDurationSec: estDur,
+                            }}
+                            shotNavigation={{
+                              currentIndex: shotTrimModalRowIdx,
+                              totalCount: shotPlan.length,
+                              hasPrev: prevRowIdx !== null,
+                              hasNext: nextRowIdx !== null,
+                              onPrev: () => {
+                                if (prevRowIdx !== null) setShotTrimModalRowIdx(prevRowIdx);
+                              },
+                              onNext: () => {
+                                if (nextRowIdx !== null) setShotTrimModalRowIdx(nextRowIdx);
+                              },
+                            }}
+                            onLoadShotNarration={() =>
+                              loadShotNarrationSlice(shotPlan, shotTrimModalRowIdx)
+                            }
+                            onOpenFullPlayer={() => {
+                              setShotTrimModalRowIdx(null);
+                              setFullPlayerOpen(true);
                             }}
                             onClose={() => setShotTrimModalRowIdx(null)}
                           />
@@ -6720,6 +6967,34 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                   </button>
                   </div>
                 ))}
+
+              {fullPlayerOpen && includedClipsCount > 0 && timeline.segments.length > 0 && (
+                <FullTimelinePreviewPlayer
+                  timeline={timeline}
+                  clips={clips}
+                  shotPlan={isShotPlanActive ? shotPlan : null}
+                  colorGrade={colorGrade}
+                  voiceConfig={voiceConfig}
+                  voiceoverText={voiceoverText}
+                  carSoundConfig={carSoundConfig}
+                  carSoundRawBuffer={carSoundRawBuffer}
+                  outroEnabled={outroEnabled}
+                  customTitle={customTitle}
+                  customPriceEur={customPriceEur}
+                  selectedCar={selectedCar}
+                  zoneIndicatorEnabled={zoneIndicatorEnabled}
+                  subtitlesEnabled={subtitlesEnabled}
+                  brandingEnabled={brandingEnabled}
+                  onLoadFullNarration={loadFullNarrationForPlayer}
+                  onEditShotRow={(rowIdx) => {
+                    if (shotPlan && shotPlan[rowIdx]) {
+                      setShotTrimModalRowIdx(rowIdx);
+                    }
+                  }}
+                  onEditClip={(clipIdx) => focusClipInPlayer(clipIdx)}
+                  onClose={() => setFullPlayerOpen(false)}
+                />
+              )}
 
               {/* Pre-Render Script Review & Direct Edit Card right above Render Button */}
               {voiceConfig.mode !== "human_only" && voiceConfig.aiVoiceChoice !== "none" && (

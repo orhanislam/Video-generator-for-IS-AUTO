@@ -1359,6 +1359,15 @@ export class WebCodecsSegmentVideoReader {
   private futureFrames: Array<{ ptsUs: number; frame: VideoFrame }> = [];
   private frameArrivalWaiters: Array<() => void> = [];
 
+  // Lazy offscreen buffers used ONLY during butter-smooth slow-mo (< 0.94x) and fast-mo (> 1.25x)
+  private anchorCanvas: HTMLCanvasElement | null = null;
+  private anchorCtx: CanvasRenderingContext2D | null = null;
+  private anchorPtsUs = -1;
+  private hasAnchorFrame = false;
+  private prevTrailCanvas: HTMLCanvasElement | null = null;
+  private prevTrailCtx: CanvasRenderingContext2D | null = null;
+  private hasTrailFrame = false;
+
   private constructor(
     sourceBlob: Blob,
     track: DemuxedMp4VideoTrack,
@@ -1653,34 +1662,160 @@ export class WebCodecsSegmentVideoReader {
     return cascade;
   }
 
-  private paintVideoFrameUpright(vf: VideoFrame, ptsUs: number): void {
+  private ensureAnchorBuffer(): boolean {
+    if (this.anchorCanvas && this.anchorCtx) return true;
+    if (typeof document === "undefined" || typeof document.createElement !== "function") {
+      return false;
+    }
+    const c = document.createElement("canvas");
+    c.width = this.width;
+    c.height = this.height;
+    const ctx = c.getContext("2d");
+    if (!ctx) return false;
+    this.anchorCanvas = c;
+    this.anchorCtx = ctx;
+    return true;
+  }
+
+  private ensureTrailBuffer(): boolean {
+    if (this.prevTrailCanvas && this.prevTrailCtx) return true;
+    if (typeof document === "undefined" || typeof document.createElement !== "function") {
+      return false;
+    }
+    const c = document.createElement("canvas");
+    c.width = this.width;
+    c.height = this.height;
+    const ctx = c.getContext("2d");
+    if (!ctx) return false;
+    this.prevTrailCanvas = c;
+    this.prevTrailCtx = ctx;
+    return true;
+  }
+
+  private drawUprightOnContext(
+    targetCtx: CanvasRenderingContext2D,
+    vf: VideoFrame,
+    alpha: number,
+    clearFirst: boolean,
+  ): void {
     const { width, height } = this;
     const rot = this.track.rotationDeg;
-    this.ctx.save();
-    this.ctx.clearRect(0, 0, width, height);
-    this.ctx.imageSmoothingEnabled = true;
-    this.ctx.imageSmoothingQuality = "high";
-    if (rot === 90) {
-      this.ctx.translate(width, 0);
-      this.ctx.rotate(Math.PI / 2);
-      this.ctx.drawImage(vf, 0, 0, height, width);
-    } else if (rot === 180) {
-      this.ctx.translate(width, height);
-      this.ctx.rotate(Math.PI);
-      this.ctx.drawImage(vf, 0, 0, width, height);
-    } else if (rot === 270) {
-      this.ctx.translate(0, height);
-      this.ctx.rotate(-Math.PI / 2);
-      this.ctx.drawImage(vf, 0, 0, height, width);
-    } else {
-      this.ctx.drawImage(vf, 0, 0, width, height);
+    targetCtx.save();
+    if (clearFirst) {
+      targetCtx.clearRect(0, 0, width, height);
     }
-    this.ctx.restore();
+    targetCtx.globalAlpha = alpha;
+    targetCtx.imageSmoothingEnabled = true;
+    targetCtx.imageSmoothingQuality = "high";
+    if (rot === 90) {
+      targetCtx.translate(width, 0);
+      targetCtx.rotate(Math.PI / 2);
+      targetCtx.drawImage(vf, 0, 0, height, width);
+    } else if (rot === 180) {
+      targetCtx.translate(width, height);
+      targetCtx.rotate(Math.PI);
+      targetCtx.drawImage(vf, 0, 0, width, height);
+    } else if (rot === 270) {
+      targetCtx.translate(0, height);
+      targetCtx.rotate(-Math.PI / 2);
+      targetCtx.drawImage(vf, 0, 0, height, width);
+    } else {
+      targetCtx.drawImage(vf, 0, 0, width, height);
+    }
+    targetCtx.restore();
+  }
+
+  private paintVideoFrameUpright(vf: VideoFrame, ptsUs: number, velocity = 1.0): void {
+    const wantFastMoBlur =
+      velocity > 1.25 &&
+      this.hasPaintedAnyFrame &&
+      this.lastPaintedPtsUs >= 0 &&
+      ptsUs > this.lastPaintedPtsUs &&
+      ptsUs - this.lastPaintedPtsUs <= 145_000;
+
+    // Snapshot previous pure frame for 180° cinema shutter motion trail on fast-mo (> 1.25x)
+    if (wantFastMoBlur && this.ensureTrailBuffer() && this.prevTrailCtx) {
+      const prevSrc = this.hasAnchorFrame && this.anchorCanvas ? this.anchorCanvas : this.canvas;
+      this.prevTrailCtx.save();
+      this.prevTrailCtx.globalAlpha = 1;
+      this.prevTrailCtx.clearRect(0, 0, this.width, this.height);
+      this.prevTrailCtx.drawImage(prevSrc, 0, 0, this.width, this.height);
+      this.prevTrailCtx.restore();
+      this.hasTrailFrame = true;
+    } else {
+      this.hasTrailFrame = false;
+    }
+
+    this.drawUprightOnContext(this.ctx, vf, 1, true);
+
+    // Keep an unblended copy of the latest anchor frame whenever slow-mo or fast-mo buffers are active
+    if (velocity < 0.94 || velocity > 1.25 || this.anchorCanvas) {
+      if (this.ensureAnchorBuffer() && this.anchorCtx) {
+        this.anchorCtx.save();
+        this.anchorCtx.globalAlpha = 1;
+        this.anchorCtx.clearRect(0, 0, this.width, this.height);
+        this.anchorCtx.drawImage(this.canvas, 0, 0, this.width, this.height);
+        this.anchorCtx.restore();
+        this.anchorPtsUs = ptsUs;
+        this.hasAnchorFrame = true;
+      }
+    }
+
+    if (wantFastMoBlur && this.hasTrailFrame && this.prevTrailCanvas) {
+      const trailAlpha = velocity >= 2.0 ? 0.28 : 0.19;
+      this.ctx.save();
+      this.ctx.globalAlpha = trailAlpha;
+      this.ctx.drawImage(this.prevTrailCanvas, 0, 0, this.width, this.height);
+      this.ctx.restore();
+    }
+
     this.hasPaintedAnyFrame = true;
     this.lastPaintedPtsUs = ptsUs;
   }
 
-  private commitReadyFrameIfPresent(allowEarliestFutureFallback: boolean): boolean {
+  /**
+   * Butter-smooth slow-mo sub-frame temporal blender: when `targetUs` falls strictly between
+   * the pure anchor frame A (`anchorPtsUs`) and the already-decoded next frame B (`futureFrames[0]`),
+   * composites A + B with a C1 smoothstep alpha so 30fps clips slowed down to 0.25x-0.85x glide smoothly.
+   */
+  private tryBlendSlowMoSubframe(targetUs: number, velocity: number): boolean {
+    if (velocity >= 0.94 || !this.hasPaintedAnyFrame || this.futureFrames.length === 0) {
+      return false;
+    }
+    if (!this.hasAnchorFrame) {
+      if (!this.ensureAnchorBuffer() || !this.anchorCtx) return false;
+      this.anchorCtx.save();
+      this.anchorCtx.globalAlpha = 1;
+      this.anchorCtx.clearRect(0, 0, this.width, this.height);
+      this.anchorCtx.drawImage(this.canvas, 0, 0, this.width, this.height);
+      this.anchorCtx.restore();
+      this.anchorPtsUs = this.lastPaintedPtsUs;
+      this.hasAnchorFrame = true;
+    }
+    const nextItem = this.futureFrames[0];
+    if (!nextItem || !this.anchorCanvas || this.anchorPtsUs < 0) return false;
+    const spanUs = nextItem.ptsUs - this.anchorPtsUs;
+    if (spanUs <= 2_000 || spanUs > 110_000) return false;
+    if (targetUs <= this.anchorPtsUs + 1_500 || targetUs >= nextItem.ptsUs - 1_500) {
+      return false;
+    }
+    const rawAlpha = Math.max(0, Math.min(1, (targetUs - this.anchorPtsUs) / spanUs));
+    const smoothAlpha = rawAlpha * rawAlpha * (3 - 2 * rawAlpha);
+    if (smoothAlpha <= 0.04 || smoothAlpha >= 0.96) return false;
+
+    this.ctx.save();
+    this.ctx.globalAlpha = 1;
+    this.ctx.clearRect(0, 0, this.width, this.height);
+    this.ctx.drawImage(this.anchorCanvas, 0, 0, this.width, this.height);
+    this.ctx.restore();
+    this.drawUprightOnContext(this.ctx, nextItem.frame, smoothAlpha, false);
+    return true;
+  }
+
+  private commitReadyFrameIfPresent(
+    allowEarliestFutureFallback: boolean,
+    velocity = 1.0,
+  ): boolean {
     let chosen = this.bestReadyFrame;
     if (chosen) {
       this.bestReadyFrame = null;
@@ -1689,7 +1824,7 @@ export class WebCodecsSegmentVideoReader {
     }
     if (!chosen) return false;
     try {
-      this.paintVideoFrameUpright(chosen.frame, chosen.ptsUs);
+      this.paintVideoFrameUpright(chosen.frame, chosen.ptsUs, velocity);
       return true;
     } catch {
       return false;
@@ -1713,6 +1848,9 @@ export class WebCodecsSegmentVideoReader {
       } catch {}
     }
     this.futureFrames.length = 0;
+    this.hasAnchorFrame = false;
+    this.anchorPtsUs = -1;
+    this.hasTrailFrame = false;
   }
 
   private verifyCanvasHasPaintedOpaquePixels(): boolean {
@@ -1780,12 +1918,18 @@ export class WebCodecsSegmentVideoReader {
 
   /**
    * Advances forward (or re-seeks on a backward/multi-GOP jump) to `targetSec` and paints the
-   * exact razor-sharp native decoded video frame onto `this.canvas`.
+   * exact decoded video frame (with butter-smooth sub-frame slow-mo interpolation or fast-mo
+   * cinema shutter motion blur when `instantaneousVelocity` is slow or fast) onto `this.canvas`.
    */
-  async decodeForwardTo(targetSec: number, _instantaneousVelocity = 1.0): Promise<boolean> {
+  async decodeForwardTo(targetSec: number, instantaneousVelocity = 1.0): Promise<boolean> {
     if (this.decoderError || !this.decoder || this.decoder.state !== "configured") {
       return false;
     }
+
+    const velocity =
+      typeof instantaneousVelocity === "number" && Number.isFinite(instantaneousVelocity)
+        ? instantaneousVelocity
+        : 1.0;
 
     const { samples, minPtsUs, maxPtsUs } = this.track;
     const targetUs = Math.max(minPtsUs, Math.min(maxPtsUs, Math.round(targetSec * 1_000_000)));
@@ -1805,19 +1949,31 @@ export class WebCodecsSegmentVideoReader {
 
     const { targetSamplePtsUs, requiredDecodeIdx } = this.findTargetSampleInfo(targetUs);
 
+    const commitAndBlend = (allowEarliestFutureFallback: boolean): boolean => {
+      const ok = this.commitReadyFrameIfPresent(allowEarliestFutureFallback, velocity);
+      if (ok && velocity < 0.94) {
+        this.tryBlendSlowMoSubframe(targetUs, velocity);
+      }
+      return ok;
+    };
+
     // If `futureFrames` already promoted the exact target frame into `bestReadyFrame`, commit immediately!
     if (this.bestReadyFrame && this.bestReadyFrame.ptsUs >= targetSamplePtsUs - 2_000) {
-      return this.commitReadyFrameIfPresent(false);
+      return commitAndBlend(false);
     }
 
     // Monotonic slow-mo fast path: if `targetSamplePtsUs` (or a newer frame within `tolUs`) is ALREADY painted
-    // on `this.canvas`, reuse it immediately — NEVER feed extra lookahead packets searching for a past PTS!
+    // on `this.canvas`, reuse it immediately — and when slow-mo is active with a buffered next frame,
+    // composite a silky smoothstep sub-frame blend without ever stalling the hardware decoder!
     if (
       this.hasPaintedAnyFrame &&
       !this.bestReadyFrame &&
       this.lastPaintedPtsUs >= targetSamplePtsUs - 2_000 &&
       this.lastPaintedPtsUs <= targetUs + tolUs + 2_000
     ) {
+      if (velocity < 0.94 && this.futureFrames.length > 0) {
+        this.tryBlendSlowMoSubframe(targetUs, velocity);
+      }
       return true;
     }
 
@@ -1954,7 +2110,7 @@ export class WebCodecsSegmentVideoReader {
           this.bestReadyFrame &&
           this.bestReadyFrame.ptsUs >= targetSamplePtsUs - 2_000
         ) {
-          return this.commitReadyFrameIfPresent(false);
+          return commitAndBlend(false);
         }
       }
       if (this.decoder && this.decoder.decodeQueueSize > 6) {
@@ -1964,7 +2120,7 @@ export class WebCodecsSegmentVideoReader {
       }
       this.promoteFutureFramesForTarget(targetUs);
       if (this.bestReadyFrame && this.bestReadyFrame.ptsUs >= targetSamplePtsUs - 2_000) {
-        return this.commitReadyFrameIfPresent(false);
+        return commitAndBlend(false);
       }
     }
 
@@ -1974,7 +2130,7 @@ export class WebCodecsSegmentVideoReader {
     const phase1IdleMs = framesToPreRoll > 6 ? 260 : 95;
     await drainInFlightUntilTarget(phase1TotalMs, phase1IdleMs);
     if (this.bestReadyFrame && this.bestReadyFrame.ptsUs >= targetSamplePtsUs - 2_000) {
-      return this.commitReadyFrameIfPresent(false);
+      return commitAndBlend(false);
     }
 
     // Phase 2: Bounded B-frame DPB lookahead (supports up to 15-frame B-pyramid GOPs without dropping frames
@@ -2003,7 +2159,7 @@ export class WebCodecsSegmentVideoReader {
       }
       await drainInFlightUntilTarget(135, 75);
       if (this.bestReadyFrame && this.bestReadyFrame.ptsUs >= targetSamplePtsUs - 2_000) {
-        return this.commitReadyFrameIfPresent(false);
+        return commitAndBlend(false);
       }
     }
 
@@ -2030,7 +2186,7 @@ export class WebCodecsSegmentVideoReader {
     // Final IPC drain if decoded frames are still streaming back from the media thread
     await drainInFlightUntilTarget(320, 120);
 
-    if (this.commitReadyFrameIfPresent(!this.hasPaintedAnyFrame)) {
+    if (commitAndBlend(!this.hasPaintedAnyFrame)) {
       return true;
     }
 
@@ -2041,7 +2197,7 @@ export class WebCodecsSegmentVideoReader {
       this.futureFrames[0].ptsUs <=
         targetUs + Math.round(this.track.meanSampleDurationUs * 1.35)
     ) {
-      if (this.commitReadyFrameIfPresent(true)) {
+      if (commitAndBlend(true)) {
         return true;
       }
     }
@@ -2074,5 +2230,17 @@ export class WebCodecsSegmentVideoReader {
     this.readWindowStart = -1;
     this.canvas.width = 1;
     this.canvas.height = 1;
+    if (this.anchorCanvas) {
+      this.anchorCanvas.width = 1;
+      this.anchorCanvas.height = 1;
+      this.anchorCanvas = null;
+      this.anchorCtx = null;
+    }
+    if (this.prevTrailCanvas) {
+      this.prevTrailCanvas.width = 1;
+      this.prevTrailCanvas.height = 1;
+      this.prevTrailCanvas = null;
+      this.prevTrailCtx = null;
+    }
   }
 }

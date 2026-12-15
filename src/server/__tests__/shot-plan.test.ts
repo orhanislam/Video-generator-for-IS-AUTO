@@ -9,20 +9,25 @@ import {
   alignScriptTextToClips,
   assignClipToShotRow,
   buildAutoShotPlan,
+  clearShotPlanRowSpeed,
   clearShotPlanRowTrim,
   duplicateShotPlanRow,
   evaluateShotRowMatch,
   findDuplicateShotPlanRowIndices,
   formatShotPlanAsText,
+  formatSpeedLabelBg,
   isShotPlanInSync,
   joinShotPlanText,
   moveShotPlanRow,
   removeShotPlanRow,
+  resolveShotRowNarrationWindow,
+  setShotPlanRowSpeed,
   setShotPlanRowTrim,
   SHOT_TEMPLATE_SENTENCES_BG,
   toEngineShotPlan,
   type ShotPlanRow,
 } from "../../shared/shot-plan";
+import { buildServerSpeedRampTimingFilter } from "../clip-director-server-renderer";
 import {
   buildClauseSyncedShotTimeline,
   detectVisualFeatureFromText,
@@ -775,6 +780,227 @@ function testEveryShotTemplateMatchesItsOwnTagAndMidSentenceJoin() {
   console.log("   ✔ all 31 shot templates match their own tag/zone; split-clause join verified.");
 }
 
+function testButterSmoothSlowMoAndFastMoTimelineLocks() {
+  console.log("14. Per-shot Slow-Mo (0.5x) & Fast-Mo (2.0x) speed locks survive all timeline passes...");
+
+  const clipA = makeClip(0, { duration: 8.0, zone: "exterior", shotTag: "ext_front_34" });
+  const clipB = makeClip(1, { duration: 8.0, zone: "interior", shotTag: "int_cockpit" });
+  const clipC = makeClip(2, { duration: 6.0, zone: "exterior", shotTag: "ext_wheel", customSpeed: 0.4 });
+
+  let rows: ShotPlanRow[] = [
+    {
+      id: "s1",
+      clipIds: ["clip_0"],
+      text: "Погледнете агресивната предна част на този автомобил.",
+      autoText: "Погледнете агресивната предна част на този автомобил.",
+      zone: "exterior",
+    },
+    {
+      id: "s2",
+      clipIds: ["clip_1"],
+      text: "Влизаме в луксозния кожен салон с дигитално табло.",
+      autoText: "Влизаме в луксозния кожен салон с дигитално табло.",
+      zone: "interior",
+    },
+    {
+      id: "s3",
+      clipIds: ["clip_2"],
+      text: "Джантите подчертават спортния характер.",
+      autoText: "Джантите подчертават спортния характер.",
+      zone: "exterior",
+    },
+  ];
+
+  // Clamp out-of-range inputs cleanly to [0.25 .. 3.0]
+  rows = setShotPlanRowSpeed(rows, 0, 0.05);
+  assert.equal(rows[0].speed, 0.25, "speed below 0.25 clamps to 0.25");
+  rows = setShotPlanRowSpeed(rows, 0, 0.5);
+  rows = setShotPlanRowSpeed(rows, 1, 9.9);
+  assert.equal(rows[1].speed, 3.0, "speed above 3.0 clamps to 3.0");
+  rows = setShotPlanRowSpeed(rows, 1, 2.0);
+  rows = setShotPlanRowTrim(rows, 0, 1.0, 2.5); // 1.5s src @ 0.5x -> 3.0s out
+  rows = setShotPlanRowTrim(rows, 1, 0.5, 4.5); // 4.0s src @ 2.0x -> 2.0s out
+
+  assert.equal(formatSpeedLabelBg(0.5), "0.5× Slow-Mo");
+  assert.equal(formatSpeedLabelBg(2.0), "2.0× Fast-Mo");
+  assert.equal(formatSpeedLabelBg(undefined), "Авто");
+
+  const enginePlan = toEngineShotPlan(rows, [clipA, clipB, clipC]);
+  assert.equal(enginePlan[0].speed, 0.5);
+  assert.equal(enginePlan[1].speed, 2.0);
+  assert.equal(enginePlan[2].speed, undefined);
+
+  const tl = buildAllClipsTimeline({
+    clips: [clipA, clipB, clipC],
+    voiceConfig: DEFAULT_VOICE_MIX_CONFIG,
+    carSoundConfig: DEFAULT_CAR_SOUND_CONFIG,
+    ttsDurationSec: 15, // intentionally longer so Pass 2 slow-mo deficit runs and MUST NOT overwrite manualSpeedLocked
+    outroEnabled: false,
+    speedRampsEnabled: true,
+    voiceoverText: joinShotPlanText(rows),
+    shotPlan: enginePlan,
+  });
+
+  const seg0 = tl.segments.find((s) => s.clipId === "clip_0");
+  const seg1 = tl.segments.find((s) => s.clipId === "clip_1");
+  const seg2 = tl.segments.find((s) => s.clipId === "clip_2");
+  assert.ok(seg0 && seg1 && seg2, "all 3 clips must be present");
+
+  assert.equal(seg0!.speed, 0.5, "Row 0 manual 0.5x Slow-Mo must stay locked at 0.5x");
+  assert.equal(seg0!.manualSpeedLocked, true);
+  assert.equal(seg0!.speedRamp, "none", "Manual slow-mo stays constant butter-smooth speed (no uneven speedRamp)");
+  assert.ok(
+    Math.abs(seg0!.outEnd - seg0!.outStart - 3.0) < 0.05,
+    `1.5s trim at 0.5x must last 3.0s on timeline, got ${(seg0!.outEnd - seg0!.outStart).toFixed(2)}s`,
+  );
+
+  assert.equal(seg1!.speed, 2.0, "Row 1 manual 2.0x Fast-Mo must stay locked at 2.0x (never slowed by Pass 2)");
+  assert.equal(seg1!.manualSpeedLocked, true);
+  assert.equal(seg1!.speedRamp, "none");
+  assert.ok(
+    Math.abs(seg1!.outEnd - seg1!.outStart - 2.0) < 0.05,
+    `4.0s trim at 2.0x must last 2.0s on timeline, got ${(seg1!.outEnd - seg1!.outStart).toFixed(2)}s`,
+  );
+
+  assert.equal(seg2!.speed, 0.4, "Clip-level customSpeed (0.4x) applies when row has no speed override");
+  assert.equal(seg2!.manualSpeedLocked, true);
+
+  const cleared = clearShotPlanRowSpeed(rows, 0);
+  assert.equal(cleared[0].speed, undefined, "clearShotPlanRowSpeed resets row back to Auto");
+  console.log("   ✔ Manual Slow-Mo, Fast-Mo, and clip customSpeed stay strictly locked across all passes.");
+}
+
+function testPerShotNarrationWindowSlicing() {
+  console.log("15. Per-shot voiceover audio window slicing (TTS wordTimings + proportional fallback)...");
+
+  const rows: Array<Pick<ShotPlanRow, "text">> = [
+    { text: "Вижте този черен Mercedes." },
+    { text: "Отвън има матрични фарове и джанти." },
+    { text: "Вътре ви очаква кожен салон." },
+  ];
+
+  const wordTimings: WordTiming[] = [
+    { word: "Вижте", start: 0.0, end: 0.45, zone: "exterior", segmentId: "s0" },
+    { word: "този", start: 0.46, end: 0.8, zone: "exterior", segmentId: "s0" },
+    { word: "черен", start: 0.82, end: 1.25, zone: "exterior", segmentId: "s0" },
+    { word: "Mercedes.", start: 1.28, end: 1.95, zone: "exterior", segmentId: "s0" },
+    { word: "Отвън", start: 2.2, end: 2.65, zone: "exterior", segmentId: "s1" },
+    { word: "има", start: 2.68, end: 2.95, zone: "exterior", segmentId: "s1" },
+    { word: "матрични", start: 2.98, end: 3.6, zone: "exterior", segmentId: "s1" },
+    { word: "фарове", start: 3.62, end: 4.15, zone: "exterior", segmentId: "s1" },
+    { word: "и", start: 4.18, end: 4.3, zone: "exterior", segmentId: "s1" },
+    { word: "джанти.", start: 4.32, end: 4.95, zone: "exterior", segmentId: "s1" },
+    { word: "Вътре", start: 5.2, end: 5.65, zone: "interior", segmentId: "s2" },
+    { word: "ви", start: 5.68, end: 5.88, zone: "interior", segmentId: "s2" },
+    { word: "очаква", start: 5.9, end: 6.42, zone: "interior", segmentId: "s2" },
+    { word: "кожен", start: 6.45, end: 6.9, zone: "interior", segmentId: "s2" },
+    { word: "салон.", start: 6.92, end: 7.6, zone: "interior", segmentId: "s2" },
+  ];
+
+  const w0 = resolveShotRowNarrationWindow(rows, 0, 7.8, wordTimings);
+  const w1 = resolveShotRowNarrationWindow(rows, 1, 7.8, wordTimings);
+  const w2 = resolveShotRowNarrationWindow(rows, 2, 7.8, wordTimings);
+  assert.ok(w0 && w1 && w2, "all 3 rows resolve narration windows");
+  assert.equal(w0!.matchedByTimings, true);
+  assert.equal(w1!.matchedByTimings, true);
+  assert.equal(w2!.matchedByTimings, true);
+  assert.ok(w0!.startSec <= 0.05 && w0!.endSec >= 1.95 && w0!.endSec <= 2.25);
+  assert.ok(w1!.startSec >= 2.1 && w1!.startSec <= 2.25 && w1!.endSec >= 4.95 && w1!.endSec <= 5.25);
+  assert.ok(w2!.startSec >= 5.1 && w2!.startSec <= 5.25 && w2!.endSec >= 7.6 && w2!.endSec <= 7.8);
+
+  // Proportional fallback when no wordTimings exist
+  const fb0 = resolveShotRowNarrationWindow(rows, 0, 9.0);
+  const fb1 = resolveShotRowNarrationWindow(rows, 1, 9.0);
+  const fb2 = resolveShotRowNarrationWindow(rows, 2, 9.0);
+  assert.ok(fb0 && fb1 && fb2);
+  assert.equal(fb0!.matchedByTimings, false);
+  assert.ok(
+    fb0!.startSec === 0 &&
+      fb0!.endSec < fb1!.endSec &&
+      fb1!.startSec >= fb0!.endSec - 0.02 &&
+      fb2!.endSec === 9.0,
+    "proportional fallback partitions [0 .. totalAudioDurSec] monotonically",
+  );
+  console.log("   ✔ Per-shot voiceover window slicer verified for both TTS wordTimings and fallback.");
+}
+
+function testButterSmoothServerFfmpegFilters() {
+  console.log("16. Butter-Smooth FFmpeg optical-flow Slow-Mo (minterpolate) & shutter-blur Fast-Mo (tmix)...");
+
+  const baseSeg = {
+    idx: 0,
+    clipIndex: 0,
+    clipId: "clip_0",
+    startSec: 1.0,
+    endSec: 3.0,
+    speed: 0.5,
+    manualSpeedLocked: true,
+    speedRamp: "none" as const,
+    framing: "smart_crop" as const,
+    cropXRatio: 0.5,
+    shotLabelBg: "Клип 1",
+    overlayCaption: null,
+    audioRole: "broll" as const,
+    hasHumanSpeech: false,
+    keepOriginalAudio: false,
+    outStart: 0,
+    outEnd: 4.0,
+    transitionIn: "none" as const,
+  };
+
+  // Manual 0.5x Slow-Mo with minterpolate available -> bidirectional MCI + AOBMC optical-flow
+  const slowMci = buildServerSpeedRampTimingFilter(baseSeg, 2.0, 4.0, 60, {
+    hasMinterpolate: true,
+    hasFramerate: true,
+    hasTmix: true,
+  });
+  assert.equal(slowMci.interpolationMode, "mci_slowmo");
+  assert.ok(
+    slowMci.postFilter.includes("minterpolate=fps=60:mi_mode=mci:mc_mode=aobmc:me_mode=bidir"),
+    `Expected optical-flow minterpolate filter, got: ${slowMci.postFilter}`,
+  );
+  assert.ok(slowMci.preFilter.includes("setpts=2.00000*(PTS-STARTPTS)"));
+
+  // Manual 0.5x Slow-Mo fallback when minterpolate is unavailable -> full-range framerate blend
+  const slowBlend = buildServerSpeedRampTimingFilter(baseSeg, 2.0, 4.0, 60, {
+    hasMinterpolate: false,
+    hasFramerate: true,
+    hasTmix: true,
+  });
+  assert.equal(slowBlend.interpolationMode, "blend_slowmo");
+  assert.ok(
+    slowBlend.postFilter.includes("framerate=fps=60:interp_start=0:interp_end=255"),
+    `Expected full-range framerate blend fallback, got: ${slowBlend.postFilter}`,
+  );
+
+  // Manual 2.5x Fast-Mo -> 5-frame tmix cinema shutter blur BEFORE fps=60 decimation
+  const fastSeg = { ...baseSeg, startSec: 0, endSec: 5.0, speed: 2.5, outEnd: 2.0 };
+  const fastBlur = buildServerSpeedRampTimingFilter(fastSeg, 5.0, 2.0, 60, {
+    hasMinterpolate: true,
+    hasFramerate: true,
+    hasTmix: true,
+  });
+  assert.equal(fastBlur.interpolationMode, "blur_fastmo");
+  assert.ok(
+    fastBlur.postFilter.includes("tmix=frames=5") &&
+      fastBlur.postFilter.indexOf("tmix=frames=5") < fastBlur.postFilter.indexOf("fps=60"),
+    `Expected 5-frame tmix BEFORE fps=60 decimation, got: ${fastBlur.postFilter}`,
+  );
+  assert.ok(fastBlur.preFilter.includes("setpts=0.40000*(PTS-STARTPTS)"));
+
+  // Manual 1.6x Fast-Mo -> 3-frame tmix cinema shutter blur BEFORE fps=60 decimation
+  const medFast = buildServerSpeedRampTimingFilter(
+    { ...baseSeg, startSec: 0, endSec: 3.2, speed: 1.6, outEnd: 2.0 },
+    3.2,
+    2.0,
+    60,
+    { hasTmix: true, hasFramerate: true },
+  );
+  assert.equal(medFast.interpolationMode, "blur_fastmo");
+  assert.ok(medFast.postFilter.includes("tmix=frames=3"));
+  console.log("   ✔ FFmpeg optical-flow Slow-Mo & pre-decimation shutter-blur Fast-Mo filters verified.");
+}
+
 testAutoPlanCoversWholeScript();
 testUserForcedPlanWins();
 testReorderAndEditText();
@@ -788,4 +1014,7 @@ testManualClipAndPerRowTrimLocks();
 testNoDuplicateSentencesAndProperNarrativeOrder();
 testHealPreviouslyDuplicatedAndScrambledScript();
 testEveryShotTemplateMatchesItsOwnTagAndMidSentenceJoin();
+testButterSmoothSlowMoAndFastMoTimelineLocks();
+testPerShotNarrationWindowSlicing();
+testButterSmoothServerFfmpegFilters();
 console.log("\nAll shot-plan tests passed.");
