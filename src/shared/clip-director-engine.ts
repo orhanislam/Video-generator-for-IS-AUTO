@@ -3864,54 +3864,96 @@ export function buildAllClipsTimeline(params: {
         const wtWords = validTimings.map((w) => tokenizeForAlign(w.word)[0] || "");
         const rowWordsList = planRows.map((r) => tokenizeForAlign(r.text));
         const totalRowWords = rowWordsList.reduce((acc, arr) => acc + arr.length, 0);
-        if (totalRowWords > 0) {
+        const tokenMatchesAlign = (wt: string, tok: string | undefined): boolean => {
+          if (!tok || !wt) return false;
+          return wt === tok || (tok.length >= 4 && wt.startsWith(tok.slice(0, 4)));
+        };
+        if (totalRowWords > 0 && validTimings.length >= planRows.length) {
+          const M = validTimings.length;
+          const nRows = planRows.length;
           let cursorW = 0;
           let cumWords = 0;
-          const ranges: Array<{ startIdx: number; endIdx: number } | null> = [];
-          for (let ri = 0; ri < planRows.length; ri++) {
+          const rawStarts: number[] = new Array(nRows).fill(0);
+          for (let ri = 0; ri < nRows; ri++) {
             const rw = rowWordsList[ri];
-            if (rw.length === 0) {
-              ranges.push(null);
-              continue;
-            }
-            const expectedStart = Math.min(
-              validTimings.length - 1,
-              Math.max(cursorW, Math.round((cumWords / totalRowWords) * validTimings.length)),
-            );
-            const firstTok = rw[0];
-            let startIdx = expectedStart;
-            const loS = Math.max(cursorW, expectedStart - 6);
-            const hiS = Math.min(validTimings.length - 1, expectedStart + 8);
-            for (let k = loS; k <= hiS; k++) {
-              if (
-                wtWords[k] === firstTok ||
-                (firstTok.length >= 4 && wtWords[k].startsWith(firstTok.slice(0, 4)))
-              ) {
-                startIdx = k;
-                break;
+            const minAllowed = ri === 0 ? 0 : rawStarts[ri - 1] + 1;
+            const maxAllowed = Math.max(minAllowed, M - (nRows - ri));
+            if (ri === 0) {
+              rawStarts[0] = 0;
+            } else {
+              const propStart = Math.round((cumWords / totalRowWords) * M);
+              const expectedStart = Math.max(
+                minAllowed,
+                Math.min(maxAllowed, Math.max(cursorW, propStart)),
+              );
+              const prevRw = rowWordsList[ri - 1];
+              const prevLastTok = prevRw.length > 0 ? prevRw[prevRw.length - 1] : undefined;
+              const firstTok = rw[0];
+              const secondTok = rw[1];
+              const loS = Math.max(minAllowed, Math.min(cursorW, propStart) - 6);
+              const hiS = Math.min(maxAllowed, Math.max(cursorW, propStart) + 10);
+              let bestK = expectedStart;
+              let bestScore = -1;
+              for (let k = loS; k <= hiS; k++) {
+                let score = 0;
+                const m0 = tokenMatchesAlign(wtWords[k], firstTok);
+                const m1 = Boolean(secondTok && k + 1 < M && tokenMatchesAlign(wtWords[k + 1], secondTok));
+                if (m0 && m1) score += 200;
+                else if (m0 && firstTok && firstTok.length >= 3) score += 100;
+                else if (m1 && secondTok && secondTok.length >= 3) score += 80;
+                else if (m0 && Math.abs(k - expectedStart) <= 2) score += 40;
+                if (
+                  prevLastTok &&
+                  prevLastTok.length >= 3 &&
+                  k > 0 &&
+                  tokenMatchesAlign(wtWords[k - 1], prevLastTok)
+                ) {
+                  score += 60;
+                }
+                if (k > 0 && validTimings[k].start - validTimings[k - 1].end >= 0.08) {
+                  score += 35;
+                }
+                if (score > 0) {
+                  const adj = score - Math.abs(k - expectedStart) * 8;
+                  if (adj > bestScore) {
+                    bestScore = adj;
+                    bestK = k;
+                  }
+                }
               }
+              rawStarts[ri] = bestK;
             }
+            const nextMaxAllowed =
+              ri + 1 < nRows ? Math.max(rawStarts[ri] + 1, M - (nRows - (ri + 1))) : M - 1;
             const expectedEnd = Math.min(
-              validTimings.length - 1,
-              Math.max(startIdx, startIdx + rw.length - 1),
+              nextMaxAllowed - 1,
+              Math.max(rawStarts[ri], rawStarts[ri] + Math.max(1, rw.length) - 1),
             );
-            const lastTok = rw[rw.length - 1];
             let endIdx = expectedEnd;
-            const loE = Math.max(startIdx, expectedEnd - 5);
-            const hiE = Math.min(validTimings.length - 1, expectedEnd + 7);
-            for (let k = loE; k <= hiE; k++) {
-              if (
-                wtWords[k] === lastTok ||
-                (lastTok.length >= 4 && wtWords[k].startsWith(lastTok.slice(0, 4)))
-              ) {
-                endIdx = k;
-                break;
+            const lastTok = rw.length > 0 ? rw[rw.length - 1] : undefined;
+            if (lastTok && lastTok.length >= 3) {
+              const loE = Math.max(rawStarts[ri], expectedEnd - 4);
+              const hiE = Math.min(nextMaxAllowed - 1, expectedEnd + 6);
+              let bestDist = 1e9;
+              for (let k = loE; k <= hiE; k++) {
+                if (tokenMatchesAlign(wtWords[k], lastTok)) {
+                  const d = Math.abs(k - expectedEnd);
+                  if (d < bestDist) {
+                    bestDist = d;
+                    endIdx = k;
+                  }
+                }
               }
             }
-            ranges.push({ startIdx, endIdx });
-            cursorW = Math.min(validTimings.length - 1, endIdx + 1);
+            cursorW = Math.min(nextMaxAllowed, Math.max(rawStarts[ri] + 1, endIdx + 1));
             cumWords += rw.length;
           }
+          const ranges: Array<{ startIdx: number; endIdx: number } | null> = rawStarts.map(
+            (sIdx, ri) => ({
+              startIdx: sIdx,
+              endIdx: ri === nRows - 1 ? M - 1 : Math.max(sIdx, rawStarts[ri + 1] - 1),
+            }),
+          );
 
           let prevEnd = spokenStart;
           for (let ri = 0; ri < planRows.length; ri++) {
@@ -4263,15 +4305,19 @@ export function buildAllClipsTimeline(params: {
 
       // Pass B: Place ALL remaining unused B-roll clips into their matching Exterior / Interior slots
       // in natural cinematic order (`SHOT_TAG_ORDER_PRIORITY`) so ZERO clips are ever dropped,
-      // while NEVER hijacking locked specific-feature slots with unrelated footage when a generic slot exists!
-      const remainingBroll = brollClips
-        .filter((c) => !usedPrimaryClips.has(c.clipIndex))
-        .sort((a, b) => {
-          const pa = (a.shotTag && SHOT_TAG_ORDER_PRIORITY[a.shotTag]) || 15;
-          const pb = (b.shotTag && SHOT_TAG_ORDER_PRIORITY[b.shotTag]) || 15;
-          if (pa !== pb) return pa - pb;
-          return a.clipIndex - b.clipIndex;
-        });
+      // while NEVER hijacking locked specific-feature slots — and NEVER sneaking unchosen/deleted clips
+      // into a user-confirmed `shotPlan` (`planRows.length > 0`)!
+      const remainingBroll =
+        planRows.length === 0
+          ? brollClips
+              .filter((c) => !usedPrimaryClips.has(c.clipIndex))
+              .sort((a, b) => {
+                const pa = (a.shotTag && SHOT_TAG_ORDER_PRIORITY[a.shotTag]) || 15;
+                const pb = (b.shotTag && SHOT_TAG_ORDER_PRIORITY[b.shotTag]) || 15;
+                if (pa !== pb) return pa - pb;
+                return a.clipIndex - b.clipIndex;
+              })
+          : [];
 
       for (const cl of remainingBroll) {
         // Prefer an empty generic slot (or a feature slot this clip actually matches) in the clip's zone
@@ -4593,8 +4639,11 @@ export function buildAllClipsTimeline(params: {
           }
 
           // If `targetEntryOutDur` is still longer than `entryAllocatedOut + 0.55s`, pad using DISTINCT clips
-          // (or same-clip fresh slices when locked to a specific detail!)
-          let rem = targetEntryOutDur - entryAllocatedOut;
+          // (or same-clip fresh slices when locked to a specific detail!) — EXCEPT NEVER duplicate a shot
+          // whose [От, До] trim the user explicitly marked manually!
+          const hasExplicitEntryTrim =
+            Boolean(entry.overrideTrimRange) || getManualClipTrimBounds(entry.clip) !== null;
+          let rem = hasExplicitEntryTrim ? 0 : targetEntryOutDur - entryAllocatedOut;
           let padGuard = 0;
           const sameZonePool = brollClips.filter(
             (c) => (c.zone || inferZoneFromShotTag(c.shotTag) || "exterior") === cSlot.zone,
@@ -4773,8 +4822,10 @@ export function buildAllClipsTimeline(params: {
 
     // Pass 3: If user uploaded very short clip(s) (e.g. 1x 5s clip) while Engine + AI Voice needs 14s,
     // append seamless closer-detail B-roll continuation cuts so footage NEVER ends mid-voiceover!
+    // Skip when the user explicitly confirmed `shotPlan` so unchosen silent "Детайл" clips are never appended!
+    const hasConfirmedShotPlan = (params.shotPlan || []).some((r) => r.text.trim().length > 0);
     deficit = targetBody - calcBodyDur();
-    if (deficit > 0.35) {
+    if (deficit > 0.35 && !hasConfirmedShotPlan) {
       const brollPool = enabledClips.filter(
         (c) => !(isClipSpeech(c) || (c.engineEventRole && c.engineEventRole !== "none")),
       );

@@ -1793,98 +1793,113 @@ export function buildShotLockedNarratorSchedule(params: {
   const sliceWords: WordTiming[][] = Array.from({ length: n }, () => []);
 
   let partitionedByTimings = false;
-  if (validTimings.length > 0) {
+  if (validTimings.length >= n) {
     const wtWords = validTimings.map((w) => tokenizeWordsForTiming(w.word)[0] || "");
     const rowWordsList = spokenSpans.map((sp) => tokenizeWordsForTiming(sp.text));
     const totalRowWords = rowWordsList.reduce((acc, arr) => acc + arr.length, 0);
 
+    const tokenMatches = (wt: string, tok: string | undefined): boolean => {
+      if (!tok || !wt) return false;
+      return wt === tok || (tok.length >= 4 && wt.startsWith(tok.slice(0, 4)));
+    };
+
     if (totalRowWords > 0) {
+      const M = validTimings.length;
+      const rawStarts: number[] = new Array(n).fill(0);
       let cursorW = 0;
       let cumWords = 0;
-      const rawStarts: number[] = new Array(n).fill(0);
 
       for (let i = 0; i < n; i++) {
         const rw = rowWordsList[i];
+        const minAllowed = i === 0 ? 0 : rawStarts[i - 1] + 1;
+        const maxAllowed = Math.max(minAllowed, M - (n - i));
+
         if (i === 0) {
           rawStarts[0] = 0;
-        } else if (rw.length === 0) {
-          rawStarts[i] = Math.min(validTimings.length - 1, cursorW);
         } else {
-          const expectedStart = Math.min(
-            validTimings.length - 1,
-            Math.max(cursorW, Math.round((cumWords / totalRowWords) * validTimings.length)),
-          );
+          const propStart = Math.round((cumWords / totalRowWords) * M);
+          const expectedStart = Math.max(minAllowed, Math.min(maxAllowed, Math.max(cursorW, propStart)));
+          const prevRw = rowWordsList[i - 1];
+          const prevLastTok = prevRw.length > 0 ? prevRw[prevRw.length - 1] : undefined;
           const firstTok = rw[0];
           const secondTok = rw[1];
-          let startIdx = expectedStart;
-          const loS = Math.max(cursorW, expectedStart - 6);
-          const hiS = Math.min(validTimings.length - 1, expectedStart + 10);
-          let matched = false;
+
+          const loS = Math.max(minAllowed, Math.min(cursorW, propStart) - 6);
+          const hiS = Math.min(maxAllowed, Math.max(cursorW, propStart) + 10);
+          let bestK = expectedStart;
+          let bestScore = -1;
+
           for (let k = loS; k <= hiS; k++) {
-            if (
-              wtWords[k] === firstTok ||
-              (firstTok.length >= 4 && wtWords[k].startsWith(firstTok.slice(0, 4)))
-            ) {
-              startIdx = k;
-              matched = true;
-              break;
+            let score = 0;
+            const m0 = tokenMatches(wtWords[k], firstTok);
+            const m1 = Boolean(secondTok && k + 1 < M && tokenMatches(wtWords[k + 1], secondTok));
+            if (m0 && m1) {
+              score += 200;
+            } else if (m0 && firstTok && firstTok.length >= 3) {
+              score += 100;
+            } else if (m1 && secondTok && secondTok.length >= 3) {
+              score += 80;
+            } else if (m0 && Math.abs(k - expectedStart) <= 2) {
+              score += 40;
             }
-          }
-          if (!matched && secondTok) {
-            for (let k = loS; k <= hiS - 1; k++) {
-              if (
-                wtWords[k + 1] === secondTok ||
-                (secondTok.length >= 4 && wtWords[k + 1].startsWith(secondTok.slice(0, 4)))
-              ) {
-                startIdx = k;
-                break;
+            if (prevLastTok && prevLastTok.length >= 3 && k > 0 && tokenMatches(wtWords[k - 1], prevLastTok)) {
+              score += 60;
+            }
+            if (k > 0 && validTimings[k].start - validTimings[k - 1].end >= 0.08) {
+              score += 35;
+            }
+            if (score > 0) {
+              const adjusted = score - Math.abs(k - expectedStart) * 8;
+              if (adjusted > bestScore) {
+                bestScore = adjusted;
+                bestK = k;
               }
             }
           }
-          rawStarts[i] = startIdx;
+          rawStarts[i] = bestK;
         }
 
+        // Advance cursor estimate conservatively so short/repeated words can never overshoot later shots
+        const nextMaxAllowed = i + 1 < n ? Math.max(rawStarts[i] + 1, M - (n - (i + 1))) : M - 1;
         const expectedEnd = Math.min(
-          validTimings.length - 1,
+          nextMaxAllowed - 1,
           Math.max(rawStarts[i], rawStarts[i] + Math.max(1, rw.length) - 1),
         );
         let endIdx = expectedEnd;
-        if (rw.length > 0) {
-          const lastTok = rw[rw.length - 1];
-          const loE = Math.max(rawStarts[i], expectedEnd - 5);
-          const hiE = Math.min(validTimings.length - 1, expectedEnd + 8);
+        const lastTok = rw.length > 0 ? rw[rw.length - 1] : undefined;
+        if (lastTok && lastTok.length >= 3) {
+          const loE = Math.max(rawStarts[i], expectedEnd - 4);
+          const hiE = Math.min(nextMaxAllowed - 1, expectedEnd + 6);
+          let bestEndDist = 1e9;
           for (let k = loE; k <= hiE; k++) {
-            if (
-              wtWords[k] === lastTok ||
-              (lastTok.length >= 4 && wtWords[k].startsWith(lastTok.slice(0, 4)))
-            ) {
-              endIdx = k;
-              break;
+            if (tokenMatches(wtWords[k], lastTok)) {
+              const dist = Math.abs(k - expectedEnd);
+              if (dist < bestEndDist) {
+                bestEndDist = dist;
+                endIdx = k;
+              }
             }
           }
         }
-        cursorW = Math.min(validTimings.length - 1, endIdx + 1);
+        cursorW = Math.min(nextMaxAllowed, Math.max(rawStarts[i] + 1, endIdx + 1));
         cumWords += rw.length;
       }
 
-      // Enforce monotonic contiguous word ownership across [0 .. validTimings.length - 1]
+      // Guaranteed strictly monotonic non-empty word ownership across [0 .. M - 1]
       const wStart: number[] = new Array(n).fill(0);
-      const wEnd: number[] = new Array(n).fill(validTimings.length - 1);
+      const wEnd: number[] = new Array(n).fill(M - 1);
       for (let i = 0; i < n; i++) {
-        wStart[i] = i === 0 ? 0 : Math.max(wStart[i - 1], Math.min(validTimings.length - 1, rawStarts[i]));
+        const minS = i === 0 ? 0 : wStart[i - 1] + 1;
+        const maxS = Math.max(minS, M - (n - i));
+        wStart[i] = Math.max(minS, Math.min(maxS, rawStarts[i]));
       }
       for (let i = 0; i < n; i++) {
-        wEnd[i] =
-          i === n - 1
-            ? validTimings.length - 1
-            : Math.max(wStart[i] - 1, wStart[i + 1] - 1);
+        wEnd[i] = i === n - 1 ? M - 1 : Math.max(wStart[i], wStart[i + 1] - 1);
       }
 
       for (let i = 0; i < n; i++) {
-        if (wEnd[i] >= wStart[i]) {
-          for (let wi = wStart[i]; wi <= wEnd[i]; wi++) {
-            sliceWords[i].push(validTimings[wi]);
-          }
+        for (let wi = wStart[i]; wi <= wEnd[i]; wi++) {
+          sliceWords[i].push(validTimings[wi]);
         }
       }
 
@@ -1908,7 +1923,13 @@ export function buildShotLockedNarratorSchedule(params: {
         sliceSrcStart[i + 1] = sliceSrcEnd[i];
       }
       sliceSrcEnd[n - 1] = totalAudioDurSec;
-      partitionedByTimings = true;
+
+      const allSlicesAudible = sliceSrcStart.every((s, idx) => sliceSrcEnd[idx] - s > 0.025);
+      if (allSlicesAudible) {
+        partitionedByTimings = true;
+      } else {
+        for (let i = 0; i < n; i++) sliceWords[i] = [];
+      }
     }
   }
 

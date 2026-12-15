@@ -1587,6 +1587,90 @@ function testShotLockedNarratorSchedulePreventsOneShotAheadSubtitleDrift() {
   console.log("   ✔ Shot-locked narrator & subtitles stayed locked to every cut (Shots 1..6) and merged seamless contiguous shots!");
 }
 
+function testNoUnmarkedOrSilentShotsInConfirmedShotPlan() {
+  console.log("21. Regression: confirmed shotPlan NEVER injects unmarked/duplicate silent shots & every shot gets audible TTS...");
+
+  // 21A: User uploaded 8 clips, confirmed a 5-row shotPlan with explicit [От, До] trims (some shorter than est TTS!),
+  // leaving 3 clips NOT in the plan. Full Player / timeline MUST show ONLY the 5 marked shots — ZERO uninvited
+  // Pass B clips, ZERO duplicate continuation cuts, and ZERO unmarked Pass 3 tail clips!
+  const allClips = Array.from({ length: 8 }, (_, idx) =>
+    makeClip(idx, {
+      duration: 10.0,
+      zone: idx < 4 ? "exterior" : "interior",
+      shotTag: idx < 4 ? "ext_front_34" : "int_cockpit",
+      trimStartSec: 0,
+      trimEndSec: 10.0,
+    }),
+  );
+  const confirmedRows: ShotPlanRow[] = [
+    { id: "c1", clipIds: ["clip_0"], text: "Спортен автомобил с агресивна линия и LED фарове.", autoText: "Спортен автомобил с агресивна линия и LED фарове.", trimStartSec: 1.5, trimEndSec: 3.3, speed: 1.0 },
+    { id: "c2", clipIds: ["clip_1"], text: "С джанти и керамични спирачки в перфектно състояние.", autoText: "С джанти и керамични спирачки в перфектно състояние.", trimStartSec: 4.0, trimEndSec: 6.2, speed: 1.0 },
+    { id: "c3", clipIds: ["clip_4"], text: "В салона с кожа и амбиентно осветление.", autoText: "В салона с кожа и амбиентно осветление.", trimStartSec: 2.5, trimEndSec: 4.3, speed: 1.0 },
+    { id: "c4", clipIds: ["clip_5"], text: "С дигитален кокпит и 360 градуса камери.", autoText: "С дигитален кокпит и 360 градуса камери.", trimStartSec: 6.5, trimEndSec: 8.8, speed: 1.0 },
+    { id: "c5", clipIds: ["clip_6"], text: "Цена 59 880 € в ИС АУТО Варна.", autoText: "Цена 59 880 € в ИС АУТО Варна.", trimStartSec: 5.0, trimEndSec: 7.5, speed: 1.0 },
+  ];
+
+  // Even when estTtsDur (22s) is way longer than sum of locked trims (~10.6s), NO uninvited silent clips may be injected!
+  const tl = buildAllClipsTimeline({
+    clips: allClips,
+    voiceConfig: DEFAULT_VOICE_MIX_CONFIG,
+    carSoundConfig: DEFAULT_CAR_SOUND_CONFIG,
+    ttsDurationSec: 22.0,
+    outroEnabled: false,
+    voiceoverText: joinShotPlanText(confirmedRows),
+    shotPlan: toEngineShotPlan(confirmedRows, allClips),
+  });
+
+  assert.equal(
+    tl.segments.length,
+    confirmedRows.length,
+    `Expected exact 1:1 (${confirmedRows.length}) segments for confirmed shotPlan, got ${tl.segments.length} (${tl.segments.map((s) => `${s.clipId}[${s.startSec}-${s.endSec}]`).join(", ")})`,
+  );
+  for (let i = 0; i < confirmedRows.length; i++) {
+    assert.equal(tl.segments[i].clipId, confirmedRows[i].clipIds[0], `Segment #${i + 1} clipId must match plan row`);
+    assert.equal(tl.segments[i].startSec, confirmedRows[i].trimStartSec, `Segment #${i + 1} startSec must match user mark`);
+    assert.equal(tl.segments[i].endSec, confirmedRows[i].trimEndSec, `Segment #${i + 1} endSec must match user mark`);
+    assert.notEqual(tl.segments[i].narrationSlot, undefined, `Segment #${i + 1} must carry a spoken narrationSlot`);
+  }
+
+  // 21B: Repeated short Bulgarian words ("с", "и", "в") + expanded price ("59 880 €" -> 7 spoken words!)
+  // must NEVER overshoot word alignment or leave ANY shot with 0s TTS!
+  const spokenTokens = [
+    "Спортен", "автомобил", "с", "агресивна", "линия", "и", "лед", "фарове.",
+    "С", "джанти", "и", "керамични", "спирачки", "в", "перфектно", "състояние.",
+    "В", "салона", "с", "кожа", "и", "амбиентно", "осветление.",
+    "С", "дигитален", "кокпит", "и", "триста", "и", "шестдесет", "градуса", "камери.",
+    "Цена", "петдесет", "и", "девет", "хиляди", "осемстотин", "и", "осемдесет", "евро", "в", "ис", "ауто", "варна.",
+  ];
+  const expandedTimings: WordTiming[] = spokenTokens.map((word, idx) => ({
+    word,
+    start: Number((0.05 + idx * 0.28).toFixed(3)),
+    end: Number((0.05 + idx * 0.28 + 0.24).toFixed(3)),
+    zone: idx < 16 ? "exterior" : "interior",
+    segmentId: "tts_all",
+  }));
+  const realDur = Number((0.05 + spokenTokens.length * 0.28 + 0.15).toFixed(2));
+
+  const sched = buildShotLockedNarratorSchedule({
+    segments: tl.segments,
+    narratorStartSec: tl.narratorStartSec,
+    totalAudioDurSec: realDur,
+    wordTimings: expandedTimings,
+    shotPlanRows: confirmedRows,
+  });
+
+  assert.equal(sched.alignedToShots, true);
+  assert.equal(sched.wordCues.length, expandedTimings.length, "Zero words dropped across all 5 shots");
+  for (let i = 0; i < confirmedRows.length; i++) {
+    const slotCues = sched.wordCues.filter((c) => c.slotIndex === i);
+    assert.ok(slotCues.length >= 3, `Shot #${i + 1} must have audible words (got ${slotCues.length})`);
+    const slotSpan = slotCues[slotCues.length - 1].endSec - slotCues[0].startSec;
+    assert.ok(slotSpan >= 0.5, `Shot #${i + 1} must have non-zero spoken duration (got ${slotSpan.toFixed(2)}s)`);
+  }
+
+  console.log("   ✔ Confirmed shotPlan emitted exact 5/5 marked shots with zero silent/unmarked extras and 100% audible TTS!");
+}
+
 testAutoPlanCoversWholeScript();
 testUserForcedPlanWins();
 testReorderAndEditText();
@@ -1607,4 +1691,5 @@ testSpeechMatchedDefaultTrimWindows();
 testShotPlanMarkedTrimsSurviveRealTtsWordExpansionAndEngineTags();
 testNearEndTrimNeverResetsToZeroAndShot6StaysAtEnd();
 testShotLockedNarratorSchedulePreventsOneShotAheadSubtitleDrift();
+testNoUnmarkedOrSilentShotsInConfirmedShotPlan();
 console.log("\nAll shot-plan tests passed.");
