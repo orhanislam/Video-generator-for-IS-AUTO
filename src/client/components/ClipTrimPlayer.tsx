@@ -295,6 +295,7 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
   const loopRangeRef = useRef(loopRange);
   const narratorEnabledRef = useRef(narratorEnabled);
   const userResizedHandlesRef = useRef(false);
+  const userPositionedWindowRef = useRef(false);
   const isManualLockedRef = useRef(isManualLocked);
   const dragModeRef = useRef<DragTarget>(null);
   const windowDragOffsetRef = useRef<{ offsetSec: number; spanSec: number }>({
@@ -400,23 +401,24 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
       narrationSliceCacheRef.current = { key: shotNarrationKey, slice };
       const realSpeechDur = Math.max(0.25, Math.round((slice.endSec - slice.startSec) * 100) / 100);
       setNarratorSliceDur(realSpeechDur);
-      // Refine selection window length to the EXACT measured narrator duration if the user
-      // hasn't manually pulled the start/end handles to a custom length!
-      if (!userResizedHandlesRef.current) {
+      // Refine the selection span to the exact measured speech length ONLY when the user explicitly
+      // positioned the window (without manually resizing handles) — never clear unlocked shot-plan trims
+      // and never shift the user's chosen start timestamp backward/forward!
+      if (!userResizedHandlesRef.current && userPositionedWindowRef.current && isManualLockedRef.current) {
         const curStart = trimStartRef.current;
         const curEnd = trimEndRef.current;
         const win = computeSpeechMatchedTrimWindow({
           clipDurationSec: durationRef.current,
           speechDurationSec: realSpeechDur,
           speed: effectiveSpeedRef.current,
-          anchorCenterSec: (curStart + curEnd) / 2,
+          anchorStartSec: curStart,
           minSpanSec: MIN_TRIM_SPAN_SEC,
         });
         if (Math.abs(curEnd - curStart - win.targetSpanSec) > 0.08) {
           trimStartRef.current = win.startSec;
           trimEndRef.current = win.endSec;
           onTrimChange(win.startSec, win.endSec, {
-            manualLocked: isManualLockedRef.current,
+            manualLocked: true,
             autoTrimApplied: false,
           });
         }
@@ -475,6 +477,7 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
   useEffect(() => {
     stopNarrationAudio();
     userResizedHandlesRef.current = false;
+    userPositionedWindowRef.current = false;
     setNarratorError("");
     setNarratorSliceDur(null);
     if (narrationSliceCacheRef.current?.key !== shotNarrationKey) {
@@ -911,6 +914,7 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
   );
 
   const handleMarkStartHere = useCallback(() => {
+    userPositionedWindowRef.current = true;
     const dur = durationRef.current;
     const t = round2(clamp(currentTimeRef.current, 0, Math.max(0, dur - MIN_TRIM_SPAN_SEC)));
     let nextEnd = trimEndRef.current;
@@ -933,6 +937,7 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
 
   const handleMarkEndHere = useCallback(() => {
     userResizedHandlesRef.current = true;
+    userPositionedWindowRef.current = true;
     const dur = durationRef.current;
     const t = round2(clamp(currentTimeRef.current, MIN_TRIM_SPAN_SEC, dur));
     let nextStart = trimStartRef.current;
@@ -952,13 +957,17 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
 
   const handleSelectFullClip = useCallback(() => {
     userResizedHandlesRef.current = true;
+    userPositionedWindowRef.current = true;
     const dur = round2(durationRef.current);
+    trimStartRef.current = 0;
+    trimEndRef.current = dur;
     onTrimChange(0, dur, { manualLocked: true, autoTrimApplied: false });
     seekTo(0);
   }, [onTrimChange, seekTo]);
 
   const handleResetToAuto = useCallback(() => {
     userResizedHandlesRef.current = false;
+    userPositionedWindowRef.current = false;
     if (onResetAuto) {
       onResetAuto();
       return;
@@ -1035,6 +1044,9 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
       pausePlayback();
       if (target === "start" || target === "end") {
         userResizedHandlesRef.current = true;
+        userPositionedWindowRef.current = true;
+      } else if (target === "window") {
+        userPositionedWindowRef.current = true;
       }
       dragModeRef.current = target;
       setActiveDrag(target);
@@ -1070,6 +1082,29 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
       (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
     } catch {}
   }, []);
+
+  // Global window pointer fallback so touch drags on iOS Safari / Android Chrome never drop when finger drifts off handle
+  useEffect(() => {
+    if (!activeDrag || typeof window === "undefined") return;
+    const onWinMove = (ev: PointerEvent) => {
+      if (!dragModeRef.current) return;
+      if (ev.cancelable) ev.preventDefault();
+      applyPointerAt(dragModeRef.current, ev.clientX);
+    };
+    const onWinEnd = () => {
+      if (!dragModeRef.current) return;
+      dragModeRef.current = null;
+      setActiveDrag(null);
+    };
+    window.addEventListener("pointermove", onWinMove, { passive: false });
+    window.addEventListener("pointerup", onWinEnd);
+    window.addEventListener("pointercancel", onWinEnd);
+    return () => {
+      window.removeEventListener("pointermove", onWinMove);
+      window.removeEventListener("pointerup", onWinEnd);
+      window.removeEventListener("pointercancel", onWinEnd);
+    };
+  }, [activeDrag, applyPointerAt]);
 
   // Keyboard shortcuts when player has focus (Space = play/pause, I = start, O = end, ←/→ = ±0.1s, [/] = prev/next shot)
   const handlePlayerKeyDown = useCallback(
@@ -1827,6 +1862,7 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
                     const val = Number(e.target.value);
                     if (!Number.isFinite(val)) return;
                     userResizedHandlesRef.current = true;
+                    userPositionedWindowRef.current = true;
                     const curEnd = trimEndRef.current;
                     const nextS = round2(clamp(val, 0, Math.max(0, curEnd - MIN_TRIM_SPAN_SEC)));
                     commitManualTrim(nextS, curEnd);
@@ -1850,6 +1886,7 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
                     const val = Number(e.target.value);
                     if (!Number.isFinite(val)) return;
                     userResizedHandlesRef.current = true;
+                    userPositionedWindowRef.current = true;
                     const curStart = trimStartRef.current;
                     const nextE = round2(
                       clamp(val, Math.min(durationRef.current, curStart + MIN_TRIM_SPAN_SEC), durationRef.current),
@@ -1903,6 +1940,9 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
                   className="btn btn-secondary btn-sm"
                   onClick={() => {
                     pausePlayback();
+                    if (!isManualLockedRef.current) {
+                      commitManualTrim(trimStartRef.current, trimEndRef.current);
+                    }
                     onClose();
                   }}
                 >

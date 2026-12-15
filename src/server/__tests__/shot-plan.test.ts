@@ -1113,6 +1113,222 @@ function testSpeechMatchedDefaultTrimWindows() {
   console.log("   ✔ Speech-matched default & speed-adaptive red trim windows verified.");
 }
 
+function testShotPlanMarkedTrimsSurviveRealTtsWordExpansionAndEngineTags() {
+  console.log("18. Regression: marked shotPlan trims/speeds survive TTS number/price expansion & engine-tag auto-overrides...");
+
+  const clips = [
+    makeClip(0, {
+      duration: 12.0,
+      zone: "exterior",
+      shotTag: "ext_front_hero",
+      audioRole: "car_sound",
+      engineEventRole: "rev",
+      engineRevSec: 0.4,
+      trimStartSec: 0,
+      trimEndSec: 12.0,
+    }),
+    makeClip(1, {
+      duration: 10.0,
+      zone: "exterior",
+      shotTag: "ext_wheel",
+      trimStartSec: 0,
+      trimEndSec: 10.0,
+    }),
+    makeClip(2, {
+      duration: 11.0,
+      zone: "interior",
+      shotTag: "int_cockpit",
+      trimStartSec: 0,
+      trimEndSec: 11.0,
+    }),
+    makeClip(3, {
+      duration: 9.0,
+      zone: "exterior",
+      shotTag: "ext_rear",
+      trimStartSec: 0,
+      trimEndSec: 9.0,
+    }),
+  ];
+
+  // User explicitly marked exact frames and speeds across all 4 rows (including the rev-tagged clip 0!)
+  const rows: ShotPlanRow[] = [
+    {
+      id: "r_eng",
+      clipIds: ["clip_0"],
+      text: "Чуйте звука на двигателя на този Mercedes!",
+      autoText: "Чуйте звука на двигателя на този Mercedes!",
+      zone: "exterior",
+      trimStartSec: 5.2,
+      trimEndSec: 7.8,
+    },
+    {
+      id: "r_wheel",
+      clipIds: ["clip_1"],
+      text: "Отвън впечатлява с 21-цолови джанти и 360° камери.",
+      autoText: "Отвън впечатлява с 21-цолови джанти и 360° камери.",
+      zone: "exterior",
+      trimStartSec: 3.1,
+      trimEndSec: 5.5,
+      speed: 0.6,
+    },
+    {
+      id: "r_int",
+      clipIds: ["clip_2"],
+      text: "Интериорът е с кожен салон и дигитален кокпит.",
+      autoText: "Интериорът е с кожен салон и дигитален кокпит.",
+      zone: "interior",
+      trimStartSec: 6.4,
+      trimEndSec: 8.9,
+      speed: 1.5,
+    },
+    {
+      id: "r_price",
+      clipIds: ["clip_3"],
+      text: "Цена: 59 880 € с 20% първоначална вноска в ИС АУТО Варна!",
+      autoText: "Цена: 59 880 € с 20% първоначална вноска в ИС АУТО Варна!",
+      zone: "exterior",
+      trimStartSec: 4.0,
+      trimEndSec: 6.6,
+    },
+  ];
+  const fullVo = joinShotPlanText(rows);
+  const enginePlan = toEngineShotPlan(rows, clips);
+
+  // Real TTS returns ONLY 2 coarse timedSegments and expanded Bulgarian spoken words for "360°", "59 880 €", "20%"!
+  const ttsWords: WordTiming[] = [
+    { word: "Чуйте", start: 0.0, end: 0.35, segmentId: "tts_0", zone: "exterior" },
+    { word: "звука", start: 0.35, end: 0.7, segmentId: "tts_0", zone: "exterior" },
+    { word: "на", start: 0.7, end: 0.85, segmentId: "tts_0", zone: "exterior" },
+    { word: "двигателя", start: 0.85, end: 1.45, segmentId: "tts_0", zone: "exterior" },
+    { word: "на", start: 1.45, end: 1.6, segmentId: "tts_0", zone: "exterior" },
+    { word: "този", start: 1.6, end: 1.9, segmentId: "tts_0", zone: "exterior" },
+    { word: "Мерцедес", start: 1.9, end: 2.5, segmentId: "tts_0", zone: "exterior" },
+    { word: "Отвън", start: 2.6, end: 3.0, segmentId: "tts_0", zone: "exterior" },
+    { word: "впечатлява", start: 3.0, end: 3.6, segmentId: "tts_0", zone: "exterior" },
+    { word: "с", start: 3.6, end: 3.7, segmentId: "tts_0", zone: "exterior" },
+    { word: "двадесет", start: 3.7, end: 4.1, segmentId: "tts_0", zone: "exterior" },
+    { word: "и", start: 4.1, end: 4.2, segmentId: "tts_0", zone: "exterior" },
+    { word: "един", start: 4.2, end: 4.5, segmentId: "tts_0", zone: "exterior" },
+    { word: "цолови", start: 4.5, end: 4.9, segmentId: "tts_0", zone: "exterior" },
+    { word: "джанти", start: 4.9, end: 5.3, segmentId: "tts_0", zone: "exterior" },
+    { word: "и", start: 5.3, end: 5.4, segmentId: "tts_0", zone: "exterior" },
+    { word: "триста", start: 5.4, end: 5.75, segmentId: "tts_0", zone: "exterior" },
+    { word: "и", start: 5.75, end: 5.85, segmentId: "tts_0", zone: "exterior" },
+    { word: "шестдесет", start: 5.85, end: 6.3, segmentId: "tts_0", zone: "exterior" },
+    { word: "градусови", start: 6.3, end: 6.8, segmentId: "tts_0", zone: "exterior" },
+    { word: "камери", start: 6.8, end: 7.2, segmentId: "tts_0", zone: "exterior" },
+    { word: "Интериорът", start: 7.4, end: 8.1, segmentId: "tts_1", zone: "interior" },
+    { word: "е", start: 8.1, end: 8.2, segmentId: "tts_1", zone: "interior" },
+    { word: "с", start: 8.2, end: 8.3, segmentId: "tts_1", zone: "interior" },
+    { word: "кожен", start: 8.3, end: 8.7, segmentId: "tts_1", zone: "interior" },
+    { word: "салон", start: 8.7, end: 9.1, segmentId: "tts_1", zone: "interior" },
+    { word: "и", start: 9.1, end: 9.2, segmentId: "tts_1", zone: "interior" },
+    { word: "дигитален", start: 9.2, end: 9.75, segmentId: "tts_1", zone: "interior" },
+    { word: "кокпит", start: 9.75, end: 10.2, segmentId: "tts_1", zone: "interior" },
+    { word: "Цена", start: 10.4, end: 10.8, segmentId: "tts_1", zone: "exterior" },
+    { word: "петдесет", start: 10.8, end: 11.2, segmentId: "tts_1", zone: "exterior" },
+    { word: "и", start: 11.2, end: 11.3, segmentId: "tts_1", zone: "exterior" },
+    { word: "девет", start: 11.3, end: 11.6, segmentId: "tts_1", zone: "exterior" },
+    { word: "хиляди", start: 11.6, end: 12.0, segmentId: "tts_1", zone: "exterior" },
+    { word: "осемстотин", start: 12.0, end: 12.5, segmentId: "tts_1", zone: "exterior" },
+    { word: "и", start: 12.5, end: 12.6, segmentId: "tts_1", zone: "exterior" },
+    { word: "осемдесет", start: 12.6, end: 13.1, segmentId: "tts_1", zone: "exterior" },
+    { word: "евро", start: 13.1, end: 13.45, segmentId: "tts_1", zone: "exterior" },
+    { word: "с", start: 13.45, end: 13.55, segmentId: "tts_1", zone: "exterior" },
+    { word: "двадесет", start: 13.55, end: 13.95, segmentId: "tts_1", zone: "exterior" },
+    { word: "процента", start: 13.95, end: 14.4, segmentId: "tts_1", zone: "exterior" },
+    { word: "първоначална", start: 14.4, end: 15.0, segmentId: "tts_1", zone: "exterior" },
+    { word: "вноска", start: 15.0, end: 15.4, segmentId: "tts_1", zone: "exterior" },
+    { word: "в", start: 15.4, end: 15.5, segmentId: "tts_1", zone: "exterior" },
+    { word: "ИС", start: 15.5, end: 15.7, segmentId: "tts_1", zone: "exterior" },
+    { word: "АУТО", start: 15.7, end: 16.0, segmentId: "tts_1", zone: "exterior" },
+    { word: "Варна", start: 16.0, end: 16.5, segmentId: "tts_1", zone: "exterior" },
+  ];
+
+  const tl = buildAllClipsTimeline({
+    clips,
+    voiceConfig: DEFAULT_VOICE_MIX_CONFIG,
+    carSoundConfig: DEFAULT_CAR_SOUND_CONFIG,
+    ttsDurationSec: 16.5,
+    outroEnabled: false,
+    voiceoverText: fullVo,
+    shotPlan: enginePlan,
+    wordTimings: ttsWords,
+    timedSegments: [
+      {
+        id: "tts_0",
+        order: 0,
+        label: "Екстериор",
+        zone: "exterior",
+        text: `${rows[0].text} ${rows[1].text}`,
+        assignedPhotoIds: [],
+        startSec: 0,
+        endSec: 7.2,
+      },
+      {
+        id: "tts_1",
+        order: 1,
+        label: "Интериор",
+        zone: "interior",
+        text: `${rows[2].text} ${rows[3].text}`,
+        assignedPhotoIds: [],
+        startSec: 7.4,
+        endSec: 16.5,
+      },
+    ],
+  });
+
+  // Verify ALL 4 user-marked rows appear with EXACT [startSec, endSec] and requested speeds!
+  const byClip = (cid: string) => tl.segments.find((s) => s.clipId === cid);
+  const s0 = byClip("clip_0");
+  const s1 = byClip("clip_1");
+  const s2 = byClip("clip_2");
+  const s3 = byClip("clip_3");
+  assert.ok(s0 && s1 && s2 && s3, `All 4 shotPlan rows must be rendered; got ${tl.segments.map((s) => s.clipId).join(",")}`);
+  assert.equal(s0!.startSec, 5.2, "Engine-tagged clip_0 must honor exact shotPlan startSec=5.2 (not auto-rev 0.4s!)");
+  assert.equal(s0!.endSec, 7.8, "Engine-tagged clip_0 must honor exact shotPlan endSec=7.8");
+  assert.equal(s1!.startSec, 3.1, "clip_1 must honor exact shotPlan startSec=3.1 despite 360° word expansion");
+  assert.equal(s1!.endSec, 5.5, "clip_1 must honor exact shotPlan endSec=5.5");
+  assert.ok(Math.abs(s1!.speed - 0.6) < 0.05, `clip_1 speed should be ~0.6x, got ${s1!.speed}`);
+  assert.equal(s2!.startSec, 6.4, "clip_2 must honor exact shotPlan startSec=6.4");
+  assert.equal(s2!.endSec, 8.9, "clip_2 must honor exact shotPlan endSec=8.9");
+  assert.ok(Math.abs(s2!.speed - 1.5) < 0.08, `clip_2 speed should be ~1.5x, got ${s2!.speed}`);
+  assert.equal(s3!.startSec, 4.0, "clip_3 must honor exact shotPlan startSec=4.0 despite 59 880 € + 20% expansion");
+  assert.equal(s3!.endSec, 6.6, "clip_3 must honor exact shotPlan endSec=6.6");
+
+  // Also verify manualTrimLocked on a carSoundConfig source clip beats spliceStartupWindow auto-override!
+  const manualEngineClip = makeClip(0, {
+    duration: 10.0,
+    audioRole: "car_sound",
+    engineEventRole: "startup_and_rev",
+    engineStartupSec: 0.3,
+    engineRevSec: 1.8,
+    trimStartSec: 4.2,
+    trimEndSec: 6.8,
+    manualTrimLocked: true,
+    autoTrimApplied: false,
+  });
+  const tlEngineManual = buildAllClipsTimeline({
+    clips: [manualEngineClip],
+    voiceConfig: { ...DEFAULT_VOICE_MIX_CONFIG, aiVoiceChoice: "none" },
+    carSoundConfig: {
+      ...DEFAULT_CAR_SOUND_CONFIG,
+      enabled: true,
+      sourceMode: "from_clip",
+      sourceClipIndex: 0,
+      spliceStartupWindow: { startSec: 0.1, endSec: 2.0 },
+      spliceRevWindow: { startSec: 1.5, endSec: 3.5 },
+    },
+    ttsDurationSec: 0,
+    outroEnabled: false,
+  });
+  assert.equal(tlEngineManual.segments.length, 1);
+  assert.equal(tlEngineManual.segments[0].startSec, 4.2, "manualTrimLocked clip beats carSoundConfig spliceStartupWindow startSec");
+  assert.equal(tlEngineManual.segments[0].endSec, 6.8, "manualTrimLocked clip beats carSoundConfig spliceStartupWindow endSec");
+
+  console.log("   ✔ All marked trims/speeds survived real TTS expansion & engine-tag auto-overrides!");
+}
+
 testAutoPlanCoversWholeScript();
 testUserForcedPlanWins();
 testReorderAndEditText();
@@ -1130,4 +1346,5 @@ testButterSmoothSlowMoAndFastMoTimelineLocks();
 testPerShotNarrationWindowSlicing();
 testButterSmoothServerFfmpegFilters();
 testSpeechMatchedDefaultTrimWindows();
+testShotPlanMarkedTrimsSurviveRealTtsWordExpansionAndEngineTags();
 console.log("\nAll shot-plan tests passed.");

@@ -270,13 +270,170 @@ export function yieldUnthrottledRenderTick(abortSignal?: AbortSignal): Promise<v
   return new Promise<void>((resolve) => globalThis.setTimeout(resolve, 0));
 }
 
+let sharedTimerWorker: Worker | null = null;
+let sharedTimerWorkerFailed = false;
+let nextWorkerTimerId = 1;
+const workerTimerCallbacks = new Map<number, () => void>();
+
+function ensureTimerWorker(): Worker | null {
+  if (sharedTimerWorker) return sharedTimerWorker;
+  if (sharedTimerWorkerFailed) return null;
+  if (
+    typeof Worker !== "function" ||
+    typeof Blob !== "function" ||
+    typeof URL === "undefined" ||
+    typeof URL.createObjectURL !== "function"
+  ) {
+    sharedTimerWorkerFailed = true;
+    return null;
+  }
+  try {
+    const src = `
+      const timers = new Map();
+      self.onmessage = (e) => {
+        const msg = e.data;
+        if (!msg) return;
+        if (msg.cmd === "set") {
+          const tid = setTimeout(() => {
+            timers.delete(msg.id);
+            self.postMessage(msg.id);
+          }, Math.max(0, msg.ms || 0));
+          timers.set(msg.id, tid);
+        } else if (msg.cmd === "clear") {
+          const tid = timers.get(msg.id);
+          if (tid !== undefined) {
+            clearTimeout(tid);
+            timers.delete(msg.id);
+          }
+        }
+      };
+    `;
+    const url = URL.createObjectURL(new Blob([src], { type: "application/javascript" }));
+    const worker = new Worker(url);
+    try {
+      URL.revokeObjectURL(url);
+    } catch {}
+    worker.onmessage = (ev: MessageEvent) => {
+      const id = Number(ev.data);
+      const cb = workerTimerCallbacks.get(id);
+      if (cb) {
+        workerTimerCallbacks.delete(id);
+        cb();
+      }
+    };
+    worker.onerror = () => {
+      sharedTimerWorkerFailed = true;
+      sharedTimerWorker = null;
+      const pending = Array.from(workerTimerCallbacks.values());
+      workerTimerCallbacks.clear();
+      for (const cb of pending) {
+        try {
+          cb();
+        } catch {}
+      }
+    };
+    sharedTimerWorker = worker;
+    return worker;
+  } catch {
+    sharedTimerWorkerFailed = true;
+    return null;
+  }
+}
+
+/**
+ * Schedules a timeout that bypasses Chrome/Safari's 1,000ms–60,000ms background-tab `setTimeout` clamp
+ * by using a dedicated Blob Web Worker timer (or `MessageChannel` for <= 4ms waits) whenever the tab is hidden.
+ * Returns a cancellation function.
+ */
+export function scheduleUnthrottledTimeout(cb: () => void, ms: number): () => void {
+  const safeMs = Math.max(0, Number.isFinite(ms) ? Math.round(ms) : 0);
+  const isHidden =
+    typeof document !== "undefined" && document.visibilityState !== "visible";
+
+  if (isHidden) {
+    const worker = ensureTimerWorker();
+    if (worker) {
+      const id = nextWorkerTimerId++;
+      let cancelled = false;
+      workerTimerCallbacks.set(id, () => {
+        if (!cancelled) cb();
+      });
+      try {
+        worker.postMessage({ cmd: "set", id, ms: safeMs });
+        return () => {
+          if (cancelled) return;
+          cancelled = true;
+          workerTimerCallbacks.delete(id);
+          try {
+            worker.postMessage({ cmd: "clear", id });
+          } catch {}
+        };
+      } catch {
+        workerTimerCallbacks.delete(id);
+      }
+    }
+
+    if (safeMs <= 8) {
+      const mc = ensureYieldChannel();
+      if (mc) {
+        let cancelled = false;
+        let fired = false;
+        const run = () => {
+          if (cancelled || fired) return;
+          fired = true;
+          globalThis.clearTimeout(safetyTid);
+          cb();
+        };
+        const safetyTid = globalThis.setTimeout(run, 60);
+        pendingChannelWaiters.push(run);
+        try {
+          mc.port2.postMessage(0);
+          return () => {
+            cancelled = true;
+            globalThis.clearTimeout(safetyTid);
+          };
+        } catch {
+          globalThis.clearTimeout(safetyTid);
+        }
+      }
+    }
+  }
+
+  const tid = globalThis.setTimeout(cb, safeMs);
+  return () => {
+    globalThis.clearTimeout(tid);
+  };
+}
+
+/**
+ * Waits `ms` milliseconds without getting clamped to 1,000ms–60,000ms when the tab is backgrounded.
+ * Resolves immediately if `abortSignal` fires.
+ */
+export function waitUnthrottledMs(ms: number, abortSignal?: AbortSignal): Promise<void> {
+  if (abortSignal?.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    let cancelTimer: (() => void) | null = null;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      abortSignal?.removeEventListener("abort", finish);
+      cancelTimer?.();
+      cancelTimer = null;
+      resolve();
+    };
+    abortSignal?.addEventListener("abort", finish, { once: true });
+    cancelTimer = scheduleUnthrottledTimeout(finish, ms);
+  });
+}
+
 let cachedSubAudibleWavUrl: string | null = null;
 
 /**
- * Generates a 1.0-second 22050 Hz mono 16-bit PCM WAV containing a `-74 dBFS` (`±7 / 32767`)
+ * Generates a 1.0-second 22050 Hz mono 16-bit PCM WAV containing a `-68 dBFS` (`±12 / 32767`)
  * 19 Hz sub-audible sine wave with zero DC offset.
  * - 100% physically inaudible to human ears on speakers & AirPods
- * - Non-zero PCM energy prevents iOS 17/18 CoreAudio's zero-PCM silence detector from suspending the tab!
+ * - Played at `audioEl.volume = 1.0` so CoreAudio/AudioFlinger NEVER quantizes it to digital 0 (silence)!
  */
 export function getOrCreateSubAudibleKeepAliveWavUrl(): string {
   if (cachedSubAudibleWavUrl) return cachedSubAudibleWavUrl;
@@ -304,9 +461,9 @@ export function getOrCreateSubAudibleKeepAliveWavUrl(): string {
 
   const twoPiF = (2 * Math.PI * 19) / sampleRate;
   for (let i = 0; i < numSamples; i++) {
-    // Amplitude 7 out of 32767 (~ -73.4 dBFS) + tiny alternating ±1 LSB dither
+    // Amplitude 12 out of 32767 (~ -68.7 dBFS, peak <= 13 with ±1 LSB dither) — inaudible yet strictly non-zero
     const dither = (i & 1) === 0 ? 1 : -1;
-    const sample = Math.round(Math.sin(i * twoPiF) * 7) + dither;
+    const sample = Math.round(Math.sin(i * twoPiF) * 12) + dither;
     view.setInt16(44 + i * 2, sample, true);
   }
 
@@ -488,6 +645,8 @@ export function startIosBackgroundRenderKeepAlive(
       : "Подготовка за фоново рендиране...";
 
   // 1. Sub-audible <audio loop> element unlocked synchronously inside user tap!
+  // IMPORTANT: Keep `volume = 1.0` because the WAV itself is already `-68.7 dBFS` (±12 LSB).
+  // Lowering `volume` (e.g. 0.05) quantized ±12 LSB down to 0 LSB (digital silence), causing Safari/Chrome to freeze the tab!
   let audioEl: HTMLAudioElement | null = null;
   try {
     const wavUrl = getOrCreateSubAudibleKeepAliveWavUrl();
@@ -496,7 +655,7 @@ export function startIosBackgroundRenderKeepAlive(
       audioEl.src = wavUrl;
       audioEl.loop = true;
       audioEl.preload = "auto";
-      audioEl.volume = 0.05;
+      audioEl.volume = 1.0;
       audioEl.setAttribute("playsinline", "true");
       audioEl.setAttribute("webkit-playsinline", "true");
       audioEl.style.cssText = "position:fixed;left:0;bottom:0;width:1px;height:1px;opacity:0.01;pointer-events:none;";
@@ -521,12 +680,38 @@ export function startIosBackgroundRenderKeepAlive(
       }
       void resumeAudioContextWithTimeout(keepAliveCtx, 150);
       const gain = keepAliveCtx.createGain();
-      gain.gain.value = 0.00002;
+      // 0.0003 ≈ ±10 LSB (-70.4 dBFS): 100% physically inaudible yet strictly non-zero in 16-bit CoreAudio/AudioFlinger
+      gain.gain.value = 0.0003;
       keepAliveOsc = keepAliveCtx.createOscillator();
       keepAliveOsc.frequency.value = 19;
       keepAliveOsc.connect(gain);
       gain.connect(keepAliveCtx.destination);
       keepAliveOsc.start();
+    }
+  } catch {}
+
+  // 2b. Acquire a Web Lock while rendering/uploading so Chromium's Lifecycle Freezer never suspends or discards the tab!
+  let releaseWebLock: (() => void) | null = null;
+  try {
+    const navLocks = (navigator as unknown as {
+      locks?: {
+        request?: (
+          name: string,
+          opts: { mode?: "exclusive" | "shared"; ifAvailable?: boolean },
+          cb: (lock: unknown) => Promise<void>,
+        ) => Promise<unknown>;
+      };
+    }).locks;
+    if (navLocks && typeof navLocks.request === "function") {
+      const lockName = `isauto_bg_${mode}_keepalive_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      void navLocks
+        .request(lockName, { mode: "exclusive" }, () => {
+          if (released) return Promise.resolve();
+          return new Promise<void>((resolve) => {
+            releaseWebLock = resolve;
+          });
+        })
+        .catch(() => {});
     }
   } catch {}
 
@@ -667,10 +852,19 @@ export function startIosBackgroundRenderKeepAlive(
     if (released) return;
     if (document.visibilityState === "visible") {
       acquireWake();
+      if (audioEl && audioEl.paused) {
+        void audioEl.play().catch(() => {});
+      }
+      if (keepAliveCtx && keepAliveCtx.state === "suspended") {
+        void resumeAudioContextWithTimeout(keepAliveCtx, 150);
+      }
     } else {
       // Ensure audio keep-alive keeps playing when user minimizes Safari or locks screen
       if (audioEl && audioEl.paused) {
         void audioEl.play().catch(() => {});
+      }
+      if (keepAliveCtx && keepAliveCtx.state === "suspended") {
+        void resumeAudioContextWithTimeout(keepAliveCtx, 150);
       }
       paintPipMonitor(currentPct, currentStage, currentTitle, false);
     }
@@ -768,6 +962,12 @@ export function startIosBackgroundRenderKeepAlive(
       if (released) return;
       released = true;
       document.removeEventListener("visibilitychange", onVisibilityChange);
+      if (releaseWebLock) {
+        try {
+          releaseWebLock();
+        } catch {}
+        releaseWebLock = null;
+      }
       try {
         if (isPipActive() && pipVideo) {
           if (typeof pipVideo.webkitSetPresentationMode === "function") {

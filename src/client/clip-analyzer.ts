@@ -1499,7 +1499,11 @@ export async function reanalyzeRestoredClipMetadata(
 
     const untouched =
       clip.trimStartSec <= 0.03 && Math.abs((clip.trimEndSec || cleanDur) - cleanDur) <= 0.06;
-    if (!vad.hasHumanSpeech && (clip.autoTrimApplied || untouched || hasEngineEvent)) {
+    if (
+      !clip.manualTrimLocked &&
+      !vad.hasHumanSpeech &&
+      (clip.autoTrimApplied || untouched || hasEngineEvent)
+    ) {
       patch.trimStartSec = cleanDur >= 2.4 ? optStart : 0;
       patch.trimEndSec = cleanDur >= 2.4 ? optEnd : cleanDur;
       patch.autoTrimApplied = cleanDur >= 2.4;

@@ -20,6 +20,7 @@ import type {
   ColorGradeConfig,
   VoiceMixConfig,
 } from "../shared/clip-director-engine";
+import type { ShotPlanRow } from "../shared/shot-plan";
 import type { LoadedDirectorClip } from "./clip-analyzer";
 import { yieldUnthrottledRenderTick } from "./ios-background-keepalive";
 
@@ -74,6 +75,8 @@ export interface PersistedClipStudioSession {
   customPriceEur: number;
   voiceoverText?: string;
   voiceoverManuallyEdited?: boolean;
+  shotPlan?: ShotPlanRow[] | null;
+  shotPlanVoiceover?: string;
   socialCaption?: string;
   hashtags?: string[];
   clips: PersistedClipItem[];
@@ -563,6 +566,8 @@ export async function saveClipStudioSessionToIdb(params: {
   customPriceEur: number;
   voiceoverText?: string;
   voiceoverManuallyEdited?: boolean;
+  shotPlan?: ShotPlanRow[] | null;
+  shotPlanVoiceover?: string;
   socialCaption?: string;
   hashtags?: string[];
   clips: LoadedDirectorClip[];
@@ -673,6 +678,8 @@ export async function saveClipStudioSessionToIdb(params: {
       customPriceEur: params.customPriceEur,
       voiceoverText: params.voiceoverText,
       voiceoverManuallyEdited: params.voiceoverManuallyEdited,
+      shotPlan: params.shotPlan ?? null,
+      shotPlanVoiceover: params.shotPlanVoiceover,
       socialCaption: params.socialCaption,
       hashtags: params.hashtags,
       clips: serializedClips,
@@ -700,6 +707,8 @@ export async function restoreClipStudioSessionFromIdb(): Promise<{
   customPriceEur: number;
   voiceoverText?: string;
   voiceoverManuallyEdited?: boolean;
+  shotPlan?: ShotPlanRow[] | null;
+  shotPlanVoiceover?: string;
   socialCaption?: string;
   hashtags?: string[];
   clips: LoadedDirectorClip[];
@@ -831,6 +840,8 @@ export async function restoreClipStudioSessionFromIdb(): Promise<{
       customPriceEur: raw.customPriceEur || 0,
       voiceoverText: raw.voiceoverText,
       voiceoverManuallyEdited: raw.voiceoverManuallyEdited,
+      shotPlan: raw.shotPlan ?? null,
+      shotPlanVoiceover: raw.shotPlanVoiceover,
       socialCaption: raw.socialCaption,
       hashtags: raw.hashtags,
       clips: hydratedClips,

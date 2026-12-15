@@ -75,8 +75,10 @@ import {
 import {
   awaitWithTimeout,
   resumeAudioContextWithTimeout,
+  scheduleUnthrottledTimeout,
   startIosBackgroundRenderKeepAlive,
   stopMediaRecorderSafely,
+  waitUnthrottledMs,
   yieldUnthrottledRenderTick,
   type BackgroundKeepAliveSession,
 } from "./ios-background-keepalive";
@@ -1663,8 +1665,9 @@ export async function seekFastForRender(
     }
 
     let done = false;
-    let dataTid: ReturnType<typeof globalThis.setTimeout> | number = 0;
-    let settleCheckTid: ReturnType<typeof globalThis.setTimeout> | number = 0;
+    let cancelDataTimer: (() => void) | null = null;
+    let cancelSettleCheckTimer: (() => void) | null = null;
+    let cancelMainTimer: (() => void) | null = null;
 
     const finalize = (seekSucceeded: boolean) => {
       if (done) return;
@@ -1674,9 +1677,12 @@ export async function seekFastForRender(
       video.removeEventListener("canplay", onDataReady);
       video.removeEventListener("error", onErrorOrAbort);
       abortSignal?.removeEventListener("abort", onErrorOrAbort);
-      globalThis.clearTimeout(tid);
-      globalThis.clearTimeout(dataTid);
-      globalThis.clearTimeout(settleCheckTid);
+      cancelMainTimer?.();
+      cancelDataTimer?.();
+      cancelSettleCheckTimer?.();
+      cancelMainTimer = null;
+      cancelDataTimer = null;
+      cancelSettleCheckTimer = null;
 
       if (
         seekSucceeded &&
@@ -1719,12 +1725,12 @@ export async function seekFastForRender(
       } else {
         video.addEventListener("loadeddata", onDataReady, { once: true });
         video.addEventListener("canplay", onDataReady, { once: true });
-        dataTid = globalThis.setTimeout(() => finalize(video.readyState >= 2), 220);
+        cancelDataTimer = scheduleUnthrottledTimeout(() => finalize(video.readyState >= 2), 220);
       }
     };
 
     const timeoutMs = maxWaitMs ?? (isCutBoundary ? 1200 : 850);
-    const tid = globalThis.setTimeout(() => finalize(false), timeoutMs);
+    cancelMainTimer = scheduleUnthrottledTimeout(() => finalize(false), timeoutMs);
     video.addEventListener("seeked", onSeeked, { once: true });
     video.addEventListener("error", onErrorOrAbort, { once: true });
     abortSignal?.addEventListener("abort", onErrorOrAbort, { once: true });
@@ -1735,14 +1741,14 @@ export async function seekFastForRender(
       // the `currentTime` setter. If `video.seeking` is `false` immediately (e.g. target snapped to the
       // already-decoded frame without firing `seeked`), settle in 40ms instead of hanging 650-850ms!
       if (!video.seeking) {
-        settleCheckTid = globalThis.setTimeout(() => {
+        cancelSettleCheckTimer = scheduleUnthrottledTimeout(() => {
           if (!done && !video.seeking && video.readyState >= 2) {
             finalize(true);
           }
         }, 40);
       } else if (!isCutBoundary) {
         // Guard against backgrounded WebKit dropping the `seeked` DOM event AFTER `video.seeking` finished (`-> false`)
-        settleCheckTid = globalThis.setTimeout(() => {
+        cancelSettleCheckTimer = scheduleUnthrottledTimeout(() => {
           if (!done && !video.seeking && video.readyState >= 2) {
             finalize(true);
           }
@@ -2201,10 +2207,10 @@ export async function wakeSingleVideoDecoderOnIos(
         requestVideoFrameCallback?: (cb: () => void) => number;
       };
       const isVisible = typeof document !== "undefined" && document.visibilityState === "visible";
-      const tid = globalThis.setTimeout(res, isVisible ? 130 : 35);
+      const cancelWake = scheduleUnthrottledTimeout(res, isVisible ? 130 : 35);
       if (isVisible && typeof anyV.requestVideoFrameCallback === "function") {
         anyV.requestVideoFrameCallback(() => {
-          globalThis.clearTimeout(tid);
+          cancelWake();
           res();
         });
       }
@@ -2806,32 +2812,55 @@ export async function waitForEncoderQueueDrain(
 
   let lowestQueueSeen = encoder.encodeQueueSize;
   let lastProgressAt = Date.now();
+  let wasHidden =
+    typeof document !== "undefined" && document.visibilityState !== "visible";
 
-  while (encoder.encodeQueueSize > maxQueueSize) {
-    if (abortSignal?.aborted) {
-      throw new Error("RENDER_ABORTED");
-    }
-    const err = getError();
-    if (err) {
-      throw err;
-    }
-    if (encoder.state !== "configured") {
-      break;
-    }
-    const isHidden =
-      typeof document !== "undefined" && document.visibilityState !== "visible";
-    const effectiveStallLimit = isHidden ? Math.max(stallTimeoutMs, 25_000) : stallTimeoutMs;
-    const cur = encoder.encodeQueueSize;
-    if (cur < lowestQueueSeen) {
-      lowestQueueSeen = cur;
+  const onVisibilityChange = () => {
+    if (typeof document !== "undefined" && document.visibilityState === "visible") {
       lastProgressAt = Date.now();
-    } else if (Date.now() - lastProgressAt >= effectiveStallLimit) {
-      throw new Error("WEBCODECS_ENCODER_QUEUE_STALLED");
     }
-    if (isHidden) {
-      await yieldUnthrottledRenderTick(abortSignal);
-    } else {
-      await new Promise<void>((r) => globalThis.setTimeout(r, 4));
+  };
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("visibilitychange", onVisibilityChange);
+  }
+
+  try {
+    while (encoder.encodeQueueSize > maxQueueSize) {
+      if (abortSignal?.aborted) {
+        throw new Error("RENDER_ABORTED");
+      }
+      const err = getError();
+      if (err) {
+        throw err;
+      }
+      if (encoder.state !== "configured") {
+        break;
+      }
+      const isHidden =
+        typeof document !== "undefined" && document.visibilityState !== "visible";
+      if (wasHidden && !isHidden) {
+        // Returning from background after mobile OS paused VideoToolbox -> resume seamlessly without throwing stall!
+        lastProgressAt = Date.now();
+      }
+      wasHidden = isHidden;
+
+      const effectiveStallLimit = isHidden ? Math.max(stallTimeoutMs, 300_000) : stallTimeoutMs;
+      const cur = encoder.encodeQueueSize;
+      if (cur < lowestQueueSeen) {
+        lowestQueueSeen = cur;
+        lastProgressAt = Date.now();
+      } else if (Date.now() - lastProgressAt >= effectiveStallLimit) {
+        throw new Error("WEBCODECS_ENCODER_QUEUE_STALLED");
+      }
+      if (isHidden) {
+        await waitUnthrottledMs(6, abortSignal);
+      } else {
+        await new Promise<void>((r) => globalThis.setTimeout(r, 4));
+      }
+    }
+  } finally {
+    if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
     }
   }
 }
@@ -2848,20 +2877,26 @@ export async function flushEncoderWithTimeout(
   if (encoder.state !== "configured") return;
   if (abortSignal?.aborted) throw new Error("RENDER_ABORTED");
 
+  const isHidden =
+    typeof document !== "undefined" && document.visibilityState !== "visible";
+  const effectiveTimeoutMs = isHidden ? Math.max(timeoutMs, 20_000) : timeoutMs;
+
   await new Promise<void>((resolve, reject) => {
     let settled = false;
+    let cancelTimer: (() => void) | null = null;
     const onAbort = () => {
       if (settled) return;
       settled = true;
-      globalThis.clearTimeout(tid);
+      cancelTimer?.();
+      cancelTimer = null;
       reject(new Error("RENDER_ABORTED"));
     };
-    const tid = globalThis.setTimeout(() => {
+    cancelTimer = scheduleUnthrottledTimeout(() => {
       if (settled) return;
       settled = true;
       abortSignal?.removeEventListener("abort", onAbort);
       reject(new Error("WEBCODECS_ENCODER_FLUSH_TIMEOUT"));
-    }, timeoutMs);
+    }, effectiveTimeoutMs);
 
     abortSignal?.addEventListener("abort", onAbort, { once: true });
 
@@ -2870,14 +2905,16 @@ export async function flushEncoderWithTimeout(
       .then(() => {
         if (settled) return;
         settled = true;
-        globalThis.clearTimeout(tid);
+        cancelTimer?.();
+        cancelTimer = null;
         abortSignal?.removeEventListener("abort", onAbort);
         resolve();
       })
       .catch((err) => {
         if (settled) return;
         settled = true;
-        globalThis.clearTimeout(tid);
+        cancelTimer?.();
+        cancelTimer = null;
         abortSignal?.removeEventListener("abort", onAbort);
         reject(err);
       });
@@ -3704,7 +3741,11 @@ export async function tryRenderWebCodecsMp4(
               skipHdrDolbyVision: false,
             });
             if (!activeWebCodecsReader) {
-              webCodecsUnsupportedClipIds.add(clip.clipId);
+              const isVisibleNow =
+                typeof document === "undefined" || document.visibilityState === "visible";
+              if (isVisibleNow) {
+                webCodecsUnsupportedClipIds.add(clip.clipId);
+              }
             } else {
               decodedFrameCanvas = activeWebCodecsReader.canvas;
             }
@@ -3725,24 +3766,40 @@ export async function tryRenderWebCodecsMp4(
             wokeNewDecoderThisFrame = true;
           }
         } else if (activeWebCodecsReader) {
-          const ok = await activeWebCodecsReader.decodeForwardTo(srcT, ramp.instantaneousVelocity);
+          const ok = await activeWebCodecsReader.decodeForwardTo(
+            srcT,
+            isCutBoundary ? 1.0 : ramp.instantaneousVelocity,
+          );
           if (ok) {
             decodedFrameCanvas = activeWebCodecsReader.canvas;
           } else {
             activeWebCodecsReader.close();
             activeWebCodecsReader = null;
-            webCodecsUnsupportedClipIds.add(clip.clipId);
-            activeTier2Reader = await SequentialHtmlVideoSegmentReader.create(
-              clip,
-              srcT,
-              input.abortSignal,
-            );
-            decodedFrameCanvas = await activeTier2Reader.decodeForwardTo(
-              srcT,
-              false,
-              input.abortSignal,
-            );
-            wokeNewDecoderThisFrame = true;
+            // Retry recreating WebCodecs reader once at exact `srcT` (recovers cleanly from transient
+            // mobile OS background pauses or cut-boundary GOP transitions without trapping in frozen Tier-2 <video>!)
+            activeWebCodecsReader = await WebCodecsSegmentVideoReader.tryCreate(clip.file, srcT, {
+              skipHdrDolbyVision: false,
+            });
+            if (activeWebCodecsReader) {
+              decodedFrameCanvas = activeWebCodecsReader.canvas;
+            } else {
+              const isVisibleNow =
+                typeof document === "undefined" || document.visibilityState === "visible";
+              if (isVisibleNow) {
+                webCodecsUnsupportedClipIds.add(clip.clipId);
+              }
+              activeTier2Reader = await SequentialHtmlVideoSegmentReader.create(
+                clip,
+                srcT,
+                input.abortSignal,
+              );
+              decodedFrameCanvas = await activeTier2Reader.decodeForwardTo(
+                srcT,
+                false,
+                input.abortSignal,
+              );
+              wokeNewDecoderThisFrame = true;
+            }
           }
         } else {
           if (!activeTier2Reader) {
@@ -4320,7 +4377,11 @@ export async function renderFallbackMediaRecorder(
         if (activeWebCodecsReader) {
           decodedFrameCanvas = activeWebCodecsReader.canvas;
         } else {
-          webCodecsUnsupportedClipIds.add(clip.clipId);
+          const isVisibleNow =
+            typeof document === "undefined" || document.visibilityState === "visible";
+          if (isVisibleNow) {
+            webCodecsUnsupportedClipIds.add(clip.clipId);
+          }
         }
       }
       if (!activeWebCodecsReader) {
@@ -4337,24 +4398,38 @@ export async function renderFallbackMediaRecorder(
         wokeNewDecoderThisFrame = true;
       }
     } else if (activeWebCodecsReader) {
-      const ok = await activeWebCodecsReader.decodeForwardTo(srcT, ramp.instantaneousVelocity);
+      const ok = await activeWebCodecsReader.decodeForwardTo(
+        srcT,
+        isCutBoundary ? 1.0 : ramp.instantaneousVelocity,
+      );
       if (ok) {
         decodedFrameCanvas = activeWebCodecsReader.canvas;
       } else {
         activeWebCodecsReader.close();
         activeWebCodecsReader = null;
-        webCodecsUnsupportedClipIds.add(clip.clipId);
-        activeTier2Reader = await SequentialHtmlVideoSegmentReader.create(
-          clip,
-          srcT,
-          input.abortSignal,
-        );
-        decodedFrameCanvas = await activeTier2Reader.decodeForwardTo(
-          srcT,
-          false,
-          input.abortSignal,
-        );
-        wokeNewDecoderThisFrame = true;
+        activeWebCodecsReader = await WebCodecsSegmentVideoReader.tryCreate(clip.file, srcT, {
+          skipHdrDolbyVision: false,
+        });
+        if (activeWebCodecsReader) {
+          decodedFrameCanvas = activeWebCodecsReader.canvas;
+        } else {
+          const isVisibleNow =
+            typeof document === "undefined" || document.visibilityState === "visible";
+          if (isVisibleNow) {
+            webCodecsUnsupportedClipIds.add(clip.clipId);
+          }
+          activeTier2Reader = await SequentialHtmlVideoSegmentReader.create(
+            clip,
+            srcT,
+            input.abortSignal,
+          );
+          decodedFrameCanvas = await activeTier2Reader.decodeForwardTo(
+            srcT,
+            false,
+            input.abortSignal,
+          );
+          wokeNewDecoderThisFrame = true;
+        }
       }
     } else {
       if (!activeTier2Reader) {
@@ -4491,11 +4566,7 @@ export async function renderFallbackMediaRecorder(
       //    delivers `requestFrame()` across IPC to `VideoTrackRecorder` and advances container PTS by `1 / recFps`.
       const waitPrevMs = frameDurMs - (performance.now() - lastFrameCommittedAt);
       if (waitPrevMs > 1.5) {
-        if (typeof document !== "undefined" && document.visibilityState !== "visible") {
-          await yieldUnthrottledRenderTick(input.abortSignal);
-        } else {
-          await new Promise((r) => globalThis.setTimeout(r, Math.round(waitPrevMs)));
-        }
+        await waitUnthrottledMs(Math.round(waitPrevMs), input.abortSignal);
       } else {
         await yieldUnthrottledRenderTick(input.abortSignal);
       }
@@ -4516,7 +4587,7 @@ export async function renderFallbackMediaRecorder(
       lastFrameCommittedAt = performance.now();
 
       if (!coverBlob && f === coverTargetIdx) {
-        await new Promise((r) => globalThis.setTimeout(r, Math.round(frameDurMs)));
+        await waitUnthrottledMs(Math.round(frameDurMs), input.abortSignal);
         setRecordingClockPaused(true);
         coverBlob = await canvasToBlobWithTimeout(canvas, "image/jpeg", 0.9, 600);
         setRecordingClockPaused(false);
@@ -4538,7 +4609,7 @@ export async function renderFallbackMediaRecorder(
     }
 
     // Hold final frame for 1 frame period (`>= 34ms`) so `VideoTrackRecorder` flushes the closing sample cleanly
-    await new Promise((r) => globalThis.setTimeout(r, Math.max(34, Math.round(frameDurMs))));
+    await waitUnthrottledMs(Math.max(34, Math.round(frameDurMs)), input.abortSignal);
 
     if (!coverBlob) {
       setRecordingClockPaused(true);

@@ -167,7 +167,9 @@ import {
 } from "../cloud-clip-render-client";
 import {
   DEFAULT_GITHUB_CLOUD_REPO,
+  hasDirectGitHubCloudToken,
   isGitHub24x7CloudRenderConfigured,
+  MAX_ZERO_TOKEN_NTFY_MEDIA_BYTES,
   pollGitHubCloudRenderJobToCompletion,
   submitAndPollGitHubCloudClipRender,
   verifyGitHubCloudRenderAccess,
@@ -540,8 +542,28 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   };
 
   // ── "Сценарий по кадри": user-confirmed shot ↔ narration plan (applied at render time) ──
-  const [shotPlan, setShotPlan] = useState<ShotPlanRow[] | null>(null);
-  const [shotPlanVoiceover, setShotPlanVoiceover] = useState("");
+  const [shotPlan, setShotPlanRaw] = useState<ShotPlanRow[] | null>(null);
+  const [shotPlanVoiceover, setShotPlanVoiceoverRaw] = useState("");
+  const shotPlanRef = useRef<ShotPlanRow[] | null>(null);
+  const shotPlanVoiceoverRef = useRef("");
+  shotPlanRef.current = shotPlan;
+  shotPlanVoiceoverRef.current = shotPlanVoiceover;
+
+  const setShotPlan = (
+    updater: ShotPlanRow[] | null | ((prev: ShotPlanRow[] | null) => ShotPlanRow[] | null),
+  ) => {
+    shotPlanRef.current = typeof updater === "function" ? updater(shotPlanRef.current) : updater;
+    setShotPlanRaw((prev) => {
+      const next = typeof updater === "function" ? updater(prev) : updater;
+      shotPlanRef.current = next;
+      return next;
+    });
+  };
+  const setShotPlanVoiceover = (nextVo: string) => {
+    shotPlanVoiceoverRef.current = nextVo;
+    setShotPlanVoiceoverRaw(nextVo);
+  };
+
   const collapseWs = (t: string) => t.replace(/\s+/g, " ").trim();
   /** The plan only drives the render while it still describes exactly the current voiceover. */
   const isShotPlanActive =
@@ -729,6 +751,8 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     customPriceEur,
     voiceoverText,
     voiceoverManuallyEdited,
+    shotPlan,
+    shotPlanVoiceover,
     socialCaption,
     hashtags,
     carSoundFile,
@@ -737,6 +761,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     colorGrade,
     voiceConfig,
     backgroundAudioConfig,
+    proEdit,
     onUploadProgressNotify,
   });
   latestStateRef.current = {
@@ -747,6 +772,8 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     customPriceEur,
     voiceoverText,
     voiceoverManuallyEdited,
+    shotPlan,
+    shotPlanVoiceover,
     socialCaption,
     hashtags,
     carSoundFile,
@@ -755,6 +782,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     colorGrade,
     voiceConfig,
     backgroundAudioConfig,
+    proEdit,
     onUploadProgressNotify,
   };
 
@@ -941,17 +969,28 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
           }
           if (saved.customTitle) setCustomTitle(saved.customTitle);
           if (saved.customPriceEur > 0) setCustomPriceEur(saved.customPriceEur);
-          if (saved.voiceoverManuallyEdited && (saved.voiceoverText || "").trim()) {
+          const hasRestoredShotPlan = Boolean(saved.shotPlan && saved.shotPlan.length > 0);
+          if (hasRestoredShotPlan) {
+            setShotPlan(saved.shotPlan!);
+            setShotPlanVoiceover(saved.shotPlanVoiceover || saved.voiceoverText || "");
+          }
+          if ((saved.voiceoverManuallyEdited || hasRestoredShotPlan) && (saved.voiceoverText || "").trim()) {
             skipNextAutoScriptSyncRef.current = true;
             if (targetRestoreCarId) {
               lastSyncedCarIdRef.current = targetRestoreCarId;
             }
-            voiceoverManuallyEditedRef.current = true;
-            setVoiceoverManuallyEdited(true);
+            if (saved.voiceoverManuallyEdited) {
+              voiceoverManuallyEditedRef.current = true;
+              setVoiceoverManuallyEdited(true);
+            }
             setVoiceoverText(saved.voiceoverText!);
             if (saved.socialCaption) setSocialCaption(saved.socialCaption);
             if (saved.hashtags?.length) setHashtags(saved.hashtags);
           }
+        }
+        if (pendingCp && saved.shotPlan && saved.shotPlan.length > 0) {
+          setShotPlan(saved.shotPlan);
+          setShotPlanVoiceover(saved.shotPlanVoiceover || pendingCp.voiceoverText || saved.voiceoverText || "");
         }
 
         let restoredSoundBuffer: AudioBuffer | null = null;
@@ -1160,7 +1199,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     };
   }, []);
 
-  // Auto-persist uploaded clips, edited voiceover script & engine sound to disk-backed IndexedDB (zero RAM copy!)
+  // Auto-persist uploaded clips, edited voiceover script, shot-plan markings & engine sound to disk-backed IndexedDB (zero RAM copy!)
   useEffect(() => {
     if (!sessionHydratedRef.current) return;
     const tid = window.setTimeout(() => {
@@ -1170,6 +1209,8 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         customPriceEur,
         voiceoverText,
         voiceoverManuallyEdited,
+        shotPlan,
+        shotPlanVoiceover,
         socialCaption,
         hashtags,
         clips,
@@ -1191,6 +1232,8 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     customPriceEur,
     voiceoverText,
     voiceoverManuallyEdited,
+    shotPlan,
+    shotPlanVoiceover,
     socialCaption,
     hashtags,
     colorGrade,
@@ -1200,7 +1243,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   ]);
 
   // Sync car listing data + recognized interior clips into title, price & Bulgarian script.
-  // NEVER clobber manual or AI-generated script edits when background clips finish uploading —
+  // NEVER clobber manual, AI-generated, or shot-plan-bound script edits when background clips finish uploading —
   // ONLY reset when `selectedCar.id` actively switches to a different car!
   useEffect(() => {
     if (skipNextAutoScriptSyncRef.current) {
@@ -1216,9 +1259,12 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         setCustomPriceEur(selectedCar.priceEur || 0);
         voiceoverManuallyEditedRef.current = false;
         setVoiceoverManuallyEdited(false);
+        setShotPlan(null);
+        setShotPlanVoiceover("");
         setAiScriptNotice(null);
       }
-      if (carChanged || !voiceoverManuallyEditedRef.current) {
+      const hasLockedShotPlan = Boolean(shotPlanRef.current && shotPlanRef.current.length > 0);
+      if (carChanged || (!voiceoverManuallyEditedRef.current && !hasLockedShotPlan)) {
         const auto = buildListingAutoScript(selectedCar, "", 0, clips);
         setVoiceoverText(auto.voiceoverText);
         setSocialCaption(auto.socialCaptionBg);
@@ -1226,13 +1272,22 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
 
         void loadStaticCarBundle(selectedCar.id)
           .then((bundle) => {
-            if (cancelled || !bundle?.tts || voiceoverManuallyEditedRef.current) return;
+            if (
+              cancelled ||
+              !bundle?.tts ||
+              voiceoverManuallyEditedRef.current ||
+              (shotPlanRef.current && shotPlanRef.current.length > 0)
+            ) {
+              return;
+            }
             const ttsKeys = Object.keys(bundle.tts);
             if (ttsKeys.length === 0) return;
             const aligned = buildListingAutoScript(selectedCar, "", 0, clips, ttsKeys);
             if (aligned.voiceoverText && aligned.voiceoverText !== auto.voiceoverText) {
               setVoiceoverText((prev) =>
-                prev === auto.voiceoverText && !voiceoverManuallyEditedRef.current
+                prev === auto.voiceoverText &&
+                !voiceoverManuallyEditedRef.current &&
+                !(shotPlanRef.current && shotPlanRef.current.length > 0)
                   ? aligned.voiceoverText
                   : prev,
               );
@@ -1544,6 +1599,10 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     [clips],
   );
   const includedClipsCount = useMemo(() => clips.filter((c) => c.included).length, [clips]);
+  const includedClipsTotalBytes = useMemo(
+    () => clips.filter((c) => c.included).reduce((sum, c) => sum + (c.file?.size || 0), 0),
+    [clips],
+  );
   const exteriorClipsCount = useMemo(
     () => clips.filter((c) => c.included && (c.zone || "exterior") === "exterior").length,
     [clips],
@@ -1584,6 +1643,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
             const next = prev.map((c) =>
               c.clipId === clip.clipId && !c.manualZoneOverride ? { ...c, ...patch } : c,
             );
+            clipsRef.current = next;
             latestList = next;
             return next;
           });
@@ -1593,7 +1653,8 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         latestList &&
         !renderAbortRef.current &&
         analysisAbortGenRef.current === myGen &&
-        !voiceoverManuallyEditedRef.current
+        !voiceoverManuallyEditedRef.current &&
+        !(shotPlanRef.current && shotPlanRef.current.length > 0)
       ) {
         const staticBundle = selectedCar
           ? await loadStaticCarBundle(selectedCar.id).catch(() => null)
@@ -1704,6 +1765,8 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
           customPriceEur: st.customPriceEur,
           voiceoverText: st.voiceoverText,
           voiceoverManuallyEdited: st.voiceoverManuallyEdited,
+          shotPlan: st.shotPlan,
+          shotPlanVoiceover: st.shotPlanVoiceover,
           socialCaption: st.socialCaption,
           hashtags: st.hashtags,
           clips: merged,
@@ -1712,6 +1775,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
           colorGrade: st.colorGrade,
           voiceConfig: st.voiceConfig,
           backgroundAudioConfig: st.backgroundAudioConfig,
+          proEdit: st.proEdit,
         });
       },
       onProcessCarSound: (file, opts) => handleUploadCarSoundRef.current(file, opts),
@@ -1732,12 +1796,12 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
 
         if (completedClips.length === 0 || latestClips.length === 0) return;
 
-        // Refresh script to reflect recognized interior clips ONLY if user has not manually edited or AI-generated a custom script!
+        // Refresh script to reflect recognized interior clips ONLY if user has not manually edited, AI-generated, or locked a shot plan!
         const staticBundle = st.selectedCar
           ? await loadStaticCarBundle(st.selectedCar.id).catch(() => null)
           : null;
         const prebundledKeys = staticBundle?.tts ? Object.keys(staticBundle.tts) : undefined;
-        if (!voiceoverManuallyEditedRef.current) {
+        if (!voiceoverManuallyEditedRef.current && !(shotPlanRef.current && shotPlanRef.current.length > 0)) {
           const auto = buildListingAutoScript(
             st.selectedCar,
             st.customTitle,
@@ -1801,7 +1865,11 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                 clipsRef.current = patchedList;
                 return patchedList;
               });
-              if (patchedList.length > 0 && !voiceoverManuallyEditedRef.current) {
+              if (
+                patchedList.length > 0 &&
+                !voiceoverManuallyEditedRef.current &&
+                !(shotPlanRef.current && shotPlanRef.current.length > 0)
+              ) {
                 const fresh = latestStateRef.current;
                 const refreshed = buildListingAutoScript(
                   fresh.selectedCar,
@@ -1922,9 +1990,14 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   };
 
   const updateClip = (clipIndex: number, patch: Partial<LoadedDirectorClip>) => {
-    setClips((prev) =>
-      prev.map((c) => (c.clipIndex === clipIndex ? { ...c, ...patch } : c)),
+    clipsRef.current = clipsRef.current.map((c) =>
+      c.clipIndex === clipIndex ? { ...c, ...patch } : c,
     );
+    setClips((prev) => {
+      const next = prev.map((c) => (c.clipIndex === clipIndex ? { ...c, ...patch } : c));
+      clipsRef.current = next;
+      return next;
+    });
   };
 
   const handleToggleClipZone = (clip: LoadedDirectorClip) => {
@@ -2112,22 +2185,74 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     commitShotPlanText(next);
   };
 
+  const getSinglePrimaryShotPlanRowIndex = (
+    plan: ShotPlanRow[] | null,
+    clipId: string,
+  ): number | null => {
+    if (!plan || plan.length === 0 || !clipId) return null;
+    let foundIdx: number | null = null;
+    for (let i = 0; i < plan.length; i++) {
+      if (plan[i].clipIds[0] === clipId) {
+        if (foundIdx !== null) return null; // clip reused across multiple rows — keep per-row trims independent
+        foundIdx = i;
+      }
+    }
+    return foundIdx;
+  };
+
   const handleShotPlanRowTrimChange = (
     rowIndex: number,
     nextStartSec: number,
     nextEndSec: number,
     opts: { manualLocked: boolean; autoTrimApplied: boolean },
   ) => {
+    const curPlan = shotPlanRef.current;
+    const row = curPlan?.[rowIndex];
     setShotPlan((prev) => {
       if (!prev || !prev[rowIndex]) return prev;
       return opts.manualLocked
         ? setShotPlanRowTrim(prev, rowIndex, nextStartSec, nextEndSec)
         : clearShotPlanRowTrim(prev, rowIndex);
     });
+    // Mirror single-use primary row trim back onto the clip so Docked Player matches and markings survive voiceover edits
+    if (row && getSinglePrimaryShotPlanRowIndex(curPlan, row.clipIds[0]) === rowIndex) {
+      const clipIdx = clipsRef.current.findIndex((c) => c.clipId === row.clipIds[0]);
+      if (clipIdx >= 0) {
+        updateClip(clipIdx, {
+          trimStartSec: nextStartSec,
+          trimEndSec: nextEndSec,
+          manualTrimLocked: opts.manualLocked,
+          autoTrimApplied: opts.autoTrimApplied,
+        });
+      }
+    }
   };
 
   const handleShotPlanClearRowTrim = (rowIndex: number) => {
+    const curPlan = shotPlanRef.current;
+    const row = curPlan?.[rowIndex];
     setShotPlan((prev) => (prev ? clearShotPlanRowTrim(prev, rowIndex) : prev));
+    if (row && getSinglePrimaryShotPlanRowIndex(curPlan, row.clipIds[0]) === rowIndex) {
+      const clipIdx = clipsRef.current.findIndex((c) => c.clipId === row.clipIds[0]);
+      const targetClip = clipIdx >= 0 ? clipsRef.current[clipIdx] : null;
+      if (targetClip) {
+        const dur = Math.max(0.4, targetClip.duration || 0.4);
+        const optS =
+          targetClip.optimalStartSec != null
+            ? Math.max(0, Math.min(dur - 0.3, targetClip.optimalStartSec))
+            : 0;
+        const optE =
+          targetClip.optimalEndSec != null && targetClip.optimalEndSec > optS + 0.3
+            ? Math.min(dur, targetClip.optimalEndSec)
+            : dur;
+        updateClip(clipIdx, {
+          trimStartSec: Math.round(optS * 10) / 10,
+          trimEndSec: Math.round(optE * 10) / 10,
+          manualTrimLocked: false,
+          autoTrimApplied: targetClip.optimalStartSec != null && targetClip.optimalEndSec != null,
+        });
+      }
+    }
   };
 
   const focusClipInPlayer = (clipIdx: number) => {
@@ -2146,33 +2271,71 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     nextEndSec: number,
     opts: { manualLocked: boolean; autoTrimApplied: boolean },
   ) => {
+    const targetClip = clipsRef.current.find((c) => c.clipIndex === clipIdx);
     updateClip(clipIdx, {
       trimStartSec: nextStartSec,
       trimEndSec: nextEndSec,
       manualTrimLocked: opts.manualLocked,
       autoTrimApplied: opts.autoTrimApplied,
     });
+    // Also keep single-use shotPlan row trim synced so stale row trims never override newer Docked Player edits!
+    if (targetClip && shotPlanRef.current && shotPlanRef.current.length > 0) {
+      const singleRowIdx = getSinglePrimaryShotPlanRowIndex(shotPlanRef.current, targetClip.clipId);
+      if (singleRowIdx !== null) {
+        setShotPlan((prev) => {
+          if (!prev || !prev[singleRowIdx]) return prev;
+          return opts.manualLocked
+            ? setShotPlanRowTrim(prev, singleRowIdx, nextStartSec, nextEndSec)
+            : clearShotPlanRowTrim(prev, singleRowIdx);
+        });
+      }
+    }
   };
 
   const handleShotPlanRowSpeedChange = (rowIndex: number, speed: number | undefined) => {
-    setShotPlan((prev) => {
-      if (!prev || !prev[rowIndex]) return prev;
-      const row = prev[rowIndex];
-      const mainClip = clipsRef.current.find((c) => c.clipId === row.clipIds[0]);
-      if (!mainClip) {
-        return typeof speed === "number"
-          ? setShotPlanRowSpeed(prev, rowIndex, speed)
-          : clearShotPlanRowSpeed(prev, rowIndex);
-      }
+    const curPlan = shotPlanRef.current;
+    if (!curPlan || !curPlan[rowIndex]) return;
+    const row = curPlan[rowIndex];
+    const mainClip = clipsRef.current.find((c) => c.clipId === row.clipIds[0]);
+    let nextPlan: ShotPlanRow[];
+    if (!mainClip) {
+      nextPlan =
+        typeof speed === "number"
+          ? setShotPlanRowSpeed(curPlan, rowIndex, speed)
+          : clearShotPlanRowSpeed(curPlan, rowIndex);
+    } else {
       const cachedNar = playerNarrationCacheRef.current?.bundle;
       const cachedWin = cachedNar
-        ? resolveShotRowNarrationWindow(prev, rowIndex, cachedNar.durationSec, cachedNar.wordTimings)
+        ? resolveShotRowNarrationWindow(curPlan, rowIndex, cachedNar.durationSec, cachedNar.wordTimings)
         : null;
       const speechDur = cachedWin
         ? Math.max(0.3, Math.round((cachedWin.endSec - cachedWin.startSec) * 100) / 100)
         : estimateRowSpeechDurationSec(row.text);
-      return setShotPlanRowSpeedAndResizeTrim(prev, rowIndex, speed, mainClip.duration, speechDur);
-    });
+      nextPlan = setShotPlanRowSpeedAndResizeTrim(
+        curPlan,
+        rowIndex,
+        speed,
+        mainClip.duration,
+        speechDur,
+      );
+    }
+    setShotPlan(nextPlan);
+    if (mainClip && getSinglePrimaryShotPlanRowIndex(curPlan, mainClip.clipId) === rowIndex) {
+      const nextRow = nextPlan[rowIndex];
+      const patch: Partial<LoadedDirectorClip> = { customSpeed: speed };
+      if (
+        nextRow &&
+        typeof nextRow.trimStartSec === "number" &&
+        typeof nextRow.trimEndSec === "number" &&
+        nextRow.trimEndSec > nextRow.trimStartSec + 0.25
+      ) {
+        patch.trimStartSec = nextRow.trimStartSec;
+        patch.trimEndSec = nextRow.trimEndSec;
+        patch.manualTrimLocked = true;
+        patch.autoTrimApplied = false;
+      }
+      updateClip(mainClip.clipIndex, patch);
+    }
   };
 
   const handleClipSpeedChange = (clipIdx: number, speed: number | undefined) => {
@@ -2183,18 +2346,23 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     }
     // Look up spoken duration for this clip if available so changing speed immediately resizes its red marker
     const resolvedSpeed = typeof speed === "number" && Number.isFinite(speed) ? speed : 1.0;
+    const curPlan = shotPlanRef.current;
+    const singleRowIdx = getSinglePrimaryShotPlanRowIndex(curPlan, targetClip.clipId);
     let speechDur = 0;
-    if (isShotPlanActive && shotPlan && shotPlan.length > 0) {
-      const rIdx = shotPlan.findIndex((r) => r.clipIds.includes(targetClip.clipId));
+    if (curPlan && curPlan.length > 0) {
+      const rIdx =
+        singleRowIdx !== null
+          ? singleRowIdx
+          : curPlan.findIndex((r) => r.clipIds.includes(targetClip.clipId));
       if (rIdx >= 0) {
         const cachedNar = playerNarrationCacheRef.current?.bundle;
         const cachedWin = cachedNar
-          ? resolveShotRowNarrationWindow(shotPlan, rIdx, cachedNar.durationSec, cachedNar.wordTimings)
+          ? resolveShotRowNarrationWindow(curPlan, rIdx, cachedNar.durationSec, cachedNar.wordTimings)
           : null;
         const slotDur = cachedWin
           ? Math.max(0.3, Math.round((cachedWin.endSec - cachedWin.startSec) * 100) / 100)
-          : estimateRowSpeechDurationSec(shotPlan[rIdx].text);
-        speechDur = slotDur / Math.max(1, shotPlan[rIdx].clipIds.length);
+          : estimateRowSpeechDurationSec(curPlan[rIdx].text);
+        speechDur = slotDur / Math.max(1, curPlan[rIdx].clipIds.length);
       }
     }
     if (speechDur <= 0.1) {
@@ -2217,9 +2385,27 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         manualTrimLocked: true,
         autoTrimApplied: false,
       });
+      if (singleRowIdx !== null && curPlan) {
+        setShotPlan((prev) => {
+          if (!prev || !prev[singleRowIdx]) return prev;
+          const withSpeed =
+            typeof speed === "number"
+              ? setShotPlanRowSpeed(prev, singleRowIdx, speed)
+              : clearShotPlanRowSpeed(prev, singleRowIdx);
+          return setShotPlanRowTrim(withSpeed, singleRowIdx, win.startSec, win.endSec);
+        });
+      }
       return;
     }
     updateClip(clipIdx, { customSpeed: speed });
+    if (singleRowIdx !== null && curPlan) {
+      setShotPlan((prev) => {
+        if (!prev || !prev[singleRowIdx]) return prev;
+        return typeof speed === "number"
+          ? setShotPlanRowSpeed(prev, singleRowIdx, speed)
+          : clearShotPlanRowSpeed(prev, singleRowIdx);
+      });
+    }
   };
 
   const findAdjacentPlayableShotRow = (fromIdx: number, dir: -1 | 1): number | null => {
@@ -2388,6 +2574,8 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     clipsRef.current = [];
     setClips([]);
     setPreviewClipIdx(0);
+    setShotPlan(null);
+    setShotPlanVoiceover("");
     setShotTrimModalRowIdx(null);
     setAnalyzingMsg("");
     setSmartTrimBusy(false);
@@ -2405,6 +2593,8 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         customPriceEur,
         voiceoverText,
         voiceoverManuallyEdited,
+        shotPlan: null,
+        shotPlanVoiceover: "",
         socialCaption,
         hashtags,
         clips: [],
@@ -2416,6 +2606,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         colorGrade,
         voiceConfig,
         backgroundAudioConfig,
+        proEdit,
       });
     }
   };
@@ -3043,6 +3234,9 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     setAnalyzingMsg("");
     setVisionBusy(false);
     setSmartTrimBusy(false);
+    setShotPlan(null);
+    setShotPlanVoiceover("");
+    setShotTrimModalRowIdx(null);
     setMatchingCar(false);
     setAutoMatches([]);
     setAutoMatchStatus("");
@@ -3126,7 +3320,12 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     preUnlockedKeepAlive?: BackgroundKeepAliveSession | null;
   }) => {
     const cp = override?.checkpoint;
-    const activeClips = override?.clips !== undefined ? override.clips : clips;
+    const activeClips =
+      override?.clips !== undefined
+        ? override.clips
+        : clipsRef.current.length > 0
+          ? clipsRef.current
+          : clips;
     const activeIncluded = activeClips.filter((c) => c.included);
     if (activeIncluded.length === 0 && !cp?.cloudJobId) {
       override?.preUnlockedKeepAlive?.release();
@@ -3144,10 +3343,15 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     const effColorGrade = cp ? cp.colorGrade : colorGrade;
     const effVoiceCfg = cp ? cp.voiceConfig : voiceConfig;
     const effVoiceover = cp ? cp.voiceoverText : voiceoverText;
+    const latestShotPlan = shotPlanRef.current ?? shotPlan;
+    const latestShotPlanVo = shotPlanVoiceoverRef.current || shotPlanVoiceover;
+    const latestShotPlanActive =
+      Boolean(latestShotPlan && latestShotPlan.length > 0) &&
+      collapseWs(latestShotPlanVo) === collapseWs(effVoiceover);
     const effShotPlan: DirectorShotPlanRow[] | undefined = cp
       ? cp.shotPlan
-      : isShotPlanActive
-        ? toEngineShotPlan(shotPlan || [], activeClips)
+      : latestShotPlanActive
+        ? toEngineShotPlan(latestShotPlan || [], activeClips)
         : undefined;
     const effCaption = cp ? cp.socialCaption : socialCaption;
     const effHashtags = cp?.hashtags?.length ? cp.hashtags : hashtags;
@@ -3280,6 +3484,8 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         customPriceEur: effPriceEur,
         voiceoverText: effVoiceover,
         voiceoverManuallyEdited: voiceoverManuallyEditedRef.current,
+        shotPlan: latestShotPlan,
+        shotPlanVoiceover: latestShotPlanVo,
         socialCaption: effCaption,
         hashtags: effHashtags,
         clips: activeClips,
@@ -4630,16 +4836,16 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                                     min={0}
                                     max={Math.max(0, clip.duration - 0.3)}
                                     value={clip.trimStartSec}
-                                    onChange={(e) =>
-                                      updateClip(i, {
-                                        trimStartSec: Math.max(
-                                          0,
-                                          Math.min(clip.trimEndSec - 0.3, Number(e.target.value) || 0),
-                                        ),
+                                    onChange={(e) => {
+                                      const nextS = Math.max(
+                                        0,
+                                        Math.min(clip.trimEndSec - 0.3, Number(e.target.value) || 0),
+                                      );
+                                      handleClipTrimChange(i, nextS, clip.trimEndSec, {
+                                        manualLocked: true,
                                         autoTrimApplied: false,
-                                        manualTrimLocked: true,
-                                      })
-                                    }
+                                      });
+                                    }}
                                   />
                                   s
                                 </label>
@@ -4651,16 +4857,16 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                                     min={0.3}
                                     max={clip.duration}
                                     value={clip.trimEndSec}
-                                    onChange={(e) =>
-                                      updateClip(i, {
-                                        trimEndSec: Math.max(
-                                          clip.trimStartSec + 0.3,
-                                          Math.min(clip.duration, Number(e.target.value) || clip.duration),
-                                        ),
+                                    onChange={(e) => {
+                                      const nextE = Math.max(
+                                        clip.trimStartSec + 0.3,
+                                        Math.min(clip.duration, Number(e.target.value) || clip.duration),
+                                      );
+                                      handleClipTrimChange(i, clip.trimStartSec, nextE, {
+                                        manualLocked: true,
                                         autoTrimApplied: false,
-                                        manualTrimLocked: true,
-                                      })
-                                    }
+                                      });
+                                    }}
                                   />
                                   s
                                 </label>
@@ -6744,16 +6950,34 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                         затворен Safari
                       </>
                     ) : isGitHub24x7CloudRenderConfigured(settings) ? (
-                      <>
-                        <Cloud
-                          size={13}
-                          style={{ verticalAlign: "text-bottom", marginRight: 5, color: "#38bdf8" }}
-                        />
-                        <strong style={{ color: "#7dd3fc" }}>
-                          ☁️ 24/7 Облачен Сървър АКТИВЕН (Автоматичен)
-                        </strong>{" "}
-                        — рендира на {targetFps} FPS дори при затворен iPhone!
-                      </>
+                      !hasDirectGitHubCloudToken(settings) &&
+                      includedClipsTotalBytes > MAX_ZERO_TOKEN_NTFY_MEDIA_BYTES ? (
+                        <>
+                          <Cloud
+                            size={13}
+                            style={{ verticalAlign: "text-bottom", marginRight: 5, color: "#fbbf24" }}
+                          />
+                          <strong style={{ color: "#fde68a" }}>
+                            📱 Локален {targetFps} FPS рендер на устройството (
+                            {Math.round(includedClipsTotalBytes / (1024 * 1024))} MB &gt;{" "}
+                            {Math.round(MAX_ZERO_TOKEN_NTFY_MEDIA_BYTES / (1024 * 1024))} MB безплатен
+                            облачен лимит)
+                          </strong>{" "}
+                          — при излизане от сайта използвайте <strong>Фонов PiP режим</strong> или
+                          добавете GitHub токен / Colab GPU за 24/7 рендер при затворен телефон.
+                        </>
+                      ) : (
+                        <>
+                          <Cloud
+                            size={13}
+                            style={{ verticalAlign: "text-bottom", marginRight: 5, color: "#38bdf8" }}
+                          />
+                          <strong style={{ color: "#7dd3fc" }}>
+                            ☁️ 24/7 Облачен Сървър АКТИВЕН (Автоматичен)
+                          </strong>{" "}
+                          — рендира на {targetFps} FPS дори при затворен iPhone!
+                        </>
+                      )
                     ) : (
                       <>
                         <Cloud
@@ -7036,7 +7260,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                             clip={modalClip}
                             trimStartSec={initialStart}
                             trimEndSec={initialEnd}
-                            isManualLocked={hasRowTrim}
+                            isManualLocked={hasRowTrim || Boolean(modalClip.manualTrimLocked)}
                             onTrimChange={(nextStart, nextEnd, opts) =>
                               handleShotPlanRowTrimChange(
                                 shotTrimModalRowIdx,
@@ -7310,12 +7534,24 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                       {!isServerDetachedRender && pipSupported && (
                         <button
                           type="button"
-                          className="btn btn-secondary btn-sm"
+                          className={`btn btn-sm ${pipActive ? "btn-secondary" : "btn-primary"}`}
+                          style={
+                            pipActive
+                              ? {
+                                  borderColor: "rgba(52, 211, 153, 0.55)",
+                                  color: "#6ee7b7",
+                                }
+                              : {
+                                  background: "linear-gradient(135deg, #0284c7 0%, #2563eb 100%)",
+                                  borderColor: "rgba(56, 189, 248, 0.55)",
+                                  fontWeight: 700,
+                                }
+                          }
                           onClick={() => void handleToggleBackgroundPip()}
                           title="Отвори малък плаващ прозорец на iPhone/екрана, за да продължи рендирането без прекъсване докато Safari е минимизиран"
                         >
                           <Film size={12} />{" "}
-                          {pipActive ? "Скрий фонов PiP" : "Фонов PiP режим"}
+                          {pipActive ? "✅ Фонов PiP активен" : "📌 Фонов PiP (излизане от сайта)"}
                         </button>
                       )}
                       <button

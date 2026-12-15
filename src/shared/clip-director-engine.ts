@@ -3572,11 +3572,14 @@ export function buildAllClipsTimeline(params: {
       }
       speed = 1.0;
     } else if (clipIsCarSound) {
-      if (
+      if (lockedBounds) {
+        // User explicitly picked [От, До] for this shot row or clip — honor exact seconds verbatim!
+        startSec = lockedBounds.startSec;
+        endSec = lockedBounds.endSec;
+      } else if (
         params.carSoundConfig.enabled &&
         params.carSoundConfig.sourceMode === "from_clip" &&
-        params.carSoundConfig.sourceClipIndex === clip.clipIndex &&
-        !effectiveOverrideBounds
+        params.carSoundConfig.sourceClipIndex === clip.clipIndex
       ) {
         startSec = clamp(params.carSoundConfig.trimStartSec, 0, Math.max(0, clip.duration - 0.4));
         endSec = clamp(params.carSoundConfig.trimEndSec, startSec + 0.5, clip.duration);
@@ -3705,7 +3708,14 @@ export function buildAllClipsTimeline(params: {
     ];
   };
 
-  // Partition enabled clips into Opening Engine clips, Human Speech clips, and B-roll clips
+  // Partition enabled clips into Opening Engine clips, Human Speech clips, and B-roll clips.
+  // If the user explicitly placed a clip inside `params.shotPlan`, keep it out of auto `openingEngineClips`
+  // so it renders ONCE at the exact slot and [От, До] trim the user marked instead of prepending an auto-trimmed opening!
+  const shotPlanExplicitClipIndices = new Set(
+    (params.shotPlan || [])
+      .filter((r) => r.text.trim().length > 0)
+      .flatMap((r) => r.clipIndices || []),
+  );
   const openingEngineClips: ClipOpticalSummary[] = [];
   const speechClips: ClipOpticalSummary[] = [];
   const brollClips: ClipOpticalSummary[] = [];
@@ -3713,7 +3723,7 @@ export function buildAllClipsTimeline(params: {
   for (const clip of enabledClips) {
     if (isClipSpeech(clip)) {
       speechClips.push(clip);
-    } else if (isClipCarSound(clip)) {
+    } else if (isClipCarSound(clip) && !shotPlanExplicitClipIndices.has(clip.clipIndex)) {
       openingEngineClips.push(clip);
     } else {
       brollClips.push(clip);
@@ -3782,63 +3792,197 @@ export function buildAllClipsTimeline(params: {
     }
     allSlots.push(...spokenSlots);
 
-    // ── USER-CONFIRMED SHOT PLAN: bind every spoken text block to its chosen clip(s) ──────────────
-    // Each non-empty plan row owns a contiguous chunk of the narration. Slots are mapped to rows by
-    // their proportional position in the spoken text (robust to TTS word-count drift), then adjacent
-    // slots of the same row are merged so the chosen clip plays for the WHOLE block it illustrates.
-    // (rows without a clip still own their text so the proportional mapping stays accurate)
+    // ── USER-CONFIRMED SHOT PLAN: bind every spoken text block 1-to-1 to its chosen clip(s) ──────
+    // Build EXACTLY one slot per non-empty plan row, aligned sequentially to real TTS `wordTimings`
+    // (or punctuation-weighted pacing when previewing before TTS synthesis). This guarantees that
+    // TTS number/price expansions (e.g. "59 880 €" -> 8 Bulgarian words) or merged TTS clauses can
+    // NEVER shift or skip a user's marked shot row or its locked [От, До] / Slow-Mo trim window!
     const planRows = (params.shotPlan || []).filter((r) => r.text.trim().length > 0);
     let slotRow: number[] = allSlots.map(() => -1);
     if (planRows.length > 0 && spokenSlots.length > 0) {
-      const normLen = (t: string) => Math.max(1, t.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "").length);
-      const rowEnds: number[] = [];
-      let rowTotal = 0;
-      for (const r of planRows) {
-        rowTotal += normLen(r.text);
-        rowEnds.push(rowTotal);
-      }
-      const slotTotal = allSlots.reduce(
-        (acc, sl) => acc + (sl.isEngineCoverSlot ? 0 : normLen(sl.text)),
-        0,
+      const coverSlots = allSlots.filter((sl) => sl.isEngineCoverSlot);
+      const spokenStart = spokenSlots[0].outStart;
+      const spokenEnd = Math.max(
+        spokenStart + 0.5,
+        spokenSlots[spokenSlots.length - 1].outEnd,
       );
-      let cursor = 0;
-      for (let si = 0; si < allSlots.length; si++) {
-        const sl = allSlots[si];
-        if (sl.isEngineCoverSlot) continue;
-        const len = normLen(sl.text);
-        const mid = ((cursor + len / 2) / Math.max(1, slotTotal)) * rowTotal;
-        cursor += len;
-        let ri = rowEnds.findIndex((end) => mid <= end);
-        if (ri < 0) ri = planRows.length - 1;
-        slotRow[si] = ri;
-      }
-      // Merge neighbouring slots that belong to the same plan row
-      const mergedSlots: SpokenDirectorVisualSlot[] = [];
-      const mergedRow: number[] = [];
-      for (let si = 0; si < allSlots.length; si++) {
-        const sl = allSlots[si];
-        const last = mergedSlots[mergedSlots.length - 1];
-        if (
-          last &&
-          slotRow[si] >= 0 &&
-          mergedRow[mergedRow.length - 1] === slotRow[si] &&
-          !sl.isEngineCoverSlot
-        ) {
-          last.outEnd = Math.max(last.outEnd, sl.outEnd);
-          last.text = `${last.text} ${sl.text}`.trim();
-          if (!last.featureKey && sl.featureKey) {
-            last.featureKey = sl.featureKey;
-            last.zone = sl.zone;
-            last.preferredTags = sl.preferredTags;
+      const totalSpokenSpan = Math.max(0.5, spokenEnd - spokenStart);
+
+      const mapTtsSecToOut = (ttsSec: number): number => {
+        const placements = params.narratorPlacements;
+        if (placements && placements.length > 0) {
+          for (const pl of placements) {
+            if (ttsSec >= pl.startSec - 0.04 && ttsSec <= pl.endSec + 0.04) {
+              const offset = clamp(ttsSec - pl.startSec, 0, Math.max(0, pl.endSec - pl.startSec));
+              return round2(pl.outStart + offset);
+            }
           }
-          continue;
+          const last = placements[placements.length - 1];
+          if (ttsSec > last.endSec) {
+            return round2(last.outEnd + (ttsSec - last.endSec));
+          }
+          return round2(placements[0].outStart + Math.max(0, ttsSec - placements[0].startSec));
         }
-        mergedSlots.push({ ...sl });
-        mergedRow.push(slotRow[si]);
+        return round2(narratorBaseEst + Math.max(0, ttsSec));
+      };
+
+      const tokenizeForAlign = (t: string): string[] =>
+        t
+          .toLowerCase()
+          .replace(/[^\p{L}\p{N}]+/gu, " ")
+          .trim()
+          .split(/\s+/)
+          .filter(Boolean);
+
+      const speechWeight = (t: string): number => {
+        const clean = t.replace(/\s+/g, " ").trim();
+        if (!clean) return 1;
+        const stops = (clean.match(/[.!?…]/g) || []).length;
+        const commas = (clean.match(/[,;:—–]/g) || []).length;
+        return Math.max(1, clean.length + stops * 6 + commas * 3);
+      };
+
+      const validTimings = (params.wordTimings || []).filter(
+        (w) =>
+          typeof w.start === "number" &&
+          typeof w.end === "number" &&
+          Number.isFinite(w.start) &&
+          Number.isFinite(w.end) &&
+          w.end >= w.start,
+      );
+
+      const rowBoundaries: Array<{ outStart: number; outEnd: number }> = [];
+      let alignedViaWordTimings = false;
+
+      if (validTimings.length > 0) {
+        const wtWords = validTimings.map((w) => tokenizeForAlign(w.word)[0] || "");
+        const rowWordsList = planRows.map((r) => tokenizeForAlign(r.text));
+        const totalRowWords = rowWordsList.reduce((acc, arr) => acc + arr.length, 0);
+        if (totalRowWords > 0) {
+          let cursorW = 0;
+          let cumWords = 0;
+          const ranges: Array<{ startIdx: number; endIdx: number } | null> = [];
+          for (let ri = 0; ri < planRows.length; ri++) {
+            const rw = rowWordsList[ri];
+            if (rw.length === 0) {
+              ranges.push(null);
+              continue;
+            }
+            const expectedStart = Math.min(
+              validTimings.length - 1,
+              Math.max(cursorW, Math.round((cumWords / totalRowWords) * validTimings.length)),
+            );
+            const firstTok = rw[0];
+            let startIdx = expectedStart;
+            const loS = Math.max(cursorW, expectedStart - 6);
+            const hiS = Math.min(validTimings.length - 1, expectedStart + 8);
+            for (let k = loS; k <= hiS; k++) {
+              if (
+                wtWords[k] === firstTok ||
+                (firstTok.length >= 4 && wtWords[k].startsWith(firstTok.slice(0, 4)))
+              ) {
+                startIdx = k;
+                break;
+              }
+            }
+            const expectedEnd = Math.min(
+              validTimings.length - 1,
+              Math.max(startIdx, startIdx + rw.length - 1),
+            );
+            const lastTok = rw[rw.length - 1];
+            let endIdx = expectedEnd;
+            const loE = Math.max(startIdx, expectedEnd - 5);
+            const hiE = Math.min(validTimings.length - 1, expectedEnd + 7);
+            for (let k = loE; k <= hiE; k++) {
+              if (
+                wtWords[k] === lastTok ||
+                (lastTok.length >= 4 && wtWords[k].startsWith(lastTok.slice(0, 4)))
+              ) {
+                endIdx = k;
+                break;
+              }
+            }
+            ranges.push({ startIdx, endIdx });
+            cursorW = Math.min(validTimings.length - 1, endIdx + 1);
+            cumWords += rw.length;
+          }
+
+          let prevEnd = spokenStart;
+          for (let ri = 0; ri < planRows.length; ri++) {
+            const rStart = ri === 0 ? spokenStart : prevEnd;
+            let rEnd: number;
+            if (ri === planRows.length - 1) {
+              rEnd = Math.max(rStart + 0.35, spokenEnd);
+            } else {
+              const mine = ranges[ri];
+              const nextR = ranges.slice(ri + 1).find((x) => x !== null) || null;
+              if (mine && nextR) {
+                const rawMidTts =
+                  (validTimings[mine.endIdx].end + validTimings[nextR.startIdx].start) * 0.5;
+                rEnd = clamp(
+                  mapTtsSecToOut(rawMidTts),
+                  rStart + 0.35,
+                  Math.max(rStart + 0.35, spokenEnd - 0.35 * (planRows.length - 1 - ri)),
+                );
+              } else if (mine) {
+                rEnd = clamp(
+                  mapTtsSecToOut(validTimings[mine.endIdx].end + 0.08),
+                  rStart + 0.35,
+                  Math.max(rStart + 0.35, spokenEnd - 0.35 * (planRows.length - 1 - ri)),
+                );
+              } else {
+                const remainW = planRows
+                  .slice(ri)
+                  .reduce((acc, pr) => acc + speechWeight(pr.text), 0);
+                const frac = speechWeight(planRows[ri].text) / Math.max(1, remainW);
+                rEnd = round2(rStart + Math.max(0.35, (spokenEnd - rStart) * frac));
+              }
+            }
+            rowBoundaries.push({ outStart: round2(rStart), outEnd: round2(rEnd) });
+            prevEnd = rEnd;
+          }
+          alignedViaWordTimings = rowBoundaries.length === planRows.length;
+        }
       }
+
+      if (!alignedViaWordTimings) {
+        rowBoundaries.length = 0;
+        const weights = planRows.map((r) => speechWeight(r.text));
+        const totalW = weights.reduce((a, b) => a + b, 0);
+        let curOut = spokenStart;
+        for (let ri = 0; ri < planRows.length; ri++) {
+          const share = (weights[ri] / Math.max(1, totalW)) * totalSpokenSpan;
+          const nextOut =
+            ri === planRows.length - 1
+              ? Math.max(curOut + 0.35, spokenEnd)
+              : round2(curOut + Math.max(0.35, share));
+          rowBoundaries.push({ outStart: round2(curOut), outEnd: round2(nextOut) });
+          curOut = nextOut;
+        }
+      }
+
+      const rebuiltSlots: SpokenDirectorVisualSlot[] = [...coverSlots];
+      const rebuiltRow: number[] = coverSlots.map(() => -1);
+      let runningZone: PhotoZone = "exterior";
+      for (let ri = 0; ri < planRows.length; ri++) {
+        const cleanText = planRows[ri].text.replace(/\s+/g, " ").trim();
+        const feat = detectVisualFeatureFromText(cleanText, runningZone);
+        runningZone = feat.zone;
+        const bounds = rowBoundaries[ri];
+        rebuiltSlots.push({
+          outStart: bounds.outStart,
+          outEnd: bounds.outEnd,
+          zone: feat.zone,
+          featureKey: feat.featureKey,
+          preferredTags: feat.preferredTags,
+          text: cleanText,
+        });
+        rebuiltRow.push(ri);
+      }
+
       allSlots.length = 0;
-      allSlots.push(...mergedSlots);
-      slotRow = mergedRow;
+      allSlots.push(...rebuiltSlots);
+      slotRow = rebuiltRow;
     } else {
       slotRow = allSlots.map(() => -1);
     }
@@ -3887,7 +4031,9 @@ export function buildAllClipsTimeline(params: {
           : undefined;
         for (let ciIdx = 0; ciIdx < planRow.clipIndices.length; ciIdx++) {
           const wantedIdx = planRow.clipIndices[ciIdx];
-          const cl = brollClips.find((c) => c.clipIndex === wantedIdx);
+          const cl =
+            brollClips.find((c) => c.clipIndex === wantedIdx) ||
+            enabledClips.find((c) => c.clipIndex === wantedIdx);
           if (!cl) continue;
           const alreadyPrimary = usedPrimaryClips.has(cl.clipIndex);
           if (alreadyPrimary && slotAssignments[si].some((e) => e.clip.clipIndex === cl.clipIndex)) {
@@ -4164,8 +4310,12 @@ export function buildAllClipsTimeline(params: {
             const evShare = scoreClipAgainstSpokenSlot(cl, sl);
             const matchesFeature = sl.featureKey !== null && evShare.score >= 115;
             const featureLockScore = sl.featureKey === null ? 32 : matchesFeature ? 60 : -120;
+            const hasLockedTrim = slotAssignments[si].some(
+              (e) => Boolean(e.overrideTrimRange) || getManualClipTrimBounds(e.clip) !== null,
+            );
             const planLockPenalty =
-              slotRow[si] >= 0 && sl.featureKey !== null && !matchesFeature ? -60 : 0;
+              (slotRow[si] >= 0 && sl.featureKey !== null && !matchesFeature ? -60 : 0) +
+              (hasLockedTrim ? -240 : 0);
             const metric = zoneBonus + featureLockScore + planLockPenalty + (slotDur / count) * 12;
             if (metric > bestShareMetric) {
               bestShareMetric = metric;
@@ -4334,10 +4484,14 @@ export function buildAllClipsTimeline(params: {
         }
 
         const rawPerEntryDur = slotTargetDur / cSlot.entries.length;
-        // A slot whose words name a specific feature (or that the user locked via the shot plan) must keep
-        // showing THAT footage for the whole sentence: slow motion (down to 0.45x) + same-clip continuation
+        // A slot whose words name a specific feature (or that the user locked via the shot plan / manual trim)
+        // must keep showing THAT footage for the whole sentence: slow motion (down to 0.45x) + same-clip continuation
         // cuts instead of padding with unrelated clips (which made "says one thing, shows another").
-        const lockedSlot = !cSlot.isCover && (cSlot.featureKey !== null || planRows.length > 0);
+        const hasManualEntryTrim = cSlot.entries.some(
+          (e) => Boolean(e.overrideTrimRange) || getManualClipTrimBounds(e.clip) !== null,
+        );
+        const lockedSlot =
+          !cSlot.isCover && (cSlot.featureKey !== null || planRows.length > 0 || hasManualEntryTrim);
         const minFitSpeed = lockedSlot ? 0.45 : 0.74;
         for (const entry of cSlot.entries) {
           // Guarantee every primary uploaded clip plays for a full clear showcase duration (never chopped to 0.6s!)

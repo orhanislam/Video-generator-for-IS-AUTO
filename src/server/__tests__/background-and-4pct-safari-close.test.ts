@@ -20,8 +20,10 @@ import {
   getOrCreateSubAudibleKeepAliveWavUrl,
   resumeAudioContextWithTimeout,
   startIosBackgroundRenderKeepAlive,
+  waitUnthrottledMs,
   yieldUnthrottledRenderTick,
 } from "../../client/ios-background-keepalive";
+import { waitForEncoderQueueDrain } from "../../client/clip-director-renderer";
 import {
   __resetInMemoryObjectUrlCacheForTests,
   clearPendingRenderCheckpoint,
@@ -484,10 +486,118 @@ async function testDetachedServerFfmpegRenderWhenSafariClosed() {
   }
 }
 
+async function testNonZeroAudioVolumeAndEncoderVisibilityResume() {
+  console.log("4. Testing non-zero keep-alive audio volume, Web Lock, unthrottled hidden wait & encoder visibility resume...");
+
+  const prevDoc = (globalThis as any).document;
+  const prevWin = (globalThis as any).window;
+  const prevNavDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+
+  let createdAudioEl: any = null;
+  let webLockRequested = false;
+  let webLockReleased = false;
+  const listeners = new Map<string, Set<() => void>>();
+
+  const mockDoc = {
+    visibilityState: "hidden",
+    addEventListener(type: string, fn: () => void) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type)!.add(fn);
+    },
+    removeEventListener(type: string, fn: () => void) {
+      listeners.get(type)?.delete(fn);
+    },
+    createElement(tag: string) {
+      const el: any = {
+        tagName: tag.toUpperCase(),
+        style: {},
+        volume: 0,
+        paused: false,
+        setAttribute() {},
+        removeAttribute() {},
+        play: () => Promise.resolve(),
+        pause() {
+          el.paused = true;
+        },
+        remove() {},
+        getContext: () => null,
+      };
+      if (tag === "audio") createdAudioEl = el;
+      return el;
+    },
+    body: { appendChild() {} },
+  };
+
+  (globalThis as any).document = mockDoc;
+  (globalThis as any).window = globalThis;
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      locks: {
+        request: async (_name: string, _opts: any, cb: (lock: unknown) => Promise<void>) => {
+          webLockRequested = true;
+          await cb({});
+          webLockReleased = true;
+        },
+      },
+    },
+  });
+
+  try {
+    // 1. Keep-alive audio must play at volume=1.0 (not 0.05 which quantized ±7 LSB to digital 0!) and hold a Web Lock
+    const ka = startIosBackgroundRenderKeepAlive("Mercedes-Benz S 500");
+    assert.ok(createdAudioEl, "Keep-alive <audio> element must be created");
+    assert.equal(
+      createdAudioEl.volume,
+      1.0,
+      `Keep-alive <audio>.volume must be 1.0 so sub-audible PCM is NOT quantized to silence; got ${createdAudioEl.volume}`,
+    );
+    assert.equal(webLockRequested, true, "Web Lock must be acquired to prevent background tab freezing");
+    assert.equal(webLockReleased, false, "Web Lock must remain held while rendering is active");
+    ka.release();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(webLockReleased, true, "Web Lock must release cleanly on keep-alive release()");
+
+    // 2. waitUnthrottledMs must complete rapidly when hidden
+    const t0 = Date.now();
+    await waitUnthrottledMs(4);
+    const waitElapsed = Date.now() - t0;
+    assert.ok(waitElapsed < 200, `waitUnthrottledMs(4) while hidden should finish rapidly, took ${waitElapsed}ms`);
+
+    // 3. waitForEncoderQueueDrain must survive a hidden-tab OS pause longer than stallTimeoutMs (40ms)
+    //    and reset its stall timer cleanly upon returning to visible without throwing WEBCODECS_ENCODER_QUEUE_STALLED!
+    const fakeEncoder = { encodeQueueSize: 10, state: "configured" };
+    const drainPromise = waitForEncoderQueueDrain(
+      fakeEncoder,
+      8,
+      () => null,
+      undefined,
+      45, // tiny 45ms visible stall limit
+    );
+    await new Promise((r) => setTimeout(r, 95)); // > 2x stallTimeoutMs while hidden — MUST NOT throw!
+    mockDoc.visibilityState = "visible";
+    for (const fn of listeners.get("visibilitychange") || []) fn();
+    await new Promise((r) => setTimeout(r, 15));
+    fakeEncoder.encodeQueueSize = 4; // encoder resumes draining after returning to tab!
+    await drainPromise;
+  } finally {
+    (globalThis as any).document = prevDoc;
+    (globalThis as any).window = prevWin;
+    if (prevNavDesc) {
+      Object.defineProperty(globalThis, "navigator", prevNavDesc);
+    } else {
+      delete (globalThis as any).navigator;
+    }
+  }
+
+  console.log("   ✔ Non-zero keep-alive audio volume=1.0, Web Lock, unthrottled hidden wait, and encoder visibility resume verified!");
+}
+
 async function runAll() {
   console.log("=== Running iOS 4% Deadlock, Background Keep-Alive, H.264 Segment Resume & Server Render Tests ===");
   await testIos4PercentDeadlockEliminated();
   await testIncrementalPerClipH264SegmentResume();
+  await testNonZeroAudioVolumeAndEncoderVisibilityResume();
   await testDetachedServerFfmpegRenderWhenSafariClosed();
   console.log("\n✅ ALL SAFARI 4% FIX & CLOSED-SAFARI BACKGROUND RENDER TESTS PASSED!");
 }

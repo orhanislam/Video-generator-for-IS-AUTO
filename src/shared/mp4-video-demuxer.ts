@@ -1079,23 +1079,152 @@ export async function demuxMp4VideoTrackFromBlob(
   return null;
 }
 
+let sharedDemuxYieldChannel: MessageChannel | null = null;
+const pendingDemuxYieldWaiters: Array<() => void> = [];
+
+function ensureDemuxYieldChannel(): MessageChannel | null {
+  if (sharedDemuxYieldChannel) return sharedDemuxYieldChannel;
+  if (typeof MessageChannel === "undefined") return null;
+  try {
+    const mc = new MessageChannel();
+    mc.port1.onmessage = () => {
+      const next = pendingDemuxYieldWaiters.shift();
+      next?.();
+    };
+    (mc.port1 as unknown as { unref?: () => void }).unref?.();
+    (mc.port2 as unknown as { unref?: () => void }).unref?.();
+    sharedDemuxYieldChannel = mc;
+    return mc;
+  } catch {
+    return null;
+  }
+}
+
 function yieldMacrotask(): Promise<void> {
-  return new Promise((resolve) => {
-    if (typeof MessageChannel !== "undefined") {
-      const ch = new MessageChannel();
-      ch.port1.onmessage = () => {
-        try {
-          ch.port1.close();
-        } catch {}
+  const mc = ensureDemuxYieldChannel();
+  if (mc) {
+    return new Promise((resolve) => {
+      pendingDemuxYieldWaiters.push(resolve);
+      try {
+        mc.port2.postMessage(0);
+      } catch {
+        const idx = pendingDemuxYieldWaiters.indexOf(resolve);
+        if (idx >= 0) pendingDemuxYieldWaiters.splice(idx, 1);
         resolve();
+      }
+    });
+  }
+  return new Promise((resolve) => globalThis.setTimeout(resolve, 0));
+}
+
+let sharedDemuxTimerWorker: Worker | null = null;
+let sharedDemuxTimerWorkerFailed = false;
+let nextDemuxWorkerTimerId = 1;
+const demuxWorkerTimerCallbacks = new Map<number, () => void>();
+
+function ensureDemuxTimerWorker(): Worker | null {
+  if (sharedDemuxTimerWorker) return sharedDemuxTimerWorker;
+  if (sharedDemuxTimerWorkerFailed) return null;
+  if (
+    typeof Worker !== "function" ||
+    typeof Blob !== "function" ||
+    typeof URL === "undefined" ||
+    typeof URL.createObjectURL !== "function"
+  ) {
+    sharedDemuxTimerWorkerFailed = true;
+    return null;
+  }
+  try {
+    const src = `
+      const t = new Map();
+      self.onmessage = (e) => {
+        const m = e.data;
+        if (!m) return;
+        if (m.c === 1) {
+          t.set(m.i, setTimeout(() => { t.delete(m.i); self.postMessage(m.i); }, Math.max(0, m.d || 0)));
+        } else if (m.c === 0) {
+          const h = t.get(m.i);
+          if (h !== undefined) { clearTimeout(h); t.delete(m.i); }
+        }
       };
-      (ch.port1 as unknown as { unref?: () => void }).unref?.();
-      (ch.port2 as unknown as { unref?: () => void }).unref?.();
-      ch.port2.postMessage(0);
-    } else {
-      globalThis.setTimeout(resolve, 0);
+    `;
+    const url = URL.createObjectURL(new Blob([src], { type: "application/javascript" }));
+    const w = new Worker(url);
+    try {
+      URL.revokeObjectURL(url);
+    } catch {}
+    w.onmessage = (ev: MessageEvent) => {
+      const id = Number(ev.data);
+      const fn = demuxWorkerTimerCallbacks.get(id);
+      if (fn) {
+        demuxWorkerTimerCallbacks.delete(id);
+        fn();
+      }
+    };
+    w.onerror = () => {
+      sharedDemuxTimerWorkerFailed = true;
+      sharedDemuxTimerWorker = null;
+      const pending = Array.from(demuxWorkerTimerCallbacks.values());
+      demuxWorkerTimerCallbacks.clear();
+      for (const fn of pending) {
+        try {
+          fn();
+        } catch {}
+      }
+    };
+    sharedDemuxTimerWorker = w;
+    return w;
+  } catch {
+    sharedDemuxTimerWorkerFailed = true;
+    return null;
+  }
+}
+
+function scheduleDemuxTimeout(cb: () => void, ms: number): () => void {
+  const safeMs = Math.max(0, Math.round(ms));
+  const isHidden =
+    typeof document !== "undefined" && document.visibilityState !== "visible";
+  if (isHidden) {
+    const w = ensureDemuxTimerWorker();
+    if (w) {
+      const id = nextDemuxWorkerTimerId++;
+      let cancelled = false;
+      demuxWorkerTimerCallbacks.set(id, () => {
+        if (!cancelled) cb();
+      });
+      try {
+        w.postMessage({ c: 1, i: id, d: safeMs });
+        return () => {
+          if (cancelled) return;
+          cancelled = true;
+          demuxWorkerTimerCallbacks.delete(id);
+          try {
+            w.postMessage({ c: 0, i: id });
+          } catch {}
+        };
+      } catch {
+        demuxWorkerTimerCallbacks.delete(id);
+      }
     }
-  });
+    if (safeMs <= 16) {
+      const mc = ensureDemuxYieldChannel();
+      if (mc) {
+        let cancelled = false;
+        const run = () => {
+          if (!cancelled) cb();
+        };
+        pendingDemuxYieldWaiters.push(run);
+        try {
+          mc.port2.postMessage(0);
+          return () => {
+            cancelled = true;
+          };
+        } catch {}
+      }
+    }
+  }
+  const tid = globalThis.setTimeout(cb, safeMs);
+  return () => globalThis.clearTimeout(tid);
 }
 
 /**
@@ -1469,13 +1598,15 @@ export class WebCodecsSegmentVideoReader {
   private waitForNextFrameOrTimeout(timeoutMs: number): Promise<void> {
     return new Promise((resolve) => {
       let settled = false;
+      let cancelTimer: (() => void) | null = null;
       const done = () => {
         if (settled) return;
         settled = true;
-        globalThis.clearTimeout(tid);
+        cancelTimer?.();
+        cancelTimer = null;
         resolve();
       };
-      const tid = globalThis.setTimeout(done, timeoutMs);
+      cancelTimer = scheduleDemuxTimeout(done, timeoutMs);
       this.frameArrivalWaiters.push(done);
     });
   }
@@ -1878,12 +2009,14 @@ export class WebCodecsSegmentVideoReader {
       this.track.minPtsUs,
       Math.min(this.track.maxPtsUs, Math.round(startSec * 1_000_000)),
     );
-    const { requiredDecodeIdx } = this.findTargetSampleInfo(clampedUs);
+    const { targetSamplePtsUs, requiredDecodeIdx } = this.findTargetSampleInfo(clampedUs);
     const chosenKeyIdx = this.findKeyframeBeforeDecodeIdx(requiredDecodeIdx, clampedUs);
     const cascadeKeyIndices = this.buildKeyframeFallbackCascade(chosenKeyIdx);
+    const seekAccuracyTolUs = Math.max(350_000, Math.round(this.track.meanSampleDurationUs * 4));
 
-    // Open-GOP CRA HEVC cascade: try `chosenKeyIdx` first; if an Open-GOP sync sample (> 0) fails,
-    // blacklist that broken sync sample, step back through earlier keyframes, and always include guaranteed IDR 0 (`0`)!
+    // Open-GOP CRA HEVC cascade: try `chosenKeyIdx` first; if an Open-GOP sync sample (> 0) fails
+    // or stalls before reaching the user's marked `startSec`, blacklist that broken sync sample,
+    // step back through earlier keyframes, and always include guaranteed IDR 0 (`0`)!
     for (const keyIdx of cascadeKeyIndices) {
       this.lastPaintedPtsUs = -1;
       this.hasPaintedAnyFrame = false;
@@ -1891,7 +2024,10 @@ export class WebCodecsSegmentVideoReader {
         return false;
       }
       const ok = await this.decodeForwardTo(startSec);
-      if (ok && this.verifyCanvasHasPaintedOpaquePixels()) {
+      const reachedTarget =
+        this.lastPaintedPtsUs >= targetSamplePtsUs - seekAccuracyTolUs ||
+        this.nextDecodeIdx >= this.track.samples.length;
+      if (ok && reachedTarget && this.verifyCanvasHasPaintedOpaquePixels()) {
         return true;
       }
       if (keyIdx > 0) {
@@ -1904,7 +2040,9 @@ export class WebCodecsSegmentVideoReader {
 
   private async waitForDecodeQueueBelow(targetQueue: number, timeoutMs: number): Promise<void> {
     if (!this.decoder || this.decoder.decodeQueueSize <= targetQueue) return;
-    const deadline = Date.now() + timeoutMs;
+    const isHidden =
+      typeof document !== "undefined" && document.visibilityState !== "visible";
+    const deadline = Date.now() + (isHidden ? Math.max(timeoutMs, 1200) : timeoutMs);
     while (
       this.decoder &&
       this.decoder.state === "configured" &&
@@ -1935,13 +2073,9 @@ export class WebCodecsSegmentVideoReader {
     const targetUs = Math.max(minPtsUs, Math.min(maxPtsUs, Math.round(targetSec * 1_000_000)));
     const tolUs = this.frameToleranceUs;
 
-    // Reset to preceding IDR/CRA keyframe if a continuation cut jumped backward
+    // Reset with full Open-GOP keyframe cascade + target accuracy verification when a reused clip jumps backward!
     if (this.lastPaintedPtsUs >= 0 && targetUs + tolUs < this.lastPaintedPtsUs) {
-      this.lastPaintedPtsUs = -1;
-      this.hasPaintedAnyFrame = false;
-      const { requiredDecodeIdx: backReqIdx } = this.findTargetSampleInfo(targetUs);
-      const backKeyIdx = this.findKeyframeBeforeDecodeIdx(backReqIdx, targetUs);
-      if (!this.resetDecoderAtKeyframe(backKeyIdx)) return false;
+      return this.initAndSeekTo(targetSec);
     }
 
     this.currentTargetUs = targetUs;
@@ -2056,7 +2190,9 @@ export class WebCodecsSegmentVideoReader {
       maxIdleAfterLastOutputMs: number,
     ): Promise<void> => {
       const startMs = Date.now();
-      const totalDeadline = startMs + maxTotalMs;
+      let activeElapsedMs = 0;
+      let lastTickMs = startMs;
+      let virtualRefTime = this.lastOutputAt > startMs ? this.lastOutputAt : startMs;
       while (
         (!this.bestReadyFrame || this.bestReadyFrame.ptsUs < targetSamplePtsUs - 2_000) &&
         !this.decoderError &&
@@ -2065,9 +2201,27 @@ export class WebCodecsSegmentVideoReader {
         (fedCountThisCall > 0 || this.inFlightDecodes > 0 || this.decoder.decodeQueueSize > 0)
       ) {
         const now = Date.now();
-        if (now >= totalDeadline) break;
-        const refTime = this.lastOutputAt > startMs ? this.lastOutputAt : startMs;
-        if (now - refTime >= maxIdleAfterLastOutputMs && this.decoder.decodeQueueSize === 0) {
+        const stepDelta = Math.max(0, now - lastTickMs);
+        lastTickMs = now;
+        const isHiddenNow =
+          typeof document !== "undefined" && document.visibilityState !== "visible";
+        const effMaxTotalMs = isHiddenNow ? Math.max(maxTotalMs, 6000) : maxTotalMs;
+        const effMaxIdleMs = isHiddenNow
+          ? Math.max(maxIdleAfterLastOutputMs, 1500)
+          : maxIdleAfterLastOutputMs;
+
+        // If the OS briefly suspended JS execution while backgrounded (gap > 500ms) and frames are still
+        // queued in the hardware decoder, don't count the OS sleep gap against the decoder timeout!
+        if (stepDelta > 500 && (this.decoder.decodeQueueSize > 0 || this.inFlightDecodes > 0)) {
+          virtualRefTime = now;
+        } else {
+          activeElapsedMs += stepDelta;
+        }
+        if (this.lastOutputAt > virtualRefTime) {
+          virtualRefTime = this.lastOutputAt;
+        }
+        if (activeElapsedMs >= effMaxTotalMs) break;
+        if (now - virtualRefTime >= effMaxIdleMs && this.decoder.decodeQueueSize === 0) {
           break;
         }
         await this.waitForNextFrameOrTimeout(14);
@@ -2125,9 +2279,19 @@ export class WebCodecsSegmentVideoReader {
     }
 
     // Drain in-flight hardware GPU/VideoToolbox frames from Phase 1:
-    // Scale budget dynamically with `framesToPreRoll` so 60-120 frame 4K60 iPhone GOP pre-rolls NEVER time out early!
-    const phase1TotalMs = Math.min(2800, Math.max(360, 220 + framesToPreRoll * 22));
-    const phase1IdleMs = framesToPreRoll > 6 ? 260 : 95;
+    // Scale budget dynamically with `framesToPreRoll` (extra generous on cold mid-clip seeks so 60–150 frame
+    // 4K60 iPhone GOP pre-rolls ALWAYS reach the user's exact marked start frame without timing out early!).
+    const isColdMidClipSeek = !this.hasPaintedAnyFrame;
+    const phase1TotalMs = isColdMidClipSeek
+      ? Math.min(8000, Math.max(600, 350 + framesToPreRoll * 38))
+      : Math.min(3500, Math.max(360, 220 + framesToPreRoll * 24));
+    const phase1IdleMs = isColdMidClipSeek
+      ? framesToPreRoll > 6
+        ? 650
+        : 220
+      : framesToPreRoll > 6
+        ? 280
+        : 120;
     await drainInFlightUntilTarget(phase1TotalMs, phase1IdleMs);
     if (this.bestReadyFrame && this.bestReadyFrame.ptsUs >= targetSamplePtsUs - 2_000) {
       return commitAndBlend(false);
@@ -2176,7 +2340,9 @@ export class WebCodecsSegmentVideoReader {
       try {
         await Promise.race([
           this.decoder.flush(),
-          new Promise<void>((r) => globalThis.setTimeout(r, 550)),
+          new Promise<void>((r) => {
+            scheduleDemuxTimeout(r, 750);
+          }),
         ]);
       } catch {}
       this.inFlightDecodes = 0;
