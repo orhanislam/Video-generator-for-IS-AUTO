@@ -34,7 +34,7 @@ const BOILERPLATE_RX =
 const INTERIOR_FACT_RX =
   /салон|интериор|седалк|кожа|кожен|алкантара|волан|мултимед|навигаци|климат|табло|подгрев|обдух|озвучаван|аудио|камер|таван|сенник|вътрешн|кабина/iu;
 const EXTERIOR_FACT_RX =
-  /джант|фар[ове]?\b|\bled\b|боя|лак|купе|броня|покрив|гуми|стъкла|ауспух|решетк|каросери|външн|спойлер|огледал/iu;
+  /джант|спирач|керамич|фар[ове]?\b|\bled\b|боя|лак|купе|броня|покрив|гуми|стъкла|ауспух|решетк|каросери|външн|спойлер|огледал/iu;
 const MECHANICAL_FACT_RX =
   /двигател|мотор|ходова|скоростн|кутия|турбо|разход|задвижване|4x4|4matic|quattro|xdrive|окачване|спирачк|съединител|верига|ангренаж|масл[оа]|филтр|дпф|egr|adblue|инжектор/iu;
 const HISTORY_FACT_RX =
@@ -191,6 +191,7 @@ export function pickListingFactsForScenes(
 
 const EXT_CLIP_MENTION_BG: Partial<Record<PhotoShotTag, string>> = {
   ext_wheel: "джантите",
+  ext_brakes: "спирачките",
   ext_headlight: "предните фарове",
   ext_taillight: "задните светлини",
   ext_grille: "предната решетка",

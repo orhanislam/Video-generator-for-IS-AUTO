@@ -2406,6 +2406,21 @@ export function evaluateCinemaSpeedRamp(
  * - Heavily penalizes motion blur, violent camera jerks (`motionScore > 0.24`), and erratic framing jumps
  * - Computes window-specific sharpness-weighted `(cropXRatio, cropYRatio)` so 9:16 framing locks onto the car!
  */
+function computeOverlapRatioWithRanges(
+  w0: number,
+  w1: number,
+  avoidRanges?: ReadonlyArray<{ startSec: number; endSec: number }>,
+): number {
+  if (!avoidRanges || avoidRanges.length === 0) return 0;
+  const span = Math.max(0.05, w1 - w0);
+  let maxOv = 0;
+  for (const r of avoidRanges) {
+    const ov = Math.max(0, Math.min(w1, r.endSec) - Math.max(w0, r.startSec));
+    if (ov > maxOv) maxOv = ov;
+  }
+  return clamp(maxOv / span, 0, 1);
+}
+
 export function selectBestClipSubwindow(
   clip: Pick<
     ClipOpticalSummary,
@@ -2418,7 +2433,10 @@ export function selectBestClipSubwindow(
     | "autoTrimApplied"
   >,
   desiredSpanSec: number,
-  opts?: { ignoreAutoTrimBounds?: boolean },
+  opts?: {
+    ignoreAutoTrimBounds?: boolean;
+    avoidRanges?: ReadonlyArray<{ startSec: number; endSec: number }>;
+  },
 ): {
   startSec: number;
   endSec: number;
@@ -2452,9 +2470,24 @@ export function selectBestClipSubwindow(
 
   const qt = clip.qualityTimeline;
   if (!qt || qt.length < 3 || cleanAvail <= targetSpan + 0.14) {
-    // Golden-middle steady window (skips shaky start & stop-button tail)
     const extra = Math.max(0, cleanAvail - targetSpan);
-    const startSec = round2(cleanMin + extra * 0.38);
+    let bestStartNoQt = cleanMin + extra * 0.38;
+    if (opts?.avoidRanges && opts.avoidRanges.length > 0 && extra > 0.25) {
+      let bestNoQtMetric = -1e9;
+      const probes = 8;
+      for (let p = 0; p <= probes; p++) {
+        const s = cleanMin + (extra * p) / probes;
+        const e = Math.min(cleanMax, s + targetSpan);
+        const ov = computeOverlapRatioWithRanges(s, e, opts.avoidRanges);
+        const distFromMid = Math.abs(p / probes - 0.5);
+        const metric = -ov * 1.2 - distFromMid * 0.08;
+        if (metric > bestNoQtMetric) {
+          bestNoQtMetric = metric;
+          bestStartNoQt = s;
+        }
+      }
+    }
+    const startSec = round2(bestStartNoQt);
     const endSec = round2(Math.min(cleanMax, startSec + targetSpan));
     return {
       startSec,
@@ -2547,6 +2580,9 @@ export function selectBestClipSubwindow(
       (w0 < 0.38 ? (0.38 - w0) * 0.22 : 0) +
       (w1 > dur - 0.34 ? (w1 - (dur - 0.34)) * 0.22 : 0);
 
+    // When a clip is duplicated for another detail, prefer an unused time slice of the clip
+    const reuseOverlapPenalty = computeOverlapRatioWithRanges(w0, w1, opts?.avoidRanges) * 0.45;
+
     // Weakest-frame term (`minFrameScore * 0.28`) guarantees we never include a blurry/dropped frame in the window!
     const composite =
       meanScore * 0.72 +
@@ -2554,7 +2590,8 @@ export function selectBestClipSubwindow(
       glideBonus -
       shakePenalty -
       whipJitterPenalty -
-      edgePenalty;
+      edgePenalty -
+      reuseOverlapPenalty;
 
     if (composite > bestScore) {
       bestScore = composite;
@@ -2597,7 +2634,10 @@ export function selectFeatureMatchedSubwindow(
   >,
   desiredSpanSec: number,
   anchorKeyframeSec?: number | null,
-  opts?: { ignoreAutoTrimBounds?: boolean },
+  opts?: {
+    ignoreAutoTrimBounds?: boolean;
+    avoidRanges?: ReadonlyArray<{ startSec: number; endSec: number }>;
+  },
 ): {
   startSec: number;
   endSec: number;
@@ -2746,6 +2786,18 @@ function extractSpokenVisualSlotsForDirector(params: {
     return round2(params.narratorStartEstSec + Math.max(0, ttsSec));
   };
 
+  const DETAIL_SPLIT_CONNECTORS = new Set([
+    "и",
+    "плюс",
+    "както",
+    "също",
+    "с",
+    "със",
+    "а",
+    "като",
+    "но",
+  ]);
+
   const splitTextPhraseOnDistinctFeatures = (
     phrase: string,
     baseZone: PhotoZone,
@@ -2753,21 +2805,32 @@ function extractSpokenVisualSlotsForDirector(params: {
     const tokens = phrase.trim().split(/\s+/).filter(Boolean);
     if (tokens.length >= 3) {
       for (let k = 1; k < tokens.length - 1; k++) {
-        const cleanTok = tokens[k].replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "").toLowerCase();
-        if (cleanTok === "и" || cleanTok === "плюс" || cleanTok === "както" || cleanTok === "също") {
+        const rawTok = tokens[k].trim();
+        const cleanTok = rawTok.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "").toLowerCase();
+        const isSepSym = /^[-–—/+]$/.test(rawTok);
+        if (DETAIL_SPLIT_CONNECTORS.has(cleanTok) || isSepSym) {
           const prevClean = tokens[k - 1].replace(/[^\p{L}\p{N}]/gu, "").toLowerCase();
-          if (/^(?:сто|двеста|триста|четиристотин|петстотин|хиляда|хиляди|\d+)$/iu.test(prevClean)) {
+          if (
+            cleanTok === "и" &&
+            /^(?:сто|двеста|триста|четиристотин|петстотин|хиляда|хиляди|\d+)$/iu.test(prevClean)
+          ) {
             continue;
           }
           const leftText = tokens.slice(0, k).join(" ");
           const rightText = tokens.slice(k).join(" ");
           const leftFeat = detectVisualFeatureFromText(leftText, baseZone);
           const rightFeat = detectVisualFeatureFromText(rightText, leftFeat.zone);
-          if (
+          const distinctFeatures =
             leftFeat.featureKey !== null &&
             rightFeat.featureKey !== null &&
-            leftFeat.featureKey !== rightFeat.featureKey
-          ) {
+            leftFeat.featureKey !== rightFeat.featureKey;
+          const introThenFeature =
+            (cleanTok === "с" || cleanTok === "със" || cleanTok === "и") &&
+            k >= 4 &&
+            tokens.length - k >= 2 &&
+            leftFeat.featureKey === null &&
+            rightFeat.featureKey !== null;
+          if (distinctFeatures || introThenFeature) {
             return [
               {
                 text: leftText,
@@ -2834,12 +2897,17 @@ function extractSpokenVisualSlotsForDirector(params: {
         const splitWordGroup = (g: WordGroup): SpokenDirectorVisualSlot[] => {
           if (g.words.length >= 3) {
             for (let k = 1; k < g.words.length - 1; k++) {
-              const cleanTok = g.words[k].word
+              const rawTok = g.words[k].word.trim();
+              const cleanTok = rawTok
                 .replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "")
                 .toLowerCase();
-              if (cleanTok === "и" || cleanTok === "плюс" || cleanTok === "както" || cleanTok === "също") {
+              const isSepSym = /^[-–—/+]$/.test(rawTok);
+              if (DETAIL_SPLIT_CONNECTORS.has(cleanTok) || isSepSym) {
                 const prevClean = g.words[k - 1].word.replace(/[^\p{L}\p{N}]/gu, "").toLowerCase();
-                if (/^(?:сто|двеста|триста|четиристотин|петстотин|хиляда|хиляди|\d+)$/iu.test(prevClean)) {
+                if (
+                  cleanTok === "и" &&
+                  /^(?:сто|двеста|триста|четиристотин|петстотин|хиляда|хиляди|\d+)$/iu.test(prevClean)
+                ) {
                   continue;
                 }
                 const leftW = g.words.slice(0, k);
@@ -2848,16 +2916,24 @@ function extractSpokenVisualSlotsForDirector(params: {
                 const rightText = rightW.map((x) => x.word).join(" ");
                 const leftFeat = detectVisualFeatureFromText(leftText, g.zone);
                 const rightFeat = detectVisualFeatureFromText(rightText, leftFeat.zone);
-                if (
+                const distinctFeatures =
                   leftFeat.featureKey !== null &&
                   rightFeat.featureKey !== null &&
-                  leftFeat.featureKey !== rightFeat.featureKey
-                ) {
-                  const splitTts = clamp(
-                    (g.words[k - 1].end + g.words[k].start) * 0.5,
-                    g.startTts + 0.2,
-                    g.endTts - 0.2,
-                  );
+                  leftFeat.featureKey !== rightFeat.featureKey;
+                const splitTts = clamp(
+                  (g.words[k - 1].end + g.words[k].start) * 0.5,
+                  g.startTts + 0.2,
+                  g.endTts - 0.2,
+                );
+                const introThenFeature =
+                  (cleanTok === "с" || cleanTok === "със" || cleanTok === "и") &&
+                  leftW.length >= 4 &&
+                  rightW.length >= 2 &&
+                  leftFeat.featureKey === null &&
+                  rightFeat.featureKey !== null &&
+                  splitTts - g.startTts >= 1.0 &&
+                  g.endTts - splitTts >= 0.5;
+                if (distinctFeatures || introThenFeature) {
                   return [
                     {
                       outStart: mapTtsTimeToOutput(g.startTts),
@@ -2984,7 +3060,7 @@ function extractSpokenVisualSlotsForDirector(params: {
   }
 
   // Coalesce tiny un-featured filler clauses (< 1.15s) into adjacent clauses of the same zone
-  // while keeping EVERY specific feature clause (`camera_screen`, `head_up`, `wheels`, etc.) intact!
+  // while keeping EVERY specific feature clause (`brakes`, `wheels`, `camera_screen`, `head_up`, etc.) intact!
   const cleaned: SpokenDirectorVisualSlot[] = [];
   for (let i = 0; i < rawSlots.length; i++) {
     const s = { ...rawSlots[i] };
@@ -3028,6 +3104,7 @@ const CLOSENESS_BY_TAG: Partial<Record<PhotoShotTag, number>> = {
   ext_engine: 1.0,
   ext_exhaust: 0.92,
   ext_grille: 0.88,
+  ext_brakes: 0.87,
   ext_headlight: 0.86,
   ext_wheel: 0.84,
   int_gauges: 0.8,
@@ -3051,7 +3128,7 @@ export function rankClipCloseness(tag: PhotoShotTag | undefined, subjectWidthRat
 
 /**
  * Scores how strongly a video clip (including its intra-clip `keyframeVisions` and `detectedInteriorFeaturesBg`)
- * matches a spoken visual clause (`360° camera`, `Head-Up Display`, `gauges`, `seats`, `wheels`, `interior`, `exterior`).
+ * matches a spoken visual clause (`brakes`, `360° camera`, `Head-Up Display`, `gauges`, `seats`, `wheels`, `interior`, `exterior`).
  */
 function scoreClipAgainstSpokenSlot(
   clip: ClipOpticalSummary,
@@ -3088,7 +3165,7 @@ function scoreClipAgainstSpokenSlot(
       const hasMultiKeyframes = Boolean(clip.keyframeVisions && clip.keyframeVisions.length >= 2);
       if (candTag && candTag === p0) {
         sc += candAnchor !== null && hasMultiKeyframes ? 190 : candAnchor === null ? 185 : 178;
-      } else if (candTag && p1 && candTag === p1) sc += 62;
+      } else if (candTag && p1 && candTag === p1) sc += 88;
       else if (candTag && p2 && candTag === p2) sc += 26;
 
       // Also check recognized Bulgarian interior feature strings & exact badge text on the clip
@@ -3298,6 +3375,7 @@ export function buildAllClipsTimeline(params: {
       overrideShotTag?: PhotoShotTag;
       isContinuationCut?: boolean;
       altCropOffset?: number;
+      avoidRanges?: ReadonlyArray<{ startSec: number; endSec: number }>;
     },
   ): RawCutSeg[] => {
     const ai = aiByClip.get(clip.clipIndex);
@@ -3431,7 +3509,10 @@ export function buildAllClipsTimeline(params: {
         clip,
         wantSpan,
         opts?.anchorKeyframeSec,
-        { ignoreAutoTrimBounds: isAutoManagedTrim || Boolean(opts?.isContinuationCut) },
+        {
+          ignoreAutoTrimBounds: isAutoManagedTrim || Boolean(opts?.isContinuationCut),
+          avoidRanges: opts?.avoidRanges,
+        },
       );
       startSec = bestWin.startSec;
       endSec = bestWin.endSec;
@@ -3801,8 +3882,80 @@ export function buildAllClipsTimeline(params: {
         }
       }
 
+      // Pass A3: Feature-matched clip DUPLICATION / REUSE!
+      // If a spoken detail slot (e.g. "керамични спирачки", "джанти", "фарове", "Head-Up дисплей") is STILL
+      // unassigned because the matching clip was already used earlier in the video (or one clip covers two
+      // related details like wheels + ceramic brakes), DUPLICATE/REUSE the matching clip (with a fresh time slice
+      // & detail framing) rather than showing an unrelated shot or merging away the cut!
+      for (let si = 0; si < allSlots.length; si++) {
+        const sl = allSlots[si];
+        if (!sl.featureKey || slotAssignments[si].length > 0) continue;
+        const prevSlotEntries = si > 0 ? slotAssignments[si - 1] : [];
+        const prevSlotClipIdx =
+          prevSlotEntries.length > 0
+            ? prevSlotEntries[prevSlotEntries.length - 1].clip.clipIndex
+            : -1;
+        const assignedCount = (clipIdx: number): number => {
+          let n = 0;
+          for (const arr of slotAssignments) {
+            for (const e of arr) {
+              if (e.clip.clipIndex === clipIdx) n++;
+            }
+          }
+          return n;
+        };
+
+        let bestReuse: {
+          clip: ClipOpticalSummary;
+          score: number;
+          rankMetric: number;
+          anchorSec: number | null;
+          matchedZone: PhotoZone;
+          matchedShotTag: PhotoShotTag | undefined;
+        } | null = null;
+
+        for (const cl of brollClips) {
+          const usedAnchors = usedAnchorsByClip.get(cl.clipIndex) || [];
+          // Try unused intra-clip anchor first; if none reaches feature threshold, allow reusing full clip!
+          let ev = scoreClipAgainstSpokenSlot(cl, sl, usedAnchors);
+          if (ev.score < 115) {
+            ev = scoreClipAgainstSpokenSlot(cl, sl);
+          }
+          if (ev.score >= 115) {
+            const rankMetric =
+              ev.score -
+              assignedCount(cl.clipIndex) * 10 -
+              (cl.clipIndex === prevSlotClipIdx ? 14 : 0);
+            if (!bestReuse || rankMetric > bestReuse.rankMetric) {
+              bestReuse = {
+                clip: cl,
+                score: ev.score,
+                rankMetric,
+                anchorSec: ev.anchorSec,
+                matchedZone: ev.matchedZone,
+                matchedShotTag: ev.matchedShotTag,
+              };
+            }
+          }
+        }
+
+        if (bestReuse) {
+          const alreadyPrimary = usedPrimaryClips.has(bestReuse.clip.clipIndex);
+          usedPrimaryClips.add(bestReuse.clip.clipIndex);
+          recordAnchorUse(bestReuse.clip.clipIndex, bestReuse.anchorSec);
+          slotAssignments[si].push({
+            clip: bestReuse.clip,
+            anchorSec: bestReuse.anchorSec,
+            zone: bestReuse.matchedZone,
+            shotTag: bestReuse.matchedShotTag,
+            isContinuation: alreadyPrimary,
+          });
+        }
+      }
+
       // Pass B: Place ALL remaining unused B-roll clips into their matching Exterior / Interior slots
-      // in natural cinematic order (`SHOT_TAG_ORDER_PRIORITY`) so ZERO clips are ever dropped!
+      // in natural cinematic order (`SHOT_TAG_ORDER_PRIORITY`) so ZERO clips are ever dropped,
+      // while NEVER hijacking locked specific-feature slots with unrelated footage when a generic slot exists!
       const remainingBroll = brollClips
         .filter((c) => !usedPrimaryClips.has(c.clipIndex))
         .sort((a, b) => {
@@ -3813,19 +3966,24 @@ export function buildAllClipsTimeline(params: {
         });
 
       for (const cl of remainingBroll) {
-        // Prefer an empty slot matching the clip's zone
+        // Prefer an empty generic slot (or a feature slot this clip actually matches) in the clip's zone
         let bestSlot = -1;
         let bestScore = -1e9;
+        let bestRawScore = -1e9;
         for (let si = 0; si < allSlots.length; si++) {
           if (slotAssignments[si].length > 0) continue;
-          const ev = scoreClipAgainstSpokenSlot(cl, allSlots[si]);
-          if (ev.score > bestScore) {
-            bestScore = ev.score;
+          const sl = allSlots[si];
+          const ev = scoreClipAgainstSpokenSlot(cl, sl);
+          const fitBonus = sl.featureKey === null || ev.score >= 115 ? 75 : 0;
+          const ranked = ev.score + fitBonus;
+          if (ranked > bestScore) {
+            bestScore = ranked;
+            bestRawScore = ev.score;
             bestSlot = si;
           }
         }
 
-        if (bestSlot >= 0 && bestScore > -40) {
+        if (bestSlot >= 0 && bestRawScore > -40) {
           const ev = scoreClipAgainstSpokenSlot(cl, allSlots[bestSlot]);
           usedPrimaryClips.add(cl.clipIndex);
           recordAnchorUse(cl.clipIndex, ev.anchorSec);
@@ -3837,8 +3995,8 @@ export function buildAllClipsTimeline(params: {
             isContinuation: false,
           });
         } else {
-          // All matching-zone slots already have >=1 clip: subdivide the longest slot in the clip's zone
-          // (or overall longest non-feature slot) so 100% of uploaded clips play in their right zone!
+          // All matching-zone slots already have >=1 clip: subdivide the longest generic slot in the clip's zone
+          // (protecting locked feature slots unless this clip ALSO matches that spoken feature!).
           const clZone: PhotoZone = cl.zone || inferZoneFromShotTag(cl.shotTag) || "exterior";
           let bestShareSlot = 0;
           let bestShareMetric = -1e9;
@@ -3847,8 +4005,12 @@ export function buildAllClipsTimeline(params: {
             const slotDur = Math.max(0.4, sl.outEnd - sl.outStart);
             const count = slotAssignments[si].length + 1;
             const zoneBonus = sl.zone === clZone ? 100 : cl.isMixedWalkaround ? 40 : -80;
-            const genericBonus = sl.featureKey === null ? 18 : 0;
-            const metric = zoneBonus + genericBonus + (slotDur / count) * 12;
+            const evShare = scoreClipAgainstSpokenSlot(cl, sl);
+            const matchesFeature = sl.featureKey !== null && evShare.score >= 115;
+            const featureLockScore = sl.featureKey === null ? 32 : matchesFeature ? 60 : -120;
+            const planLockPenalty =
+              slotRow[si] >= 0 && sl.featureKey !== null && !matchesFeature ? -60 : 0;
+            const metric = zoneBonus + featureLockScore + planLockPenalty + (slotDur / count) * 12;
             if (metric > bestShareMetric) {
               bestShareMetric = metric;
               bestShareSlot = si;
@@ -3866,8 +4028,8 @@ export function buildAllClipsTimeline(params: {
         }
       }
 
-      // Pass C: Coalesce any still-empty slots into adjacent same-zone slots (or fill with zone-matched B-roll)
-      // so every spoken section stays locked to its exact timeline timestamps!
+      // Pass C: Coalesce ONLY generic / same-feature unassigned slots — NEVER swallow a distinct spoken detail
+      // into an adjacent slot so EVERY detail produces its own visible shot change!
       interface ConsolidatedSlot {
         outStart: number;
         outEnd: number;
@@ -3882,33 +4044,31 @@ export function buildAllClipsTimeline(params: {
       for (let si = 0; si < allSlots.length; si++) {
         const sl = allSlots[si];
         const entries = slotAssignments[si];
-        if (
+        const prevCons = consolidated[consolidated.length - 1];
+        const canMergeIntoPrev =
           entries.length === 0 &&
-          consolidated.length > 0 &&
-          consolidated[consolidated.length - 1].zone === sl.zone
-        ) {
-          // Extend previous same-zone slot to cover this unassigned same-zone clause smoothly
-          consolidated[consolidated.length - 1].outEnd = Math.max(
-            consolidated[consolidated.length - 1].outEnd,
-            sl.outEnd,
-          );
+          prevCons !== undefined &&
+          prevCons.zone === sl.zone &&
+          (sl.featureKey === null || sl.featureKey === prevCons.featureKey);
+        if (canMergeIntoPrev) {
+          // Extend previous same-zone slot to cover this unassigned generic/same-feature clause smoothly
+          prevCons.outEnd = Math.max(prevCons.outEnd, sl.outEnd);
           if (!sl.isEngineCoverSlot) {
-            consolidated[consolidated.length - 1].text =
-              `${consolidated[consolidated.length - 1].text} ${sl.text}`.trim();
+            prevCons.text = `${prevCons.text} ${sl.text}`.trim();
           }
           continue;
         }
-        if (
-          consolidated.length > 0 &&
-          consolidated[consolidated.length - 1].entries.length === 0 &&
-          consolidated[consolidated.length - 1].zone === sl.zone
-        ) {
-          const prev = consolidated[consolidated.length - 1];
-          prev.outEnd = Math.max(prev.outEnd, sl.outEnd);
-          prev.featureKey = sl.featureKey ?? prev.featureKey;
-          prev.preferredTags = sl.preferredTags;
-          prev.entries.push(...entries);
-          if (!sl.isEngineCoverSlot) prev.text = `${prev.text} ${sl.text}`.trim();
+        const canMergePrevForward =
+          prevCons !== undefined &&
+          prevCons.entries.length === 0 &&
+          prevCons.zone === sl.zone &&
+          (prevCons.featureKey === null || prevCons.featureKey === sl.featureKey);
+        if (canMergePrevForward) {
+          prevCons.outEnd = Math.max(prevCons.outEnd, sl.outEnd);
+          prevCons.featureKey = sl.featureKey ?? prevCons.featureKey;
+          prevCons.preferredTags = sl.preferredTags;
+          prevCons.entries.push(...entries);
+          if (!sl.isEngineCoverSlot) prevCons.text = `${prevCons.text} ${sl.text}`.trim();
           continue;
         }
         consolidated.push({
@@ -3925,6 +4085,12 @@ export function buildAllClipsTimeline(params: {
 
       let continuationCounter = 0;
       const usageCountByClip = new Map<number, number>();
+      const usedSourceRangesByClip = new Map<number, Array<{ startSec: number; endSec: number }>>();
+      const recordSourceRangeUse = (clipIdx: number, startSec: number, endSec: number) => {
+        const arr = usedSourceRangesByClip.get(clipIdx) || [];
+        arr.push({ startSec, endSec });
+        usedSourceRangesByClip.set(clipIdx, arr);
+      };
       for (const cs of consolidated) {
         for (const ent of cs.entries) {
           usageCountByClip.set(
@@ -3936,6 +4102,7 @@ export function buildAllClipsTimeline(params: {
 
       const pickZoneFallbackClip = (
         targetZone: PhotoZone,
+        featureKey: string | null,
         prefTags: PhotoShotTag[],
         avoidClipIdx: number | null,
       ): {
@@ -3947,23 +4114,24 @@ export function buildAllClipsTimeline(params: {
           outStart: 0,
           outEnd: 2,
           zone: targetZone,
-          featureKey: null,
+          featureKey,
           preferredTags: prefTags,
           text: "",
         };
         let bestClip = brollClips[0];
         let bestEv = scoreClipAgainstSpokenSlot(bestClip, dummySlot);
-        let bestAdjusted =
-          bestEv.score -
-          (usageCountByClip.get(bestClip.clipIndex) || 0) * 65 -
-          (bestClip.clipIndex === avoidClipIdx ? 95 : 0);
+        const calcAdjusted = (cand: ClipOpticalSummary, evScore: number) => {
+          const isExactFeatureMatch = featureKey !== null && evScore >= 115;
+          const repeatPenalty =
+            cand.clipIndex === avoidClipIdx ? (isExactFeatureMatch ? 20 : 120) : 0;
+          const usagePenalty = (usageCountByClip.get(cand.clipIndex) || 0) * (isExactFeatureMatch ? 12 : 65);
+          return evScore - usagePenalty - repeatPenalty;
+        };
+        let bestAdjusted = calcAdjusted(bestClip, bestEv.score);
         for (let i = 1; i < brollClips.length; i++) {
           const cand = brollClips[i];
           const ev = scoreClipAgainstSpokenSlot(cand, dummySlot);
-          const adjusted =
-            ev.score -
-            (usageCountByClip.get(cand.clipIndex) || 0) * 65 -
-            (cand.clipIndex === avoidClipIdx ? 95 : 0);
+          const adjusted = calcAdjusted(cand, ev.score);
           if (adjusted > bestAdjusted) {
             bestAdjusted = adjusted;
             bestEv = ev;
@@ -3993,7 +4161,12 @@ export function buildAllClipsTimeline(params: {
         if (cSlot.entries.length === 0) {
           const prevAssignedClipIdx =
             rawSegments.length > 0 ? rawSegments[rawSegments.length - 1].clipIndex : null;
-          const fb = pickZoneFallbackClip(cSlot.zone, cSlot.preferredTags, prevAssignedClipIdx);
+          const fb = pickZoneFallbackClip(
+            cSlot.zone,
+            cSlot.featureKey,
+            cSlot.preferredTags,
+            prevAssignedClipIdx,
+          );
           cSlot.entries.push({
             clip: fb.clip,
             anchorSec: fb.anchorSec,
@@ -4024,6 +4197,7 @@ export function buildAllClipsTimeline(params: {
             0.85,
             Math.max(0.85, entry.clip.duration - 0.14),
           );
+          const priorRanges = usedSourceRangesByClip.get(entry.clip.clipIndex);
           const built = buildStandardClipSegments(entry.clip, {
             desiredSpanSec: desiredSrcSpan,
             anchorKeyframeSec: entry.anchorSec,
@@ -4035,6 +4209,7 @@ export function buildAllClipsTimeline(params: {
                 ? 0.06
                 : -0.06
               : 0,
+            avoidRanges: entry.isContinuation ? priorRanges : undefined,
           });
 
           let entryAllocatedOut = 0;
@@ -4073,11 +4248,12 @@ export function buildAllClipsTimeline(params: {
             seg.speed = round2(fittedSpeed);
             seg.transitionIn = rawSegments.length === 0 ? "none" : seg.transitionIn;
             rawSegments.push(seg);
+            recordSourceRangeUse(seg.clipIndex, seg.startSec, seg.endSec);
             entryAllocatedOut += rawSpan / seg.speed;
           }
 
           // If `targetEntryOutDur` is still longer than `entryAllocatedOut + 0.55s`, pad using DISTINCT clips
-          // (NEVER repeating the exact same clip 8 times back-to-back!)
+          // (or same-clip fresh slices when locked to a specific detail!)
           let rem = targetEntryOutDur - entryAllocatedOut;
           let padGuard = 0;
           const sameZonePool = brollClips.filter(
@@ -4093,6 +4269,7 @@ export function buildAllClipsTimeline(params: {
                 overrideShotTag: entry.shotTag,
                 isContinuationCut: true,
                 altCropOffset: (continuationCounter + padGuard) % 2 === 0 ? 0.08 : -0.08,
+                avoidRanges: usedSourceRangesByClip.get(entry.clip.clipIndex),
               });
               for (const pSeg of selfSegs) {
                 if (!cSlot.isCover && cSlot.text) {
@@ -4103,6 +4280,7 @@ export function buildAllClipsTimeline(params: {
                 pSeg.speed = round2(clamp(pSpan / Math.max(0.45, rem), 0.5, 1.16));
                 pSeg.transitionIn = rawSegments.length === 0 ? "none" : pSeg.transitionIn;
                 rawSegments.push(pSeg);
+                recordSourceRangeUse(pSeg.clipIndex, pSeg.startSec, pSeg.endSec);
                 rem -= pSpan / pSeg.speed;
               }
               padGuard++;
@@ -4132,12 +4310,14 @@ export function buildAllClipsTimeline(params: {
               overrideZone: cSlot.zone,
               isContinuationCut: true,
               altCropOffset: (continuationCounter + padGuard) % 2 === 0 ? 0.08 : -0.08,
+              avoidRanges: usedSourceRangesByClip.get(padClip.clipIndex),
             });
             for (const pSeg of padSegs) {
               const pSpan = Math.max(0.4, pSeg.endSec - pSeg.startSec);
               pSeg.speed = round2(clamp(pSpan / Math.max(0.45, rem), 0.74, 1.16));
               pSeg.transitionIn = rawSegments.length === 0 ? "none" : pSeg.transitionIn;
               rawSegments.push(pSeg);
+              recordSourceRangeUse(pSeg.clipIndex, pSeg.startSec, pSeg.endSec);
               rem -= pSpan / pSeg.speed;
             }
             padGuard++;
@@ -4674,7 +4854,9 @@ export function classifyVideoFrameOpticalInterior(
       shotTag = "int_cockpit";
     }
   } else {
-    if (/(?:wheel|джант|rim|tire)/i.test(fn)) {
+    if (/(?:brake|ceramic|caliper|спирач|керамич|керамик|апарат|pccb|brembo)/i.test(fn)) {
+      shotTag = "ext_brakes";
+    } else if (/(?:wheel|джант|rim|tire)/i.test(fn)) {
       shotTag = "ext_wheel";
     } else if (/(?:headlight|far|фар|laser|matrix)/i.test(fn)) {
       shotTag = "ext_headlight";
@@ -5110,6 +5292,7 @@ const SHOT_TAG_ORDER_PRIORITY: Partial<Record<PhotoShotTag, number>> = {
   ext_headlight: 4,
   ext_side_profile: 5,
   ext_wheel: 6,
+  ext_brakes: 6.5,
   ext_rear_34: 7,
   ext_rear: 8,
   ext_taillight: 9,

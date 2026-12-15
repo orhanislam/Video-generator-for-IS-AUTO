@@ -9,13 +9,20 @@ import {
   alignScriptTextToClips,
   assignClipToShotRow,
   buildAutoShotPlan,
+  duplicateShotPlanRow,
   evaluateShotRowMatch,
   formatShotPlanAsText,
   isShotPlanInSync,
   joinShotPlanText,
   moveShotPlanRow,
+  removeShotPlanRow,
   toEngineShotPlan,
 } from "../../shared/shot-plan";
+import {
+  buildClauseSyncedShotTimeline,
+  detectVisualFeatureFromText,
+} from "../../shared/script-sync";
+import type { ClassifiedPhoto, ScriptSegment, WordTiming } from "../../shared/types";
 
 function makeClip(idx: number, overrides: Partial<ClipOpticalSummary> = {}): ClipOpticalSummary {
   return {
@@ -262,10 +269,231 @@ function testAlignTextToClipsAndAmbientSlowMo() {
   console.log("   ✔ removed", res.removed.length, "· added", res.added.length, "· slow-mo covers speech.");
 }
 
+function testCeramicBrakesAndPerDetailShotChanges() {
+  console.log("7. Ceramic brakes recognition & per-detail shot switching (no missed Bulgarian stems)...");
+  assert.equal(detectVisualFeatureFromText("керамични спирачки").featureKey, "brakes");
+  assert.equal(detectVisualFeatureFromText("керамичните спирачки").featureKey, "brakes");
+  assert.equal(detectVisualFeatureFromText("карбон-керамични дискове").featureKey, "brakes");
+  assert.equal(detectVisualFeatureFromText("керамичните").featureKey, "brakes");
+  assert.equal(
+    detectVisualFeatureFromText("керамично покритие на боята").featureKey,
+    null,
+    "paint ceramic coating must NOT be mistaken for brakes",
+  );
+  assert.equal(
+    detectVisualFeatureFromText("Вътре в салона разполагате с Burmester озвучаване").featureKey,
+    "door_audio_memory",
+    "generic 'в салона' must NOT steal Burmester audio from int_audio",
+  );
+
+  const detailClips = [
+    makeClip(0, { zone: "exterior", shotTag: "ext_front_34" }),
+    makeClip(1, { zone: "exterior", shotTag: "ext_headlight" }),
+    makeClip(2, { zone: "exterior", shotTag: "ext_wheel" }),
+    makeClip(3, { zone: "exterior", shotTag: "ext_brakes", exactBadgeBg: "ЕКСТЕРИОР • КЕРАМИЧНИ СПИРАЧКИ" }),
+    makeClip(4, { zone: "interior", shotTag: "int_hud" }),
+    makeClip(5, { zone: "interior", shotTag: "int_front_seats" }),
+  ];
+  const script =
+    "Представяме ви този уникален Porsche 911. Отвън впечатлява с матрични LED фарове, " +
+    "21-цолови джанти и керамични спирачки. Вътре има Head-Up дисплей и кожени седалки.";
+
+  const rows = buildAutoShotPlan({
+    clips: detailClips,
+    voiceConfig: DEFAULT_VOICE_MIX_CONFIG,
+    carSoundConfig: DEFAULT_CAR_SOUND_CONFIG,
+    ttsDurationSec: 20,
+    outroEnabled: false,
+    voiceoverText: script,
+  });
+
+  const tagFor = (re: RegExp) => {
+    const row = rows.find((r) => re.test(r.text));
+    assert.ok(row, `expected separate shot row matching ${re}`);
+    return detailClips.find((c) => c.clipId === row!.clipIds[0])?.shotTag;
+  };
+  assert.equal(tagFor(/фарове/), "ext_headlight", "headlights spoken → headlight clip");
+  assert.equal(tagFor(/джанти/), "ext_wheel", "wheels spoken → wheel clip");
+  assert.equal(tagFor(/керамични спирачки/), "ext_brakes", "ceramic brakes spoken → ceramic brakes clip");
+  assert.equal(tagFor(/Head-Up/), "int_hud", "HUD spoken → HUD clip");
+  assert.equal(tagFor(/седалки/), "int_front_seats", "seats spoken → seats clip");
+  for (const r of rows) {
+    assert.notEqual(
+      evaluateShotRowMatch(r, detailClips).status,
+      "mismatch",
+      `row "${r.text}" must match its clip`,
+    );
+  }
+  console.log("   ✔ ceramic brakes & every spoken detail trigger their own matching shot.");
+}
+
+function testClipDuplicationForEveryDetail() {
+  console.log("8. Automatic clip duplication (repeated details + wheel↔ceramic brakes reuse + row helpers)...");
+  // Case A: Ceramic brakes & headlights spoken TWICE with only 1 clip each → MUST duplicate those clips!
+  const dupClips = [
+    makeClip(0, { zone: "exterior", shotTag: "ext_front_34", duration: 5.5, trimEndSec: 5.5 }),
+    makeClip(1, { zone: "exterior", shotTag: "ext_headlight", duration: 5.5, trimEndSec: 5.5 }),
+    makeClip(2, { zone: "exterior", shotTag: "ext_brakes", duration: 5.5, trimEndSec: 5.5 }),
+    makeClip(3, { zone: "interior", shotTag: "int_front_seats", duration: 5.0, trimEndSec: 5.0 }),
+  ];
+  const repeatedScript =
+    "Представяме ви този спортен автомобил. Отвън има матрични фарове и керамични спирачки. " +
+    "Вътре са кожени седалки. Отново виждаме керамичните спирачки и матричните фарове.";
+
+  const tl = buildAllClipsTimeline({
+    clips: dupClips,
+    voiceConfig: DEFAULT_VOICE_MIX_CONFIG,
+    carSoundConfig: DEFAULT_CAR_SOUND_CONFIG,
+    ttsDurationSec: 22,
+    outroEnabled: false,
+    voiceoverText: repeatedScript,
+  });
+
+  const brakeSegs = tl.segments.filter((s) => s.narrationText && /керамич/i.test(s.narrationText));
+  const headlightSegs = tl.segments.filter((s) => s.narrationText && /фаров/i.test(s.narrationText));
+  assert.ok(brakeSegs.length >= 2, `expected >=2 duplicated brake segments, got ${brakeSegs.length}`);
+  assert.ok(
+    brakeSegs.every((s) => s.clipId === "clip_2"),
+    "EVERY ceramic brakes mention must show the ceramic brakes clip (duplicated when needed)",
+  );
+  assert.notEqual(
+    brakeSegs[0].startSec,
+    brakeSegs[1].startSec,
+    "duplicated 5.5s brake clip should pick a fresh subwindow on its second appearance",
+  );
+  assert.ok(headlightSegs.length >= 2, `expected >=2 duplicated headlight segments, got ${headlightSegs.length}`);
+  assert.ok(
+    headlightSegs.every((s) => s.clipId === "clip_1"),
+    "EVERY headlight mention must show the headlight clip (duplicated when needed)",
+  );
+
+  // Case B: Only ext_wheel exists (no separate ext_brakes clip) and script says "21-цолови джанти с керамични спирачки"
+  const wheelOnlyClips = [
+    makeClip(0, { zone: "exterior", shotTag: "ext_front_34", duration: 5.0, trimEndSec: 5.0 }),
+    makeClip(1, { zone: "exterior", shotTag: "ext_wheel", duration: 5.0, trimEndSec: 5.0 }),
+    makeClip(2, { zone: "exterior", shotTag: "ext_rear", duration: 5.0, trimEndSec: 5.0 }),
+  ];
+  const wheelBrakeRows = buildAutoShotPlan({
+    clips: wheelOnlyClips,
+    voiceConfig: DEFAULT_VOICE_MIX_CONFIG,
+    carSoundConfig: DEFAULT_CAR_SOUND_CONFIG,
+    ttsDurationSec: 12,
+    outroEnabled: false,
+    voiceoverText: "Представяме ви колата. Отвън има 21-цолови джанти с керамични спирачки.",
+  });
+  const wheelRow = wheelBrakeRows.find((r) => /джанти/i.test(r.text));
+  const brakeRow = wheelBrakeRows.find((r) => /керамични спирачки/i.test(r.text));
+  assert.ok(wheelRow && brakeRow, "phrase with 'с' must split wheels and ceramic brakes into two rows");
+  assert.notEqual(wheelRow!.id, brakeRow!.id, "wheels and ceramic brakes must be distinct shot rows");
+  assert.equal(wheelRow!.clipIds[0], "clip_1", "wheels row uses wheel clip");
+  assert.equal(
+    brakeRow!.clipIds[0],
+    "clip_1",
+    "ceramic brakes row duplicates wheel clip instead of showing unrelated rear/front clip",
+  );
+  assert.equal(evaluateShotRowMatch(brakeRow!, wheelOnlyClips).status, "match");
+
+  // Case C: Manual row duplication & removal helpers in ShotPlanEditor
+  const duplicatedRows = duplicateShotPlanRow(wheelBrakeRows, 0);
+  assert.equal(duplicatedRows.length, wheelBrakeRows.length + 1);
+  assert.notEqual(duplicatedRows[0].id, duplicatedRows[1].id);
+  assert.deepEqual(duplicatedRows[0].clipIds, duplicatedRows[1].clipIds);
+  const removedRows = removeShotPlanRow(duplicatedRows, 1);
+  assert.equal(removedRows.length, wheelBrakeRows.length);
+  console.log("   ✔ clips duplicate cleanly with fresh slices; 'с' splits details; row helpers verified.");
+}
+
+function testPhotoStudioPerDetailAndDuplication() {
+  console.log("9. Photo Studio timeline splits details & duplicates matching photos instead of showing wrong shot...");
+  const mkPhoto = (
+    id: string,
+    index: number,
+    shotTag: ClassifiedPhoto["shotTag"],
+    exactBadgeBg?: string,
+  ): ClassifiedPhoto => ({
+    id,
+    index,
+    url: `https://example.com/${id}.jpg`,
+    zone: shotTag?.startsWith("int_") ? "interior" : "exterior",
+    zoneConfidence: 0.95,
+    zoneReason: "test",
+    shotTag,
+    exactBadgeBg,
+    environment: "outdoor_daylight",
+    outdoorScore: 0.9,
+    environmentReason: "test",
+  });
+
+  const seg: ScriptSegment = {
+    id: "seg_ext",
+    order: 0,
+    label: "Екстериор",
+    zone: "exterior",
+    text: "Отвън впечатлява с 21-цолови джанти и керамични спирачки.",
+    assignedPhotoIds: [],
+    startSec: 0,
+    endSec: 4.0,
+  };
+  const words: WordTiming[] = [
+    { word: "Отвън", start: 0.0, end: 0.4, segmentId: "seg_ext", zone: "exterior" },
+    { word: "впечатлява", start: 0.4, end: 0.95, segmentId: "seg_ext", zone: "exterior" },
+    { word: "с", start: 0.95, end: 1.05, segmentId: "seg_ext", zone: "exterior" },
+    { word: "21-цолови", start: 1.05, end: 1.75, segmentId: "seg_ext", zone: "exterior" },
+    { word: "джанти", start: 1.75, end: 2.3, segmentId: "seg_ext", zone: "exterior" },
+    { word: "и", start: 2.35, end: 2.45, segmentId: "seg_ext", zone: "exterior" },
+    { word: "керамични", start: 2.45, end: 3.15, segmentId: "seg_ext", zone: "exterior" },
+    { word: "спирачки.", start: 3.15, end: 3.95, segmentId: "seg_ext", zone: "exterior" },
+  ];
+
+  // With both ext_wheel and ext_brakes photos → switches straight from wheel to ceramic brakes
+  const photosBoth = [
+    mkPhoto("p_front", 0, "ext_front_34"),
+    mkPhoto("p_wheel", 1, "ext_wheel"),
+    mkPhoto("p_brakes", 2, "ext_brakes", "ЕКСТЕРИОР • КЕРАМИЧНИ СПИРАЧКИ"),
+    mkPhoto("p_rear", 3, "ext_rear"),
+  ];
+  const slotsBoth = buildClauseSyncedShotTimeline({ photos: photosBoth }, [seg], words);
+  assert.ok(slotsBoth.length >= 2, `expected >=2 detail slots, got ${slotsBoth.length}`);
+  assert.equal(slotsBoth[0].photoId, "p_wheel", "first detail shows wheel photo");
+  assert.equal(slotsBoth[1].photoId, "p_brakes", "second detail switches to ceramic brakes photo");
+
+  // With ONLY ext_wheel (no separate ext_brakes photo) → DUPLICATES p_wheel rather than showing p_rear!
+  const photosWheelOnly = [
+    mkPhoto("p_front", 0, "ext_front_34"),
+    mkPhoto("p_wheel", 1, "ext_wheel"),
+    mkPhoto("p_rear", 2, "ext_rear"),
+  ];
+  const slotsDup = buildClauseSyncedShotTimeline({ photos: photosWheelOnly }, [seg], words);
+  assert.ok(slotsDup.length >= 2);
+  assert.equal(slotsDup[0].photoId, "p_wheel");
+  assert.equal(
+    slotsDup[1].photoId,
+    "p_wheel",
+    "ceramic brakes must duplicate the wheel photo instead of falling back to rear/front",
+  );
+
+  // With an exactBadgeBg-labeled ext_detail photo ("Керамични спирачки") → matches that exact photo!
+  const photosExactBadge = [
+    mkPhoto("p_front", 0, "ext_front_34"),
+    mkPhoto("p_wheel", 1, "ext_wheel"),
+    mkPhoto("p_detail_ceramic", 2, "ext_detail", "ЕКСТЕРИОР • КЕРАМИЧНИ СПИРАЧКИ"),
+  ];
+  const slotsBadge = buildClauseSyncedShotTimeline({ photos: photosExactBadge }, [seg], words);
+  assert.equal(
+    slotsBadge[1].photoId,
+    "p_detail_ceramic",
+    "exactBadgeBg 'Керамични спирачки' must lock directly onto ceramic brakes clause",
+  );
+  console.log("   ✔ Photo Studio splits details, matches exactBadgeBg, and duplicates when needed.");
+}
+
 testAutoPlanCoversWholeScript();
 testUserForcedPlanWins();
 testReorderAndEditText();
 testEveryClipStillPlays();
 testSpokenFeatureMatching();
 testAlignTextToClipsAndAmbientSlowMo();
+testCeramicBrakesAndPerDetailShotChanges();
+testClipDuplicationForEveryDetail();
+testPhotoStudioPerDetailAndDuplication();
 console.log("\nAll shot-plan tests passed.");

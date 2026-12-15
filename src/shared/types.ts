@@ -7,6 +7,7 @@ export type PhotoShotTag =
   | "ext_rear"
   | "ext_rear_34"
   | "ext_wheel"
+  | "ext_brakes"
   | "ext_headlight"
   | "ext_taillight"
   | "ext_grille"

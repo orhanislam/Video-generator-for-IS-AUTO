@@ -23,6 +23,7 @@ export const PHOTO_SHOT_LABELS_BG: Record<PhotoShotTag, string> = {
   ext_rear: "Екстериор • Задна част",
   ext_rear_34: "Екстериор • Заден 3/4 изглед",
   ext_wheel: "Екстериор • Алуминиева джанта",
+  ext_brakes: "Екстериор • Керамични спирачки / Апарати",
   ext_headlight: "Екстериор • Преден фар",
   ext_taillight: "Екстериор • Заден стоп",
   ext_grille: "Екстериор • Предна решетка",
@@ -98,6 +99,8 @@ export function formatShortZoneBadge(
       return "ЕКСТЕРИОР • ЗАДЕН 3/4 ИЗГЛЕД";
     case "ext_wheel":
       return "ЕКСТЕРИОР • АЛУМИНИЕВА ДЖАНТА";
+    case "ext_brakes":
+      return "ЕКСТЕРИОР • СПИРАЧКИ И АПАРАТИ";
     case "ext_headlight":
       return "ЕКСТЕРИОР • ПРЕДЕН ФАР";
     case "ext_taillight":
@@ -158,6 +161,7 @@ export const SHOT_TAG_SORT_ORDER: Record<PhotoShotTag, number> = {
   ext_rear_34: 3,
   ext_rear: 4,
   ext_wheel: 5,
+  ext_brakes: 5.5,
   ext_headlight: 6,
   ext_grille: 7,
   ext_taillight: 8,
@@ -186,6 +190,7 @@ export const SHOT_TAG_SORT_ORDER: Record<PhotoShotTag, number> = {
 
 export const DETAIL_CLOSEUP_SHOT_TAGS = new Set<PhotoShotTag>([
   "ext_wheel",
+  "ext_brakes",
   "ext_headlight",
   "ext_taillight",
   "ext_grille",
@@ -254,10 +259,16 @@ export const CLIP_EXT_FEATURE_DEFS: ClipFeaturePromptDef[] = [
     reasonBg: "CLIP Vision: външен изглед отзад и стопове",
   },
   {
-    label: "macro tight close-up photo filling the frame with a single car alloy wheel rim, tire, and brake caliper",
+    label: "macro tight close-up photo filling the frame with a single car alloy wheel rim and tire",
     zone: "exterior",
     shotTag: "ext_wheel",
-    reasonBg: "CLIP Vision: близък кадър на алуминиева джанта и спирачки",
+    reasonBg: "CLIP Vision: близък кадър на алуминиева джанта",
+  },
+  {
+    label: "macro tight close-up photo focusing on a car performance brake caliper and drilled carbon-ceramic brake disc rotor behind wheel spokes",
+    zone: "exterior",
+    shotTag: "ext_brakes",
+    reasonBg: "CLIP Vision: близък кадър на керамични спирачки и спирачен апарат",
   },
   {
     label: "macro tight close-up photo filling the frame with a single car LED headlight lamp lens",
@@ -414,12 +425,19 @@ export function buildGeminiExactPhotoBatchPrompt(batchCount: number): string {
     `For EACH photo, identify with VERY HIGH ACCURACY:`,
     `1. "zone": strictly "exterior" (outside body, wheels, lights, engine bay, open hood, exterior badges/mirrors) OR "interior" (inside cabin, dashboard, seats, steering wheel, screens, Head-Up display, 360 camera screen, door panels, open trunk interior, sunroof from inside, keys/documents).`,
     `2. "shotTag": choose the SINGLE MOST ACCURATE tag from this exact list:`,
-    `   Exterior: ext_front_hero, ext_front_34, ext_side_profile, ext_rear, ext_rear_34, ext_wheel, ext_headlight, ext_taillight, ext_grille, ext_mirror, ext_roof, ext_engine, ext_exhaust, ext_detail`,
+    `   Exterior: ext_front_hero, ext_front_34, ext_side_profile, ext_rear, ext_rear_34, ext_wheel, ext_brakes, ext_headlight, ext_taillight, ext_grille, ext_mirror, ext_roof, ext_engine, ext_exhaust, ext_detail`,
     `   Interior: int_cockpit, int_gauges, int_hud, int_screen_console, int_camera_screen, int_gear_climate, int_climate, int_front_seats, int_rear_seats, int_door_panel, int_audio, int_ambient, int_sunroof, int_trunk, int_key_fob, int_detail`,
     `3. "exactBadgeBg": a crisp, ultra-accurate 2-4 word Bulgarian label describing EXACTLY what the viewer sees in THIS specific photo right now (without repeating "Екстериор"/"Интериор").`,
     `CRITICAL ACCURACY RULES:`,
-    `- NEVER label a whole-car exterior shot as "ext_mirror", "ext_wheel", or "ext_headlight" just because a mirror/wheel/headlight is visible on the car! Only use detail tags when the detail fills most of the frame as a close-up.`,
+    `- NEVER label a whole-car exterior shot as "ext_mirror", "ext_wheel", "ext_brakes", or "ext_headlight" just because a mirror/wheel/brake/headlight is visible on the car! Only use detail tags when the detail fills most of the frame as a close-up.`,
     `- Distinguish front vs rear accurately: "Преден 3/4 изглед", "Предна част", "Страничен профил", "Заден 3/4 изглед", "Задна част и стопове".`,
+    `- Distinguish exterior details with surgical precision:`,
+    `  * Close-up focusing on brake caliper / carbon-ceramic perforated brake disc (PCCB / AMG / BMW M / Audi RS ceramic or sport caliper) -> ext_brakes ("Керамични спирачки" if carbon-ceramic/gold/yellow/drilled ceramic rotor, else "Спирачки и апарати")`,
+    `  * Close-up of alloy wheel rim & tire -> ext_wheel ("Алуминиева джанта")`,
+    `  * Close-up of front headlight -> ext_headlight ("Преден фар")`,
+    `  * Close-up of front grille / emblem -> ext_grille ("Предна решетка")`,
+    `  * Close-up of rear taillight -> ext_taillight ("Заден стоп")`,
+    `  * Close-up of exhaust pipes / diffuser -> ext_exhaust ("Ауспуси и дифузьор")`,
     `- Distinguish interior views with surgical precision:`,
     `  * Steering wheel + dashboard wide view -> int_cockpit ("Волан и табло")`,
     `  * Speedometer / digital cluster / odometer close-up -> int_gauges ("Дигитален километраж" or "Километраж и уреди")`,

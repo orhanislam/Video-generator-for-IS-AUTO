@@ -1610,8 +1610,9 @@ export async function autoIdentifyCarAndInteriorFromClips(
      * "int_sunroof" за панорамен покрив / шибедах отвътре
      * "int_audio" за премиум озвучаване (Burmester / Harman Kardon / Bose)
      * "int_ambient" за светещо амбиентно осветление (цветни LED ленти по таблото, вратите и пода)
-     * "ext_wheel", "ext_headlight", "ext_exhaust", "ext_engine", "ext_front_34", "ext_rear_34", "ext_side_profile"
-   - точен кратък български етикет exact_badge_bg (напр. "ИНТЕРИОР • HEAD-UP ДИСПЛЕЙ", "ИНТЕРИОР • КАМЕРА / 360°", "ИНТЕРИОР • ВОЛАН И ТАБЛО", "ИНТЕРИОР • КОЖЕН САЛОН", "ЕКСТЕРИОР • ДЖАНТА")
+     * "ext_brakes" за близък кадър на керамични спирачки / перфорирани дискове / спирачни апарати (напр. жълти/златни/червени PCCB, AMG, BMW M, Audi RS апарати) — exact_badge_bg: "ЕКСТЕРИОР • КЕРАМИЧНИ СПИРАЧКИ" (ако са керамични) или "ЕКСТЕРИОР • СПИРАЧКИ И АПАРАТИ"
+     * "ext_wheel", "ext_headlight", "ext_grille", "ext_taillight", "ext_exhaust", "ext_engine", "ext_roof", "ext_mirror", "ext_front_34", "ext_rear_34", "ext_side_profile"
+   - точен кратък български етикет exact_badge_bg (напр. "ИНТЕРИОР • HEAD-UP ДИСПЛЕЙ", "ИНТЕРИОР • КАМЕРА / 360°", "ИНТЕРИОР • ВОЛАН И ТАБЛО", "ИНТЕРИОР • КОЖЕН САЛОН", "ЕКСТЕРИОР • КЕРАМИЧНИ СПИРАЧКИ", "ЕКСТЕРИОР • ДЖАНТА")
    - дали в самия клип камерата преминава между различни зони или детайли (is_walkaround: true/false + transition_sec) и ТОЧНИТЕ keyframes по секунди от контактния лист (keyframes: [{ "t_sec": 1.2, "zone": "interior", "shot_tag": "int_camera_screen", "exact_badge_bg": "ИНТЕРИОР • КАМЕРА / 360°" }])
    - списък на видимите екстри в интериора (interior_features_bg, напр. ["360-градусови камери", "Head-Up дисплей", "кожен салон"]).
 

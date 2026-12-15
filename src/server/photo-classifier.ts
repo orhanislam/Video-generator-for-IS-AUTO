@@ -79,11 +79,11 @@ const CLIP_SHOT_PROMPT_DEFS: ClipShotPromptDef[] = [
     reasonBg: "CLIP Vision: външен изглед отзад и стопове",
   },
   {
-    label: "close-up exterior photo of a car alloy wheel, tire, headlight, or side mirror",
+    label: "close-up exterior photo of a car alloy wheel, tire, ceramic brake caliper, headlight, or side mirror",
     zone: "exterior",
     shotTag: "ext_detail",
     isFullExterior: false,
-    reasonBg: "CLIP Vision: външен детайл (джанта / фар / огледало)",
+    reasonBg: "CLIP Vision: външен детайл (джанта / спирачки / фар / огледало)",
   },
   {
     label: "exterior view of an open pickup truck cargo bed or open trunk from outside",

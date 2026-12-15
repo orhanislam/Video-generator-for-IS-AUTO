@@ -107,13 +107,48 @@ export function moveShotPlanRow(
   return next;
 }
 
-/** Replaces the main clip of a row (the user picked another shot for this sentence). */
+/** Replaces the main clip of a row (the user picked another shot for this sentence; clips may be reused/duplicated across rows). */
 export function assignClipToShotRow(
   rows: ReadonlyArray<ShotPlanRow>,
   rowIndex: number,
   clipId: string,
 ): ShotPlanRow[] {
   return rows.map((r, i) => (i === rowIndex ? { ...r, clipIds: [clipId] } : r));
+}
+
+/** Duplicates a shot row right below itself so the user can split details or reuse the same clip for another detail. */
+export function duplicateShotPlanRow(
+  rows: ReadonlyArray<ShotPlanRow>,
+  rowIndex: number,
+): ShotPlanRow[] {
+  if (rowIndex < 0 || rowIndex >= rows.length) return [...rows];
+  const src = rows[rowIndex];
+  const usedIds = new Set(rows.map((r) => r.id));
+  let suffix = 2;
+  let newId = `${src.id}-dup-${suffix}`;
+  while (usedIds.has(newId)) {
+    suffix++;
+    newId = `${src.id}-dup-${suffix}`;
+  }
+  const copy: ShotPlanRow = {
+    ...src,
+    id: newId,
+    clipIds: [...src.clipIds],
+    text: src.text,
+    autoText: src.autoText,
+  };
+  const next = [...rows];
+  next.splice(rowIndex + 1, 0, copy);
+  return next;
+}
+
+/** Removes a shot row when at least one other row remains. */
+export function removeShotPlanRow(
+  rows: ReadonlyArray<ShotPlanRow>,
+  rowIndex: number,
+): ShotPlanRow[] {
+  if (rows.length <= 1 || rowIndex < 0 || rowIndex >= rows.length) return [...rows];
+  return rows.filter((_, i) => i !== rowIndex);
 }
 
 /** Drops clips that no longer exist (e.g. removed by the user); rows keep their text so no narration is lost. */
@@ -126,8 +161,10 @@ export function pruneShotPlan(
 
 /** Bulgarian names of the spoken features recognised in the narration text. */
 export const SPOKEN_FEATURE_LABELS_BG: Record<string, string> = {
+  brakes: "Керамични спирачки / Спирачки",
   wheels: "Джанти",
   headlights: "Фарове",
+  grille: "Предна решетка",
   mirrors: "Огледала",
   roof: "Панорамен покрив",
   sunroof_interior: "Панорама отвътре",
@@ -147,8 +184,10 @@ export const SPOKEN_FEATURE_LABELS_BG: Record<string, string> = {
   gear_climate: "Скоростен лост",
   rear_seats: "Задни седалки",
   front_seats: "Седалки",
+  door_panel: "Врата и бутони",
   door_audio_memory: "Озвучаване",
   trunk: "Багажник",
+  keys: "Ключове и документи",
 };
 
 export interface ShotRowMatch {
@@ -160,31 +199,69 @@ export interface ShotRowMatch {
   clipBg?: string;
 }
 
-type MatchClip = Pick<ClipOpticalSummary, "clipId" | "shotTag" | "zone" | "subjectWidthRatio" | "included">;
+type MatchClip = Pick<
+  ClipOpticalSummary,
+  "clipId" | "shotTag" | "zone" | "subjectWidthRatio" | "included"
+> &
+  Partial<
+    Pick<
+      ClipOpticalSummary,
+      "exactBadgeBg" | "shotLabelBg" | "detectedInteriorFeaturesBg" | "keyframeVisions"
+    >
+  >;
+
+function clipMatchesSpokenFeature(
+  feat: ReturnType<typeof detectVisualFeatureFromText>,
+  clip: MatchClip,
+  bestCloseness: number,
+): boolean {
+  if (!feat.featureKey) return false;
+  if (feat.featureKey === "power") {
+    return rankClipCloseness(clip.shotTag, clip.subjectWidthRatio) >= bestCloseness - 0.03;
+  }
+  const acceptedTags = feat.preferredTags.slice(0, 2);
+  if (clip.shotTag && acceptedTags.includes(clip.shotTag)) return true;
+  if (
+    clip.keyframeVisions?.some(
+      (kf) => (kf.confidence ?? 1) >= 0.52 && acceptedTags.includes(kf.shotTag),
+    )
+  ) {
+    return true;
+  }
+  const textHints = [
+    ...(clip.detectedInteriorFeaturesBg || []),
+    clip.exactBadgeBg || "",
+    clip.shotLabelBg || "",
+  ].join(" ");
+  if (textHints.trim()) {
+    const clipZone = clip.zone || inferZoneFromShotTag(clip.shotTag) || "exterior";
+    if (detectVisualFeatureFromText(textHints, clipZone).featureKey === feat.featureKey) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /**
  * Verifies, for one plan row, that the main clip really shows what the text says
- * (e.g. "Head-Up дисплей" ↔ HUD clip, "джанти" ↔ wheel clip, "конски сили" ↔ the closest-up clip of all).
+ * (e.g. "керамични спирачки" ↔ brakes/wheel clip, "Head-Up дисплей" ↔ HUD clip, "джанти" ↔ wheel clip,
+ * "конски сили" ↔ the closest-up clip of all).
  */
 export function evaluateShotRowMatch(
   row: Pick<ShotPlanRow, "text" | "clipIds" | "zone">,
   allClips: ReadonlyArray<MatchClip>,
 ): ShotRowMatch {
   const main = allClips.find((c) => c.clipId === row.clipIds[0]);
-  const clipBg = main?.shotTag ? PHOTO_SHOT_LABELS_BG[main.shotTag] : undefined;
+  const clipBg =
+    main?.exactBadgeBg || (main?.shotTag ? PHOTO_SHOT_LABELS_BG[main.shotTag] : undefined);
   const feat = detectVisualFeatureFromText(row.text, row.zone ?? "exterior");
   if (!feat.featureKey) return { status: "generic", clipBg };
   const spokenBg = SPOKEN_FEATURE_LABELS_BG[feat.featureKey] ?? feat.featureKey;
   if (!main) return { status: "mismatch", spokenBg, clipBg };
 
-  if (feat.featureKey === "power") {
-    const included = allClips.filter((c) => c.included !== false);
-    const best = Math.max(...included.map((c) => rankClipCloseness(c.shotTag, c.subjectWidthRatio)), 0);
-    const mine = rankClipCloseness(main.shotTag, main.subjectWidthRatio);
-    return { status: mine >= best - 0.03 ? "match" : "mismatch", spokenBg, clipBg };
-  }
-  const tag = main.shotTag;
-  const ok = Boolean(tag && feat.preferredTags.slice(0, 2).includes(tag));
+  const included = allClips.filter((c) => c.included !== false);
+  const best = Math.max(...included.map((c) => rankClipCloseness(c.shotTag, c.subjectWidthRatio)), 0);
+  const ok = clipMatchesSpokenFeature(feat, main, best);
   return { status: ok ? "match" : "mismatch", spokenBg, clipBg };
 }
 
@@ -216,6 +293,7 @@ export const SHOT_TEMPLATE_SENTENCES_BG: Partial<Record<PhotoShotTag, string>> =
   ext_rear: "Отзад колата изглежда също толкова внушително.",
   ext_rear_34: "Отзад линиите са завършени и добре балансирани.",
   ext_wheel: "Красивите алуминиеви джанти допълват спортния вид.",
+  ext_brakes: "Спортните спирачки и апарати подчертават високата сигурност и характер.",
   ext_headlight: "Модерните фарове осигуряват отлична видимост и стилен характер.",
   ext_taillight: "Задните стопове придават запомнящ се нощен силует.",
   ext_grille: "Предната решетка добавя характер на лицето на автомобила.",
@@ -258,11 +336,7 @@ function clipAcceptsFeature(
   clip: AlignClip,
   bestCloseness: number,
 ): boolean {
-  if (!feat.featureKey) return false;
-  if (feat.featureKey === "power") {
-    return rankClipCloseness(clip.shotTag, clip.subjectWidthRatio) >= bestCloseness - 0.03;
-  }
-  return Boolean(clip.shotTag && feat.preferredTags.slice(0, 2).includes(clip.shotTag));
+  return clipMatchesSpokenFeature(feat, clip, bestCloseness);
 }
 
 export interface AlignTextResult {

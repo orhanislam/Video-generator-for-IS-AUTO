@@ -77,9 +77,11 @@ import {
   assignClipToShotRow,
   alignScriptTextToClips,
   buildAutoShotPlan,
+  duplicateShotPlanRow,
   joinShotPlanText,
   moveShotPlanRow,
   pruneShotPlan,
+  removeShotPlanRow,
   toEngineShotPlan,
   type ShotPlanRow,
 } from "../../shared/shot-plan";
@@ -258,7 +260,13 @@ const QUICK_SHOT_TAG_OPTIONS: Array<{ tag: PhotoShotTag; label: string }> = [
   { tag: "ext_front_hero", label: "☀ Екстериор • Предна част и фарове" },
   { tag: "ext_side_profile", label: "☀ Екстериор • Страничен профил" },
   { tag: "ext_rear", label: "☀ Екстериор • Задна част и стопове" },
-  { tag: "ext_wheel", label: "☀ Екстериор • Джанти и спирачки" },
+  { tag: "ext_wheel", label: "☀ Екстериор • Алуминиеви джанти" },
+  { tag: "ext_brakes", label: "☀ Екстериор • Керамични спирачки / Апарати" },
+  { tag: "ext_headlight", label: "☀ Екстериор • Предни фарове" },
+  { tag: "ext_grille", label: "☀ Екстериор • Предна решетка" },
+  { tag: "ext_taillight", label: "☀ Екстериор • Задни стопове" },
+  { tag: "ext_mirror", label: "☀ Екстериор • Странични огледала" },
+  { tag: "ext_roof", label: "☀ Екстериор • Панорамен покрив" },
   { tag: "ext_engine", label: "☀ Екстериор • Двигател" },
   { tag: "ext_exhaust", label: "☀ Екстериор • Ауспуси и дифузьор" },
   { tag: "int_cockpit", label: "🛋️ Интериор • Волан и табло" },
@@ -268,9 +276,12 @@ const QUICK_SHOT_TAG_OPTIONS: Array<{ tag: PhotoShotTag; label: string }> = [
   { tag: "int_camera_screen", label: "🛋️ Интериор • Камера 360° / Парктроник" },
   { tag: "int_front_seats", label: "🛋️ Интериор • Предни седалки / Салон" },
   { tag: "int_rear_seats", label: "🛋️ Интериор • Задни седалки" },
-  { tag: "int_gear_climate", label: "🛋️ Интериор • Конзола и климатроник" },
-  { tag: "int_door_panel", label: "🛋️ Интериор • Врата и озвучаване" },
-  { tag: "int_sunroof", label: "🛋️ Интериор • Панорамен покрив" },
+  { tag: "int_gear_climate", label: "🛋️ Интериор • Скоростен лост и конзола" },
+  { tag: "int_climate", label: "🛋️ Интериор • Климатроник" },
+  { tag: "int_ambient", label: "🛋️ Интериор • Амбиентно осветление" },
+  { tag: "int_audio", label: "🛋️ Интериор • Премиум озвучаване" },
+  { tag: "int_door_panel", label: "🛋️ Интериор • Врата и бутони" },
+  { tag: "int_sunroof", label: "🛋️ Интериор • Панорамен покрив отвътре" },
   { tag: "int_trunk", label: "🛋️ Интериор • Багажник" },
 ];
 
@@ -2022,13 +2033,23 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
 
   const handleShotPlanClipChange = (rowIndex: number, clipId: string) => {
     if (!shotPlan || !clipId) return;
-    const otherIdx = shotPlan.findIndex((r, i) => i !== rowIndex && r.clipIds[0] === clipId);
-    let next = assignClipToShotRow(shotPlan, rowIndex, clipId);
-    if (otherIdx >= 0 && shotPlan[rowIndex].clipIds[0]) {
-      // Swap: the other row takes this row's previous clip so no clip is lost
-      next = assignClipToShotRow(next, otherIdx, shotPlan[rowIndex].clipIds[0]);
-    }
+    // Allow reusing/duplicating the same clip across multiple rows so every detail shows the exact right footage
+    const next = assignClipToShotRow(shotPlan, rowIndex, clipId);
     setShotPlan(next);
+  };
+
+  const handleShotPlanDuplicateRow = (rowIndex: number) => {
+    if (!shotPlan) return;
+    const next = duplicateShotPlanRow(shotPlan, rowIndex);
+    setShotPlan(next);
+    commitShotPlanText(next);
+  };
+
+  const handleShotPlanRemoveRow = (rowIndex: number) => {
+    if (!shotPlan || shotPlan.length <= 1) return;
+    const next = removeShotPlanRow(shotPlan, rowIndex);
+    setShotPlan(next);
+    commitShotPlanText(next);
   };
 
   const handleShotPlanResetRowText = (rowIndex: number) => {
@@ -6439,6 +6460,8 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                     onTextChange={handleShotPlanTextChange}
                     onMove={handleShotPlanMove}
                     onClipChange={handleShotPlanClipChange}
+                    onDuplicateRow={handleShotPlanDuplicateRow}
+                    onRemoveRow={handleShotPlanRemoveRow}
                     onResetRowText={handleShotPlanResetRowText}
                     onRebuild={handleBuildShotPlan}
                     onAlignText={handleAlignTextToClips}

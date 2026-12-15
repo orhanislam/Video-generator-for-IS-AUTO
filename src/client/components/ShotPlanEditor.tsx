@@ -4,8 +4,10 @@ import {
   CircleCheck,
   Clapperboard,
   Copy,
+  CopyPlus,
   RotateCcw,
   Sparkles,
+  Trash2,
   TriangleAlert,
 } from "lucide-react";
 import { useState } from "react";
@@ -24,6 +26,8 @@ interface ShotPlanEditorProps {
   onTextChange: (rowIndex: number, text: string) => void;
   onMove: (rowIndex: number, dir: -1 | 1) => void;
   onClipChange: (rowIndex: number, clipId: string) => void;
+  onDuplicateRow?: (rowIndex: number) => void;
+  onRemoveRow?: (rowIndex: number) => void;
   onResetRowText: (rowIndex: number) => void;
   onRebuild: () => void;
   /** Rewrites the narration so it only talks about what the clips show. */
@@ -43,13 +47,18 @@ function estSeconds(text: string): number {
 
 /**
  * "Сценарий по кадри" — shows, BEFORE rendering, which narration text is spoken over each uploaded
- * clip. The user can edit the text, swap the clip, and reorder shots; the render then follows this
- * plan exactly (picture is locked to the spoken words).
+ * clip. The user can edit the text, swap or duplicate clips across multiple detail rows, and reorder
+ * shots; the render then follows this plan exactly (picture is locked to the spoken words).
  */
 export function ShotPlanEditor(props: ShotPlanEditorProps) {
   const { rows, clips, active, disabled, missingClipCount } = props;
   const clipById = new Map(clips.map((c) => [c.clipId, c] as const));
   const selectable = clips.filter((c) => c.included);
+  const clipUseCounts = new Map<string, number>();
+  for (const r of rows) {
+    const mainId = r.clipIds[0];
+    if (mainId) clipUseCounts.set(mainId, (clipUseCounts.get(mainId) || 0) + 1);
+  }
   let cumulative = 0;
   const [copied, setCopied] = useState(false);
   const handleCopy = async () => {
@@ -125,8 +134,9 @@ export function ShotPlanEditor(props: ShotPlanEditorProps) {
       </div>
 
       <div style={{ fontSize: 11.5, lineHeight: 1.4, color: "var(--text-secondary)" }}>
-        Редът и текстът тук се използват при рендиране: когато дикторът говори за реда, се показва
-        точно избраният кадър. Промени текста, смени клипа или подреди с ↑ ↓.
+        За всеки детайл кадърът се сменя автоматично, а един и същ клип може да се дублира в
+        няколко кадъра, за да показва точно това, за което говори дикторът. Промени текста, избери
+        клип, дублирай кадър или подреди с ↑ ↓.
       </div>
 
       {!active && (
@@ -173,6 +183,7 @@ export function ShotPlanEditor(props: ShotPlanEditorProps) {
             .map((id) => clipById.get(id))
             .filter((c): c is LoadedDirectorClip => Boolean(c));
           const main = rowClips[0];
+          const mainUseCount = main ? clipUseCounts.get(main.clipId) || 1 : 0;
           const edited = row.text.trim() !== row.autoText.trim();
           const match = evaluateShotRowMatch(row, clips);
           return (
@@ -224,6 +235,24 @@ export function ShotPlanEditor(props: ShotPlanEditorProps) {
                   >
                     {i + 1}
                   </span>
+                  {mainUseCount > 1 && (
+                    <span
+                      title={`Този клип се използва в ${mainUseCount} кадъра (дублиран за детайлите)`}
+                      style={{
+                        position: "absolute",
+                        top: 3,
+                        right: 3,
+                        fontSize: 9.5,
+                        fontWeight: 700,
+                        padding: "1px 4px",
+                        borderRadius: 5,
+                        background: "rgba(14, 165, 233, 0.88)",
+                        color: "#fff",
+                      }}
+                    >
+                      ×{mainUseCount}
+                    </span>
+                  )}
                   {rowClips.length > 1 && (
                     <span
                       style={{
@@ -274,7 +303,7 @@ export function ShotPlanEditor(props: ShotPlanEditorProps) {
                   >
                     {match.status === "match" ? <CircleCheck size={12} /> : <TriangleAlert size={12} />}
                     {match.status === "match"
-                      ? `Съвпада: ${match.spokenBg}`
+                      ? `Съвпада: ${match.spokenBg}${mainUseCount > 1 ? " (дублиран клип)" : ""}`
                       : `Текстът е за „${match.spokenBg}“, а клипът е ${match.clipBg ?? "неразпознат"} — смени клипа`}
                   </span>
                 )}
@@ -321,6 +350,32 @@ export function ShotPlanEditor(props: ShotPlanEditorProps) {
                 >
                   <ArrowDown size={13} />
                 </button>
+                {props.onDuplicateRow && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    aria-label={`Дублирай кадър ${i + 1}`}
+                    title="Дублирай този кадър, за да разделиш детайлите или да покажеш същия клип пак"
+                    style={{ padding: "4px 6px" }}
+                    disabled={disabled}
+                    onClick={() => props.onDuplicateRow?.(i)}
+                  >
+                    <CopyPlus size={13} />
+                  </button>
+                )}
+                {props.onRemoveRow && rows.length > 1 && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    aria-label={`Премахни кадър ${i + 1}`}
+                    title="Премахни този кадър от плана"
+                    style={{ padding: "4px 6px", color: "var(--text-secondary)" }}
+                    disabled={disabled}
+                    onClick={() => props.onRemoveRow?.(i)}
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                )}
               </div>
             </div>
           );

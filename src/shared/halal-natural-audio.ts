@@ -417,7 +417,7 @@ const INTERIOR_TECH_TAG_RE =
   /(gauges|screen|camera_screen|gear_climate|climate|audio|door_panel|key_fob)/i;
 const INTERIOR_SEAT_TAG_RE = /(front_seats|rear_seats)/i;
 const EXTERIOR_CLOSEUP_TAG_RE =
-  /(wheel|headlight|taillight|grille|mirror|engine|exhaust|detail)/i;
+  /(wheel|brakes|headlight|taillight|grille|mirror|engine|exhaust|detail)/i;
 
 /**
  * Builds crisp, frame-matched & sound-aware natural foley cue points strictly synchronized
