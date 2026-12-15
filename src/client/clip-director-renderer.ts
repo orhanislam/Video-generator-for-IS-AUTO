@@ -44,6 +44,7 @@ import {
   WebCodecsSegmentVideoReader,
 } from "../shared/mp4-video-demuxer";
 import { calculateCarLeasingQuote } from "../shared/leasing-calculator";
+import { buildShotLockedNarratorSchedule } from "../shared/shot-plan";
 import type { PhotoZone, ScriptSegment, TtsEngineType, WordTiming } from "../shared/types";
 import {
   areByteArraysEqual,
@@ -129,6 +130,7 @@ export interface WordTimingCue {
   text: string;
   startSec: number;
   endSec: number;
+  slotIndex?: number;
 }
 
 export interface SubtitleCueGroup {
@@ -254,14 +256,50 @@ export function scheduleSampleLockedNarratorPlacements(params: {
   timedSegments: ReadonlyArray<ScriptSegment>;
   wordTimings: ReadonlyArray<WordTiming>;
   blockedWindows: ReadonlyArray<{ outStart: number; outEnd: number }>;
+  segments?: ReadonlyArray<DirectorCutSegment>;
+  shotPlan?: ReadonlyArray<Pick<DirectorShotPlanRow, "text">>;
 }): {
   placements: NarratorAudioPlacement[];
   wordCues: WordTimingCue[];
   lastNarratorEndSec: number;
+  alignedToShots?: boolean;
 } {
-  const { narratorStartSec, totalAudioDurSec, timedSegments, wordTimings, blockedWindows } = params;
+  const {
+    narratorStartSec,
+    totalAudioDurSec,
+    timedSegments,
+    wordTimings,
+    blockedWindows,
+    segments,
+    shotPlan,
+  } = params;
   if (narratorStartSec === null || totalAudioDurSec <= 0.05) {
-    return { placements: [], wordCues: [], lastNarratorEndSec: 0 };
+    return { placements: [], wordCues: [], lastNarratorEndSec: 0, alignedToShots: false };
+  }
+
+  // Primary: anchor every shot's spoken sentence & subtitles directly to that shot's on-screen `outStart`
+  // so longer user-marked trims or Slow-Mo shots NEVER let the narrator or subtitles race 1+ shots ahead!
+  if (segments && segments.length > 0) {
+    const shotLocked = buildShotLockedNarratorSchedule({
+      segments,
+      narratorStartSec,
+      totalAudioDurSec,
+      wordTimings,
+      shotPlanRows: shotPlan,
+      blockedWindows,
+    });
+    if (shotLocked.alignedToShots && shotLocked.placements.length > 0) {
+      return {
+        placements: shotLocked.placements.map((p) => ({
+          srcStartSec: p.srcStartSec,
+          srcEndSec: p.srcEndSec,
+          outStartSec: p.outStartSec,
+        })),
+        wordCues: shotLocked.wordCues,
+        lastNarratorEndSec: shotLocked.lastNarratorEndSec,
+        alignedToShots: true,
+      };
+    }
   }
 
   const sortedBlocks = [...blockedWindows]
@@ -294,6 +332,7 @@ export function scheduleSampleLockedNarratorPlacements(params: {
       ],
       wordCues,
       lastNarratorEndSec: Number((startAt + totalAudioDurSec).toFixed(3)),
+      alignedToShots: false,
     };
   }
 
@@ -348,6 +387,7 @@ export function scheduleSampleLockedNarratorPlacements(params: {
     placements,
     wordCues,
     lastNarratorEndSec: cursor,
+    alignedToShots: false,
   };
 }
 
@@ -380,9 +420,15 @@ export function buildSubtitleCueGroups(timings: WordTimingCue[]): SubtitleCueGro
   let buf: WordTimingCue[] = [];
   for (const wt of timings) {
     const projected = [...buf, wt].map((x) => x.text).join(" ");
-    const gap = buf.length ? wt.startSec - buf[buf.length - 1].endSec : 0;
-    // Punchy 2-3 word CapCut-Pro phrases (<= 20 chars) so subtitles pop rhythmically & never crowd the screen
-    if (buf.length && (buf.length >= 3 || projected.length > 20 || gap >= 0.2)) {
+    const prev = buf.length ? buf[buf.length - 1] : null;
+    const gap = prev ? wt.startSec - prev.endSec : 0;
+    const slotChanged =
+      prev !== null &&
+      wt.slotIndex !== undefined &&
+      prev.slotIndex !== undefined &&
+      wt.slotIndex !== prev.slotIndex;
+    // Punchy 2-3 word CapCut-Pro phrases (<= 20 chars) so subtitles pop rhythmically & never cross shot cuts
+    if (buf.length && (slotChanged || buf.length >= 3 || projected.length > 20 || gap >= 0.2)) {
       groups.push({ start: buf[0].startSec, end: buf[buf.length - 1].endSec, words: buf });
       buf = [];
     }
@@ -4846,12 +4892,15 @@ export async function renderUnifiedClipVideo(
       wordTimings: ttsResult.wordTimings,
     });
 
-    // Schedule sample-locked narrator sentence placements so AI voice & subtitles NEVER collide with human speech!
+    // Schedule sample-locked narrator placements anchored 1:1 to each shot's on-screen start time
+    // (so neither human speech NOR longer user-marked trims/Slow-Mo ever shift subtitles 1 shot ahead!)
     let narratorPlan = scheduleSampleLockedNarratorPlacements({
       narratorStartSec: effectiveTimeline.narratorStartSec,
       totalAudioDurSec: ttsResult.durationSec,
       timedSegments: ttsResult.timedSegments,
       wordTimings: ttsResult.wordTimings,
+      segments: effectiveTimeline.segments,
+      shotPlan: input.shotPlan,
       blockedWindows:
         input.voiceConfig.mode === "smart_human_first"
           ? effectiveTimeline.speechWindows.map((sw) => ({ outStart: sw.outStart, outEnd: sw.outEnd }))
@@ -4859,6 +4908,7 @@ export async function renderUnifiedClipVideo(
     });
 
     const hasPlacementPauseShifts =
+      !narratorPlan.alignedToShots &&
       narratorPlan.placements.length > 0 &&
       effectiveTimeline.narratorStartSec !== null &&
       Math.abs(
@@ -4870,7 +4920,7 @@ export async function renderUnifiedClipVideo(
       ttsResult.audioBuffer &&
       narratorPlan.placements.length > 0 &&
       effectiveTimeline.narratorStartSec !== null &&
-      (narratorPlan.lastNarratorEndSec + 0.35 > effectiveTimeline.bodyDurationSec ||
+      (narratorPlan.lastNarratorEndSec + 0.25 > effectiveTimeline.bodyDurationSec ||
         hasPlacementPauseShifts)
     ) {
       const requiredSpanSec = Math.max(
@@ -4900,6 +4950,8 @@ export async function renderUnifiedClipVideo(
         totalAudioDurSec: ttsResult.durationSec,
         timedSegments: ttsResult.timedSegments,
         wordTimings: ttsResult.wordTimings,
+        segments: effectiveTimeline.segments,
+        shotPlan: input.shotPlan,
         blockedWindows:
           input.voiceConfig.mode === "smart_human_first"
             ? effectiveTimeline.speechWindows.map((sw) => ({ outStart: sw.outStart, outEnd: sw.outEnd }))

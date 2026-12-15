@@ -33,7 +33,12 @@ import {
   type VoiceMixConfig,
 } from "../../shared/clip-director-engine";
 import { formatShortZoneBadge, PHOTO_SHOT_LABELS_BG } from "../../shared/photo-shot-tags";
-import { formatSpeedLabelBg, type ShotPlanRow } from "../../shared/shot-plan";
+import {
+  buildShotLockedNarratorSchedule,
+  formatSpeedLabelBg,
+  type ShotLockedWordCue,
+  type ShotPlanRow,
+} from "../../shared/shot-plan";
 import type { CarListing, WordTiming } from "../../shared/types";
 import { releaseVideoElementDecoder, type LoadedDirectorClip } from "../clip-analyzer";
 
@@ -60,6 +65,8 @@ export interface FullTimelinePreviewPlayerProps {
   zoneIndicatorEnabled: boolean;
   subtitlesEnabled: boolean;
   brandingEnabled: boolean;
+  /** Pre-synthesized narration bundle if already cached (avoids 0ms wait and keeps timeline 1:1 with TTS). */
+  initialNarrationBundle?: FullNarrationBundle | null;
   onLoadFullNarration: () => Promise<FullNarrationBundle | null>;
   onEditShotRow?: (rowIndex: number) => void;
   onEditClip?: (clipIndex: number) => void;
@@ -119,48 +126,55 @@ function buildCssGradeFilter(
   return { filter: parts.join(" "), vignetteOpacity: clamp(u.vignette * 0.9, 0, 0.55) };
 }
 
-function buildFallbackWordTimings(text: string, totalDurSec: number): WordTiming[] {
-  const words = text
-    .replace(/\s+/g, " ")
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean);
-  if (words.length === 0 || totalDurSec <= 0.1) return [];
-  const weights = words.map((w) => {
-    const endPause = /[.!?…]$/.test(w) ? 5 : /[,;:—–]$/.test(w) ? 2.5 : 0;
-    return Math.max(2, w.length) + endPause;
-  });
-  const totalW = weights.reduce((a, b) => a + b, 0);
-  let cursor = 0;
-  return words.map((word, idx) => {
-    const start = (cursor / totalW) * totalDurSec;
-    cursor += weights[idx];
-    const end = (cursor / totalW) * totalDurSec;
-    return { word, start, end, zone: "exterior", segmentId: "preview" };
-  });
-}
-
 function findActiveSubtitleChunk(
-  timings: ReadonlyArray<WordTiming>,
-  narratorLocalSec: number,
+  cues: ReadonlyArray<ShotLockedWordCue>,
+  timelineSec: number,
 ): { words: string[]; activeWordIdx: number } | null {
-  if (timings.length === 0 || narratorLocalSec < -0.08) return null;
-  const lastEnd = timings[timings.length - 1].end;
-  if (narratorLocalSec > lastEnd + 0.35) return null;
+  if (cues.length === 0) return null;
+  if (timelineSec < cues[0].startSec - 0.08) return null;
+  const lastEnd = cues[cues.length - 1].endSec;
+  if (timelineSec > lastEnd + 0.35) return null;
 
-  let activeIdx = 0;
-  for (let i = 0; i < timings.length; i++) {
-    if (narratorLocalSec >= timings[i].start - 0.04) {
+  let activeIdx = -1;
+  for (let i = 0; i < cues.length; i++) {
+    if (timelineSec >= cues[i].startSec - 0.04) {
       activeIdx = i;
     } else {
       break;
     }
   }
+  if (activeIdx < 0) return null;
+
+  // Hide cleanly during breath pauses between shots so previous shot's text doesn't linger
+  // and next shot's text never appears prematurely before the shot cuts!
+  const activeCue = cues[activeIdx];
+  const nextCue = cues[activeIdx + 1];
+  const isSlotTail =
+    !nextCue ||
+    (activeCue.slotIndex !== undefined &&
+      nextCue.slotIndex !== undefined &&
+      nextCue.slotIndex !== activeCue.slotIndex);
+  if (isSlotTail && timelineSec > activeCue.endSec + 0.28) {
+    return null;
+  }
+
+  // Group into 4-word chunks strictly within the same shot slot so chunks never bleed across shot cuts
+  const slotId = activeCue.slotIndex;
+  let slotStart = activeIdx;
+  while (slotStart > 0 && cues[slotStart - 1].slotIndex === slotId) {
+    slotStart--;
+  }
+  let slotEnd = activeIdx + 1;
+  while (slotEnd < cues.length && cues[slotEnd].slotIndex === slotId) {
+    slotEnd++;
+  }
+
   const chunkSize = 4;
-  const chunkStart = Math.floor(activeIdx / chunkSize) * chunkSize;
-  const chunkEnd = Math.min(timings.length, chunkStart + chunkSize);
+  const posInSlot = activeIdx - slotStart;
+  const chunkStart = slotStart + Math.floor(posInSlot / chunkSize) * chunkSize;
+  const chunkEnd = Math.min(slotEnd, chunkStart + chunkSize);
   return {
-    words: timings.slice(chunkStart, chunkEnd).map((w) => w.word),
+    words: cues.slice(chunkStart, chunkEnd).map((w) => w.text),
     activeWordIdx: activeIdx - chunkStart,
   };
 }
@@ -189,6 +203,7 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
   zoneIndicatorEnabled,
   subtitlesEnabled,
   brandingEnabled,
+  initialNarrationBundle = null,
   onLoadFullNarration,
   onEditShotRow,
   onEditClip,
@@ -210,15 +225,24 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
 
   const audioCtxRef = useRef<AudioContext | null>(null);
   const activeAudioNodesRef = useRef<AudioBufferSourceNode[]>([]);
-  const narrationBundleRef = useRef<FullNarrationBundle | null>(null);
+  const narrationBundleRef = useRef<FullNarrationBundle | null>(initialNarrationBundle);
 
   const [activeSlot, setActiveSlot] = useState<0 | 1>(0);
   const [currentTime, setCurrentTime] = useState<number>(0);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [isScrubbing, setIsScrubbing] = useState<boolean>(false);
   const [narrationLoading, setNarrationLoading] = useState<boolean>(false);
-  const [narrationBundle, setNarrationBundle] = useState<FullNarrationBundle | null>(null);
+  const [narrationBundle, setNarrationBundle] = useState<FullNarrationBundle | null>(
+    initialNarrationBundle,
+  );
   const [narrationError, setNarrationError] = useState<string>("");
+
+  useEffect(() => {
+    if (initialNarrationBundle && initialNarrationBundle !== narrationBundleRef.current) {
+      narrationBundleRef.current = initialNarrationBundle;
+      setNarrationBundle(initialNarrationBundle);
+    }
+  }, [initialNarrationBundle]);
 
   const hasNarrationOption =
     voiceConfig.mode !== "human_only" &&
@@ -651,6 +675,44 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
     activeAudioNodesRef.current = [];
   }, []);
 
+  const computeNarratorSchedule = useCallback(
+    (bundle: FullNarrationBundle | null) => {
+      if (!hasNarrationOption) {
+        return { placements: [], wordCues: [], lastNarratorEndSec: 0, alignedToShots: false };
+      }
+      const narStart = timeline.narratorStartSec ?? 0.1;
+      const realDur = bundle?.durationSec || bundle?.audioBuffer?.duration || 0;
+      const effDur =
+        realDur > 0.1 ? realDur : Math.max(1.5, timeline.bodyDurationSec - narStart - 0.25);
+      const blockedWindows =
+        voiceConfig.mode === "smart_human_first"
+          ? timeline.speechWindows.map((sw) => ({ outStart: sw.outStart, outEnd: sw.outEnd }))
+          : [];
+      return buildShotLockedNarratorSchedule({
+        segments,
+        narratorStartSec: narStart,
+        totalAudioDurSec: effDur,
+        wordTimings: bundle?.wordTimings || [],
+        shotPlanRows: shotPlan,
+        blockedWindows,
+      });
+    },
+    [
+      hasNarrationOption,
+      segments,
+      shotPlan,
+      timeline.bodyDurationSec,
+      timeline.narratorStartSec,
+      timeline.speechWindows,
+      voiceConfig.mode,
+    ],
+  );
+
+  const narratorSchedule = useMemo(
+    () => computeNarratorSchedule(narrationBundle),
+    [computeNarratorSchedule, narrationBundle],
+  );
+
   const scheduleAudioTracksFrom = useCallback(
     (startTimelineSec: number, bundle: FullNarrationBundle | null) => {
       stopScheduledAudio();
@@ -658,25 +720,41 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
       if (!ctx || ctx.state === "closed") return;
       const nowCtx = ctx.currentTime;
 
-      // 1. Schedule AI Narrator audio at exact `timeline.narratorStartSec`
+      // 1. Schedule AI Narrator audio locked 1:1 to each shot's exact `outStart` on the timeline!
       if (narratorAudioOnRef.current && bundle?.audioBuffer) {
-        const narStart = timeline.narratorStartSec ?? 0.1;
         const narBuf = bundle.audioBuffer;
-        const narEnd = narStart + narBuf.duration;
-        if (startTimelineSec < narEnd - 0.05) {
+        const schedule = computeNarratorSchedule(bundle);
+        const boostGain = clamp(voiceConfig.voiceBoost || 1.15, 0.6, 1.5);
+        for (const pl of schedule.placements) {
+          const srcStart = clamp(pl.srcStartSec, 0, Math.max(0, narBuf.duration - 0.02));
+          const srcEnd = clamp(pl.srcEndSec, srcStart, narBuf.duration);
+          const pieceDur = srcEnd - srcStart;
+          if (pieceDur <= 0.03) continue;
+          const pieceOutEnd = pl.outStartSec + pieceDur;
+          if (startTimelineSec >= pieceOutEnd - 0.03) continue;
           try {
             const src = ctx.createBufferSource();
             src.buffer = narBuf;
             const gain = ctx.createGain();
-            gain.gain.value = clamp(voiceConfig.voiceBoost || 1.15, 0.6, 1.5);
+            if (startTimelineSec <= pl.outStartSec) {
+              const when = nowCtx + (pl.outStartSec - startTimelineSec);
+              const fade = Math.min(0.006, pieceDur * 0.25);
+              gain.gain.setValueAtTime(0.001, when);
+              gain.gain.linearRampToValueAtTime(boostGain, when + fade);
+              gain.gain.setValueAtTime(boostGain, when + Math.max(fade, pieceDur - fade));
+              gain.gain.linearRampToValueAtTime(0.001, when + pieceDur);
+              src.start(when, srcStart, pieceDur);
+            } else {
+              const offset = startTimelineSec - pl.outStartSec;
+              const remDur = Math.max(0.04, pieceDur - offset);
+              const fade = Math.min(0.006, remDur * 0.25);
+              gain.gain.setValueAtTime(boostGain, nowCtx);
+              gain.gain.setValueAtTime(boostGain, nowCtx + Math.max(0.002, remDur - fade));
+              gain.gain.linearRampToValueAtTime(0.001, nowCtx + remDur);
+              src.start(nowCtx, srcStart + offset, remDur);
+            }
             src.connect(gain);
             gain.connect(ctx.destination);
-            if (startTimelineSec <= narStart) {
-              src.start(nowCtx + (narStart - startTimelineSec), 0);
-            } else {
-              const offset = startTimelineSec - narStart;
-              src.start(nowCtx, offset, Math.max(0.05, narBuf.duration - offset));
-            }
             activeAudioNodesRef.current.push(src);
           } catch {}
         }
@@ -729,10 +807,10 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
     [
       carSoundConfig,
       carSoundRawBuffer,
+      computeNarratorSchedule,
       ensureAudioCtx,
       stopScheduledAudio,
       timeline.carSoundSchedule,
-      timeline.narratorStartSec,
       voiceConfig.voiceBoost,
     ],
   );
@@ -999,20 +1077,10 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
     [activeClip, activeZone, colorGrade],
   );
 
-  const liveWordTimings = useMemo(() => {
-    if (narrationBundle?.wordTimings && narrationBundle.wordTimings.length > 0) {
-      return narrationBundle.wordTimings;
-    }
-    const narStart = timeline.narratorStartSec ?? 0.1;
-    const estDur = Math.max(1.5, timeline.bodyDurationSec - narStart - 0.25);
-    return buildFallbackWordTimings(voiceoverText, estDur);
-  }, [narrationBundle, timeline.bodyDurationSec, timeline.narratorStartSec, voiceoverText]);
-
   const activeSubtitleChunk = useMemo(() => {
     if (!showSubtitles || isOutroActive || !hasNarrationOption) return null;
-    const narStart = timeline.narratorStartSec ?? 0.1;
-    return findActiveSubtitleChunk(liveWordTimings, currentTime - narStart);
-  }, [currentTime, hasNarrationOption, isOutroActive, liveWordTimings, showSubtitles, timeline.narratorStartSec]);
+    return findActiveSubtitleChunk(narratorSchedule.wordCues, currentTime);
+  }, [currentTime, hasNarrationOption, isOutroActive, narratorSchedule.wordCues, showSubtitles]);
 
   // Subtle entrance transition & cinema zoom motion per segment
   const segLocalT = activeSeg ? Math.max(0, currentTime - activeSeg.outStart) : 0;
@@ -1028,18 +1096,29 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
   const playheadPct = clamp((currentTime / totalDuration) * 100, 0, 100);
   const totalShotCount = segments.length + (outroEnabled && timeline.outroDurationSec > 0 ? 1 : 0);
 
-  // Map current segment back to ShotPlan row index (for 1-tap "Редактирай този кадър")
+  // Map current segment back to ShotPlan row index (accounting for any opening engine/cover slots!)
   const activeShotPlanRowIdx = useMemo(() => {
     if (!activeSeg || !shotPlan || shotPlan.length === 0) return -1;
-    if (
-      typeof activeSeg.narrationSlot === "number" &&
-      activeSeg.narrationSlot >= 0 &&
-      activeSeg.narrationSlot < shotPlan.length
-    ) {
-      return activeSeg.narrationSlot;
+    if (typeof activeSeg.narrationSlot === "number") {
+      const distinctSlots: number[] = [];
+      for (const s of segments) {
+        if (typeof s.narrationSlot === "number" && !distinctSlots.includes(s.narrationSlot)) {
+          distinctSlots.push(s.narrationSlot);
+        }
+      }
+      const spokenOrdinal = distinctSlots.indexOf(activeSeg.narrationSlot);
+      if (spokenOrdinal >= 0) {
+        let nonEmptyCount = 0;
+        for (let i = 0; i < shotPlan.length; i++) {
+          if (shotPlan[i].text.trim().length > 0) {
+            if (nonEmptyCount === spokenOrdinal) return i;
+            nonEmptyCount++;
+          }
+        }
+      }
     }
     return shotPlan.findIndex((r) => r.clipIds.includes(activeSeg.clipId));
-  }, [activeSeg, shotPlan]);
+  }, [activeSeg, segments, shotPlan]);
 
   const displayTitle = customTitle.trim() || selectedCar?.title || IS_AUTO_DEALER.name;
   const displayPrice =

@@ -498,6 +498,10 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   const [shotTrimModalRowIdx, setShotTrimModalRowIdx] = useState<number | null>(null);
   const [fullPlayerOpen, setFullPlayerOpen] = useState(false);
   const playerNarrationCacheRef = useRef<{ key: string; bundle: FullNarrationBundle } | null>(null);
+  const [syncedNarration, setSyncedNarration] = useState<{
+    key: string;
+    bundle: FullNarrationBundle;
+  } | null>(null);
   const playerNarrationPendingRef = useRef<{
     key: string;
     promise: Promise<FullNarrationBundle | null>;
@@ -1414,12 +1418,50 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     carSoundConfig.useRevPart,
   ]);
 
-  // Estimate TTS duration for visual timeline preview
+  const currentNarrationCacheKey = useMemo(() => {
+    if (voiceConfig.mode === "human_only" || voiceConfig.aiVoiceChoice === "none") return "";
+    const text = (
+      isShotPlanActive && shotPlan && shotPlan.length > 0
+        ? joinShotPlanText(shotPlan)
+        : voiceoverText
+    ).trim();
+    if (!text) return "";
+    return [
+      text,
+      voiceConfig.aiVoiceChoice,
+      settings.ttsEngine,
+      settings.googleCloudVoiceName,
+      settings.geminiVoiceName,
+      settings.elevenLabsVoiceId,
+      selectedCar?.id || "",
+    ].join("::");
+  }, [
+    isShotPlanActive,
+    selectedCar?.id,
+    settings.elevenLabsVoiceId,
+    settings.geminiVoiceName,
+    settings.googleCloudVoiceName,
+    settings.ttsEngine,
+    shotPlan,
+    voiceConfig.aiVoiceChoice,
+    voiceConfig.mode,
+    voiceoverText,
+  ]);
+
+  const activeSyncedNarrationBundle =
+    syncedNarration && currentNarrationCacheKey && syncedNarration.key === currentNarrationCacheKey
+      ? syncedNarration.bundle
+      : null;
+
+  // Estimate TTS duration for visual timeline preview (immediately upgraded to real TTS once synthesized!)
   const estTtsDur = useMemo(() => {
     if (voiceConfig.mode === "human_only" || voiceConfig.aiVoiceChoice === "none") return 0;
+    if (activeSyncedNarrationBundle && activeSyncedNarrationBundle.durationSec > 0.2) {
+      return activeSyncedNarrationBundle.durationSec;
+    }
     const words = voiceoverText.trim().split(/\s+/).filter(Boolean).length;
     return words > 0 ? Math.max(2.5, Math.round((words / 2.45) * 10) / 10) : 0;
-  }, [voiceConfig.mode, voiceConfig.aiVoiceChoice, voiceoverText]);
+  }, [activeSyncedNarrationBundle, voiceConfig.mode, voiceConfig.aiVoiceChoice, voiceoverText]);
 
   // Live reactive unified timeline (GUARANTEES 100% of enabled clips & semantic voiceover shot sync!)
   const timeline = useMemo(
@@ -1433,8 +1475,13 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         speedRampsEnabled,
         voiceoverText,
         shotPlan: isShotPlanActive ? toEngineShotPlan(shotPlan || [], clips) : undefined,
+        wordTimings:
+          activeSyncedNarrationBundle && activeSyncedNarrationBundle.wordTimings.length > 0
+            ? activeSyncedNarrationBundle.wordTimings
+            : undefined,
       }),
     [
+      activeSyncedNarrationBundle,
       clips,
       voiceConfig,
       carSoundConfig,
@@ -2443,7 +2490,9 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     ].join("::");
 
     if (playerNarrationCacheRef.current?.key === cacheKey) {
-      return playerNarrationCacheRef.current.bundle;
+      const cached = playerNarrationCacheRef.current;
+      setSyncedNarration((prev) => (prev?.key === cached.key ? prev : cached));
+      return cached.bundle;
     }
     if (playerNarrationPendingRef.current?.key === cacheKey) {
       return playerNarrationPendingRef.current.promise;
@@ -2475,7 +2524,9 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         wordTimings: res.wordTimings || [],
         label: res.label,
       };
-      playerNarrationCacheRef.current = { key: cacheKey, bundle };
+      const entry = { key: cacheKey, bundle };
+      playerNarrationCacheRef.current = entry;
+      setSyncedNarration(entry);
       setLastAuditionedVoiceLabel(res.label);
       return bundle;
     })();
@@ -7369,6 +7420,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                   zoneIndicatorEnabled={zoneIndicatorEnabled}
                   subtitlesEnabled={subtitlesEnabled}
                   brandingEnabled={brandingEnabled}
+                  initialNarrationBundle={activeSyncedNarrationBundle}
                   onLoadFullNarration={loadFullNarrationForPlayer}
                   onEditShotRow={(rowIdx) => {
                     if (shotPlan && shotPlan[rowIdx]) {

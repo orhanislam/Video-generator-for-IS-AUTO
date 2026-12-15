@@ -45,6 +45,7 @@ import {
   synthesizeHalalStudioAtmosphereStereo,
 } from "../shared/halal-natural-audio.js";
 import { calculateCarLeasingQuote } from "../shared/leasing-calculator.js";
+import { buildShotLockedNarratorSchedule } from "../shared/shot-plan.js";
 import type {
   CarListing,
   PhotoZone,
@@ -339,6 +340,7 @@ interface WordTimingCue {
   text: string;
   startSec: number;
   endSec: number;
+  slotIndex?: number;
 }
 
 interface SubtitleCueGroup {
@@ -673,15 +675,48 @@ function scheduleServerNarratorPlacements(params: {
   timedSegments: ReadonlyArray<ScriptSegment>;
   wordTimings: ReadonlyArray<WordTiming>;
   blockedWindows: ReadonlyArray<{ outStart: number; outEnd: number }>;
+  segments?: ReadonlyArray<DirectorCutSegment>;
+  shotPlan?: ReadonlyArray<Pick<DirectorShotPlanRow, "text">>;
 }): {
   placements: NarratorPlacement[];
   wordCues: WordTimingCue[];
   lastNarratorEndSec: number;
+  alignedToShots?: boolean;
 } {
-  const { narratorStartSec, totalAudioDurSec, timedSegments, wordTimings, blockedWindows } =
-    params;
+  const {
+    narratorStartSec,
+    totalAudioDurSec,
+    timedSegments,
+    wordTimings,
+    blockedWindows,
+    segments,
+    shotPlan,
+  } = params;
   if (narratorStartSec === null || totalAudioDurSec <= 0.05) {
-    return { placements: [], wordCues: [], lastNarratorEndSec: 0 };
+    return { placements: [], wordCues: [], lastNarratorEndSec: 0, alignedToShots: false };
+  }
+
+  if (segments && segments.length > 0) {
+    const shotLocked = buildShotLockedNarratorSchedule({
+      segments,
+      narratorStartSec,
+      totalAudioDurSec,
+      wordTimings,
+      shotPlanRows: shotPlan,
+      blockedWindows,
+    });
+    if (shotLocked.alignedToShots && shotLocked.placements.length > 0) {
+      return {
+        placements: shotLocked.placements.map((p) => ({
+          srcStartSec: p.srcStartSec,
+          srcEndSec: p.srcEndSec,
+          outStartSec: p.outStartSec,
+        })),
+        wordCues: shotLocked.wordCues,
+        lastNarratorEndSec: shotLocked.lastNarratorEndSec,
+        alignedToShots: true,
+      };
+    }
   }
 
   const sortedBlocks = [...blockedWindows]
@@ -709,6 +744,7 @@ function scheduleServerNarratorPlacements(params: {
       placements: [{ srcStartSec: 0, srcEndSec: totalAudioDurSec, outStartSec: startAt }],
       wordCues,
       lastNarratorEndSec: Number((startAt + totalAudioDurSec).toFixed(3)),
+      alignedToShots: false,
     };
   }
 
@@ -758,7 +794,7 @@ function scheduleServerNarratorPlacements(params: {
     cursor = Number((outStart + segDur).toFixed(3));
   }
 
-  return { placements, wordCues, lastNarratorEndSec: cursor };
+  return { placements, wordCues, lastNarratorEndSec: cursor, alignedToShots: false };
 }
 
 function buildServerSubtitleCueGroups(timings: WordTimingCue[]): SubtitleCueGroup[] {
@@ -767,8 +803,14 @@ function buildServerSubtitleCueGroups(timings: WordTimingCue[]): SubtitleCueGrou
   let buf: WordTimingCue[] = [];
   for (const wt of timings) {
     const projected = [...buf, wt].map((x) => x.text).join(" ");
-    const gap = buf.length ? wt.startSec - buf[buf.length - 1].endSec : 0;
-    if (buf.length && (buf.length >= 3 || projected.length > 20 || gap >= 0.2)) {
+    const prev = buf.length ? buf[buf.length - 1] : null;
+    const gap = prev ? wt.startSec - prev.endSec : 0;
+    const slotChanged =
+      prev !== null &&
+      wt.slotIndex !== undefined &&
+      prev.slotIndex !== undefined &&
+      wt.slotIndex !== prev.slotIndex;
+    if (buf.length && (slotChanged || buf.length >= 3 || projected.length > 20 || gap >= 0.2)) {
       groups.push({ start: buf[0].startSec, end: buf[buf.length - 1].endSec, words: buf });
       buf = [];
     }
@@ -2623,6 +2665,8 @@ async function executeServerClipRenderPipeline(
       totalAudioDurSec: ttsDurationSec,
       timedSegments,
       wordTimings,
+      segments: timeline.segments,
+      shotPlan: manifest.shotPlan,
       blockedWindows:
         manifest.voiceConfig.mode === "smart_human_first"
           ? timeline.speechWindows.map((sw) => ({ outStart: sw.outStart, outEnd: sw.outEnd }))
@@ -2630,6 +2674,7 @@ async function executeServerClipRenderPipeline(
     });
 
     const hasServerPlacementShifts =
+      !narratorPlan.alignedToShots &&
       narratorPlan.placements.length > 0 &&
       timeline.narratorStartSec !== null &&
       Math.abs(
@@ -2640,7 +2685,7 @@ async function executeServerClipRenderPipeline(
       ttsPcm48k &&
       narratorPlan.placements.length > 0 &&
       timeline.narratorStartSec !== null &&
-      (narratorPlan.lastNarratorEndSec + 0.35 > timeline.bodyDurationSec ||
+      (narratorPlan.lastNarratorEndSec + 0.25 > timeline.bodyDurationSec ||
         hasServerPlacementShifts)
     ) {
       const requiredSpan = Math.max(
@@ -2670,6 +2715,8 @@ async function executeServerClipRenderPipeline(
         totalAudioDurSec: ttsDurationSec,
         timedSegments,
         wordTimings,
+        segments: timeline.segments,
+        shotPlan: manifest.shotPlan,
         blockedWindows:
           manifest.voiceConfig.mode === "smart_human_first"
             ? timeline.speechWindows.map((sw) => ({ outStart: sw.outStart, outEnd: sw.outEnd }))

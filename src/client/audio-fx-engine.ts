@@ -1254,6 +1254,7 @@ export async function mixMasterTimelineAudio(params: {
     const ttsSr = ttsAudioBuffer.sampleRate;
 
     if (params.narratorPlacements && params.narratorPlacements.length > 0) {
+      const hasMultipleSlices = params.narratorPlacements.length > 1;
       for (const pl of params.narratorPlacements) {
         const dur = Math.max(0.05, Math.min(ttsAudioBuffer.duration - pl.srcStartSec, pl.srcEndSec - pl.srcStartSec));
         if (dur <= 0.04) continue;
@@ -1262,7 +1263,15 @@ export async function mixMasterTimelineAudio(params: {
         const ttsNode = master.createBufferSource();
         ttsNode.buffer = ttsAudioBuffer;
         const ttsGain = master.createGain();
-        ttsGain.gain.setValueAtTime(1.0, outS);
+        if (hasMultipleSlices) {
+          const fade = Math.min(0.006, dur * 0.25);
+          ttsGain.gain.setValueAtTime(0.001, outS);
+          ttsGain.gain.linearRampToValueAtTime(1.0, outS + fade);
+          ttsGain.gain.setValueAtTime(1.0, outS + Math.max(fade, dur - fade));
+          ttsGain.gain.linearRampToValueAtTime(0.001, outS + dur);
+        } else {
+          ttsGain.gain.setValueAtTime(1.0, outS);
+        }
         ttsNode.connect(ttsGain);
         ttsGain.connect(master.destination);
         ttsNode.start(outS, srcS, dur);

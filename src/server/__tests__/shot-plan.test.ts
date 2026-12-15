@@ -9,6 +9,7 @@ import {
   alignScriptTextToClips,
   assignClipToShotRow,
   buildAutoShotPlan,
+  buildShotLockedNarratorSchedule,
   clearShotPlanRowSpeed,
   clearShotPlanRowTrim,
   computeSpeechMatchedTrimWindow,
@@ -1451,6 +1452,141 @@ function testNearEndTrimNeverResetsToZeroAndShot6StaysAtEnd() {
   console.log("   ✔ IEEE-754 near-end trims, Shot #6 preview/render alignment, and rebuild preservation verified!");
 }
 
+function testShotLockedNarratorSchedulePreventsOneShotAheadSubtitleDrift() {
+  console.log("20. Regression: shot-locked narrator & subtitles NEVER drift 1 shot ahead of user-marked shots...");
+
+  // 6 shots where the user marked ~3.4s per shot (e.g. via custom trim or 0.75x Slow-Mo),
+  // while real TTS speaks each sentence in only ~2.0s (total 12.0s vs ~20.4s video)!
+  // Previously, continuous narrator playback made Shots 4-6 speak 1-2 FULL SHOTS AHEAD of the picture!
+  const clips = Array.from({ length: 6 }, (_, idx) =>
+    makeClip(idx, {
+      duration: 10.0,
+      zone: idx < 3 ? "exterior" : "interior",
+      shotTag: idx < 3 ? "ext_front_34" : "int_cockpit",
+      trimStartSec: 0,
+      trimEndSec: 10.0,
+    }),
+  );
+
+  const rows: ShotPlanRow[] = [
+    { id: "d1", clipIds: ["clip_0"], text: "Представяме ви уникален автомобил.", autoText: "Представяме ви уникален автомобил.", trimStartSec: 1.0, trimEndSec: 4.4, speed: 1.0 },
+    { id: "d2", clipIds: ["clip_1"], text: "Спортен дизайн и матрични фарове.", autoText: "Спортен дизайн и матрични фарове.", trimStartSec: 2.0, trimEndSec: 5.4, speed: 1.0 },
+    { id: "d3", clipIds: ["clip_2"], text: "Алуминиеви джанти и керамични спирачки.", autoText: "Алуминиеви джанти и керамични спирачки.", trimStartSec: 3.0, trimEndSec: 6.4, speed: 1.0 },
+    { id: "d4", clipIds: ["clip_3"], text: "Луксозен кожен салон с памет.", autoText: "Луксозен кожен салон с памет.", trimStartSec: 4.0, trimEndSec: 6.55, speed: 0.75 },
+    { id: "d5", clipIds: ["clip_4"], text: "Дигитален кокпит и амбиентно осветление.", autoText: "Дигитален кокпит и амбиентно осветление.", trimStartSec: 5.0, trimEndSec: 8.4, speed: 1.0 },
+    { id: "d6", clipIds: ["clip_5"], text: "Очакваме ви в ИС АУТО Варна.", autoText: "Очакваме ви в ИС АУТО Варна.", trimStartSec: 6.0, trimEndSec: 9.4, speed: 1.0 },
+  ];
+
+  // Build real TTS word timings where each sentence takes ~1.9s + 0.1s natural silence gap (total = 12.0s)
+  const wordTimings: WordTiming[] = [];
+  let ttsCursor = 0.05;
+  for (let ri = 0; ri < rows.length; ri++) {
+    const words = rows[ri].text.split(/\s+/).filter(Boolean);
+    const wordDur = 1.8 / words.length;
+    for (const w of words) {
+      wordTimings.push({
+        word: w,
+        start: Number(ttsCursor.toFixed(3)),
+        end: Number((ttsCursor + wordDur * 0.92).toFixed(3)),
+        zone: ri < 3 ? "exterior" : "interior",
+        segmentId: `tts_${ri}`,
+      });
+      ttsCursor += wordDur;
+    }
+    ttsCursor += 0.2;
+  }
+  const realTtsDur = Number(ttsCursor.toFixed(2));
+
+  const tl = buildAllClipsTimeline({
+    clips,
+    voiceConfig: DEFAULT_VOICE_MIX_CONFIG,
+    carSoundConfig: DEFAULT_CAR_SOUND_CONFIG,
+    ttsDurationSec: realTtsDur,
+    outroEnabled: false,
+    voiceoverText: joinShotPlanText(rows),
+    wordTimings,
+    shotPlan: toEngineShotPlan(rows, clips),
+  });
+
+  const schedule = buildShotLockedNarratorSchedule({
+    segments: tl.segments,
+    narratorStartSec: tl.narratorStartSec,
+    totalAudioDurSec: realTtsDur,
+    wordTimings,
+    shotPlanRows: rows,
+  });
+
+  assert.equal(schedule.alignedToShots, true, "Schedule must align to spoken shots");
+  assert.equal(
+    schedule.wordCues.length,
+    wordTimings.length,
+    "Every single TTS word must be preserved with zero drops or duplicates",
+  );
+
+  // Verify EVERY shot 0..5 starts speaking AT/AFTER its own `seg.outStart` (NEVER during the previous shot!)
+  for (let ri = 0; ri < rows.length; ri++) {
+    const seg = findLiveSegmentForShotRow(tl.segments, rows, ri)!;
+    assert.ok(seg, `Expected live segment for shot #${ri + 1}`);
+    const slotCues = schedule.wordCues.filter((c) => c.slotIndex === ri);
+    assert.ok(slotCues.length > 0, `Expected word cues for shot #${ri + 1}`);
+    const firstWordStart = slotCues[0].startSec;
+    assert.ok(
+      firstWordStart >= seg.outStart - 0.02,
+      `Shot #${ri + 1} subtitles started prematurely at ${firstWordStart}s BEFORE shot cut at ${seg.outStart}s!`,
+    );
+    assert.ok(
+      firstWordStart <= seg.outStart + 0.35,
+      `Shot #${ri + 1} subtitles started too late (${firstWordStart}s vs cut ${seg.outStart}s)!`,
+    );
+    const firstWord = rows[ri].text.split(/\s+/)[0];
+    assert.equal(
+      slotCues[0].text,
+      firstWord,
+      `Shot #${ri + 1} first subtitle word must be "${firstWord}", got "${slotCues[0].text}"`,
+    );
+  }
+
+  // Verify contiguous shots that ALREADY match TTS duration merge into a single seamless placement (no unneeded splices)
+  const tightRows: ShotPlanRow[] = [
+    { id: "t1", clipIds: ["clip_0"], text: "Първи кадър на автомобила.", autoText: "Първи кадър на автомобила.", trimStartSec: 0, trimEndSec: 2.0, speed: 1.0 },
+    { id: "t2", clipIds: ["clip_1"], text: "Втори кадър на салона.", autoText: "Втори кадър на салона.", trimStartSec: 0, trimEndSec: 2.0, speed: 1.0 },
+  ];
+  const tightTimings: WordTiming[] = [
+    { word: "Първи", start: 0.0, end: 0.45, zone: "exterior", segmentId: "s0" },
+    { word: "кадър", start: 0.45, end: 0.9, zone: "exterior", segmentId: "s0" },
+    { word: "на", start: 0.9, end: 1.2, zone: "exterior", segmentId: "s0" },
+    { word: "автомобила.", start: 1.2, end: 1.9, zone: "exterior", segmentId: "s0" },
+    { word: "Втори", start: 2.0, end: 2.45, zone: "interior", segmentId: "s1" },
+    { word: "кадър", start: 2.45, end: 2.9, zone: "interior", segmentId: "s1" },
+    { word: "на", start: 2.9, end: 3.2, zone: "interior", segmentId: "s1" },
+    { word: "салона.", start: 3.2, end: 3.9, zone: "interior", segmentId: "s1" },
+  ];
+  const tightTl = buildAllClipsTimeline({
+    clips: clips.slice(0, 2),
+    voiceConfig: DEFAULT_VOICE_MIX_CONFIG,
+    carSoundConfig: DEFAULT_CAR_SOUND_CONFIG,
+    ttsDurationSec: 4.0,
+    outroEnabled: false,
+    voiceoverText: joinShotPlanText(tightRows),
+    wordTimings: tightTimings,
+    shotPlan: toEngineShotPlan(tightRows, clips.slice(0, 2)),
+  });
+  const tightSched = buildShotLockedNarratorSchedule({
+    segments: tightTl.segments,
+    narratorStartSec: tightTl.narratorStartSec,
+    totalAudioDurSec: 4.0,
+    wordTimings: tightTimings,
+    shotPlanRows: tightRows,
+  });
+  assert.equal(
+    tightSched.placements.length,
+    1,
+    `Contiguous shots matching TTS duration should merge into 1 seamless placement, got ${tightSched.placements.length}`,
+  );
+
+  console.log("   ✔ Shot-locked narrator & subtitles stayed locked to every cut (Shots 1..6) and merged seamless contiguous shots!");
+}
+
 testAutoPlanCoversWholeScript();
 testUserForcedPlanWins();
 testReorderAndEditText();
@@ -1470,4 +1606,5 @@ testButterSmoothServerFfmpegFilters();
 testSpeechMatchedDefaultTrimWindows();
 testShotPlanMarkedTrimsSurviveRealTtsWordExpansionAndEngineTags();
 testNearEndTrimNeverResetsToZeroAndShot6StaysAtEnd();
+testShotLockedNarratorSchedulePreventsOneShotAheadSubtitleDrift();
 console.log("\nAll shot-plan tests passed.");
