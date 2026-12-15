@@ -80,7 +80,9 @@ import {
   buildAutoShotPlan,
   clearShotPlanRowSpeed,
   clearShotPlanRowTrim,
+  computeSpeechMatchedTrimWindow,
   duplicateShotPlanRow,
+  estimateRowSpeechDurationSec,
   joinShotPlanText,
   moveShotPlanRow,
   pruneShotPlan,
@@ -4257,29 +4259,61 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                         Boolean(matchedSlot) &&
                         voiceConfig.mode !== "human_only" &&
                         voiceConfig.aiVoiceChoice !== "none";
-                      const dockedWords = matchedSlot
-                        ? matchedSlot.text.split(/\s+/).filter(Boolean).length
-                        : 0;
-                      const dockedEstDur = Math.max(0.5, Math.round((dockedWords / 2.45) * 10) / 10);
+                      const cachedNar = playerNarrationCacheRef.current?.bundle;
+                      const cachedWin =
+                        canNarrateDocked && cachedNar && matchedSlotIdx >= 0
+                          ? resolveShotRowNarrationWindow(
+                              narratedSlots,
+                              matchedSlotIdx,
+                              cachedNar.durationSec,
+                              cachedNar.wordTimings,
+                            )
+                          : null;
+                      const dockedSpeechDur = cachedWin
+                        ? Math.max(0.3, Math.round((cachedWin.endSec - cachedWin.startSec) * 100) / 100)
+                        : matchedSlot
+                          ? estimateRowSpeechDurationSec(matchedSlot.text)
+                          : 0;
+                      const isDockedManualTrim =
+                        Boolean(activePreviewClip.manualTrimLocked) ||
+                        (activePreviewClip.autoTrimApplied === false &&
+                          !(
+                            activePreviewClip.trimStartSec <= 0.03 &&
+                            Math.abs(
+                              (activePreviewClip.trimEndSec || activePreviewClip.duration) -
+                                activePreviewClip.duration,
+                            ) <= 0.06
+                          ));
+                      const dockedSpeechDefault =
+                        !isDockedManualTrim && canNarrateDocked && dockedSpeechDur > 0.1
+                          ? computeSpeechMatchedTrimWindow({
+                              clipDurationSec: activePreviewClip.duration,
+                              speechDurationSec: dockedSpeechDur,
+                              speed: activePreviewClip.customSpeed ?? 1.0,
+                              anchorCenterSec:
+                                activePreviewClip.optimalStartSec != null &&
+                                activePreviewClip.optimalEndSec != null
+                                  ? (activePreviewClip.optimalStartSec + activePreviewClip.optimalEndSec) / 2
+                                  : undefined,
+                            })
+                          : null;
                       return (
                         <ClipTrimPlayer
                           clip={activePreviewClip}
                           clips={clips}
                           activeClipIndex={activePreviewClip.clipIndex}
                           onSelectClipIndex={(idx) => setPreviewClipIdx(idx)}
-                          trimStartSec={activePreviewClip.trimStartSec}
-                          trimEndSec={activePreviewClip.trimEndSec}
-                          isManualLocked={
-                            Boolean(activePreviewClip.manualTrimLocked) ||
-                            (activePreviewClip.autoTrimApplied === false &&
-                              !(
-                                activePreviewClip.trimStartSec <= 0.03 &&
-                                Math.abs(
-                                  (activePreviewClip.trimEndSec || activePreviewClip.duration) -
-                                    activePreviewClip.duration,
-                                ) <= 0.06
-                              ))
+                          trimStartSec={
+                            isDockedManualTrim
+                              ? activePreviewClip.trimStartSec
+                              : (dockedSpeechDefault?.startSec ?? activePreviewClip.trimStartSec)
                           }
+                          trimEndSec={
+                            isDockedManualTrim
+                              ? activePreviewClip.trimEndSec
+                              : (dockedSpeechDefault?.endSec ?? activePreviewClip.trimEndSec)
+                          }
+                          isManualLocked={isDockedManualTrim}
                           onTrimChange={(nextStart, nextEnd, opts) =>
                             handleClipTrimChange(activePreviewClip.clipIndex, nextStart, nextEnd, opts)
                           }
@@ -4293,7 +4327,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                               ? {
                                   rowNumber: matchedSlotIdx + 1,
                                   narrationText: matchedSlot.text,
-                                  estimatedDurationSec: dockedEstDur,
+                                  estimatedDurationSec: dockedSpeechDur,
                                 }
                               : undefined
                           }
@@ -6877,18 +6911,56 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                           typeof modalRow.trimStartSec === "number" &&
                           typeof modalRow.trimEndSec === "number" &&
                           modalRow.trimEndSec > modalRow.trimStartSec + 0.25;
+                        const cachedModalNar = playerNarrationCacheRef.current?.bundle;
+                        const cachedModalWin = cachedModalNar
+                          ? resolveShotRowNarrationWindow(
+                              shotPlan,
+                              shotTrimModalRowIdx,
+                              cachedModalNar.durationSec,
+                              cachedModalNar.wordTimings,
+                            )
+                          : null;
+                        const estDur = cachedModalWin
+                          ? Math.max(
+                              0.3,
+                              Math.round((cachedModalWin.endSec - cachedModalWin.startSec) * 100) / 100,
+                            )
+                          : Math.max(0.5, estimateRowSpeechDurationSec(modalRow.text));
+                        const modalEffectiveSpeed =
+                          typeof modalRow.speed === "number" && Number.isFinite(modalRow.speed)
+                            ? modalRow.speed
+                            : typeof modalClip.customSpeed === "number" &&
+                                Number.isFinite(modalClip.customSpeed)
+                              ? modalClip.customSpeed
+                              : 1.0;
+                        const modalSpeechDefault = !hasRowTrim
+                          ? computeSpeechMatchedTrimWindow({
+                              clipDurationSec: modalClip.duration,
+                              speechDurationSec: estDur,
+                              speed: modalEffectiveSpeed,
+                              anchorCenterSec:
+                                modalRow.autoTrimStartSec != null && modalRow.autoTrimEndSec != null
+                                  ? (modalRow.autoTrimStartSec + modalRow.autoTrimEndSec) / 2
+                                  : modalClip.optimalStartSec != null &&
+                                      modalClip.optimalEndSec != null
+                                    ? (modalClip.optimalStartSec + modalClip.optimalEndSec) / 2
+                                    : undefined,
+                            })
+                          : null;
                         const initialStart = hasRowTrim
                           ? modalRow.trimStartSec!
                           : modalClip.manualTrimLocked
                             ? modalClip.trimStartSec
-                            : (modalRow.autoTrimStartSec ?? modalClip.trimStartSec);
+                            : (modalSpeechDefault?.startSec ??
+                                modalRow.autoTrimStartSec ??
+                                modalClip.trimStartSec);
                         const initialEnd = hasRowTrim
                           ? modalRow.trimEndSec!
                           : modalClip.manualTrimLocked
                             ? modalClip.trimEndSec
-                            : (modalRow.autoTrimEndSec ?? modalClip.trimEndSec);
-                        const words = modalRow.text.trim().split(/\s+/).filter(Boolean).length;
-                        const estDur = Math.max(0.5, Math.round((words / 2.45) * 10) / 10);
+                            : (modalSpeechDefault?.endSec ??
+                                modalRow.autoTrimEndSec ??
+                                modalClip.trimEndSec);
                         const prevRowIdx = findAdjacentPlayableShotRow(shotTrimModalRowIdx, -1);
                         const nextRowIdx = findAdjacentPlayableShotRow(shotTrimModalRowIdx, 1);
                         return (

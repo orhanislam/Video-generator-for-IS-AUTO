@@ -29,6 +29,7 @@ import { resolveClipActiveVisionAtTime } from "../../shared/clip-director-engine
 import { formatShortZoneBadge, PHOTO_SHOT_LABELS_BG } from "../../shared/photo-shot-tags";
 import {
   clampShotSpeed,
+  computeSpeechMatchedTrimWindow,
   formatSpeedLabelBg,
   MAX_SHOT_SPEED,
   MIN_SHOT_SPEED,
@@ -60,6 +61,10 @@ function clamp(v: number, lo: number, hi: number): number {
 
 function round1(v: number): number {
   return Math.round(v * 10) / 10;
+}
+
+function round2(v: number): number {
+  return Math.round(v * 100) / 100;
 }
 
 function formatSecClock(sec: number): string {
@@ -289,6 +294,8 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
   const playModeRef = useRef(playMode);
   const loopRangeRef = useRef(loopRange);
   const narratorEnabledRef = useRef(narratorEnabled);
+  const userResizedHandlesRef = useRef(false);
+  const isManualLockedRef = useRef(isManualLocked);
   const dragModeRef = useRef<DragTarget>(null);
   const windowDragOffsetRef = useRef<{ offsetSec: number; spanSec: number }>({
     offsetSec: 0,
@@ -320,6 +327,26 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
   effectiveSpeedRef.current = effectiveSpeed;
   const outputSpanSec = selectedSpan / Math.max(0.25, effectiveSpeed);
 
+  const effectiveSpeechDur =
+    narratorSliceDur && narratorSliceDur > 0.1
+      ? narratorSliceDur
+      : shotContext && shotContext.estimatedDurationSec > 0.1
+        ? shotContext.estimatedDurationSec
+        : null;
+  const speechWindowInfo = useMemo(() => {
+    if (!effectiveSpeechDur) return null;
+    return computeSpeechMatchedTrimWindow({
+      clipDurationSec: safeDur,
+      speechDurationSec: effectiveSpeechDur,
+      speed: effectiveSpeed,
+      anchorCenterSec: (clampedStart + clampedEnd) / 2,
+      minSpanSec: MIN_TRIM_SPAN_SEC,
+    });
+  }, [clampedEnd, clampedStart, effectiveSpeechDur, effectiveSpeed, safeDur]);
+  const isMatchedToSpeech = Boolean(
+    speechWindowInfo && Math.abs(selectedSpan - speechWindowInfo.targetSpanSec) <= 0.16,
+  );
+
   const shotNarrationKey = `${shotContext?.rowNumber ?? -1}:${shotContext?.narrationText ?? ""}`;
 
   trimStartRef.current = clampedStart;
@@ -327,6 +354,7 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
   durationRef.current = safeDur;
   playModeRef.current = playMode;
   loopRangeRef.current = loopRange;
+  isManualLockedRef.current = isManualLocked;
   narratorEnabledRef.current = narratorEnabled && Boolean(onLoadShotNarration);
 
   const ensureAudioContextUnlocked = useCallback((): AudioContext | null => {
@@ -370,7 +398,29 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
         return null;
       }
       narrationSliceCacheRef.current = { key: shotNarrationKey, slice };
-      setNarratorSliceDur(Math.max(0.1, slice.endSec - slice.startSec));
+      const realSpeechDur = Math.max(0.25, Math.round((slice.endSec - slice.startSec) * 100) / 100);
+      setNarratorSliceDur(realSpeechDur);
+      // Refine selection window length to the EXACT measured narrator duration if the user
+      // hasn't manually pulled the start/end handles to a custom length!
+      if (!userResizedHandlesRef.current) {
+        const curStart = trimStartRef.current;
+        const curEnd = trimEndRef.current;
+        const win = computeSpeechMatchedTrimWindow({
+          clipDurationSec: durationRef.current,
+          speechDurationSec: realSpeechDur,
+          speed: effectiveSpeedRef.current,
+          anchorCenterSec: (curStart + curEnd) / 2,
+          minSpanSec: MIN_TRIM_SPAN_SEC,
+        });
+        if (Math.abs(curEnd - curStart - win.targetSpanSec) > 0.08) {
+          trimStartRef.current = win.startSec;
+          trimEndRef.current = win.endSec;
+          onTrimChange(win.startSec, win.endSec, {
+            manualLocked: isManualLockedRef.current,
+            autoTrimApplied: false,
+          });
+        }
+      }
       return slice;
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Грешка при зареждане на диктора.";
@@ -379,7 +429,7 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
     } finally {
       setNarratorLoading(false);
     }
-  }, [onLoadShotNarration, shotNarrationKey]);
+  }, [onLoadShotNarration, onTrimChange, shotNarrationKey]);
 
   const startNarrationAudioAt = useCallback(
     async (offsetWithinShotSec = 0) => {
@@ -421,15 +471,16 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
     [ensureAudioContextUnlocked, loadNarrationSlice, onLoadShotNarration, stopNarrationAudio],
   );
 
-  // Stop narration audio when switching shots or closing
+  // Stop narration audio & reset manual resize flag when switching shots/clips or closing
   useEffect(() => {
     stopNarrationAudio();
+    userResizedHandlesRef.current = false;
     setNarratorError("");
     setNarratorSliceDur(null);
     if (narrationSliceCacheRef.current?.key !== shotNarrationKey) {
       narrationSliceCacheRef.current = null;
     }
-  }, [shotNarrationKey, stopNarrationAudio]);
+  }, [clip.clipId, shotNarrationKey, stopNarrationAudio]);
 
   // Clean up Web Audio context on unmount
   useEffect(() => {
@@ -799,8 +850,8 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
   const commitManualTrim = useCallback(
     (nextStart: number, nextEnd: number) => {
       const dur = durationRef.current;
-      const s = round1(clamp(nextStart, 0, Math.max(0, dur - MIN_TRIM_SPAN_SEC)));
-      const e = round1(clamp(nextEnd, Math.min(dur, s + MIN_TRIM_SPAN_SEC), dur));
+      const s = round2(clamp(nextStart, 0, Math.max(0, dur - MIN_TRIM_SPAN_SEC)));
+      const e = round2(clamp(nextEnd, Math.min(dur, s + MIN_TRIM_SPAN_SEC), dur));
       trimStartRef.current = s;
       trimEndRef.current = e;
       onTrimChange(s, e, { manualLocked: true, autoTrimApplied: false });
@@ -808,19 +859,76 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
     [onTrimChange],
   );
 
+  const handleSnapToSpeechLength = useCallback(() => {
+    if (!effectiveSpeechDur) return;
+    pausePlayback();
+    userResizedHandlesRef.current = false;
+    const curCenter = (trimStartRef.current + trimEndRef.current) / 2;
+    const win = computeSpeechMatchedTrimWindow({
+      clipDurationSec: durationRef.current,
+      speechDurationSec: effectiveSpeechDur,
+      speed: effectiveSpeedRef.current,
+      anchorCenterSec: curCenter,
+      minSpanSec: MIN_TRIM_SPAN_SEC,
+    });
+    commitManualTrim(win.startSec, win.endSec);
+    seekTo(win.startSec);
+  }, [commitManualTrim, effectiveSpeechDur, pausePlayback, seekTo]);
+
+  const handleSpeedSelect = useCallback(
+    (nextSpeed: number | undefined) => {
+      if (!onSpeedChange) return;
+      onSpeedChange(nextSpeed);
+      if (effectiveSpeechDur && !isSpeedProtectedClip && !userResizedHandlesRef.current) {
+        const resolvedSpeed =
+          typeof nextSpeed === "number" && Number.isFinite(nextSpeed)
+            ? clampShotSpeed(nextSpeed)
+            : typeof autoSpeed === "number" && Number.isFinite(autoSpeed)
+              ? clampShotSpeed(autoSpeed)
+              : 1.0;
+        const win = computeSpeechMatchedTrimWindow({
+          clipDurationSec: durationRef.current,
+          speechDurationSec: effectiveSpeechDur,
+          speed: resolvedSpeed,
+          anchorCenterSec: (trimStartRef.current + trimEndRef.current) / 2,
+          minSpanSec: MIN_TRIM_SPAN_SEC,
+        });
+        trimStartRef.current = win.startSec;
+        trimEndRef.current = win.endSec;
+        onTrimChange(win.startSec, win.endSec, {
+          manualLocked: isManualLockedRef.current,
+          autoTrimApplied: false,
+        });
+      }
+    },
+    [autoSpeed, effectiveSpeechDur, isSpeedProtectedClip, onSpeedChange, onTrimChange],
+  );
+
   const handleMarkStartHere = useCallback(() => {
     const dur = durationRef.current;
-    const t = round1(clamp(currentTimeRef.current, 0, Math.max(0, dur - MIN_TRIM_SPAN_SEC)));
+    const t = round2(clamp(currentTimeRef.current, 0, Math.max(0, dur - MIN_TRIM_SPAN_SEC)));
     let nextEnd = trimEndRef.current;
+    // If matched to speech length, sliding IN via "Задай НАЧАЛО" shifts the whole speech-length window cleanly!
+    if (effectiveSpeechDur && !userResizedHandlesRef.current) {
+      const targetSpan = Math.min(
+        dur,
+        Math.max(MIN_TRIM_SPAN_SEC, round2(effectiveSpeechDur * effectiveSpeedRef.current)),
+      );
+      const startClamped = round2(clamp(t, 0, Math.max(0, dur - targetSpan)));
+      commitManualTrim(startClamped, round2(Math.min(dur, startClamped + targetSpan)));
+      return;
+    }
+    userResizedHandlesRef.current = true;
     if (nextEnd < t + MIN_TRIM_SPAN_SEC) {
       nextEnd = Math.min(dur, Math.max(t + MIN_TRIM_SPAN_SEC, round1(t + 2.0)));
     }
     commitManualTrim(t, nextEnd);
-  }, [commitManualTrim]);
+  }, [commitManualTrim, effectiveSpeechDur]);
 
   const handleMarkEndHere = useCallback(() => {
+    userResizedHandlesRef.current = true;
     const dur = durationRef.current;
-    const t = round1(clamp(currentTimeRef.current, MIN_TRIM_SPAN_SEC, dur));
+    const t = round2(clamp(currentTimeRef.current, MIN_TRIM_SPAN_SEC, dur));
     let nextStart = trimStartRef.current;
     if (nextStart > t - MIN_TRIM_SPAN_SEC) {
       nextStart = Math.max(0, Math.min(t - MIN_TRIM_SPAN_SEC, round1(t - 2.0)));
@@ -837,17 +945,35 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
   );
 
   const handleSelectFullClip = useCallback(() => {
-    const dur = round1(durationRef.current);
+    userResizedHandlesRef.current = true;
+    const dur = round2(durationRef.current);
     onTrimChange(0, dur, { manualLocked: true, autoTrimApplied: false });
     seekTo(0);
   }, [onTrimChange, seekTo]);
 
   const handleResetToAuto = useCallback(() => {
+    userResizedHandlesRef.current = false;
     if (onResetAuto) {
       onResetAuto();
       return;
     }
     const dur = durationRef.current;
+    if (effectiveSpeechDur) {
+      const anchorCenter =
+        clip.optimalStartSec != null && clip.optimalEndSec != null
+          ? (clip.optimalStartSec + clip.optimalEndSec) / 2
+          : undefined;
+      const win = computeSpeechMatchedTrimWindow({
+        clipDurationSec: dur,
+        speechDurationSec: effectiveSpeechDur,
+        speed: effectiveSpeedRef.current,
+        anchorCenterSec: anchorCenter,
+        minSpanSec: MIN_TRIM_SPAN_SEC,
+      });
+      onTrimChange(win.startSec, win.endSec, { manualLocked: false, autoTrimApplied: true });
+      seekTo(win.startSec);
+      return;
+    }
     const optS = clip.optimalStartSec != null ? clamp(clip.optimalStartSec, 0, Math.max(0, dur - MIN_TRIM_SPAN_SEC)) : 0;
     const optE =
       clip.optimalEndSec != null && clip.optimalEndSec > optS + MIN_TRIM_SPAN_SEC
@@ -858,7 +984,7 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
       autoTrimApplied: clip.optimalStartSec != null && clip.optimalEndSec != null,
     });
     seekTo(round1(optS));
-  }, [clip.optimalEndSec, clip.optimalStartSec, onResetAuto, onTrimChange, seekTo]);
+  }, [clip.optimalEndSec, clip.optimalStartSec, effectiveSpeechDur, onResetAuto, onTrimChange, seekTo]);
 
   // Pointer drag handlers for scrubber track, left handle ("От"), right handle ("До"), and window drag
   const clientXToSec = useCallback((clientX: number): number => {
@@ -875,19 +1001,20 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
       const t = clientXToSec(clientX);
       const dur = durationRef.current;
       if (target === "scrub") {
-        seekTo(round1(t));
+        seekTo(round2(t));
       } else if (target === "start") {
-        const nextStart = round1(clamp(t, 0, Math.max(0, trimEndRef.current - MIN_TRIM_SPAN_SEC)));
+        const nextStart = round2(clamp(t, 0, Math.max(0, trimEndRef.current - MIN_TRIM_SPAN_SEC)));
         commitManualTrim(nextStart, trimEndRef.current);
         seekTo(nextStart);
       } else if (target === "end") {
-        const nextEnd = round1(clamp(t, Math.min(dur, trimStartRef.current + MIN_TRIM_SPAN_SEC), dur));
+        const nextEnd = round2(clamp(t, Math.min(dur, trimStartRef.current + MIN_TRIM_SPAN_SEC), dur));
         commitManualTrim(trimStartRef.current, nextEnd);
         seekTo(nextEnd);
       } else if (target === "window") {
         const { offsetSec, spanSec } = windowDragOffsetRef.current;
-        const nextStart = round1(clamp(t - offsetSec, 0, Math.max(0, dur - spanSec)));
-        const nextEnd = round1(Math.min(dur, nextStart + spanSec));
+        const clampedSpan = Math.min(dur, Math.max(MIN_TRIM_SPAN_SEC, spanSec));
+        const nextStart = round2(clamp(t - offsetSec, 0, Math.max(0, dur - clampedSpan)));
+        const nextEnd = round2(Math.min(dur, nextStart + clampedSpan));
         commitManualTrim(nextStart, nextEnd);
         seekTo(nextStart);
       }
@@ -900,6 +1027,9 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
       e.preventDefault();
       e.stopPropagation();
       pausePlayback();
+      if (target === "start" || target === "end") {
+        userResizedHandlesRef.current = true;
+      }
       dragModeRef.current = target;
       setActiveDrag(target);
       if (target === "window") {
@@ -1360,24 +1490,44 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
               <div className="clip-trim-dim left" style={{ width: `${startPct}%` }} />
               <div className="clip-trim-dim right" style={{ width: `${Math.max(0, 100 - endPct)}%` }} />
 
-              {/* Selected active range box */}
+              {/* Selected active range box — grab ANYWHERE inside the red frame to slide it smoothly! */}
               <div
-                className="clip-trim-selection"
+                className={`clip-trim-selection ${activeDrag === "window" ? "is-moving" : ""}`}
                 style={{
                   left: `${startPct}%`,
                   width: `${Math.max(0.5, endPct - startPct)}%`,
                 }}
               >
-                {/* Top bar slides the entire selected window left/right */}
+                {/* Full-area draggable red body slides the entire selected window left/right */}
+                <div
+                  id="clip-trim-selection-body"
+                  className="clip-trim-selection-body"
+                  onPointerDown={(e) => beginDrag("window", e)}
+                  onPointerMove={handleDragMove}
+                  onPointerUp={endDrag}
+                  onPointerCancel={endDrag}
+                  title="Хвани червената рамка и я плъзни наляво/надясно, за да избереш точния момент"
+                >
+                  {endPct - startPct >= 14 && (
+                    <span className="clip-trim-selection-drag-hint">
+                      ⇄ {activeDrag === "window" ? `${clampedStart.toFixed(1)}–${clampedEnd.toFixed(1)}s` : "Хвани и плъзни"}
+                    </span>
+                  )}
+                </div>
+
+                {/* Top pill also slides the entire selected window left/right */}
                 <div
                   className="clip-trim-window-mover"
                   onPointerDown={(e) => beginDrag("window", e)}
                   onPointerMove={handleDragMove}
                   onPointerUp={endDrag}
                   onPointerCancel={endDrag}
-                  title="Плъзни, за да преместиш целия избран интервал"
+                  title="Хвани и плъзни, за да преместиш целия избран интервал"
                 >
-                  <span>{selectedSpan.toFixed(1)}s</span>
+                  <span>
+                    ⇄ {selectedSpan.toFixed(1)}s
+                    {isMatchedToSpeech && effectiveSpeechDur ? " • по говора" : ""}
+                  </span>
                 </div>
 
                 {/* Left trim handle ("От") */}
@@ -1426,6 +1576,28 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
                 <span className="clip-trim-playhead-knob" />
               </div>
             </div>
+
+            {effectiveSpeechDur && speechWindowInfo && (
+              <div className="clip-trim-speech-hint">
+                <span>
+                  {speechWindowInfo.clampedToClip ? (
+                    <>
+                      🎙️ Говоренето е <strong>{effectiveSpeechDur.toFixed(1)}s</strong> (клипът е{" "}
+                      <strong>{safeDur.toFixed(1)}s</strong> — избран е целият; при Slow-Mo се разтяга).
+                    </>
+                  ) : (
+                    <>
+                      ⇄ Хвани <strong>червения прозорец</strong> и го плъзни — дължината е точно колкото
+                      говоренето (<strong>{speechWindowInfo.targetSpanSec.toFixed(1)}s</strong>
+                      {Math.abs(effectiveSpeed - 1.0) >= 0.04
+                        ? ` @ ${effectiveSpeed.toFixed(2).replace(/\.?0+$/, "")}× = ${effectiveSpeechDur.toFixed(1)}s`
+                        : ""}
+                      ).
+                    </>
+                  )}
+                </span>
+              </div>
+            )}
 
             {/* AI-Recognized Keyframe Moment Jump Chips */}
             {keyframeJumpPoints.length > 1 && (
@@ -1562,7 +1734,7 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
                           key={preset.label}
                           type="button"
                           className={`clip-trim-speed-chip ${preset.kind} ${isActive ? "active" : ""}`}
-                          onClick={() => onSpeedChange(preset.value)}
+                          onClick={() => handleSpeedSelect(preset.value)}
                           title={
                             preset.value === undefined
                               ? "Автоматична скорост според текста"
@@ -1591,7 +1763,7 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
                       onChange={(e) => {
                         const val = Number(e.target.value);
                         if (Number.isFinite(val)) {
-                          onSpeedChange(clampShotSpeed(val));
+                          handleSpeedSelect(clampShotSpeed(val));
                         }
                       }}
                       className="clip-trim-speed-slider"
@@ -1648,8 +1820,9 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
                   onChange={(e) => {
                     const val = Number(e.target.value);
                     if (!Number.isFinite(val)) return;
+                    userResizedHandlesRef.current = true;
                     const curEnd = trimEndRef.current;
-                    const nextS = round1(clamp(val, 0, Math.max(0, curEnd - MIN_TRIM_SPAN_SEC)));
+                    const nextS = round2(clamp(val, 0, Math.max(0, curEnd - MIN_TRIM_SPAN_SEC)));
                     commitManualTrim(nextS, curEnd);
                     seekTo(nextS);
                   }}
@@ -1670,8 +1843,9 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
                   onChange={(e) => {
                     const val = Number(e.target.value);
                     if (!Number.isFinite(val)) return;
+                    userResizedHandlesRef.current = true;
                     const curStart = trimStartRef.current;
-                    const nextE = round1(
+                    const nextE = round2(
                       clamp(val, Math.min(durationRef.current, curStart + MIN_TRIM_SPAN_SEC), durationRef.current),
                     );
                     commitManualTrim(curStart, nextE);
@@ -1687,6 +1861,17 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
             </div>
 
             <div className="clip-trim-footer-actions">
+              {effectiveSpeechDur && speechWindowInfo && (
+                <button
+                  type="button"
+                  id="btn-trim-match-speech"
+                  className={`btn btn-sm ${isMatchedToSpeech ? "btn-secondary" : "btn-primary"}`}
+                  onClick={handleSnapToSpeechLength}
+                  title="Нагласи червения прозорец точно колкото е дължината на говоренето за този кадър"
+                >
+                  <Mic size={12} /> По говора ({speechWindowInfo.targetSpanSec.toFixed(1)}s)
+                </button>
+              )}
               <button
                 type="button"
                 id="btn-trim-full-clip"

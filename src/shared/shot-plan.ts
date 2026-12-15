@@ -58,11 +58,70 @@ export function formatSpeedLabelBg(speed?: number | null): string {
   return `${text}×`;
 }
 
+/**
+ * Estimates spoken duration in seconds for a Bulgarian narration block (~2.45 words/sec +
+ * natural comma/sentence pauses), used as default selection length before TTS audio is synthesized.
+ */
+export function estimateRowSpeechDurationSec(text: string): number {
+  const clean = (text || "").replace(/\s+/g, " ").trim();
+  if (!clean) return 0;
+  const words = clean.split(/\s+/).filter(Boolean).length;
+  if (words === 0) return 0;
+  const commas = (clean.match(/[,;:—–]/g) || []).length;
+  const extraStops = Math.max(0, (clean.match(/[.!?…]/g) || []).length - 1);
+  return Math.max(0.5, Math.round((words / 2.45 + commas * 0.12 + extraStops * 0.18) * 100) / 100);
+}
+
+/**
+ * Computes the default draggable trim window `[startSec, endSec]` whose playback duration at `speed`
+ * matches `speechDurationSec` exactly (`(endSec - startSec) / speed === speechDurationSec`, clamped
+ * cleanly to `[0, clipDurationSec]`), anchored around `anchorCenterSec` (the AI-selected best moment).
+ */
+export function computeSpeechMatchedTrimWindow(params: {
+  clipDurationSec: number;
+  speechDurationSec: number;
+  speed?: number;
+  anchorCenterSec?: number;
+  minSpanSec?: number;
+}): { startSec: number; endSec: number; targetSpanSec: number; clampedToClip: boolean } {
+  const round2 = (v: number) => Math.round(v * 100) / 100;
+  const dur = Math.max(0.4, Number.isFinite(params.clipDurationSec) ? params.clipDurationSec : 0.4);
+  const minSpan = Math.max(0.25, params.minSpanSec ?? 0.3);
+  const speed =
+    typeof params.speed === "number" && Number.isFinite(params.speed)
+      ? clampShotSpeed(params.speed)
+      : 1.0;
+  const speechDur =
+    Number.isFinite(params.speechDurationSec) && params.speechDurationSec > 0
+      ? params.speechDurationSec
+      : dur;
+
+  const rawSpan = Math.max(minSpan, speechDur * speed);
+  const clampedToClip = rawSpan >= dur - 0.02;
+  const targetSpanSec = clampedToClip ? round2(dur) : round2(Math.min(dur, rawSpan));
+
+  if (clampedToClip) {
+    return { startSec: 0, endSec: round2(dur), targetSpanSec, clampedToClip: true };
+  }
+
+  let startSec: number;
+  if (typeof params.anchorCenterSec === "number" && Number.isFinite(params.anchorCenterSec)) {
+    startSec = Math.max(0, Math.min(dur - targetSpanSec, params.anchorCenterSec - targetSpanSec / 2));
+  } else {
+    // Gentle 0.2s head offset on longer clips avoids start-of-recording hand shake
+    startSec = dur >= targetSpanSec + 0.5 ? 0.2 : 0;
+  }
+  startSec = round2(startSec);
+  const endSec = round2(Math.min(dur, startSec + targetSpanSec));
+  return { startSec, endSec, targetSpanSec, clampedToClip: false };
+}
+
 type TimelineParams = Parameters<typeof buildAllClipsTimeline>[0];
 
 /** Builds the automatic plan: which clip the director currently shows for each spoken block. */
 export function buildAutoShotPlan(params: Omit<TimelineParams, "shotPlan">): ShotPlanRow[] {
   const timeline = buildAllClipsTimeline({ ...params, shotPlan: undefined });
+  const clipById = new Map(params.clips.map((c) => [c.clipId, c] as const));
   const rows: ShotPlanRow[] = [];
   const bySlot = new Map<number, ShotPlanRow>();
   for (const seg of timeline.segments) {
@@ -70,15 +129,24 @@ export function buildAutoShotPlan(params: Omit<TimelineParams, "shotPlan">): Sho
     let row = bySlot.get(seg.narrationSlot);
     if (!row) {
       const tag = seg.shotTag as PhotoShotTag | undefined;
+      const cleanText = seg.narrationText.trim();
+      const clip = clipById.get(seg.clipId);
+      const speechDur = estimateRowSpeechDurationSec(cleanText);
+      const speechWin = computeSpeechMatchedTrimWindow({
+        clipDurationSec: clip?.duration ?? Math.max(seg.endSec, 0.4),
+        speechDurationSec: speechDur > 0 ? speechDur : Math.max(0.5, seg.outEnd - seg.outStart),
+        speed: 1.0,
+        anchorCenterSec: (seg.startSec + seg.endSec) / 2,
+      });
       row = {
         id: `shot-${seg.narrationSlot}`,
         clipIds: [],
-        text: seg.narrationText.trim(),
-        autoText: seg.narrationText.trim(),
+        text: cleanText,
+        autoText: cleanText,
         zone: seg.zone,
         label: tag ? PHOTO_SHOT_LABELS_BG[tag] : undefined,
-        autoTrimStartSec: seg.startSec,
-        autoTrimEndSec: seg.endSec,
+        autoTrimStartSec: speechWin.startSec,
+        autoTrimEndSec: speechWin.endSec,
         autoSpeed: seg.speed,
       };
       bySlot.set(seg.narrationSlot, row);

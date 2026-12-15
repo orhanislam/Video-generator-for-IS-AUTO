@@ -4440,16 +4440,67 @@ a {
   bottom: -1px;
   border-top: 3px solid var(--brand-crimson);
   border-bottom: 3px solid var(--brand-crimson);
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.14);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.16);
   pointer-events: none;
+  z-index: 2;
+}
+
+.clip-trim-selection.is-moving {
+  box-shadow:
+    inset 0 0 0 1.5px rgba(255, 255, 255, 0.35),
+    0 0 18px rgba(220, 38, 38, 0.45);
+}
+
+.clip-trim-selection-body {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: auto;
+  cursor: grab;
+  touch-action: none;
+  background: rgba(220, 38, 38, 0.1);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 120ms ease;
+}
+
+.clip-trim-selection-body:hover {
+  background: rgba(220, 38, 38, 0.18);
+}
+
+.clip-trim-selection-body:active,
+.clip-trim-selection.is-moving .clip-trim-selection-body {
+  cursor: grabbing;
+  background: rgba(220, 38, 38, 0.25);
+}
+
+.clip-trim-selection-drag-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(9, 11, 16, 0.62);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  color: rgba(255, 255, 255, 0.92);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  pointer-events: none;
+  max-width: calc(100% - 18px);
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .clip-trim-window-mover {
   position: absolute;
-  top: -12px;
-  left: 14px;
-  right: 14px;
-  height: 18px;
+  top: -13px;
+  left: 10px;
+  right: 10px;
+  height: 19px;
+  z-index: 4;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -4463,15 +4514,32 @@ a {
 }
 
 .clip-trim-window-mover span {
-  padding: 0 6px;
+  padding: 0 7px;
   border-radius: 999px;
   background: var(--brand-crimson);
   color: #fff;
   font-family: var(--font-mono);
   font-size: 10px;
   font-weight: 800;
-  line-height: 16px;
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+  line-height: 17px;
+  white-space: nowrap;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.5);
+}
+
+.clip-trim-speech-hint {
+  font-size: 11px;
+  color: var(--text-secondary);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 14px;
+}
+
+.clip-trim-speech-hint strong {
+  color: var(--text-primary);
+  font-family: var(--font-mono);
 }
 
 .clip-trim-handle {
@@ -4486,7 +4554,7 @@ a {
   cursor: ew-resize;
   pointer-events: auto;
   touch-action: none;
-  z-index: 4;
+  z-index: 6;
   transition: background 120ms ease, transform 120ms ease;
 }
 

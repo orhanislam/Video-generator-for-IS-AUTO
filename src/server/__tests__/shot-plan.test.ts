@@ -11,7 +11,9 @@ import {
   buildAutoShotPlan,
   clearShotPlanRowSpeed,
   clearShotPlanRowTrim,
+  computeSpeechMatchedTrimWindow,
   duplicateShotPlanRow,
+  estimateRowSpeechDurationSec,
   evaluateShotRowMatch,
   findDuplicateShotPlanRowIndices,
   formatShotPlanAsText,
@@ -1001,6 +1003,76 @@ function testButterSmoothServerFfmpegFilters() {
   console.log("   ✔ FFmpeg optical-flow Slow-Mo & pre-decimation shutter-blur Fast-Mo filters verified.");
 }
 
+function testSpeechMatchedDefaultTrimWindows() {
+  console.log("17. Default red trim window matches exact speech duration (1x, Slow-Mo, Fast-Mo, short clips)...");
+
+  // 1.0x: 3.0s speech on 10.0s clip centered around 5.0s -> [3.5s .. 6.5s] (span = 3.0s)
+  const w1x = computeSpeechMatchedTrimWindow({
+    clipDurationSec: 10.0,
+    speechDurationSec: 3.0,
+    speed: 1.0,
+    anchorCenterSec: 5.0,
+  });
+  assert.equal(w1x.clampedToClip, false);
+  assert.equal(w1x.targetSpanSec, 3.0);
+  assert.equal(w1x.startSec, 3.5);
+  assert.equal(w1x.endSec, 6.5);
+
+  // 0.5x Slow-Mo: 3.0s speech only needs 1.5s source footage -> [4.25s .. 5.75s] (1.5s / 0.5 = 3.0s)
+  const wSlow = computeSpeechMatchedTrimWindow({
+    clipDurationSec: 10.0,
+    speechDurationSec: 3.0,
+    speed: 0.5,
+    anchorCenterSec: 5.0,
+  });
+  assert.equal(wSlow.clampedToClip, false);
+  assert.equal(wSlow.targetSpanSec, 1.5);
+  assert.equal(wSlow.startSec, 4.25);
+  assert.equal(wSlow.endSec, 5.75);
+
+  // 2.0x Fast-Mo: 3.0s speech needs 6.0s source footage -> [2.0s .. 8.0s] (6.0s / 2.0 = 3.0s)
+  const wFast = computeSpeechMatchedTrimWindow({
+    clipDurationSec: 10.0,
+    speechDurationSec: 3.0,
+    speed: 2.0,
+    anchorCenterSec: 5.0,
+  });
+  assert.equal(wFast.clampedToClip, false);
+  assert.equal(wFast.targetSpanSec, 6.0);
+  assert.equal(wFast.startSec, 2.0);
+  assert.equal(wFast.endSec, 8.0);
+
+  // Short clip (2.2s) with 3.5s speech at 1.0x -> clamps cleanly to [0 .. 2.2s]
+  const wShort = computeSpeechMatchedTrimWindow({
+    clipDurationSec: 2.2,
+    speechDurationSec: 3.5,
+    speed: 1.0,
+  });
+  assert.equal(wShort.clampedToClip, true);
+  assert.equal(wShort.startSec, 0);
+  assert.equal(wShort.endSec, 2.2);
+
+  // buildAutoShotPlan defaults autoTrimStartSec/autoTrimEndSec to exact speech length on long clips!
+  const longClip = makeClip(0, { duration: 12.0, zone: "exterior", shotTag: "ext_front_34" });
+  const shortLine = "Вижте агресивната предна част."; // 4 words -> ~1.63s speech
+  const plan = buildAutoShotPlan({
+    clips: [longClip],
+    voiceConfig: DEFAULT_VOICE_MIX_CONFIG,
+    carSoundConfig: DEFAULT_CAR_SOUND_CONFIG,
+    ttsDurationSec: 4,
+    outroEnabled: false,
+    voiceoverText: shortLine,
+  });
+  assert.ok(plan.length >= 1);
+  const expectedSpeech = estimateRowSpeechDurationSec(plan[0].text);
+  const autoSpan = (plan[0].autoTrimEndSec ?? 0) - (plan[0].autoTrimStartSec ?? 0);
+  assert.ok(
+    Math.abs(autoSpan - expectedSpeech) < 0.05,
+    `Expected default autoTrim span (${autoSpan.toFixed(2)}s) to equal exact speech duration (${expectedSpeech.toFixed(2)}s), NOT full 12s clip`,
+  );
+  console.log("   ✔ Speech-matched default draggable red trim windows verified.");
+}
+
 testAutoPlanCoversWholeScript();
 testUserForcedPlanWins();
 testReorderAndEditText();
@@ -1017,4 +1089,5 @@ testEveryShotTemplateMatchesItsOwnTagAndMidSentenceJoin();
 testButterSmoothSlowMoAndFastMoTimelineLocks();
 testPerShotNarrationWindowSlicing();
 testButterSmoothServerFfmpegFilters();
+testSpeechMatchedDefaultTrimWindows();
 console.log("\nAll shot-plan tests passed.");

@@ -18,6 +18,8 @@ import {
 import { useState } from "react";
 import { PHOTO_SHOT_LABELS_BG } from "../../shared/photo-shot-tags";
 import {
+  computeSpeechMatchedTrimWindow,
+  estimateRowSpeechDurationSec,
   evaluateShotRowMatch,
   findDuplicateShotPlanRowIndices,
   formatShotPlanAsText,
@@ -54,10 +56,9 @@ function clipLabel(c: LoadedDirectorClip): string {
   return `Клип ${c.clipIndex + 1}${tag ? ` • ${tag}` : ""}`;
 }
 
-/** Estimated spoken seconds for a text block (same 2.45 words/sec heuristic as the script editor). */
+/** Estimated spoken seconds for a text block (matches the player's default red-window length). */
 function estSeconds(text: string): number {
-  const words = text.trim().split(/\s+/).filter(Boolean).length;
-  return Math.round((words / 2.45) * 10) / 10;
+  return estimateRowSpeechDurationSec(text);
 }
 
 /**
@@ -237,16 +238,36 @@ export function ShotPlanEditor(props: ShotPlanEditorProps) {
             typeof row.trimStartSec === "number" &&
             typeof row.trimEndSec === "number" &&
             row.trimEndSec > row.trimStartSec + 0.25;
+          const rowSpeedForPreview =
+            typeof row.speed === "number" && Number.isFinite(row.speed)
+              ? row.speed
+              : typeof main?.customSpeed === "number" && Number.isFinite(main.customSpeed)
+                ? main.customSpeed
+                : 1.0;
+          const speechDefaultWin =
+            !hasRowCustomTrim && main && dur > 0
+              ? computeSpeechMatchedTrimWindow({
+                  clipDurationSec: main.duration,
+                  speechDurationSec: dur,
+                  speed: rowSpeedForPreview,
+                  anchorCenterSec:
+                    row.autoTrimStartSec != null && row.autoTrimEndSec != null
+                      ? (row.autoTrimStartSec + row.autoTrimEndSec) / 2
+                      : main.optimalStartSec != null && main.optimalEndSec != null
+                        ? (main.optimalStartSec + main.optimalEndSec) / 2
+                        : undefined,
+                })
+              : null;
           const displaySrcStart = hasRowCustomTrim
             ? row.trimStartSec!
             : main?.manualTrimLocked
               ? main.trimStartSec
-              : (row.autoTrimStartSec ?? main?.trimStartSec ?? 0);
+              : (speechDefaultWin?.startSec ?? row.autoTrimStartSec ?? main?.trimStartSec ?? 0);
           const displaySrcEnd = hasRowCustomTrim
             ? row.trimEndSec!
             : main?.manualTrimLocked
               ? main.trimEndSec
-              : (row.autoTrimEndSec ?? main?.trimEndSec ?? main?.duration ?? 0);
+              : (speechDefaultWin?.endSec ?? row.autoTrimEndSec ?? main?.trimEndSec ?? main?.duration ?? 0);
           return (
             <div
               key={row.id}
