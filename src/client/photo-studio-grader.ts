@@ -14,6 +14,7 @@
 import type { CarPhotoSemanticMasks } from "./photo-studio-masking";
 
 export type PhotoStudioPresetId =
+  | "natural_true_color"
   | "is_auto_signature"
   | "mobile_bg_boost"
   | "showroom_crisp"
@@ -60,6 +61,32 @@ export interface PhotoStudioPresetSpec {
 }
 
 export const PHOTO_STUDIO_PRESETS: Record<PhotoStudioPresetId, PhotoStudioPresetSpec> = {
+  natural_true_color: {
+    id: "natural_true_color",
+    nameBg: "🌿 Естествен Цвят",
+    taglineBg: "100% реални натурални цветове без стилизация — чист дневен баланс, меки сенки и натурална острота",
+    swatches: ["#334155", "#22c55e", "#f8fafc"],
+    exposure: 0.02,
+    contrast: 1.04,
+    highlights: -0.1,
+    shadows: 0.14,
+    temperature: 0.0,
+    tint: 0.0,
+    vibrance: 0.06,
+    saturation: 1.0,
+    filmic: 0.26,
+    vignette: 0.0,
+    shadowTintRgb: [0, 0, 0],
+    highlightTintRgb: [0, 0, 0],
+    defaultCarPop: 0.26,
+    defaultBgSeparation: 0.06,
+    defaultSkyDrama: 0.12,
+    defaultGroundAnchor: 0.04,
+    defaultDehaze: 0.12,
+    defaultSharpness: 0.34,
+    defaultFoliageCalm: 0.0,
+    defaultOvercastSkyRescue: 0.0,
+  },
   is_auto_signature: {
     id: "is_auto_signature",
     nameBg: "IS AUTO Signature Pro",
@@ -271,6 +298,7 @@ export const PHOTO_STUDIO_PRESETS: Record<PhotoStudioPresetId, PhotoStudioPreset
 };
 
 export const PHOTO_STUDIO_PRESET_LIST: PhotoStudioPresetSpec[] = [
+  PHOTO_STUDIO_PRESETS.natural_true_color,
   PHOTO_STUDIO_PRESETS.is_auto_signature,
   PHOTO_STUDIO_PRESETS.mobile_bg_boost,
   PHOTO_STUDIO_PRESETS.showroom_crisp,
@@ -304,9 +332,9 @@ export interface PhotoStudioEditSettings {
 }
 
 export function createDefaultPhotoEditSettings(
-  presetId: PhotoStudioPresetId = "is_auto_signature",
+  presetId: PhotoStudioPresetId = "natural_true_color",
 ): PhotoStudioEditSettings {
-  const spec = PHOTO_STUDIO_PRESETS[presetId];
+  const spec = PHOTO_STUDIO_PRESETS[presetId] || PHOTO_STUDIO_PRESETS.natural_true_color;
   return {
     preset: presetId,
     backdropMode: "selective_grade",
@@ -385,15 +413,16 @@ export function resolvePhotoStudioUniforms(
   const isInterior = masks.shotZone === "interior";
   const effectivePresetId: PhotoStudioPresetId =
     isInterior && settings.preset === "is_auto_signature" ? "interior_luxury" : settings.preset;
-  const spec = PHOTO_STUDIO_PRESETS[effectivePresetId] || PHOTO_STUDIO_PRESETS.is_auto_signature;
+  const spec = PHOTO_STUDIO_PRESETS[effectivePresetId] || PHOTO_STUDIO_PRESETS.natural_true_color;
+  const isNatural = effectivePresetId === "natural_true_color";
   const k = clamp(settings.intensity, 0, 1.35);
   const tel = masks.telemetry;
 
-  const autoEv = settings.autoToneEnabled ? tel.autoExposureEv * 0.78 : 0;
-  const autoSh = settings.autoToneEnabled ? tel.autoShadows * 0.65 : 0;
-  const autoHi = settings.autoToneEnabled ? tel.autoHighlights * 0.65 : 0;
-  const autoTemp = settings.autoToneEnabled ? tel.autoTemperature * 0.72 : 0;
-  const autoTint = settings.autoToneEnabled ? tel.autoTint * 0.72 : 0;
+  const autoEv = settings.autoToneEnabled ? tel.autoExposureEv * (isNatural ? 0.55 : 0.78) : 0;
+  const autoSh = settings.autoToneEnabled ? tel.autoShadows * (isNatural ? 0.5 : 0.65) : 0;
+  const autoHi = settings.autoToneEnabled ? tel.autoHighlights * (isNatural ? 0.5 : 0.65) : 0;
+  const autoTemp = settings.autoToneEnabled ? tel.autoTemperature * (isNatural ? 0.62 : 0.72) : 0;
+  const autoTint = settings.autoToneEnabled ? tel.autoTint * (isNatural ? 0.62 : 0.72) : 0;
 
   const carPop = clamp01(settings.carPop) * Math.min(1.15, k);
   const bgSep =
@@ -450,19 +479,22 @@ export function resolvePhotoStudioUniforms(
       spec.highlightTintRgb[1] * k,
       spec.highlightTintRgb[2] * k,
     ],
-    carClarity: clamp(0.1 + carPop * 0.42, 0, 0.64),
+    carClarity: isNatural
+      ? clamp(0.04 + carPop * 0.28, 0, 0.48)
+      : clamp(0.1 + carPop * 0.42, 0, 0.64),
     casStrength: clamp(sharpness * 0.85, 0, 0.9),
     dehazeStrength: clamp(dehaze * 0.55, 0, 0.65),
     foliageCalm: clamp(foliageCalm, 0, 1),
-    carExposureBoost: isInterior ? carPop * 0.05 : carPop * 0.09,
-    carShadowBoost: carPop * 0.22,
-    carVibranceBoost: carPop * 0.16,
-    carGlareCut: clamp(carPop * 0.18 + dehaze * 0.22, 0, 0.44),
+    carExposureBoost: isInterior ? carPop * 0.05 : carPop * (isNatural ? 0.05 : 0.09),
+    carShadowBoost: carPop * (isNatural ? 0.16 : 0.22),
+    carVibranceBoost: carPop * (isNatural ? 0.06 : 0.16),
+    carGlareCut: clamp(carPop * (isNatural ? 0.1 : 0.18) + dehaze * 0.22, 0, 0.44),
     bgExposureDrop: bgSep * 0.22,
     bgDesaturation: bgSep * 0.28,
-    bgBlurRadiusPx: effectiveBackdropCode > 0 || isInterior ? 0 : bgSep * 3.8 * scaleFactor,
+    bgBlurRadiusPx:
+      effectiveBackdropCode > 0 || isInterior || bgSep < 0.08 ? 0 : bgSep * 3.8 * scaleFactor,
     skyExposureDrop: skyDrama * (0.16 + tel.autoSkyRecovery * 0.24),
-    skyBlueBoost: isInterior ? 0 : skyDrama * 0.26,
+    skyBlueBoost: isInterior || isNatural ? 0 : skyDrama * 0.26,
     overcastSkyRescue: clamp(overcastSkyRescue, 0, 0.88),
     groundGradient: gndAnchor * 0.26,
     contactShadowAnchor: gndAnchor * 0.34,

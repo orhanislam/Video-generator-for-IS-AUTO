@@ -304,8 +304,26 @@ async function runTests() {
     "Interior cabin photos must automatically stay protected from exterior showroom floor cutout!",
   );
 
-  console.log("6. Testing All 8 Pro Presets, 5 Virtual Showrooms, CAS/Dehaze & Live Histogram...");
-  assert.equal(PHOTO_STUDIO_PRESET_LIST.length, 8, "Must provide all 8 curated automotive presets");
+  console.log("6. Testing Natural True-Color Filter, All 9 Presets, 5 Showrooms & Live Histogram...");
+  assert.equal(PHOTO_STUDIO_PRESET_LIST.length, 9, "Must provide all 9 curated automotive presets including Natural True-Color");
+  assert.equal(
+    PHOTO_STUDIO_PRESET_LIST[0].id,
+    "natural_true_color",
+    "Natural True-Color (Естествен Цвят) must be the #1 first preset",
+  );
+  const natDefault = createDefaultPhotoEditSettings();
+  assert.equal(natDefault.preset, "natural_true_color", "Default Photo Studio preset must be natural_true_color");
+  const natUniforms = resolvePhotoStudioUniforms(natDefault, extMasks, extH);
+  assert.deepEqual(natUniforms.shadowTintRgb, [0, 0, 0], "Natural filter must apply zero artificial shadow color tint");
+  assert.deepEqual(natUniforms.highlightTintRgb, [0, 0, 0], "Natural filter must apply zero artificial highlight color tint");
+  assert.equal(natUniforms.vignette, 0, "Natural filter must not darken corners with vignette");
+  assert.equal(natUniforms.overcastSkyRescue, 0, "Natural filter must not paint artificial sky color");
+  assert.equal(natUniforms.foliageCalm, 0, "Natural filter must preserve natural green foliage tones");
+  assert.equal(natUniforms.bgBlurRadiusPx, 0, "Natural filter must not artificially blur the real background");
+
+  const natOut = applyMaskedPhotoGradeCpuRgba(extRgba, extW, extH, extMasks, natUniforms, "edited");
+  assert.equal(natOut.length, extRgba.length);
+
   const allBackdrops: PhotoBackdropMode[] = [
     "selective_grade",
     "studio_architectural",
@@ -403,7 +421,14 @@ async function runTests() {
       "image_fast must prioritize gemini-3.1-flash-image",
     );
 
-    assert.equal(PHOTO_STUDIO_AI_SCENE_LIST.length, 6);
+    assert.equal(PHOTO_STUDIO_AI_SCENE_LIST.length, 7);
+    assert.equal(PHOTO_STUDIO_AI_SCENE_LIST[0].id, "natural_color_pro");
+    const pNatural = buildPhotoStudioAiPrompt({
+      sceneId: "natural_color_pro",
+      shotZone: "exterior",
+    });
+    assert.ok(pNatural.includes("do NOT replace the background"));
+
     const pExterior = buildPhotoStudioAiPrompt({
       sceneId: "dealership_luxury_showroom",
       shotZone: "exterior",

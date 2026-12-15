@@ -502,7 +502,7 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
     async (incoming: Array<{ blob: Blob; name: string }>) => {
       if (!incoming.length) return;
 
-      const defaultSettings = createDefaultPhotoEditSettings("is_auto_signature");
+      const defaultSettings = createDefaultPhotoEditSettings("natural_true_color");
       const staged: StudioPhotoItem[] = incoming.map((entry, idx) => ({
         id: `photo_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 7)}`,
         originalName: entry.name || `car_photo_${idx + 1}.jpg`,
@@ -545,7 +545,7 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
         }
 
         setBatchBusyMessage(
-          `AI Маскиране (RMBG-1.4) & Pro Color Grading (${i + 1} / ${staged.length}): ${current.originalName}`,
+          `AI Маскиране (RMBG-1.4) & Естествен Цвят (${i + 1} / ${staged.length}): ${current.originalName}`,
         );
 
         setItems((prev) =>
@@ -561,8 +561,7 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
             { preferNeuralAi: true },
           );
 
-          const autoPresetId: PhotoStudioPresetId =
-            masks.shotZone === "interior" ? "interior_luxury" : "is_auto_signature";
+          const autoPresetId: PhotoStudioPresetId = "natural_true_color";
           const tunedSettings = createDefaultPhotoEditSettings(autoPresetId);
           const defaultExtras = createDefaultCompositionExtras();
 
@@ -1680,6 +1679,43 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
                   </div>
                 </div>
 
+                {/* 1-Click Quick Color Filter Strip (Natural True-Color + Pro Presets) */}
+                <div
+                  className="photo-quick-filter-bar"
+                  id="photo-quick-filter-bar"
+                  role="group"
+                  aria-label="Бърз избор на цветен филтър"
+                >
+                  <span className="photo-quick-filter-label">Филтър:</span>
+                  <div className="photo-quick-filter-chips">
+                    {PHOTO_STUDIO_PRESET_LIST.map((preset) => {
+                      const isActive =
+                        !activeItem.useAiEnhanced && activeItem.settings.preset === preset.id;
+                      return (
+                        <button
+                          key={preset.id}
+                          id={`btn-quick-filter-${preset.id}`}
+                          type="button"
+                          className={`photo-quick-filter-chip ${isActive ? "active" : ""}`}
+                          onClick={() => {
+                            if (activeItem.useAiEnhanced) {
+                              updateActiveItemState(() => ({ useAiEnhanced: false }), false);
+                            }
+                            handleSelectPreset(preset.id);
+                          }}
+                          title={preset.taglineBg}
+                        >
+                          <i
+                            className="photo-quick-filter-dot"
+                            style={{ background: preset.swatches[1] }}
+                          />
+                          {preset.nameBg}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
                 {/* Main WebGL GPU + Vector Overlays Canvas Stage */}
                 <div
                   className="photo-studio-viewport"
@@ -2377,7 +2413,7 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
                     <div className="photo-inspector-heading" style={{ marginTop: 12 }}>
                       <h3>
                         <Sparkles size={14} />
-                        Pro Color Grading Стил (8)
+                        Филтър на цвета ({PHOTO_STUDIO_PRESET_LIST.length})
                       </h3>
                       <label
                         style={{

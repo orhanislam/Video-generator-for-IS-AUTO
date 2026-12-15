@@ -14,6 +14,7 @@
 import { resolveLatestGeminiModels } from "./gemini-model-resolver.js";
 
 export type PhotoStudioAiSceneId =
+  | "natural_color_pro"
   | "dealership_luxury_showroom"
   | "white_oem_cyclorama"
   | "dark_obsidian_studio"
@@ -33,6 +34,14 @@ export interface PhotoStudioAiSceneSpec {
 }
 
 export const PHOTO_STUDIO_AI_SCENES: Record<PhotoStudioAiSceneId, PhotoStudioAiSceneSpec> = {
+  natural_color_pro: {
+    id: "natural_color_pro",
+    nameBg: "🌿 Естествен Цвят (DSLR Натурален)",
+    taglineBg: "100% реално място и заводски цвят — само натурален баланс на светлината, бялото и чистота на снимката",
+    badgeBg: "ЕСТЕСТВЕН",
+    accentHex: "#22c55e",
+    recommendedZone: "any",
+  },
   dealership_luxury_showroom: {
     id: "dealership_luxury_showroom",
     nameBg: "Луксозен Шоурум (Бетон & Softbox)",
@@ -84,6 +93,7 @@ export const PHOTO_STUDIO_AI_SCENES: Record<PhotoStudioAiSceneId, PhotoStudioAiS
 };
 
 export const PHOTO_STUDIO_AI_SCENE_LIST: PhotoStudioAiSceneSpec[] = [
+  PHOTO_STUDIO_AI_SCENES.natural_color_pro,
   PHOTO_STUDIO_AI_SCENES.dealership_luxury_showroom,
   PHOTO_STUDIO_AI_SCENES.white_oem_cyclorama,
   PHOTO_STUDIO_AI_SCENES.dark_obsidian_studio,
@@ -107,7 +117,9 @@ export interface BuildPhotoStudioAiPromptOptions {
  */
 export function buildPhotoStudioAiPrompt(opts: BuildPhotoStudioAiPromptOptions): string {
   const effectiveScene: PhotoStudioAiSceneId =
-    opts.shotZone === "interior" && opts.sceneId !== "pro_outdoor_cleanup"
+    opts.shotZone === "interior" &&
+    opts.sceneId !== "pro_outdoor_cleanup" &&
+    opts.sceneId !== "natural_color_pro"
       ? "interior_detail_pro"
       : opts.sceneId;
 
@@ -131,6 +143,13 @@ export function buildPhotoStudioAiPrompt(opts: BuildPhotoStudioAiPromptOptions):
 
   let scenePrompt = "";
   switch (effectiveScene) {
+    case "natural_color_pro":
+      scenePrompt =
+        "Keep 100% of the exact real background, real location, real sky, and exact factory car color — do NOT replace the background or apply any stylized Instagram/HDR filter. " +
+        "Perform ONLY an ultra-clean, true-to-life natural DSLR RAW color develop: accurate neutral daylight white balance, " +
+        "gentle shadow detail recovery in tires/wheel wells/dark trim without washing out blacks, soft highlight roll-off on paint and windows, " +
+        "subtle optical glare reduction on glass, and crisp natural lens clarity. The result must look completely real, unedited, and authentic to human eyes.";
+      break;
     case "dealership_luxury_showroom":
       scenePrompt =
         "Place the hero car inside an ultra-clean modern European luxury car dealership showroom. " +
