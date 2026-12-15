@@ -567,6 +567,7 @@ app.post("/api/photo-studio/ai-enhance", async (req, res) => {
       replaceLicensePlate?: boolean;
       plateText?: string;
       carTitleHint?: string;
+      photoDiagnosisPrompt?: string;
       apiKeyOverride?: string;
     };
 
@@ -593,12 +594,13 @@ app.post("/api/photo-studio/ai-enhance", async (req, res) => {
       imageBase64: body.imageBase64,
       mimeType: body.mimeType || "image/jpeg",
       apiKey: geminiApiKey,
-      sceneId: body.sceneId || "dealership_luxury_showroom",
+      sceneId: body.sceneId || "natural_color_pro",
       qualityTier: body.qualityTier === "fast" ? "fast" : "pro",
       shotZone: body.shotZone === "interior" ? "interior" : "exterior",
       replaceLicensePlate: Boolean(body.replaceLicensePlate),
       plateText: body.plateText,
       carTitleHint: body.carTitleHint,
+      photoDiagnosisPrompt: body.photoDiagnosisPrompt,
     });
 
     if (!result.ok) {

@@ -358,6 +358,404 @@ export function createDefaultPhotoEditSettings(
   };
 }
 
+export interface PhotoAdaptiveDiagnosis {
+  /** Compact pill shown on batch gallery cards (e.g. "Тъмен • Облачно", "Бял • Слънце", "Интериор") */
+  shortBadgeBg: string;
+  /** Full human-readable profile title for the active stage HUD & Color tab */
+  profileTitleBg: string;
+  /** Concrete per-photo calibration notes explaining what was uniquely tuned for THIS image */
+  adjustmentsBg: string[];
+  /** Bespoke English retouch brief injected into Gemini 3 Pro Image AI prompts for this exact frame */
+  aiRetouchDirective: string;
+}
+
+function roundStep(v: number, step = 0.02): number {
+  return Number((Math.round(v / step) * step).toFixed(2));
+}
+
+/**
+ * Generates a transparent, human-readable per-photo diagnosis and bespoke Gemini AI retouch
+ * directive from the image's semantic masks and optical telemetry.
+ */
+export function diagnosePhotoAdaptiveProfile(
+  masks: CarPhotoSemanticMasks,
+): PhotoAdaptiveDiagnosis {
+  const tel = masks.telemetry;
+  const isInterior = masks.shotZone === "interior" || tel.framingType === "interior_cabin";
+
+  const paintBg =
+    tel.paintTone === "dark"
+      ? "Тъмен лак"
+      : tel.paintTone === "bright"
+        ? "Бял/Светъл лак"
+        : tel.paintColorFamily === "vivid_color"
+          ? "Наситен цвят"
+          : tel.paintColorFamily === "achromatic"
+            ? "Сив/Сребрист"
+            : "Металик лак";
+
+  const paintShortBg =
+    tel.paintTone === "dark"
+      ? "Тъмен"
+      : tel.paintTone === "bright"
+        ? "Бял/Светъл"
+        : tel.paintColorFamily === "vivid_color"
+          ? "Ярък цвят"
+          : "Металик";
+
+  const lightBgMap: Record<typeof tel.lightingCondition, string> = {
+    interior_cabin: "Интериор салон",
+    low_light: "Слаба светлина / Гараж",
+    harsh_sun: "Силно слънце / Отблясъци",
+    backlit_hdr: "Контражур (HDR)",
+    golden_hour: "Златен час / Залез",
+    hazy_flat: "Мъглив / Нисък контраст",
+    overcast_soft: "Облачен ден",
+    balanced_daylight: "Дневна светлина",
+  };
+
+  const lightShortMap: Record<typeof tel.lightingCondition, string> = {
+    interior_cabin: "Салон",
+    low_light: "Гараж/Тъмно",
+    harsh_sun: "Слънце",
+    backlit_hdr: "Контражур",
+    golden_hour: "Залез",
+    hazy_flat: "Мъгла/Плосък",
+    overcast_soft: "Облачно",
+    balanced_daylight: "Дневно",
+  };
+
+  const framingBgMap: Record<typeof tel.framingType, string> = {
+    interior_cabin: "Кабина",
+    closeup_detail: "Близък детайл",
+    wide_lot: "Широк план",
+    hero_three_quarter: "Екстериор 3/4",
+  };
+
+  let shortBadgeBg: string;
+  let profileTitleBg: string;
+  if (isInterior) {
+    shortBadgeBg =
+      masks.skyCoverage > 0.03 && tel.skyMeanLuma > 0.72
+        ? "Интериор • Прозорци"
+        : "Интериор Pro";
+    profileTitleBg =
+      masks.skyCoverage > 0.03 && tel.skyMeanLuma > 0.72
+        ? "Интериор салон • Баланс на ярки прозорци и кожа"
+        : "Интериор салон • Кожа, шевове и табло";
+  } else if (tel.framingType === "closeup_detail") {
+    shortBadgeBg = `Детайл • ${lightShortMap[tel.lightingCondition]}`;
+    profileTitleBg = `Близък детайл • ${paintBg} • ${lightBgMap[tel.lightingCondition]}`;
+  } else {
+    shortBadgeBg = `${paintShortBg} • ${lightShortMap[tel.lightingCondition]}`;
+    profileTitleBg = `${paintBg} • ${lightBgMap[tel.lightingCondition]} • ${framingBgMap[tel.framingType]}`;
+  }
+
+  const adjustmentsBg: string[] = [];
+  const aiNotes: string[] = [];
+
+  if (isInterior) {
+    adjustmentsBg.push("Без размазване на салона (0% боке)");
+    adjustmentsBg.push("Автентична кожа и детайл в сенките");
+    if (masks.skyCoverage > 0.03 && tel.skyMeanLuma > 0.72) {
+      adjustmentsBg.push("Възстановяване на прегорели прозорци");
+      aiNotes.push(
+        "This cabin photograph has bright overexposed exterior windows against a dark interior: cleanly recover window highlights to soft natural daylight while gently opening leather seat, stitching, and dashboard shadow detail.",
+      );
+    } else {
+      aiNotes.push(
+        "This is a dimly lit interior cabin shot: cleanly lift shadow detail across leather seats, door cards, steering wheel, and trim while keeping deep blacks rich and dust/glare-free on infotainment displays.",
+      );
+    }
+    if (tel.carMedianLuma < 0.3) {
+      adjustmentsBg.push("Чисто осветяване на тъмен салон");
+    }
+  } else {
+    // Paint-specific calibration explanation
+    if (tel.paintTone === "dark") {
+      adjustmentsBg.push("Запазено дълбоко черно и лак без сивеене");
+      aiNotes.push(
+        "Subject has dark glossy paint (black/dark navy/charcoal): keep the paint rich, liquid-deep, and mirror-glossy — NEVER wash it out toward gray, while opening subtle detail in alloy wheels and brake calipers.",
+      );
+    } else if (tel.paintTone === "bright") {
+      adjustmentsBg.push("Защита на бял/сребрист лак от прегаряне");
+      aiNotes.push(
+        "Subject has bright white/pearl/silver paint: strictly protect bright panel highlights from blowing out so every body crease stays sculpted, keeping pure OEM neutral white/silver with zero yellow or blue color cast.",
+      );
+    } else if (tel.paintColorFamily === "vivid_color") {
+      adjustmentsBg.push("Балансиран ярък цвят без пренасищане");
+      aiNotes.push(
+        "Subject already has a vivid factory color: enrich metallic clearcoat depth and gloss without neon oversaturation or red/yellow channel clipping.",
+      );
+    } else {
+      adjustmentsBg.push("Подсилен естествен метален блясък");
+      aiNotes.push(
+        "Subject has muted metallic paint: use circular polarizer clearcoat reflection control to make the true factory paint color pop richly and naturally.",
+      );
+    }
+
+    // Lighting-specific calibration explanation
+    switch (tel.lightingCondition) {
+      case "harsh_sun":
+        adjustmentsBg.push("CPL гасене на силни слънчеви отблясъци");
+        aiNotes.push(
+          "Shot in harsh direct sunlight with bright clearcoat speculars and dark wheel wells: tame harsh glare highlights, open shadow detail inside rims/grilles, and soften harsh contrast into 15-stop RAW smoothness.",
+        );
+        break;
+      case "low_light":
+        adjustmentsBg.push("Нощно/гаражно изсветляване без шум");
+        aiNotes.push(
+          "Underexposed dim garage or evening shot: lift exposure and shadow detail cleanly with zero color-noise amplification, neutral white balance removing tungsten/fluorescent cast, and controlled headlight/LED glare.",
+        );
+        break;
+      case "backlit_hdr":
+        adjustmentsBg.push("HDR баланс при контражур (светло небе)");
+        aiNotes.push(
+          "Backlit subject against a bright sky: recover sky highlight texture and lift shaded vehicle body panels evenly like a balanced full-frame RAW fill-flash exposure.",
+        );
+        break;
+      case "golden_hour":
+        adjustmentsBg.push("Запазена топла светлина на залеза");
+        aiNotes.push(
+          "Shot during natural golden hour: preserve the warm golden sunset light and rich rim reflections without cooling the white balance into neutral gray.",
+        );
+        break;
+      case "hazy_flat":
+        adjustmentsBg.push("Силен Dehaze & микро-контраст");
+        aiNotes.push(
+          "Flat hazy low-contrast source frame: cut atmospheric veiling haze cleanly and restore crisp clearcoat contrast and micro-clarity.",
+        );
+        break;
+      case "overcast_soft":
+        adjustmentsBg.push("CPL дълбочина при облачно осветление");
+        aiNotes.push(
+          "Soft overcast daylight with bright sky reflections on hood/glass: cut milky sky reflection veil off the paint and glass with a CPL look while keeping the real overcast sky natural.",
+        );
+        break;
+      default:
+        adjustmentsBg.push("Балансирана full-frame RAW експозиция");
+        aiNotes.push(
+          "Well-lit daylight exterior: elevate optical micro-contrast, clearcoat gloss, and natural dynamic range.",
+        );
+        break;
+    }
+
+    // Framing / optical bokeh / sharpness explanation
+    if (tel.framingType === "closeup_detail") {
+      adjustmentsBg.push("Макро острота за детайл (минимално боке)");
+      aiNotes.push(
+        "Close-up detail shot (wheel/headlight/badge/trim): keep the entire detail razor-sharp with only natural shallow macro falloff at the very edges.",
+      );
+    } else if (tel.framingType === "wide_lot") {
+      adjustmentsBg.push("Засилено f/1.8 боке за отдалечен кадър");
+      aiNotes.push(
+        "Wide parking-lot framing: apply smooth creamy full-frame f/1.8 depth-of-field bokeh to separate the hero car cleanly from distant background clutter while keeping the immediate asphalt under the tires sharp.",
+      );
+    } else {
+      adjustmentsBg.push("Перспективно f/1.8 боке на фона");
+    }
+
+    if (tel.sharpnessScore < 0.36 && tel.lightingCondition !== "low_light") {
+      adjustmentsBg.push("Допълнителна CAS острота за мек кадър");
+    } else if (tel.sharpnessScore > 0.72) {
+      adjustmentsBg.push("Фина острота (вече остър кадър)");
+    }
+  }
+
+  return {
+    shortBadgeBg,
+    profileTitleBg,
+    adjustmentsBg: adjustmentsBg.slice(0, 4),
+    aiRetouchDirective: aiNotes.join(" "),
+  };
+}
+
+/**
+ * Uniquely calibrates every single photo's sliders according to its own measured paint tone,
+ * color saturation, glare/shadow clipping, haze floor, acutance, lighting condition, and framing.
+ * Every photo receives its own tailored pro-camera setup instead of static identical defaults!
+ */
+export function createAdaptivePhotoEditSettings(
+  masks: CarPhotoSemanticMasks,
+  presetId: PhotoStudioPresetId = "natural_true_color",
+  opts?: { preserveBackdrop?: PhotoBackdropMode },
+): PhotoStudioEditSettings {
+  const base = createDefaultPhotoEditSettings(presetId);
+  const spec = PHOTO_STUDIO_PRESETS[presetId] || PHOTO_STUDIO_PRESETS.natural_true_color;
+  const tel = masks.telemetry;
+  const isInterior = masks.shotZone === "interior" || tel.framingType === "interior_cabin";
+
+  let exposureOffset = 0;
+  let contrastOffset = 0;
+  let shadowsOffset = 0;
+  let highlightsOffset = 0;
+  let temperatureOffset = 0;
+  let vibranceOffset = 0;
+  let vignetteOffset = 0;
+  let carPop = spec.defaultCarPop;
+  let bgSeparation = spec.defaultBgSeparation;
+  let skyDrama = spec.defaultSkyDrama;
+  let groundAnchor = spec.defaultGroundAnchor;
+  let dehaze = spec.defaultDehaze;
+  let sharpness = spec.defaultSharpness;
+
+  if (isInterior) {
+    // Bespoke Interior Cabin Pro Calibration: crisp leather/stitching, balanced bright windows, ZERO fake blur
+    const brightWindows = masks.skyCoverage > 0.03 && tel.skyMeanLuma > 0.72;
+    bgSeparation = 0;
+    groundAnchor = 0.06;
+    skyDrama = brightWindows ? 0.38 : 0.08;
+    carPop = clamp(Math.min(spec.defaultCarPop, 0.56), 0.44, 0.62);
+    dehaze = clamp(0.2 + tel.hazeIndex * 0.16, 0.16, 0.34);
+    sharpness = clamp(
+      0.56 + (0.5 - tel.sharpnessScore) * 0.22 - (tel.carMedianLuma < 0.24 ? 0.08 : 0),
+      0.42,
+      0.68,
+    );
+    exposureOffset = tel.carMedianLuma < 0.28 ? clamp((0.3 - tel.carMedianLuma) * 0.6, 0.04, 0.14) : 0;
+    shadowsOffset = clamp(0.08 + tel.carShadowCrushPct * 0.36, 0.06, 0.24);
+    highlightsOffset = brightWindows ? -0.22 : -0.06;
+    contrastOffset = tel.carDynamicRange < 0.42 ? 0.06 : 0.02;
+    vibranceOffset = tel.carMeanSat > 0.32 ? -0.1 : -0.06;
+    vignetteOffset = 0.02;
+  } else {
+    // 1. Paint Tone & Color Science Calibration
+    if (tel.paintTone === "dark") {
+      // Deep black / dark navy / charcoal: keep paint liquid-dark & rich, open wheel/caliper detail
+      carPop += 0.04;
+      shadowsOffset += clamp(0.04 + tel.carShadowCrushPct * 0.22, 0.04, 0.14);
+      contrastOffset += 0.02;
+      dehaze += 0.04;
+      if (tel.paintColorFamily === "achromatic") {
+        vibranceOffset -= 0.04;
+      } else if (tel.paintColorFamily === "muted_color") {
+        vibranceOffset += 0.06;
+      }
+    } else if (tel.paintTone === "bright") {
+      // White / Pearl / Silver: strictly protect highlights & panel creases, pure neutral OEM sheen
+      exposureOffset -= 0.06;
+      highlightsOffset -= clamp(0.12 + tel.carGlarePct * 0.32, 0.12, 0.24);
+      carPop -= 0.1;
+      dehaze += 0.08;
+      contrastOffset += 0.03;
+      vibranceOffset -= 0.04;
+    } else {
+      // Mid-tone paints (metallic blue, red, green, gray, bronze)
+      if (tel.paintColorFamily === "vivid_color") {
+        // Prevent red/yellow/electric-blue channel neon clipping while keeping rich glossy clearcoat
+        exposureOffset -= 0.02;
+        vibranceOffset -= 0.06;
+        carPop -= 0.03;
+      } else if (tel.paintColorFamily === "muted_color") {
+        vibranceOffset += 0.08;
+        carPop += 0.05;
+      } else {
+        // Neutral silver/gray metallic
+        vibranceOffset -= 0.02;
+        contrastOffset += 0.03;
+        dehaze += 0.04;
+      }
+    }
+
+    // 2. Lighting & Atmosphere Calibration
+    switch (tel.lightingCondition) {
+      case "low_light": {
+        const darkDeficit = clamp01((0.32 - tel.carMedianLuma) / 0.22);
+        exposureOffset += clamp(0.1 + darkDeficit * 0.14, 0.1, 0.24);
+        shadowsOffset += clamp(0.12 + darkDeficit * 0.12, 0.12, 0.24);
+        highlightsOffset -= 0.04;
+        dehaze = Math.min(dehaze, 0.22);
+        sharpness -= 0.14; // Avoid accentuating high-ISO low-light noise
+        bgSeparation *= 0.72;
+        break;
+      }
+      case "harsh_sun":
+        exposureOffset -= 0.06;
+        highlightsOffset -= clamp(0.16 + tel.carGlarePct * 0.35, 0.16, 0.28);
+        shadowsOffset += clamp(0.12 + tel.carShadowCrushPct * 0.26, 0.1, 0.22);
+        contrastOffset -= 0.06; // Smooth 15-stop RAW dynamic range instead of crunchy midday contrast
+        dehaze += 0.1;
+        break;
+      case "backlit_hdr":
+        exposureOffset += 0.08;
+        highlightsOffset -= 0.24;
+        shadowsOffset += 0.18;
+        contrastOffset -= 0.04;
+        carPop += 0.08;
+        skyDrama = Math.max(skyDrama, 0.48);
+        break;
+      case "golden_hour":
+        temperatureOffset += 0.05; // Preserve warm golden sunset glow
+        highlightsOffset -= 0.12;
+        shadowsOffset += 0.08;
+        contrastOffset += 0.03;
+        bgSeparation += 0.04;
+        break;
+      case "hazy_flat":
+        dehaze += clamp(0.16 + tel.hazeIndex * 0.28, 0.16, 0.34);
+        contrastOffset += 0.08;
+        carPop += 0.06;
+        if (tel.paintColorFamily !== "achromatic") {
+          vibranceOffset += 0.06;
+        }
+        break;
+      case "overcast_soft":
+        dehaze += clamp(0.06 + tel.hazeIndex * 0.18, 0.05, 0.18);
+        contrastOffset += 0.04;
+        highlightsOffset -= 0.06;
+        skyDrama = Math.max(skyDrama, 0.28);
+        break;
+      case "balanced_daylight":
+        highlightsOffset -= 0.06;
+        shadowsOffset += 0.04;
+        break;
+    }
+
+    // 3. Per-Photo Haze & Glare Fine Polish
+    if (tel.hazeIndex > 0.22 && tel.lightingCondition !== "low_light") {
+      dehaze += (tel.hazeIndex - 0.22) * 0.24;
+    }
+
+    // 4. Per-Photo Acutance (Edge Sharpness) Calibration
+    if (tel.lightingCondition !== "low_light") {
+      // Soft phone photo gets crisp prime-lens CAS; already ultra-sharp DSLR photo stays clean & natural
+      sharpness += (0.52 - tel.sharpnessScore) * 0.34;
+    }
+
+    // 5. Per-Photo Framing & Depth-of-Field Calibration
+    if (tel.framingType === "closeup_detail") {
+      bgSeparation = Math.min(bgSeparation, 0.14);
+      groundAnchor = Math.min(groundAnchor, 0.14);
+      sharpness += 0.08;
+      carPop += 0.04;
+    } else if (tel.framingType === "wide_lot") {
+      bgSeparation = Math.max(bgSeparation, 0.66);
+      groundAnchor = Math.max(groundAnchor, 0.48);
+      vignetteOffset += 0.05;
+    } else if (masks.skyCoverage < 0.02) {
+      skyDrama = Math.min(skyDrama, 0.1);
+    }
+  }
+
+  return {
+    ...base,
+    backdropMode: opts?.preserveBackdrop ?? base.backdropMode,
+    carPop: roundStep(clamp(carPop, 0.3, 0.96), 0.02),
+    bgSeparation: roundStep(clamp(bgSeparation, 0, 0.88), 0.02),
+    skyDrama: roundStep(clamp(skyDrama, 0, 0.86), 0.02),
+    groundAnchor: roundStep(clamp(groundAnchor, 0, 0.82), 0.02),
+    dehaze: roundStep(clamp(dehaze, 0.1, 0.78), 0.02),
+    sharpness: roundStep(clamp(sharpness, 0.32, 0.88), 0.02),
+    exposureOffset: roundStep(clamp(exposureOffset, -0.36, 0.36), 0.02),
+    contrastOffset: roundStep(clamp(contrastOffset, -0.18, 0.2), 0.02),
+    shadowsOffset: roundStep(clamp(shadowsOffset, -0.2, 0.36), 0.02),
+    highlightsOffset: roundStep(clamp(highlightsOffset, -0.38, 0.16), 0.02),
+    temperatureOffset: roundStep(clamp(temperatureOffset, -0.2, 0.2), 0.02),
+    vibranceOffset: roundStep(clamp(vibranceOffset, -0.2, 0.24), 0.02),
+    vignetteOffset: roundStep(clamp(vignetteOffset, -0.12, 0.16), 0.02),
+  };
+}
+
 export interface ResolvedMaskedPhotoUniforms {
   exposure: number;
   contrast: number;
@@ -487,10 +885,19 @@ export function resolvePhotoStudioUniforms(
     casStrength: clamp(sharpness * 0.88, 0, 0.92),
     dehazeStrength: clamp(dehaze * 0.58, 0, 0.68),
     foliageCalm: clamp(foliageCalm, 0, 1),
-    carExposureBoost: isInterior ? carPop * 0.05 : carPop * (isNatural ? 0.06 : 0.09),
+    carExposureBoost: isInterior
+      ? carPop * 0.05
+      : carPop * (isNatural ? 0.06 : 0.09) * (tel.paintTone === "bright" ? 0.45 : 1),
     carShadowBoost: carPop * (isNatural ? 0.16 : 0.22),
-    carVibranceBoost: carPop * (isNatural ? 0.22 : 0.16),
-    carGlareCut: clamp(carPop * 0.22 + dehaze * 0.24, 0, 0.48),
+    carVibranceBoost:
+      carPop *
+      (isNatural ? 0.22 : 0.16) *
+      (tel.paintColorFamily === "achromatic" ? 0.55 : 1),
+    carGlareCut: clamp(
+      carPop * 0.22 + dehaze * 0.24 + (tel.paintTone === "bright" ? 0.06 : 0),
+      0,
+      0.52,
+    ),
     bgExposureDrop: bgSep * (isNatural ? 0.12 : 0.22),
     bgDesaturation: bgSep * (isNatural ? 0.14 : 0.28),
     bgBlurRadiusPx:

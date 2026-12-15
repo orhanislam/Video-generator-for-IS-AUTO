@@ -3867,6 +3867,78 @@ a {
   flex-shrink: 0;
 }
 
+/* Per-Photo Unique Adaptive Diagnosis Card & Filmstrip Badge */
+.photo-adaptive-card {
+  margin-top: 10px;
+  padding: 10px 11px;
+  border-radius: var(--radius-md);
+  border: 1px solid rgba(34, 197, 94, 0.28);
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.09), rgba(15, 23, 42, 0.55));
+}
+
+.photo-adaptive-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 5px;
+}
+
+.photo-adaptive-card-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: #4ade80;
+}
+
+.photo-adaptive-profile-line {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-primary);
+  margin-bottom: 7px;
+  line-height: 1.35;
+}
+
+.photo-adaptive-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.photo-adaptive-pill {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #cbd5e1;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  border-radius: 6px;
+  padding: 2px 7px;
+  line-height: 1.35;
+}
+
+.photo-batch-profile-pill {
+  position: absolute;
+  left: 6px;
+  bottom: 6px;
+  max-width: calc(100% - 12px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10px;
+  font-weight: 700;
+  color: #e2e8f0;
+  background: rgba(8, 12, 22, 0.84);
+  border: 1px solid rgba(74, 222, 128, 0.34);
+  backdrop-filter: blur(6px);
+  border-radius: 999px;
+  padding: 2px 7px;
+  pointer-events: none;
+}
+
 @media (max-width: 1160px) {
   .photo-studio-workspace {
     grid-template-columns: 1fr;

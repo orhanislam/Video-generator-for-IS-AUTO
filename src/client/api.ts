@@ -441,6 +441,7 @@ export const studioApi = {
     replaceLicensePlate?: boolean;
     plateText?: string;
     carTitleHint?: string;
+    photoDiagnosisPrompt?: string;
     apiKey?: string;
   }): Promise<GeminiAiPhotoEnhanceResult> => {
     const mode = await detectMode();

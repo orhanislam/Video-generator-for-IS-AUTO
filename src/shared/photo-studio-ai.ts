@@ -108,6 +108,8 @@ export interface BuildPhotoStudioAiPromptOptions {
   replaceLicensePlate?: boolean;
   plateText?: string;
   carTitleHint?: string;
+  /** Per-photo optical & lighting diagnosis so Gemini retouches every frame uniquely to its own needs */
+  photoDiagnosisPrompt?: string;
 }
 
 /**
@@ -197,8 +199,13 @@ export function buildPhotoStudioAiPrompt(opts: BuildPhotoStudioAiPromptOptions):
       break;
   }
 
+  const perPhotoCalibration = opts.photoDiagnosisPrompt?.trim()
+    ? `UNIQUE PER-PHOTO CALIBRATION FOR THIS EXACT FRAME: ${opts.photoDiagnosisPrompt.trim()} `
+    : "";
+
   return (
     `Master commercial automotive dealership photograph. ${carContext}${strictCarGuard}${scenePrompt} ` +
+    `${perPhotoCalibration}` +
     `${effectiveScene === "interior_detail_pro" ? "" : plateInstruction}` +
     "Output a sharp, noise-free, photorealistic commercial photograph with natural exposure, true OEM colors, and zero watermarks or text artifacts."
   );
@@ -227,6 +234,7 @@ export async function enhanceCarPhotoWithGeminiAi(params: {
   replaceLicensePlate?: boolean;
   plateText?: string;
   carTitleHint?: string;
+  photoDiagnosisPrompt?: string;
   timeoutMs?: number;
 }): Promise<GeminiAiPhotoEnhanceResult> {
   const startedAt = Date.now();
@@ -247,6 +255,7 @@ export async function enhanceCarPhotoWithGeminiAi(params: {
     replaceLicensePlate: params.replaceLicensePlate,
     plateText: params.plateText,
     carTitleHint: params.carTitleHint,
+    photoDiagnosisPrompt: params.photoDiagnosisPrompt,
   });
 
   const mimeType = params.mimeType || "image/jpeg";

@@ -48,10 +48,13 @@ import {
   type PhotoExportResolutionPreset,
 } from "../photo-studio-export";
 import {
+  createAdaptivePhotoEditSettings,
   createDefaultPhotoEditSettings,
+  diagnosePhotoAdaptiveProfile,
   PHOTO_STUDIO_PRESET_LIST,
   PHOTO_STUDIO_PRESETS,
   PhotoStudioWebGlGrader,
+  type PhotoAdaptiveDiagnosis,
   type PhotoBackdropMode,
   type PhotoPreviewViewMode,
   type PhotoStudioEditSettings,
@@ -99,6 +102,7 @@ interface StudioPhotoItem {
   thumbUrl: string;
   editedThumbUrl: string;
   masks: CarPhotoSemanticMasks | null;
+  diagnosis?: PhotoAdaptiveDiagnosis | null;
   settings: PhotoStudioEditSettings;
   extras: PhotoStudioCompositionExtras;
   undoStack: HistorySnapshot[];
@@ -545,7 +549,7 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
         }
 
         setBatchBusyMessage(
-          `AI Маскиране (RMBG-1.4) & Естествен Цвят (${i + 1} / ${staged.length}): ${current.originalName}`,
+          `AI Маскиране & Индивидуална Pro Настройка (${i + 1} / ${staged.length}): ${current.originalName}`,
         );
 
         setItems((prev) =>
@@ -562,7 +566,8 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
           );
 
           const autoPresetId: PhotoStudioPresetId = "natural_true_color";
-          const tunedSettings = createDefaultPhotoEditSettings(autoPresetId);
+          const diagnosis = diagnosePhotoAdaptiveProfile(masks);
+          const tunedSettings = createAdaptivePhotoEditSettings(masks, autoPresetId);
           const defaultExtras = createDefaultCompositionExtras();
 
           setItems((prev) =>
@@ -577,6 +582,7 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
                     previewCanvas: decoded.previewCanvas,
                     thumbUrl: decoded.thumbDataUrl,
                     masks,
+                    diagnosis,
                     settings: tunedSettings,
                     extras: defaultExtras,
                   }
@@ -637,8 +643,8 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
       setBatchBusyMessage("");
       onNotify?.(
         staged.length === 1
-          ? "Снимката е автоматично обработена с RMBG-1.4 AI маски и Pro Color Grading!"
-          : `Готово! Автоматично обработени са ${staged.length} снимки — готови за изтегляне.`,
+          ? "Снимката е диагностицирана и настроена индивидуално според боята, светлината и кадъра!"
+          : `Готово! Всяка от ${staged.length}-те снимки е настроена уникално според собствените си изисквания!`,
       );
     },
     [exportFormat, exportResolution, generateUpdatedThumbDataUrl, onNotify],
@@ -821,29 +827,52 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
 
   const handleSelectPreset = useCallback(
     (presetId: PhotoStudioPresetId) => {
-      const spec = PHOTO_STUDIO_PRESETS[presetId];
-      updateActiveSettings((prev) => ({
-        ...prev,
-        preset: presetId,
-        carPop: spec.defaultCarPop,
-        bgSeparation: spec.defaultBgSeparation,
-        skyDrama: spec.defaultSkyDrama,
-        groundAnchor: spec.defaultGroundAnchor,
-        dehaze: spec.defaultDehaze,
-        sharpness: spec.defaultSharpness,
-        foliageCalm: spec.defaultFoliageCalm,
-        overcastSkyRescue: spec.defaultOvercastSkyRescue,
-        exposureOffset: 0,
-        contrastOffset: 0,
-        shadowsOffset: 0,
-        highlightsOffset: 0,
-        temperatureOffset: 0,
-        vibranceOffset: 0,
-        vignetteOffset: 0,
-      }));
+      updateActiveItemState((it) => {
+        if (it.masks) {
+          const adaptive = createAdaptivePhotoEditSettings(it.masks, presetId, {
+            preserveBackdrop: it.settings.backdropMode,
+          });
+          return { settings: { ...adaptive, autoToneEnabled: it.settings.autoToneEnabled } };
+        }
+        const spec = PHOTO_STUDIO_PRESETS[presetId];
+        return {
+          settings: {
+            ...it.settings,
+            preset: presetId,
+            carPop: spec.defaultCarPop,
+            bgSeparation: spec.defaultBgSeparation,
+            skyDrama: spec.defaultSkyDrama,
+            groundAnchor: spec.defaultGroundAnchor,
+            dehaze: spec.defaultDehaze,
+            sharpness: spec.defaultSharpness,
+            foliageCalm: spec.defaultFoliageCalm,
+            overcastSkyRescue: spec.defaultOvercastSkyRescue,
+            exposureOffset: 0,
+            contrastOffset: 0,
+            shadowsOffset: 0,
+            highlightsOffset: 0,
+            temperatureOffset: 0,
+            vibranceOffset: 0,
+            vignetteOffset: 0,
+          },
+        };
+      });
     },
-    [updateActiveSettings],
+    [updateActiveItemState],
   );
+
+  const handleAutoCalibrateActive = useCallback(() => {
+    if (!activeItem || !activeItem.masks) return;
+    const diagnosis = diagnosePhotoAdaptiveProfile(activeItem.masks);
+    const adaptive = createAdaptivePhotoEditSettings(activeItem.masks, activeItem.settings.preset, {
+      preserveBackdrop: activeItem.settings.backdropMode,
+    });
+    updateActiveItemState(() => ({
+      useAiEnhanced: false,
+      settings: adaptive,
+    }));
+    onNotify?.(`✨ Индивидуална калибрация: ${diagnosis.profileTitleBg}`);
+  }, [activeItem, updateActiveItemState, onNotify]);
 
   // Run Gemini 3 Pro Image AI Studio enhancement on a single photo item
   const runGeminiAiEnhanceForItem = useCallback(
@@ -863,6 +892,7 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
 
       try {
         const b64 = canvasToJpegBase64(item.sourceCanvas, 1360, 0.9);
+        const itemDiagnosis = item.diagnosis || diagnosePhotoAdaptiveProfile(item.masks);
         const res = await studioApi.photoStudioAiEnhance({
           imageBase64: b64,
           mimeType: "image/jpeg",
@@ -872,6 +902,7 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
           replaceLicensePlate: replacePlate,
           plateText: item.extras.licensePlate.text || "IS AUTO",
           carTitleHint: selectedCar?.title,
+          photoDiagnosisPrompt: itemDiagnosis.aiRetouchDirective,
         });
 
         if (!res.ok || !res.imageBase64) {
@@ -1004,6 +1035,87 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
       setDetectingPlate(false);
     }
   }, [activeItem, detectingPlate, updateActiveExtras, onNotify]);
+
+  const handleAutoCalibrateAll = useCallback(async () => {
+    if (!activeItem || items.length <= 1) return;
+    const sharedPreset = activeItem.settings.preset;
+    const sharedBackdrop = activeItem.settings.backdropMode;
+    const sharedFraming = { ...activeItem.extras.framing };
+    const sharedWatermark = { ...activeItem.extras.watermark };
+    const snapFormat = exportFormat;
+    const snapRes = exportResolution;
+
+    const snapshot = itemsRef.current;
+    let calibratedCount = 0;
+
+    for (let i = 0; i < snapshot.length; i++) {
+      const it = snapshot[i];
+      if (!it.sourceCanvas || !it.masks) continue;
+      setBatchBusyMessage(
+        `Уникална Pro калибрация (${i + 1} / ${snapshot.length}): ${it.originalName}`,
+      );
+      await new Promise<void>((r) => window.setTimeout(r, 8));
+      try {
+        const diagnosis = diagnosePhotoAdaptiveProfile(it.masks);
+        const uniqueSettings = createAdaptivePhotoEditSettings(it.masks, sharedPreset, {
+          preserveBackdrop: sharedBackdrop,
+        });
+        const mergedExtras: PhotoStudioCompositionExtras = {
+          ...it.extras,
+          framing: { ...sharedFraming },
+          watermark: { ...sharedWatermark },
+        };
+        const editedThumbUrl = it.previewCanvas
+          ? generateUpdatedThumbDataUrl(
+              it.previewCanvas,
+              it.masks,
+              uniqueSettings,
+              mergedExtras,
+              it.aiEnhancedPreviewCanvas,
+              false,
+            )
+          : it.editedThumbUrl;
+        const exported = await exportEditedPhotoBlob({
+          grader: graderRef.current,
+          sourceCanvas: it.sourceCanvas,
+          aiEnhancedCanvas: it.aiEnhancedCanvas,
+          useAiEnhanced: false,
+          masks: it.masks,
+          settings: uniqueSettings,
+          extras: mergedExtras,
+          format: snapFormat,
+          maxExportDimension: resolveExportMaxDimension(snapRes),
+        });
+        calibratedCount++;
+        setItems((prev) =>
+          prev.map((row) =>
+            row.id === it.id
+              ? {
+                  ...row,
+                  useAiEnhanced: false,
+                  diagnosis,
+                  settings: uniqueSettings,
+                  extras: mergedExtras,
+                  editedThumbUrl,
+                  editedBlob: exported.blob,
+                  editedFormat: snapFormat,
+                  editedResolution: snapRes,
+                  exportWidth: exported.width,
+                  exportHeight: exported.height,
+                  exportDirty: false,
+                }
+              : row,
+          ),
+        );
+      } catch {
+        // continue batch
+      }
+    }
+    setBatchBusyMessage("");
+    onNotify?.(
+      `✨ Всяка от ${calibratedCount}-те снимки е калибрирана уникално според собствените си изисквания!`,
+    );
+  }, [activeItem, items.length, exportFormat, exportResolution, generateUpdatedThumbDataUrl, onNotify]);
 
   const handleApplySettingsToAll = useCallback(async () => {
     if (!activeItem || items.length <= 1) return;
@@ -1225,6 +1337,7 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
           return {
             ...it,
             masks: nextMasks,
+            diagnosis: diagnosePhotoAdaptiveProfile(nextMasks),
             exportDirty: true,
           };
         }),
@@ -1237,11 +1350,16 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
     if (!activeItem || !activeItem.masks) return;
     const targetId = activeItem.id;
     setItems((prev) =>
-      prev.map((it) =>
-        it.id === targetId && it.masks
-          ? { ...it, masks: resetManualMaskEdits(it.masks), exportDirty: true }
-          : it,
-      ),
+      prev.map((it) => {
+        if (it.id !== targetId || !it.masks) return it;
+        const resetMasks = resetManualMaskEdits(it.masks);
+        return {
+          ...it,
+          masks: resetMasks,
+          diagnosis: diagnosePhotoAdaptiveProfile(resetMasks),
+          exportDirty: true,
+        };
+      }),
     );
     onNotify?.("AI маската е възстановена в първоначалното състояние.");
   }, [activeItem, onNotify]);
@@ -1872,11 +1990,15 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
                           </span>
                         </div>
                       ) : (
-                        <span className="photo-studio-hud-chip">
+                        <span
+                          className="photo-studio-hud-chip"
+                          id="photo-stage-adaptive-hud"
+                          title={activeItem.diagnosis?.profileTitleBg || "Индивидуална калибрация"}
+                        >
+                          {activeItem.diagnosis ? `${activeItem.diagnosis.shortBadgeBg} • ` : ""}
                           Auto {activeItem.masks.telemetry.autoExposureEv >= 0 ? "+" : ""}
                           {activeItem.masks.telemetry.autoExposureEv.toFixed(2)} EV • Сенки +
                           {Math.round(activeItem.masks.telemetry.autoShadows * 100)}%
-                          {activeItem.masks.telemetry.isOvercastSky ? " • Сиво небе" : ""}
                         </span>
                       )}
                     </div>
@@ -2050,6 +2172,14 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
                                 ? "Грешка"
                                 : "AI Маска..."}
                         </span>
+                        {item.status === "ready" && item.diagnosis && (
+                          <span
+                            className="photo-batch-profile-pill"
+                            title={item.diagnosis.profileTitleBg}
+                          >
+                            {item.diagnosis.shortBadgeBg}
+                          </span>
+                        )}
                         <button
                           type="button"
                           className="photo-batch-remove"
@@ -2188,6 +2318,36 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
                         </button>
                       ))}
                     </div>
+
+                    {activeItem.diagnosis && (
+                      <div className="photo-adaptive-card" id="photo-ai-adaptive-summary">
+                        <div className="photo-adaptive-card-head">
+                          <span className="photo-adaptive-card-title">
+                            <Sparkles size={12} />
+                            Уникална Pro Настройка на кадъра
+                          </span>
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            style={{ padding: "2px 7px", fontSize: 10.5 }}
+                            onClick={handleAutoCalibrateActive}
+                            title="Повторно калибрира само тази снимка"
+                          >
+                            <Wand2 size={11} /> Калибрирай
+                          </button>
+                        </div>
+                        <div className="photo-adaptive-profile-line">
+                          {activeItem.diagnosis.profileTitleBg}
+                        </div>
+                        <div className="photo-adaptive-pills">
+                          {activeItem.diagnosis.adjustmentsBg.map((note, idx) => (
+                            <span key={idx} className="photo-adaptive-pill">
+                              ✓ {note}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
 
                     <label className="photo-checkbox-row" style={{ marginTop: 10 }}>
                       <input
@@ -2410,6 +2570,37 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
                   <div className="photo-inspector-section">
                     <LiveRgbHistogram data={histogram} />
 
+                    {activeItem.diagnosis && (
+                      <div className="photo-adaptive-card" id="photo-adaptive-diagnosis-card">
+                        <div className="photo-adaptive-card-head">
+                          <span className="photo-adaptive-card-title">
+                            <Sparkles size={12} />
+                            Индивидуален Pro Профил
+                          </span>
+                          <button
+                            id="btn-photo-auto-calibrate-active"
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            style={{ padding: "2px 7px", fontSize: 10.5 }}
+                            onClick={handleAutoCalibrateActive}
+                            title="Повторно анализира и калибрира уникално само тази снимка"
+                          >
+                            <Wand2 size={11} /> Авто-калибрирай
+                          </button>
+                        </div>
+                        <div className="photo-adaptive-profile-line">
+                          {activeItem.diagnosis.profileTitleBg}
+                        </div>
+                        <div className="photo-adaptive-pills">
+                          {activeItem.diagnosis.adjustmentsBg.map((note, idx) => (
+                            <span key={idx} className="photo-adaptive-pill">
+                              ✓ {note}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
                     <div className="photo-inspector-heading" style={{ marginTop: 12 }}>
                       <h3>
                         <Sparkles size={14} />
@@ -2463,16 +2654,29 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
                     </div>
 
                     {items.length > 1 && (
-                      <button
-                        id="btn-photo-apply-all"
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        style={{ width: "100%", marginTop: 10 }}
-                        onClick={() => void handleApplySettingsToAll()}
-                      >
-                        <Wand2 size={14} />
-                        Приложи стила върху всички ({items.length}) снимки
-                      </button>
+                      <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 10 }}>
+                        <button
+                          id="btn-photo-auto-calibrate-all"
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          style={{ width: "100%" }}
+                          onClick={() => void handleAutoCalibrateAll()}
+                          title="Запазва избрания филтър, но настройва експозиция, сенки, светлини, Dehaze, острота и боке УНИКАЛНО за всяка отделна снимка"
+                        >
+                          <Sparkles size={14} />
+                          Уникална Pro настройка за всяка ({items.length}) снимка
+                        </button>
+                        <button
+                          id="btn-photo-apply-all"
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          style={{ width: "100%", fontSize: 11.5 }}
+                          onClick={() => void handleApplySettingsToAll()}
+                        >
+                          <Wand2 size={13} />
+                          Копирай 1:1 същите плъзгачи върху всички ({items.length})
+                        </button>
+                      </div>
                     )}
                   </div>
 

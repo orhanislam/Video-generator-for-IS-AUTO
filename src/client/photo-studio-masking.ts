@@ -28,6 +28,23 @@ export interface NormalizedCarBBox {
   bottomProfileY: Float32Array; // per-column normalized bottom Y (0..1), -1 where car absent
 }
 
+export type PhotoPaintTone = "dark" | "mid" | "bright";
+export type PhotoPaintColorFamily = "achromatic" | "muted_color" | "vivid_color";
+export type PhotoLightingCondition =
+  | "interior_cabin"
+  | "low_light"
+  | "harsh_sun"
+  | "backlit_hdr"
+  | "golden_hour"
+  | "hazy_flat"
+  | "overcast_soft"
+  | "balanced_daylight";
+export type PhotoFramingType =
+  | "interior_cabin"
+  | "closeup_detail"
+  | "wide_lot"
+  | "hero_three_quarter";
+
 export interface MaskedPhotoAutoTelemetry {
   carMedianLuma: number;
   carP10Luma: number;
@@ -41,6 +58,19 @@ export interface MaskedPhotoAutoTelemetry {
   autoTint: number; // -0.20 .. +0.20
   autoSkyRecovery: number; // 0.0 .. 1.0
   isOvercastSky: boolean; // true when sky is gray/white washed-out overcast
+  // Deep Per-Photo Diagnostic Metrics for Unique Pro Calibration
+  carMeanSat: number; // 0..1 HSV saturation inside car mask
+  carP90Sat: number; // 0..1 90th-percentile paint saturation
+  carGlarePct: number; // 0..1 fraction of car pixels > 0.88 luma (harsh glare / bright white)
+  carShadowCrushPct: number; // 0..1 fraction of car pixels < 0.11 luma (deep wheel/cabin shadows)
+  carDynamicRange: number; // carP90Luma - carP10Luma
+  hazeIndex: number; // 0..1 scene black-floor haze/veil index
+  sharpnessScore: number; // 0..1 edge acutance inside car mask
+  ambientWarmth: number; // -1..+1 natural ambient r-b warmth (detects golden hour vs cool shade)
+  paintTone: PhotoPaintTone;
+  paintColorFamily: PhotoPaintColorFamily;
+  lightingCondition: PhotoLightingCondition;
+  framingType: PhotoFramingType;
 }
 
 export type MaskEngineKind =
@@ -1348,15 +1378,29 @@ export function computeMaskedPhotoAutoTelemetry(
   carMask: Float32Array,
   skyMask: Float32Array,
   shotZone: "exterior" | "interior",
+  meta?: {
+    width?: number;
+    height?: number;
+    carCoverage?: number;
+    groundCoverage?: number;
+  },
 ): MaskedPhotoAutoTelemetry {
   const n = luma.length;
   const carHist = new Float64Array(64);
+  const satHist = new Float64Array(64);
+  const darkChHist = new Float64Array(64);
   let carWeightSum = 0;
+  let carSatSum = 0;
+  let carGlareWeight = 0;
+  let carShadowCrushWeight = 0;
+  let darkChWeightSum = 0;
   let skyLumaSum = 0;
   let skySatSum = 0;
   let skyWeightSum = 0;
   let bgLumaSum = 0;
   let bgWeightSum = 0;
+  let ambientWarmSum = 0;
+  let ambientWarmWeight = 0;
 
   // Neutral gray-world samples inside car + road (excluding blue sky & lush foliage)
   let wbRSum = 0;
@@ -1373,16 +1417,33 @@ export function computeMaskedPhotoAutoTelemetry(
     const r = rCh[i];
     const g = gCh[i];
     const b = bCh[i];
-    const sat = Math.max(r, g, b) - Math.min(r, g, b);
+    const mx = Math.max(r, g, b);
+    const mn = Math.min(r, g, b);
+    const chroma = mx - mn;
+    const hsvSat = mx > 0.04 ? chroma / mx : 0;
 
     if (cm > 0.25) {
       const bin = Math.min(63, Math.floor(l * 64));
       carHist[bin] += cm;
+      const satBin = Math.min(63, Math.floor(clamp01(hsvSat) * 64));
+      satHist[satBin] += cm;
+      carSatSum += hsvSat * cm;
       carWeightSum += cm;
+      if (l > 0.88) carGlareWeight += cm;
+      if (l < 0.11) carShadowCrushWeight += cm;
     }
+
+    // Scene dark-channel histogram outside sky measures atmospheric haze/veil accurately even on white cars
+    const nonSkyW = 1 - sm * 0.92;
+    if (nonSkyW > 0.15) {
+      const dBin = Math.min(63, Math.floor(clamp01(mn) * 64));
+      darkChHist[dBin] += nonSkyW;
+      darkChWeightSum += nonSkyW;
+    }
+
     if (sm > 0.25) {
       skyLumaSum += l * sm;
-      skySatSum += sat * sm;
+      skySatSum += chroma * sm;
       skyWeightSum += sm;
     }
     if (bm > 0.2) {
@@ -1390,8 +1451,15 @@ export function computeMaskedPhotoAutoTelemetry(
       bgWeightSum += bm;
     }
 
-    if (sm < 0.3 && sat < 0.14 && l > 0.14 && l < 0.86) {
-      const wNeutral = (1 - sat / 0.14) * (0.4 + 0.6 * cm);
+    // Ambient warmth sampled from bright sky + sunlit neutral ground/lot
+    if (sm > 0.2 || (bm > 0.25 && l > 0.32 && chroma < 0.32)) {
+      const aw = sm > 0.2 ? sm * 0.7 : bm * 0.5;
+      ambientWarmSum += (r - b) * aw;
+      ambientWarmWeight += aw;
+    }
+
+    if (sm < 0.3 && chroma < 0.14 && l > 0.14 && l < 0.86) {
+      const wNeutral = (1 - chroma / 0.14) * (0.4 + 0.6 * cm);
       wbRSum += r * wNeutral;
       wbGSum += g * wNeutral;
       wbBSum += b * wNeutral;
@@ -1399,12 +1467,12 @@ export function computeMaskedPhotoAutoTelemetry(
     }
   }
 
-  const percentileFromHist = (p: number): number => {
-    if (carWeightSum <= 1e-5) return 0.45;
-    const target = carWeightSum * p;
+  const percentileFrom = (hist: Float64Array, total: number, p: number, fallback: number): number => {
+    if (total <= 1e-5) return fallback;
+    const target = total * p;
     let acc = 0;
     for (let b = 0; b < 64; b++) {
-      acc += carHist[b];
+      acc += hist[b];
       if (acc >= target) {
         return (b + 0.5) / 64;
       }
@@ -1412,22 +1480,107 @@ export function computeMaskedPhotoAutoTelemetry(
     return 0.95;
   };
 
-  const carP10Luma = percentileFromHist(0.1);
-  const carMedianLuma = percentileFromHist(0.5);
-  const carP90Luma = percentileFromHist(0.9);
+  const carP10Luma = percentileFrom(carHist, carWeightSum, 0.1, 0.2);
+  const carMedianLuma = percentileFrom(carHist, carWeightSum, 0.5, 0.45);
+  const carP90Luma = percentileFrom(carHist, carWeightSum, 0.9, 0.75);
+  const carMeanSat = carWeightSum > 1e-5 ? clamp01(carSatSum / carWeightSum) : 0.18;
+  const carP90Sat = percentileFrom(satHist, carWeightSum, 0.9, 0.28);
+  const carGlarePct = carWeightSum > 1e-5 ? clamp01(carGlareWeight / carWeightSum) : 0;
+  const carShadowCrushPct = carWeightSum > 1e-5 ? clamp01(carShadowCrushWeight / carWeightSum) : 0;
+  const carDynamicRange = clamp01(carP90Luma - carP10Luma);
+
+  const sceneBlackFloorP10 = percentileFrom(darkChHist, darkChWeightSum, 0.1, 0.08);
+  const hazeIndex = clamp01((sceneBlackFloorP10 - 0.06) / 0.22);
+
+  const skyCoverage = skyWeightSum / Math.max(1, n);
+  const carCoverage =
+    meta?.carCoverage !== undefined ? meta.carCoverage : carWeightSum / Math.max(1, n);
+  const groundCoverage = meta?.groundCoverage ?? 0.22;
+
   const skyMeanLuma = skyWeightSum > 1e-4 ? skyLumaSum / skyWeightSum : 0.62;
   const skyMeanSat = skyWeightSum > 1e-4 ? skySatSum / skyWeightSum : 0.18;
   const bgMeanLuma = bgWeightSum > 1e-4 ? bgLumaSum / bgWeightSum : 0.45;
+  const ambientWarmth =
+    ambientWarmWeight > 1e-4 ? clamp(ambientWarmSum / ambientWarmWeight, -0.6, 0.6) : 0;
+
+  // Measure subject edge acutance (sharpness) inside carMask so soft phone photos get stronger CAS
+  // while already tack-sharp DSLR photos avoid over-sharpening artifacts
+  let sharpnessScore = 0.52;
+  const mw = meta?.width ?? 0;
+  const mh = meta?.height ?? 0;
+  if (mw >= 16 && mh >= 16 && mw * mh === n) {
+    let gradSum = 0;
+    let gradCount = 0;
+    for (let y = 1; y < mh - 1; y += 2) {
+      const row = y * mw;
+      for (let x = 1; x < mw - 1; x += 2) {
+        const idx = row + x;
+        if (carMask[idx] < 0.35) continue;
+        const gx = Math.abs(luma[idx + 1] - luma[idx - 1]);
+        const gy = Math.abs(luma[idx + mw] - luma[idx - mw]);
+        gradSum += (gx + gy) * 0.5;
+        gradCount++;
+      }
+    }
+    if (gradCount > 24) {
+      sharpnessScore = clamp01(gradSum / gradCount / 0.105);
+    }
+  }
 
   const isOvercastSky =
     shotZone === "exterior" &&
-    skyWeightSum / Math.max(1, n) > 0.04 &&
+    skyCoverage > 0.04 &&
     skyMeanLuma > 0.62 &&
     skyMeanSat < 0.13;
+
+  // Classify subject paint tone & chromatic richness
+  const paintTone: PhotoPaintTone =
+    carMedianLuma < 0.34
+      ? "dark"
+      : carMedianLuma > 0.6 && carMeanSat < 0.26
+        ? "bright"
+        : "mid";
+
+  const paintColorFamily: PhotoPaintColorFamily =
+    carMeanSat < 0.14 && carP90Sat < 0.28
+      ? "achromatic"
+      : carMeanSat >= 0.35 || carP90Sat >= 0.66
+        ? "vivid_color"
+        : "muted_color";
+
+  // Classify per-photo framing composition
+  const framingType: PhotoFramingType =
+    shotZone === "interior"
+      ? "interior_cabin"
+      : carCoverage > 0.66 || (skyCoverage < 0.015 && groundCoverage < 0.045 && carCoverage > 0.52)
+        ? "closeup_detail"
+        : carCoverage < 0.22 && 1 - carCoverage > 0.6
+          ? "wide_lot"
+          : "hero_three_quarter";
 
   // Scene-aware Pro Camera Exposure Metering:
   // For exteriors, blend subject, ground/lot brightness, and highlight headroom so naturally dark
   // paint (black, dark blue, dark gray) stays deep and glossy instead of being pushed to 50% gray!
+  const sceneMeter =
+    carMedianLuma * 0.35 + bgMeanLuma * 0.45 + Math.min(0.76, carP90Luma) * 0.2;
+
+  const lightingCondition: PhotoLightingCondition =
+    shotZone === "interior"
+      ? "interior_cabin"
+      : sceneMeter < 0.28 && carP90Luma < 0.72
+        ? "low_light"
+        : skyCoverage > 0.07 && skyMeanLuma > 0.78 && carMedianLuma < 0.35 && bgMeanLuma < 0.42
+          ? "backlit_hdr"
+          : carGlarePct > 0.14 || (carDynamicRange > 0.64 && carP90Luma > 0.85 && !isOvercastSky)
+            ? "harsh_sun"
+            : ambientWarmth > 0.075 && !isOvercastSky && carMedianLuma >= 0.24
+              ? "golden_hour"
+              : hazeIndex > 0.32 || (carDynamicRange < 0.34 && carMedianLuma > 0.28)
+                ? "hazy_flat"
+                : isOvercastSky
+                  ? "overcast_soft"
+                  : "balanced_daylight";
+
   let autoExposureEv: number;
   if (shotZone === "interior") {
     const targetInterior = 0.43;
@@ -1437,17 +1590,15 @@ export function computeMaskedPhotoAutoTelemetry(
       0.38,
     );
   } else {
-    const sceneMeter =
-      carMedianLuma * 0.35 + bgMeanLuma * 0.45 + Math.min(0.76, carP90Luma) * 0.2;
-    const targetScene = 0.46;
+    const targetScene = paintTone === "bright" ? 0.44 : 0.46;
     autoExposureEv = clamp(
-      Math.log2(targetScene / Math.max(0.16, sceneMeter)) * 0.48,
-      -0.24,
-      0.34,
+      Math.log2(targetScene / Math.max(0.15, sceneMeter)) * 0.48,
+      -0.26,
+      0.38,
     );
     // Protect bright white/silver clearcoat highlights from clipping
-    if (carP90Luma > 0.86 && autoExposureEv > 0.04) {
-      autoExposureEv = Math.min(autoExposureEv, 0.04);
+    if (carP90Luma > 0.86 && autoExposureEv > 0.03) {
+      autoExposureEv = Math.min(autoExposureEv, 0.03);
     }
   }
 
@@ -1462,20 +1613,25 @@ export function computeMaskedPhotoAutoTelemetry(
   const highlightExcess = clamp01((Math.max(carP90Luma, skyMeanLuma) - 0.72) / 0.26);
   const autoHighlights = -clamp(0.1 + highlightExcess * 0.28, 0.08, 0.4);
 
-  // Subtle neutral white-balance cast correction (removes dull blue shade or green fluorescent cast)
+  // Subtle neutral white-balance cast correction (removes dull blue shade or green fluorescent cast,
+  // while carefully protecting natural golden-hour sunset warmth!)
   let autoTemperature = 0;
   let autoTint = 0;
   if (wbWeight > 12) {
     const mr = wbRSum / wbWeight;
     const mg = wbGSum / wbWeight;
     const mb = wbBSum / wbWeight;
-    autoTemperature = clamp((mb - mr) * 1.15, -0.22, 0.22);
+    const maxWbTemp = lightingCondition === "low_light" || shotZone === "interior" ? 0.25 : 0.22;
+    autoTemperature = clamp((mb - mr) * 1.15, -maxWbTemp, maxWbTemp);
+    if (lightingCondition === "golden_hour" && autoTemperature < 0) {
+      autoTemperature *= 0.32;
+    }
     const rbAvg = 0.5 * (mr + mb);
     autoTint = clamp((mg - rbAvg) * 1.1, -0.16, 0.16);
   }
 
   const autoSkyRecovery =
-    skyWeightSum / Math.max(1, n) > 0.025 ? clamp01(0.35 + (skyMeanLuma - 0.55) * 1.25) : 0.25;
+    skyCoverage > 0.025 ? clamp01(0.35 + (skyMeanLuma - 0.55) * 1.25) : 0.25;
 
   return {
     carMedianLuma,
@@ -1490,6 +1646,18 @@ export function computeMaskedPhotoAutoTelemetry(
     autoTint,
     autoSkyRecovery,
     isOvercastSky,
+    carMeanSat,
+    carP90Sat,
+    carGlarePct,
+    carShadowCrushPct,
+    carDynamicRange,
+    hazeIndex,
+    sharpnessScore,
+    ambientWarmth,
+    paintTone,
+    paintColorFamily,
+    lightingCondition,
+    framingType,
   };
 }
 
@@ -1639,6 +1807,7 @@ export function segmentCarPhotoFromRgba(
     shotZone === "interior",
   );
 
+  const groundCoverage = groundSum / Math.max(1, n);
   const telemetry = computeMaskedPhotoAutoTelemetry(
     rCh,
     gCh,
@@ -1647,6 +1816,12 @@ export function segmentCarPhotoFromRgba(
     carMask,
     skyMask,
     shotZone,
+    {
+      width,
+      height,
+      carCoverage: bbox.coverage,
+      groundCoverage,
+    },
   );
 
   const rgbaMaskPixels = packRgbaMaskPixels(carMask, skyMask, groundMask, contactShadow);
@@ -1759,6 +1934,7 @@ function rebuildDerivedMasksFromCarMask(
     shotZone === "interior",
   );
 
+  const groundCoverage = groundSum / Math.max(1, n);
   const telemetry =
     masks.guideR && masks.guideG && masks.guideB && masks.guideLuma
       ? computeMaskedPhotoAutoTelemetry(
@@ -1769,6 +1945,12 @@ function rebuildDerivedMasksFromCarMask(
           nextCarMask,
           nextSky,
           shotZone,
+          {
+            width: w,
+            height: h,
+            carCoverage: bbox.coverage,
+            groundCoverage,
+          },
         )
       : masks.telemetry;
 

@@ -13,13 +13,16 @@ import {
 } from "../../client/photo-studio-export";
 import {
   applyMaskedPhotoGradeCpuRgba,
+  createAdaptivePhotoEditSettings,
   createDefaultPhotoEditSettings,
+  diagnosePhotoAdaptiveProfile,
   PHOTO_STUDIO_PRESET_LIST,
   resolvePhotoStudioUniforms,
   type PhotoBackdropMode,
 } from "../../client/photo-studio-grader";
 import {
   applyManualMaskBrushStroke,
+  computeMaskedPhotoAutoTelemetry,
   fillEnclosedVehicleSilhouetteHoles,
   guidedFilterRgb,
   isolateHeroCarComponent,
@@ -492,6 +495,226 @@ print("ZIP_VERIFIED_OK")
     assert.ok(pyCheck.includes("ZIP_VERIFIED_OK"));
   } finally {
     fs.rmSync(tmpZipPath, { force: true });
+  }
+
+  console.log(
+    "9. Testing Unique Per-Photo Adaptive Calibration across 6 Distinct Automotive Scenarios...",
+  );
+  {
+    const makeScenarioMasks = (opts: {
+      w?: number;
+      h?: number;
+      shotZone: "exterior" | "interior";
+      carRgb: [number, number, number];
+      bgRgb: [number, number, number];
+      skyRgb: [number, number, number];
+      carCoverage: number;
+      skyCoverage: number;
+      groundCoverage: number;
+      glareFraction?: number;
+      shadowFraction?: number;
+      textureAmp?: number;
+    }) => {
+      const w = opts.w ?? 64;
+      const h = opts.h ?? 48;
+      const n = w * h;
+      const rCh = new Float32Array(n);
+      const gCh = new Float32Array(n);
+      const bCh = new Float32Array(n);
+      const luma = new Float32Array(n);
+      const carMask = new Float32Array(n);
+      const skyMask = new Float32Array(n);
+      const groundMask = new Float32Array(n);
+      const contactShadowMask = new Float32Array(n);
+
+      const skyRows = Math.round(h * opts.skyCoverage);
+      const carCountTarget = Math.round(n * opts.carCoverage);
+      let carCount = 0;
+
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const i = y * w + x;
+          let r = opts.bgRgb[0];
+          let g = opts.bgRgb[1];
+          let b = opts.bgRgb[2];
+
+          if (y < skyRows) {
+            skyMask[i] = 1;
+            r = opts.skyRgb[0];
+            g = opts.skyRgb[1];
+            b = opts.skyRgb[2];
+          } else if (carCount < carCountTarget) {
+            carMask[i] = 1;
+            const frac = carCount / Math.max(1, carCountTarget);
+            carCount++;
+            if (opts.glareFraction && frac < opts.glareFraction) {
+              r = 0.96;
+              g = 0.96;
+              b = 0.96;
+            } else if (opts.shadowFraction && frac > 1 - opts.shadowFraction) {
+              r = 0.05;
+              g = 0.05;
+              b = 0.05;
+            } else {
+              const amp = opts.textureAmp ?? 0.03;
+              const delta = ((x + y) % 2 === 0 ? 1 : -1) * amp;
+              r = Math.min(1, Math.max(0, opts.carRgb[0] + delta));
+              g = Math.min(1, Math.max(0, opts.carRgb[1] + delta));
+              b = Math.min(1, Math.max(0, opts.carRgb[2] + delta));
+            }
+          } else {
+            groundMask[i] = opts.groundCoverage > 0.02 ? 1 : 0;
+          }
+          rCh[i] = r;
+          gCh[i] = g;
+          bCh[i] = b;
+          luma[i] = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        }
+      }
+
+      const telemetry = computeMaskedPhotoAutoTelemetry(
+        rCh,
+        gCh,
+        bCh,
+        luma,
+        carMask,
+        skyMask,
+        opts.shotZone,
+        {
+          width: w,
+          height: h,
+          carCoverage: opts.carCoverage,
+          groundCoverage: opts.groundCoverage,
+        },
+      );
+
+      return {
+        ...extMasks,
+        width: w,
+        height: h,
+        carMask,
+        originalCarMask: new Float32Array(carMask),
+        skyMask,
+        groundMask,
+        contactShadowMask,
+        shotZone: opts.shotZone,
+        skyCoverage: opts.skyCoverage,
+        groundCoverage: opts.groundCoverage,
+        carBBox: { ...extMasks.carBBox, coverage: opts.carCoverage },
+        telemetry,
+      };
+    };
+
+    // Scenario A: Bright white/pearl car in harsh direct sun
+    const whiteSunMasks = makeScenarioMasks({
+      shotZone: "exterior",
+      carRgb: [0.82, 0.83, 0.84],
+      bgRgb: [0.46, 0.45, 0.44],
+      skyRgb: [0.65, 0.78, 0.94],
+      carCoverage: 0.42,
+      skyCoverage: 0.22,
+      groundCoverage: 0.36,
+      glareFraction: 0.22,
+      shadowFraction: 0.14,
+    });
+    const whiteSunSettings = createAdaptivePhotoEditSettings(whiteSunMasks, "natural_true_color");
+    const whiteSunDiag = diagnosePhotoAdaptiveProfile(whiteSunMasks);
+    assert.equal(whiteSunMasks.telemetry.paintTone, "bright");
+    assert.equal(whiteSunMasks.telemetry.lightingCondition, "harsh_sun");
+    assert.ok(whiteSunSettings.exposureOffset <= -0.1, `White harsh-sun car must lower EV, got ${whiteSunSettings.exposureOffset}`);
+    assert.ok(whiteSunSettings.highlightsOffset <= -0.28, `White harsh-sun car must pull highlights, got ${whiteSunSettings.highlightsOffset}`);
+    assert.ok(whiteSunDiag.aiRetouchDirective.includes("white/pearl/silver"));
+
+    // Scenario B: Dim underexposed garage / evening shot
+    const lowLightMasks = makeScenarioMasks({
+      shotZone: "exterior",
+      carRgb: [0.16, 0.17, 0.2],
+      bgRgb: [0.15, 0.15, 0.16],
+      skyRgb: [0.12, 0.14, 0.18],
+      carCoverage: 0.44,
+      skyCoverage: 0.08,
+      groundCoverage: 0.48,
+      shadowFraction: 0.25,
+    });
+    const lowLightSettings = createAdaptivePhotoEditSettings(lowLightMasks, "natural_true_color");
+    assert.equal(lowLightMasks.telemetry.lightingCondition, "low_light");
+    assert.ok(lowLightSettings.exposureOffset >= 0.12, `Low-light garage shot must boost EV, got ${lowLightSettings.exposureOffset}`);
+    assert.ok(lowLightSettings.shadowsOffset >= 0.18, `Low-light garage shot must lift shadows, got ${lowLightSettings.shadowsOffset}`);
+    assert.ok((lowLightSettings.sharpness ?? 1) < 0.58, `Low-light shot must restrain sharpness to avoid noise, got ${lowLightSettings.sharpness}`);
+
+    // Scenario C: Flat hazy washed-out phone shot
+    const hazyMasks = makeScenarioMasks({
+      shotZone: "exterior",
+      carRgb: [0.42, 0.46, 0.54],
+      bgRgb: [0.45, 0.45, 0.46],
+      skyRgb: [0.76, 0.77, 0.78],
+      carCoverage: 0.4,
+      skyCoverage: 0.2,
+      groundCoverage: 0.4,
+      textureAmp: 0.01,
+    });
+    const hazySettings = createAdaptivePhotoEditSettings(hazyMasks, "natural_true_color");
+    assert.equal(hazyMasks.telemetry.lightingCondition, "hazy_flat");
+    assert.ok((hazySettings.dehaze ?? 0) >= 0.5, `Hazy flat shot must boost Dehaze >= 0.50, got ${hazySettings.dehaze}`);
+    assert.ok(hazySettings.contrastOffset >= 0.08, `Hazy flat shot must add contrast, got ${hazySettings.contrastOffset}`);
+
+    // Scenario D: Interior cabin with bright windows
+    const interiorAdaptive = createAdaptivePhotoEditSettings(intMasks, "natural_true_color");
+    const interiorDiag = diagnosePhotoAdaptiveProfile(intMasks);
+    assert.equal(interiorAdaptive.bgSeparation, 0, "Interior cabin must have 0% fake background bokeh");
+    assert.ok(interiorAdaptive.shadowsOffset >= 0.06, "Interior cabin must lift leather shadows");
+    assert.ok(interiorDiag.shortBadgeBg.includes("Интериор"));
+
+    // Scenario E: Close-up detail shot (alloy rim / headlight macro)
+    const closeupMasks = makeScenarioMasks({
+      shotZone: "exterior",
+      carRgb: [0.4, 0.42, 0.46],
+      bgRgb: [0.35, 0.35, 0.35],
+      skyRgb: [0.5, 0.5, 0.5],
+      carCoverage: 0.76,
+      skyCoverage: 0,
+      groundCoverage: 0.02,
+      shadowFraction: 0.15,
+    });
+    const closeupSettings = createAdaptivePhotoEditSettings(closeupMasks, "natural_true_color");
+    assert.equal(closeupMasks.telemetry.framingType, "closeup_detail");
+    assert.ok(closeupSettings.bgSeparation <= 0.14, `Close-up detail shot must keep bokeh minimal <= 0.14, got ${closeupSettings.bgSeparation}`);
+    assert.ok((closeupSettings.sharpness ?? 0) >= 0.68, `Close-up detail shot must maximize macro sharpness, got ${closeupSettings.sharpness}`);
+
+    // Scenario F: Wide distant car in busy parking lot
+    const wideLotMasks = makeScenarioMasks({
+      shotZone: "exterior",
+      carRgb: [0.18, 0.24, 0.38],
+      bgRgb: [0.52, 0.52, 0.52],
+      skyRgb: [0.76, 0.77, 0.78],
+      carCoverage: 0.2,
+      skyCoverage: 0.25,
+      groundCoverage: 0.55,
+      shadowFraction: 0.15,
+    });
+    const wideLotSettings = createAdaptivePhotoEditSettings(wideLotMasks, "natural_true_color");
+    assert.equal(wideLotMasks.telemetry.framingType, "wide_lot");
+    assert.ok(wideLotSettings.bgSeparation >= 0.66, `Wide parking lot shot must increase f/1.8 bokeh >= 0.66, got ${wideLotSettings.bgSeparation}`);
+
+    // Verify all 6 photos received genuinely unique tailored parameter sets
+    const signatures = new Set([
+      JSON.stringify(whiteSunSettings),
+      JSON.stringify(lowLightSettings),
+      JSON.stringify(hazySettings),
+      JSON.stringify(interiorAdaptive),
+      JSON.stringify(closeupSettings),
+      JSON.stringify(wideLotSettings),
+    ]);
+    assert.equal(signatures.size, 6, "Every distinct photo scenario must produce a unique calibrated settings profile!");
+
+    // Verify Gemini AI prompt cleanly embeds per-photo diagnosis directive
+    const customAiPrompt = buildPhotoStudioAiPrompt({
+      sceneId: "natural_color_pro",
+      shotZone: "exterior",
+      photoDiagnosisPrompt: whiteSunDiag.aiRetouchDirective,
+    });
+    assert.ok(customAiPrompt.includes("UNIQUE PER-PHOTO CALIBRATION FOR THIS EXACT FRAME:"));
+    assert.ok(customAiPrompt.includes("white/pearl/silver"));
   }
 
   console.log("ALL CAR PHOTO STUDIO PRO v2 TESTS PASSED!");
