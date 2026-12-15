@@ -81,6 +81,7 @@ export function computeSpeechMatchedTrimWindow(params: {
   clipDurationSec: number;
   speechDurationSec: number;
   speed?: number;
+  anchorStartSec?: number;
   anchorCenterSec?: number;
   minSpanSec?: number;
 }): { startSec: number; endSec: number; targetSpanSec: number; clampedToClip: boolean } {
@@ -105,7 +106,9 @@ export function computeSpeechMatchedTrimWindow(params: {
   }
 
   let startSec: number;
-  if (typeof params.anchorCenterSec === "number" && Number.isFinite(params.anchorCenterSec)) {
+  if (typeof params.anchorStartSec === "number" && Number.isFinite(params.anchorStartSec)) {
+    startSec = Math.max(0, Math.min(dur - targetSpanSec, params.anchorStartSec));
+  } else if (typeof params.anchorCenterSec === "number" && Number.isFinite(params.anchorCenterSec)) {
     startSec = Math.max(0, Math.min(dur - targetSpanSec, params.anchorCenterSec - targetSpanSec / 2));
   } else {
     // Gentle 0.2s head offset on longer clips avoids start-of-recording hand shake
@@ -426,6 +429,55 @@ export function clearShotPlanRowSpeed(
   rowIndex: number,
 ): ShotPlanRow[] {
   return rows.map((r, i) => (i === rowIndex ? { ...r, speed: undefined } : r));
+}
+
+/**
+ * Sets (or clears) a row's Slow-Mo / Fast-Mo speed AND immediately resizes the row's red trim
+ * window (`trimStartSec..trimEndSec`) so its output playback duration matches the shot's spoken
+ * seconds (`(trimEndSec - trimStartSec) / speed === speechDurationSec`), keeping the user's current
+ * start position anchored.
+ */
+export function setShotPlanRowSpeedAndResizeTrim(
+  rows: ReadonlyArray<ShotPlanRow>,
+  rowIndex: number,
+  speed: number | undefined,
+  clipDurationSec: number,
+  speechDurationSec?: number | null,
+): ShotPlanRow[] {
+  return rows.map((r, i) => {
+    if (i !== rowIndex) return r;
+    const nextSpeed =
+      typeof speed === "number" && Number.isFinite(speed) ? clampShotSpeed(speed) : undefined;
+    const resolvedSpeed = nextSpeed ?? 1.0;
+    const speechDur =
+      typeof speechDurationSec === "number" && Number.isFinite(speechDurationSec) && speechDurationSec > 0.1
+        ? speechDurationSec
+        : estimateRowSpeechDurationSec(r.text);
+    const hasValidClip = Number.isFinite(clipDurationSec) && clipDurationSec > 0.35;
+    if (!hasValidClip || speechDur <= 0.1) {
+      return { ...r, speed: nextSpeed };
+    }
+    const anchorStart =
+      typeof r.trimStartSec === "number" && Number.isFinite(r.trimStartSec)
+        ? r.trimStartSec
+        : typeof r.autoTrimStartSec === "number" && Number.isFinite(r.autoTrimStartSec)
+          ? r.autoTrimStartSec
+          : undefined;
+    const win = computeSpeechMatchedTrimWindow({
+      clipDurationSec,
+      speechDurationSec: speechDur,
+      speed: resolvedSpeed,
+      anchorStartSec: anchorStart,
+    });
+    return {
+      ...r,
+      speed: nextSpeed,
+      trimStartSec: win.startSec,
+      trimEndSec: win.endSec,
+      autoTrimStartSec: win.startSec,
+      autoTrimEndSec: win.endSec,
+    };
+  });
 }
 
 function tokenizeWordsForTiming(text: string): string[] {

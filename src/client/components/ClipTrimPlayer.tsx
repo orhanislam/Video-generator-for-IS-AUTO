@@ -879,29 +879,35 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
     (nextSpeed: number | undefined) => {
       if (!onSpeedChange) return;
       onSpeedChange(nextSpeed);
-      if (effectiveSpeechDur && !isSpeedProtectedClip && !userResizedHandlesRef.current) {
-        const resolvedSpeed =
-          typeof nextSpeed === "number" && Number.isFinite(nextSpeed)
-            ? clampShotSpeed(nextSpeed)
-            : typeof autoSpeed === "number" && Number.isFinite(autoSpeed)
-              ? clampShotSpeed(autoSpeed)
-              : 1.0;
-        const win = computeSpeechMatchedTrimWindow({
-          clipDurationSec: durationRef.current,
-          speechDurationSec: effectiveSpeechDur,
-          speed: resolvedSpeed,
-          anchorCenterSec: (trimStartRef.current + trimEndRef.current) / 2,
-          minSpanSec: MIN_TRIM_SPAN_SEC,
-        });
-        trimStartRef.current = win.startSec;
-        trimEndRef.current = win.endSec;
-        onTrimChange(win.startSec, win.endSec, {
-          manualLocked: isManualLockedRef.current,
-          autoTrimApplied: false,
-        });
+      if (isSpeedProtectedClip) return;
+
+      // Picking Slow-Mo / Fast-Mo ALWAYS adapts the red selection marker to match the exact speech seconds!
+      userResizedHandlesRef.current = false;
+      const resolvedSpeed =
+        typeof nextSpeed === "number" && Number.isFinite(nextSpeed)
+          ? clampShotSpeed(nextSpeed)
+          : 1.0;
+      const prevSpeed = Math.max(0.25, effectiveSpeedRef.current);
+      const curStart = trimStartRef.current;
+      const curEnd = trimEndRef.current;
+      const targetOutputDurSec =
+        effectiveSpeechDur && effectiveSpeechDur > 0.1
+          ? effectiveSpeechDur
+          : Math.max(MIN_TRIM_SPAN_SEC, (curEnd - curStart) / prevSpeed);
+
+      const win = computeSpeechMatchedTrimWindow({
+        clipDurationSec: durationRef.current,
+        speechDurationSec: targetOutputDurSec,
+        speed: resolvedSpeed,
+        anchorStartSec: curStart,
+        minSpanSec: MIN_TRIM_SPAN_SEC,
+      });
+      commitManualTrim(win.startSec, win.endSec);
+      if (currentTimeRef.current < win.startSec || currentTimeRef.current > win.endSec) {
+        seekTo(win.startSec);
       }
     },
-    [autoSpeed, effectiveSpeechDur, isSpeedProtectedClip, onSpeedChange, onTrimChange],
+    [commitManualTrim, effectiveSpeechDur, isSpeedProtectedClip, onSpeedChange, seekTo],
   );
 
   const handleMarkStartHere = useCallback(() => {

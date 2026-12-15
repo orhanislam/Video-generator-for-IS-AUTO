@@ -89,6 +89,7 @@ import {
   removeShotPlanRow,
   resolveShotRowNarrationWindow,
   setShotPlanRowSpeed,
+  setShotPlanRowSpeedAndResizeTrim,
   setShotPlanRowTrim,
   toEngineShotPlan,
   type ShotPlanRow,
@@ -2156,13 +2157,68 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   const handleShotPlanRowSpeedChange = (rowIndex: number, speed: number | undefined) => {
     setShotPlan((prev) => {
       if (!prev || !prev[rowIndex]) return prev;
-      return typeof speed === "number"
-        ? setShotPlanRowSpeed(prev, rowIndex, speed)
-        : clearShotPlanRowSpeed(prev, rowIndex);
+      const row = prev[rowIndex];
+      const mainClip = clipsRef.current.find((c) => c.clipId === row.clipIds[0]);
+      if (!mainClip) {
+        return typeof speed === "number"
+          ? setShotPlanRowSpeed(prev, rowIndex, speed)
+          : clearShotPlanRowSpeed(prev, rowIndex);
+      }
+      const cachedNar = playerNarrationCacheRef.current?.bundle;
+      const cachedWin = cachedNar
+        ? resolveShotRowNarrationWindow(prev, rowIndex, cachedNar.durationSec, cachedNar.wordTimings)
+        : null;
+      const speechDur = cachedWin
+        ? Math.max(0.3, Math.round((cachedWin.endSec - cachedWin.startSec) * 100) / 100)
+        : estimateRowSpeechDurationSec(row.text);
+      return setShotPlanRowSpeedAndResizeTrim(prev, rowIndex, speed, mainClip.duration, speechDur);
     });
   };
 
   const handleClipSpeedChange = (clipIdx: number, speed: number | undefined) => {
+    const targetClip = clipsRef.current[clipIdx];
+    if (!targetClip) {
+      updateClip(clipIdx, { customSpeed: speed });
+      return;
+    }
+    // Look up spoken duration for this clip if available so changing speed immediately resizes its red marker
+    const resolvedSpeed = typeof speed === "number" && Number.isFinite(speed) ? speed : 1.0;
+    let speechDur = 0;
+    if (isShotPlanActive && shotPlan && shotPlan.length > 0) {
+      const rIdx = shotPlan.findIndex((r) => r.clipIds.includes(targetClip.clipId));
+      if (rIdx >= 0) {
+        const cachedNar = playerNarrationCacheRef.current?.bundle;
+        const cachedWin = cachedNar
+          ? resolveShotRowNarrationWindow(shotPlan, rIdx, cachedNar.durationSec, cachedNar.wordTimings)
+          : null;
+        const slotDur = cachedWin
+          ? Math.max(0.3, Math.round((cachedWin.endSec - cachedWin.startSec) * 100) / 100)
+          : estimateRowSpeechDurationSec(shotPlan[rIdx].text);
+        speechDur = slotDur / Math.max(1, shotPlan[rIdx].clipIds.length);
+      }
+    }
+    if (speechDur <= 0.1) {
+      const seg = timeline.segments.find((s) => s.clipId === targetClip.clipId && s.narrationText);
+      if (seg?.narrationText) {
+        speechDur = estimateRowSpeechDurationSec(seg.narrationText);
+      }
+    }
+    if (speechDur > 0.1) {
+      const win = computeSpeechMatchedTrimWindow({
+        clipDurationSec: targetClip.duration,
+        speechDurationSec: speechDur,
+        speed: resolvedSpeed,
+        anchorStartSec: targetClip.trimStartSec,
+      });
+      updateClip(clipIdx, {
+        customSpeed: speed,
+        trimStartSec: win.startSec,
+        trimEndSec: win.endSec,
+        manualTrimLocked: true,
+        autoTrimApplied: false,
+      });
+      return;
+    }
     updateClip(clipIdx, { customSpeed: speed });
   };
 
@@ -4227,32 +4283,39 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                 <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                   {activePreviewClip &&
                     (() => {
-                      const narratedSlots: Array<{ clipId: string; text: string; speed: number }> = [];
+                      const narratedSlots: Array<{ clipIds: string[]; text: string; speed: number }> = [];
                       if (isShotPlanActive && shotPlan && shotPlan.length > 0) {
                         for (const r of shotPlan) {
                           if (r.text.trim()) {
                             narratedSlots.push({
-                              clipId: r.clipIds[0] || "",
+                              clipIds: [...r.clipIds],
                               text: r.text.trim(),
                               speed: r.autoSpeed ?? 1.0,
                             });
                           }
                         }
                       } else {
-                        const seenSlot = new Set<number>();
+                        const slotMap = new Map<number, { clipIds: string[]; text: string; speed: number }>();
                         for (const seg of timeline.segments) {
-                          if (seg.narrationSlot !== undefined && seg.narrationText && !seenSlot.has(seg.narrationSlot)) {
-                            seenSlot.add(seg.narrationSlot);
-                            narratedSlots.push({
-                              clipId: seg.clipId,
-                              text: seg.narrationText.trim(),
-                              speed: seg.speed,
-                            });
+                          if (seg.narrationSlot !== undefined && seg.narrationText) {
+                            let entry = slotMap.get(seg.narrationSlot);
+                            if (!entry) {
+                              entry = {
+                                clipIds: [],
+                                text: seg.narrationText.trim(),
+                                speed: seg.speed,
+                              };
+                              slotMap.set(seg.narrationSlot, entry);
+                              narratedSlots.push(entry);
+                            }
+                            if (!entry.clipIds.includes(seg.clipId)) {
+                              entry.clipIds.push(seg.clipId);
+                            }
                           }
                         }
                       }
-                      const matchedSlotIdx = narratedSlots.findIndex(
-                        (s) => s.clipId === activePreviewClip.clipId,
+                      const matchedSlotIdx = narratedSlots.findIndex((s) =>
+                        s.clipIds.includes(activePreviewClip.clipId),
                       );
                       const matchedSlot = matchedSlotIdx >= 0 ? narratedSlots[matchedSlotIdx] : null;
                       const canNarrateDocked =
@@ -4269,11 +4332,15 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                               cachedNar.wordTimings,
                             )
                           : null;
-                      const dockedSpeechDur = cachedWin
+                      const rawSlotSpeechDur = cachedWin
                         ? Math.max(0.3, Math.round((cachedWin.endSec - cachedWin.startSec) * 100) / 100)
                         : matchedSlot
                           ? estimateRowSpeechDurationSec(matchedSlot.text)
                           : 0;
+                      const dockedSpeechDur =
+                        matchedSlot && matchedSlot.clipIds.length > 1
+                          ? Math.max(0.3, Math.round((rawSlotSpeechDur / matchedSlot.clipIds.length) * 100) / 100)
+                          : rawSlotSpeechDur;
                       const isDockedManualTrim =
                         Boolean(activePreviewClip.manualTrimLocked) ||
                         (activePreviewClip.autoTrimApplied === false &&

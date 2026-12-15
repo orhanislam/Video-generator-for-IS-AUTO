@@ -24,6 +24,7 @@ import {
   removeShotPlanRow,
   resolveShotRowNarrationWindow,
   setShotPlanRowSpeed,
+  setShotPlanRowSpeedAndResizeTrim,
   setShotPlanRowTrim,
   SHOT_TEMPLATE_SENTENCES_BG,
   toEngineShotPlan,
@@ -1070,7 +1071,46 @@ function testSpeechMatchedDefaultTrimWindows() {
     Math.abs(autoSpan - expectedSpeech) < 0.05,
     `Expected default autoTrim span (${autoSpan.toFixed(2)}s) to equal exact speech duration (${expectedSpeech.toFixed(2)}s), NOT full 12s clip`,
   );
-  console.log("   ✔ Speech-matched default draggable red trim windows verified.");
+
+  // Choosing 0.75x Slow-Mo / 0.5x Slow-Mo / 1.5x Fast-Mo automatically resizes red marker to exact speech seconds while keeping startSec anchored!
+  let speedRows: ShotPlanRow[] = [
+    {
+      id: "sp1",
+      clipIds: ["clip_0"],
+      text: "Погледнете агресивната предна част на този автомобил.",
+      autoText: "Погледнете агресивната предна част на този автомобил.",
+      trimStartSec: 2.0,
+      trimEndSec: 6.0, // user previously had 4.0s selected for 4.0s speech
+    },
+  ];
+  speedRows = setShotPlanRowSpeedAndResizeTrim(speedRows, 0, 0.75, 10.0, 4.0);
+  assert.equal(speedRows[0].speed, 0.75);
+  assert.equal(speedRows[0].trimStartSec, 2.0, "start second stays anchored at 2.0s");
+  assert.equal(speedRows[0].trimEndSec, 5.0, "0.75x Slow-Mo shrinks 4.0s marker to 3.0s (2.0..5.0s -> 3.0/0.75 = 4.0s speech)");
+
+  speedRows = setShotPlanRowSpeedAndResizeTrim(speedRows, 0, 0.5, 10.0, 4.0);
+  assert.equal(speedRows[0].speed, 0.5);
+  assert.equal(speedRows[0].trimStartSec, 2.0);
+  assert.equal(speedRows[0].trimEndSec, 4.0, "0.5x Slow-Mo shrinks marker to 2.0s (2.0..4.0s -> 2.0/0.5 = 4.0s speech)");
+
+  speedRows = setShotPlanRowSpeedAndResizeTrim(speedRows, 0, 1.5, 10.0, 4.0);
+  assert.equal(speedRows[0].speed, 1.5);
+  assert.equal(speedRows[0].trimStartSec, 2.0);
+  assert.equal(speedRows[0].trimEndSec, 8.0, "1.5x Fast-Mo expands marker to 6.0s (2.0..8.0s -> 6.0/1.5 = 4.0s speech)");
+
+  // If 2.0x Fast-Mo needs 8.0s and start was at 5.0s on 10.0s clip -> shifts start back cleanly to 2.0s..10.0s
+  speedRows = setShotPlanRowTrim(speedRows, 0, 5.0, 9.0);
+  speedRows = setShotPlanRowSpeedAndResizeTrim(speedRows, 0, 2.0, 10.0, 4.0);
+  assert.equal(speedRows[0].trimStartSec, 2.0);
+  assert.equal(speedRows[0].trimEndSec, 10.0);
+
+  // Resetting speed to Auto (undefined -> 1.0x) returns marker to exact 4.0s speech length
+  speedRows = setShotPlanRowSpeedAndResizeTrim(speedRows, 0, undefined, 10.0, 4.0);
+  assert.equal(speedRows[0].speed, undefined);
+  assert.equal(speedRows[0].trimStartSec, 2.0);
+  assert.equal(speedRows[0].trimEndSec, 6.0);
+
+  console.log("   ✔ Speech-matched default & speed-adaptive red trim windows verified.");
 }
 
 testAutoPlanCoversWholeScript();
