@@ -169,7 +169,7 @@ async function main() {
       speed: 1,
       speedRamp: "gentle_settle",
       zone: "interior",
-      shotTag: "int_dashboard",
+      shotTag: "int_cockpit",
       framing: "smart_crop",
       cropXRatio: 0.5,
       shotLabelBg: "Интериор",
@@ -247,7 +247,7 @@ async function main() {
       clipsMeta: [
         makeSyntheticClipMeta(0, "exterior", "ext_front_34", 2.4),
         makeSyntheticClipMeta(1, "exterior", "ext_wheel", 2.4),
-        makeSyntheticClipMeta(2, "interior", "int_dashboard", 2.4),
+        makeSyntheticClipMeta(2, "interior", "int_cockpit", 2.4),
       ],
       selectedCarId: null,
       customTitle: "BMW M4 Competition 2024",
