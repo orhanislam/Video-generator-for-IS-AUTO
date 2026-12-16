@@ -1,0 +1,1715 @@
+import type { TikTokCaptionStyleId } from "./cinema-pro-fx.js";
+import type { VideoAspectRatio } from "./types.js";
+
+/**
+ * IS AUTO Varna — Car Presenter Video Subtitles & Intelligent Diagnostic-First Editing Engine
+ *
+ * Shared across Node.js FFmpeg server (`src/server/presenter-video-processor.ts`) and Browser
+ * preview/fallback (`src/client/presenter-video-client.ts`, `PresenterVideoView.tsx`).
+ *
+ * Implements the full SOP in `docs/CAR_PRESENTER_VIDEO_WORKFLOW.md`:
+ * - 100% Halal Audio Compliance (ZERO music, melodies, instruments, or beats)
+ * - Diagnostic-First processing ("edit only what is actually needed")
+ * - Bulgarian Word-Level Transcription + IS AUTO Automotive Glossary QA
+ * - Retention-First 2-4 word subtitle phrasing (no split units, no orphaned prepositions)
+ * - Exact IS AUTO `capcut_pro`, `luxury_glass`, and `minimal_editorial` kinetic captions
+ *   strictly inside TikTok / Reels / Shorts Safe-Zone with presenter face protection
+ */
+
+export type PresenterAutoToggle = "auto" | "on" | "off";
+export type PresenterSubtitleCase = "upper" | "smart" | "sentence";
+
+export interface PresenterWordTiming {
+  text: string;
+  startSec: number;
+  endSec: number;
+  isHighlight?: boolean;
+}
+
+export interface PresenterSubtitleCue {
+  id: string;
+  startSec: number;
+  endSec: number;
+  text: string;
+  words: PresenterWordTiming[];
+}
+
+export interface PresenterCallout {
+  id: string;
+  startSec: number;
+  endSec: number;
+  text: string;
+}
+
+export interface PresenterTimeRange {
+  startSec: number;
+  endSec: number;
+  durationSec: number;
+}
+
+export interface PresenterDiagnosticRecommendation {
+  id:
+    | "silence_trim"
+    | "loudness_norm"
+    | "denoise"
+    | "stabilize"
+    | "hdr_tonemap"
+    | "color_boost"
+    | "reframe_916"
+    | "halal_audio";
+  labelBg: string;
+  severity: "ok" | "info" | "fix";
+  detailBg: string;
+  autoEnabled: boolean;
+}
+
+export interface PresenterRawDiagnosticsInput {
+  width: number;
+  height: number;
+  rotation?: number;
+  fps: number;
+  isVfr?: boolean;
+  durationSec: number;
+  codec?: string;
+  pixFmt?: string;
+  colorTransfer?: string;
+  colorPrimaries?: string;
+  hasAudio: boolean;
+  audioCodec?: string;
+  audioSampleRate?: number;
+  audioChannels?: number;
+  integratedLufs?: number | null;
+  truePeakDbtp?: number | null;
+  noiseFloorDb?: number | null;
+  meanLuma?: number | null; // 0..255
+  contrastStd?: number | null; // 0..128
+  shakeRmsPx?: number | null;
+  silenceRanges?: PresenterTimeRange[];
+}
+
+export interface PresenterVideoDiagnostics extends PresenterRawDiagnosticsInput {
+  displayWidth: number;
+  displayHeight: number;
+  isPortrait: boolean;
+  isHdr: boolean;
+  hasClipping: boolean;
+  needsSilenceTrim: boolean;
+  needsLoudnessNorm: boolean;
+  needsDenoise: boolean;
+  needsStabilization: boolean;
+  needsHdrTonemap: boolean;
+  needsColorBoost: boolean;
+  needsReframe916: boolean;
+  totalTrimmableSilenceSec: number;
+  recommendations: PresenterDiagnosticRecommendation[];
+}
+
+export interface PresenterEditOptions {
+  captionStyle: TikTokCaptionStyleId;
+  aspectRatio: VideoAspectRatio;
+  subtitleCase: PresenterSubtitleCase;
+  subtitlesEnabled: boolean;
+  maxWordsPerCue: number;
+  autoTrimSilences: PresenterAutoToggle;
+  audioMastering: boolean;
+  autoDenoise: PresenterAutoToggle;
+  autoStabilize: PresenterAutoToggle;
+  autoColorAndHdr: PresenterAutoToggle;
+  faceProtectionShift: boolean;
+  showTopBrandBadge: boolean;
+  carTitle: string;
+  carPriceText: string;
+  showOutro: boolean;
+  protectedEngineRanges: Array<{ startSec: number; endSec: number }>;
+}
+
+export const DEFAULT_PRESENTER_EDIT_OPTIONS: PresenterEditOptions = {
+  captionStyle: "capcut_pro",
+  aspectRatio: "9:16",
+  subtitleCase: "upper",
+  subtitlesEnabled: true,
+  maxWordsPerCue: 3,
+  autoTrimSilences: "auto",
+  audioMastering: true,
+  autoDenoise: "auto",
+  autoStabilize: "auto",
+  autoColorAndHdr: "auto",
+  faceProtectionShift: true,
+  showTopBrandBadge: false,
+  carTitle: "",
+  carPriceText: "",
+  showOutro: false,
+  protectedEngineRanges: [],
+};
+
+export interface EffectivePresenterEdits {
+  trimSilences: boolean;
+  audioMastering: boolean;
+  denoise: boolean;
+  stabilize: boolean;
+  hdrTonemap: boolean;
+  colorBoost: boolean;
+  reframe: boolean;
+  appliedSummaryBg: string[];
+  skippedSummaryBg: string[];
+}
+
+export interface PresenterQaReport {
+  passed: boolean;
+  score: number;
+  resolution: string;
+  fps: number;
+  codec: string;
+  pixFmt: string;
+  hasBFrames: number;
+  durationSec: number;
+  videoBitrateMbps: number;
+  audioCodec: string;
+  audioSampleRate: number;
+  audioBitrateKbps: number;
+  integratedLufs: number | null;
+  truePeakDbtp: number | null;
+  blackFramesCount: number;
+  halalCompliant: boolean;
+  notesBg: string[];
+}
+
+/** Exact Zoom-Aware TikTok / Instagram Reels / YouTube Shorts Safe Zone (1080×1920). */
+export const PRESENTER_TIKTOK_SAFE_ZONE = {
+  width: 1080,
+  height: 1920,
+  topForbiddenY: 240,
+  topSafeY: 330,
+  bottomSafeY: 1290,
+  leftSafeX: 132,
+  headerRightSafeX: 948,
+  lowerRightSafeX: 830,
+  lowerZoneStartY: 640,
+  lowerCenterX: 481,
+  subtitleTopY: 1072,
+} as const;
+
+/** Exact IS AUTO Speech Mastering Audio Chain (100% Halal — 0% music). */
+export const IS_AUTO_PRESENTER_SPEECH_EQ_CHAIN =
+  "highpass=f=90,equalizer=f=260:t=q:w=1.2:g=-3.0,equalizer=f=2800:t=q:w=1.1:g=3.5,acompressor=threshold=-18dB:ratio=2.6:attack=10:release=120";
+
+export const IS_AUTO_PRESENTER_LOUDNORM_FILTER = "loudnorm=I=-14:TP=-1.0:LRA=7";
+export const IS_AUTO_PRESENTER_DENOISE_FILTER = "highpass=f=100,afftdn=nf=-25:tn=1";
+
+// ---------------------------------------------------------------------------
+// 1. Diagnostic-First Decision Engine ("Обработвай само ако е нужно")
+// ---------------------------------------------------------------------------
+
+export function evaluatePresenterDiagnostics(
+  raw: PresenterRawDiagnosticsInput,
+  targetAspectRatio: VideoAspectRatio = "9:16",
+): PresenterVideoDiagnostics {
+  const rotAbs = Math.abs(Math.round(raw.rotation || 0)) % 360;
+  const swapped = rotAbs === 90 || rotAbs === 270;
+  const displayWidth = Math.max(1, Math.round(swapped ? raw.height : raw.width));
+  const displayHeight = Math.max(1, Math.round(swapped ? raw.width : raw.height));
+  const isPortrait = displayHeight >= displayWidth;
+
+  const ct = String(raw.colorTransfer || "").toLowerCase();
+  const cp = String(raw.colorPrimaries || "").toLowerCase();
+  const pf = String(raw.pixFmt || "").toLowerCase();
+  const isHdr =
+    ct.includes("arib-std-b67") ||
+    ct.includes("smpte2084") ||
+    cp.includes("bt2020") ||
+    pf.includes("10le") ||
+    pf.includes("10be");
+
+  const lufs = typeof raw.integratedLufs === "number" && Number.isFinite(raw.integratedLufs)
+    ? raw.integratedLufs
+    : null;
+  const truePeak = typeof raw.truePeakDbtp === "number" && Number.isFinite(raw.truePeakDbtp)
+    ? raw.truePeakDbtp
+    : null;
+  const noiseFloor = typeof raw.noiseFloorDb === "number" && Number.isFinite(raw.noiseFloorDb)
+    ? raw.noiseFloorDb
+    : null;
+  const meanLuma = typeof raw.meanLuma === "number" && Number.isFinite(raw.meanLuma)
+    ? raw.meanLuma
+    : null;
+  const contrastStd = typeof raw.contrastStd === "number" && Number.isFinite(raw.contrastStd)
+    ? raw.contrastStd
+    : null;
+  const shakeRmsPx = typeof raw.shakeRmsPx === "number" && Number.isFinite(raw.shakeRmsPx)
+    ? raw.shakeRmsPx
+    : null;
+
+  const silenceRanges = Array.isArray(raw.silenceRanges) ? raw.silenceRanges : [];
+  const trimmableSilences = silenceRanges.filter((r) => {
+    const isEdge = r.startSec <= 0.15 || r.endSec >= raw.durationSec - 0.15;
+    return isEdge ? r.durationSec >= 0.3 : r.durationSec >= 0.7;
+  });
+  const totalTrimmableSilenceSec = Math.round(
+    trimmableSilences.reduce((acc, r) => acc + Math.max(0, r.durationSec - 0.18), 0) * 100,
+  ) / 100;
+
+  const hasClipping = truePeak !== null && truePeak > -0.3;
+  const needsSilenceTrim = raw.hasAudio && totalTrimmableSilenceSec >= 0.35;
+  const needsLoudnessNorm =
+    raw.hasAudio &&
+    (lufs === null || lufs < -16.0 || lufs > -12.0 || (truePeak !== null && truePeak > -0.8));
+  const needsDenoise = raw.hasAudio && noiseFloor !== null && noiseFloor > -36;
+  const needsStabilization = shakeRmsPx !== null && shakeRmsPx >= 3.2;
+  const needsHdrTonemap = isHdr;
+  const needsColorBoost =
+    !isHdr &&
+    ((meanLuma !== null && meanLuma < 82) ||
+      (contrastStd !== null && contrastStd < 34));
+  const needsReframe916 = targetAspectRatio === "9:16" && !isPortrait;
+
+  const recommendations: PresenterDiagnosticRecommendation[] = [
+    {
+      id: "halal_audio",
+      labelBg: "100% Халал аудио (0% музика)",
+      severity: "ok",
+      detailBg: "Само чист глас на презентатора и реален звук от автомобила — без музикални инструменти.",
+      autoEnabled: true,
+    },
+    {
+      id: "loudness_norm",
+      labelBg: "Мастеринг на глас (Speech EQ + -14 LUFS)",
+      severity: needsLoudnessNorm || hasClipping ? "fix" : "ok",
+      detailBg:
+        lufs !== null
+          ? `Измерено ${lufs.toFixed(1)} LUFS${truePeak !== null ? ` (пик ${truePeak.toFixed(1)} dBTP)` : ""} → таргет -14.0 LUFS / ≤ -1.0 dBTP.`
+          : "Прилага се студиен Speech EQ и EBU R128 нормализация (-14 LUFS).",
+      autoEnabled: raw.hasAudio,
+    },
+    {
+      id: "silence_trim",
+      labelBg: "Умни срезове на паузи (Smart Jump-Cuts)",
+      severity: needsSilenceTrim ? "fix" : "ok",
+      detailBg: needsSilenceTrim
+        ? `Открити са ${trimmableSilences.length} дълги паузи (~${totalTrimmableSilenceSec.toFixed(1)} сек. празно време) — ще се отрежат плавно с 20 ms аудио преход.`
+        : "Ритъмът на говора е стегнат (няма дълги паузи > 0.70 сек.) — запазва се оригиналният поток.",
+      autoEnabled: needsSilenceTrim,
+    },
+    {
+      id: "denoise",
+      labelBg: "Почистване на вятър / уличен шум",
+      severity: needsDenoise ? "fix" : "ok",
+      detailBg: needsDenoise
+        ? `Повишен фонов шум (${noiseFloor?.toFixed(0)} dB) — включва се деликатен филтър без изкривяване на гласа.`
+        : "Аудио фонът е чист — пропуска се шумопотискането, за да остане гласът 100% натурален.",
+      autoEnabled: needsDenoise,
+    },
+    {
+      id: "stabilize",
+      labelBg: "Face-Safe Стабилизация",
+      severity: needsStabilization ? "fix" : "ok",
+      detailBg: needsStabilization
+        ? `Открито ръчно треперене (RMS ${shakeRmsPx?.toFixed(1)} px) — включва се 2-Pass стабилизатор с макс. 10% кроп и защита на лицето.`
+        : shakeRmsPx !== null
+          ? `Кадърът е стабилен (RMS ${shakeRmsPx.toFixed(1)} px) — стабилизацията се пропуска за 100% нативна острота.`
+          : "Кадърът изглежда стабилен — стабилизацията е изключена по подразбиране.",
+      autoEnabled: needsStabilization,
+    },
+    {
+      id: "hdr_tonemap",
+      labelBg: "iPhone HDR / Dolby Vision → SDR",
+      severity: needsHdrTonemap ? "fix" : "ok",
+      detailBg: needsHdrTonemap
+        ? `Открит е HDR поток (${raw.colorTransfer || raw.pixFmt}) — задължителен тонмапинг към BT.709 / yuv420p за правилни цветове в TikTok.`
+        : "Стандартен SDR (BT.709) — не е нужен HDR тонмапинг.",
+      autoEnabled: needsHdrTonemap,
+    },
+    {
+      id: "color_boost",
+      labelBg: "Фина цветокорекция (кожа & бяла боя)",
+      severity: needsColorBoost ? "fix" : "ok",
+      detailBg: needsColorBoost
+        ? `Засечен по-тъмен или плосък кадър (яркост ${meanLuma?.toFixed(0) ?? "?"}) — деликатно изчистване на експозиция и контраст.`
+        : "Осветлението и контрастът са добри — оригиналните цветове се запазват.",
+      autoEnabled: needsColorBoost,
+    },
+  ];
+
+  if (needsReframe916) {
+    recommendations.push({
+      id: "reframe_916",
+      labelBg: "Интелигентен 9:16 кроп (от 16:9)",
+      severity: "info",
+      detailBg: `Входът е хоризонтален (${displayWidth}×${displayHeight}) — ще се центрира в 1080×1920 за TikTok/Reels.`,
+      autoEnabled: true,
+    });
+  }
+
+  return {
+    ...raw,
+    displayWidth,
+    displayHeight,
+    isPortrait,
+    isHdr,
+    hasClipping,
+    needsSilenceTrim,
+    needsLoudnessNorm,
+    needsDenoise,
+    needsStabilization,
+    needsHdrTonemap,
+    needsColorBoost,
+    needsReframe916,
+    totalTrimmableSilenceSec,
+    recommendations,
+  };
+}
+
+export function resolveEffectivePresenterEdits(
+  diag: PresenterVideoDiagnostics | null,
+  options: PresenterEditOptions,
+): EffectivePresenterEdits {
+  const resolve = (toggle: PresenterAutoToggle, autoFlag: boolean): boolean => {
+    if (toggle === "on") return true;
+    if (toggle === "off") return false;
+    return autoFlag;
+  };
+
+  const trimSilences = resolve(options.autoTrimSilences, Boolean(diag?.needsSilenceTrim));
+  const audioMastering = Boolean(options.audioMastering);
+  const denoise = resolve(options.autoDenoise, Boolean(diag?.needsDenoise));
+  const stabilize = resolve(options.autoStabilize, Boolean(diag?.needsStabilization));
+  const hdrTonemap = resolve(options.autoColorAndHdr, Boolean(diag?.needsHdrTonemap));
+  const colorBoost =
+    options.autoColorAndHdr === "on"
+      ? true
+      : options.autoColorAndHdr === "off"
+        ? false
+        : Boolean(diag?.needsColorBoost);
+  const reframe =
+    diag !== null
+      ? (options.aspectRatio === "9:16" && !diag.isPortrait) ||
+        (options.aspectRatio === "16:9" && diag.isPortrait)
+      : false;
+
+  const appliedSummaryBg: string[] = [];
+  const skippedSummaryBg: string[] = [];
+
+  if (options.subtitlesEnabled) {
+    appliedSummaryBg.push(`Професионални IS AUTO субтитри (${options.captionStyle})`);
+  } else {
+    skippedSummaryBg.push("Субтитри (изключени)");
+  }
+  if (audioMastering) {
+    appliedSummaryBg.push("IS AUTO Speech EQ + -14 LUFS (100% Халал)");
+  } else {
+    skippedSummaryBg.push("Аудио мастеринг");
+  }
+  if (denoise) appliedSummaryBg.push("Деликатно шумопотискане (вятър/улица)");
+  else skippedSummaryBg.push("Шумопотискане (чист фон)");
+
+  if (trimSilences) appliedSummaryBg.push("Smart Jump-Cuts за дълги паузи");
+  else skippedSummaryBg.push("Рязане на паузи (оригинален темп)");
+
+  if (stabilize) appliedSummaryBg.push("Face-Safe 2-Pass стабилизация (≤10% кроп)");
+  else skippedSummaryBg.push("Стабилизация (кадърът е стабилен)");
+
+  if (hdrTonemap) appliedSummaryBg.push("HDR → SDR BT.709 тонмапинг");
+  if (colorBoost) appliedSummaryBg.push("Деликатна цветокорекция (защита на кожата)");
+  if (!hdrTonemap && !colorBoost) skippedSummaryBg.push("Цветокорекция (добър оригинален образ)");
+
+  if (reframe) appliedSummaryBg.push(`Прекадриране към ${options.aspectRatio}`);
+
+  return {
+    trimSilences,
+    audioMastering,
+    denoise,
+    stabilize,
+    hdrTonemap,
+    colorBoost,
+    reframe,
+    appliedSummaryBg,
+    skippedSummaryBg,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 2. IS AUTO Bulgarian Automotive Glossary & Keyword Highlighting
+// ---------------------------------------------------------------------------
+
+type GlossaryReplacer = string | ((match: string, ...args: string[]) => string);
+
+/** Unicode-aware word boundary helpers (`\b` in JS RegExp only supports ASCII, NOT Cyrillic!). */
+const WB_START = "(?<![\\p{L}\\p{N}])";
+const WB_END = "(?![\\p{L}\\p{N}])";
+function uRe(pattern: string): RegExp {
+  return new RegExp(`${WB_START}(?:${pattern})${WB_END}`, "giu");
+}
+
+const AUTOMOTIVE_GLOSSARY_RULES: ReadonlyArray<[RegExp, GlossaryReplacer]> = [
+  // Filler removal (standalone hesitant vocalizations)
+  [new RegExp(`${WB_START}(?:ъ{2,}|м{2,}|е{3,})${WB_END}[,]*`, "giu"), " "],
+
+  // Brand name
+  [uRe("ис\\s+ауто|из\\s+ауто|из\\s+авто|ай\\s+ес\\s+ауто|ис\\s+авто|is\\s*auto"), "IS AUTO"],
+
+  // Makes & Performance trims
+  [uRe("мерцедес[\\s-]+бенц|мерцедес\\s+бенз"), "Mercedes-Benz"],
+  [uRe("амг|а\\s*ем\\s*ге|а\\s*ем\\s*джи"), "AMG"],
+  [uRe("ес[\\s-]+лайн|с[\\s-]+лайн|s[\\s-]+line"), "S-Line"],
+  [uRe("ем[\\s-]+пакет|м[\\s-]+пакет|m[\\s-]+paket|m[\\s-]+package"), "M-Paket"],
+  [uRe("ер[\\s-]+лайн|р[\\s-]+лайн|r[\\s-]+line"), "R-Line"],
+  [new RegExp(`${WB_START}(?:ер[\\s-]+ес|р[\\s-]+с)\\s*(\\d)${WB_END}`, "giu"), "RS$1"],
+  [uRe("джи[\\s-]+ти[\\s-]+ай|г[\\s-]+т[\\s-]+и"), "GTI"],
+  [uRe("брабус"), "Brabus"],
+
+  // Drivetrain & Gearboxes
+  [uRe("фор\\s*матик|4\\s*матик|4\\s*matic|четворно\\s*матик"), "4MATIC"],
+  [uRe("екс\\s*драйв|х\\s*драйв|x\\s*drive"), "xDrive"],
+  [uRe("куатро|кватро|quattro"), "Quattro"],
+  [uRe("фор\\s*моушън|4\\s*моушън|4\\s*motion"), "4Motion"],
+  [uRe("де\\s*ес\\s*ге|дсг|dsg"), "DSG"],
+  [uRe("ес[\\s-]+троник|с[\\s-]+троник|s[\\s-]+tronic"), "S-Tronic"],
+  [uRe("9\\s*джи[\\s-]+троник|9g[\\s-]+tronic"), "9G-Tronic"],
+  [uRe("пе\\s*де\\s*ка|пдк"), "PDK"],
+
+  // Engines & Hybrid
+  [new RegExp(`${WB_START}(\\d[.,]\\d)\\s*(?:те\\s*де\\s*и|тди|tdi)${WB_END}`, "giu"), "$1 TDI"],
+  [new RegExp(`${WB_START}(\\d[.,]\\d)\\s*(?:те\\s*еф\\s*ес\\s*ай|тфси|tfsi)${WB_END}`, "giu"), "$1 TFSI"],
+  [new RegExp(`${WB_START}(\\d[.,]\\d)\\s*(?:це\\s*де\\s*и|цди|cdi)${WB_END}`, "giu"), "$1 CDI"],
+  [uRe("плъг[\\s-]*ин\\s*хибрид|plug[\\s-]*in\\s*hybrid"), "Plug-in Hybrid"],
+  [uRe("майлд\\s*хибрид|mild\\s*hybrid"), "Mild Hybrid"],
+
+  // Premium Options
+  [
+    new RegExp(`${WB_START}(?:360|триста\\s+и\\s+шестдесет)\\s*(?:градус(?:а|ова|ови)?|°)(?:\\s*(камер[аи]))?${WB_END}`, "giu"),
+    (_m: string, cam?: string) => (cam ? `360° ${cam}` : "360°"),
+  ],
+  [uRe("лед\\s*матрикс|led\\s*matrix"), "LED Matrix"],
+  [uRe("дистроник|distronic"), "Distronic"],
+  [uRe("хед[\\s-]*ъп(?:\\s*дисплей)?|head[\\s-]*up(?:\\s*display)?"), "Head-Up Display"],
+  [uRe("кий[\\s-]*лес(?:\\s*гоу)?|кейлес|keyless[\\s-]*go"), "Keyless-Go"],
+  [uRe("софт\\s*клоуз|soft\\s*close"), "Soft Close"],
+  [uRe("бурместър|бурместер|burmester"), "Burmester"],
+  [uRe("харман[\\s/]+кардон|харман\\s*кардън|harman[\\s/]*kardon"), "Harman/Kardon"],
+  [uRe("банг\\s*(?:енд|и|&)\\s*олуфсен|bang\\s*&?\\s*olufsen"), "Bang & Olufsen"],
+  [uRe("епъл\\s*кар\\s*плей|кар\\s*плей|apple\\s*car\\s*play"), "Apple CarPlay"],
+  [uRe("андроид\\s*ауто|андроид\\s*авто|android\\s*auto"), "Android Auto"],
+
+  // Units & Numbers
+  [new RegExp(`${WB_START}(\\d+)\\s*(?:конски\\s*сили|коня|к\\.?\\s*с\\.?)${WB_END}`, "giu"), "$1 к.с."],
+  [new RegExp(`${WB_START}(\\d+)\\s*(?:нютон\\s*метра|нютонметри|нм)${WB_END}`, "giu"), "$1 Нм"],
+  [
+    new RegExp(`${WB_START}(\\d[\\d\\s]*)\\s*(?:евро|eur)${WB_END}`, "giu"),
+    (_m: string, n: string) => `${formatGroupedInt(n)} €`,
+  ],
+  [
+    new RegExp(`${WB_START}(\\d[\\d\\s]*)\\s*(?:километра|километри|км\\.?)${WB_END}`, "giu"),
+    (_m: string, n: string) => `${formatGroupedInt(n)} км`,
+  ],
+  [
+    new RegExp(`${WB_START}((?:19|20)\\d{2})\\s*(?:година|год\\.?|г\\.)${WB_END}`, "giu"),
+    "$1 г.",
+  ],
+];
+
+function formatGroupedInt(rawNum: string): string {
+  const digits = String(rawNum || "").replace(/\s+/g, "");
+  if (!/^\d{4,7}$/.test(digits)) return String(rawNum || "").trim();
+  return digits.replace(/\B(?=(\d{3})+(?!\d))/g, " ");
+}
+
+export function applyIsAutoBulgarianGlossary(text: string): string {
+  let out = String(text || "").trim();
+  if (!out) return "";
+  for (const [pattern, replacement] of AUTOMOTIVE_GLOSSARY_RULES) {
+    out = out.replace(pattern, replacement as never);
+  }
+  return out
+    .replace(/\s{2,}/g, " ")
+    .replace(/\s+([,.!?])/g, "$1")
+    .replace(/,\s*,+/g, ",")
+    .replace(/\.\.(?!\.)/g, ".")
+    .trim();
+}
+
+const HIGHLIGHT_TOKEN_RE =
+  /^(?:IS|AUTO|AMG|4MATIC|XDRIVE|QUATTRO|4MOTION|S-LINE|M-PAKET|RS\d*|GTI|DSG|S-TRONIC|9G-TRONIC|PDK|DISTRONIC|BURMESTER|MATRIX|360°|ЛИЗИНГ|ГАРАНЦИЯ|РЕАЛНИ|БЕЗ|УДАР|ЦЕНА|НОВ|ВНОС|ТОП|ПЕРФЕКТЕН|К\.С\.|НМ|€)$/iu;
+
+export function isHighlightAutomotiveWord(word: string): boolean {
+  const clean = String(word || "")
+    .replace(/^[^\p{L}\p{N}€°]+|[^\p{L}\p{N}€°]+$/gu, "")
+    .trim();
+  if (!clean) return false;
+  if (clean.includes("€") || clean.includes("°")) return true;
+  if (/^\d{4,6}$/.test(clean)) return true;
+  return HIGHLIGHT_TOKEN_RE.test(clean);
+}
+
+// ---------------------------------------------------------------------------
+// 3. Retention-First Subtitle Phrase Segmenter (2-4 words, no bad breaks)
+// ---------------------------------------------------------------------------
+
+const BG_NO_END_CLITICS = new Set([
+  "в",
+  "във",
+  "с",
+  "със",
+  "и",
+  "а",
+  "но",
+  "на",
+  "за",
+  "от",
+  "до",
+  "по",
+  "при",
+  "под",
+  "над",
+  "че",
+  "да",
+  "не",
+  "към",
+  "без",
+  "или",
+]);
+
+const GLUE_UNIT_TOKENS = new Set([
+  "к.с.",
+  "конски",
+  "сили",
+  "коня",
+  "нм",
+  "€",
+  "евро",
+  "eur",
+  "км",
+  "километра",
+  "километри",
+  "г.",
+  "година",
+  "лв.",
+  "лв",
+  "сек",
+  "сек.",
+  "auto",
+  "ауто",
+  "авто",
+  "бенц",
+  "benz",
+  "matrix",
+  "матрикс",
+  "display",
+  "дисплей",
+  "close",
+  "клоуз",
+  "go",
+  "гоу",
+  "carplay",
+  "hybrid",
+  "хибрид",
+  "tdi",
+  "тди",
+  "tfsi",
+  "тфси",
+  "cdi",
+  "цди",
+  "камера",
+  "камери",
+  "матик",
+  "драйв",
+  "лайн",
+  "пакет",
+]);
+
+function shouldGluePair(prevText: string, nextText: string): boolean {
+  const p = prevText.replace(/[,.!?;:]+$/g, "").trim();
+  const n = nextText.replace(/[,.!?;:]+$/g, "").trim();
+  const pLow = p.toLowerCase();
+  const nLow = n.toLowerCase();
+  // Keep space-grouped numbers together ("29" + "900", "145" + "000")
+  if (/^\d{1,3}$/.test(p) && /^\d{3}$/.test(n)) return true;
+  // Keep number + unit together ("340" + "к.с." / "конски", "29 900" + "€" / "евро", "2022" + "г.")
+  if (/\d$/.test(p) && GLUE_UNIT_TOKENS.has(nLow)) return true;
+  if (pLow.endsWith("конски") && nLow === "сили") return true;
+  // Keep multi-word brand/trim pairs together ("IS" + "AUTO", "ис" + "ауто", "LED" + "Matrix", "360°" + "камера")
+  if ((pLow === "is" || pLow === "ис" || pLow === "из") && (nLow === "auto" || nLow === "ауто" || nLow === "авто")) return true;
+  if ((pLow === "фор" || pLow === "4") && nLow === "матик") return true;
+  if ((pLow === "led" || pLow === "лед") && (nLow === "matrix" || nLow === "матрикс")) return true;
+  if ((pLow === "soft" || pLow === "софт") && (nLow === "close" || nLow === "клоуз")) return true;
+  if (pLow === "apple" && nLow === "carplay") return true;
+  if (pLow === "android" && nLow === "auto") return true;
+  if (p === "360°" && nLow.startsWith("камер")) return true;
+  return false;
+}
+
+/**
+ * Merges atomic pairs (like "29" + "900" + "евро" → "29 900 €" or "340" + "конски" + "сили" → "340 к.с.")
+ * so a single highlight pill and line-wrap never tear numbers or brand names apart.
+ */
+export function mergeAtomicAutomotiveWords(
+  words: ReadonlyArray<PresenterWordTiming>,
+): PresenterWordTiming[] {
+  const out: PresenterWordTiming[] = [];
+  for (const w of words) {
+    const cleanText = applyIsAutoBulgarianGlossary(w.text);
+    if (!cleanText) continue;
+    const item: PresenterWordTiming = {
+      text: cleanText,
+      startSec: Math.max(0, Number(w.startSec) || 0),
+      endSec: Math.max(Number(w.startSec) || 0, Number(w.endSec) || 0),
+      isHighlight: w.isHighlight ?? isHighlightAutomotiveWord(cleanText),
+    };
+    const prev = out[out.length - 1];
+    if (
+      prev &&
+      item.startSec - prev.endSec <= 0.32 &&
+      shouldGluePair(prev.text, item.text)
+    ) {
+      const mergedText = applyIsAutoBulgarianGlossary(`${prev.text} ${item.text}`);
+      prev.text = mergedText;
+      prev.endSec = Math.max(prev.endSec, item.endSec);
+      prev.isHighlight = prev.isHighlight || item.isHighlight || isHighlightAutomotiveWord(mergedText);
+    } else {
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+export function buildPresenterSubtitleCues(
+  rawWords: ReadonlyArray<PresenterWordTiming>,
+  opts?: { maxWordsPerCue?: number; maxCharsPerCue?: number; maxGapSec?: number },
+): PresenterSubtitleCue[] {
+  const maxWords = Math.max(2, Math.min(5, Math.round(opts?.maxWordsPerCue ?? 3)));
+  const maxChars = Math.max(14, Math.min(48, Math.round(opts?.maxCharsPerCue ?? 28)));
+  const maxGapSec = opts?.maxGapSec ?? 0.52;
+
+  const words = mergeAtomicAutomotiveWords(rawWords);
+  if (words.length === 0) return [];
+
+  const groups: PresenterWordTiming[][] = [];
+  let cur: PresenterWordTiming[] = [];
+  let curChars = 0;
+
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    const prev = cur[cur.length - 1];
+    const gap = prev ? w.startSec - prev.endSec : 0;
+    const prevEndsSentence = prev ? /[.!?…]$/.test(prev.text) : false;
+    const prevEndsClause = prev ? /[,;:]$/.test(prev.text) : false;
+    const prevCleanLower = prev
+      ? prev.text.replace(/[,.!?;:]+$/g, "").toLowerCase()
+      : "";
+    const prevIsClitic = BG_NO_END_CLITICS.has(prevCleanLower);
+
+    const wouldExceedWords = cur.length >= maxWords;
+    const wouldExceedChars = cur.length > 0 && curChars + 1 + w.text.length > maxChars;
+
+    const mustSplit =
+      cur.length > 0 &&
+      (gap > maxGapSec ||
+        prevEndsSentence ||
+        (prevEndsClause && cur.length >= 2) ||
+        (!prevIsClitic && (wouldExceedWords || wouldExceedChars)) ||
+        cur.length >= maxWords + 1);
+
+    if (mustSplit) {
+      groups.push(cur);
+      cur = [w];
+      curChars = w.text.length;
+    } else {
+      cur.push(w);
+      curChars += (cur.length > 1 ? 1 : 0) + w.text.length;
+    }
+  }
+  if (cur.length > 0) groups.push(cur);
+
+  // Pull trailing orphan clitic ("в", "на", "и", "с") from end of group i into start of group i+1
+  for (let i = 0; i < groups.length - 1; i++) {
+    const g = groups[i];
+    const next = groups[i + 1];
+    if (g.length >= 2) {
+      const last = g[g.length - 1];
+      const lastClean = last.text.replace(/[,.!?;:]+$/g, "").toLowerCase();
+      const gapToNext = next[0].startSec - last.endSec;
+      if (BG_NO_END_CLITICS.has(lastClean) && gapToNext <= maxGapSec) {
+        g.pop();
+        next.unshift(last);
+      }
+    }
+  }
+
+  return groups
+    .filter((g) => g.length > 0)
+    .map((g, idx) => {
+      const startSec = g[0].startSec;
+      const endSec = Math.max(startSec + 0.12, g[g.length - 1].endSec);
+      return {
+        id: `cue_${idx + 1}`,
+        startSec: Number(startSec.toFixed(3)),
+        endSec: Number(endSec.toFixed(3)),
+        text: g.map((w) => w.text).join(" "),
+        words: g,
+      };
+    });
+}
+
+export function retimeEditedCueWords(
+  cue: PresenterSubtitleCue,
+  newText: string,
+): PresenterSubtitleCue {
+  const cleaned = applyIsAutoBulgarianGlossary(newText);
+  const rawTokens = cleaned.split(/\s+/).filter(Boolean);
+  if (rawTokens.length === 0) {
+    return { ...cue, text: "", words: [] };
+  }
+
+  // Re-glue atomic pairs first so timing weights respect "340 к.с." / "29 900 €"
+  const rawPlaceholders: PresenterWordTiming[] = rawTokens.map((t) => ({
+    text: t,
+    startSec: cue.startSec,
+    endSec: cue.endSec,
+  }));
+  const mergedTokens = mergeAtomicAutomotiveWords(rawPlaceholders).map((w) => w.text);
+
+  const weights = mergedTokens.map((tok) => {
+    const vowels = (tok.toLowerCase().match(/[аеиоуъюяaeiouy]/gu) || []).length;
+    return Math.max(0.45, vowels * 0.8 + tok.length * 0.18);
+  });
+  const totalW = weights.reduce((a, b) => a + b, 0) || 1;
+  const totalDur = Math.max(0.15, cue.endSec - cue.startSec);
+
+  let cursor = cue.startSec;
+  const words: PresenterWordTiming[] = mergedTokens.map((tok, i) => {
+    const share = (weights[i] / totalW) * totalDur;
+    const startSec = Number(cursor.toFixed(3));
+    const endSec =
+      i === mergedTokens.length - 1
+        ? Number(cue.endSec.toFixed(3))
+        : Number((cursor + share).toFixed(3));
+    cursor += share;
+    return {
+      text: tok,
+      startSec,
+      endSec: Math.max(startSec + 0.04, endSec),
+      isHighlight: isHighlightAutomotiveWord(tok),
+    };
+  });
+
+  return {
+    ...cue,
+    text: words.map((w) => w.text).join(" "),
+    words,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 4. SRT Export & Import (UTF-8)
+// ---------------------------------------------------------------------------
+
+function formatSrtTimestamp(sec: number): string {
+  const safe = Math.max(0, Number.isFinite(sec) ? sec : 0);
+  const totalMs = Math.round(safe * 1000);
+  const ms = totalMs % 1000;
+  const totalSec = Math.floor(totalMs / 1000);
+  const s = totalSec % 60;
+  const totalMin = Math.floor(totalSec / 60);
+  const m = totalMin % 60;
+  const h = Math.floor(totalMin / 60);
+  const p2 = (n: number) => String(n).padStart(2, "0");
+  const p3 = (n: number) => String(n).padStart(3, "0");
+  return `${p2(h)}:${p2(m)}:${p2(s)},${p3(ms)}`;
+}
+
+export function formatPresenterCuesToSrt(cues: ReadonlyArray<PresenterSubtitleCue>): string {
+  return (
+    cues
+      .filter((c) => c.text.trim().length > 0)
+      .map((cue, idx) => {
+        const start = formatSrtTimestamp(cue.startSec);
+        const end = formatSrtTimestamp(Math.max(cue.startSec + 0.1, cue.endSec));
+        return `${idx + 1}\n${start} --> ${end}\n${cue.text.trim()}`;
+      })
+      .join("\n\n") + (cues.length > 0 ? "\n" : "")
+  );
+}
+
+function parseSrtTimestamp(ts: string): number {
+  const m = String(ts || "")
+    .trim()
+    .match(/(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})/);
+  if (!m) return 0;
+  const h = Number(m[1]);
+  const min = Number(m[2]);
+  const s = Number(m[3]);
+  const ms = Number(m[4].padEnd(3, "0"));
+  return h * 3600 + min * 60 + s + ms / 1000;
+}
+
+export function parseSrtToPresenterCues(srtText: string): PresenterSubtitleCue[] {
+  const blocks = String(srtText || "")
+    .replace(/\r\n/g, "\n")
+    .trim()
+    .split(/\n{2,}/);
+  const cues: PresenterSubtitleCue[] = [];
+  for (const block of blocks) {
+    const lines = block.split("\n").map((l) => l.trim()).filter(Boolean);
+    const timeIdx = lines.findIndex((l) => l.includes("-->"));
+    if (timeIdx === -1) continue;
+    const [rawStart, rawEnd] = lines[timeIdx].split("-->");
+    const startSec = parseSrtTimestamp(rawStart);
+    const endSec = Math.max(startSec + 0.15, parseSrtTimestamp(rawEnd));
+    const text = lines.slice(timeIdx + 1).join(" ").trim();
+    if (!text) continue;
+    const baseCue: PresenterSubtitleCue = {
+      id: `cue_${cues.length + 1}`,
+      startSec: Number(startSec.toFixed(3)),
+      endSec: Number(endSec.toFixed(3)),
+      text,
+      words: [],
+    };
+    cues.push(retimeEditedCueWords(baseCue, text));
+  }
+  return cues;
+}
+
+// ---------------------------------------------------------------------------
+// 5. Smart Jump-Cuts & Subtitle Time Remapping (Engine-Sound Protected!)
+// ---------------------------------------------------------------------------
+
+export interface SmartKeepInterval {
+  srcStart: number;
+  srcEnd: number;
+  outStart: number;
+  outEnd: number;
+}
+
+export function computeSmartKeepIntervals(params: {
+  durationSec: number;
+  silenceRanges: ReadonlyArray<PresenterTimeRange>;
+  protectedRanges?: ReadonlyArray<{ startSec: number; endSec: number }>;
+  minInternalSilenceSec?: number;
+  minEdgeSilenceSec?: number;
+  padSec?: number;
+}): SmartKeepInterval[] {
+  const duration = Math.max(0.1, params.durationSec);
+  const minInternal = params.minInternalSilenceSec ?? 0.7;
+  const minEdge = params.minEdgeSilenceSec ?? 0.28;
+  const pad = params.padSec ?? 0.1;
+  const protectedRanges = params.protectedRanges || [];
+
+  const cuts: Array<{ start: number; end: number }> = [];
+
+  for (const sil of params.silenceRanges) {
+    const s = Math.max(0, Math.min(duration, sil.startSec));
+    const e = Math.max(s, Math.min(duration, sil.endSec));
+    const dur = e - s;
+    const isStartEdge = s <= 0.12;
+    const isEndEdge = e >= duration - 0.12;
+
+    if (isStartEdge && dur >= minEdge) {
+      const cutEnd = Math.max(0, e - pad);
+      if (cutEnd > 0.12) cuts.push({ start: 0, end: cutEnd });
+      continue;
+    }
+    if (isEndEdge && dur >= minEdge) {
+      const cutStart = Math.min(duration, s + pad);
+      if (duration - cutStart > 0.12) cuts.push({ start: cutStart, end: duration });
+      continue;
+    }
+    if (dur >= minInternal) {
+      const cutStart = s + pad;
+      const cutEnd = e - pad;
+      if (cutEnd - cutStart >= 0.25) {
+        cuts.push({ start: cutStart, end: cutEnd });
+      }
+    }
+  }
+
+  // Exclude any cut overlapping a protected engine-sound range
+  const safeCuts = cuts
+    .filter(
+      (c) =>
+        !protectedRanges.some(
+          (p) => c.start < p.endSec && c.end > p.startSec,
+        ),
+    )
+    .sort((a, b) => a.start - b.start);
+
+  // Merge overlapping cuts
+  const mergedCuts: Array<{ start: number; end: number }> = [];
+  for (const c of safeCuts) {
+    const prev = mergedCuts[mergedCuts.length - 1];
+    if (prev && c.start <= prev.end + 0.05) {
+      prev.end = Math.max(prev.end, c.end);
+    } else {
+      mergedCuts.push({ ...c });
+    }
+  }
+
+  // Invert cuts into keep intervals
+  const keeps: SmartKeepInterval[] = [];
+  let srcCursor = 0;
+  let outCursor = 0;
+
+  for (const c of mergedCuts) {
+    if (c.start - srcCursor >= 0.15) {
+      const segDur = c.start - srcCursor;
+      keeps.push({
+        srcStart: Number(srcCursor.toFixed(3)),
+        srcEnd: Number(c.start.toFixed(3)),
+        outStart: Number(outCursor.toFixed(3)),
+        outEnd: Number((outCursor + segDur).toFixed(3)),
+      });
+      outCursor += segDur;
+    }
+    srcCursor = Math.max(srcCursor, c.end);
+  }
+  if (duration - srcCursor >= 0.15) {
+    const segDur = duration - srcCursor;
+    keeps.push({
+      srcStart: Number(srcCursor.toFixed(3)),
+      srcEnd: Number(duration.toFixed(3)),
+      outStart: Number(outCursor.toFixed(3)),
+      outEnd: Number((outCursor + segDur).toFixed(3)),
+    });
+  }
+
+  if (keeps.length === 0) {
+    return [
+      {
+        srcStart: 0,
+        srcEnd: Number(duration.toFixed(3)),
+        outStart: 0,
+        outEnd: Number(duration.toFixed(3)),
+      },
+    ];
+  }
+  return keeps;
+}
+
+export function mapOriginalTimeToEditedTime(
+  origSec: number,
+  keeps: ReadonlyArray<SmartKeepInterval>,
+): number {
+  if (keeps.length === 0) return Math.max(0, origSec);
+  for (const k of keeps) {
+    if (origSec < k.srcStart) return k.outStart;
+    if (origSec <= k.srcEnd) {
+      return Number((k.outStart + (origSec - k.srcStart)).toFixed(3));
+    }
+  }
+  return keeps[keeps.length - 1].outEnd;
+}
+
+export function remapCuesAfterJumpCuts(
+  cues: ReadonlyArray<PresenterSubtitleCue>,
+  keeps: ReadonlyArray<SmartKeepInterval>,
+): PresenterSubtitleCue[] {
+  if (keeps.length === 0) return [...cues];
+  const out: PresenterSubtitleCue[] = [];
+  for (const cue of cues) {
+    const words = cue.words
+      .map((w) => {
+        const s = mapOriginalTimeToEditedTime(w.startSec, keeps);
+        const e = Math.max(s + 0.05, mapOriginalTimeToEditedTime(w.endSec, keeps));
+        return { ...w, startSec: s, endSec: Number(e.toFixed(3)) };
+      })
+      .filter((w) => w.endSec > w.startSec);
+    if (words.length === 0) continue;
+    const startSec = words[0].startSec;
+    const endSec = Math.max(startSec + 0.12, words[words.length - 1].endSec);
+    out.push({
+      ...cue,
+      startSec: Number(startSec.toFixed(3)),
+      endSec: Number(endSec.toFixed(3)),
+      words,
+    });
+  }
+  return out;
+}
+
+export function remapCalloutsAfterJumpCuts(
+  callouts: ReadonlyArray<PresenterCallout>,
+  keeps: ReadonlyArray<SmartKeepInterval>,
+): PresenterCallout[] {
+  if (keeps.length === 0) return [...callouts];
+  return callouts
+    .map((c) => {
+      const startSec = mapOriginalTimeToEditedTime(c.startSec, keeps);
+      const endSec = Math.max(startSec + 1.0, mapOriginalTimeToEditedTime(c.endSec, keeps));
+      return { ...c, startSec, endSec: Number(endSec.toFixed(3)) };
+    })
+    .filter((c) => c.endSec > c.startSec);
+}
+
+// ---------------------------------------------------------------------------
+// 6. Gemini Multimodal Bulgarian Word-Level Transcription Prompt & Parser
+// ---------------------------------------------------------------------------
+
+export function buildPresenterTranscriptionPrompt(hint?: {
+  carTitle?: string;
+  carPriceText?: string;
+  durationSec?: number;
+}): string {
+  const ctxLines: string[] = [];
+  if (hint?.carTitle) ctxLines.push(`Автомобил: ${hint.carTitle}`);
+  if (hint?.carPriceText) ctxLines.push(`Цена: ${hint.carPriceText}`);
+  if (hint?.durationSec) ctxLines.push(`Обща дължина на аудиото: ${hint.durationSec.toFixed(2)} сек.`);
+
+  return [
+    "Ти си професионален български редактор на субтитри за автокъща IS AUTO Варна.",
+    "Транскрибирай ТОЧНО човешката реч от аудиото на чист книжовен български език с прецизни тайминги в секунди за ВСЯКА дума (word-level timestamps).",
+    ctxLines.length > 0 ? `Контекст:\n${ctxLines.join("\n")}` : "",
+    "ЗАДЪЛЖИТЕЛНИ ПРАВИЛА:",
+    "1. Изписвай правилно автомобилните термини и бранда: IS AUTO, Mercedes-Benz, AMG, 4MATIC, BMW, xDrive, M-Paket, Audi, Quattro, S-Line, RS, DSG, S-Tronic, 9G-Tronic, Distronic, LED Matrix, 360° камера, Head-Up Display, Keyless-Go, Soft Close, Burmester, Harman/Kardon, Bang & Olufsen, Apple CarPlay, Android Auto.",
+    "2. Изписвай цифри и мерни единици чисто: `340 к.с.`, `600 Нм`, `29 900 €`, `145 000 км`, `2021 г.`.",
+    "3. Премахни паразитни звуци като `ъъъ`, `ммм`, но НЕ променяй смисъла на казаното.",
+    "4. Ако има момент, в който се пали или форсира двигателят без реч, НЕ измисляй субтитри там — вместо това запиши интервала в `engineSoundRanges`.",
+    "5. Предложи до 3 кратки инфо-табелки (`callouts`) за най-важните факти, споменати от презентатора (напр. мощност, километри, цена).",
+    "6. Върни САМО валиден JSON без markdown обяснения в следния формат:",
+    `{
+  "words": [
+    { "text": "Здравейте,", "startSec": 0.12, "endSec": 0.64 },
+    { "text": "представям", "startSec": 0.66, "endSec": 1.18 }
+  ],
+  "engineSoundRanges": [
+    { "startSec": 12.0, "endSec": 15.2 }
+  ],
+  "callouts": [
+    { "startSec": 4.2, "endSec": 7.2, "text": "340 к.с. • 4MATIC" }
+  ]
+}`,
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+export interface ParsedPresenterTranscript {
+  words: PresenterWordTiming[];
+  cues: PresenterSubtitleCue[];
+  callouts: PresenterCallout[];
+  engineSoundRanges: Array<{ startSec: number; endSec: number }>;
+  fullText: string;
+}
+
+export function parseGeminiPresenterTranscriptJson(
+  rawText: string,
+  durationSec = 600,
+  maxWordsPerCue = 3,
+): ParsedPresenterTranscript {
+  const cleaned = String(rawText || "")
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+  const firstBrace = cleaned.indexOf("{");
+  const lastBrace = cleaned.lastIndexOf("}");
+  const jsonSlice =
+    firstBrace !== -1 && lastBrace > firstBrace
+      ? cleaned.slice(firstBrace, lastBrace + 1)
+      : cleaned;
+
+  let parsed: any = {};
+  try {
+    parsed = JSON.parse(jsonSlice);
+  } catch {
+    throw new Error("AI моделът върна невалиден JSON при транскрипцията.");
+  }
+
+  const maxDur = Math.max(1, durationSec);
+  const rawWords: PresenterWordTiming[] = [];
+
+  if (Array.isArray(parsed.words)) {
+    for (const w of parsed.words) {
+      const txt = applyIsAutoBulgarianGlossary(String(w?.text ?? w?.word ?? ""));
+      if (!txt) continue;
+      const startSec = Math.max(0, Math.min(maxDur, Number(w?.startSec ?? w?.start ?? 0)));
+      const rawEnd = Number(w?.endSec ?? w?.end ?? startSec + 0.25);
+      const endSec = Math.max(startSec + 0.05, Math.min(maxDur, rawEnd));
+      // If glossary expanded a single token into multiple words, split proportionally
+      const parts = txt.split(/\s+/).filter(Boolean);
+      if (parts.length <= 1) {
+        rawWords.push({
+          text: txt,
+          startSec: Number(startSec.toFixed(3)),
+          endSec: Number(endSec.toFixed(3)),
+          isHighlight: isHighlightAutomotiveWord(txt),
+        });
+      } else {
+        const slice = (endSec - startSec) / parts.length;
+        parts.forEach((p, idx) => {
+          const ps = startSec + idx * slice;
+          const pe = idx === parts.length - 1 ? endSec : startSec + (idx + 1) * slice;
+          rawWords.push({
+            text: p,
+            startSec: Number(ps.toFixed(3)),
+            endSec: Number(Math.max(ps + 0.04, pe).toFixed(3)),
+            isHighlight: isHighlightAutomotiveWord(p),
+          });
+        });
+      }
+    }
+  } else if (Array.isArray(parsed.segments || parsed.cues)) {
+    const segs = parsed.segments || parsed.cues;
+    for (const s of segs) {
+      const txt = applyIsAutoBulgarianGlossary(String(s?.text ?? ""));
+      if (!txt) continue;
+      const startSec = Math.max(0, Math.min(maxDur, Number(s?.startSec ?? s?.start ?? 0)));
+      const endSec = Math.max(startSec + 0.15, Math.min(maxDur, Number(s?.endSec ?? s?.end ?? startSec + 1.5)));
+      const retimed = retimeEditedCueWords(
+        { id: "tmp", startSec, endSec, text: txt, words: [] },
+        txt,
+      );
+      rawWords.push(...retimed.words);
+    }
+  }
+
+  // Enforce monotonic ordering
+  rawWords.sort((a, b) => a.startSec - b.startSec);
+  for (let i = 1; i < rawWords.length; i++) {
+    if (rawWords[i].startSec < rawWords[i - 1].startSec) {
+      rawWords[i].startSec = rawWords[i - 1].startSec;
+    }
+    if (rawWords[i].endSec < rawWords[i].startSec + 0.04) {
+      rawWords[i].endSec = Number((rawWords[i].startSec + 0.04).toFixed(3));
+    }
+  }
+
+  const cues = buildPresenterSubtitleCues(rawWords, { maxWordsPerCue });
+
+  const callouts: PresenterCallout[] = Array.isArray(parsed.callouts)
+    ? parsed.callouts
+        .map((c: any, idx: number) => {
+          const text = applyIsAutoBulgarianGlossary(String(c?.text || "")).slice(0, 48);
+          const startSec = Math.max(0, Math.min(maxDur, Number(c?.startSec ?? 0)));
+          const endSec = Math.max(startSec + 1.8, Math.min(maxDur, Number(c?.endSec ?? startSec + 3.0)));
+          return {
+            id: `callout_${idx + 1}`,
+            startSec: Number(startSec.toFixed(2)),
+            endSec: Number(endSec.toFixed(2)),
+            text,
+          };
+        })
+        .filter((c: PresenterCallout) => c.text.length >= 2)
+        .slice(0, 5)
+    : [];
+
+  const engineSoundRanges: Array<{ startSec: number; endSec: number }> = Array.isArray(
+    parsed.engineSoundRanges,
+  )
+    ? parsed.engineSoundRanges
+        .map((r: any) => ({
+          startSec: Math.max(0, Math.min(maxDur, Number(r?.startSec ?? 0))),
+          endSec: Math.max(0, Math.min(maxDur, Number(r?.endSec ?? 0))),
+        }))
+        .filter((r: { startSec: number; endSec: number }) => r.endSec - r.startSec >= 0.4)
+    : [];
+
+  return {
+    words: rawWords,
+    cues,
+    callouts,
+    engineSoundRanges,
+    fullText: cues.map((c) => c.text).join(" "),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 7. Shared Canvas2D Overlay Renderer (Server @napi-rs/canvas + Browser Live Preview)
+// ---------------------------------------------------------------------------
+
+export interface PresenterCanvas2DLike {
+  save(): void;
+  restore(): void;
+  beginPath(): void;
+  moveTo(x: number, y: number): void;
+  lineTo(x: number, y: number): void;
+  quadraticCurveTo(cpx: number, cpy: number, x: number, y: number): void;
+  closePath(): void;
+  rect(x: number, y: number, w: number, h: number): void;
+  clip(): void;
+  fill(): void;
+  stroke(): void;
+  fillRect(x: number, y: number, w: number, h: number): void;
+  strokeText(text: string, x: number, y: number): void;
+  fillText(text: string, x: number, y: number): void;
+  measureText(text: string): { width: number };
+  translate(x: number, y: number): void;
+  scale(x: number, y: number): void;
+  createLinearGradient(x0: number, y0: number, x1: number, y1: number): {
+    addColorStop(offset: number, color: string): void;
+  };
+  font: string;
+  fillStyle: any;
+  strokeStyle: any;
+  lineWidth: number;
+  lineJoin: any;
+  textBaseline: any;
+  textAlign: any;
+}
+
+function drawRoundedRect(
+  ctx: PresenterCanvas2DLike,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number,
+): void {
+  const rad = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + rad, y);
+  ctx.lineTo(x + w - rad, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + rad);
+  ctx.lineTo(x + w, y + h - rad);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
+  ctx.lineTo(x + rad, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - rad);
+  ctx.lineTo(x, y + rad);
+  ctx.quadraticCurveTo(x, y, x + rad, y);
+  ctx.closePath();
+}
+
+function fitFontPx(
+  ctx: PresenterCanvas2DLike,
+  text: string,
+  maxWidth: number,
+  maxPx: number,
+  minPx: number,
+  fontStack: string,
+  weight = 900,
+): number {
+  for (let px = maxPx; px >= minPx; px -= 2) {
+    ctx.font = `${weight} ${px}px ${fontStack}`;
+    if (ctx.measureText(text).width <= maxWidth) return px;
+  }
+  ctx.font = `${weight} ${minPx}px ${fontStack}`;
+  return minPx;
+}
+
+function formatSubtitleWordLabel(
+  word: PresenterWordTiming,
+  mode: PresenterSubtitleCase,
+): string {
+  if (mode === "upper") return word.text.toUpperCase();
+  if (mode === "smart") {
+    return word.isHighlight ? word.text.toUpperCase() : word.text;
+  }
+  return word.text;
+}
+
+export interface DrawPresenterOverlayParams {
+  ctx: PresenterCanvas2DLike;
+  width: number;
+  height: number;
+  timeSec: number;
+  cues: ReadonlyArray<PresenterSubtitleCue>;
+  callouts?: ReadonlyArray<PresenterCallout>;
+  options: Pick<
+    PresenterEditOptions,
+    | "captionStyle"
+    | "aspectRatio"
+    | "subtitleCase"
+    | "subtitlesEnabled"
+    | "faceProtectionShift"
+    | "showTopBrandBadge"
+    | "carTitle"
+    | "carPriceText"
+  >;
+  fontStack?: string;
+  showSafeZoneGuide?: boolean;
+}
+
+/**
+ * Renders IS AUTO kinetic subtitles, optional top HUD brand badge, optional fact callout pills,
+ * and optional TikTok Safe-Zone visual guide onto any 1080×1920 or 1920×1080 Canvas2D surface.
+ */
+export function drawPresenterOverlayFrame(params: DrawPresenterOverlayParams): void {
+  const {
+    ctx,
+    width,
+    height,
+    timeSec: t,
+    cues,
+    callouts = [],
+    options,
+    showSafeZoneGuide = false,
+  } = params;
+  const fontStack =
+    params.fontStack ||
+    '"StudioSansBold", "Montserrat", "Inter", "Roboto", "StudioFallbackBold", "DejaVu Sans", sans-serif';
+  const isPortrait = height >= width;
+
+  // 1. Optional Visual TikTok / Reels Safe-Zone Guide (Preview QA Mode)
+  if (showSafeZoneGuide && isPortrait) {
+    const sx = width / 1080;
+    const sy = height / 1920;
+    ctx.save();
+    ctx.fillStyle = "rgba(239, 68, 68, 0.24)";
+    ctx.fillRect(0, 0, width, 240 * sy);
+    ctx.fillRect(0, 1290 * sy, width, (1920 - 1290) * sy);
+    ctx.fillRect(830 * sx, 640 * sy, (1080 - 830) * sx, (1290 - 640) * sy);
+
+    ctx.strokeStyle = "rgba(34, 197, 94, 0.75)";
+    ctx.lineWidth = Math.max(2, 2.5 * sx);
+    ctx.beginPath();
+    ctx.rect(132 * sx, 1072 * sy, (830 - 132) * sx, (1290 - 1072) * sy);
+    ctx.stroke();
+
+    ctx.font = `800 ${Math.round(24 * sx)}px ${fontStack}`;
+    ctx.fillStyle = "rgba(255, 255, 255, 0.9)";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("TikTok / Reels UI (ЗАБРАНЕНО)", width / 2, 120 * sy);
+    ctx.fillText("Описание / Хаштагове (ЗАБРАНЕНО)", width / 2, 1580 * sy);
+    ctx.restore();
+  }
+
+  // 2. Optional Discrete Top HUD Brand Badge (strictly inside top safe zone Y: 330..410)
+  if (options.showTopBrandBadge) {
+    const scale = isPortrait ? width / 1080 : height / 1080;
+    ctx.save();
+    const badgeLabel = options.carTitle
+      ? `IS AUTO • ${options.carTitle}${options.carPriceText ? ` • ${options.carPriceText}` : ""}`
+      : "IS AUTO • ВАРНА";
+    const maxW = isPortrait ? Math.round(780 * scale) : Math.round(920 * scale);
+    const fontPx = fitFontPx(ctx, badgeLabel.toUpperCase(), maxW - Math.round(44 * scale), Math.round(26 * scale), Math.round(16 * scale), fontStack, 800);
+    ctx.font = `800 ${fontPx}px ${fontStack}`;
+    const txtW = ctx.measureText(badgeLabel.toUpperCase()).width;
+    const pillW = Math.min(maxW, Math.round(txtW + 46 * scale));
+    const pillH = Math.round(52 * scale);
+    const pillX = isPortrait ? Math.round((width - pillW) / 2) : Math.round(56 * scale);
+    const pillY = isPortrait ? Math.round(332 * (height / 1920)) : Math.round(44 * scale);
+
+    drawRoundedRect(ctx, pillX, pillY, pillW, pillH, Math.round(14 * scale));
+    ctx.fillStyle = "rgba(8, 11, 18, 0.78)";
+    ctx.fill();
+    ctx.strokeStyle = "rgba(239, 68, 68, 0.65)";
+    ctx.lineWidth = Math.max(1.5, 2 * scale);
+    ctx.stroke();
+
+    ctx.fillStyle = "#ffffff";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(badgeLabel.toUpperCase(), pillX + pillW / 2, pillY + pillH / 2 + 1);
+    ctx.restore();
+  }
+
+  // 3. Optional Fact Callout Pill (above subtitle box, never overlapping UI)
+  const activeCallout = callouts.find((c) => t >= c.startSec && t <= c.endSec && c.text.trim());
+  if (activeCallout) {
+    const scale = isPortrait ? width / 1080 : height / 1080;
+    const age = Math.max(0, t - activeCallout.startSec);
+    const enterP = Math.min(1, age / 0.16);
+    const slideY = (1 - enterP) * 14 * scale;
+    const label = activeCallout.text.trim().toUpperCase();
+
+    ctx.save();
+    const maxW = isPortrait ? Math.round(670 * scale) : Math.round(760 * scale);
+    const fontPx = fitFontPx(ctx, label, maxW - Math.round(40 * scale), Math.round(28 * scale), Math.round(18 * scale), fontStack, 900);
+    ctx.font = `900 ${fontPx}px ${fontStack}`;
+    const pillW = Math.min(maxW, Math.round(ctx.measureText(label).width + 44 * scale));
+    const pillH = Math.round(54 * scale);
+    const centerX = isPortrait ? Math.round(481 * (width / 1080)) : Math.round(width / 2);
+    const pillX = Math.round(centerX - pillW / 2);
+    const pillY = isPortrait
+      ? Math.round(996 * (height / 1920) + slideY)
+      : Math.round(height - 235 * scale + slideY);
+
+    drawRoundedRect(ctx, pillX, pillY, pillW, pillH, Math.round(14 * scale));
+    const grad = ctx.createLinearGradient(pillX, pillY, pillX + pillW, pillY + pillH);
+    grad.addColorStop(0, "rgba(15, 20, 32, 0.90)");
+    grad.addColorStop(1, "rgba(8, 11, 18, 0.94)");
+    ctx.fillStyle = grad;
+    ctx.fill();
+    ctx.strokeStyle = "rgba(239, 68, 68, 0.85)";
+    ctx.lineWidth = Math.max(1.5, 2 * scale);
+    ctx.stroke();
+
+    ctx.fillStyle = "#ffffff";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(label, pillX + pillW / 2, pillY + pillH / 2 + 1);
+    ctx.restore();
+  }
+
+  // 4. Kinetic IS AUTO Subtitles (strictly inside Safe-Zone)
+  if (!options.subtitlesEnabled || cues.length === 0) return;
+  const cue = cues.find((c) => t >= c.startSec - 0.01 && t <= c.endSec + 0.04);
+  if (!cue || cue.words.length === 0) return;
+
+  const captionStyle: TikTokCaptionStyleId = options.captionStyle || "capcut_pro";
+  const sx = isPortrait ? width / 1080 : width / 1920;
+  const sy = isPortrait ? height / 1920 : height / 1080;
+  const scale = Math.min(sx, sy);
+
+  const safeLeft = isPortrait ? Math.round(132 * sx) : Math.round(220 * sx);
+  const safeRight = isPortrait ? Math.round(830 * sx) : Math.round(1700 * sx);
+  const safeBottom = isPortrait ? Math.round(1290 * sy) : Math.round(1015 * sy);
+  const clipTop = isPortrait ? Math.round(1060 * sy) : Math.round(780 * sy);
+  const maxOuterW = safeRight - safeLeft;
+  const maxInnerW = maxOuterW - Math.round(52 * scale);
+  const centerX = isPortrait ? Math.round(481 * sx) : Math.round(width / 2);
+
+  const age = Math.max(0, t - cue.startSec);
+  const popProgress = Math.min(1, age / 0.085);
+  const popScale = 0.94 + 0.06 * (1 - Math.pow(1 - popProgress, 3));
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(safeLeft, clipTop, maxOuterW, safeBottom - clipTop);
+  ctx.clip();
+
+  let baseFontPx = Math.round(
+    (captionStyle === "capcut_pro" ? 46 : captionStyle === "minimal_editorial" ? 42 : 44) * scale,
+  );
+  for (const wt of cue.words) {
+    const label = formatSubtitleWordLabel(wt, options.subtitleCase);
+    const px = fitFontPx(
+      ctx,
+      label,
+      maxInnerW - Math.round(14 * scale),
+      baseFontPx,
+      Math.round(24 * scale),
+      fontStack,
+      900,
+    );
+    if (px < baseFontPx) baseFontPx = px;
+  }
+  ctx.font = `900 ${baseFontPx}px ${fontStack}`;
+  ctx.textBaseline = "middle";
+  ctx.textAlign = "left";
+
+  const spaceW = ctx.measureText(" ").width * 1.18;
+  const items = cue.words.map((wt, idx) => {
+    const label = formatSubtitleWordLabel(wt, options.subtitleCase);
+    return { wt, idx, label, width: ctx.measureText(label).width };
+  });
+
+  // Wrap into max 2 crisp lines
+  const lines: Array<typeof items> = [];
+  let curLine: typeof items = [];
+  let curLineW = 0;
+  for (const it of items) {
+    if (curLine.length > 0 && curLineW + spaceW + it.width > maxInnerW) {
+      lines.push(curLine);
+      curLine = [it];
+      curLineW = it.width;
+    } else {
+      curLine.push(it);
+      curLineW += (curLine.length > 1 ? spaceW : 0) + it.width;
+    }
+  }
+  if (curLine.length > 0) lines.push(curLine);
+
+  let activeIdx = items.findIndex(
+    (it) => t >= it.wt.startSec - 0.015 && t <= it.wt.endSec + 0.045,
+  );
+  if (activeIdx === -1) {
+    for (let i = items.length - 1; i >= 0; i--) {
+      if (t >= items[i].wt.startSec) {
+        activeIdx = i;
+        break;
+      }
+    }
+    if (activeIdx === -1) activeIdx = 0;
+  }
+
+  const activeItem = items[activeIdx];
+  const wordAge = activeItem ? Math.max(0, t - activeItem.wt.startSec) : 1;
+  const wordPopP = Math.min(1, wordAge / 0.11);
+  const activeWordScale =
+    captionStyle === "minimal_editorial"
+      ? 1 + 0.04 * Math.sin(Math.PI * wordPopP)
+      : 1.04 + 0.095 * Math.sin(Math.PI * wordPopP) * (1 - 0.35 * wordPopP);
+
+  const lineH = Math.round(baseFontPx * 1.28);
+  const boxPadY = Math.round(28 * scale);
+  const boxPadX = Math.round(52 * scale);
+  const boxH = lines.length * lineH + boxPadY;
+  let widestLine = 0;
+  for (const ln of lines) {
+    const lw =
+      ln.reduce((acc, it) => acc + it.width, 0) + spaceW * Math.max(0, ln.length - 1);
+    if (lw > widestLine) widestLine = lw;
+  }
+  const boxW = Math.min(maxOuterW, Math.round(widestLine + boxPadX));
+  const subtitleBottomLimitY = safeBottom - Math.round(16 * scale);
+  const preferredPortraitY = options.faceProtectionShift
+    ? Math.round(1218 * sy)
+    : Math.round(1186 * sy);
+  const anchorCenterY = isPortrait
+    ? Math.min(preferredPortraitY, Math.round(subtitleBottomLimitY - boxH / 2))
+    : Math.round(subtitleBottomLimitY - boxH / 2);
+
+  const clampedCenterX = Math.max(
+    safeLeft + boxW / 2,
+    Math.min(safeRight - boxW / 2, centerX),
+  );
+
+  ctx.translate(clampedCenterX, anchorCenterY);
+  ctx.scale(popScale, popScale);
+  ctx.translate(-clampedCenterX, -anchorCenterY);
+
+  const boxX = Math.round(clampedCenterX - boxW / 2);
+  const boxY = Math.round(anchorCenterY - boxH / 2);
+
+  if (captionStyle === "luxury_glass") {
+    const glassGrad = ctx.createLinearGradient(boxX, boxY, boxX, boxY + boxH);
+    glassGrad.addColorStop(0, "rgba(12, 16, 26, 0.84)");
+    glassGrad.addColorStop(1, "rgba(6, 8, 14, 0.92)");
+    drawRoundedRect(ctx, boxX, boxY, boxW, boxH, Math.round(22 * scale));
+    ctx.fillStyle = glassGrad;
+    ctx.fill();
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.22)";
+    ctx.lineWidth = Math.max(1.2, 1.6 * scale);
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.moveTo(boxX + 22 * scale, boxY + 1.5 * scale);
+    ctx.lineTo(boxX + boxW - 22 * scale, boxY + 1.5 * scale);
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.34)";
+    ctx.lineWidth = Math.max(1.2, 1.5 * scale);
+    ctx.stroke();
+  } else if (captionStyle === "minimal_editorial") {
+    const scrim = ctx.createLinearGradient(boxX, boxY, boxX, boxY + boxH);
+    scrim.addColorStop(0, "rgba(6, 8, 13, 0.44)");
+    scrim.addColorStop(1, "rgba(6, 8, 13, 0.62)");
+    drawRoundedRect(
+      ctx,
+      boxX + 6 * scale,
+      boxY + 4 * scale,
+      boxW - 12 * scale,
+      boxH - 8 * scale,
+      Math.round(18 * scale),
+    );
+    ctx.fillStyle = scrim;
+    ctx.fill();
+  }
+
+  lines.forEach((ln, lIdx) => {
+    const lw =
+      ln.reduce((acc, it) => acc + it.width, 0) + spaceW * Math.max(0, ln.length - 1);
+    let curX = clampedCenterX - lw / 2;
+    const yMid = boxY + boxPadY / 2 + lIdx * lineH + lineH / 2;
+
+    for (const it of ln) {
+      const isActive = it.idx === activeIdx;
+      const isPast = it.idx < activeIdx;
+      const drawW = Math.min(it.width, maxInnerW);
+      const wordCenterX = curX + drawW / 2;
+
+      ctx.save();
+      if (isActive && activeWordScale > 1.001) {
+        ctx.translate(wordCenterX, yMid);
+        ctx.scale(activeWordScale, activeWordScale);
+        ctx.translate(-wordCenterX, -yMid);
+      }
+
+      if (captionStyle === "capcut_pro") {
+        if (isActive) {
+          drawRoundedRect(
+            ctx,
+            curX - 14 * scale,
+            yMid - Math.round(lineH * 0.46) - 3 * scale,
+            drawW + 28 * scale,
+            Math.round(lineH * 0.92) + 6 * scale,
+            Math.round(16 * scale),
+          );
+          ctx.fillStyle = "rgba(230, 46, 61, 0.34)";
+          ctx.fill();
+
+          const pillGrad = ctx.createLinearGradient(
+            curX - 10 * scale,
+            yMid - 24 * scale,
+            curX + drawW + 10 * scale,
+            yMid + 24 * scale,
+          );
+          pillGrad.addColorStop(0, "#ef4444");
+          pillGrad.addColorStop(1, "#d91b38");
+          drawRoundedRect(
+            ctx,
+            curX - 10 * scale,
+            yMid - Math.round(lineH * 0.43),
+            drawW + 20 * scale,
+            Math.round(lineH * 0.86),
+            Math.round(13 * scale),
+          );
+          ctx.fillStyle = pillGrad;
+          ctx.fill();
+          ctx.strokeStyle = "rgba(255, 255, 255, 0.34)";
+          ctx.lineWidth = Math.max(1, 1.4 * scale);
+          ctx.stroke();
+        }
+
+        ctx.lineJoin = "round";
+        ctx.lineWidth = (isActive ? 7.5 : 10.5) * scale;
+        ctx.strokeStyle = "rgba(3, 5, 10, 0.92)";
+        ctx.strokeText(it.label, curX, yMid + 4 * scale);
+        ctx.lineWidth = (isActive ? 6.5 : 8.5) * scale;
+        ctx.strokeStyle = "rgba(4, 6, 12, 0.98)";
+        ctx.strokeText(it.label, curX, yMid + 1 * scale);
+        ctx.fillStyle = isActive
+          ? "#ffffff"
+          : it.wt.isHighlight
+            ? "#fde047"
+            : isPast
+              ? "#f8fafc"
+              : "#e2e8f0";
+        ctx.fillText(it.label, curX, yMid + 1 * scale);
+      } else if (captionStyle === "minimal_editorial") {
+        ctx.lineJoin = "round";
+        ctx.lineWidth = 7 * scale;
+        ctx.strokeStyle = "rgba(4, 6, 12, 0.94)";
+        ctx.strokeText(it.label, curX, yMid + 2 * scale);
+        ctx.fillStyle = isActive
+          ? "#ffffff"
+          : isPast
+            ? "#e2e8f0"
+            : "rgba(226, 232, 240, 0.78)";
+        ctx.fillText(it.label, curX, yMid + 1 * scale);
+        if (isActive) {
+          const barProgress = Math.min(1, 0.25 + wordPopP * 0.75);
+          const barW = Math.max(18 * scale, Math.round(drawW * barProgress));
+          drawRoundedRect(
+            ctx,
+            curX,
+            yMid + Math.round(baseFontPx * 0.44),
+            barW,
+            Math.max(3, Math.round(5 * scale)),
+            Math.max(1.5, 2.5 * scale),
+          );
+          ctx.fillStyle = "#e62e3d";
+          ctx.fill();
+        }
+      } else {
+        // luxury_glass
+        if (isActive) {
+          const pillGrad = ctx.createLinearGradient(
+            curX - 10 * scale,
+            yMid - 24 * scale,
+            curX + drawW + 10 * scale,
+            yMid + 24 * scale,
+          );
+          pillGrad.addColorStop(0, "#ef4444");
+          pillGrad.addColorStop(1, "#cc1e31");
+          drawRoundedRect(
+            ctx,
+            curX - 10 * scale,
+            yMid - Math.round(lineH * 0.44),
+            drawW + 20 * scale,
+            Math.round(lineH * 0.88),
+            Math.round(13 * scale),
+          );
+          ctx.fillStyle = pillGrad;
+          ctx.fill();
+        }
+        ctx.lineJoin = "round";
+        ctx.lineWidth = 6.5 * scale;
+        ctx.strokeStyle = "rgba(5, 7, 12, 0.95)";
+        ctx.strokeText(it.label, curX, yMid + 1 * scale);
+        ctx.fillStyle = isActive || isPast ? "#ffffff" : "#e2e8f0";
+        ctx.fillText(it.label, curX, yMid + 1 * scale);
+      }
+
+      ctx.restore();
+      curX += drawW + spaceW;
+    }
+  });
+
+  ctx.restore();
+}

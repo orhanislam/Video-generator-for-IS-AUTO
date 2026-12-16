@@ -49,6 +49,13 @@ import {
 } from "./script-generator.js";
 import { getSofiaTime } from "./sofia-time.js";
 import {
+  createPresenterVideoSession,
+  getPresenterRenderJob,
+  getPresenterSession,
+  startPresenterVideoRenderJob,
+  transcribePresenterSessionWithGemini,
+} from "./presenter-video-processor.js";
+import {
   deleteJob,
   ensureDataDirs,
   PHOTO_CACHE_DIR,
@@ -923,6 +930,98 @@ app.get("/api/clip-director/jobs/:jobId", async (req, res) => {
   } catch (err: any) {
     res.status(500).json({ ok: false, error: err?.message || String(err) });
   }
+});
+
+// 7c. Presenter Video Studio (Car Presenter Subtitles + Diagnostic-First Intelligent Editing)
+app.post(
+  "/api/presenter/upload",
+  express.raw({ type: "*/*", limit: "350mb" }),
+  async (req, res) => {
+    try {
+      const bodyBuf = Buffer.isBuffer(req.body)
+        ? req.body
+        : req.body instanceof ArrayBuffer
+          ? Buffer.from(new Uint8Array(req.body))
+          : ArrayBuffer.isView(req.body)
+            ? Buffer.from(req.body.buffer, req.body.byteOffset, req.body.byteLength)
+            : Buffer.alloc(0);
+      const filenameHint = String(req.query.filename || req.headers["x-file-name"] || "presenter.mp4");
+      const aspectRatio = req.query.aspectRatio === "16:9" ? "16:9" : "9:16";
+      const session = await createPresenterVideoSession({
+        bytes: bodyBuf,
+        filenameHint,
+        aspectRatio,
+      });
+      res.json({
+        ok: true,
+        sessionId: session.sessionId,
+        filename: session.filename,
+        sourceUrl: session.sourceUrl,
+        diagnostics: session.diagnostics,
+      });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || String(err) });
+    }
+  },
+);
+
+app.get("/api/presenter/sessions/:sessionId/source", (req, res) => {
+  const session = getPresenterSession(req.params.sessionId);
+  if (!session) {
+    res.status(404).json({ ok: false, error: "Видео сесията не е намерена." });
+    return;
+  }
+  res.sendFile(session.sourcePath);
+});
+
+app.post("/api/presenter/sessions/:sessionId/transcribe", async (req, res) => {
+  try {
+    const body = req.body || {};
+    const result = await transcribePresenterSessionWithGemini({
+      sessionId: req.params.sessionId,
+      geminiApiKey: typeof body.geminiApiKey === "string" ? body.geminiApiKey : undefined,
+      carTitle: typeof body.carTitle === "string" ? body.carTitle : undefined,
+      carPriceText: typeof body.carPriceText === "string" ? body.carPriceText : undefined,
+      maxWordsPerCue: typeof body.maxWordsPerCue === "number" ? body.maxWordsPerCue : 3,
+    });
+    res.json({ ok: true, ...result });
+  } catch (err: any) {
+    res.status(400).json({ ok: false, error: err?.message || String(err) });
+  }
+});
+
+app.post("/api/presenter/sessions/:sessionId/render", async (req, res) => {
+  try {
+    const body = req.body || {};
+    const state = startPresenterVideoRenderJob({
+      sessionId: req.params.sessionId,
+      cues: Array.isArray(body.cues) ? body.cues : [],
+      callouts: Array.isArray(body.callouts) ? body.callouts : [],
+      options: body.options || {},
+      onJobTrack: (live) => {
+        if (live.status === "completed" || live.status === "failed") {
+          inFlightRenders.delete(live.id);
+        } else {
+          inFlightRenders.set(live.id, { ...live });
+        }
+      },
+      onJobSettled: (id) => {
+        inFlightRenders.delete(id);
+      },
+    });
+    res.status(202).json({ ok: true, job: state });
+  } catch (err: any) {
+    res.status(400).json({ ok: false, error: err?.message || String(err) });
+  }
+});
+
+app.get("/api/presenter/jobs/:jobId", (req, res) => {
+  const job = getPresenterRenderJob(req.params.jobId);
+  if (!job) {
+    res.status(404).json({ ok: false, error: "Задачата за обработка не е намерена." });
+    return;
+  }
+  res.json({ ok: true, job });
 });
 
 app.get("/api/jobs", async (_req, res) => {

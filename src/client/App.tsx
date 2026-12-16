@@ -9,6 +9,7 @@ import {
   Download,
   Film,
   FolderKanban,
+  Mic,
   Play,
   Radar,
   RotateCcw,
@@ -53,6 +54,9 @@ const InventoryView = lazy(() =>
 const PhotoStudioView = lazy(() =>
   import("./components/PhotoStudioView").then((m) => ({ default: m.PhotoStudioView })),
 );
+const PresenterVideoView = lazy(() =>
+  import("./components/PresenterVideoView").then((m) => ({ default: m.PresenterVideoView })),
+);
 const PriceChangesView = lazy(() =>
   import("./components/PriceChangesView").then((m) => ({ default: m.PriceChangesView })),
 );
@@ -74,7 +78,14 @@ import {
 } from "./github-cloud-render-client";
 import { downloadMediaSafely } from "./video-download";
 
-type StudioTab = "inventory" | "prices" | "photo_studio" | "studio" | "autopilot" | "archive";
+type StudioTab =
+  | "inventory"
+  | "prices"
+  | "photo_studio"
+  | "studio"
+  | "presenter"
+  | "autopilot"
+  | "archive";
 
 const LS_PRINTED_PRICES = "isauto_price_printed_v1";
 
@@ -128,13 +139,16 @@ export const App: React.FC = () => {
       if (q === "photos" || q === "photo_studio" || h === "photo-studio" || h === "photos") {
         return "photo_studio";
       }
+      if (q === "presenter" || q === "subtitles" || h === "presenter" || h === "subtitles") {
+        return "presenter";
+      }
     }
     return "inventory";
   });
   const [inlineRendererOpen, setInlineRendererOpen] = useState(false);
-  const [studioSourceMode, setStudioSourceMode] = useState<"video_clips" | "listing_photos">(
-    "video_clips",
-  );
+  const [studioSourceMode, setStudioSourceMode] = useState<
+    "video_clips" | "listing_photos" | "presenter_video"
+  >("video_clips");
   const [loading, setLoading] = useState(true);
   const [globalError, setGlobalError] = useState("");
   const [runtimeMode, setRuntimeMode] = useState<"node_server" | "static_cloud">("static_cloud");
@@ -194,6 +208,9 @@ export const App: React.FC = () => {
   const showEmbeddedClipDirector =
     (activeTab === "inventory" && inlineRendererOpen) ||
     (activeTab === "studio" && studioSourceMode === "video_clips");
+  const showPresenterStudio =
+    activeTab === "presenter" ||
+    (activeTab === "studio" && studioSourceMode === "presenter_video");
 
   // Lazy-mount heavy video & photo studios ONLY when visited (prevents iOS Safari OOM when opening ?tab=photos
   // without loading hidden ClipDirectorView + 100-400 MB of saved video clips in background!)
@@ -203,15 +220,28 @@ export const App: React.FC = () => {
   const [hasMountedPhotoStudio, setHasMountedPhotoStudio] = useState(
     () => activeTab === "photo_studio",
   );
+  const [hasMountedPresenterStudio, setHasMountedPresenterStudio] = useState(
+    () => activeTab === "presenter",
+  );
 
   useEffect(() => {
     if (activeTab === "photo_studio" && !hasMountedPhotoStudio) {
       setHasMountedPhotoStudio(true);
     }
+    if (showPresenterStudio && !hasMountedPresenterStudio) {
+      setHasMountedPresenterStudio(true);
+    }
     if ((showEmbeddedClipDirector || activeTab === "inventory" || activeTab === "studio") && !hasMountedClipDirector) {
       setHasMountedClipDirector(true);
     }
-  }, [activeTab, showEmbeddedClipDirector, hasMountedClipDirector, hasMountedPhotoStudio]);
+  }, [
+    activeTab,
+    showEmbeddedClipDirector,
+    showPresenterStudio,
+    hasMountedClipDirector,
+    hasMountedPhotoStudio,
+    hasMountedPresenterStudio,
+  ]);
 
   const loadBootstrap = async () => {
     try {
@@ -827,6 +857,17 @@ export const App: React.FC = () => {
           </button>
 
           <button
+            id="nav-presenter"
+            type="button"
+            className={`nav-tab ${activeTab === "presenter" ? "active" : ""}`}
+            onClick={() => setActiveTab("presenter")}
+            title="Видео с презентатор: професионални БГ субтитри, диагностика и интелигентна обработка (100% Халал)"
+          >
+            <Mic size={16} />
+            Презентатор & Субтитри
+          </button>
+
+          <button
             id="nav-autopilot"
             type="button"
             className={`nav-tab ${activeTab === "autopilot" ? "active" : ""}`}
@@ -1331,6 +1372,18 @@ export const App: React.FC = () => {
                     <span>Синхронизация на външни и вътрешни снимки от обявата + БГ диктор</span>
                   </div>
                 </button>
+                <button
+                  id="btn-studio-mode-presenter"
+                  type="button"
+                  className={`studio-mode-btn ${studioSourceMode === "presenter_video" ? "active" : ""}`}
+                  onClick={() => setStudioSourceMode("presenter_video")}
+                >
+                  <Mic size={16} />
+                  <div>
+                    <strong>Видео с Презентатор & Субтитри</strong>
+                    <span>AI БГ субтитри (Safe-Zone) • Умна обработка само при нужда • 100% Халал</span>
+                  </div>
+                </button>
               </div>
             )}
 
@@ -1386,7 +1439,23 @@ export const App: React.FC = () => {
                 </div>
               )}
 
-              {activeTab === "photo_studio" ? null : activeTab === "inventory" ? (
+              {/* Persistent Presenter Video & Subtitles Studio: survives tab switches */}
+              {hasMountedPresenterStudio && (
+                <div style={{ display: showPresenterStudio ? "block" : "none" }}>
+                  <PresenterVideoView
+                    selectedCar={selectedCar}
+                    inventory={inventory}
+                    settings={settings}
+                    onJobCompleted={(job) => {
+                      setJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)]);
+                      setDismissedReadyJobId(null);
+                    }}
+                    onNotify={showTemporaryNotice}
+                  />
+                </div>
+              )}
+
+              {activeTab === "photo_studio" || activeTab === "presenter" ? null : activeTab === "inventory" ? (
                 <InventoryView
                   inventory={inventory}
                   diagnostics={diagnostics}

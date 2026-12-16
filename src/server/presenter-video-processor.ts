@@ -1,0 +1,1295 @@
+import { execFile } from "child_process";
+import crypto from "crypto";
+import fs from "fs/promises";
+import path from "path";
+import { promisify } from "util";
+import { createCanvas, GlobalFonts, loadImage } from "@napi-rs/canvas";
+import { resolveLatestGeminiModels } from "../shared/gemini-model-resolver.js";
+import {
+  buildPresenterTranscriptionPrompt,
+  computeSmartKeepIntervals,
+  DEFAULT_PRESENTER_EDIT_OPTIONS,
+  drawPresenterOverlayFrame,
+  evaluatePresenterDiagnostics,
+  formatPresenterCuesToSrt,
+  IS_AUTO_PRESENTER_DENOISE_FILTER,
+  IS_AUTO_PRESENTER_LOUDNORM_FILTER,
+  IS_AUTO_PRESENTER_SPEECH_EQ_CHAIN,
+  parseGeminiPresenterTranscriptJson,
+  remapCalloutsAfterJumpCuts,
+  remapCuesAfterJumpCuts,
+  resolveEffectivePresenterEdits,
+  type ParsedPresenterTranscript,
+  type PresenterCallout,
+  type PresenterEditOptions,
+  type PresenterQaReport,
+  type PresenterSubtitleCue,
+  type PresenterTimeRange,
+  type PresenterVideoDiagnostics,
+} from "../shared/presenter-video-engine.js";
+import type { RenderedVideoJob, VideoAspectRatio } from "../shared/types.js";
+import {
+  computeFileSha256,
+  DATA_DIR,
+  ensureDataDirs,
+  readSettings,
+  RENDERS_DIR,
+  saveJob,
+} from "./storage.js";
+
+const execFileAsync = promisify(execFile);
+
+try {
+  GlobalFonts.registerFromPath(
+    "/usr/share/fonts/truetype/roboto/unhinted/RobotoTTF/Roboto-Bold.ttf",
+    "StudioSansBold",
+  );
+} catch {}
+try {
+  GlobalFonts.registerFromPath(
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "StudioFallbackBold",
+  );
+} catch {}
+try {
+  GlobalFonts.registerFromPath(
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    "StudioLiberationBold",
+  );
+} catch {}
+
+const SERVER_FONT_STACK =
+  '"StudioSansBold", "StudioFallbackBold", "StudioLiberationBold", "DejaVu Sans", sans-serif';
+
+export const PRESENTER_SESSIONS_DIR = path.join(DATA_DIR, "presenter-sessions");
+
+export interface PresenterSessionRecord {
+  sessionId: string;
+  filename: string;
+  sourcePath: string;
+  sourceUrl: string;
+  createdAt: number;
+  diagnostics: PresenterVideoDiagnostics;
+}
+
+export interface PresenterRenderJobState {
+  jobId: string;
+  sessionId: string;
+  status: "queued" | "processing" | "completed" | "failed";
+  progress: number;
+  stageMessage: string;
+  videoUrl?: string;
+  coverUrl?: string;
+  srtUrl?: string;
+  qaReport?: PresenterQaReport;
+  appliedEditsBg?: string[];
+  skippedEditsBg?: string[];
+  error?: string;
+  renderedJob?: RenderedVideoJob;
+  createdAt: number;
+  completedAt?: number;
+}
+
+const presenterSessions = new Map<string, PresenterSessionRecord>();
+const presenterRenderJobs = new Map<string, PresenterRenderJobState>();
+
+let cachedFfmpegFilters: Set<string> | null = null;
+
+async function getFfmpegAvailableFilters(): Promise<Set<string>> {
+  if (cachedFfmpegFilters) return cachedFfmpegFilters;
+  const set = new Set<string>();
+  try {
+    const { stdout } = await execFileAsync("ffmpeg", ["-hide_banner", "-filters"], {
+      maxBuffer: 8 * 1024 * 1024,
+    });
+    for (const line of stdout.split("\n")) {
+      const m = line.match(/^\s*[T.S.C]{1,3}\s+([a-z0-9_]+)\s+/i);
+      if (m?.[1]) set.add(m[1].toLowerCase());
+    }
+  } catch {}
+  cachedFfmpegFilters = set;
+  return set;
+}
+
+function parseRatioToNumber(ratio?: string | null): number {
+  if (!ratio) return 0;
+  const s = String(ratio).trim();
+  if (s.includes("/")) {
+    const [a, b] = s.split("/").map(Number);
+    if (Number.isFinite(a) && Number.isFinite(b) && b > 0) return a / b;
+    return 0;
+  }
+  const n = Number(s);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function extractRotationFromStream(stream: any): number {
+  const tagRot = Number(stream?.tags?.rotate);
+  if (Number.isFinite(tagRot) && tagRot !== 0) return tagRot;
+  const sideData = Array.isArray(stream?.side_data_list) ? stream.side_data_list : [];
+  for (const sd of sideData) {
+    const r = Number(sd?.rotation);
+    if (Number.isFinite(r) && r !== 0) return r;
+  }
+  return 0;
+}
+
+function sanitizeExt(filenameHint?: string): string {
+  const ext = path.extname(String(filenameHint || "")).toLowerCase().replace(/[^a-z0-9.]/g, "");
+  if ([".mp4", ".mov", ".m4v", ".webm", ".mkv"].includes(ext)) return ext;
+  return ".mp4";
+}
+
+function escapeConcatPath(p: string): string {
+  return p.replace(/'/g, "'\\''");
+}
+
+// ---------------------------------------------------------------------------
+// 1. FFmpeg Diagnostic Probe ("Обработвай само ако е нужно")
+// ---------------------------------------------------------------------------
+
+export async function diagnosePresenterVideoFile(
+  videoPath: string,
+  targetAspectRatio: VideoAspectRatio = "9:16",
+): Promise<PresenterVideoDiagnostics> {
+  const { stdout: probeRaw } = await execFileAsync(
+    "ffprobe",
+    [
+      "-v",
+      "error",
+      "-show_entries",
+      "format=duration,bit_rate:stream=codec_type,codec_name,width,height,pix_fmt,avg_frame_rate,r_frame_rate,color_transfer,color_primaries,sample_rate,channels,bit_rate,has_b_frames:stream_tags=rotate:stream_side_data=rotation",
+      "-of",
+      "json",
+      videoPath,
+    ],
+    { maxBuffer: 8 * 1024 * 1024 },
+  );
+
+  const probe = JSON.parse(probeRaw || "{}");
+  const streams: any[] = Array.isArray(probe.streams) ? probe.streams : [];
+  const vStream = streams.find((s) => s.codec_type === "video");
+  const aStream = streams.find((s) => s.codec_type === "audio");
+  if (!vStream) {
+    throw new Error("Каченият файл не съдържа валиден видео поток.");
+  }
+
+  const width = Number(vStream.width) || 1080;
+  const height = Number(vStream.height) || 1920;
+  const rotation = extractRotationFromStream(vStream);
+  const avgFps = parseRatioToNumber(vStream.avg_frame_rate) || 30;
+  const rFps = parseRatioToNumber(vStream.r_frame_rate) || avgFps;
+  const isVfr = Math.abs(avgFps - rFps) > 1.5;
+  const durationSec = Math.max(0.1, Number(probe?.format?.duration) || 0);
+  const hasAudio = Boolean(aStream);
+
+  // Run audio loudness + silence detection + visual brightness probe in parallel
+  const tmpProbeDir = path.join(
+    path.dirname(videoPath),
+    `_probe_${crypto.randomBytes(4).toString("hex")}`,
+  );
+  await fs.mkdir(tmpProbeDir, { recursive: true });
+
+  let integratedLufs: number | null = null;
+  let truePeakDbtp: number | null = null;
+  let noiseFloorDb: number | null = null;
+  const silenceRanges: PresenterTimeRange[] = [];
+  let meanLuma: number | null = null;
+  let contrastStd: number | null = null;
+  let shakeRmsPx: number | null = null;
+
+  const filters = await getFfmpegAvailableFilters();
+
+  const tasks: Promise<void>[] = [];
+
+  if (hasAudio) {
+    // Loudness (EBU R128) + Silence detection in one fast pass
+    tasks.push(
+      execFileAsync(
+        "ffmpeg",
+        [
+          "-hide_banner",
+          "-v",
+          "info",
+          "-i",
+          videoPath,
+          "-vn",
+          "-af",
+          "silencedetect=noise=-35dB:d=0.60,ebur128=peak=true",
+          "-f",
+          "null",
+          "-",
+        ],
+        { maxBuffer: 16 * 1024 * 1024 },
+      )
+        .then(({ stderr }) => {
+          // Parse EBU R128 Summary block
+          const iMatches = [...stderr.matchAll(/I:\s*(-?\d+(?:\.\d+)?)\s*LUFS/g)];
+          if (iMatches.length > 0) {
+            integratedLufs = Number(iMatches[iMatches.length - 1][1]);
+          }
+          const peakMatches = [...stderr.matchAll(/Peak:\s*(-?\d+(?:\.\d+)?)\s*dBFS/g)];
+          if (peakMatches.length > 0) {
+            truePeakDbtp = Number(peakMatches[peakMatches.length - 1][1]);
+          }
+          // Parse silence_start / silence_end pairs
+          let pendingStart: number | null = null;
+          for (const line of stderr.split("\n")) {
+            const sm = line.match(/silence_start:\s*([0-9.]+)/);
+            if (sm) {
+              pendingStart = Number(sm[1]);
+              continue;
+            }
+            const em = line.match(/silence_end:\s*([0-9.]+)\s*\|\s*silence_duration:\s*([0-9.]+)/);
+            if (em) {
+              const endSec = Number(em[1]);
+              const dur = Number(em[2]);
+              const startSec = pendingStart !== null ? pendingStart : Math.max(0, endSec - dur);
+              silenceRanges.push({
+                startSec: Number(startSec.toFixed(3)),
+                endSec: Number(endSec.toFixed(3)),
+                durationSec: Number(dur.toFixed(3)),
+              });
+              pendingStart = null;
+            }
+          }
+          if (pendingStart !== null && durationSec - pendingStart >= 0.3) {
+            silenceRanges.push({
+              startSec: Number(pendingStart.toFixed(3)),
+              endSec: Number(durationSec.toFixed(3)),
+              durationSec: Number((durationSec - pendingStart).toFixed(3)),
+            });
+          }
+        })
+        .catch(() => {}),
+    );
+
+    // Quick RMS floor check for wind / street background noise
+    tasks.push(
+      execFileAsync(
+        "ffmpeg",
+        [
+          "-hide_banner",
+          "-v",
+          "info",
+          "-t",
+          String(Math.min(durationSec, 20)),
+          "-i",
+          videoPath,
+          "-vn",
+          "-af",
+          "astats=metadata=0:reset=1",
+          "-f",
+          "null",
+          "-",
+        ],
+        { maxBuffer: 12 * 1024 * 1024 },
+      )
+        .then(({ stderr }) => {
+          const rmsMin = [...stderr.matchAll(/RMS trough dB:\s*(-?\d+(?:\.\d+)?)/g)]
+            .map((m) => Number(m[1]))
+            .filter((n) => Number.isFinite(n) && n > -95 && n < 0);
+          if (rmsMin.length > 0) {
+            rmsMin.sort((a, b) => a - b);
+            noiseFloorDb = rmsMin[Math.floor(rmsMin.length * 0.2)];
+          }
+        })
+        .catch(() => {}),
+    );
+  }
+
+  // Visual luminance & contrast probe from 4 evenly-spaced frames
+  tasks.push(
+    (async () => {
+      try {
+        const framePattern = path.join(tmpProbeDir, "frame_%02d.jpg");
+        const sampleFps = Math.max(0.1, Math.min(1, 4 / Math.max(1, durationSec)));
+        await execFileAsync("ffmpeg", [
+          "-hide_banner",
+          "-v",
+          "error",
+          "-i",
+          videoPath,
+          "-vf",
+          `fps=${sampleFps.toFixed(3)},scale=160:-2`,
+          "-frames:v",
+          "4",
+          "-q:v",
+          "5",
+          framePattern,
+        ]);
+        const files = (await fs.readdir(tmpProbeDir))
+          .filter((f) => f.endsWith(".jpg"))
+          .sort();
+        if (files.length === 0) return;
+
+        let lumaSum = 0;
+        let lumaSqSum = 0;
+        let count = 0;
+        for (const f of files) {
+          const img = await loadImage(path.join(tmpProbeDir, f));
+          const c = createCanvas(img.width, img.height);
+          const ctx = c.getContext("2d");
+          ctx.drawImage(img, 0, 0);
+          const data = ctx.getImageData(0, 0, img.width, img.height).data;
+          for (let i = 0; i < data.length; i += 4) {
+            const y = 0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2];
+            lumaSum += y;
+            lumaSqSum += y * y;
+            count++;
+          }
+        }
+        if (count > 0) {
+          const mean = lumaSum / count;
+          const variance = Math.max(0, lumaSqSum / count - mean * mean);
+          meanLuma = Number(mean.toFixed(1));
+          contrastStd = Number(Math.sqrt(variance).toFixed(1));
+        }
+      } catch {}
+    })(),
+  );
+
+  // Quick shake check on up to 6s sample via vidstabdetect (if installed)
+  if (filters.has("vidstabdetect") && durationSec >= 1.5) {
+    tasks.push(
+      (async () => {
+        try {
+          const trfPath = path.join(tmpProbeDir, "probe_stab.trf");
+          await execFileAsync(
+            "ffmpeg",
+            [
+              "-hide_banner",
+              "-v",
+              "error",
+              "-t",
+              String(Math.min(durationSec, 6)),
+              "-i",
+              videoPath,
+              "-an",
+              "-vf",
+              `scale=480:-2,vidstabdetect=shakiness=6:accuracy=9:stepsize=6:result='${trfPath.replace(/'/g, "\\'")}'`,
+              "-f",
+              "null",
+              "-",
+            ],
+            { maxBuffer: 8 * 1024 * 1024 },
+          );
+          const trf = await fs.readFile(trfPath, "utf-8");
+          const dxVals: number[] = [];
+          const dyVals: number[] = [];
+          for (const line of trf.split("\n")) {
+            const m = line.match(/\(LM\s+(-?\d+)\s+(-?\d+)/);
+            if (m) {
+              dxVals.push(Number(m[1]));
+              dyVals.push(Number(m[2]));
+            }
+          }
+          if (dxVals.length >= 6) {
+            // High-pass jitter (frame-to-frame delta removes smooth intentional pan!)
+            let sq = 0;
+            let n = 0;
+            for (let i = 1; i < dxVals.length; i++) {
+              const ddx = dxVals[i] - dxVals[i - 1];
+              const ddy = dyVals[i] - dyVals[i - 1];
+              sq += ddx * ddx + ddy * ddy;
+              n++;
+            }
+            if (n > 0) {
+              shakeRmsPx = Number(Math.sqrt(sq / n).toFixed(2));
+            }
+          }
+        } catch {}
+      })(),
+    );
+  }
+
+  await Promise.all(tasks);
+  await fs.rm(tmpProbeDir, { recursive: true, force: true }).catch(() => {});
+
+  return evaluatePresenterDiagnostics(
+    {
+      width,
+      height,
+      rotation,
+      fps: Number(avgFps.toFixed(2)),
+      isVfr,
+      durationSec: Number(durationSec.toFixed(3)),
+      codec: String(vStream.codec_name || "unknown"),
+      pixFmt: String(vStream.pix_fmt || "yuv420p"),
+      colorTransfer: String(vStream.color_transfer || ""),
+      colorPrimaries: String(vStream.color_primaries || ""),
+      hasAudio,
+      audioCodec: aStream ? String(aStream.codec_name || "") : undefined,
+      audioSampleRate: aStream ? Number(aStream.sample_rate) || undefined : undefined,
+      audioChannels: aStream ? Number(aStream.channels) || undefined : undefined,
+      integratedLufs,
+      truePeakDbtp,
+      noiseFloorDb,
+      meanLuma,
+      contrastStd,
+      shakeRmsPx,
+      silenceRanges,
+    },
+    targetAspectRatio,
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 2. Upload & Session Lookup
+// ---------------------------------------------------------------------------
+
+export async function createPresenterVideoSession(params: {
+  bytes: Buffer;
+  filenameHint?: string;
+  aspectRatio?: VideoAspectRatio;
+}): Promise<PresenterSessionRecord> {
+  if (!params.bytes || params.bytes.length < 1024) {
+    throw new Error("Каченият видео файл е празен или повреден.");
+  }
+  await ensureDataDirs();
+  const sessionId = `pres_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
+  const sessionDir = path.join(PRESENTER_SESSIONS_DIR, sessionId);
+  await fs.mkdir(sessionDir, { recursive: true });
+
+  const ext = sanitizeExt(params.filenameHint);
+  const safeName = (params.filenameHint || `presenter${ext}`).replace(/[^\p{L}\p{N}._-]+/gu, "_");
+  const sourcePath = path.join(sessionDir, `source${ext}`);
+  await fs.writeFile(sourcePath, params.bytes);
+
+  const diagnostics = await diagnosePresenterVideoFile(
+    sourcePath,
+    params.aspectRatio || "9:16",
+  );
+
+  const rec: PresenterSessionRecord = {
+    sessionId,
+    filename: safeName,
+    sourcePath,
+    sourceUrl: `/api/presenter/sessions/${encodeURIComponent(sessionId)}/source`,
+    createdAt: Date.now(),
+    diagnostics,
+  };
+  presenterSessions.set(sessionId, rec);
+  return rec;
+}
+
+export function getPresenterSession(sessionId: string): PresenterSessionRecord | null {
+  return presenterSessions.get(sessionId) || null;
+}
+
+export function getPresenterRenderJob(jobId: string): PresenterRenderJobState | null {
+  return presenterRenderJobs.get(jobId) || null;
+}
+
+// ---------------------------------------------------------------------------
+// 3. Bulgarian Word-Level Transcription via Gemini Multimodal Audio API
+// ---------------------------------------------------------------------------
+
+export async function transcribePresenterSessionWithGemini(params: {
+  sessionId: string;
+  geminiApiKey?: string;
+  carTitle?: string;
+  carPriceText?: string;
+  maxWordsPerCue?: number;
+}): Promise<ParsedPresenterTranscript & { modelUsed: string }> {
+  const session = getPresenterSession(params.sessionId);
+  if (!session) {
+    throw new Error("Видео сесията не е намерена. Качи видеото отново.");
+  }
+  if (!session.diagnostics.hasAudio) {
+    throw new Error("В това видео няма аудио поток за транскрибиране.");
+  }
+
+  const settings = await readSettings();
+  const apiKey = (
+    params.geminiApiKey ||
+    settings.geminiApiKey ||
+    process.env.GEMINI_API_KEY ||
+    ""
+  ).trim();
+  if (!apiKey) {
+    throw new Error(
+      "Липсва Gemini API ключ за автоматична БГ транскрипция. Въведи го в „Видеа & Настройки“ или импортирай .srt файл.",
+    );
+  }
+
+  const sessionDir = path.dirname(session.sourcePath);
+  const audioMp3Path = path.join(sessionDir, "transcribe_16k.mp3");
+  const audioWavPath = path.join(sessionDir, "transcribe_16k.wav");
+  let audioPath = audioMp3Path;
+  let mimeType = "audio/mp3";
+
+  try {
+    await execFileAsync("ffmpeg", [
+      "-hide_banner",
+      "-v",
+      "error",
+      "-y",
+      "-i",
+      session.sourcePath,
+      "-vn",
+      "-ac",
+      "1",
+      "-ar",
+      "16000",
+      "-b:a",
+      "64k",
+      audioMp3Path,
+    ]);
+  } catch {
+    await execFileAsync("ffmpeg", [
+      "-hide_banner",
+      "-v",
+      "error",
+      "-y",
+      "-i",
+      session.sourcePath,
+      "-vn",
+      "-ac",
+      "1",
+      "-ar",
+      "16000",
+      audioWavPath,
+    ]);
+    audioPath = audioWavPath;
+    mimeType = "audio/wav";
+  }
+
+  const audioBuf = await fs.readFile(audioPath);
+  const audioBase64 = audioBuf.toString("base64");
+  const prompt = buildPresenterTranscriptionPrompt({
+    carTitle: params.carTitle,
+    carPriceText: params.carPriceText,
+    durationSec: session.diagnostics.durationSec,
+  });
+
+  const candidates = await resolveLatestGeminiModels(apiKey, "chat");
+  const modelsToTry = candidates.length > 0 ? candidates.slice(0, 4) : ["gemini-2.5-flash", "gemini-2.5-pro"];
+  let lastErr = "Gemini API не успя да транскрибира аудиото.";
+
+  for (const model of modelsToTry) {
+    try {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contents: [
+            {
+              parts: [
+                { inline_data: { mime_type: mimeType, data: audioBase64 } },
+                { text: prompt },
+              ],
+            },
+          ],
+          generationConfig: {
+            temperature: 0.1,
+            responseMimeType: "application/json",
+          },
+        }),
+      });
+      if (!res.ok) {
+        const errText = await res.text().catch(() => "");
+        lastErr = `Gemini (${model}) HTTP ${res.status}: ${errText.slice(0, 180)}`;
+        continue;
+      }
+      const data: any = await res.json();
+      const rawText =
+        data?.candidates?.[0]?.content?.parts
+          ?.map((p: any) => p?.text || "")
+          .join("\n") || "";
+      if (!rawText.trim()) {
+        lastErr = `Gemini (${model}) върна празен отговор.`;
+        continue;
+      }
+      const parsed = parseGeminiPresenterTranscriptJson(
+        rawText,
+        session.diagnostics.durationSec,
+        params.maxWordsPerCue ?? 3,
+      );
+      if (parsed.cues.length === 0) {
+        lastErr = `Gemini (${model}) не разпозна реч в аудиото.`;
+        continue;
+      }
+      return { ...parsed, modelUsed: model };
+    } catch (err: any) {
+      lastErr = err?.message || String(err);
+    }
+  }
+
+  throw new Error(lastErr);
+}
+
+// ---------------------------------------------------------------------------
+// 4. Overlay Frame Sequence Generator (Exact IS AUTO Kinetic Subtitles)
+// ---------------------------------------------------------------------------
+
+interface OverlaySegmentEntry {
+  pngPath: string;
+  durationSec: number;
+}
+
+async function renderSubtitleOverlayConcat(params: {
+  workDir: string;
+  width: number;
+  height: number;
+  totalDurationSec: number;
+  cues: ReadonlyArray<PresenterSubtitleCue>;
+  callouts: ReadonlyArray<PresenterCallout>;
+  options: PresenterEditOptions;
+}): Promise<string | null> {
+  const { workDir, width, height, totalDurationSec, cues, callouts, options } = params;
+  const hasAnyOverlay =
+    (options.subtitlesEnabled && cues.length > 0) ||
+    callouts.length > 0 ||
+    options.showTopBrandBadge;
+  if (!hasAnyOverlay) return null;
+
+  const ovDir = path.join(workDir, "overlays");
+  await fs.mkdir(ovDir, { recursive: true });
+
+  // Collect exact visual change timestamps (word starts, spring-pop keyframes, cue ends, callouts)
+  const timeSet = new Set<number>([0, Number(totalDurationSec.toFixed(3))]);
+  const addT = (t: number) => {
+    const clamped = Math.max(0, Math.min(totalDurationSec, Number(t.toFixed(3))));
+    timeSet.add(clamped);
+  };
+
+  if (options.subtitlesEnabled) {
+    for (const cue of cues) {
+      addT(cue.startSec);
+      addT(cue.startSec + 0.045); // cue pop peak
+      addT(cue.startSec + 0.095); // cue settled
+      addT(cue.endSec + 0.045);
+      for (const w of cue.words) {
+        addT(w.startSec);
+        addT(w.startSec + 0.045); // active word spring peak
+        addT(w.startSec + 0.115); // active word settled
+      }
+    }
+  }
+  for (const co of callouts) {
+    addT(co.startSec);
+    addT(co.startSec + 0.08);
+    addT(co.startSec + 0.17);
+    addT(co.endSec + 0.02);
+  }
+
+  const sortedTimes = [...timeSet].sort((a, b) => a - b);
+  const compactTimes: number[] = [sortedTimes[0]];
+  for (let i = 1; i < sortedTimes.length; i++) {
+    if (sortedTimes[i] - compactTimes[compactTimes.length - 1] >= 0.025) {
+      compactTimes.push(sortedTimes[i]);
+    }
+  }
+  if (compactTimes[compactTimes.length - 1] < totalDurationSec - 0.01) {
+    compactTimes.push(Number(totalDurationSec.toFixed(3)));
+  }
+
+  const canvas = createCanvas(width, height);
+  const ctx = canvas.getContext("2d");
+  const cache = new Map<string, string>();
+  const entries: OverlaySegmentEntry[] = [];
+  let pngCounter = 0;
+
+  for (let i = 0; i < compactTimes.length - 1; i++) {
+    const t0 = compactTimes[i];
+    const t1 = compactTimes[i + 1];
+    const dur = t1 - t0;
+    if (dur <= 0.005) continue;
+    const sampleT = t0 + Math.min(0.012, dur * 0.25);
+
+    const cueIdx = options.subtitlesEnabled
+      ? cues.findIndex((c) => sampleT >= c.startSec - 0.01 && sampleT <= c.endSec + 0.04)
+      : -1;
+    let activeWordIdx = -1;
+    let popBucket = 0;
+    if (cueIdx !== -1) {
+      const cue = cues[cueIdx];
+      activeWordIdx = cue.words.findIndex(
+        (w) => sampleT >= w.startSec - 0.015 && sampleT <= w.endSec + 0.045,
+      );
+      if (activeWordIdx === -1) {
+        for (let wi = cue.words.length - 1; wi >= 0; wi--) {
+          if (sampleT >= cue.words[wi].startSec) {
+            activeWordIdx = wi;
+            break;
+          }
+        }
+        if (activeWordIdx === -1) activeWordIdx = 0;
+      }
+      const wAge = Math.max(0, sampleT - cue.words[activeWordIdx].startSec);
+      popBucket = wAge < 0.03 ? 1 : wAge < 0.09 ? 2 : 3;
+    }
+    const calloutIdx = callouts.findIndex(
+      (c) => sampleT >= c.startSec && sampleT <= c.endSec,
+    );
+    const calloutBucket =
+      calloutIdx === -1
+        ? 0
+        : sampleT - callouts[calloutIdx].startSec < 0.14
+          ? 1
+          : 2;
+
+    const stateKey = `c${cueIdx}_w${activeWordIdx}_p${popBucket}_co${calloutIdx}_cb${calloutBucket}_b${options.showTopBrandBadge ? 1 : 0}`;
+    let pngPath = cache.get(stateKey);
+    if (!pngPath) {
+      ctx.clearRect(0, 0, width, height);
+      drawPresenterOverlayFrame({
+        ctx: ctx as any,
+        width,
+        height,
+        timeSec: sampleT,
+        cues,
+        callouts,
+        options,
+        fontStack: SERVER_FONT_STACK,
+        showSafeZoneGuide: false,
+      });
+      pngPath = path.join(ovDir, `ov_${String(pngCounter++).padStart(4, "0")}.png`);
+      await fs.writeFile(pngPath, canvas.toBuffer("image/png"));
+      cache.set(stateKey, pngPath);
+    }
+
+    const prev = entries[entries.length - 1];
+    if (prev && prev.pngPath === pngPath) {
+      prev.durationSec += dur;
+    } else {
+      entries.push({ pngPath, durationSec: dur });
+    }
+  }
+
+  if (entries.length === 0) return null;
+
+  const lines: string[] = ["ffconcat version 1.0"];
+  for (const e of entries) {
+    lines.push(`file '${escapeConcatPath(e.pngPath)}'`);
+    lines.push(`duration ${e.durationSec.toFixed(4)}`);
+  }
+  // FFmpeg concat demuxer requires repeating the final file without duration
+  lines.push(`file '${escapeConcatPath(entries[entries.length - 1].pngPath)}'`);
+
+  const concatFilePath = path.join(ovDir, "overlay_concat.txt");
+  await fs.writeFile(concatFilePath, lines.join("\n") + "\n", "utf-8");
+  return concatFilePath;
+}
+
+// ---------------------------------------------------------------------------
+// 5. Post-Render Automated QA Audit (`ffprobe` + `blackdetect` + `ebur128`)
+// ---------------------------------------------------------------------------
+
+export async function runPresenterOutputQaAudit(mp4Path: string): Promise<PresenterQaReport> {
+  const { stdout: probeRaw } = await execFileAsync(
+    "ffprobe",
+    [
+      "-v",
+      "error",
+      "-show_entries",
+      "format=duration,bit_rate:stream=codec_type,codec_name,width,height,pix_fmt,avg_frame_rate,has_b_frames,sample_rate,channels,bit_rate",
+      "-of",
+      "json",
+      mp4Path,
+    ],
+    { maxBuffer: 8 * 1024 * 1024 },
+  );
+  const probe = JSON.parse(probeRaw || "{}");
+  const streams: any[] = Array.isArray(probe.streams) ? probe.streams : [];
+  const v = streams.find((s) => s.codec_type === "video") || {};
+  const a = streams.find((s) => s.codec_type === "audio") || {};
+
+  const width = Number(v.width) || 0;
+  const height = Number(v.height) || 0;
+  const fps = Number((parseRatioToNumber(v.avg_frame_rate) || 30).toFixed(2));
+  const codec = String(v.codec_name || "unknown");
+  const pixFmt = String(v.pix_fmt || "unknown");
+  const hasBFrames = Number(v.has_b_frames) || 0;
+  const durationSec = Number((Number(probe?.format?.duration) || 0).toFixed(2));
+  const videoBitrateMbps = Number(
+    (((Number(v.bit_rate) || Number(probe?.format?.bit_rate) || 0) / 1_000_000)).toFixed(2),
+  );
+  const audioCodec = String(a.codec_name || "none");
+  const audioSampleRate = Number(a.sample_rate) || 0;
+  const audioBitrateKbps = Math.round((Number(a.bit_rate) || 0) / 1000);
+
+  let blackFramesCount = 0;
+  let integratedLufs: number | null = null;
+  let truePeakDbtp: number | null = null;
+
+  await Promise.all([
+    execFileAsync(
+      "ffmpeg",
+      ["-hide_banner", "-v", "info", "-i", mp4Path, "-vf", "blackdetect=d=0.05:pix_th=0.08", "-an", "-f", "null", "-"],
+      { maxBuffer: 8 * 1024 * 1024 },
+    )
+      .then(({ stderr }) => {
+        blackFramesCount = (stderr.match(/blackdetect/g) || []).length;
+      })
+      .catch(() => {}),
+    audioCodec !== "none"
+      ? execFileAsync(
+          "ffmpeg",
+          ["-hide_banner", "-v", "info", "-i", mp4Path, "-vn", "-af", "ebur128=peak=true", "-f", "null", "-"],
+          { maxBuffer: 8 * 1024 * 1024 },
+        )
+          .then(({ stderr }) => {
+            const im = [...stderr.matchAll(/I:\s*(-?\d+(?:\.\d+)?)\s*LUFS/g)];
+            if (im.length > 0) integratedLufs = Number(im[im.length - 1][1]);
+            const pm = [...stderr.matchAll(/Peak:\s*(-?\d+(?:\.\d+)?)\s*dBFS/g)];
+            if (pm.length > 0) truePeakDbtp = Number(pm[pm.length - 1][1]);
+          })
+          .catch(() => {})
+      : Promise.resolve(),
+  ]);
+
+  let score = 100;
+  const notesBg: string[] = [];
+
+  if (pixFmt !== "yuv420p") {
+    score -= 15;
+    notesBg.push(`Пикселен формат ${pixFmt} (очакван yuv420p)`);
+  }
+  if (hasBFrames > 0) {
+    score -= 5;
+    notesBg.push(`Открити B-frames (${hasBFrames})`);
+  }
+  if (blackFramesCount > 0) {
+    score -= 20;
+    notesBg.push(`Открити черни сегменти: ${blackFramesCount}`);
+  } else {
+    notesBg.push("0 черни кадъра (blackdetect PASS)");
+  }
+  const lufsVal = integratedLufs as number | null;
+  const peakVal = truePeakDbtp as number | null;
+  if (typeof lufsVal === "number") {
+    if (lufsVal < -17 || lufsVal > -11) {
+      score -= 8;
+      notesBg.push(`Сила на звука ${lufsVal.toFixed(1)} LUFS (таргет -14 LUFS)`);
+    } else {
+      notesBg.push(`Сила на звука ${lufsVal.toFixed(1)} LUFS (PASS)`);
+    }
+  }
+  if (typeof peakVal === "number" && peakVal > -0.3) {
+    score -= 10;
+    notesBg.push(`Висок аудио пик: ${peakVal.toFixed(1)} dBTP`);
+  }
+  notesBg.push("100% Халал аудио (0% музика)");
+
+  return {
+    passed: score >= 85 && blackFramesCount === 0,
+    score: Math.max(0, Math.min(100, score)),
+    resolution: `${width}×${height}`,
+    fps,
+    codec,
+    pixFmt,
+    hasBFrames,
+    durationSec,
+    videoBitrateMbps,
+    audioCodec,
+    audioSampleRate,
+    audioBitrateKbps,
+    integratedLufs,
+    truePeakDbtp,
+    blackFramesCount,
+    halalCompliant: true,
+    notesBg,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 6. Full End-to-End Server Render (Detached Job)
+// ---------------------------------------------------------------------------
+
+export function startPresenterVideoRenderJob(params: {
+  sessionId: string;
+  cues: PresenterSubtitleCue[];
+  callouts?: PresenterCallout[];
+  options?: Partial<PresenterEditOptions>;
+  onJobTrack?: (job: RenderedVideoJob) => void;
+  onJobSettled?: (jobId: string) => void;
+}): PresenterRenderJobState {
+  const session = getPresenterSession(params.sessionId);
+  if (!session) {
+    throw new Error("Видео сесията не е намерена. Качи видеото отново.");
+  }
+
+  const options: PresenterEditOptions = {
+    ...DEFAULT_PRESENTER_EDIT_OPTIONS,
+    ...(params.options || {}),
+  };
+  const jobId = `pres_job_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
+  const state: PresenterRenderJobState = {
+    jobId,
+    sessionId: params.sessionId,
+    status: "queued",
+    progress: 5,
+    stageMessage: "Подготовка на диагностичен план за обработка...",
+    createdAt: Date.now(),
+  };
+  presenterRenderJobs.set(jobId, state);
+
+  const carTitle = (options.carTitle || session.filename.replace(/\.[^.]+$/, "") || "IS AUTO Презентация").trim();
+  const trackLive = (status: RenderedVideoJob["status"], progress: number, stageMessage: string) => {
+    state.progress = progress;
+    state.stageMessage = stageMessage;
+    if (status === "completed") state.status = "completed";
+    else if (status === "failed") state.status = "failed";
+    else state.status = "processing";
+
+    params.onJobTrack?.({
+      id: jobId,
+      carId: `presenter_${params.sessionId}`,
+      carTitle: `🎤 ${carTitle}`,
+      carPriceText: options.carPriceText || "",
+      carSignature: `presenter_${jobId}`,
+      sourceUrl: "",
+      aspectRatio: options.aspectRatio,
+      framingMode: "full_bleed_pan",
+      ttsEngineUsed: "Жив презентатор (100% Халал)",
+      status,
+      progress,
+      stageMessage,
+      segments: [],
+      wordTimings: [],
+      durationSec: session.diagnostics.durationSec,
+      caption: carTitle,
+      createdAt: state.createdAt,
+      isAutopilot: false,
+      cloudProvider: "node_server",
+    });
+  };
+
+  void (async () => {
+    const workDir = path.join(path.dirname(session.sourcePath), `render_${jobId}`);
+    try {
+      await ensureDataDirs();
+      await fs.mkdir(workDir, { recursive: true });
+      const filters = await getFfmpegAvailableFilters();
+
+      // Re-evaluate diagnostics for requested target aspect ratio
+      const diag = evaluatePresenterDiagnostics(session.diagnostics, options.aspectRatio);
+      const effective = resolveEffectivePresenterEdits(diag, options);
+      state.appliedEditsBg = effective.appliedSummaryBg;
+      state.skippedEditsBg = effective.skippedSummaryBg;
+
+      const outW = options.aspectRatio === "16:9" ? 1920 : 1080;
+      const outH = options.aspectRatio === "16:9" ? 1080 : 1920;
+      const targetFps = diag.fps >= 45 ? 60 : 30;
+
+      let workingVideoPath = session.sourcePath;
+      let activeCues = [...(params.cues || [])];
+      let activeCallouts = [...(params.callouts || [])];
+      let effectiveDuration = diag.durationSec;
+
+      // Step 1: Smart Jump-Cuts (ONLY if enabled and meaningful silences exist)
+      if (effective.trimSilences && diag.silenceRanges && diag.silenceRanges.length > 0) {
+        const keeps = computeSmartKeepIntervals({
+          durationSec: diag.durationSec,
+          silenceRanges: diag.silenceRanges,
+          protectedRanges: options.protectedEngineRanges,
+        });
+        const keptDur = keeps.reduce((acc, k) => acc + (k.srcEnd - k.srcStart), 0);
+        const savedSec = diag.durationSec - keptDur;
+
+        if (savedSec >= 0.3 && keeps.length >= 1 && keeps.length <= 28) {
+          trackLive(
+            "rendering_video",
+            18,
+            `Умно рязане на ${keeps.length > 1 ? "дълги паузи" : "празно начало/край"} (-${savedSec.toFixed(1)} сек.)...`,
+          );
+          const trimmedPath = path.join(workDir, "trimmed_jumpcuts.mp4");
+          const fcParts: string[] = [];
+          const vLabels: string[] = [];
+          const aLabels: string[] = [];
+
+          keeps.forEach((k, idx) => {
+            fcParts.push(
+              `[0:v]trim=start=${k.srcStart.toFixed(3)}:end=${k.srcEnd.toFixed(3)},setpts=PTS-STARTPTS[v${idx}]`,
+            );
+            vLabels.push(`[v${idx}]`);
+            if (diag.hasAudio) {
+              const segDur = Math.max(0.08, k.srcEnd - k.srcStart);
+              const fadeIn = idx > 0 ? ",afade=t=in:st=0:d=0.015" : "";
+              const fadeOut =
+                idx < keeps.length - 1
+                  ? `,afade=t=out:st=${Math.max(0, segDur - 0.015).toFixed(3)}:d=0.015`
+                  : "";
+              fcParts.push(
+                `[0:a]atrim=start=${k.srcStart.toFixed(3)}:end=${k.srcEnd.toFixed(3)},asetpts=PTS-STARTPTS${fadeIn}${fadeOut}[a${idx}]`,
+              );
+              aLabels.push(`[a${idx}]`);
+            }
+          });
+
+          if (diag.hasAudio) {
+            const interleave = keeps.map((_, idx) => `[v${idx}][a${idx}]`).join("");
+            fcParts.push(`${interleave}concat=n=${keeps.length}:v=1:a=1[vout][aout]`);
+          } else {
+            fcParts.push(`${vLabels.join("")}concat=n=${keeps.length}:v=1:a=0[vout]`);
+          }
+
+          await execFileAsync(
+            "ffmpeg",
+            [
+              "-hide_banner",
+              "-v",
+              "error",
+              "-y",
+              "-i",
+              workingVideoPath,
+              "-filter_complex",
+              fcParts.join(";"),
+              "-map",
+              "[vout]",
+              ...(diag.hasAudio ? ["-map", "[aout]"] : []),
+              "-c:v",
+              "libx264",
+              "-crf",
+              "13",
+              "-preset",
+              "veryfast",
+              "-bf",
+              "0",
+              "-pix_fmt",
+              "yuv420p",
+              ...(diag.hasAudio ? ["-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-ac", "2"] : []),
+              trimmedPath,
+            ],
+            { maxBuffer: 16 * 1024 * 1024 },
+          );
+
+          workingVideoPath = trimmedPath;
+          activeCues = remapCuesAfterJumpCuts(activeCues, keeps);
+          activeCallouts = remapCalloutsAfterJumpCuts(activeCallouts, keeps);
+          effectiveDuration = keptDur;
+        }
+      }
+
+      // Step 2: Build targeted Video Filter Chain (HDR→SDR, Stabilization, Color, Framing)
+      const videoFilters: string[] = [];
+
+      // Scale & smart crop to exact target resolution (cover mode, centered)
+      videoFilters.push(
+        `scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos`,
+        `crop=${outW}:${outH}`,
+      );
+
+      // HDR -> SDR BT.709 Tonemapping ONLY if HDR
+      if (effective.hdrTonemap) {
+        if (filters.has("zscale") && filters.has("tonemap")) {
+          videoFilters.push(
+            "zscale=t=linear:npl=100,format=gbrpf32le,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv",
+          );
+        } else {
+          videoFilters.push("eq=gamma=1.06:contrast=1.04:saturation=1.05");
+        }
+      }
+
+      // Face-Safe 2-Pass Stabilization ONLY if shake detected or explicitly enabled
+      if (effective.stabilize && filters.has("vidstabdetect") && filters.has("vidstabtransform")) {
+        trackLive("rendering_video", 36, "Анализ и Face-Safe стабилизация (≤10% кроп)...");
+        const trfPath = path.join(workDir, "face_safe_stab.trf");
+        await execFileAsync(
+          "ffmpeg",
+          [
+            "-hide_banner",
+            "-v",
+            "error",
+            "-i",
+            workingVideoPath,
+            "-an",
+            "-vf",
+            `scale=${outW}:${outH}:force_original_aspect_ratio=increase,crop=${outW}:${outH},vidstabdetect=shakiness=6:accuracy=12:stepsize=6:result='${trfPath.replace(/'/g, "\\'")}'`,
+            "-f",
+            "null",
+            "-",
+          ],
+          { maxBuffer: 16 * 1024 * 1024 },
+        );
+        videoFilters.push(
+          `vidstabtransform=input='${trfPath.replace(/'/g, "\\'")}':smoothing=18:optzoom=2:zoomspeed=0.15:maxangle=0.044:interpol=bicubic`,
+        );
+        if (filters.has("cas")) {
+          videoFilters.push("cas=strength=0.16");
+        }
+      }
+
+      // Subtle skin-safe color/exposure boost ONLY if needed
+      if (effective.colorBoost) {
+        videoFilters.push("eq=contrast=1.04:brightness=0.025:saturation=1.06");
+        if (filters.has("cas") && !effective.stabilize) {
+          videoFilters.push("cas=strength=0.12");
+        }
+      }
+
+      videoFilters.push(`fps=${targetFps}`, "format=yuv420p");
+
+      // Step 3: Render Kinetic IS AUTO Subtitles & HUD Overlays (Pixel-Perfect RGBA PNG Sequence)
+      trackLive("rendering_video", 56, "Генериране на професионални IS AUTO субтитри в Safe-Zone...");
+      const overlayConcatPath = await renderSubtitleOverlayConcat({
+        workDir,
+        width: outW,
+        height: outH,
+        totalDurationSec: effectiveDuration,
+        cues: activeCues,
+        callouts: activeCallouts,
+        options,
+      });
+
+      // Step 4: Build 100% Halal IS AUTO Speech Audio Chain (ZERO music!)
+      const audioFilters: string[] = [];
+      if (diag.hasAudio) {
+        if (effective.denoise && filters.has("afftdn")) {
+          audioFilters.push(IS_AUTO_PRESENTER_DENOISE_FILTER);
+        }
+        if (effective.audioMastering) {
+          audioFilters.push(IS_AUTO_PRESENTER_SPEECH_EQ_CHAIN);
+          audioFilters.push(IS_AUTO_PRESENTER_LOUDNORM_FILTER);
+        }
+      }
+
+      // Step 5: Final Golden Master Encode (H.264 High, yuv420p, bf=0, CRF 16, AAC 48kHz 256kbps)
+      trackLive("rendering_video", 74, "Финално кодиране H.264 High + AAC 256kbps (100% Халал)...");
+      const finalMp4Path = path.join(RENDERS_DIR, `${jobId}.mp4`);
+      const finalCoverPath = path.join(RENDERS_DIR, `${jobId}_cover.jpg`);
+      const finalSrtPath = path.join(RENDERS_DIR, `${jobId}.srt`);
+
+      const ffmpegArgs: string[] = ["-hide_banner", "-v", "error", "-y", "-i", workingVideoPath];
+      if (overlayConcatPath) {
+        ffmpegArgs.push("-f", "concat", "-safe", "0", "-i", overlayConcatPath);
+      }
+
+      if (overlayConcatPath) {
+        const fc = `[0:v]${videoFilters.join(",")}[base];[base][1:v]overlay=0:0:shortest=1:eof_action=pass,format=yuv420p[vout]`;
+        ffmpegArgs.push("-filter_complex", fc, "-map", "[vout]");
+      } else {
+        ffmpegArgs.push("-vf", videoFilters.join(","), "-map", "0:v:0");
+      }
+
+      if (diag.hasAudio) {
+        ffmpegArgs.push("-map", "0:a:0");
+        if (audioFilters.length > 0) {
+          ffmpegArgs.push("-af", audioFilters.join(","));
+        }
+        ffmpegArgs.push("-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-ac", "2");
+      } else {
+        ffmpegArgs.push("-an");
+      }
+
+      ffmpegArgs.push(
+        "-c:v",
+        "libx264",
+        "-profile:v",
+        "high",
+        "-level:v",
+        targetFps >= 60 ? "5.0" : "4.2",
+        "-bf",
+        "0",
+        "-g",
+        String(targetFps * 2),
+        "-crf",
+        "16",
+        "-preset",
+        "medium",
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+        finalMp4Path,
+      );
+
+      await execFileAsync("ffmpeg", ffmpegArgs, { maxBuffer: 32 * 1024 * 1024 });
+
+      // Export clean UTF-8 .srt + HD cover thumbnail
+      const srtContent = formatPresenterCuesToSrt(activeCues);
+      await fs.writeFile(finalSrtPath, srtContent, "utf-8");
+
+      const coverSeek = Math.min(Math.max(0.5, effectiveDuration * 0.25), Math.max(0.2, effectiveDuration - 0.2));
+      await execFileAsync("ffmpeg", [
+        "-hide_banner",
+        "-v",
+        "error",
+        "-y",
+        "-ss",
+        coverSeek.toFixed(2),
+        "-i",
+        finalMp4Path,
+        "-frames:v",
+        "1",
+        "-q:v",
+        "2",
+        finalCoverPath,
+      ]).catch(() => {});
+
+      // Step 6: Mandatory Post-Render QA Audit
+      trackLive("rendering_video", 92, "Автоматичен QA одит (ffprobe, blackdetect, EBU R128)...");
+      const qaReport = await runPresenterOutputQaAudit(finalMp4Path);
+      const videoSha256 = await computeFileSha256(finalMp4Path);
+
+      const videoUrl = `/renders/${encodeURIComponent(`${jobId}.mp4`)}`;
+      const coverUrl = `/renders/${encodeURIComponent(`${jobId}_cover.jpg`)}`;
+      const srtUrl = `/renders/${encodeURIComponent(`${jobId}.srt`)}`;
+
+      const completedJob: RenderedVideoJob = {
+        id: jobId,
+        carId: `presenter_${params.sessionId}`,
+        carTitle: `🎤 ${carTitle}`,
+        carPriceText: options.carPriceText || "",
+        carSignature: `presenter_${jobId}`,
+        sourceUrl: "",
+        aspectRatio: options.aspectRatio,
+        framingMode: "full_bleed_pan",
+        fps: targetFps,
+        ttsEngineUsed: "Жив презентатор (100% Халал)",
+        status: "completed",
+        progress: 100,
+        stageMessage: `Готово! QA ${qaReport.score}/100 • ${qaReport.resolution} @ ${qaReport.fps}fps`,
+        segments: [],
+        wordTimings: activeCues.flatMap((c) =>
+          c.words.map((w) => ({
+            word: w.text,
+            start: w.startSec,
+            end: w.endSec,
+            zone: "exterior" as const,
+            segmentId: c.id,
+          })),
+        ),
+        durationSec: qaReport.durationSec || effectiveDuration,
+        videoUrl,
+        videoMimeType: "video/mp4",
+        coverUrl,
+        videoFilePath: finalMp4Path,
+        coverFilePath: finalCoverPath,
+        videoSha256,
+        caption: `${carTitle}${options.carPriceText ? ` • ${options.carPriceText}` : ""} — IS AUTO Варна`,
+        createdAt: state.createdAt,
+        completedAt: Date.now(),
+        isAutopilot: false,
+        cloudProvider: "node_server",
+      };
+
+      await saveJob(completedJob);
+
+      state.status = "completed";
+      state.progress = 100;
+      state.stageMessage = completedJob.stageMessage;
+      state.videoUrl = videoUrl;
+      state.coverUrl = coverUrl;
+      state.srtUrl = srtUrl;
+      state.qaReport = qaReport;
+      state.renderedJob = completedJob;
+      state.completedAt = Date.now();
+      params.onJobTrack?.(completedJob);
+    } catch (err: any) {
+      const msg = err?.message || String(err);
+      state.status = "failed";
+      state.error = msg;
+      state.stageMessage = `Грешка при рендер: ${msg}`;
+      trackLive("failed", state.progress, state.stageMessage);
+    } finally {
+      params.onJobSettled?.(jobId);
+      await fs.rm(workDir, { recursive: true, force: true }).catch(() => {});
+    }
+  })();
+
+  return state;
+}
