@@ -553,7 +553,7 @@ export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
                   }}
                 >
                   <span>
-                    GitHub Токен за 24/7 Безплатен Облачен Сървър{" "}
+                    GitHub Токен (по избор — 24/7 Облакът до 500 MB работи БЕЗ токен!){" "}
                     {settings.hasGithubCloudRenderToken ? "✓ Активен" : ""}
                   </span>
                   <a
@@ -562,13 +562,13 @@ export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
                     rel="noreferrer"
                     style={{ fontSize: 11.5, color: "#38bdf8", textDecoration: "underline" }}
                   >
-                    Създай токен (repo + workflow) ↗
+                    По избор (само за &lt;1 сек. старт) ↗
                   </a>
                 </label>
                 <input
                   type="password"
                   className="form-input"
-                  placeholder="ghp_... или github_pat_... (поставя се веднъж за 24/7 облачен рендер)"
+                  placeholder="НЕ е задължителен — 24/7 Облакът до 500 MB вече работи напълно автоматично"
                   value={form.githubCloudRenderToken || ""}
                   onChange={(e) =>
                     setForm({ ...form, githubCloudRenderToken: e.target.value })

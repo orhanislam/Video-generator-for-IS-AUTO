@@ -18,11 +18,15 @@ import { selectOptimalH264EncoderConfig } from "../../client/clip-director-rende
 import {
   blobSliceToBase64,
   isGitHub24x7CloudRenderConfigured,
+  MAX_ZERO_TOKEN_NTFY_MEDIA_BYTES,
+  SAFE_ZERO_TOKEN_PRESENTER_BYTES,
   sanitizeClipManifestForPublicGit,
   type CloudVaultIndex,
   type CloudVaultJobRecord,
   type GitHubCloudJobEnvelope,
 } from "../../client/github-cloud-render-client";
+import { CLOUD_QUEUE_RELAY_CHUNK_PLAIN_BYTES } from "../../shared/cloud-queue-config";
+import { fetchEncryptedRelayPartBytes } from "../../../scripts/run-cloud-render-job";
 import {
   decryptBinaryChunkAesGcm,
   decryptEnvelopeFromCloudQueue,
@@ -417,6 +421,38 @@ async function runTests() {
     );
     assert.ok(wfYaml.includes("workflow_dispatch:") && wfYaml.includes("cloud-renders-vault"));
     console.log("  ✓ Google Colab T4 GPU notebook & 24/7 GitHub Actions workflow verified");
+
+    // ── 7. Zero-Token 500 MB E2EE Relay Invariants & Zero Token Prompts ─────
+    assert.equal(
+      MAX_ZERO_TOKEN_NTFY_MEDIA_BYTES,
+      500 * 1024 * 1024,
+      "Zero-Token 24/7 Cloud queue must support up to 500 MB without a GitHub token",
+    );
+    assert.equal(
+      SAFE_ZERO_TOKEN_PRESENTER_BYTES,
+      500 * 1024 * 1024,
+      "Presenter Zero-Token threshold must be 500 MB",
+    );
+    assert.equal(
+      CLOUD_QUEUE_RELAY_CHUNK_PLAIN_BYTES,
+      16 * 1024 * 1024,
+      "Zero-Token E2EE relay chunk size must be 16 MB",
+    );
+    await assert.rejects(
+      () => fetchEncryptedRelayPartBytes("https://evil.example.com/p000.bin"),
+      /Невалиден URL/,
+      "Server relay downloader must reject non-allowlisted hosts (SSRF guard)",
+    );
+    const presenterViewSrc = fs.readFileSync(
+      path.join(repoRoot, "src/client/components/PresenterVideoView.tsx"),
+      "utf8",
+    );
+    assert.ok(
+      !presenterViewSrc.includes("PRESENTER_CLOUD_NEEDS_GITHUB_TOKEN") &&
+        !presenterViewSrc.includes("🔑 GitHub токен (до 500 MB)"),
+      "PresenterVideoView must never prompt the user for a GitHub token",
+    );
+    console.log("  ✓ 500 MB Zero-Token E2EE relay invariants, SSRF guard & zero token prompts verified");
 
     console.log("ALL 60 FPS, HDR DEMUX & 24/7 CLOUD RENDER TESTS PASSED!");
   } finally {

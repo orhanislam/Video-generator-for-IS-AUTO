@@ -50,10 +50,8 @@ import {
   pollGitHubCloudPresenterJobToCompletion,
   readPendingGitHubCloudJobs,
   resolveGitHubCloudRepo,
-  SAFE_ZERO_TOKEN_PRESENTER_BYTES,
   submitAndPollGitHubCloudPresenterRender,
   untrackPendingGitHubCloudJob,
-  verifyGitHubCloudRenderAccess,
 } from "../github-cloud-render-client";
 import {
   startIosBackgroundRenderKeepAlive,
@@ -141,9 +139,6 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
   const [inlineGeminiKey, setInlineGeminiKey] = useState("");
   const [savingKey, setSavingKey] = useState(false);
   const [showInlineKeyBox, setShowInlineKeyBox] = useState(false);
-  const [inlineGhToken, setInlineGhToken] = useState("");
-  const [savingGhToken, setSavingGhToken] = useState(false);
-  const [showInlineGhTokenBox, setShowInlineGhTokenBox] = useState(false);
   const [activeCloudJob, setActiveCloudJob] = useState<{
     jobId: string;
     title: string;
@@ -176,13 +171,10 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
     };
   }, []);
 
-  const hasDirectGhToken = useMemo(
-    () => Boolean(cleanGitHubToken(inlineGhToken)) || hasDirectGitHubCloudToken(settings),
-    [inlineGhToken, settings],
-  );
+  const hasDirectGhToken = useMemo(() => hasDirectGitHubCloudToken(settings), [settings]);
   const effectiveGhToken = useMemo(
-    () => cleanGitHubToken(inlineGhToken) || cleanGitHubToken(settings?.githubCloudRenderToken),
-    [inlineGhToken, settings?.githubCloudRenderToken],
+    () => cleanGitHubToken(settings?.githubCloudRenderToken),
+    [settings?.githubCloudRenderToken],
   );
 
   // Auto-reconnect to any in-flight 24/7 Cloud Presenter render when Safari reopens or returns from background!
@@ -552,34 +544,6 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
     }
   };
 
-  const handleSaveInlineGhToken = async () => {
-    const clean = cleanGitHubToken(inlineGhToken);
-    if (!clean) {
-      setErrorMsg("Моля, постави валиден GitHub Personal Access Token (ghp_... или github_pat_...).");
-      return;
-    }
-    setSavingGhToken(true);
-    setErrorMsg("");
-    try {
-      const repo = resolveGitHubCloudRepo(settings);
-      const verified = await verifyGitHubCloudRenderAccess(clean, repo);
-      if (onSaveSettings) {
-        await onSaveSettings({
-          githubCloudRenderToken: clean,
-          githubCloudRenderRepo: repo,
-          preferCloudRender24x7: true,
-        });
-      }
-      setShowInlineGhTokenBox(false);
-      setRenderLocation("cloud_24_7");
-      onNotify?.(verified.messageBg);
-    } catch (err: any) {
-      setErrorMsg(err?.message || "Неуспешна проверка на GitHub токена.");
-    } finally {
-      setSavingGhToken(false);
-    }
-  };
-
   const handleShiftSubtitlesSync = (deltaSec: number) => {
     if (cues.length === 0) return;
     setCues((prev) =>
@@ -749,17 +713,11 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
 
     const use24x7Cloud = runtimeMode === "static_cloud" && renderLocation === "cloud_24_7";
 
-    // Pre-flight check for large (>45 MB) zero-token cloud uploads: prompt inline GitHub token immediately
-    if (
-      use24x7Cloud &&
-      sourceFile &&
-      !hasDirectGhToken &&
-      sourceFile.size > MAX_ZERO_TOKEN_NTFY_MEDIA_BYTES
-    ) {
+    // Zero-Token E2EE Cloud Queue supports up to 500 MB without any GitHub token!
+    if (use24x7Cloud && sourceFile && sourceFile.size > MAX_ZERO_TOKEN_NTFY_MEDIA_BYTES) {
       const sizeMb = (sourceFile.size / (1024 * 1024)).toFixed(1);
-      setShowInlineGhTokenBox(true);
       setErrorMsg(
-        `Видеото е ${sizeMb} MB — за 24/7 Облачен рендер на видеа над 45 MB (до 500 MB, <1 сек. старт) въведи своя GitHub токен веднъж по-долу, или превключи на „📱 На телефона“.`,
+        `Видеото е ${sizeMb} MB (над 500 MB облачен лимит) — превключи на „📱 На телефона“ за директен рендер без качване.`,
       );
       return;
     }
@@ -922,12 +880,6 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
           activeCloudJobIdRef.current
             ? "ℹ️ Изчакването е затворено, но задачата продължава на 24/7 сървъра."
             : "⏹️ Обработката беше спряна.",
-        );
-      } else if (err?.message === "PRESENTER_CLOUD_NEEDS_GITHUB_TOKEN") {
-        setShowInlineGhTokenBox(true);
-        const sizeMb = sourceFile ? (sourceFile.size / (1024 * 1024)).toFixed(1) : "";
-        setErrorMsg(
-          `Безплатният буфер без токен има лимит за големи файлове (${sizeMb} MB). Постави GitHub токен веднъж по-долу за 24/7 Облачен рендер до 500 MB (<1 сек. старт), или превключи на „📱 На телефона“.`,
         );
       } else {
         setErrorMsg(err?.message || "Грешка при рендирането на видеото.");
@@ -1423,77 +1375,19 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
                             ⚡ <strong style={{ color: "var(--status-emerald)" }}>Директен 24/7 GitHub сървър</strong>{" "}
                             (&lt;1 сек. старт • до 500 MB • работи и при затворен Safari!)
                           </>
-                        ) : sourceFile && sourceFile.size > SAFE_ZERO_TOKEN_PRESENTER_BYTES ? (
-                          <>
-                            ☁️ Видеото е{" "}
-                            <strong>{(sourceFile.size / (1024 * 1024)).toFixed(1)} MB</strong> — за
-                            мигновен 24/7 Облачен рендер (до 500 MB) добави GitHub токен веднъж.
-                          </>
                         ) : (
                           <>
-                            ☁️ <strong style={{ color: "var(--status-emerald)" }}>24/7 Облак активен</strong>{" "}
-                            (без токен • работи и при затворен Safari / заключен iPhone!)
+                            ☁️ <strong style={{ color: "var(--status-emerald)" }}>24/7 Облак активен БЕЗ токен</strong>{" "}
+                            (до 500 MB • E2EE криптиран • автоматичен старт до ~2 мин. и при затворен Safari / заключен iPhone!)
                           </>
                         )}
                       </span>
-                      {!hasDirectGhToken && (
-                        <button
-                          type="button"
-                          className="btn btn-secondary btn-sm"
-                          onClick={() => setShowInlineGhTokenBox((v) => !v)}
-                        >
-                          <KeyRound size={12} />{" "}
-                          {showInlineGhTokenBox ? "Скрий" : "🔑 GitHub токен (до 500 MB)"}
-                        </button>
-                      )}
                     </div>
                   ) : (
                     <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
                       📱 Рендира директно на iPhone без качване (изисква отворен Safari или плаващ прозорец PiP).
                     </div>
                   )}
-
-                  {renderLocation === "cloud_24_7" &&
-                    !hasDirectGhToken &&
-                    (showInlineGhTokenBox ||
-                      Boolean(sourceFile && sourceFile.size > MAX_ZERO_TOKEN_NTFY_MEDIA_BYTES)) && (
-                      <div
-                        style={{
-                          padding: "9px 10px",
-                          borderRadius: 8,
-                          background: "rgba(15, 23, 42, 0.72)",
-                          border: "1px solid rgba(56, 189, 248, 0.35)",
-                          display: "flex",
-                          flexDirection: "column",
-                          gap: 6,
-                        }}
-                      >
-                        <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45 }}>
-                          🔑 Постави <strong>GitHub Token</strong> (<code>repo</code> +{" "}
-                          <code>workflow</code>) <strong>само веднъж</strong> — запазва се на
-                          телефона и отключва неограничен 24/7 облачен 60 FPS рендер до{" "}
-                          <strong>500 MB</strong> със старт под 1 сек.:
-                        </div>
-                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                          <input
-                            type="password"
-                            className="studio-input"
-                            style={{ flex: "1 1 200px" }}
-                            placeholder="ghp_... или github_pat_..."
-                            value={inlineGhToken}
-                            onChange={(e) => setInlineGhToken(e.target.value)}
-                          />
-                          <button
-                            type="button"
-                            className="btn btn-primary btn-sm"
-                            disabled={savingGhToken}
-                            onClick={() => void handleSaveInlineGhToken()}
-                          >
-                            {savingGhToken ? "Проверявам..." : "Запази за 24/7 Облак"}
-                          </button>
-                        </div>
-                      </div>
-                    )}
                 </div>
               )}
 

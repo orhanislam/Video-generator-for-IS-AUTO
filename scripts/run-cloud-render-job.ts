@@ -63,7 +63,66 @@ async function reassembleSlotParts(
   }
 }
 
-async function downloadAndDecryptSlotParts(
+export async function fetchEncryptedRelayPartBytes(url: string): Promise<Uint8Array> {
+  const isNtfy = /^https:\/\/ntfy\.sh\/file\//i.test(url);
+  const isTmpfiles = /^https:\/\/tmpfiles\.org\//i.test(url);
+  const isFilebin = /^https:\/\/filebin\.net\//i.test(url);
+  if (!isNtfy && !isTmpfiles && !isFilebin) {
+    throw new Error(`Невалиден URL за криптиран медиен сегмент: ${url}`);
+  }
+
+  let lastErr = "Грешка при изтегляне на криптиран сегмент.";
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      let targetUrl = url;
+      const headers: Record<string, string> = {
+        "User-Agent": "is-auto-24-7-cloud-renderer",
+      };
+
+      if (isTmpfiles && !/^https:\/\/tmpfiles\.org\/dl\//i.test(url)) {
+        // Resolve the signed /dl/<token>/... direct link from the tmpfiles.org page
+        const pageRes = await fetch(url, {
+          headers,
+          redirect: "follow",
+          signal: AbortSignal.timeout(25_000),
+        });
+        if (!pageRes.ok) {
+          throw new Error(`tmpfiles.org page HTTP ${pageRes.status}`);
+        }
+        const html = await pageRes.text();
+        const dlMatch = html.match(/https?:\/\/tmpfiles\.org\/dl\/[^"'\s<>]+/i);
+        if (!dlMatch?.[0]) {
+          throw new Error("tmpfiles.org не съдържа валиден линк за изтегляне.");
+        }
+        targetUrl = dlMatch[0].replace(/^http:\/\//i, "https://");
+      } else if (isFilebin) {
+        headers.Cookie = "verified=2024-05-24";
+      }
+
+      const res = await fetch(targetUrl, {
+        headers,
+        redirect: "follow",
+        signal: AbortSignal.timeout(90_000),
+      });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const ab = await res.arrayBuffer();
+      if (ab.byteLength < 28) {
+        throw new Error(`Празен или повреден сегмент (${ab.byteLength} bytes)`);
+      }
+      return new Uint8Array(ab);
+    } catch (err: any) {
+      lastErr = err?.message || String(err);
+      if (attempt < 2) {
+        await new Promise((r) => setTimeout(r, 1200 * (attempt + 1)));
+      }
+    }
+  }
+  throw new Error(lastErr);
+}
+
+export async function downloadAndDecryptSlotParts(
   encryptedPartUrls: string[],
   mediaKeyB64: string,
   destPath: string,
@@ -73,15 +132,8 @@ async function downloadAndDecryptSlotParts(
   try {
     for (let i = 0; i < encryptedPartUrls.length; i++) {
       const url = encryptedPartUrls[i];
-      if (!/^https:\/\/ntfy\.sh\/file\//i.test(url)) {
-        throw new Error(`Невалиден URL за криптиран медиен сегмент: ${url}`);
-      }
-      const res = await fetch(url);
-      if (!res.ok) {
-        throw new Error(`Грешка при изтегляне на медиен сегмент ${i + 1} (HTTP ${res.status}).`);
-      }
-      const ab = await res.arrayBuffer();
-      const plain = await decryptBinaryChunkAesGcm(new Uint8Array(ab), mediaKeyB64);
+      const cipherBytes = await fetchEncryptedRelayPartBytes(url);
+      const plain = await decryptBinaryChunkAesGcm(cipherBytes, mediaKeyB64);
       await outHandle.write(plain);
     }
   } finally {

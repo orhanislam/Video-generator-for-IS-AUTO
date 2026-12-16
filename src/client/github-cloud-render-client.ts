@@ -52,6 +52,7 @@ import {
   CLOUD_QUEUE_MEDIA_TOPIC_PREFIX,
   CLOUD_QUEUE_NTFY_TOPIC,
   CLOUD_QUEUE_PUBLIC_KEY_B64,
+  CLOUD_QUEUE_RELAY_CHUNK_PLAIN_BYTES,
 } from "../shared/cloud-queue-config";
 import {
   encryptBinaryChunkAesGcm,
@@ -65,7 +66,7 @@ export const CLOUD_RENDER_VAULT_BRANCH = "cloud-renders-vault";
 const LS_PENDING_GH_CLOUD_JOBS = "isauto_pending_gh_cloud_jobs_v1";
 const UPLOAD_SLICE_BYTES = 16 * 1024 * 1024; // 16 MB raw -> ~21.3 MB base64 JSON (well below 100 MB GitHub blob limit)
 export const MAX_DIRECT_GITHUB_CLOUD_MEDIA_BYTES = 500 * 1024 * 1024; // 500 MB via direct GitHub Blobs (Mode A)
-export const SAFE_ZERO_TOKEN_PRESENTER_BYTES = 18 * 1024 * 1024; // ntfy.sh anonymous IP cap is ~20 MB total
+export const SAFE_ZERO_TOKEN_PRESENTER_BYTES = 500 * 1024 * 1024; // 500 MB Zero-Token E2EE relay (tmpfiles.org + filebin.net + ntfy.sh)
 
 export interface CloudRenderMediaSlotDescriptor {
   slot: string;
@@ -260,7 +261,7 @@ export async function verifyGitHubCloudRenderAccess(
   };
 }
 
-export const MAX_ZERO_TOKEN_NTFY_MEDIA_BYTES = 45 * 1024 * 1024; // 45 MB ceiling for Zero-Token E2EE 24/7 Cloud relay (larger raw 4K batches use direct GitHub/Colab or local 60 FPS WebCodecs)
+export const MAX_ZERO_TOKEN_NTFY_MEDIA_BYTES = 500 * 1024 * 1024; // 500 MB ceiling for Zero-Token E2EE 24/7 Cloud relay (AES-256-GCM chunks via tmpfiles.org / filebin.net / ntfy.sh)
 
 export async function readBlobSliceWithTimeout(
   blob: Blob,
@@ -1031,55 +1032,40 @@ export async function submitAndPollGitHubCloudClipRender(params: {
     const mediaKeyB64 = generateRandomMediaKeyB64();
     const mediaSlots: CloudRenderMediaSlotDescriptor[] = [];
     const randRunTag = Math.random().toString(36).slice(2, 10);
+    const chunkPlainBytes = CLOUD_QUEUE_RELAY_CHUNK_PLAIN_BYTES;
 
     for (let fIdx = 0; fIdx < filesToUpload.length; fIdx++) {
       const { slot, file } = filesToUpload[fIdx];
       const extMatch = String(file.name || "").match(/\.[a-zA-Z0-9]{2,5}$/);
       const ext = extMatch ? extMatch[0].toLowerCase() : ".mp4";
-      const totalParts = Math.max(1, Math.ceil(file.size / CLOUD_QUEUE_CHUNK_PLAIN_BYTES));
+      const totalParts = Math.max(1, Math.ceil(file.size / chunkPlainBytes));
       const encryptedPartUrls = new Array<string>(totalParts);
       const slotTopic = `${CLOUD_QUEUE_MEDIA_TOPIC_PREFIX}${randRunTag}_${fIdx}`;
+      const filebinId = `isauto_${randRunTag}_c${fIdx}`;
 
       let nextPartIdx = 0;
-      const concurrency = Math.min(3, totalParts);
+      const concurrency = Math.min(2, totalParts);
       const workers = Array.from({ length: concurrency }, async () => {
         while (true) {
           const partIdx = nextPartIdx++;
           if (partIdx >= totalParts) break;
           if (params.abortSignal?.aborted) throw new Error("RENDER_ABORTED");
 
-          const start = partIdx * CLOUD_QUEUE_CHUNK_PLAIN_BYTES;
-          const end = Math.min(file.size, start + CLOUD_QUEUE_CHUNK_PLAIN_BYTES);
-          const sliceAb = await readBlobSliceWithTimeout(file, start, end, 7000);
+          const start = partIdx * chunkPlainBytes;
+          const end = Math.min(file.size, start + chunkPlainBytes);
+          const sliceAb = await readBlobSliceWithTimeout(file, start, end, 15_000);
           const encryptedBytes = await encryptBinaryChunkAesGcm(
             new Uint8Array(sliceAb),
             mediaKeyB64,
           );
 
-          const putRes = await fetchWithTimeout(
-            `https://ntfy.sh/${slotTopic}`,
-            {
-              method: "PUT",
-              headers: {
-                Filename: `p${String(partIdx).padStart(3, "0")}.enc`,
-              },
-              body: encryptedBytes.buffer.slice(
-                encryptedBytes.byteOffset,
-                encryptedBytes.byteOffset + encryptedBytes.byteLength,
-              ) as ArrayBuffer,
-            },
-            15_000,
-            params.abortSignal,
-          );
-          const putData: any = await putRes.json().catch(() => null);
-          if (!putRes.ok || !putData?.attachment?.url) {
-            throw new Error(
-              putData?.error ||
-                `Облачният буфер е зает (HTTP ${putRes.status}) — превключвам към директен 60 FPS рендер.`,
-            );
-          }
-
-          encryptedPartUrls[partIdx] = String(putData.attachment.url);
+          encryptedPartUrls[partIdx] = await uploadEncryptedZeroTokenChunkWithFallback({
+            slotTopic,
+            filebinId,
+            partIdx,
+            encryptedBytes,
+            abortSignal: params.abortSignal,
+          });
           uploadedBytesSoFar += end - start;
           const pct =
             6 + Math.min(12, Math.round((uploadedBytesSoFar / Math.max(1, totalBytesAll)) * 12));
@@ -1411,53 +1397,112 @@ export async function syncCompletedGitHubCloudRendersToVault(
   return newlySynced;
 }
 
-async function putEncryptedNtfyChunkWithRetry(params: {
+export async function uploadEncryptedZeroTokenChunkWithFallback(params: {
   slotTopic: string;
+  filebinId: string;
   partIdx: number;
   encryptedBytes: Uint8Array;
   abortSignal?: AbortSignal;
 }): Promise<string> {
+  const partName = `p${String(params.partIdx).padStart(3, "0")}.bin`;
   const bodyBuf = params.encryptedBytes.buffer.slice(
     params.encryptedBytes.byteOffset,
     params.encryptedBytes.byteOffset + params.encryptedBytes.byteLength,
   ) as ArrayBuffer;
 
-  let lastErr = "Грешка при качване към облачния буфер.";
+  let lastErr = "Грешка при качване към 24/7 облачния буфер.";
+
+  // Tier 1 (Primary): tmpfiles.org — Simple CORS multipart/form-data, up to 100 MB/chunk, 1h auto-expire
   for (let attempt = 0; attempt < 3; attempt++) {
     if (params.abortSignal?.aborted) throw new Error("RENDER_ABORTED");
     try {
-      const putRes = await fetchWithTimeout(
-        `https://ntfy.sh/${params.slotTopic}`,
+      const fd = new FormData();
+      fd.append("file", new Blob([bodyBuf], { type: "application/octet-stream" }), partName);
+      const res = await fetchWithTimeout(
+        "https://tmpfiles.org/api/v1/upload",
         {
-          method: "PUT",
+          method: "POST",
+          body: fd,
+        },
+        45_000,
+        params.abortSignal,
+      );
+      const data: any = await res.json().catch(() => null);
+      const url = String(data?.data?.url || "")
+        .trim()
+        .replace(/^http:\/\/tmpfiles\.org\//i, "https://tmpfiles.org/");
+      if (res.ok && /^https:\/\/tmpfiles\.org\//i.test(url)) {
+        return url;
+      }
+      lastErr = data?.message || `tmpfiles.org HTTP ${res.status}`;
+    } catch (err: any) {
+      if (err?.message === "RENDER_ABORTED") throw err;
+      lastErr = err?.message || String(err);
+    }
+    await new Promise((r) => globalThis.setTimeout(r, 700 * (attempt + 1)));
+  }
+
+  // Tier 2 (Backup): filebin.net — Simple CORS text/plain POST, multi-GB capacity
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (params.abortSignal?.aborted) throw new Error("RENDER_ABORTED");
+    try {
+      const targetUrl = `https://filebin.net/${encodeURIComponent(params.filebinId)}/${encodeURIComponent(partName)}`;
+      const res = await fetchWithTimeout(
+        targetUrl,
+        {
+          method: "POST",
           headers: {
-            Filename: `p${String(params.partIdx).padStart(3, "0")}.enc`,
+            "Content-Type": "text/plain",
           },
           body: bodyBuf,
         },
-        20_000,
+        60_000,
         params.abortSignal,
       );
-      if (putRes.status === 413 || putRes.status === 429) {
-        throw new Error("PRESENTER_CLOUD_NEEDS_GITHUB_TOKEN");
+      if (res.ok || res.status === 201) {
+        return targetUrl;
       }
-      const putData: any = await putRes.json().catch(() => null);
-      if (putRes.ok && putData?.attachment?.url) {
-        return String(putData.attachment.url);
-      }
-      lastErr = putData?.error || `Облачният буфер върна HTTP ${putRes.status}.`;
+      lastErr = `filebin.net HTTP ${res.status}`;
     } catch (err: any) {
-      if (
-        err?.message === "RENDER_ABORTED" ||
-        err?.message === "PRESENTER_CLOUD_NEEDS_GITHUB_TOKEN"
-      ) {
-        throw err;
-      }
+      if (err?.message === "RENDER_ABORTED") throw err;
       lastErr = err?.message || String(err);
     }
-    await new Promise((r) => globalThis.setTimeout(r, 800 * (attempt + 1)));
+    await new Promise((r) => globalThis.setTimeout(r, 900 * (attempt + 1)));
   }
-  throw new Error(lastErr);
+
+  // Tier 3 (Small-chunk fallback <= 1.85 MB): ntfy.sh attachment relay
+  if (bodyBuf.byteLength <= CLOUD_QUEUE_CHUNK_PLAIN_BYTES + 120_000) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (params.abortSignal?.aborted) throw new Error("RENDER_ABORTED");
+      try {
+        const putRes = await fetchWithTimeout(
+          `https://ntfy.sh/${params.slotTopic}`,
+          {
+            method: "PUT",
+            headers: {
+              Filename: `p${String(params.partIdx).padStart(3, "0")}.enc`,
+            },
+            body: bodyBuf,
+          },
+          20_000,
+          params.abortSignal,
+        );
+        const putData: any = await putRes.json().catch(() => null);
+        if (putRes.ok && putData?.attachment?.url) {
+          return String(putData.attachment.url);
+        }
+        lastErr = putData?.error || `ntfy.sh HTTP ${putRes.status}`;
+      } catch (err: any) {
+        if (err?.message === "RENDER_ABORTED") throw err;
+        lastErr = err?.message || String(err);
+      }
+      await new Promise((r) => globalThis.setTimeout(r, 800 * (attempt + 1)));
+    }
+  }
+
+  throw new Error(
+    `Временна грешка при качване към 24/7 облачния буфер (${lastErr}). Опитай отново след момент.`,
+  );
 }
 
 export async function pollGitHubCloudPresenterJobToCompletion(params: {
@@ -1845,41 +1890,40 @@ export async function submitAndPollGitHubCloudPresenterRender(params: {
       abortSignal: params.abortSignal,
     });
   } else {
-    // ── Mode B: Zero-Token E2EE Cloud Queue (ECDH P-256 + AES-256-GCM) ──
-    if (params.sourceFile.size > MAX_ZERO_TOKEN_NTFY_MEDIA_BYTES) {
-      throw new Error("PRESENTER_CLOUD_NEEDS_GITHUB_TOKEN");
-    }
-
+    // ── Mode B: Zero-Token E2EE Cloud Queue (ECDH P-256 + AES-256-GCM, up to 500 MB without GitHub token!) ──
     params.onProgress?.(
       6,
-      "⬆️ Криптирам и качвам видеото към 24/7 Облака (изчакай до 20% преди да излезеш от Safari)...",
+      "⬆️ Криптирам и качвам видеото към 24/7 Облака без токен (изчакай до 20% преди да излезеш от Safari)...",
     );
 
     const mediaKeyB64 = generateRandomMediaKeyB64();
-    const totalParts = Math.max(1, Math.ceil(params.sourceFile.size / CLOUD_QUEUE_CHUNK_PLAIN_BYTES));
+    const chunkPlainBytes = CLOUD_QUEUE_RELAY_CHUNK_PLAIN_BYTES;
+    const totalParts = Math.max(1, Math.ceil(params.sourceFile.size / chunkPlainBytes));
     const encryptedPartUrls = new Array<string>(totalParts);
     const randRunTag = Math.random().toString(36).slice(2, 10);
     const slotTopic = `${CLOUD_QUEUE_MEDIA_TOPIC_PREFIX}p_${randRunTag}`;
+    const filebinId = `isauto_${randRunTag}_p`;
 
     let nextPartIdx = 0;
     let uploadedBytes = 0;
-    const concurrency = Math.min(3, totalParts);
+    const concurrency = Math.min(2, totalParts);
     const workers = Array.from({ length: concurrency }, async () => {
       while (true) {
         const partIdx = nextPartIdx++;
         if (partIdx >= totalParts) break;
         if (params.abortSignal?.aborted) throw new Error("RENDER_ABORTED");
 
-        const start = partIdx * CLOUD_QUEUE_CHUNK_PLAIN_BYTES;
-        const end = Math.min(params.sourceFile.size, start + CLOUD_QUEUE_CHUNK_PLAIN_BYTES);
-        const sliceAb = await readBlobSliceWithTimeout(params.sourceFile, start, end, 9000);
+        const start = partIdx * chunkPlainBytes;
+        const end = Math.min(params.sourceFile.size, start + chunkPlainBytes);
+        const sliceAb = await readBlobSliceWithTimeout(params.sourceFile, start, end, 15_000);
         const encryptedBytes = await encryptBinaryChunkAesGcm(
           new Uint8Array(sliceAb),
           mediaKeyB64,
         );
 
-        const attUrl = await putEncryptedNtfyChunkWithRetry({
+        const attUrl = await uploadEncryptedZeroTokenChunkWithFallback({
           slotTopic,
+          filebinId,
           partIdx,
           encryptedBytes,
           abortSignal: params.abortSignal,
@@ -1932,9 +1976,6 @@ export async function submitAndPollGitHubCloudPresenterRender(params: {
       params.abortSignal,
     );
     if (!postRes.ok) {
-      if (postRes.status === 413 || postRes.status === 429) {
-        throw new Error("PRESENTER_CLOUD_NEEDS_GITHUB_TOKEN");
-      }
       throw new Error(`Грешка при свързване с 24/7 облачната опашка (HTTP ${postRes.status}).`);
     }
   }

@@ -7731,11 +7731,11 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                           <strong style={{ color: "#fde68a" }}>
                             📱 Локален {targetFps} FPS рендер на устройството (
                             {Math.round(includedClipsTotalBytes / (1024 * 1024))} MB &gt;{" "}
-                            {Math.round(MAX_ZERO_TOKEN_NTFY_MEDIA_BYTES / (1024 * 1024))} MB безплатен
-                            облачен лимит)
+                            {Math.round(MAX_ZERO_TOKEN_NTFY_MEDIA_BYTES / (1024 * 1024))} MB облачен
+                            лимит)
                           </strong>{" "}
                           — при излизане от сайта използвайте <strong>Фонов PiP режим</strong> или
-                          добавете GitHub токен / Colab GPU за 24/7 рендер при затворен телефон.
+                          Colab T4 GPU за 24/7 рендер на партиди над 500 MB.
                         </>
                       ) : (
                         <>
@@ -7744,7 +7744,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                             style={{ verticalAlign: "text-bottom", marginRight: 5, color: "#38bdf8" }}
                           />
                           <strong style={{ color: "#7dd3fc" }}>
-                            ☁️ 24/7 Облачен Сървър АКТИВЕН (Автоматичен)
+                            ☁️ 24/7 Облачен Сървър АКТИВЕН БЕЗ токен (до 500 MB)
                           </strong>{" "}
                           — рендира на {targetFps} FPS дори при затворен iPhone!
                         </>
@@ -7782,8 +7782,8 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                     }}
                   >
                     <div style={{ color: "#a7f3d0", fontSize: 11.5, lineHeight: 1.4 }}>
-                      ✅ <strong>24/7 Облакът вече е настроен автоматично (без токен)!</strong> За още
-                      по-бърз турбо GPU рендер можете по избор да пуснете 1-Click Google Colab T4 GPU:
+                      ✅ <strong>24/7 Облакът до 500 MB вече работи автоматично БЕЗ GitHub токен!</strong>{" "}
+                      За още по-бърз турбо GPU рендер можете по избор да пуснете 1-Click Google Colab T4 GPU:
                     </div>
                     <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                       <a
@@ -7813,7 +7813,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                           fontSize: 11.5,
                         }}
                       >
-                        Директен GitHub Токен (по избор) <ExternalLink size={11} />
+                        Директен GitHub Токен (не е нужен) <ExternalLink size={11} />
                       </a>
                     </div>
 
@@ -7821,7 +7821,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                       type="password"
                       className="form-input"
                       style={{ fontSize: 12.5, padding: "8px 10px" }}
-                      placeholder="Директен GitHub Токен (само по избор за огромни >100MB 4K партиди)"
+                      placeholder="Директен GitHub Токен (НЕ е нужен — 24/7 Облакът до 500 MB работи автоматично)"
                       value={quickGhToken}
                       onChange={(e) => setQuickGhToken(e.target.value)}
                     />
