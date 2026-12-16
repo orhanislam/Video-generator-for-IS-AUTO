@@ -5291,6 +5291,8 @@ a {
   gap: 5px;
   pointer-events: none;
   text-align: center;
+  transform: translateZ(0);
+  -webkit-transform: translateZ(0);
 }
 
 .full-player-sub-word {
@@ -5861,6 +5863,7 @@ a {
 
 .presenter-stage {
   position: relative;
+  isolation: isolate;
   width: 100%;
   margin: 0 auto;
   border-radius: 14px;
@@ -5882,6 +5885,7 @@ a {
 .presenter-stage-video {
   position: absolute;
   inset: 0;
+  z-index: 1;
   width: 100%;
   height: 100%;
   object-fit: cover;
@@ -5890,9 +5894,12 @@ a {
 .presenter-stage-overlay {
   position: absolute;
   inset: 0;
+  z-index: 6;
   width: 100%;
   height: 100%;
   pointer-events: none;
+  transform: translateZ(0);
+  -webkit-transform: translateZ(0);
 }
 
 .presenter-player-controls {
@@ -6153,6 +6160,28 @@ a {
 .presenter-tri-toggle {
   display: inline-flex;
   gap: 4px;
+}
+
+.presenter-studio-root .studio-select,
+.presenter-studio-root .studio-input {
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-size: 13px;
+  outline: none;
+}
+
+.presenter-studio-root .studio-select:focus,
+.presenter-studio-root .studio-input:focus {
+  border-color: var(--brand-crimson);
+}
+
+.presenter-studio-root .studio-select option {
+  background: #121722;
+  color: #f8fafc;
 }
 
 @media (max-width: 960px) {

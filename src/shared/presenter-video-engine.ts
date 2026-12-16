@@ -358,9 +358,17 @@ export function evaluatePresenterDiagnostics(
   };
 }
 
+export function sanitizeGeminiApiKey(raw?: string | null): string {
+  const s = String(raw || "").trim();
+  if (!s || s.length < 10) return "";
+  if (s.includes("•") || s.includes("***") || /^\*+$/.test(s)) return "";
+  return s;
+}
+
 export function resolveEffectivePresenterEdits(
   diag: PresenterVideoDiagnostics | null,
   options: PresenterEditOptions,
+  cuesCount?: number,
 ): EffectivePresenterEdits {
   const resolve = (toggle: PresenterAutoToggle, autoFlag: boolean): boolean => {
     if (toggle === "on") return true;
@@ -388,8 +396,10 @@ export function resolveEffectivePresenterEdits(
   const appliedSummaryBg: string[] = [];
   const skippedSummaryBg: string[] = [];
 
-  if (options.subtitlesEnabled) {
+  if (options.subtitlesEnabled && (cuesCount === undefined || cuesCount > 0)) {
     appliedSummaryBg.push(`Професионални IS AUTO субтитри (${options.captionStyle})`);
+  } else if (options.subtitlesEnabled && cuesCount === 0) {
+    skippedSummaryBg.push("Субтитри (няма генерирани реплики)");
   } else {
     skippedSummaryBg.push("Субтитри (изключени)");
   }
@@ -569,6 +579,7 @@ const BG_NO_END_CLITICS = new Set([
 
 const GLUE_UNIT_TOKENS = new Set([
   "к.с.",
+  "к.с",
   "конски",
   "сили",
   "коня",
@@ -580,6 +591,7 @@ const GLUE_UNIT_TOKENS = new Set([
   "километра",
   "километри",
   "г.",
+  "г",
   "година",
   "лв.",
   "лв",
@@ -996,13 +1008,58 @@ export function mapOriginalTimeToEditedTime(
   return keeps[keeps.length - 1].outEnd;
 }
 
+export function ensurePresenterCueWords(cue: PresenterSubtitleCue): PresenterSubtitleCue {
+  if (Array.isArray(cue.words) && cue.words.length > 0) {
+    const valid = cue.words.every(
+      (w) =>
+        typeof w?.text === "string" &&
+        w.text.trim().length > 0 &&
+        Number.isFinite(w.startSec) &&
+        Number.isFinite(w.endSec),
+    );
+    if (valid) return cue;
+  }
+  if (!String(cue.text || "").trim()) return cue;
+  const safeStart = Number.isFinite(cue.startSec) ? Math.max(0, cue.startSec) : 0;
+  const safeEnd = Number.isFinite(cue.endSec) ? Math.max(safeStart + 0.15, cue.endSec) : safeStart + 1.5;
+  return retimeEditedCueWords({ ...cue, startSec: safeStart, endSec: safeEnd }, cue.text);
+}
+
+/**
+ * Combines explicit protected ranges (e.g. engine revs) with all active subtitle cue spans
+ * so Smart Jump-Cuts NEVER cut out quiet presenter speech or collapse subtitles.
+ */
+export function mergeProtectedRangesWithCues(
+  protectedRanges: ReadonlyArray<{ startSec: number; endSec: number }> | undefined,
+  cues: ReadonlyArray<PresenterSubtitleCue> | undefined,
+  padSec = 0.14,
+): Array<{ startSec: number; endSec: number }> {
+  const out: Array<{ startSec: number; endSec: number }> = [];
+  for (const r of protectedRanges || []) {
+    if (Number.isFinite(r.startSec) && Number.isFinite(r.endSec) && r.endSec > r.startSec) {
+      out.push({ startSec: Math.max(0, r.startSec), endSec: r.endSec });
+    }
+  }
+  for (const c of cues || []) {
+    if (!String(c.text || "").trim()) continue;
+    if (Number.isFinite(c.startSec) && Number.isFinite(c.endSec) && c.endSec > c.startSec) {
+      out.push({
+        startSec: Math.max(0, c.startSec - padSec),
+        endSec: c.endSec + padSec,
+      });
+    }
+  }
+  return out;
+}
+
 export function remapCuesAfterJumpCuts(
   cues: ReadonlyArray<PresenterSubtitleCue>,
   keeps: ReadonlyArray<SmartKeepInterval>,
 ): PresenterSubtitleCue[] {
-  if (keeps.length === 0) return [...cues];
+  if (keeps.length === 0) return cues.map(ensurePresenterCueWords);
   const out: PresenterSubtitleCue[] = [];
-  for (const cue of cues) {
+  for (const rawCue of cues) {
+    const cue = ensurePresenterCueWords(rawCue);
     const words = cue.words
       .map((w) => {
         const s = mapOriginalTimeToEditedTime(w.startSec, keeps);
@@ -1053,7 +1110,7 @@ export function buildPresenterTranscriptionPrompt(hint?: {
 
   return [
     "Ти си професионален български редактор на субтитри за автокъща IS AUTO Варна.",
-    "Транскрибирай ТОЧНО човешката реч от аудиото на чист книжовен български език с прецизни тайминги в секунди за ВСЯКА дума (word-level timestamps).",
+    "Транскрибирай ТОЧНО човешката реч от аудиото на чист книжовен български език с прецизни тайминги в секунди (десетични числа, напр. 1.24) за ВСЯКА дума (word-level timestamps).",
     ctxLines.length > 0 ? `Контекст:\n${ctxLines.join("\n")}` : "",
     "ЗАДЪЛЖИТЕЛНИ ПРАВИЛА:",
     "1. Изписвай правилно автомобилните термини и бранда: IS AUTO, Mercedes-Benz, AMG, 4MATIC, BMW, xDrive, M-Paket, Audi, Quattro, S-Line, RS, DSG, S-Tronic, 9G-Tronic, Distronic, LED Matrix, 360° камера, Head-Up Display, Keyless-Go, Soft Close, Burmester, Harman/Kardon, Bang & Olufsen, Apple CarPlay, Android Auto.",
@@ -1087,6 +1144,60 @@ export interface ParsedPresenterTranscript {
   fullText: string;
 }
 
+/**
+ * Parses numeric seconds, `"1.25s"`, `"00:05.4"`, or `"00:01:05,250"` into finite seconds (or null).
+ */
+export function parseFlexibleTimestampSec(val: unknown): number | null {
+  if (typeof val === "number") {
+    return Number.isFinite(val) && val >= 0 ? val : null;
+  }
+  if (typeof val !== "string") return null;
+  const s = val.trim().replace(",", ".");
+  if (!s) return null;
+  if (/^\d+(?:\.\d+)?\s*(?:s|sec|сек\.?)?$/i.test(s)) {
+    const n = Number.parseFloat(s);
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  }
+  if (/^\d+(?:\.\d+)?\s*ms$/i.test(s)) {
+    const n = Number.parseFloat(s);
+    return Number.isFinite(n) && n >= 0 ? n / 1000 : null;
+  }
+  // HH:MM:SS.mmm or MM:SS.mmm
+  const parts = s.split(":");
+  if (parts.length === 2 || parts.length === 3) {
+    const nums = parts.map((p) => Number.parseFloat(p));
+    if (nums.every((n) => Number.isFinite(n) && n >= 0)) {
+      if (nums.length === 2) return nums[0] * 60 + nums[1];
+      return nums[0] * 3600 + nums[1] * 60 + nums[2];
+    }
+  }
+  return null;
+}
+
+function pickStartField(obj: any): number | null {
+  return parseFlexibleTimestampSec(
+    obj?.startSec ??
+      obj?.start_sec ??
+      obj?.start ??
+      obj?.startTime ??
+      obj?.start_time ??
+      obj?.from ??
+      obj?.begin,
+  );
+}
+
+function pickEndField(obj: any): number | null {
+  return parseFlexibleTimestampSec(
+    obj?.endSec ??
+      obj?.end_sec ??
+      obj?.end ??
+      obj?.endTime ??
+      obj?.end_time ??
+      obj?.to ??
+      obj?.finish,
+  );
+}
+
 export function parseGeminiPresenterTranscriptJson(
   rawText: string,
   durationSec = 600,
@@ -1096,12 +1207,16 @@ export function parseGeminiPresenterTranscriptJson(
     .replace(/^```(?:json)?\s*/i, "")
     .replace(/\s*```$/i, "")
     .trim();
-  const firstBrace = cleaned.indexOf("{");
-  const lastBrace = cleaned.lastIndexOf("}");
-  const jsonSlice =
-    firstBrace !== -1 && lastBrace > firstBrace
-      ? cleaned.slice(firstBrace, lastBrace + 1)
-      : cleaned;
+  const firstObj = cleaned.indexOf("{");
+  const firstArr = cleaned.indexOf("[");
+  let jsonSlice = cleaned;
+  if (firstArr !== -1 && (firstObj === -1 || firstArr < firstObj)) {
+    const lastArr = cleaned.lastIndexOf("]");
+    if (lastArr > firstArr) jsonSlice = cleaned.slice(firstArr, lastArr + 1);
+  } else if (firstObj !== -1) {
+    const lastObj = cleaned.lastIndexOf("}");
+    if (lastObj > firstObj) jsonSlice = cleaned.slice(firstObj, lastObj + 1);
+  }
 
   let parsed: any = {};
   try {
@@ -1110,17 +1225,54 @@ export function parseGeminiPresenterTranscriptJson(
     throw new Error("AI моделът върна невалиден JSON при транскрипцията.");
   }
 
-  const maxDur = Math.max(1, durationSec);
+  const maxDur = Math.max(1, Number.isFinite(durationSec) ? durationSec : 600);
   const rawWords: PresenterWordTiming[] = [];
 
-  if (Array.isArray(parsed.words)) {
-    for (const w of parsed.words) {
-      const txt = applyIsAutoBulgarianGlossary(String(w?.text ?? w?.word ?? ""));
+  // Normalize top-level array or alternate object keys (`words`, `segments`, `cues`, `subtitles`, `captions`, `transcript`)
+  const rawWordItems: any[] | null = Array.isArray(parsed)
+    ? parsed
+    : Array.isArray(parsed?.words)
+      ? parsed.words
+      : null;
+  const rawSegItems: any[] | null = !rawWordItems
+    ? (Array.isArray(parsed?.segments)
+        ? parsed.segments
+        : Array.isArray(parsed?.cues)
+          ? parsed.cues
+          : Array.isArray(parsed?.subtitles)
+            ? parsed.subtitles
+            : Array.isArray(parsed?.captions)
+              ? parsed.captions
+              : Array.isArray(parsed?.transcript)
+                ? parsed.transcript
+                : null)
+    : null;
+
+  // Detect millisecond timestamps automatically (e.g., Gemini returned 1200..8500 on a 10s video)
+  const itemsForScale = rawWordItems || rawSegItems || [];
+  let maxRawTs = 0;
+  for (const item of itemsForScale) {
+    const s = pickStartField(item);
+    const e = pickEndField(item);
+    if (s !== null && s > maxRawTs) maxRawTs = s;
+    if (e !== null && e > maxRawTs) maxRawTs = e;
+  }
+  const tsScale =
+    maxRawTs > maxDur * 2.5 && maxRawTs / 1000 <= maxDur * 1.25 ? 0.001 : 1;
+
+  if (rawWordItems && rawWordItems.length > 0) {
+    let cursorSec = 0;
+    for (const w of rawWordItems) {
+      const txt = applyIsAutoBulgarianGlossary(String(w?.text ?? w?.word ?? w?.token ?? ""));
       if (!txt) continue;
-      const startSec = Math.max(0, Math.min(maxDur, Number(w?.startSec ?? w?.start ?? 0)));
-      const rawEnd = Number(w?.endSec ?? w?.end ?? startSec + 0.25);
+      const parsedStart = pickStartField(w);
+      const parsedEnd = pickEndField(w);
+      const rawStart = parsedStart !== null ? parsedStart * tsScale : cursorSec;
+      const startSec = Math.max(0, Math.min(maxDur - 0.05, rawStart));
+      const rawEnd = parsedEnd !== null ? parsedEnd * tsScale : startSec + 0.28;
       const endSec = Math.max(startSec + 0.05, Math.min(maxDur, rawEnd));
-      // If glossary expanded a single token into multiple words, split proportionally
+      cursorSec = endSec;
+
       const parts = txt.split(/\s+/).filter(Boolean);
       if (parts.length <= 1) {
         rawWords.push({
@@ -1143,22 +1295,56 @@ export function parseGeminiPresenterTranscriptJson(
         });
       }
     }
-  } else if (Array.isArray(parsed.segments || parsed.cues)) {
-    const segs = parsed.segments || parsed.cues;
-    for (const s of segs) {
-      const txt = applyIsAutoBulgarianGlossary(String(s?.text ?? ""));
+  } else if (rawSegItems && rawSegItems.length > 0) {
+    let cursorSec = 0;
+    for (const s of rawSegItems) {
+      const txt = applyIsAutoBulgarianGlossary(String(s?.text ?? s?.caption ?? s?.subtitle ?? ""));
       if (!txt) continue;
-      const startSec = Math.max(0, Math.min(maxDur, Number(s?.startSec ?? s?.start ?? 0)));
-      const endSec = Math.max(startSec + 0.15, Math.min(maxDur, Number(s?.endSec ?? s?.end ?? startSec + 1.5)));
+      const parsedStart = pickStartField(s);
+      const parsedEnd = pickEndField(s);
+      const startSec = Math.max(
+        0,
+        Math.min(maxDur - 0.15, parsedStart !== null ? parsedStart * tsScale : cursorSec),
+      );
+      const endSec = Math.max(
+        startSec + 0.15,
+        Math.min(maxDur, parsedEnd !== null ? parsedEnd * tsScale : startSec + 1.8),
+      );
+      cursorSec = endSec;
       const retimed = retimeEditedCueWords(
         { id: "tmp", startSec, endSec, text: txt, words: [] },
         txt,
       );
       rawWords.push(...retimed.words);
     }
+  } else if (typeof (parsed?.transcript ?? parsed?.text ?? parsed?.fullText) === "string") {
+    const plain = applyIsAutoBulgarianGlossary(
+      String(parsed.transcript ?? parsed.text ?? parsed.fullText),
+    );
+    if (plain) {
+      const retimed = retimeEditedCueWords(
+        { id: "tmp", startSec: 0.15, endSec: Math.max(0.8, maxDur - 0.15), text: plain, words: [] },
+        plain,
+      );
+      rawWords.push(...retimed.words);
+    }
   }
 
-  // Enforce monotonic ordering
+  // If all timestamps collapsed to nearly the same spot (e.g. model emitted 0 for every word), redistribute cleanly across duration
+  if (rawWords.length >= 2) {
+    const minS = Math.min(...rawWords.map((w) => w.startSec));
+    const maxE = Math.max(...rawWords.map((w) => w.endSec));
+    if (maxE - minS < Math.min(0.4, maxDur * 0.12)) {
+      const full = rawWords.map((w) => w.text).join(" ");
+      const spread = retimeEditedCueWords(
+        { id: "tmp", startSec: 0.15, endSec: Math.max(0.8, maxDur - 0.15), text: full, words: [] },
+        full,
+      );
+      rawWords.splice(0, rawWords.length, ...spread.words);
+    }
+  }
+
+  // Enforce monotonic finite ordering
   rawWords.sort((a, b) => a.startSec - b.startSec);
   for (let i = 1; i < rawWords.length; i++) {
     if (rawWords[i].startSec < rawWords[i - 1].startSec) {
@@ -1171,12 +1357,17 @@ export function parseGeminiPresenterTranscriptJson(
 
   const cues = buildPresenterSubtitleCues(rawWords, { maxWordsPerCue });
 
-  const callouts: PresenterCallout[] = Array.isArray(parsed.callouts)
+  const callouts: PresenterCallout[] = Array.isArray(parsed?.callouts)
     ? parsed.callouts
         .map((c: any, idx: number) => {
           const text = applyIsAutoBulgarianGlossary(String(c?.text || "")).slice(0, 48);
-          const startSec = Math.max(0, Math.min(maxDur, Number(c?.startSec ?? 0)));
-          const endSec = Math.max(startSec + 1.8, Math.min(maxDur, Number(c?.endSec ?? startSec + 3.0)));
+          const sVal = pickStartField(c);
+          const eVal = pickEndField(c);
+          const startSec = Math.max(0, Math.min(maxDur, (sVal ?? 0) * tsScale));
+          const endSec = Math.max(
+            startSec + 1.8,
+            Math.min(maxDur, eVal !== null ? eVal * tsScale : startSec + 3.0),
+          );
           return {
             id: `callout_${idx + 1}`,
             startSec: Number(startSec.toFixed(2)),
@@ -1189,12 +1380,12 @@ export function parseGeminiPresenterTranscriptJson(
     : [];
 
   const engineSoundRanges: Array<{ startSec: number; endSec: number }> = Array.isArray(
-    parsed.engineSoundRanges,
+    parsed?.engineSoundRanges,
   )
     ? parsed.engineSoundRanges
         .map((r: any) => ({
-          startSec: Math.max(0, Math.min(maxDur, Number(r?.startSec ?? 0))),
-          endSec: Math.max(0, Math.min(maxDur, Number(r?.endSec ?? 0))),
+          startSec: Math.max(0, Math.min(maxDur, (pickStartField(r) ?? 0) * tsScale)),
+          endSec: Math.max(0, Math.min(maxDur, (pickEndField(r) ?? 0) * tsScale)),
         }))
         .filter((r: { startSec: number; endSec: number }) => r.endSec - r.startSec >= 0.4)
     : [];
@@ -1312,6 +1503,8 @@ export interface DrawPresenterOverlayParams {
   >;
   fontStack?: string;
   showSafeZoneGuide?: boolean;
+  /** When paused in live preview (e.g. at t=0 before cue #1), preview the upcoming/first cue so subtitles are immediately visible. */
+  previewFirstWhenPaused?: boolean;
 }
 
 /**
@@ -1328,6 +1521,7 @@ export function drawPresenterOverlayFrame(params: DrawPresenterOverlayParams): v
     callouts = [],
     options,
     showSafeZoneGuide = false,
+    previewFirstWhenPaused = false,
   } = params;
   const fontStack =
     params.fontStack ||
@@ -1429,8 +1623,18 @@ export function drawPresenterOverlayFrame(params: DrawPresenterOverlayParams): v
 
   // 4. Kinetic IS AUTO Subtitles (strictly inside Safe-Zone)
   if (!options.subtitlesEnabled || cues.length === 0) return;
-  const cue = cues.find((c) => t >= c.startSec - 0.01 && t <= c.endSec + 0.04);
-  if (!cue || cue.words.length === 0) return;
+  let matchedCue = cues.find((c) => t >= c.startSec - 0.01 && t <= c.endSec + 0.04);
+  let isPausedPreviewFallback = false;
+  if (!matchedCue && previewFirstWhenPaused) {
+    matchedCue =
+      cues.find((c) => c.endSec >= t && String(c.text || "").trim().length > 0) ||
+      cues.find((c) => String(c.text || "").trim().length > 0);
+    isPausedPreviewFallback = Boolean(matchedCue);
+  }
+  if (!matchedCue) return;
+  const cue = ensurePresenterCueWords(matchedCue);
+  if (cue.words.length === 0) return;
+  const effectiveT = isPausedPreviewFallback ? cue.words[0].startSec + 0.06 : t;
 
   const captionStyle: TikTokCaptionStyleId = options.captionStyle || "capcut_pro";
   const sx = isPortrait ? width / 1080 : width / 1920;
@@ -1445,7 +1649,7 @@ export function drawPresenterOverlayFrame(params: DrawPresenterOverlayParams): v
   const maxInnerW = maxOuterW - Math.round(52 * scale);
   const centerX = isPortrait ? Math.round(481 * sx) : Math.round(width / 2);
 
-  const age = Math.max(0, t - cue.startSec);
+  const age = isPausedPreviewFallback ? 1 : Math.max(0, effectiveT - cue.startSec);
   const popProgress = Math.min(1, age / 0.085);
   const popScale = 0.94 + 0.06 * (1 - Math.pow(1 - popProgress, 3));
 
@@ -1497,11 +1701,11 @@ export function drawPresenterOverlayFrame(params: DrawPresenterOverlayParams): v
   if (curLine.length > 0) lines.push(curLine);
 
   let activeIdx = items.findIndex(
-    (it) => t >= it.wt.startSec - 0.015 && t <= it.wt.endSec + 0.045,
+    (it) => effectiveT >= it.wt.startSec - 0.015 && effectiveT <= it.wt.endSec + 0.045,
   );
   if (activeIdx === -1) {
     for (let i = items.length - 1; i >= 0; i--) {
-      if (t >= items[i].wt.startSec) {
+      if (effectiveT >= items[i].wt.startSec) {
         activeIdx = i;
         break;
       }
@@ -1510,7 +1714,11 @@ export function drawPresenterOverlayFrame(params: DrawPresenterOverlayParams): v
   }
 
   const activeItem = items[activeIdx];
-  const wordAge = activeItem ? Math.max(0, t - activeItem.wt.startSec) : 1;
+  const wordAge = isPausedPreviewFallback
+    ? 1
+    : activeItem
+      ? Math.max(0, effectiveT - activeItem.wt.startSec)
+      : 1;
   const wordPopP = Math.min(1, wordAge / 0.11);
   const activeWordScale =
     captionStyle === "minimal_editorial"

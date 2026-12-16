@@ -334,6 +334,10 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
   const [clipAudioOn, setClipAudioOn] = useState<boolean>(true);
   const [showSubtitles, setShowSubtitles] = useState<boolean>(subtitlesEnabled);
 
+  useEffect(() => {
+    setShowSubtitles(subtitlesEnabled);
+  }, [subtitlesEnabled]);
+
   const currentTimeRef = useRef(currentTime);
   const isPlayingRef = useRef(isPlaying);
   const narratorAudioOnRef = useRef(narratorAudioOn);

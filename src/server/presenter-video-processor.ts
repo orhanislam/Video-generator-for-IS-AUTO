@@ -10,15 +10,18 @@ import {
   computeSmartKeepIntervals,
   DEFAULT_PRESENTER_EDIT_OPTIONS,
   drawPresenterOverlayFrame,
+  ensurePresenterCueWords,
   evaluatePresenterDiagnostics,
   formatPresenterCuesToSrt,
   IS_AUTO_PRESENTER_DENOISE_FILTER,
   IS_AUTO_PRESENTER_LOUDNORM_FILTER,
   IS_AUTO_PRESENTER_SPEECH_EQ_CHAIN,
+  mergeProtectedRangesWithCues,
   parseGeminiPresenterTranscriptJson,
   remapCalloutsAfterJumpCuts,
   remapCuesAfterJumpCuts,
   resolveEffectivePresenterEdits,
+  sanitizeGeminiApiKey,
   type ParsedPresenterTranscript,
   type PresenterCallout,
   type PresenterEditOptions,
@@ -501,15 +504,13 @@ export async function transcribePresenterSessionWithGemini(params: {
   }
 
   const settings = await readSettings();
-  const apiKey = (
-    params.geminiApiKey ||
-    settings.geminiApiKey ||
-    process.env.GEMINI_API_KEY ||
-    ""
-  ).trim();
+  const apiKey =
+    sanitizeGeminiApiKey(params.geminiApiKey) ||
+    sanitizeGeminiApiKey(settings.geminiApiKey) ||
+    sanitizeGeminiApiKey(process.env.GEMINI_API_KEY);
   if (!apiKey) {
     throw new Error(
-      "Липсва Gemini API ключ за автоматична БГ транскрипция. Въведи го в „Видеа & Настройки“ или импортирай .srt файл.",
+      "Липсва Gemini API ключ за автоматична БГ транскрипция. Въведи го по-долу или във „Видеа & Настройки“, или импортирай .srt файл.",
     );
   }
 
@@ -638,7 +639,8 @@ async function renderSubtitleOverlayConcat(params: {
   callouts: ReadonlyArray<PresenterCallout>;
   options: PresenterEditOptions;
 }): Promise<string | null> {
-  const { workDir, width, height, totalDurationSec, cues, callouts, options } = params;
+  const { workDir, width, height, totalDurationSec, callouts, options } = params;
+  const cues = (params.cues || []).map(ensurePresenterCueWords);
   const hasAnyOverlay =
     (options.subtitlesEnabled && cues.length > 0) ||
     callouts.length > 0 ||
@@ -967,7 +969,9 @@ export function startPresenterVideoRenderJob(params: {
 
       // Re-evaluate diagnostics for requested target aspect ratio
       const diag = evaluatePresenterDiagnostics(session.diagnostics, options.aspectRatio);
-      const effective = resolveEffectivePresenterEdits(diag, options);
+      let activeCues = (params.cues || []).map(ensurePresenterCueWords);
+      let activeCallouts = [...(params.callouts || [])];
+      const effective = resolveEffectivePresenterEdits(diag, options, activeCues.length);
       state.appliedEditsBg = effective.appliedSummaryBg;
       state.skippedEditsBg = effective.skippedSummaryBg;
 
@@ -976,16 +980,18 @@ export function startPresenterVideoRenderJob(params: {
       const targetFps = diag.fps >= 45 ? 60 : 30;
 
       let workingVideoPath = session.sourcePath;
-      let activeCues = [...(params.cues || [])];
-      let activeCallouts = [...(params.callouts || [])];
       let effectiveDuration = diag.durationSec;
 
-      // Step 1: Smart Jump-Cuts (ONLY if enabled and meaningful silences exist)
+      // Step 1: Smart Jump-Cuts (ONLY if enabled and meaningful silences exist, NEVER cutting active speech cues!)
       if (effective.trimSilences && diag.silenceRanges && diag.silenceRanges.length > 0) {
+        const protectedRanges = mergeProtectedRangesWithCues(
+          options.protectedEngineRanges,
+          activeCues,
+        );
         const keeps = computeSmartKeepIntervals({
           durationSec: diag.durationSec,
           silenceRanges: diag.silenceRanges,
-          protectedRanges: options.protectedEngineRanges,
+          protectedRanges,
         });
         const keptDur = keeps.reduce((acc, k) => acc + (k.srcEnd - k.srcStart), 0);
         const savedSec = diag.durationSec - keptDur;
@@ -1065,7 +1071,8 @@ export function startPresenterVideoRenderJob(params: {
       }
 
       // Step 2: Build targeted Video Filter Chain (HDR→SDR, Stabilization, Color, Framing)
-      const videoFilters: string[] = [];
+      // Always normalize PTS to 0 so trimmed iPhone/WhatsApp clips with non-zero start_time stay locked to subtitles!
+      const videoFilters: string[] = ["setpts=PTS-STARTPTS"];
 
       // Scale & smart crop to exact target resolution (cover mode, centered)
       videoFilters.push(
@@ -1138,6 +1145,7 @@ export function startPresenterVideoRenderJob(params: {
       // Step 4: Build 100% Halal IS AUTO Speech Audio Chain (ZERO music!)
       const audioFilters: string[] = [];
       if (diag.hasAudio) {
+        audioFilters.push("asetpts=PTS-STARTPTS");
         if (effective.denoise && filters.has("afftdn")) {
           audioFilters.push(IS_AUTO_PRESENTER_DENOISE_FILTER);
         }
@@ -1159,7 +1167,7 @@ export function startPresenterVideoRenderJob(params: {
       }
 
       if (overlayConcatPath) {
-        const fc = `[0:v]${videoFilters.join(",")}[base];[base][1:v]overlay=0:0:shortest=1:eof_action=pass,format=yuv420p[vout]`;
+        const fc = `[0:v]${videoFilters.join(",")}[base];[1:v]setpts=PTS-STARTPTS,format=rgba[ov];[base][ov]overlay=0:0:shortest=0:eof_action=pass,format=yuv420p[vout]`;
         ffmpegArgs.push("-filter_complex", fc, "-map", "[vout]");
       } else {
         ffmpegArgs.push("-vf", videoFilters.join(","), "-map", "0:v:0");
@@ -1225,9 +1233,9 @@ export function startPresenterVideoRenderJob(params: {
       const qaReport = await runPresenterOutputQaAudit(finalMp4Path);
       const videoSha256 = await computeFileSha256(finalMp4Path);
 
-      const videoUrl = `/renders/${encodeURIComponent(`${jobId}.mp4`)}`;
-      const coverUrl = `/renders/${encodeURIComponent(`${jobId}_cover.jpg`)}`;
-      const srtUrl = `/renders/${encodeURIComponent(`${jobId}.srt`)}`;
+      const videoUrl = `/media/renders/${encodeURIComponent(`${jobId}.mp4`)}`;
+      const coverUrl = `/media/renders/${encodeURIComponent(`${jobId}_cover.jpg`)}`;
+      const srtUrl = `/media/renders/${encodeURIComponent(`${jobId}.srt`)}`;
 
       const completedJob: RenderedVideoJob = {
         id: jobId,

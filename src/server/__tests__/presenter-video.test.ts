@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { createCanvas } from "@napi-rs/canvas";
+import { createCanvas, loadImage } from "@napi-rs/canvas";
 import {
   applyIsAutoBulgarianGlossary,
   buildPresenterSubtitleCues,
@@ -12,11 +12,14 @@ import {
   drawPresenterOverlayFrame,
   evaluatePresenterDiagnostics,
   formatPresenterCuesToSrt,
+  mergeProtectedRangesWithCues,
+  parseFlexibleTimestampSec,
   parseGeminiPresenterTranscriptJson,
   parseSrtToPresenterCues,
   remapCuesAfterJumpCuts,
   resolveEffectivePresenterEdits,
   retimeEditedCueWords,
+  sanitizeGeminiApiKey,
   type PresenterWordTiming,
 } from "../../shared/presenter-video-engine.js";
 import {
@@ -201,6 +204,73 @@ async function runTests(): Promise<void> {
   assert.ok(parsedGemini.callouts[0].text.includes("AMG"));
   assert.equal(parsedGemini.engineSoundRanges.length, 1);
 
+  console.log("6b) Testing Regression Guards (Masked API keys, MM:SS/ms timestamps, paused preview, empty-word self-heal, speech-protected jump-cuts)...");
+  assert.equal(sanitizeGeminiApiKey("••••••••••••"), "");
+  assert.equal(sanitizeGeminiApiKey("********"), "");
+  assert.equal(sanitizeGeminiApiKey("AIzaSyRealKey123456"), "AIzaSyRealKey123456");
+
+  assert.equal(parseFlexibleTimestampSec("00:01.25"), 1.25);
+  assert.equal(parseFlexibleTimestampSec("01:02:03,500"), 3723.5);
+  assert.equal(parseFlexibleTimestampSec("2.4s"), 2.4);
+
+  const parsedMmss = parseGeminiPresenterTranscriptJson(
+    JSON.stringify({
+      words: [
+        { word: "Нов", start_time: "00:00.50", end_time: "00:01.00" },
+        { word: "Mercedes", start_time: "00:01.05", end_time: "00:01.80" },
+        { word: "340", start_time: "00:01.85", end_time: "00:02.20" },
+        { word: "к.с.", start_time: "00:02.22", end_time: "00:02.60" },
+      ],
+    }),
+    10,
+  );
+  assert.ok(parsedMmss.cues.length >= 1);
+  assert.ok(Number.isFinite(parsedMmss.cues[0].startSec));
+  assert.equal(parsedMmss.cues[0].startSec, 0.5);
+  assert.ok(parsedMmss.fullText.includes("340 к.с."));
+
+  const parsedMillis = parseGeminiPresenterTranscriptJson(
+    JSON.stringify([
+      { text: "Тест", start: 1200, end: 1800 },
+      { text: "видео", start: 1900, end: 2600 },
+    ]),
+    8,
+  );
+  assert.equal(parsedMillis.cues[0].startSec, 1.2);
+  assert.equal(parsedMillis.cues[0].endSec, 2.6);
+
+  // Cue-protected jump-cuts must NEVER cut out a spoken subtitle cue even if silence detector flagged it
+  const protectedWithSpeech = mergeProtectedRangesWithCues([], [
+    { id: "s1", startSec: 3.1, endSec: 4.4, text: "Тиха реч", words: [] },
+  ]);
+  const keepsWithSpeech = computeSmartKeepIntervals({
+    durationSec: 10,
+    silenceRanges: [{ startSec: 3.0, endSec: 4.6, durationSec: 1.6 }],
+    protectedRanges: protectedWithSpeech,
+  });
+  assert.equal(keepsWithSpeech.length, 1, "Spoken cue must protect interval from being jump-cut");
+  assert.equal(keepsWithSpeech[0].srcEnd, 10);
+
+  // Paused preview at t=0 + empty-words self-heal must still draw visible subtitle pixels!
+  {
+    const cPaused = createCanvas(1080, 1920);
+    const ctxPaused = cPaused.getContext("2d");
+    drawPresenterOverlayFrame({
+      ctx: ctxPaused as any,
+      width: 1080,
+      height: 1920,
+      timeSec: 0,
+      cues: [{ id: "late", startSec: 1.8, endSec: 3.2, text: "MERCEDES AMG", words: [] }],
+      callouts: [],
+      options: DEFAULT_PRESENTER_EDIT_OPTIONS,
+      previewFirstWhenPaused: true,
+    });
+    const dPaused = ctxPaused.getImageData(132, 1072, 830 - 132, 1290 - 1072).data;
+    let pausedAlpha = 0;
+    for (let i = 3; i < dPaused.length; i += 4) if (dPaused[i] > 20) pausedAlpha++;
+    assert.ok(pausedAlpha > 2000, `Paused preview at t=0 must draw first cue, got ${pausedAlpha}px`);
+  }
+
   console.log("7) Testing Pixel-Level TikTok Safe-Zone Audit across all 3 IS AUTO subtitle styles...");
   for (const style of ["capcut_pro", "luxury_glass", "minimal_editorial"] as const) {
     const c = createCanvas(1080, 1920);
@@ -263,10 +333,10 @@ async function runTests(): Promise<void> {
   }
 
   if (hasFfmpeg()) {
-    console.log("8) Running Real End-to-End FFmpeg Diagnostic + Render + QA Audit...");
+    console.log("8) Running Real End-to-End FFmpeg Diagnostic + Render + Burned-In Subtitle Pixel Audit (including non-zero PTS start_time)...");
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "isauto-presenter-test-"));
     const sampleMp4 = path.join(tmpDir, "sample_presenter.mp4");
-    // Generate a 4-second 720x1280 synthetic presenter video with 1.2s silence + 2.8s speech-like tone
+    // Generate a 4-second dark-navy 720x1280 synthetic presenter video with non-zero start_time (5.0s)
     execFileSync("ffmpeg", [
       "-hide_banner",
       "-v",
@@ -275,13 +345,15 @@ async function runTests(): Promise<void> {
       "-f",
       "lavfi",
       "-i",
-      "testsrc2=size=720x1280:rate=30:duration=4",
+      "color=c=0x102030:s=720x1280:r=30:d=4",
       "-f",
       "lavfi",
       "-i",
       "sine=frequency=440:sample_rate=48000:duration=4",
       "-af",
       "volume='if(lt(t,1.1),0,0.22)':eval=frame",
+      "-output_ts_offset",
+      "5.0",
       "-c:v",
       "libx264",
       "-pix_fmt",
@@ -352,8 +424,43 @@ async function runTests(): Promise<void> {
     assert.equal(finished?.qaReport?.pixFmt, "yuv420p");
     assert.equal(finished?.qaReport?.blackFramesCount, 0);
     assert.equal(finished?.qaReport?.halalCompliant, true);
-    assert.ok(finished?.srtUrl?.endsWith(".srt"));
-    console.log(`   ✔ End-to-End FFmpeg QA PASS: ${finished?.qaReport?.score}/100 (${finished?.qaReport?.resolution} @ ${finished?.qaReport?.fps}fps, ${finished?.qaReport?.integratedLufs} LUFS)`);
+    assert.ok(finished?.videoUrl?.startsWith("/media/renders/"), `Expected /media/renders/ videoUrl, got ${finished?.videoUrl}`);
+    assert.ok(finished?.srtUrl?.startsWith("/media/renders/") && finished?.srtUrl?.endsWith(".srt"));
+
+    // Extract a mid-speech frame from the FINAL rendered MP4 and assert actual bright/red subtitle pixels!
+    const renderedMp4 = finished!.renderedJob!.videoFilePath!;
+    const framePng = path.join(tmpDir, "rendered_sub_check.png");
+    execFileSync("ffmpeg", [
+      "-hide_banner",
+      "-v",
+      "error",
+      "-y",
+      "-ss",
+      "1.2",
+      "-i",
+      renderedMp4,
+      "-frames:v",
+      "1",
+      framePng,
+    ]);
+    const frameImg = await loadImage(framePng);
+    const fc = createCanvas(frameImg.width, frameImg.height);
+    const fctx = fc.getContext("2d");
+    fctx.drawImage(frameImg, 0, 0);
+    const subBox = fctx.getImageData(132, 1072, 830 - 132, 1290 - 1072).data;
+    let brightSubPx = 0;
+    let redPillPx = 0;
+    for (let i = 0; i < subBox.length; i += 4) {
+      if (subBox[i] > 150 && subBox[i + 1] > 150 && subBox[i + 2] > 150) brightSubPx++;
+      if (subBox[i] > 160 && subBox[i + 1] < 90 && subBox[i + 2] < 90) redPillPx++;
+    }
+    assert.ok(
+      brightSubPx > 1500 && redPillPx > 1000,
+      `Expected burned-in subtitles in rendered MP4 (got bright=${brightSubPx}px, redPill=${redPillPx}px)`,
+    );
+    console.log(
+      `   ✔ End-to-End FFmpeg QA PASS: ${finished?.qaReport?.score}/100 (${finished?.qaReport?.resolution} @ ${finished?.qaReport?.fps}fps, ${finished?.qaReport?.integratedLufs} LUFS, burned-in subtitles: ${brightSubPx} white px + ${redPillPx} crimson pill px)`,
+    );
 
     // Cleanup synthetic test artifacts
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});

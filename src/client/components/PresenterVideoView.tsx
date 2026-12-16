@@ -4,6 +4,7 @@ import {
   Download,
   FileText,
   Film,
+  KeyRound,
   Mic,
   Pause,
   Play,
@@ -26,6 +27,7 @@ import {
   parseSrtToPresenterCues,
   resolveEffectivePresenterEdits,
   retimeEditedCueWords,
+  sanitizeGeminiApiKey,
   type PresenterAutoToggle,
   type PresenterCallout,
   type PresenterEditOptions,
@@ -47,6 +49,7 @@ interface PresenterVideoViewProps {
   selectedCar: ClientCarListing | null;
   inventory: ClientCarListing[];
   settings: StudioSettings | null;
+  onSaveSettings?: (patch: Partial<StudioSettings>) => Promise<void> | void;
   onJobCompleted: (job: RenderedVideoJob) => void;
   onNotify?: (msg: string) => void;
 }
@@ -62,6 +65,7 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
   selectedCar,
   inventory,
   settings,
+  onSaveSettings,
   onJobCompleted,
   onNotify,
 }) => {
@@ -90,6 +94,9 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
   const [renderStage, setRenderStage] = useState("");
   const [renderResult, setRenderResult] = useState<PresenterRenderResult | null>(null);
   const [errorMsg, setErrorMsg] = useState("");
+  const [inlineGeminiKey, setInlineGeminiKey] = useState("");
+  const [savingKey, setSavingKey] = useState(false);
+  const [showInlineKeyBox, setShowInlineKeyBox] = useState(false);
 
   // Live video + kinetic canvas preview state
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -99,6 +106,17 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [dragOver, setDragOver] = useState(false);
+
+  const cleanLocalGeminiKey = useMemo(
+    () => sanitizeGeminiApiKey(inlineGeminiKey) || sanitizeGeminiApiKey(settings?.geminiApiKey),
+    [inlineGeminiKey, settings?.geminiApiKey],
+  );
+  const hasUsableGeminiKey = useMemo(
+    () =>
+      Boolean(cleanLocalGeminiKey) ||
+      (runtimeMode === "node_server" && Boolean(settings?.hasGeminiApiKey)),
+    [cleanLocalGeminiKey, runtimeMode, settings?.hasGeminiApiKey],
+  );
 
   // Sync car title/price if user switches linked car and hasn't typed custom values
   const handleSelectLinkedCar = (carId: string) => {
@@ -117,8 +135,8 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
   }, [diagnostics, options.aspectRatio]);
 
   const effectiveEdits = useMemo(
-    () => resolveEffectivePresenterEdits(activeDiagnostics, options),
-    [activeDiagnostics, options],
+    () => resolveEffectivePresenterEdits(activeDiagnostics, options, cues.length),
+    [activeDiagnostics, options, cues.length],
   );
 
   // Real-time 60fps overlay canvas rendering synced to <video> currentTime
@@ -147,6 +165,7 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
             callouts,
             options,
             showSafeZoneGuide,
+            previewFirstWhenPaused: vid.paused,
           });
         }
       }
@@ -159,6 +178,76 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
       if (rafId) cancelAnimationFrame(rafId);
     };
   }, [sourceUrl, cues, callouts, options, showSafeZoneGuide]);
+
+  const runTranscriptionForSession = async (args: {
+    mode: "node_server" | "static_cloud";
+    sid: string;
+    file: File | null;
+    durationSec: number;
+    overrideApiKey?: string;
+    carTitle?: string;
+    carPriceText?: string;
+    maxWordsPerCue?: number;
+  }): Promise<{
+    cues: PresenterSubtitleCue[];
+    callouts: PresenterCallout[];
+    engineSoundRanges: Array<{ startSec: number; endSec: number }>;
+    modelUsed: string;
+  }> => {
+    setErrorMsg("");
+    setTranscribing(true);
+    try {
+      const res = await transcribePresenterVideo({
+        mode: args.mode,
+        sessionId: args.sid,
+        file: args.file,
+        durationSec: args.durationSec,
+        geminiApiKey: sanitizeGeminiApiKey(args.overrideApiKey) || cleanLocalGeminiKey || undefined,
+        carTitle: args.carTitle ?? options.carTitle,
+        carPriceText: args.carPriceText ?? options.carPriceText,
+        maxWordsPerCue: args.maxWordsPerCue ?? options.maxWordsPerCue,
+      });
+      setCues(res.cues);
+      if (res.callouts.length > 0) setCallouts(res.callouts);
+      if (res.engineSoundRanges.length > 0) {
+        setOptions((prev) => ({
+          ...prev,
+          protectedEngineRanges: res.engineSoundRanges,
+        }));
+      }
+      setTranscribeModel(res.modelUsed);
+      setShowInlineKeyBox(false);
+
+      // Jump live preview to cue #1 when paused near 0:00 so subtitles are visibly showcased immediately
+      if (res.cues.length > 0) {
+        window.setTimeout(() => {
+          const vid = videoRef.current;
+          if (vid && vid.paused && vid.currentTime < 0.25) {
+            const targetT = Math.min(
+              Math.max(0, vid.duration || res.cues[0].endSec),
+              res.cues[0].startSec + 0.06,
+            );
+            vid.currentTime = targetT;
+            setCurrentTime(targetT);
+          }
+        }, 60);
+      }
+
+      onNotify?.(
+        `✨ Генерирани ${res.cues.length} професионални БГ субтитри (${res.modelUsed}) + приложен IS AUTO Авто Речник.`,
+      );
+      return res;
+    } catch (err: any) {
+      const msg = err?.message || "Грешка при автоматичната транскрипция.";
+      setErrorMsg(msg);
+      if (/API|ключ|key/i.test(msg)) {
+        setShowInlineKeyBox(true);
+      }
+      throw err;
+    } finally {
+      setTranscribing(false);
+    }
+  };
 
   const handleVideoFileChosen = async (file: File) => {
     setErrorMsg("");
@@ -186,6 +275,20 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
       onNotify?.(
         `✅ Видеото е диагностицирано (${res.diagnostics.displayWidth}×${res.diagnostics.displayHeight}, ${res.diagnostics.durationSec.toFixed(1)} сек.).`,
       );
+
+      // Automatically generate Bulgarian subtitles right away if audio + Gemini key are available!
+      const canAutoTranscribe =
+        res.diagnostics.hasAudio &&
+        (Boolean(cleanLocalGeminiKey) ||
+          (res.mode === "node_server" && Boolean(settings?.hasGeminiApiKey)));
+      if (canAutoTranscribe && options.subtitlesEnabled) {
+        void runTranscriptionForSession({
+          mode: res.mode,
+          sid: res.sessionId,
+          file,
+          durationSec: res.diagnostics.durationSec,
+        }).catch(() => {});
+      }
     } catch (err: any) {
       setErrorMsg(err?.message || "Грешка при качване и диагностика на видеото.");
     } finally {
@@ -195,46 +298,65 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
 
   const handleAutoTranscribe = async () => {
     if (!sessionId || !activeDiagnostics) return;
-    setErrorMsg("");
-    setTranscribing(true);
+    if (!hasUsableGeminiKey) {
+      setShowInlineKeyBox(true);
+      setErrorMsg(
+        "За автоматични БГ субтитри въведи своя Gemini API ключ по-долу (или импортирай .srt файл / добави реплики ръчно).",
+      );
+      return;
+    }
     try {
-      const res = await transcribePresenterVideo({
+      await runTranscriptionForSession({
         mode: runtimeMode,
-        sessionId,
+        sid: sessionId,
         file: sourceFile,
         durationSec: activeDiagnostics.durationSec,
-        geminiApiKey: settings?.geminiApiKey,
-        carTitle: options.carTitle,
-        carPriceText: options.carPriceText,
-        maxWordsPerCue: options.maxWordsPerCue,
       });
-      setCues(res.cues);
-      if (res.callouts.length > 0) setCallouts(res.callouts);
-      if (res.engineSoundRanges.length > 0) {
-        setOptions((prev) => ({
-          ...prev,
-          protectedEngineRanges: res.engineSoundRanges,
-        }));
+    } catch {
+      // errorMsg already set
+    }
+  };
+
+  const handleSaveInlineGeminiKey = async () => {
+    const clean = sanitizeGeminiApiKey(inlineGeminiKey);
+    if (!clean) {
+      setErrorMsg("Моля, постави валиден Gemini API ключ (започва с AIza...).");
+      return;
+    }
+    setSavingKey(true);
+    setErrorMsg("");
+    try {
+      if (onSaveSettings) {
+        await onSaveSettings({ geminiApiKey: clean });
       }
-      setTranscribeModel(res.modelUsed);
-      onNotify?.(
-        `✨ Генерирани ${res.cues.length} професионални БГ субтитри (${res.modelUsed}) + приложен IS AUTO Авто Речник.`,
-      );
+      setShowInlineKeyBox(false);
+      onNotify?.("🔑 Gemini API ключът е запазен! Стартирам автоматично генериране на БГ субтитри...");
+      if (sessionId && activeDiagnostics?.hasAudio) {
+        await runTranscriptionForSession({
+          mode: runtimeMode,
+          sid: sessionId,
+          file: sourceFile,
+          durationSec: activeDiagnostics.durationSec,
+          overrideApiKey: clean,
+        });
+      }
     } catch (err: any) {
-      setErrorMsg(err?.message || "Грешка при автоматичната транскрипция.");
+      setErrorMsg(err?.message || "Грешка при запазване на Gemini API ключа.");
     } finally {
-      setTranscribing(false);
+      setSavingKey(false);
     }
   };
 
   const handleImportSrtFile = async (file: File) => {
     try {
+      setErrorMsg("");
       const text = await file.text();
       const parsed = parseSrtToPresenterCues(text);
       if (parsed.length === 0) {
         throw new Error("Не са намерени валидни субтитри в този .srt файл.");
       }
       setCues(parsed);
+      seekTo(parsed[0].startSec + 0.05);
       onNotify?.(`📥 Импортирани ${parsed.length} реплики от ${file.name}.`);
     } catch (err: any) {
       setErrorMsg(err?.message || "Грешка при импорт на .srt файл.");
@@ -338,19 +460,57 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
   const handleStartRender = async () => {
     if (!sessionId || !activeDiagnostics || !sourceUrl) return;
     setErrorMsg("");
-    setRendering(true);
-    setRenderProgress(5);
-    setRenderStage("Инициализация на диагностичния рендер...");
     setRenderResult(null);
+
+    let cuesForRender = cues;
+    let calloutsForRender = callouts;
+    let optionsForRender = options;
+
+    // Never silently render an empty-subtitle video when subtitlesEnabled is checked!
+    if (options.subtitlesEnabled && cuesForRender.length === 0) {
+      if (activeDiagnostics.hasAudio && hasUsableGeminiKey) {
+        setRendering(true);
+        setRenderProgress(4);
+        setRenderStage("✨ Автоматично генериране на БГ субтитри (AI) преди вграждане...");
+        try {
+          const tr = await runTranscriptionForSession({
+            mode: runtimeMode,
+            sid: sessionId,
+            file: sourceFile,
+            durationSec: activeDiagnostics.durationSec,
+          });
+          cuesForRender = tr.cues;
+          if (tr.callouts.length > 0 && calloutsForRender.length === 0) {
+            calloutsForRender = tr.callouts;
+          }
+          if (tr.engineSoundRanges.length > 0) {
+            optionsForRender = { ...options, protectedEngineRanges: tr.engineSoundRanges };
+          }
+        } catch {
+          setRendering(false);
+          return;
+        }
+      } else {
+        setShowInlineKeyBox(true);
+        setErrorMsg(
+          "Все още няма генерирани субтитри! Въведи Gemini API ключ за „✨ Авто БГ Субтитри (AI)“, импортирай .srt файл, добави реплики ръчно или изключи „Вгради субтитрите във видеото“.",
+        );
+        return;
+      }
+    }
+
+    setRendering(true);
+    setRenderProgress(8);
+    setRenderStage("Инициализация на диагностичния рендер...");
     try {
       const res = await renderPresenterVideo({
         mode: runtimeMode,
         sessionId,
         sourceUrl,
         diagnostics: activeDiagnostics,
-        cues,
-        callouts,
-        options,
+        cues: cuesForRender,
+        callouts: calloutsForRender,
+        options: optionsForRender,
         onProgress: (p) => {
           setRenderProgress(p.progress);
           setRenderStage(p.stageMessage);
@@ -361,7 +521,7 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
         onJobCompleted(res.renderedJob);
       }
       onNotify?.(
-        `🎉 Готово! Видеото с професионални IS AUTO субтитри е рендирано${res.qaReport ? ` (QA ${res.qaReport.score}/100)` : ""}.`,
+        `🎉 Готово! Видеото${cuesForRender.length > 0 && optionsForRender.subtitlesEnabled ? ` с ${cuesForRender.length} вградени IS AUTO субтитри` : ""} е рендирано${res.qaReport ? ` (QA ${res.qaReport.score}/100)` : ""}.`,
       );
     } catch (err: any) {
       setErrorMsg(err?.message || "Грешка при рендирането на видеото.");
@@ -579,6 +739,48 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
               </span>
             </div>
 
+            {/* Live Subtitle Status Strip right below preview */}
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+                flexWrap: "wrap",
+                padding: "7px 10px",
+                borderRadius: 8,
+                background:
+                  cues.length > 0 && options.subtitlesEnabled
+                    ? "rgba(16, 185, 129, 0.12)"
+                    : "rgba(245, 158, 11, 0.12)",
+                border:
+                  cues.length > 0 && options.subtitlesEnabled
+                    ? "1px solid rgba(16, 185, 129, 0.35)"
+                    : "1px solid rgba(245, 158, 11, 0.35)",
+                fontSize: 12,
+              }}
+            >
+              <span>
+                {transcribing
+                  ? "⏳ AI транскрибира говора и генерира БГ субтитри..."
+                  : !options.subtitlesEnabled
+                    ? "ℹ️ Субтитрите са изключени (отметка вдясно)"
+                    : cues.length > 0
+                      ? `✅ Субтитри готови: ${cues.length} реплики (виждат се в прегледа)`
+                      : "⚠️ Все още няма генерирани субтитри"}
+              </span>
+              {options.subtitlesEnabled && cues.length === 0 && !transcribing && (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={!activeDiagnostics.hasAudio}
+                  onClick={() => void handleAutoTranscribe()}
+                >
+                  <Sparkles size={13} /> Генерирай субтитри
+                </button>
+              )}
+            </div>
+
             {/* Quick Telemetry Chips */}
             <div className="presenter-telemetry-chips">
               <span>📐 {activeDiagnostics.displayWidth}×{activeDiagnostics.displayHeight}</span>
@@ -594,18 +796,28 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
 
             {/* Render Trigger & Progress */}
             <div className="presenter-render-box">
+              {errorMsg && (
+                <div className="presenter-error-banner" role="alert" style={{ marginBottom: 10 }}>
+                  ⚠️ {errorMsg}
+                </div>
+              )}
+
               <button
                 id="btn-presenter-render"
                 type="button"
                 className="btn btn-primary"
                 style={{ width: "100%", justifyContent: "center", padding: "12px 16px", fontSize: 14.5 }}
-                disabled={rendering}
+                disabled={rendering || transcribing}
                 onClick={() => void handleStartRender()}
               >
                 <Sparkles size={16} />
                 {rendering
                   ? `Обработка (${renderProgress}%)...`
-                  : "🎬 Обработи и Вгради Субтитрите (MP4 + SRT)"}
+                  : transcribing
+                    ? "AI генерира БГ субтитри..."
+                    : cues.length === 0 && options.subtitlesEnabled
+                      ? "🎬 Генерирай Субтитри + Вгради във Видеото"
+                      : "🎬 Обработи и Вгради Субтитрите (MP4 + SRT)"}
               </button>
 
               {rendering && (
@@ -659,21 +871,22 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
                     <button
                       type="button"
                       className="btn btn-primary btn-sm"
-                      onClick={(e) =>
+                      onClick={(e) => {
+                        const isWebm = Boolean(renderResult.videoMimeType?.includes("webm"));
                         void downloadMediaSafely(
                           {
                             kind: "video",
                             jobId: renderResult.jobId,
                             url: renderResult.videoUrl,
-                            ext: "mp4",
-                            mimeType: "video/mp4",
+                            ext: isWebm ? "webm" : "mp4",
+                            mimeType: renderResult.videoMimeType || (isWebm ? "video/webm" : "video/mp4"),
                             fileName: `IS_AUTO_Presenter_${options.carTitle || filename || renderResult.jobId}`,
                           },
                           e,
-                        )
-                      }
+                        );
+                      }}
                     >
-                      <Download size={14} /> Изтегли MP4
+                      <Download size={14} /> Изтегли {renderResult.videoMimeType?.includes("webm") ? "Видео" : "MP4"}
                     </button>
 
                     <button
@@ -740,6 +953,14 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
                   >
                     📥 Импорт .SRT
                   </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => setShowInlineKeyBox((v) => !v)}
+                    title="Настрой Gemini API ключ за автоматична БГ транскрипция"
+                  >
+                    <KeyRound size={13} /> {hasUsableGeminiKey ? "✓ Gemini ключ" : "Добави Gemini ключ"}
+                  </button>
                   <input
                     ref={srtInputRef}
                     type="file"
@@ -772,6 +993,50 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
                   )}
                 </div>
               </div>
+
+              {(!hasUsableGeminiKey || showInlineKeyBox) && (
+                <div
+                  style={{
+                    marginBottom: 12,
+                    padding: "10px 12px",
+                    borderRadius: 10,
+                    background: "rgba(56, 189, 248, 0.08)",
+                    border: "1px solid rgba(56, 189, 248, 0.32)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 8,
+                  }}
+                >
+                  <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                    🔑 Постави <strong>Gemini API ключ</strong> (от Google AI Studio, започва с{" "}
+                    <code>AIza...</code>) за мигновени автоматични БГ субтитри с точност до дума:
+                  </div>
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                    <input
+                      type="password"
+                      className="studio-input"
+                      style={{ flex: "1 1 220px" }}
+                      placeholder="AIzaSy..."
+                      value={inlineGeminiKey}
+                      onChange={(e) => setInlineGeminiKey(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      disabled={savingKey || transcribing}
+                      onClick={() => void handleSaveInlineGeminiKey()}
+                    >
+                      {savingKey ? "Записвам..." : "Запази и Генерирай Субтитри"}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {errorMsg && (
+                <div className="presenter-error-banner" role="alert" style={{ marginBottom: 10 }}>
+                  ⚠️ {errorMsg}
+                </div>
+              )}
 
               {transcribeModel && (
                 <div style={{ fontSize: 12, color: "var(--status-emerald)", marginBottom: 10 }}>

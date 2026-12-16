@@ -1446,6 +1446,7 @@ export const App: React.FC = () => {
                     selectedCar={selectedCar}
                     inventory={inventory}
                     settings={settings}
+                    onSaveSettings={handleSaveSettings}
                     onJobCompleted={(job) => {
                       setJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)]);
                       setDismissedReadyJobId(null);
