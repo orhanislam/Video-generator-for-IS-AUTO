@@ -39,6 +39,10 @@ import {
 import type { RenderedVideoJob, StudioSettings } from "../../shared/types";
 import type { ClientCarListing } from "../api";
 import {
+  startIosBackgroundRenderKeepAlive,
+  type BackgroundKeepAliveSession,
+} from "../ios-background-keepalive";
+import {
   renderPresenterVideo,
   transcribePresenterVideo,
   uploadAndDiagnosePresenterVideo,
@@ -98,15 +102,27 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
   const [inlineGeminiKey, setInlineGeminiKey] = useState("");
   const [savingKey, setSavingKey] = useState(false);
   const [showInlineKeyBox, setShowInlineKeyBox] = useState(false);
+  const [canPip, setCanPip] = useState(false);
+  const [pipActive, setPipActive] = useState(false);
 
   // Live video + kinetic canvas preview state
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const srtInputRef = useRef<HTMLInputElement | null>(null);
+  const keepAliveRef = useRef<BackgroundKeepAliveSession | null>(null);
+  const renderAbortRef = useRef<AbortController | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [dragOver, setDragOver] = useState(false);
+
+  useEffect(() => {
+    return () => {
+      renderAbortRef.current?.abort();
+      keepAliveRef.current?.release();
+      keepAliveRef.current = null;
+    };
+  }, []);
 
   const cleanLocalGeminiKey = useMemo(
     () => sanitizeGeminiApiKey(inlineGeminiKey) || sanitizeGeminiApiKey(settings?.geminiApiKey),
@@ -177,13 +193,13 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
       }
       rafId = requestAnimationFrame(renderLoop);
     };
-    if (sourceUrl) {
+    if (sourceUrl && !rendering) {
       rafId = requestAnimationFrame(renderLoop);
     }
     return () => {
       if (rafId) cancelAnimationFrame(rafId);
     };
-  }, [sourceUrl, cues, callouts, options, showSafeZoneGuide]);
+  }, [sourceUrl, cues, callouts, options, showSafeZoneGuide, rendering]);
 
   const runTranscriptionForSession = async (args: {
     mode: "node_server" | "static_cloud";
@@ -463,10 +479,43 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
     }
   };
 
+  const handleCancelRender = () => {
+    renderAbortRef.current?.abort();
+    keepAliveRef.current?.release();
+    keepAliveRef.current = null;
+    setPipActive(false);
+    setCanPip(false);
+  };
+
+  const handleTogglePip = async () => {
+    const ka = keepAliveRef.current;
+    if (!ka) return;
+    const active = await ka.togglePictureInPicture();
+    setPipActive(active);
+  };
+
   const handleStartRender = async () => {
     if (!sessionId || !activeDiagnostics || !sourceUrl) return;
     setErrorMsg("");
     setRenderResult(null);
+
+    // Pause live preview <video> immediately so no competing hardware decoder steals GPU/CPU
+    try {
+      videoRef.current?.pause();
+    } catch {}
+
+    // CRITICAL FOR IPHONE SAFARI: Start Background Keep-Alive SYNCHRONOUSLY inside user tap BEFORE any await!
+    keepAliveRef.current?.release();
+    const keepAlive = startIosBackgroundRenderKeepAlive(
+      options.carTitle || filename || "IS AUTO Презентация",
+      { mode: "render" },
+    );
+    keepAliveRef.current = keepAlive;
+    setCanPip(keepAlive.canRequestPip());
+    setPipActive(false);
+
+    const abortCtrl = new AbortController();
+    renderAbortRef.current = abortCtrl;
 
     let cuesForRender = cues;
     let calloutsForRender = callouts;
@@ -478,6 +527,7 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
         setRendering(true);
         setRenderProgress(4);
         setRenderStage("✨ Автоматично генериране на БГ субтитри (AI) преди вграждане...");
+        keepAlive.updateProgress(4, "Генериране на БГ субтитри (AI)...", options.carTitle);
         try {
           const tr = await runTranscriptionForSession({
             mode: runtimeMode,
@@ -493,10 +543,20 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
             optionsForRender = { ...options, protectedEngineRanges: tr.engineSoundRanges };
           }
         } catch {
+          keepAlive.release();
+          keepAliveRef.current = null;
+          renderAbortRef.current = null;
+          setCanPip(false);
+          setPipActive(false);
           setRendering(false);
           return;
         }
       } else {
+        keepAlive.release();
+        keepAliveRef.current = null;
+        renderAbortRef.current = null;
+        setCanPip(false);
+        setPipActive(false);
         setShowInlineKeyBox(true);
         setErrorMsg(
           "Все още няма генерирани субтитри! Въведи Gemini API ключ за „✨ Авто БГ Субтитри (AI)“, импортирай .srt файл, добави реплики ръчно или изключи „Вгради субтитрите във видеото“.",
@@ -508,6 +568,7 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
     setRendering(true);
     setRenderProgress(8);
     setRenderStage(`Инициализация на ${outputSpec.width}×${outputSpec.height} • ${outputSpec.fps} FPS рендер...`);
+    let completedSuccessfully = false;
     try {
       const res = await renderPresenterVideo({
         mode: runtimeMode,
@@ -518,11 +579,15 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
         cues: cuesForRender,
         callouts: calloutsForRender,
         options: optionsForRender,
+        keepAliveSession: keepAlive,
+        abortSignal: abortCtrl.signal,
         onProgress: (p) => {
           setRenderProgress(p.progress);
           setRenderStage(p.stageMessage);
         },
       });
+      completedSuccessfully = true;
+      keepAlive.markCompleted(optionsForRender.carTitle || filename || "IS AUTO Презентация");
       setRenderResult(res);
       if (res.renderedJob) {
         onJobCompleted(res.renderedJob);
@@ -531,9 +596,25 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
         `🎉 Готово! ${res.qaReport ? `${res.qaReport.resolution} @ ${res.qaReport.fps} FPS ` : ""}видеото${cuesForRender.length > 0 && optionsForRender.subtitlesEnabled ? ` с ${cuesForRender.length} вградени IS AUTO субтитри` : ""} е готово за изтегляне${res.qaReport ? ` (QA ${res.qaReport.score}/100)` : ""}.`,
       );
     } catch (err: any) {
-      setErrorMsg(err?.message || "Грешка при рендирането на видеото.");
+      if (err?.message === "RENDER_ABORTED" || abortCtrl.signal.aborted) {
+        onNotify?.("⏹️ Обработката беше спряна.");
+      } else {
+        setErrorMsg(err?.message || "Грешка при рендирането на видеото.");
+      }
     } finally {
+      renderAbortRef.current = null;
       setRendering(false);
+      setPipActive(false);
+      setCanPip(false);
+      if (completedSuccessfully) {
+        window.setTimeout(() => {
+          keepAlive.release();
+          if (keepAliveRef.current === keepAlive) keepAliveRef.current = null;
+        }, 2500);
+      } else {
+        keepAlive.release();
+        if (keepAliveRef.current === keepAlive) keepAliveRef.current = null;
+      }
     }
   };
 
@@ -906,6 +987,48 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
                       style={{ width: `${Math.max(5, renderProgress)}%` }}
                     />
                   </div>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      flexWrap: "wrap",
+                      marginTop: 8,
+                    }}
+                  >
+                    {canPip && (
+                      <button
+                        type="button"
+                        className={`btn btn-sm ${pipActive ? "btn-primary" : "btn-secondary"}`}
+                        onClick={() => void handleTogglePip()}
+                        title="Отваря малък плаващ прозорец, за да продължи Safari на 100% скорост и във фон"
+                      >
+                        📺 {pipActive ? "PiP активен (във фон)" : "Плаващ прозорец (PiP във фон)"}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={handleCancelRender}
+                    >
+                      ✕ Откажи
+                    </button>
+                  </div>
+                  {runtimeMode === "static_cloud" && (
+                    <div
+                      style={{
+                        marginTop: 6,
+                        fontSize: 11,
+                        color: "var(--text-secondary)",
+                        lineHeight: 1.4,
+                      }}
+                    >
+                      💡 За максимална скорост на iPhone дръж Safari отворен (или включи{" "}
+                      <strong>Плаващ прозорец PiP</strong>). При излизане и връщане енкодерът се
+                      възстановява автоматично без загуба на прогрес.
+                    </div>
+                  )}
                 </div>
               )}
 
