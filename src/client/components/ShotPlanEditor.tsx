@@ -55,6 +55,10 @@ interface ShotPlanEditorProps {
   onRebuild: () => void;
   /** Rewrites the narration so it only talks about what the clips show. */
   onAlignText: () => void;
+  /** Whether a Car Engine Sound track is already loaded (even if not currently set to intro_hook). */
+  hasCarSoundLoaded?: boolean;
+  /** Enables or jumps to Car Engine Sound so the user can add "🔥 Кадър #1 — Звук на двигателя". */
+  onEnableEngineIntro?: () => void;
 }
 
 function clipLabel(c: LoadedDirectorClip): string {
@@ -227,6 +231,50 @@ export function ShotPlanEditor(props: ShotPlanEditorProps) {
             Открити са {duplicateRowIndices.size} дублирани текста — натисни „Подравни текста към
             клиповете“, за да ги изчистиш и подредиш автоматично.
           </span>
+        </div>
+      )}
+
+      {!firstRowIsEngineIntro && props.onEnableEngineIntro && (
+        <div
+          id="shot-plan-engine-intro-prompt"
+          style={{
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            padding: "8px 10px",
+            borderRadius: 8,
+            background: "hsla(35, 95%, 52%, 0.1)",
+            border: "1px dashed hsla(35, 95%, 55%, 0.45)",
+            fontSize: 12,
+          }}
+        >
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 6, color: "var(--text-primary)" }}>
+            <Flame size={14} style={{ color: "hsl(35, 95%, 58%)", flexShrink: 0 }} />
+            {props.hasCarSoundLoaded
+              ? "Звукът на двигателя не е зададен като Кадър #1 преди представянето."
+              : "Искаш ли отделен Кадър #1 за звука на двигателя преди представянето?"}
+          </span>
+          <button
+            type="button"
+            id="btn-shot-plan-enable-engine-intro"
+            className="btn btn-secondary btn-sm"
+            style={{
+              padding: "4px 10px",
+              fontSize: 11.5,
+              borderColor: "hsla(35, 95%, 55%, 0.55)",
+              color: "hsl(35, 95%, 68%)",
+              whiteSpace: "nowrap",
+            }}
+            disabled={disabled}
+            onClick={props.onEnableEngineIntro}
+          >
+            <Flame size={12} />{" "}
+            {props.hasCarSoundLoaded
+              ? "Включи „Кадър #1 — Двигател“"
+              : "Добави звук на двигателя"}
+          </button>
         </div>
       )}
 

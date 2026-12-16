@@ -2128,7 +2128,8 @@ function testEngineIntroEditableRowInShotPlanAndSync() {
   assert.equal(duplicateShotPlanRow(autoRows, 0).length, autoRows.length);
   assert.equal(removeShotPlanRow(autoRows, 0).length, autoRows.length);
 
-  // 24B: syncShotPlanEngineIntroRow auto-heals legacy saved plans, stays referentially stable, and drops when OFF
+  // 24B: syncShotPlanEngineIntroRow auto-heals legacy saved plans, stays referentially stable, and drops when OFF (no car_sound clips)
+  const brollOnlyClips = testClips.map((c) => ({ ...c, audioRole: "broll" as const }));
   const legacyRows = autoRows.slice(1);
   assert.equal(isEngineIntroRow(legacyRows[0]), false);
   const healed = syncShotPlanEngineIntroRow(legacyRows, testClips, engineCfg);
@@ -2136,8 +2137,8 @@ function testEngineIntroEditableRowInShotPlanAndSync() {
   assert.equal(healed.length, legacyRows.length + 1);
   const sameRef = syncShotPlanEngineIntroRow(healed, testClips, engineCfg);
   assert.strictEqual(sameRef, healed, "In-sync plan must return the exact same array reference");
-  const dropped = syncShotPlanEngineIntroRow(healed, testClips, { ...engineCfg, enabled: false });
-  assert.equal(dropped.length, legacyRows.length, "Disabling engine sound must remove Row #0");
+  const dropped = syncShotPlanEngineIntroRow(healed, brollOnlyClips, { ...engineCfg, enabled: false });
+  assert.equal(dropped.length, legacyRows.length, "Disabling engine sound with no car_sound clips must remove Row #0");
   assert.equal(dropped.some((r) => isEngineIntroRow(r)), false);
 
   // 24C: User chooses a SPECIFIC clip (clip_2), exact trim [3.0..4.5s] and Slow-Mo 0.35x (~4.29s) on Row #0
@@ -2257,7 +2258,40 @@ function testEngineIntroEditableRowInShotPlanAndSync() {
     "Narrator must start right at 2.54s (exact cut to Кадър #2)!",
   );
 
-  console.log("   ✔ Editable Engine Intro Row #1 (clip/trim/speed lock, sync, short-cap & zero-drift presentation) verified!");
+  // 24E: Unplanned opening car_sound video clip (even with carSoundConfig.enabled=false) STILL auto-creates
+  // editable Row #0 so ShotPlan and Full Player stay 1:1 with zero hidden extra opening shots!
+  const rawClipHealed = syncShotPlanEngineIntroRow(legacyRows, testClips, {
+    ...DEFAULT_CAR_SOUND_CONFIG,
+    enabled: false,
+  });
+  assert.equal(
+    isEngineIntroRow(rawClipHealed[0]),
+    true,
+    "Unplanned opening car_sound video clip must auto-create Row #0 engine_intro",
+  );
+  assert.equal(rawClipHealed[0].clipIds[0], "clip_2");
+  const rawClipEdited = setShotPlanRowTrim(rawClipHealed, 0, 2.0, 5.0);
+  const tlRawClip = buildAllClipsTimeline({
+    clips: testClips,
+    voiceConfig: DEFAULT_VOICE_MIX_CONFIG,
+    carSoundConfig: { ...DEFAULT_CAR_SOUND_CONFIG, enabled: false },
+    ttsDurationSec: realTtsDur,
+    outroEnabled: false,
+    voiceoverText: joinShotPlanText(rawClipEdited),
+    shotPlan: toEngineShotPlan(rawClipEdited, testClips),
+    wordTimings,
+  });
+  assert.equal(
+    tlRawClip.segments.length,
+    rawClipEdited.length,
+    "Raw car_sound video clip intro must stay 1:1 with shotPlan rows",
+  );
+  assert.equal(tlRawClip.segments[0].isEngineIntroCover, true);
+  assert.equal(tlRawClip.segments[0].keepOriginalAudio, true, "Raw car_sound intro clip keeps its own engine audio");
+  assert.equal(tlRawClip.segments[0].outEnd, 3.0);
+  assert.equal(tlRawClip.narratorStartSec, 3.04);
+
+  console.log("   ✔ Editable Engine Intro Row #1 (clip/trim/speed lock, raw car_sound clip sync, short-cap & zero-drift presentation) verified!");
 }
 
 testAutoPlanCoversWholeScript();

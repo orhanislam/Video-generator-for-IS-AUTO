@@ -3813,17 +3813,44 @@ export function buildAllClipsTimeline(params: {
       }
     }
 
+    const engineIntroPlanRow = (params.shotPlan || []).find((r) => r.kind === "engine_intro") ?? null;
+    const planRows = (params.shotPlan || []).filter(
+      (r) => r.kind !== "engine_intro" && r.text.trim().length > 0,
+    );
+
     const preOpeningEngineDur = !params.carSoundConfig.enabled
       ? rawSegments.reduce((acc, s) => acc + Math.max(0.4, (s.endSec - s.startSec) / s.speed), 0)
       : 0;
     const preRawEngineSoundDur = calcRawEngineSoundDur();
     const preIsEngineIntro =
       preRawEngineSoundDur > 0 && params.carSoundConfig.placement === "intro_hook";
+    let userClipIntroEstDur = 0;
+    if (!preIsEngineIntro && engineIntroPlanRow && engineIntroPlanRow.clipIndices.length > 0) {
+      const introCl = enabledClips.find((c) => c.clipIndex === engineIntroPlanRow.clipIndices[0]);
+      if (introCl) {
+        const hasTrim =
+          typeof engineIntroPlanRow.trimStartSec === "number" &&
+          typeof engineIntroPlanRow.trimEndSec === "number" &&
+          engineIntroPlanRow.trimEndSec > engineIntroPlanRow.trimStartSec + 0.25;
+        const rawSpan = hasTrim
+          ? engineIntroPlanRow.trimEndSec! - engineIntroPlanRow.trimStartSec!
+          : introCl.trimEndSec > introCl.trimStartSec + 0.25
+            ? introCl.trimEndSec - introCl.trimStartSec
+            : introCl.duration;
+        const spd =
+          typeof engineIntroPlanRow.speed === "number" && engineIntroPlanRow.speed >= 0.25
+            ? engineIntroPlanRow.speed
+            : 1.0;
+        userClipIntroEstDur = round2(clamp(rawSpan / spd, 0.8, 6.8));
+      }
+    }
     const preEngineReserve = preIsEngineIntro
       ? Math.min(6.8, preRawEngineSoundDur) + 0.22
-      : preOpeningEngineDur > 0
-        ? Math.min(6.8, preOpeningEngineDur) + 0.22
-        : 0;
+      : userClipIntroEstDur > 0
+        ? userClipIntroEstDur
+        : preOpeningEngineDur > 0
+          ? Math.min(6.8, preOpeningEngineDur) + 0.22
+          : 0;
     const narratorBaseEst = preEngineReserve > 0 ? round2(preEngineReserve) : 0.1;
 
     const spokenSlots = extractSpokenVisualSlotsForDirector({
@@ -3836,8 +3863,8 @@ export function buildAllClipsTimeline(params: {
     });
 
     const allSlots: SpokenDirectorVisualSlot[] = [];
-    // If separate carSoundConfig plays at 0.00s and there are NO dedicated engine video clips,
-    // cover [0.00s .. narratorBaseEst] with an exterior/exhaust hero shot before the spoken slots start!
+    // If separate carSoundConfig plays at 0.00s (or user has an explicit engine_intro row in shotPlan),
+    // cover [0.00s .. narratorBaseEst] with the Engine Intro shot before the spoken presentation starts!
     const currentVideoCursor = rawSegments.reduce(
       (acc, s) => acc + Math.max(0.4, (s.endSec - s.startSec) / s.speed),
       0,
@@ -3860,10 +3887,6 @@ export function buildAllClipsTimeline(params: {
     // (or punctuation-weighted pacing when previewing before TTS synthesis). This guarantees that
     // TTS number/price expansions (e.g. "59 880 €" -> 8 Bulgarian words) or merged TTS clauses can
     // NEVER shift or skip a user's marked shot row or its locked [От, До] / Slow-Mo trim window!
-    const engineIntroPlanRow = (params.shotPlan || []).find((r) => r.kind === "engine_intro") ?? null;
-    const planRows = (params.shotPlan || []).filter(
-      (r) => r.kind !== "engine_intro" && r.text.trim().length > 0,
-    );
     let slotRow: number[] = allSlots.map(() => -1);
     if (planRows.length > 0 && spokenSlots.length > 0) {
       const coverSlots = allSlots.filter((sl) => sl.isEngineCoverSlot);
@@ -4723,8 +4746,14 @@ export function buildAllClipsTimeline(params: {
           for (const seg of built) {
             if (cSlot.isCover) {
               seg.isEngineIntroCover = true;
-              // Mute original B-roll audio on engine intro cover so the clean Car Engine audio track shines
-              seg.keepOriginalAudio = false;
+              if (params.carSoundConfig.enabled && params.carSoundConfig.placement === "intro_hook") {
+                // Mute original B-roll audio on engine intro cover so the clean Car Engine audio track shines
+                seg.keepOriginalAudio = false;
+              } else {
+                // Raw car_sound video clip intro (no separate carSoundConfig track): keep its own engine audio!
+                seg.keepOriginalAudio = true;
+                seg.audioRole = "car_sound";
+              }
               const cleanBase = seg.shotLabelBg.replace(/\s*•\s*Детайл$/, "");
               if (!cleanBase.startsWith("🔥")) {
                 seg.shotLabelBg = `🔥 Интро двигател • ${cleanBase}`;
@@ -4792,7 +4821,8 @@ export function buildAllClipsTimeline(params: {
           const sameZonePool = brollClips.filter(
             (c) => (c.zone || inferZoneFromShotTag(c.shotTag) || "exterior") === cSlot.zone,
           );
-          const maxPadGuards = cSlot.isCover ? 1 : lockedSlot ? 4 : 2;
+          const maxPadGuards =
+            cSlot.isCover && engineIntroPlanRow ? 0 : cSlot.isCover ? 1 : lockedSlot ? 4 : 2;
           while (rem > 0.55 && padGuard < maxPadGuards && brollClips.length > 0) {
             if (lockedSlot) {
               // Keep the matched footage on screen: another part of the SAME clip (or same locked range), slowed down if needed
@@ -5231,11 +5261,7 @@ export function buildAllClipsTimeline(params: {
   );
   const hasUserEngineIntroRow = (params.shotPlan || []).some((r) => r.kind === "engine_intro");
   const userEngineIntroSeg =
-    hasUserEngineIntroRow &&
-    params.carSoundConfig.placement === "intro_hook" &&
-    segments[0]?.isEngineIntroCover
-      ? segments[0]
-      : null;
+    hasUserEngineIntroRow && segments[0]?.isEngineIntroCover ? segments[0] : null;
 
   if (
     carSoundSchedule &&
@@ -5286,6 +5312,10 @@ export function buildAllClipsTimeline(params: {
       }
       narratorStartSec = round2(
         Math.min(Math.max(0.2, bodyDurationSec - 0.4), Math.max(0.2, afterEngine)),
+      );
+    } else if (userEngineIntroSeg) {
+      narratorStartSec = round2(
+        Math.min(Math.max(0.2, bodyDurationSec - 0.4), Math.max(0.2, userEngineIntroSeg.outEnd + 0.04)),
       );
     } else if (openingEngineClipsDur > 0) {
       const cappedOpeningEngine = Math.min(6.8, openingEngineClipsDur);

@@ -981,7 +981,14 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
           if (saved.customPriceEur > 0) setCustomPriceEur(saved.customPriceEur);
           const hasRestoredShotPlan = Boolean(saved.shotPlan && saved.shotPlan.length > 0);
           if (hasRestoredShotPlan) {
-            setShotPlan(normalizeShotPlanSingleClipPerRow(saved.shotPlan!));
+            const restoredSoundCfgForPlan = saved.carSoundConfig || DEFAULT_CAR_SOUND_CONFIG;
+            setShotPlan(
+              syncShotPlanEngineIntroRow(
+                normalizeShotPlanSingleClipPerRow(saved.shotPlan!),
+                hydratedClips,
+                restoredSoundCfgForPlan,
+              ),
+            );
             setShotPlanVoiceover(saved.shotPlanVoiceover || saved.voiceoverText || "");
           }
           if ((saved.voiceoverManuallyEdited || hasRestoredShotPlan) && (saved.voiceoverText || "").trim()) {
@@ -998,13 +1005,18 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
             if (saved.hashtags?.length) setHashtags(saved.hashtags);
           }
         }
-        if (pendingCp && saved.shotPlan && saved.shotPlan.length > 0) {
-          setShotPlan(normalizeShotPlanSingleClipPerRow(saved.shotPlan));
-          setShotPlanVoiceover(saved.shotPlanVoiceover || pendingCp.voiceoverText || saved.voiceoverText || "");
-        }
-
         let restoredSoundBuffer: AudioBuffer | null = null;
         let effectiveSoundCfg = pendingCp?.carSoundConfig || saved.carSoundConfig;
+        if (pendingCp && saved.shotPlan && saved.shotPlan.length > 0) {
+          setShotPlan(
+            syncShotPlanEngineIntroRow(
+              normalizeShotPlanSingleClipPerRow(saved.shotPlan),
+              hydratedClips,
+              effectiveSoundCfg || DEFAULT_CAR_SOUND_CONFIG,
+            ),
+          );
+          setShotPlanVoiceover(saved.shotPlanVoiceover || pendingCp.voiceoverText || saved.voiceoverText || "");
+        }
         if (saved.carSoundFile) {
           setCarSoundFile(saved.carSoundFile);
           setCarSoundConfig(effectiveSoundCfg);
@@ -2572,16 +2584,40 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   };
 
   const loadEngineIntroAudioSlice = async (): Promise<ShotNarrationAudioSlice | null> => {
-    if (!carSoundRawBuffer || !carSoundConfig.enabled) return null;
-    const spliced = await extractRawSplicedCarSoundBuffer(carSoundRawBuffer, carSoundConfig);
-    const buf = spliced || carSoundRawBuffer;
-    if (!buf || buf.duration <= 0.05) return null;
-    return {
-      audioBuffer: buf,
-      startSec: 0,
-      endSec: Math.round(buf.duration * 100) / 100,
-      label: "Звук на двигателя",
-    };
+    if (carSoundRawBuffer && carSoundConfig.enabled) {
+      const spliced = await extractRawSplicedCarSoundBuffer(carSoundRawBuffer, carSoundConfig);
+      const buf = spliced || carSoundRawBuffer;
+      if (buf && buf.duration > 0.05) {
+        return {
+          audioBuffer: buf,
+          startSec: 0,
+          endSec: Math.round(buf.duration * 100) / 100,
+          label: "Звук на двигателя",
+        };
+      }
+    }
+    const introRow = shotPlanRef.current?.find((r) => isEngineIntroRow(r));
+    const introClip = introRow ? clipsRef.current.find((c) => c.clipId === introRow.clipIds[0]) : null;
+    if (introClip) {
+      const clipBuf = await ensureClipAudioBuffer(introClip);
+      if (clipBuf && clipBuf.duration > 0.05) {
+        const s =
+          typeof introRow?.trimStartSec === "number"
+            ? Math.max(0, Math.min(clipBuf.duration - 0.1, introRow.trimStartSec))
+            : 0;
+        const e =
+          typeof introRow?.trimEndSec === "number" && introRow.trimEndSec > s + 0.1
+            ? Math.min(clipBuf.duration, introRow.trimEndSec)
+            : Math.min(clipBuf.duration, s + Math.min(6.8, clipBuf.duration));
+        return {
+          audioBuffer: clipBuf,
+          startSec: Math.round(s * 100) / 100,
+          endSec: Math.round(e * 100) / 100,
+          label: "Звук на двигателя",
+        };
+      }
+    }
+    return null;
   };
 
   // Keep the plan consistent when clips are removed after it was built
@@ -2594,20 +2630,28 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     });
   }, [clips]);
 
-  // Keep Row #0 ("🔥 Звук на двигателя (Интро)") synchronized with carSoundConfig
-  // (also automatically adds Row #0 when reloading an existing saved session with intro engine sound ON!)
+  // Keep Row #0 ("🔥 Звук на двигателя (Интро)") synchronized with carSoundConfig & opening car_sound clips
+  // (also automatically adds Row #0 when reloading an existing saved session!)
+  const hasEngineIntroInPlan = Boolean(shotPlan && shotPlan.length > 0 && isEngineIntroRow(shotPlan[0]));
+  const shotPlanCount = shotPlan?.length ?? 0;
   useEffect(() => {
     setShotPlan((prev) => {
       if (!prev || prev.length === 0) return prev;
-      return syncShotPlanEngineIntroRow(prev, clips, carSoundConfig);
+      return syncShotPlanEngineIntroRow(prev, clips, carSoundConfig, {
+        fallbackBufferDurSec: carSoundRawBuffer?.duration ?? null,
+      });
     });
   }, [
     clips,
+    shotPlanCount,
+    hasEngineIntroInPlan,
+    carSoundRawBuffer?.duration,
     carSoundConfig.enabled,
     carSoundConfig.placement,
     carSoundConfig.durationSec,
     carSoundConfig.trimStartSec,
     carSoundConfig.trimEndSec,
+    carSoundConfig.manualEngineWindows,
     carSoundConfig.useStartupPart,
     carSoundConfig.useRevPart,
     carSoundConfig.spliceStartupWindow?.startSec,
@@ -5771,7 +5815,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
           </section>
 
           {/* 5. CAR ENGINE / EXHAUST SOUND FX STUDIO */}
-          <section className="panel">
+          <section id="section-car-engine-sound" className="panel">
             <div className="panel-header">
               <div>
                 <h2 style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -7298,6 +7342,23 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                       onResetRowText={handleShotPlanResetRowText}
                       onRebuild={handleBuildShotPlan}
                       onAlignText={handleAlignTextToClips}
+                      hasCarSoundLoaded={Boolean(carSoundRawBuffer || carSoundConfig.enabled)}
+                      onEnableEngineIntro={() => {
+                        if (carSoundRawBuffer || (carSoundConfig.enabled && carSoundConfig.durationSec > 0.2)) {
+                          setCarSoundConfig((prev) => ({
+                            ...prev,
+                            enabled: true,
+                            placement: "intro_hook",
+                            durationSec:
+                              prev.durationSec > 0.2
+                                ? prev.durationSec
+                                : Math.round((carSoundRawBuffer?.duration || 4.5) * 100) / 100,
+                          }));
+                        } else if (typeof document !== "undefined") {
+                          const sec = document.getElementById("section-car-engine-sound");
+                          sec?.scrollIntoView({ behavior: "smooth", block: "center" });
+                        }
+                      }}
                     />
                     {shotTrimModalRowIdx !== null &&
                       shotPlan[shotTrimModalRowIdx] &&
@@ -7428,7 +7489,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                             }}
                             onLoadShotNarration={
                               isModalEngineIntro
-                                ? carSoundRawBuffer
+                                ? carSoundRawBuffer || modalClip.hasAudioTrack
                                   ? loadEngineIntroAudioSlice
                                   : undefined
                                 : () => loadShotNarrationSlice(shotPlan, shotTrimModalRowIdx)

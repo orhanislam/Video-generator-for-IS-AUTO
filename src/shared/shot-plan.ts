@@ -141,13 +141,20 @@ export function buildAutoShotPlan(params: Omit<TimelineParams, "shotPlan">): Sho
   const clipById = new Map(params.clips.map((c) => [c.clipId, c] as const));
   const rows: ShotPlanRow[] = [];
 
-  // Include a user-editable Engine Intro row at position #1 whenever intro_hook car engine sound is enabled!
-  const engineIntroDur = calcEffectiveEngineIntroDurationSec(params.carSoundConfig);
+  // Include a user-editable Engine Intro row at position #1 whenever intro_hook car engine sound
+  // OR an opening car_sound video clip plays before narration starts!
+  const separateEngineIntroDur = calcEffectiveEngineIntroDurationSec(params.carSoundConfig);
   const introSeg =
     timeline.segments.find((s) => s.isEngineIntroCover) ??
     timeline.segments.find((s) => s.audioRole === "car_sound" && s.narrationSlot === undefined);
+  const openingSegDur =
+    introSeg && introSeg.outEnd > introSeg.outStart + 0.2
+      ? Math.round(Math.min(6.8, Math.max(0.8, introSeg.outEnd - introSeg.outStart)) * 100) / 100
+      : 0;
+  const engineIntroDur =
+    separateEngineIntroDur > 0.2 ? separateEngineIntroDur : openingSegDur;
   const introFallbackClip =
-    !introSeg && engineIntroDur > 0.2
+    !introSeg && separateEngineIntroDur > 0.2
       ? (params.clips.find((c) => c.included !== false) ?? params.clips[0])
       : undefined;
   if (engineIntroDur > 0.2 && (introSeg || introFallbackClip)) {
@@ -399,22 +406,72 @@ export function normalizeShotPlanSingleClipPerRow(rows: ReadonlyArray<ShotPlanRo
  */
 export function syncShotPlanEngineIntroRow(
   rows: ShotPlanRow[],
-  clips: ReadonlyArray<Pick<ClipOpticalSummary, "clipId" | "duration" | "zone" | "shotTag" | "included" | "optimalStartSec" | "optimalEndSec">>,
+  clips: ReadonlyArray<
+    Pick<
+      ClipOpticalSummary,
+      "clipId" | "duration" | "zone" | "shotTag" | "included" | "optimalStartSec" | "optimalEndSec"
+    > &
+      Partial<
+        Pick<
+          ClipOpticalSummary,
+          "audioRole" | "engineEventRole" | "trimStartSec" | "trimEndSec"
+        >
+      >
+  >,
   carSoundConfig: CarSoundConfig,
+  opts?: { fallbackBufferDurSec?: number | null },
 ): ShotPlanRow[] {
-  const engineDur = calcEffectiveEngineIntroDurationSec(carSoundConfig);
+  const includedClips = clips.filter((c) => c.included !== false);
+  const pool = includedClips.length > 0 ? includedClips : clips;
   const existingIdx = rows.findIndex((r) => isEngineIntroRow(r));
+
+  let separateEngineDur = calcEffectiveEngineIntroDurationSec(carSoundConfig);
+  if (
+    separateEngineDur <= 0.2 &&
+    carSoundConfig.enabled &&
+    carSoundConfig.placement === "intro_hook" &&
+    typeof opts?.fallbackBufferDurSec === "number" &&
+    Number.isFinite(opts.fallbackBufferDurSec) &&
+    opts.fallbackBufferDurSec > 0.2
+  ) {
+    separateEngineDur = Math.round(Math.min(6.8, opts.fallbackBufferDurSec) * 100) / 100;
+  }
+
+  // Also detect any unplanned opening `car_sound` video clip that `buildAllClipsTimeline` places at segments[0]!
+  const spokenClipIds = new Set(
+    rows.filter((r) => !isEngineIntroRow(r)).flatMap((r) => r.clipIds),
+  );
+  const openingCarClip =
+    separateEngineDur <= 0.2
+      ? includedClips.find(
+          (c) =>
+            (c.audioRole === "car_sound" ||
+              (c.engineEventRole != null && c.engineEventRole !== "none")) &&
+            !spokenClipIds.has(c.clipId),
+        )
+      : undefined;
+  const openingCarClipDur = openingCarClip
+    ? (() => {
+        const s = openingCarClip.trimStartSec ?? 0;
+        const e =
+          typeof openingCarClip.trimEndSec === "number" && openingCarClip.trimEndSec > s + 0.25
+            ? openingCarClip.trimEndSec
+            : openingCarClip.duration;
+        return Math.round(Math.min(6.8, Math.max(0.8, e - s)) * 100) / 100;
+      })()
+    : 0;
+
+  const engineDur = separateEngineDur > 0.2 ? separateEngineDur : openingCarClipDur;
 
   if (engineDur <= 0.2) {
     if (existingIdx < 0) return rows;
     return rows.filter((r) => !isEngineIntroRow(r));
   }
 
-  const includedClips = clips.filter((c) => c.included !== false);
-  const pool = includedClips.length > 0 ? includedClips : clips;
   if (pool.length === 0) return rows;
 
   const pickBestIntroClip = () => {
+    if (openingCarClip) return openingCarClip;
     const preferredTags: PhotoShotTag[] = [
       "ext_exhaust",
       "ext_rear",
