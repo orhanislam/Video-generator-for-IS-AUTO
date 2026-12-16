@@ -1615,6 +1615,8 @@ export function buildServerVidstabTransformFilter(params: {
   usedTripodDetect?: boolean;
   hasHumanSpeech?: boolean;
   hasCas?: boolean;
+  /** When true (e.g. color grading already applies CAS sharpening after scaling), skip redundant pre-scale unsharp/CAS to prevent ringing halos. */
+  skipPostSharpen?: boolean;
 }): {
   filterPrefix: string;
   smoothingFrames: number;
@@ -1624,6 +1626,26 @@ export function buildServerVidstabTransformFilter(params: {
   const cfg = normalizeProEditConfig(params.proEdit);
   if (cfg.stabilizationMode === "off") {
     return { filterPrefix: "", smoothingFrames: 0, usedTripodLock: false, labelBg: "" };
+  }
+
+  // Zero-Loss Steady-Clip Passthrough:
+  // If Pass-1 optical analysis proves the clip is already rock-steady (e.g. DJI gimbal, tripod,
+  // or static showcase with < 0.35px RMS jitter and < 1.2px peak), bypass `vidstabtransform`
+  // completely to preserve 100% native pixel sharpness (0% crop, zero bicubic resampling loss)
+  // and eliminate redundant CPU warp overhead.
+  if (
+    params.trfAnalysis &&
+    params.trfAnalysis.frameCount >= 8 &&
+    params.trfAnalysis.rawShakeRmsPx < 0.35 &&
+    params.trfAnalysis.peakShakePx < 1.2 &&
+    params.trfAnalysis.maxStepPx < 1.5
+  ) {
+    return {
+      filterPrefix: "",
+      smoothingFrames: 0,
+      usedTripodLock: false,
+      labelBg: "Стабилен 1:1",
+    };
   }
 
   const fps = clamp(Number.isFinite(params.sourceFps) && params.sourceFps > 5 ? params.sourceFps : 30, 12, 120);
@@ -1701,8 +1723,9 @@ export function buildServerVidstabTransformFilter(params: {
 
   let filterChain = `vidstabtransform=${transformParts.join(":")}`;
 
-  // Post-warp micro-sharpness recovery (counteracts subtle bicubic warp softening on car grilles/rims)
-  if (cfg.stabilizationRollingShutter) {
+  // Post-warp micro-sharpness recovery (counteracts subtle bicubic warp softening on car grilles/rims),
+  // skipped cleanly when color grading already runs AMD FidelityFX CAS after scaling (zero double-sharpen halos!).
+  if (cfg.stabilizationRollingShutter && !params.skipPostSharpen) {
     filterChain += params.hasCas
       ? ",cas=strength=0.18"
       : ",unsharp=3:3:0.32:3:3:0.0";

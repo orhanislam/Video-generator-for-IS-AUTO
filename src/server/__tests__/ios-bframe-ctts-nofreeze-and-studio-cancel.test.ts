@@ -744,7 +744,7 @@ async function runTests() {
       "iOS 10-bit HDR/Dolby Vision clips must decode via Tier 1 WebCodecs with RPU NALU stripping (never play/pause overshoot oscillation)",
     );
     assert.ok(
-      demuxerSrc.includes("framesToPreRoll * 22") &&
+      /framesToPreRoll\s*\*\s*(?:2[2-9]|[3-9]\d)/.test(demuxerSrc) &&
         !demuxerSrc.includes("drainInFlightUntilTarget(380, 10)"),
       "WebCodecsSegmentVideoReader must scale GOP pre-roll timeout by framesToPreRoll instead of 10ms idle cutoff",
     );

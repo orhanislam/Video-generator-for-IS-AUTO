@@ -13,6 +13,8 @@
     "test": "tsx src/server/__tests__/studio-pipeline.test.ts",
     "test:pro-fx": "tsx src/server/__tests__/cinema-pro-fx.test.ts",
     "test:stabilizer": "tsx src/server/__tests__/super-pro-stabilizer.test.ts",
+    "test:max-quality": "npm run typecheck && npm run test:stabilizer && npm run test:pro-fx && tsx src/server/__tests__/shot-plan.test.ts && tsx src/server/__tests__/cinema-reel-quality.test.ts && tsx src/server/__tests__/full-video-vision-audio-grade-and-hud.test.ts && tsx src/server/__tests__/subtitle-sync.test.ts && npm run build",
+    "audit:mp4": "bash scripts/audit-mp4.sh",
     "watch:sync": "tsx scripts/watch-and-sync-catalog.ts",
     "watch:sync:github": "tsx scripts/watch-and-sync-catalog.ts --hydrate-from-cloud --deploy-github",
     "watch:full": "tsx scripts/watch-and-sync-catalog.ts --full",

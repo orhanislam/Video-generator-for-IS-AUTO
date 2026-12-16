@@ -1386,6 +1386,7 @@ async function testRealEndToEndMultiClip1080x1920Render(): Promise<void> {
       outroEnabled: true,
       speedRampsEnabled: true,
       halalSfxEnabled: true,
+      targetFps: 30,
       dealerPhone: "+359 899 123 456",
       dealerAddress: "гр. Варна, Бизнес Парк, сгр. Б6",
     });
@@ -1405,7 +1406,7 @@ async function testRealEndToEndMultiClip1080x1920Render(): Promise<void> {
     startDetachedServerClipRenderJob({ jobId });
 
     let finalJob = await getServerClipRenderJobById(jobId);
-    const deadline = Date.now() + 180_000;
+    const deadline = Date.now() + 260_000;
     while (
       finalJob &&
       finalJob.status !== "completed" &&

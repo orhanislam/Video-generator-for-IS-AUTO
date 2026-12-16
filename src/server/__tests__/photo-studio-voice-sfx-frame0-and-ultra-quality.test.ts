@@ -388,10 +388,9 @@ async function runTests() {
 
     seekHistory.length = 0;
     await wakeSingleVideoDecoderOnIos(clip1, 0.85);
-    assert.equal(
-      seekHistory[0],
-      0.001,
-      "onMeta must nudge to 0.001s first rather than jumping to 0.85s prematurely",
+    assert.ok(
+      Math.abs((seekHistory[0] ?? -1) - 0.85) < 0.01,
+      `onMeta must nudge directly to targetStartSec=0.85s (avoiding stale 0.001s frame-0 seek), got ${seekHistory[0]}`,
     );
     assert.ok(
       seekHistory.some((t) => Math.abs(t - 0.85) < 0.01),

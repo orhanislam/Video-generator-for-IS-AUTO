@@ -509,6 +509,31 @@ async function main() {
   assert.ok(fNoHorizon.filterPrefix.includes("maxangle=0"), "Horizon Lock OFF must set maxangle=0");
   assert.ok(fNoHorizon.filterPrefix.includes("optzoom=1"), "Adaptive Zoom OFF must set optzoom=1");
 
+  const fSteady = buildServerVidstabTransformFilter({
+    proEdit: { stabilizationMode: "cinema_pro", stabilizationStrength: 0.95 },
+    escapedTrfPath: "/tmp/steady.trf",
+    sourceFps: 60,
+    frameWidth: 1080,
+    frameHeight: 1920,
+    trfAnalysis: {
+      sanitizedTrf: "VID.STAB 1\n",
+      frameCount: 90,
+      totalLocalMotions: 900,
+      outliersRemoved: 0,
+      rawShakeRmsPx: 0.12,
+      peakShakePx: 0.4,
+      totalDriftPx: 1.5,
+      maxStepPx: 0.4,
+      isMostlyStatic: true,
+      estimatedReductionPct: 0,
+    },
+  });
+  assert.equal(
+    fSteady.filterPrefix,
+    "",
+    "Rock-steady <0.35px RMS tripod/gimbal clip must bypass vidstabtransform for 100% native sharpness",
+  );
+
   const deshakeFb = buildServerDeshakeFallbackFilter({ stabilizationMode: "cinema_pro" }, 1080, 1920);
   assert.ok(deshakeFb.startsWith("deshake="), "Deshake fallback must emit valid FFmpeg deshake filter");
   console.log(
@@ -816,8 +841,8 @@ async function main() {
       });
       assert.equal(mci.interpolationMode, "mci_slowmo");
       assert.ok(
-        mci.postFilter.includes("me=ds:mb_size=16:search_param=48:vsbmc=1:scd=none"),
-        `Expected scd=none + diamond search_param=48, got: ${mci.postFilter}`,
+        mci.postFilter.includes("mc_mode=obmc:me_mode=bilat:me=hexbs:mb_size=16:search_param=16:vsbmc=0:scd=none"),
+        `Expected crash-proof optical-flow hexbs+obmc+bilat+scd=none, got: ${mci.postFilter}`,
       );
 
       // Manual Slow-Mo on car_sound shot MUST also receive optical-flow interpolation!
@@ -848,7 +873,7 @@ async function main() {
         "12s Slow-Mo shot must remain on mci_slowmo",
       );
 
-      // Fallback framerate blend must disable false scene-cut aborts (scene=100)
+      // Fallback framerate blend must disable false scene-cut aborts (scene=100:flags=0)
       const fb = buildServerSpeedRampTimingFilter(slowBaseSeg, 2.0, 4.0, 60, {
         hasMinterpolate: false,
         hasFramerate: true,
@@ -856,8 +881,24 @@ async function main() {
       });
       assert.equal(fb.interpolationMode, "blend_slowmo");
       assert.ok(
-        fb.postFilter.includes("scene=100"),
-        `Framerate blend fallback must set scene=100 so bright reflections never abort blending, got: ${fb.postFilter}`,
+        fb.postFilter.includes("scene=100:flags=0"),
+        `Framerate blend fallback must set scene=100:flags=0 so bright reflections never abort blending, got: ${fb.postFilter}`,
+      );
+
+      // Stabilized + graded clips with skipPostSharpen=true MUST NOT emit redundant pre-scale unsharp/cas!
+      const fNoDoubleSharpen = buildServerVidstabTransformFilter({
+        proEdit: { stabilizationMode: "cinema_pro", stabilizationRollingShutter: true },
+        escapedTrfPath: "/tmp/x.trf",
+        sourceFps: 30,
+        frameWidth: 1080,
+        frameHeight: 1920,
+        hasCas: true,
+        skipPostSharpen: true,
+      });
+      assert.ok(
+        !fNoDoubleSharpen.filterPrefix.includes("unsharp=") &&
+          !fNoDoubleSharpen.filterPrefix.includes("cas="),
+        `skipPostSharpen=true must prevent double-sharpen halos, got: ${fNoDoubleSharpen.filterPrefix}`,
       );
 
       // Stabilized normal-speed clips MUST skip integer-pixel zoompan to prevent 12Hz 1px stepping judder!
@@ -879,7 +920,7 @@ async function main() {
         `Stabilized clips must not add integer-pixel zoompan stepping, got: ${stabNormal.postFilter}`,
       );
       console.log(
-        "   ✔ Server Slow-Mo & judder-free filter rules verified: scd=none, search_param=48, car_sound manual Slow-Mo, 12s Slow-Mo, scene=100, zero zoompan on stabilized shots.",
+        "   ✔ Server Slow-Mo & judder-free filter rules verified: scd=none, hexbs+obmc+bilat, car_sound manual Slow-Mo, 12s Slow-Mo, scene=100:flags=0, zero double-sharpen, zero zoompan on stabilized shots.",
       );
     }
 

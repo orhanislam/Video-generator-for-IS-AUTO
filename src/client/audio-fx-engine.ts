@@ -1376,8 +1376,8 @@ export async function mixMasterTimelineAudio(params: {
     const data = mixed.getChannelData(c);
     for (let i = 0; i < data.length; i++) {
       const s = data[i];
-      if (Math.abs(s) > 0.91) {
-        data[i] = Math.sign(s) * (0.91 + 0.08 * Math.tanh((Math.abs(s) - 0.91) / 0.16));
+      if (Math.abs(s) > 0.81) {
+        data[i] = Math.sign(s) * (0.81 + 0.055 * Math.tanh((Math.abs(s) - 0.81) / 0.14));
       }
     }
   }

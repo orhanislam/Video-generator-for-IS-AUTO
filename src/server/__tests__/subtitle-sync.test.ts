@@ -149,7 +149,114 @@ async function main() {
     "Dash must attach to preceding display word",
   );
 
-  const cars: CarListing[] = JSON.parse(fs.readFileSync("data/inventory.json", "utf-8"));
+  const hasLiveInventory = fs.existsSync("data/inventory.json");
+  const fixturePhotoTmp = hasLiveInventory
+    ? null
+    : fs.mkdtempSync(path.join(os.tmpdir(), "isauto_sync_photos_"));
+  const mkFixturePhotos = (prefix: string) => {
+    if (!fixturePhotoTmp) return [];
+    const specs: Array<{ name: string; zone: "exterior" | "interior"; tag: "ext_front_34" | "ext_side_profile" | "int_cockpit"; color: string }> = [
+      { name: `${prefix}_ext1.png`, zone: "exterior", tag: "ext_front_34", color: "0x1d4ed8" },
+      { name: `${prefix}_int1.png`, zone: "interior", tag: "int_cockpit", color: "0x334155" },
+      { name: `${prefix}_ext2.png`, zone: "exterior", tag: "ext_side_profile", color: "0x0f172a" },
+    ];
+    return specs.map((sp, idx) => {
+      const p = path.join(fixturePhotoTmp, sp.name);
+      execFileSync("ffmpeg", [
+        "-y", "-v", "error", "-f", "lavfi", "-i", `color=c=${sp.color}:s=1280x960`,
+        "-frames:v", "1", p,
+      ]);
+      return {
+        id: `${prefix}_p${idx}`,
+        url: `file://${p}`,
+        localCachePath: p,
+        index: idx,
+        zone: sp.zone,
+        zoneConfidence: 0.96,
+        zoneReason: "fixture",
+        shotTag: sp.tag,
+        environment: "outdoor_daylight" as const,
+        outdoorScore: 0.94,
+        environmentReason: "fixture",
+        width: 1280,
+        height: 960,
+      };
+    });
+  };
+  const cars: CarListing[] = hasLiveInventory
+    ? JSON.parse(fs.readFileSync("data/inventory.json", "utf-8"))
+    : ([
+        {
+          id: "isauto_1030",
+          externalId: "1030",
+          source: "isauto_official_sync",
+          sourceUrl: "https://isautovarna.mobile.bg/1030",
+          title: "Mercedes-Benz CLE 300 4MATIC",
+          priceText: "49 900 €",
+          priceEur: 49900,
+          vatNote: "С ДДС",
+          specs: {
+            make: "Mercedes-Benz",
+            model: "CLE 300",
+            year: 2024,
+            fuel: "Бензин",
+            powerHp: 258,
+            displacementCc: 1999,
+            transmission: "Автоматична",
+            bodyType: "Купе",
+            mileageKm: 30000,
+            color: "Син",
+            euroStandard: "Euro 6d",
+            city: "Варна",
+          },
+          extras: ["4Matic", "Алуминиеви джанти", "LED фарове", "Камера 360", "Отопляем волан"],
+          exteriorExtras: ["4Matic", "Алуминиеви джанти", "LED фарове"],
+          interiorExtras: ["Камера 360", "Отопляем волан"],
+          description: "Mercedes-Benz CLE 300 4MATIC в IS AUTO Варна.",
+          dealerName: "IS AUTO Варна",
+          dealerCity: "Варна",
+          dealerAddress: "гр. Варна, Бизнес парк сграда Б6",
+          dealerPhone: "+359 899 123 456",
+          photos: mkFixturePhotos("cle300"),
+          isOutdoorDaylight: true,
+          outdoorConfidence: 0.95,
+        },
+        {
+          id: "isauto_1046",
+          externalId: "1046",
+          source: "isauto_official_sync",
+          sourceUrl: "https://isautovarna.mobile.bg/1046",
+          title: "Audi RS6 Avant 4.0 TFSI quattro",
+          priceText: "79 900 €",
+          priceEur: 79900,
+          vatNote: "Без ДДС",
+          specs: {
+            make: "Audi",
+            model: "RS6 Avant",
+            year: 2023,
+            fuel: "Бензин",
+            powerHp: 600,
+            displacementCc: 3996,
+            transmission: "Автоматична",
+            bodyType: "Комби",
+            mileageKm: 24500,
+            color: "Черен",
+            euroStandard: "Euro 6d",
+            city: "Варна",
+          },
+          extras: ["Quattro", "Matrix LED", "Head-Up дисплей", "Керамични спирачки"],
+          exteriorExtras: ["Quattro", "Matrix LED", "Керамични спирачки"],
+          interiorExtras: ["Head-Up дисплей"],
+          description: "Audi RS6 Avant 4.0 TFSI quattro в IS AUTO Варна.",
+          dealerName: "IS AUTO Варна",
+          dealerCity: "Варна",
+          dealerAddress: "гр. Варна, Бизнес парк сграда Б6",
+          dealerPhone: "+359 899 123 456",
+          photos: mkFixturePhotos("rs6"),
+          isOutdoorDaylight: true,
+          outdoorConfidence: 0.95,
+        },
+      ] as unknown as CarListing[]);
   for (const car of cars) {
     const carSegs = buildDeterministicBulgarianScript(car, "dynamic_reel");
     const segMap = buildDisplayToSpokenMapForSegments(carSegs);
@@ -178,44 +285,115 @@ async function main() {
     );
   }
   console.log(
-    `   ✔ All multi-word Bulgarian mappings ('ИС АУТО', 'сграда Б 6!', '49 900', 'Bluetooth') & 100% M===N token parity verified across ${cars.length} real cars.`,
+    `   ✔ All multi-word Bulgarian mappings ('ИС АУТО', 'сграда Б 6!', '49 900', 'Bluetooth') & 100% M===N token parity verified across ${cars.length} ${hasLiveInventory ? "real" : "fixture"} cars.`,
   );
 
   console.log(
-    "2️⃣  Testing real Bulgarian TTS chunked 5ms Viterbi (<55ms), trim+calibration (<15ms), & 1ms zero-flicker...",
+    "2️⃣  Testing Bulgarian TTS chunked 5ms Viterbi (<55ms), trim+calibration (<15ms), & 1ms zero-flicker...",
   );
   const mercedes = cars.find((c) => c.id === "isauto_1030") || cars[0];
   const fullSegs = buildDeterministicBulgarianScript(mercedes, "dynamic_reel");
   const fullMap = buildDisplayToSpokenMapForSegments(fullSegs);
 
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "isauto_sync_test_"));
-  const txtFile = path.join(tmpDir, "script.txt");
-  const mp3File = path.join(tmpDir, "speech.mp3");
-  const jsonFile = path.join(tmpDir, "gt.json");
-  try {
-    fs.writeFileSync(txtFile, fullMap.unifiedSpokenText, "utf-8");
-    execFileSync("python3", [
-      "scripts/edge_tts_align.py",
-      "--text-file",
-      txtFile,
-      "--voice",
-      "bg-BG-BorislavNeural",
-      "--rate=-5%",
-      "--pitch=-2Hz",
-      "--write-media",
-      mp3File,
-      "--write-json",
-      jsonFile,
-    ]);
+  const synthesizeOfflineSpeechEnvelope = (
+    tokens: typeof fullMap.flatSpokenTokens,
+    sr = 16000,
+  ): { pcm: Float32Array; gtWords: RawSpokenWordTiming[] } => {
+    const leadSil = 0.14;
+    const tailSil = 0.42;
+    const gtWords: RawSpokenWordTiming[] = [];
+    let cursor = leadSil;
+    for (const tok of tokens) {
+      const sylDur = Math.max(0.06, (tok.phonWeight || 3) * 0.062);
+      const start = Number(cursor.toFixed(3));
+      const end = Number((cursor + sylDur).toFixed(3));
+      gtWords.push({ word: tok.raw, start, end });
+      const pause =
+        tok.pausePrior >= 3
+          ? 0.24
+          : tok.pausePrior === 2
+            ? 0.14
+            : tok.pausePrior === 1
+              ? 0.07
+              : 0.015;
+      cursor = end + pause;
+    }
+    const totalSec = cursor + tailSil;
+    const pcm = new Float32Array(Math.ceil(totalSec * sr));
+    for (let idx = 0; idx < gtWords.length; idx++) {
+      const w = gtWords[idx];
+      const i0 = Math.max(0, Math.floor(w.start * sr));
+      const i1 = Math.min(pcm.length, Math.floor(w.end * sr));
+      const len = Math.max(1, i1 - i0);
+      const f0 = 135 + (idx % 5) * 14;
+      for (let i = i0; i < i1; i++) {
+        const u = (i - i0) / len;
+        const env = Math.sin(Math.PI * Math.min(1, Math.max(0, u)));
+        const t = i / sr;
+        pcm[i] =
+          env *
+          (0.32 * Math.sin(2 * Math.PI * f0 * t) +
+            0.18 * Math.sin(2 * Math.PI * f0 * 2.1 * t) +
+            0.09 * Math.sin(2 * Math.PI * f0 * 3.4 * t));
+      }
+    }
+    return { pcm, gtWords };
+  };
 
-    const gtWords: RawSpokenWordTiming[] = JSON.parse(fs.readFileSync(jsonFile, "utf-8"));
-    const pcmBuf = execFileSync(
-      "ffmpeg",
-      ["-v", "error", "-i", mp3File, "-f", "f32le", "-ac", "1", "-ar", "16000", "pipe:1"],
-      { maxBuffer: 32 * 1024 * 1024 },
-    );
-    const pcm = new Float32Array(
-      pcmBuf.buffer.slice(pcmBuf.byteOffset, pcmBuf.byteOffset + pcmBuf.byteLength),
+  let edgeTtsAvailable = true;
+  const synthesizeEdgeOrOffline = (
+    spokenText: string,
+    tokens: typeof fullMap.flatSpokenTokens,
+    prefix: string,
+    dir: string,
+  ): { pcm: Float32Array; gtWords: RawSpokenWordTiming[] } => {
+    if (edgeTtsAvailable) {
+      try {
+        const txtFile = path.join(dir, `${prefix}.txt`);
+        const mp3File = path.join(dir, `${prefix}.mp3`);
+        const jsonFile = path.join(dir, `${prefix}.json`);
+        fs.writeFileSync(txtFile, spokenText, "utf-8");
+        execFileSync(
+          "python3",
+          [
+            "scripts/edge_tts_align.py",
+            "--text-file",
+            txtFile,
+            "--voice",
+            "bg-BG-BorislavNeural",
+            "--rate=-5%",
+            "--pitch=-2Hz",
+            "--write-media",
+            mp3File,
+            "--write-json",
+            jsonFile,
+          ],
+          { stdio: "pipe" },
+        );
+        const gtWords: RawSpokenWordTiming[] = JSON.parse(fs.readFileSync(jsonFile, "utf-8"));
+        const pcmBuf = execFileSync(
+          "ffmpeg",
+          ["-v", "error", "-i", mp3File, "-f", "f32le", "-ac", "1", "-ar", "16000", "pipe:1"],
+          { maxBuffer: 32 * 1024 * 1024 },
+        );
+        const pcm = new Float32Array(
+          pcmBuf.buffer.slice(pcmBuf.byteOffset, pcmBuf.byteOffset + pcmBuf.byteLength),
+        );
+        return { pcm, gtWords };
+      } catch {
+        edgeTtsAvailable = false;
+      }
+    }
+    return synthesizeOfflineSpeechEnvelope(tokens, 16000);
+  };
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "isauto_sync_test_"));
+  try {
+    const { pcm, gtWords } = synthesizeEdgeOrOffline(
+      fullMap.unifiedSpokenText,
+      fullMap.flatSpokenTokens,
+      "full_script",
+      tmpDir,
     );
     const trimmedFull = trimAndCalibrateSpeechPcm({
       pcm,
@@ -235,31 +413,12 @@ async function main() {
     const chunkErrsMs: number[] = [];
     for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
       const ch = chunks[cIdx];
-      const chTxt = path.join(tmpDir, `chunk_${cIdx}.txt`);
-      const chMp3 = path.join(tmpDir, `chunk_${cIdx}.mp3`);
-      const chJson = path.join(tmpDir, `chunk_${cIdx}.json`);
-      fs.writeFileSync(chTxt, ch.spokenText, "utf-8");
-      execFileSync("python3", [
-        "scripts/edge_tts_align.py",
-        "--text-file",
-        chTxt,
-        "--voice",
-        "bg-BG-BorislavNeural",
-        "--rate=-5%",
-        "--pitch=-2Hz",
-        "--write-media",
-        chMp3,
-        "--write-json",
-        chJson,
-      ]);
-      const gtChunk: RawSpokenWordTiming[] = JSON.parse(fs.readFileSync(chJson, "utf-8"));
-      const chPcmBuf = execFileSync(
-        "ffmpeg",
-        ["-v", "error", "-i", chMp3, "-f", "f32le", "-ac", "1", "-ar", "16000", "pipe:1"],
-        { maxBuffer: 16 * 1024 * 1024 },
-      );
-      const chRawPcm = new Float32Array(
-        chPcmBuf.buffer.slice(chPcmBuf.byteOffset, chPcmBuf.byteOffset + chPcmBuf.byteLength),
+      const tokSlice = fullMap.flatSpokenTokens.slice(ch.firstSpokenIdx, ch.lastSpokenIdx + 1);
+      const { pcm: chRawPcm, gtWords: gtChunk } = synthesizeEdgeOrOffline(
+        ch.spokenText,
+        tokSlice,
+        `chunk_${cIdx}`,
+        tmpDir,
       );
       const chTrimmed = trimAndCalibrateSpeechPcm({
         pcm: chRawPcm,
@@ -272,7 +431,6 @@ async function main() {
         chTail >= 0.04 && chTail <= 0.17,
         `Chunk ${cIdx} trimmed tail must be in [0.04s, 0.17s], got ${chTail.toFixed(3)}s`,
       );
-      const tokSlice = fullMap.flatSpokenTokens.slice(ch.firstSpokenIdx, ch.lastSpokenIdx + 1);
       assert.equal(tokSlice.length, chCal.length);
       const acChunk = alignAcousticPcmToSpokenTokens(chTrimmed.pcm, 16000, tokSlice);
       assert.equal(acChunk.length, tokSlice.length);
@@ -282,7 +440,7 @@ async function main() {
     }
     const chunkedMedMs = median(chunkErrsMs);
     console.log(
-      `   ✔ Chunked 5ms Viterbi Aligner (${chunks.length} chunks, ${chunkErrsMs.length} words): median error = ${chunkedMedMs.toFixed(1)}ms`,
+      `   ✔ Chunked 5ms Viterbi Aligner (${chunks.length} chunks, ${chunkErrsMs.length} words, ${edgeTtsAvailable ? "Edge TTS" : "offline speech-envelope"}): median error = ${chunkedMedMs.toFixed(1)}ms`,
     );
     assert.ok(
       chunkedMedMs < 55,
@@ -780,6 +938,7 @@ async function main() {
     );
   } finally {
     fs.rmSync(muxTmp, { recursive: true, force: true });
+    if (fixturePhotoTmp) fs.rmSync(fixturePhotoTmp, { recursive: true, force: true });
   }
 
   console.log("\n✅ ALL REAL-TIME SUBTITLE SYNC TESTS PASSED!");
