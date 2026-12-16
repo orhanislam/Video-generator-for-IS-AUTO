@@ -3439,6 +3439,8 @@ export function buildAllClipsTimeline(params: {
       overrideTrimRange?: { startSec: number; endSec: number };
       overrideSpeed?: number;
       isContinuationCut?: boolean;
+      ignoreManualTrim?: boolean;
+      ignoreClipCustomSpeed?: boolean;
       altCropOffset?: number;
       avoidRanges?: ReadonlyArray<{ startSec: number; endSec: number }>;
     },
@@ -3462,6 +3464,7 @@ export function buildAllClipsTimeline(params: {
         return round2(clamp(opts.overrideSpeed, 0.25, 3.0));
       }
       if (
+        !opts?.ignoreClipCustomSpeed &&
         typeof clip.customSpeed === "number" &&
         Number.isFinite(clip.customSpeed) &&
         clip.customSpeed >= 0.25 &&
@@ -3473,15 +3476,20 @@ export function buildAllClipsTimeline(params: {
     };
     const manualSpeed = resolveManualSpeed();
 
-    const userMinStart = clamp(clip.trimStartSec, 0, Math.max(0, clip.duration - 0.3));
-    const userMaxEnd = clamp(
-      clip.trimEndSec > userMinStart + 0.25 ? clip.trimEndSec : clip.duration,
-      userMinStart + 0.3,
-      clip.duration,
-    );
+    const userMinStart = opts?.ignoreManualTrim
+      ? 0
+      : clamp(clip.trimStartSec, 0, Math.max(0, clip.duration - 0.3));
+    const userMaxEnd = opts?.ignoreManualTrim
+      ? clip.duration
+      : clamp(
+          clip.trimEndSec > userMinStart + 0.25 ? clip.trimEndSec : clip.duration,
+          userMinStart + 0.3,
+          clip.duration,
+        );
     const userUntouchedTrim =
-      clip.trimStartSec <= 0.03 && Math.abs(userMaxEnd - clip.duration) <= 0.06;
-    const manualClipBounds = getManualClipTrimBounds(clip);
+      opts?.ignoreManualTrim ||
+      (clip.trimStartSec <= 0.03 && Math.abs(userMaxEnd - clip.duration) <= 0.06);
+    const manualClipBounds = opts?.ignoreManualTrim ? null : getManualClipTrimBounds(clip);
     const effectiveOverrideBounds =
       opts?.overrideTrimRange &&
       opts.overrideTrimRange.endSec > opts.overrideTrimRange.startSec + 0.25
@@ -4553,8 +4561,9 @@ export function buildAllClipsTimeline(params: {
         );
         const lockedSlot =
           !cSlot.isCover && (cSlot.featureKey !== null || planRows.length > 0 || hasManualEntryTrim);
-        // Allow smooth slow-mo down to 0.45x on engine intro cover too so it stays ONE single hero shot
-        const minFitSpeed = lockedSlot || cSlot.isCover ? 0.45 : 0.74;
+        // Allow smooth slow-mo down to 0.28x on engine intro cover too so it stays ONE single hero shot
+        // ending at the exact millisecond Row #1 and its narrator begin!
+        const minFitSpeed = cSlot.isCover ? 0.28 : lockedSlot ? 0.45 : 0.74;
         for (const entry of cSlot.entries) {
           // Guarantee every primary uploaded clip plays for a full clear showcase duration (never chopped to 0.6s!)
           const minPrimaryOutDur =
@@ -4563,15 +4572,19 @@ export function buildAllClipsTimeline(params: {
               : 0.55;
           const targetEntryOutDur = Math.max(rawPerEntryDur, minPrimaryOutDur);
 
-          // Request enough source span up front so a single smooth pass covers `targetEntryOutDur` without duplicate jump cuts
-          const entryManualSpeed =
-            entry.overrideSpeed ??
-            (typeof entry.clip.customSpeed === "number" &&
-            Number.isFinite(entry.clip.customSpeed) &&
-            entry.clip.customSpeed >= 0.25 &&
-            entry.clip.customSpeed <= 3.0
-              ? round2(clamp(entry.clip.customSpeed, 0.25, 3.0))
-              : undefined);
+          // Request enough source span up front so a single smooth pass covers `targetEntryOutDur` without duplicate jump cuts.
+          // For `cSlot.isCover` (Engine Intro Cover), NEVER inherit the user's per-row `clip.customSpeed` or
+          // `clip.manualTrimLocked`, otherwise the intro ends too early/late relative to `narratorStartSec` and
+          // shifts Row #1's subtitles!
+          const entryManualSpeed = cSlot.isCover
+            ? undefined
+            : (entry.overrideSpeed ??
+              (typeof entry.clip.customSpeed === "number" &&
+              Number.isFinite(entry.clip.customSpeed) &&
+              entry.clip.customSpeed >= 0.25 &&
+              entry.clip.customSpeed <= 3.0
+                ? round2(clamp(entry.clip.customSpeed, 0.25, 3.0))
+                : undefined));
           const desiredSrcSpan =
             entryManualSpeed !== undefined
               ? clamp(
@@ -4579,20 +4592,24 @@ export function buildAllClipsTimeline(params: {
                   0.45,
                   Math.max(0.45, entry.clip.duration - 0.14),
                 )
-              : clamp(
-                  Math.max(targetEntryOutDur * 0.92, idealBrollSpanSec * 0.75),
-                  0.85,
-                  Math.max(0.85, entry.clip.duration - 0.14),
-                );
+              : cSlot.isCover
+                ? clamp(targetEntryOutDur, 0.55, Math.max(0.55, entry.clip.duration - 0.12))
+                : clamp(
+                    Math.max(targetEntryOutDur * 0.92, idealBrollSpanSec * 0.75),
+                    0.85,
+                    Math.max(0.85, entry.clip.duration - 0.14),
+                  );
           const priorRanges = usedSourceRangesByClip.get(entry.clip.clipIndex);
           const built = buildStandardClipSegments(entry.clip, {
             desiredSpanSec: desiredSrcSpan,
             anchorKeyframeSec: entry.anchorSec,
             overrideZone: entry.zone,
             overrideShotTag: entry.shotTag,
-            overrideTrimRange: entry.overrideTrimRange,
+            overrideTrimRange: cSlot.isCover ? undefined : entry.overrideTrimRange,
             overrideSpeed: entryManualSpeed,
             isContinuationCut: entry.isContinuation,
+            ignoreManualTrim: cSlot.isCover,
+            ignoreClipCustomSpeed: cSlot.isCover,
             altCropOffset: entry.isContinuation
               ? continuationCounter++ % 2 === 0
                 ? 0.06
@@ -4614,11 +4631,17 @@ export function buildAllClipsTimeline(params: {
               seg.narrationSlot = ci;
             }
             let rawSpan = Math.max(0.4, seg.endSec - seg.startSec);
+            // If `cSlot.isCover` selected a longer source span than `targetEntryOutDur`, trim cleanly
+            // to `targetEntryOutDur` so the Engine Intro ends at the EXACT millisecond Row #1 starts!
+            if (cSlot.isCover && rawSpan > targetEntryOutDur + 0.05) {
+              seg.endSec = round2(Math.min(entry.clip.duration, seg.startSec + targetEntryOutDur));
+              rawSpan = Math.max(0.4, seg.endSec - seg.startSec);
+            }
             // If `targetEntryOutDur` needs more seconds than `rawSpan / speed`, first expand `seg` cleanly
             // within the clip's steady bounds BEFORE ever adding a duplicate jump cut!
             // NEVER expand outside user-locked [От, До] trim bounds!
             const expandTriggerSpeed = seg.manualSpeedLocked ? seg.speed : 0.78;
-            const expandFillSpeed = seg.manualSpeedLocked ? seg.speed : 0.84;
+            const expandFillSpeed = seg.manualSpeedLocked ? seg.speed : cSlot.isCover ? 0.96 : 0.84;
             if (
               targetEntryOutDur > rawSpan / expandTriggerSpeed + 0.18 &&
               !seg.hasHumanSpeech &&
@@ -4645,7 +4668,8 @@ export function buildAllClipsTimeline(params: {
             // Fit output duration of `seg` to `targetEntryOutDur` within smooth B-roll speed bounds,
             // EXCEPT when the user explicitly locked Slow-Mo / Fast-Mo speed for this shot or clip!
             if (!seg.manualSpeedLocked) {
-              const fittedSpeed = clamp(rawSpan / Math.max(0.45, targetEntryOutDur), minFitSpeed, 1.22);
+              const maxFitSpeed = cSlot.isCover ? 1.5 : 1.22;
+              const fittedSpeed = clamp(rawSpan / Math.max(0.45, targetEntryOutDur), minFitSpeed, maxFitSpeed);
               seg.speed = round2(fittedSpeed);
             }
             seg.transitionIn = rawSegments.length === 0 ? "none" : seg.transitionIn;
@@ -4658,7 +4682,8 @@ export function buildAllClipsTimeline(params: {
           // (or same-clip fresh slices when locked to a specific detail!) — EXCEPT NEVER duplicate a shot
           // whose [От, До] trim the user explicitly marked manually!
           const hasExplicitEntryTrim =
-            Boolean(entry.overrideTrimRange) || getManualClipTrimBounds(entry.clip) !== null;
+            !cSlot.isCover &&
+            (Boolean(entry.overrideTrimRange) || getManualClipTrimBounds(entry.clip) !== null);
           let rem = hasExplicitEntryTrim ? 0 : targetEntryOutDur - entryAllocatedOut;
           let padGuard = 0;
           const sameZonePool = brollClips.filter(
@@ -4795,11 +4820,18 @@ export function buildAllClipsTimeline(params: {
     let deficit = targetBody - calcBodyDur();
 
     // Pass 1: Extend non-speech B-roll trims outward while preserving head/tail button-shake safety margins!
-    // NEVER alter segments locked by the user's explicit [От, До] selection!
+    // NEVER alter segments locked by the user's explicit [От, До] selection OR the opening Engine Intro cover!
     if (deficit > 0.25) {
       for (const seg of rawSegments) {
         if (deficit <= 0.1) break;
-        if (seg.hasHumanSpeech || seg.audioRole === "car_sound" || seg.lockedTrimBounds) continue;
+        if (
+          seg.hasHumanSpeech ||
+          seg.audioRole === "car_sound" ||
+          seg.isEngineIntroCover ||
+          seg.lockedTrimBounds
+        ) {
+          continue;
+        }
         const clip = enabledClips.find((c) => c.clipIndex === seg.clipIndex);
         if (!clip) continue;
         const safeHead = clip.duration >= 2.2 ? 0.2 : 0;
@@ -4819,12 +4851,19 @@ export function buildAllClipsTimeline(params: {
     }
 
     // Pass 2: Smooth luxury slow-motion (down to 0.74x) on non-speech B-roll if extra seconds needed
-    // NEVER alter segments whose slow-mo / fast-mo speed was explicitly chosen by the user!
+    // NEVER alter segments whose slow-mo / fast-mo speed was explicitly chosen by the user OR Engine Intro cover!
     deficit = targetBody - calcBodyDur();
     if (deficit > 0.25) {
       for (const seg of rawSegments) {
         if (deficit <= 0.1) break;
-        if (seg.hasHumanSpeech || seg.audioRole === "car_sound" || seg.manualSpeedLocked) continue;
+        if (
+          seg.hasHumanSpeech ||
+          seg.audioRole === "car_sound" ||
+          seg.isEngineIntroCover ||
+          seg.manualSpeedLocked
+        ) {
+          continue;
+        }
         const rawSpan = Math.max(0.4, seg.endSec - seg.startSec);
         const curDur = rawSpan / seg.speed;
         const minSpeed = 0.74;

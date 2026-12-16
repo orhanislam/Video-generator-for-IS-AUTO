@@ -353,6 +353,7 @@ interface NarratorPlacement {
   srcStartSec: number;
   srcEndSec: number;
   outStartSec: number;
+  playbackRate?: number;
 }
 
 const activeServerClipJobs = new Map<string, StagedServerClipJob>();
@@ -711,6 +712,7 @@ function scheduleServerNarratorPlacements(params: {
           srcStartSec: p.srcStartSec,
           srcEndSec: p.srcEndSec,
           outStartSec: p.outStartSec,
+          ...(p.playbackRate ? { playbackRate: p.playbackRate } : {}),
         })),
         wordCues: shotLocked.wordCues,
         lastNarratorEndSec: shotLocked.lastNarratorEndSec,
@@ -886,6 +888,60 @@ async function decodeSliceToMono48kWithFfmpeg(params: {
   } finally {
     await fs.unlink(rawOut).catch(() => {});
   }
+}
+
+async function timeScaleMono48kWithFfmpeg(params: {
+  pcm: Float32Array;
+  rate: number;
+  tmpDir: string;
+  tag: string;
+}): Promise<Float32Array> {
+  const safeRate = Math.max(0.5, Math.min(2.0, params.rate));
+  if (Math.abs(safeRate - 1.0) <= 0.005 || params.pcm.length < 256) return params.pcm;
+  const rawIn = path.join(params.tmpDir, `atempo_in_${params.tag}.f32`);
+  const rawOut = path.join(params.tmpDir, `atempo_out_${params.tag}.f32`);
+  try {
+    await fs.writeFile(
+      rawIn,
+      Buffer.from(params.pcm.buffer, params.pcm.byteOffset, params.pcm.byteLength),
+    );
+    await execFileAsync(
+      "ffmpeg",
+      [
+        "-y",
+        "-v",
+        "error",
+        "-f",
+        "f32le",
+        "-ac",
+        "1",
+        "-ar",
+        String(MASTER_SAMPLE_RATE),
+        "-i",
+        rawIn,
+        "-af",
+        `atempo=${safeRate.toFixed(4)}`,
+        "-f",
+        "f32le",
+        "-ac",
+        "1",
+        "-ar",
+        String(MASTER_SAMPLE_RATE),
+        rawOut,
+      ],
+      { timeout: 25_000 },
+    );
+    const buf = await fs.readFile(rawOut);
+    if (buf.byteLength >= 16) {
+      return new Float32Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength));
+    }
+  } catch {
+    // Fallback to clean linear resampling below
+  } finally {
+    await fs.unlink(rawIn).catch(() => {});
+    await fs.unlink(rawOut).catch(() => {});
+  }
+  return resampleLinearMono(params.pcm, MASTER_SAMPLE_RATE * safeRate, MASTER_SAMPLE_RATE);
 }
 
 async function writeStereo48kWav(
@@ -2707,7 +2763,9 @@ async function executeServerClipRenderPipeline(
           startSec: p.srcStartSec,
           endSec: p.srcEndSec,
           outStart: p.outStartSec,
-          outEnd: p.outStartSec + Math.max(0.05, p.srcEndSec - p.srcStartSec),
+          outEnd:
+            p.outStartSec +
+            Math.max(0.05, (p.srcEndSec - p.srcStartSec) / (p.playbackRate && p.playbackRate > 0 ? p.playbackRate : 1.0)),
         })),
       });
       narratorPlan = scheduleServerNarratorPlacements({
@@ -3013,12 +3071,24 @@ async function executeServerClipRenderPipeline(
 
     // Place Scheduled Shure SM7B Narrator Sentences
     if (ttsPcm48k && narratorPlan.placements.length > 0) {
-      for (const pl of narratorPlan.placements) {
+      for (let pi = 0; pi < narratorPlan.placements.length; pi++) {
+        const pl = narratorPlan.placements[pi];
         const s0 = Math.max(0, Math.round(pl.srcStartSec * MASTER_SAMPLE_RATE));
         const s1 = Math.min(ttsPcm48k.length, Math.round(pl.srcEndSec * MASTER_SAMPLE_RATE));
         if (s1 > s0 + 64) {
-          const slice = ttsPcm48k.subarray(s0, s1);
-          addMonoIntoStereoAt(slice, pl.outStartSec, (s1 - s0) / MASTER_SAMPLE_RATE, 0.96, true);
+          const rawSlice = ttsPcm48k.subarray(s0, s1);
+          const rate = pl.playbackRate && pl.playbackRate > 0 ? Math.max(0.5, Math.min(1.5, pl.playbackRate)) : 1.0;
+          const pacedSlice =
+            Math.abs(rate - 1.0) > 0.005
+              ? await timeScaleMono48kWithFfmpeg({
+                  pcm: rawSlice,
+                  rate,
+                  tmpDir: stagingDir,
+                  tag: `nar_${pi}`,
+                })
+              : rawSlice;
+          const outDur = ((s1 - s0) / MASTER_SAMPLE_RATE) / rate;
+          addMonoIntoStereoAt(pacedSlice, pl.outStartSec, outDur, 0.96, true);
         }
       }
     }

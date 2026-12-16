@@ -60,17 +60,20 @@ export function formatSpeedLabelBg(speed?: number | null): string {
 }
 
 /**
- * Estimates spoken duration in seconds for a Bulgarian narration block (~2.45 words/sec +
- * natural comma/sentence pauses), used as default selection length before TTS audio is synthesized.
+ * Estimates spoken duration in seconds for a Bulgarian narration block (calibrated to real
+ * Bulgarian neural TTS cadence: ~14.5 chars/sec & ~2.05 words/sec + comma/sentence pauses),
+ * used as default selection length before TTS audio is synthesized.
  */
 export function estimateRowSpeechDurationSec(text: string): number {
   const clean = (text || "").replace(/\s+/g, " ").trim();
   if (!clean) return 0;
   const words = clean.split(/\s+/).filter(Boolean).length;
   if (words === 0) return 0;
+  const chars = clean.replace(/\s+/g, "").length;
   const commas = (clean.match(/[,;:—–]/g) || []).length;
   const extraStops = Math.max(0, (clean.match(/[.!?…]/g) || []).length - 1);
-  return Math.max(0.5, Math.round((words / 2.45 + commas * 0.12 + extraStops * 0.18) * 100) / 100);
+  const baseSec = Math.max(words / 2.05, chars / 13.8);
+  return Math.max(0.5, Math.round((baseSec + commas * 0.14 + extraStops * 0.2) * 100) / 100);
 }
 
 /**
@@ -519,13 +522,180 @@ export function setShotPlanRowSpeedAndResizeTrim(
   });
 }
 
-function tokenizeWordsForTiming(text: string): string[] {
-  return text
+function normalizeDisplayAlignToken(raw: string): string {
+  return raw
     .toLowerCase()
-    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .replace(/[^\p{L}\p{N}]+/gu, "")
+    .trim();
+}
+
+function tokenizeDisplayWordsForAlign(text: string): string[] {
+  return text
     .trim()
     .split(/\s+/)
+    .map(normalizeDisplayAlignToken)
     .filter(Boolean);
+}
+
+/**
+ * Partitions `validTimings[0 .. M - 1]` strictly monotonically across `texts` (1 range per non-empty row).
+ *
+ * Uses whitespace-first display-word normalization so hyphenated Bulgarian/automotive tokens
+ * (`"21-цолови"`, `"Head-Up"`, `"360-градусова"`, `"S-Line"`, `"4-зонов"`) stay 1 token on BOTH
+ * sides (never drifting word counts) and standalone symbols (`"€"`, `"—"`) stay attached to their row.
+ */
+function partitionWordTimingsAcrossTexts(
+  texts: ReadonlyArray<string>,
+  validTimings: ReadonlyArray<WordTiming>,
+): Array<{ startIdx: number; endIdx: number } | null> | null {
+  const M = validTimings.length;
+  const nonEmpty: Array<{ rowIdx: number; toks: string[] }> = [];
+  for (let i = 0; i < texts.length; i++) {
+    const toks = tokenizeDisplayWordsForAlign(texts[i] || "");
+    if (toks.length > 0) nonEmpty.push({ rowIdx: i, toks });
+  }
+  const n = nonEmpty.length;
+  if (n === 0 || M < n) return null;
+
+  const indexedWt: Array<{ tok: string; origIdx: number }> = [];
+  for (let k = 0; k < M; k++) {
+    const tok = normalizeDisplayAlignToken(validTimings[k].word || "");
+    if (tok.length > 0) indexedWt.push({ tok, origIdx: k });
+  }
+  if (indexedWt.length < n) return null;
+
+  const tokenMatches = (wt: string, tok: string | undefined): boolean => {
+    if (!tok || !wt) return false;
+    return wt === tok || (tok.length >= 4 && wt.startsWith(tok.slice(0, 4))) || (wt.length >= 4 && tok.startsWith(wt.slice(0, 4)));
+  };
+
+  const totalRowToks = nonEmpty.reduce((acc, r) => acc + r.toks.length, 0);
+  const out: Array<{ startIdx: number; endIdx: number } | null> = new Array(texts.length).fill(null);
+
+  // Fast 100%-exact path: `validTimings` came from display-projected TTS of `joinShotPlanText`
+  // so every alphanumeric display word matches 1:1 in exact order!
+  if (indexedWt.length === totalRowToks) {
+    let flatPos = 0;
+    let exactMatches = 0;
+    for (const r of nonEmpty) {
+      for (const tok of r.toks) {
+        if (tokenMatches(indexedWt[flatPos].tok, tok)) exactMatches++;
+        flatPos++;
+      }
+    }
+    if (exactMatches / Math.max(1, totalRowToks) >= 0.85) {
+      const startOrig: number[] = new Array(n).fill(0);
+      let pos = 0;
+      for (let i = 0; i < n; i++) {
+        startOrig[i] = i === 0 ? 0 : indexedWt[pos].origIdx;
+        pos += nonEmpty[i].toks.length;
+      }
+      for (let i = 0; i < n; i++) {
+        const sIdx = startOrig[i];
+        const eIdx = i === n - 1 ? M - 1 : Math.max(sIdx, startOrig[i + 1] - 1);
+        out[nonEmpty[i].rowIdx] = { startIdx: sIdx, endIdx: eIdx };
+      }
+      return out;
+    }
+  }
+
+  // Fallback path (e.g. expanded spoken numbers like "59 880 €" -> 7 spoken Bulgarian words):
+  // multi-word anchor + previous-last-word + silence-pause + monotonic distance scorer on `indexedWt`.
+  const K = indexedWt.length;
+  const rawStarts: number[] = new Array(n).fill(0);
+  let cursorW = 0;
+  let cumWords = 0;
+
+  for (let i = 0; i < n; i++) {
+    const rw = nonEmpty[i].toks;
+    const minAllowed = i === 0 ? 0 : rawStarts[i - 1] + 1;
+    const maxAllowed = Math.max(minAllowed, K - (n - i));
+
+    if (i === 0) {
+      rawStarts[0] = 0;
+    } else {
+      const propStart = Math.round((cumWords / Math.max(1, totalRowToks)) * K);
+      const expectedStart = Math.max(minAllowed, Math.min(maxAllowed, Math.max(cursorW, propStart)));
+      const prevRw = nonEmpty[i - 1].toks;
+      const prevLastTok = prevRw.length > 0 ? prevRw[prevRw.length - 1] : undefined;
+      const firstTok = rw[0];
+      const secondTok = rw[1];
+
+      const loS = Math.max(minAllowed, Math.min(cursorW, propStart) - 6);
+      const hiS = Math.min(maxAllowed, Math.max(cursorW, propStart) + 10);
+      let bestK = expectedStart;
+      let bestScore = -1;
+
+      for (let k = loS; k <= hiS; k++) {
+        let score = 0;
+        const m0 = tokenMatches(indexedWt[k].tok, firstTok);
+        const m1 = Boolean(secondTok && k + 1 < K && tokenMatches(indexedWt[k + 1].tok, secondTok));
+        if (m0 && m1) {
+          score += 200;
+        } else if (m0 && firstTok && firstTok.length >= 3) {
+          score += 100;
+        } else if (m1 && secondTok && secondTok.length >= 3) {
+          score += 80;
+        } else if (m0 && Math.abs(k - expectedStart) <= 2) {
+          score += 40;
+        }
+        if (prevLastTok && prevLastTok.length >= 3 && k > 0 && tokenMatches(indexedWt[k - 1].tok, prevLastTok)) {
+          score += 60;
+        }
+        const curOrig = indexedWt[k].origIdx;
+        if (curOrig > 0 && validTimings[curOrig].start - validTimings[curOrig - 1].end >= 0.08) {
+          score += 35;
+        }
+        if (score > 0) {
+          const adjusted = score - Math.abs(k - expectedStart) * 8;
+          if (adjusted > bestScore) {
+            bestScore = adjusted;
+            bestK = k;
+          }
+        }
+      }
+      rawStarts[i] = bestK;
+    }
+
+    const nextMaxAllowed = i + 1 < n ? Math.max(rawStarts[i] + 1, K - (n - (i + 1))) : K - 1;
+    const expectedEnd = Math.min(
+      nextMaxAllowed - 1,
+      Math.max(rawStarts[i], rawStarts[i] + Math.max(1, rw.length) - 1),
+    );
+    let endIdx = expectedEnd;
+    const lastTok = rw.length > 0 ? rw[rw.length - 1] : undefined;
+    if (lastTok && lastTok.length >= 3) {
+      const loE = Math.max(rawStarts[i], expectedEnd - 4);
+      const hiE = Math.min(nextMaxAllowed - 1, expectedEnd + 6);
+      let bestEndDist = 1e9;
+      for (let k = loE; k <= hiE; k++) {
+        if (tokenMatches(indexedWt[k].tok, lastTok)) {
+          const dist = Math.abs(k - expectedEnd);
+          if (dist < bestEndDist) {
+            bestEndDist = dist;
+            endIdx = k;
+          }
+        }
+      }
+    }
+    cursorW = Math.min(nextMaxAllowed, Math.max(rawStarts[i] + 1, endIdx + 1));
+    cumWords += rw.length;
+  }
+
+  // Strictly monotonic ownership mapped back to original `validTimings[0 .. M - 1]`
+  const startOrig: number[] = new Array(n).fill(0);
+  for (let i = 0; i < n; i++) {
+    const minS = i === 0 ? 0 : startOrig[i - 1] + 1;
+    const maxS = Math.max(minS, M - (n - i));
+    const mapped = i === 0 ? 0 : indexedWt[Math.max(0, Math.min(K - 1, rawStarts[i]))].origIdx;
+    startOrig[i] = Math.max(minS, Math.min(maxS, mapped));
+  }
+  for (let i = 0; i < n; i++) {
+    const sIdx = startOrig[i];
+    const eIdx = i === n - 1 ? M - 1 : Math.max(sIdx, startOrig[i + 1] - 1);
+    out[nonEmpty[i].rowIdx] = { startIdx: sIdx, endIdx: eIdx };
+  }
+  return out;
 }
 
 function speechWeightForText(text: string): number {
@@ -561,7 +731,7 @@ export function resolveShotRowNarrationWindow(
   const round2 = (v: number) => Math.round(v * 100) / 100;
   const clampT = (v: number) => Math.max(0, Math.min(totalAudioDurSec, v));
 
-  // Primary: align rows sequentially against real TTS word timings
+  // Primary: align rows sequentially against real TTS word timings (hyphen- & symbol-safe!)
   const validTimings = (wordTimings || []).filter(
     (w) =>
       typeof w.start === "number" &&
@@ -571,72 +741,20 @@ export function resolveShotRowNarrationWindow(
       w.end >= w.start,
   );
   if (validTimings.length > 0) {
-    const wtWords = validTimings.map((w) => tokenizeWordsForTiming(w.word)[0] || "");
-    const rowWordsList = rows.map((r) => tokenizeWordsForTiming(r.text || ""));
-    const totalRowWords = rowWordsList.reduce((sum, arr) => sum + arr.length, 0);
-
-    if (totalRowWords > 0) {
-      let cursor = 0;
-      let cumWords = 0;
-      const ranges: Array<{ startIdx: number; endIdx: number } | null> = [];
-
-      for (let i = 0; i < rows.length; i++) {
-        const rw = rowWordsList[i];
-        if (rw.length === 0) {
-          ranges.push(null);
-          continue;
-        }
-        const expectedStart = Math.min(
-          validTimings.length - 1,
-          Math.max(cursor, Math.round((cumWords / totalRowWords) * validTimings.length)),
-        );
-        // Find best match for first word of row near expectedStart
-        const firstTok = rw[0];
-        let startIdx = expectedStart;
-        const loS = Math.max(cursor, expectedStart - 6);
-        const hiS = Math.min(validTimings.length - 1, expectedStart + 8);
-        for (let k = loS; k <= hiS; k++) {
-          if (
-            wtWords[k] === firstTok ||
-            (firstTok.length >= 4 && wtWords[k].startsWith(firstTok.slice(0, 4)))
-          ) {
-            startIdx = k;
-            break;
-          }
-        }
-        const expectedEnd = Math.min(
-          validTimings.length - 1,
-          Math.max(startIdx, startIdx + rw.length - 1),
-        );
-        const lastTok = rw[rw.length - 1];
-        let endIdx = expectedEnd;
-        const loE = Math.max(startIdx, expectedEnd - 5);
-        const hiE = Math.min(validTimings.length - 1, expectedEnd + 7);
-        for (let k = loE; k <= hiE; k++) {
-          if (
-            wtWords[k] === lastTok ||
-            (lastTok.length >= 4 && wtWords[k].startsWith(lastTok.slice(0, 4)))
-          ) {
-            endIdx = k;
-            break;
-          }
-        }
-        ranges.push({ startIdx, endIdx });
-        cursor = Math.min(validTimings.length - 1, endIdx + 1);
-        cumWords += rw.length;
-      }
-
-      const mine = ranges[rowIndex];
-      if (mine) {
-        const nextRange = ranges.slice(rowIndex + 1).find((x) => x !== null) || null;
-        const rawStart = validTimings[mine.startIdx].start;
-        const rawEnd = validTimings[mine.endIdx].end;
-        const nextStart = nextRange ? validTimings[nextRange.startIdx].start : totalAudioDurSec;
-        const startSec = clampT(Math.max(0, rawStart - 0.03));
-        const endLimit = Math.max(rawEnd + 0.04, Math.min(totalAudioDurSec, nextStart));
-        const endSec = clampT(Math.max(startSec + 0.25, Math.min(endLimit, rawEnd + 0.14)));
-        return { startSec: round2(startSec), endSec: round2(endSec), matchedByTimings: true };
-      }
+    const ranges = partitionWordTimingsAcrossTexts(
+      rows.map((r) => r.text || ""),
+      validTimings,
+    );
+    const mine = ranges ? ranges[rowIndex] : null;
+    if (mine) {
+      const nextRange = ranges!.slice(rowIndex + 1).find((x) => x !== null) || null;
+      const rawStart = validTimings[mine.startIdx].start;
+      const rawEnd = validTimings[mine.endIdx].end;
+      const nextStart = nextRange ? validTimings[nextRange.startIdx].start : totalAudioDurSec;
+      const startSec = clampT(Math.max(0, rawStart - 0.03));
+      const endLimit = Math.max(rawEnd + 0.04, Math.min(totalAudioDurSec, nextStart));
+      const endSec = clampT(Math.max(startSec + 0.25, Math.min(endLimit, rawEnd + 0.14)));
+      return { startSec: round2(startSec), endSec: round2(endSec), matchedByTimings: true };
     }
   }
 
@@ -1688,6 +1806,8 @@ export interface ShotLockedNarratorPlacement {
   srcStartSec: number;
   srcEndSec: number;
   outStartSec: number;
+  /** Optional micro-pacing rate (1.0..1.45) when a user-marked shot is slightly shorter than its spoken sentence. */
+  playbackRate?: number;
   slotIndex?: number;
 }
 
@@ -1707,15 +1827,15 @@ export interface ShotLockedNarratorSchedule {
 
 /**
  * Anchors each shot's spoken narrator audio slice & word-level subtitles directly to that shot's
- * exact on-screen start time (`seg.outStart`) on the finalized timeline.
+ * exact on-screen window (`[seg.outStart, seg.outEnd]`) on the finalized timeline.
  *
- * Prevents cumulative drift where longer user-marked trims, Slow-Mo shots, or faster-than-estimated
- * TTS voices previously caused the narrator & subtitles to speak 1+ shots AHEAD of the video in
- * FullTimelinePreviewPlayer, local rendering, and server rendering.
- *
- * Contiguous shots that require no pause are merged back into a single seamless waveform placement
- * (zero splice seams), while shots that stay on screen longer than their sentence insert a clean
- * breath pause in the inter-sentence silence gap so the next shot's text starts right on its cut.
+ * Prevents cumulative drift in BOTH directions:
+ * - When a marked shot is LONGER than its sentence: inserts a clean breath pause before the next cut
+ *   so subtitles never race ahead.
+ * - When a marked shot is SHORTER than its sentence: trims dead inter-sentence silence first (1.0x)
+ *   and applies subtle pitch-safe micro-pacing (`playbackRate` up to `1.45x`) so voice & subtitles
+ *   finish inside that shot and never cascade late onto later shots.
+ * - Contiguous shots that already match TTS pace merge back into a single seamless waveform placement.
  */
 export function buildShotLockedNarratorSchedule(params: {
   segments: ReadonlyArray<DirectorCutSegment>;
@@ -1832,111 +1952,14 @@ export function buildShotLockedNarratorSchedule(params: {
 
   let partitionedByTimings = false;
   if (validTimings.length >= n) {
-    const wtWords = validTimings.map((w) => tokenizeWordsForTiming(w.word)[0] || "");
-    const rowWordsList = spokenSpans.map((sp) => tokenizeWordsForTiming(sp.text));
-    const totalRowWords = rowWordsList.reduce((acc, arr) => acc + arr.length, 0);
-
-    const tokenMatches = (wt: string, tok: string | undefined): boolean => {
-      if (!tok || !wt) return false;
-      return wt === tok || (tok.length >= 4 && wt.startsWith(tok.slice(0, 4)));
-    };
-
-    if (totalRowWords > 0) {
-      const M = validTimings.length;
-      const rawStarts: number[] = new Array(n).fill(0);
-      let cursorW = 0;
-      let cumWords = 0;
-
+    const ranges = partitionWordTimingsAcrossTexts(
+      spokenSpans.map((sp) => sp.text),
+      validTimings,
+    );
+    if (ranges && ranges.every((r) => r !== null)) {
       for (let i = 0; i < n; i++) {
-        const rw = rowWordsList[i];
-        const minAllowed = i === 0 ? 0 : rawStarts[i - 1] + 1;
-        const maxAllowed = Math.max(minAllowed, M - (n - i));
-
-        if (i === 0) {
-          rawStarts[0] = 0;
-        } else {
-          const propStart = Math.round((cumWords / totalRowWords) * M);
-          const expectedStart = Math.max(minAllowed, Math.min(maxAllowed, Math.max(cursorW, propStart)));
-          const prevRw = rowWordsList[i - 1];
-          const prevLastTok = prevRw.length > 0 ? prevRw[prevRw.length - 1] : undefined;
-          const firstTok = rw[0];
-          const secondTok = rw[1];
-
-          const loS = Math.max(minAllowed, Math.min(cursorW, propStart) - 6);
-          const hiS = Math.min(maxAllowed, Math.max(cursorW, propStart) + 10);
-          let bestK = expectedStart;
-          let bestScore = -1;
-
-          for (let k = loS; k <= hiS; k++) {
-            let score = 0;
-            const m0 = tokenMatches(wtWords[k], firstTok);
-            const m1 = Boolean(secondTok && k + 1 < M && tokenMatches(wtWords[k + 1], secondTok));
-            if (m0 && m1) {
-              score += 200;
-            } else if (m0 && firstTok && firstTok.length >= 3) {
-              score += 100;
-            } else if (m1 && secondTok && secondTok.length >= 3) {
-              score += 80;
-            } else if (m0 && Math.abs(k - expectedStart) <= 2) {
-              score += 40;
-            }
-            if (prevLastTok && prevLastTok.length >= 3 && k > 0 && tokenMatches(wtWords[k - 1], prevLastTok)) {
-              score += 60;
-            }
-            if (k > 0 && validTimings[k].start - validTimings[k - 1].end >= 0.08) {
-              score += 35;
-            }
-            if (score > 0) {
-              const adjusted = score - Math.abs(k - expectedStart) * 8;
-              if (adjusted > bestScore) {
-                bestScore = adjusted;
-                bestK = k;
-              }
-            }
-          }
-          rawStarts[i] = bestK;
-        }
-
-        // Advance cursor estimate conservatively so short/repeated words can never overshoot later shots
-        const nextMaxAllowed = i + 1 < n ? Math.max(rawStarts[i] + 1, M - (n - (i + 1))) : M - 1;
-        const expectedEnd = Math.min(
-          nextMaxAllowed - 1,
-          Math.max(rawStarts[i], rawStarts[i] + Math.max(1, rw.length) - 1),
-        );
-        let endIdx = expectedEnd;
-        const lastTok = rw.length > 0 ? rw[rw.length - 1] : undefined;
-        if (lastTok && lastTok.length >= 3) {
-          const loE = Math.max(rawStarts[i], expectedEnd - 4);
-          const hiE = Math.min(nextMaxAllowed - 1, expectedEnd + 6);
-          let bestEndDist = 1e9;
-          for (let k = loE; k <= hiE; k++) {
-            if (tokenMatches(wtWords[k], lastTok)) {
-              const dist = Math.abs(k - expectedEnd);
-              if (dist < bestEndDist) {
-                bestEndDist = dist;
-                endIdx = k;
-              }
-            }
-          }
-        }
-        cursorW = Math.min(nextMaxAllowed, Math.max(rawStarts[i] + 1, endIdx + 1));
-        cumWords += rw.length;
-      }
-
-      // Guaranteed strictly monotonic non-empty word ownership across [0 .. M - 1]
-      const wStart: number[] = new Array(n).fill(0);
-      const wEnd: number[] = new Array(n).fill(M - 1);
-      for (let i = 0; i < n; i++) {
-        const minS = i === 0 ? 0 : wStart[i - 1] + 1;
-        const maxS = Math.max(minS, M - (n - i));
-        wStart[i] = Math.max(minS, Math.min(maxS, rawStarts[i]));
-      }
-      for (let i = 0; i < n; i++) {
-        wEnd[i] = i === n - 1 ? M - 1 : Math.max(wStart[i], wStart[i + 1] - 1);
-      }
-
-      for (let i = 0; i < n; i++) {
-        for (let wi = wStart[i]; wi <= wEnd[i]; wi++) {
+        const rg = ranges[i]!;
+        for (let wi = rg.startIdx; wi <= rg.endIdx; wi++) {
           sliceWords[i].push(validTimings[wi]);
         }
       }
@@ -1972,15 +1995,42 @@ export function buildShotLockedNarratorSchedule(params: {
   }
 
   if (!partitionedByTimings) {
+    // When TTS `wordTimings` are not yet available (e.g. Full Player preview before pressing Play),
+    // lay out each shot's subtitle cues directly inside its exact on-screen `[outStart, outEnd]`
+    // so clicking or scrubbing to ANY marked shot always previews THAT shot's exact words!
     const weights = spokenSpans.map((sp) => speechWeightForText(sp.text));
     const totalW = Math.max(1, weights.reduce((a, b) => a + b, 0));
-    let acc = 0;
+    const previewPlacements: ShotLockedNarratorPlacement[] = [];
+    const previewCues: ShotLockedWordCue[] = [];
+    let accW = 0;
+    let cursor = narratorStartSec;
+
     for (let i = 0; i < n; i++) {
-      sliceSrcStart[i] = clampSrc((acc / totalW) * totalAudioDurSec);
-      acc += weights[i];
-      sliceSrcEnd[i] = i === n - 1 ? totalAudioDurSec : clampSrc((acc / totalW) * totalAudioDurSec);
-      const rawWords = spokenSpans[i].text.split(/\s+/).filter(Boolean);
-      const spanDur = Math.max(0.05, sliceSrcEnd[i] - sliceSrcStart[i]);
+      const srcS = clampSrc((accW / totalW) * totalAudioDurSec);
+      accW += weights[i];
+      const srcE = i === n - 1 ? totalAudioDurSec : clampSrc((accW / totalW) * totalAudioDurSec);
+      const srcDur = Math.max(0.05, srcE - srcS);
+      const span = spokenSpans[i];
+
+      const shotStart =
+        i === 0
+          ? Math.max(narratorStartSec, span.outStart + (span.outStart < 0.05 ? 0.05 : 0.04))
+          : Math.max(cursor, span.outStart + 0.04);
+      const outStart = pushPastBlocks(shotStart, Math.min(srcDur, Math.max(0.25, span.outEnd - shotStart)));
+      const slotAvail = Math.max(0.25, span.outEnd - outStart - 0.04);
+      const rate = srcDur > slotAvail + 0.08 ? r3(Math.min(1.45, srcDur / slotAvail)) : 1.0;
+      const outDur = r3(srcDur / rate);
+      const cueWindow = Math.min(slotAvail, Math.max(0.2, outDur));
+
+      previewPlacements.push({
+        srcStartSec: r4(srcS),
+        srcEndSec: r4(srcE),
+        outStartSec: r4(outStart),
+        ...(rate > 1.005 ? { playbackRate: rate } : {}),
+        slotIndex: i,
+      });
+
+      const rawWords = span.text.split(/\s+/).filter(Boolean);
       const wWeights = rawWords.map((w) => {
         const pause = /[.!?…]$/.test(w) ? 5 : /[,;:—–]$/.test(w) ? 2.5 : 0;
         return Math.max(2, w.length) + pause;
@@ -1988,29 +2038,36 @@ export function buildShotLockedNarratorSchedule(params: {
       const sumWW = Math.max(1, wWeights.reduce((a, b) => a + b, 0));
       let wCur = 0;
       for (let wi = 0; wi < rawWords.length; wi++) {
-        const ws = sliceSrcStart[i] + (wCur / sumWW) * spanDur;
+        const ws = outStart + (wCur / sumWW) * cueWindow;
         wCur += wWeights[wi];
-        const we = sliceSrcStart[i] + (wCur / sumWW) * spanDur;
-        sliceWords[i].push({
-          word: rawWords[wi],
-          start: ws,
-          end: we,
-          zone: "exterior",
-          segmentId: `slot_${i}`,
+        const we = outStart + (wCur / sumWW) * cueWindow;
+        previewCues.push({
+          text: rawWords[wi],
+          startSec: r3(ws),
+          endSec: r3(Math.max(ws + 0.03, we)),
+          slotIndex: i,
         });
       }
+      cursor = r3(Math.min(span.outEnd, outStart + cueWindow));
     }
+
+    return {
+      placements: previewPlacements,
+      wordCues: previewCues,
+      lastNarratorEndSec: cursor,
+      alignedToShots: true,
+    };
   }
 
-  // 3. Anchor each shot's audio slice & subtitles onto its exact on-screen `outStart`!
+  // 3. Anchor each shot's audio slice & subtitles onto its exact on-screen `[outStart, outEnd]`!
   const placements: ShotLockedNarratorPlacement[] = [];
   const wordCues: ShotLockedWordCue[] = [];
   let cursor = narratorStartSec;
 
   for (let i = 0; i < n; i++) {
-    const srcS = sliceSrcStart[i];
-    const srcE = sliceSrcEnd[i];
-    const sliceDur = Math.max(0, srcE - srcS);
+    const rawSrcS = sliceSrcStart[i];
+    const rawSrcE = sliceSrcEnd[i];
+    const rawSliceDur = Math.max(0, rawSrcE - rawSrcS);
     const span = spokenSpans[i];
 
     let desiredOutStart: number;
@@ -2025,39 +2082,80 @@ export function buildShotLockedNarratorSchedule(params: {
       desiredOutStart = cursor;
     }
 
-    const outStart = pushPastBlocks(Math.max(cursor, desiredOutStart), Math.max(0.05, sliceDur));
-    const shift = outStart - srcS;
+    const outStart = pushPastBlocks(Math.max(cursor, desiredOutStart), Math.max(0.05, rawSliceDur));
+    const availDur = span.outEnd - outStart - 0.03;
+    const overrunTol = i === n - 1 ? 0.15 : 0.08;
 
-    if (sliceDur > 0.02) {
+    let useSrcS = rawSrcS;
+    let useSrcE = rawSrcE;
+    let rate = 1.0;
+
+    // If this marked shot is shorter than its raw TTS slice, first trim inter-sentence dead silence
+    // (free 1.0x gain!), and if still longer apply subtle micro-pacing (`playbackRate` <= 1.45x) so
+    // BOTH voice and subtitles finish inside this shot instead of cascading late across later shots!
+    if (availDur > 0.25 && rawSliceDur > availDur + overrunTol) {
+      const words = sliceWords[i];
+      if (words.length > 0) {
+        const tightS = clampSrc(Math.max(rawSrcS, words[0].start - 0.025));
+        const tightE = clampSrc(Math.min(rawSrcE, words[words.length - 1].end + 0.045));
+        if (tightE > tightS + 0.05) {
+          useSrcS = tightS;
+          useSrcE = tightE;
+        }
+      }
+      const tightDur = Math.max(0.05, useSrcE - useSrcS);
+      if (tightDur > availDur + overrunTol) {
+        const rawRate = tightDur / availDur;
+        if (rawRate >= 1.015) {
+          rate = r3(Math.min(1.45, rawRate));
+        }
+      }
+    }
+
+    const useDur = Math.max(0, useSrcE - useSrcS);
+    const outDur = rate > 1.001 ? r3(useDur / rate) : useDur;
+
+    if (useDur > 0.02) {
       const prev = placements.length > 0 ? placements[placements.length - 1] : null;
-      const prevOutEnd = prev ? prev.outStartSec + (prev.srcEndSec - prev.srcStartSec) : -1;
+      const prevRate = prev?.playbackRate ?? 1.0;
+      const prevOutEnd = prev
+        ? prev.outStartSec + (prev.srcEndSec - prev.srcStartSec) / prevRate
+        : -1;
       if (
         prev &&
+        rate === 1.0 &&
+        prevRate === 1.0 &&
         Math.abs(outStart - prevOutEnd) <= 0.015 &&
-        Math.abs(srcS - prev.srcEndSec) <= 0.005
+        Math.abs(useSrcS - prev.srcEndSec) <= 0.005
       ) {
-        // Merge seamlessly into the previous placement when no breath pause is needed
-        prev.srcEndSec = r4(srcE);
+        // Merge seamlessly into the previous placement when no breath pause or speed-fit is needed
+        prev.srcEndSec = r4(useSrcE);
       } else {
         placements.push({
-          srcStartSec: r4(srcS),
-          srcEndSec: r4(srcE),
+          srcStartSec: r4(useSrcS),
+          srcEndSec: r4(useSrcE),
           outStartSec: r4(outStart),
+          ...(rate > 1.001 ? { playbackRate: rate } : {}),
           slotIndex: i,
         });
       }
     }
 
+    const sliceOutEnd = r3(outStart + outDur);
     for (const wt of sliceWords[i]) {
+      const relS = Math.max(0, wt.start - useSrcS) / rate;
+      const relE = Math.max(relS + 0.03, (wt.end - useSrcS) / rate);
+      const wStart = r3(outStart + relS);
+      const wEnd = r3(Math.min(Math.max(wStart + 0.03, sliceOutEnd), outStart + relE));
       wordCues.push({
         text: wt.word,
-        startSec: r3(Math.max(outStart, wt.start + shift)),
-        endSec: r3(Math.max(outStart + 0.03, wt.end + shift)),
+        startSec: wStart,
+        endSec: wEnd,
         slotIndex: i,
       });
     }
 
-    cursor = r3(outStart + sliceDur);
+    cursor = sliceOutEnd;
   }
 
   return {

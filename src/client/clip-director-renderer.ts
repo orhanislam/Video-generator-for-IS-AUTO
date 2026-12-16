@@ -294,6 +294,7 @@ export function scheduleSampleLockedNarratorPlacements(params: {
           srcStartSec: p.srcStartSec,
           srcEndSec: p.srcEndSec,
           outStartSec: p.outStartSec,
+          ...(p.playbackRate ? { playbackRate: p.playbackRate } : {}),
         })),
         wordCues: shotLocked.wordCues,
         lastNarratorEndSec: shotLocked.lastNarratorEndSec,
@@ -403,7 +404,8 @@ export function measureNarratorAudibilityInMix(
   let count = 0;
   for (const p of placements) {
     const s0 = Math.max(0, Math.floor(p.outStartSec * sr));
-    const dur = Math.max(0, p.srcEndSec - p.srcStartSec);
+    const rate = p.playbackRate && p.playbackRate > 0 ? p.playbackRate : 1.0;
+    const dur = Math.max(0, p.srcEndSec - p.srcStartSec) / rate;
     const s1 = Math.min(ch0.length, Math.floor((p.outStartSec + dur) * sr));
     for (let i = s0; i < s1; i += 4) {
       const v = (ch0[i] + ch1[i]) * 0.5;
@@ -4942,7 +4944,9 @@ export async function renderUnifiedClipVideo(
           startSec: p.srcStartSec,
           endSec: p.srcEndSec,
           outStart: p.outStartSec,
-          outEnd: p.outStartSec + Math.max(0.05, p.srcEndSec - p.srcStartSec),
+          outEnd:
+            p.outStartSec +
+            Math.max(0.05, (p.srcEndSec - p.srcStartSec) / (p.playbackRate && p.playbackRate > 0 ? p.playbackRate : 1.0)),
         })),
       });
       narratorPlan = scheduleSampleLockedNarratorPlacements({

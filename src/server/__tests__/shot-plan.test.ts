@@ -1903,6 +1903,175 @@ function testNoHiddenSecondaryClipsAndEngineIntroPreservesRow1Subtitles() {
   console.log("   ✔ Zero hidden secondary clips, Engine Intro keeps Row #1..#4 1:1 synced, and auto_smart starts narrator on Row #1!");
 }
 
+function testEngineIntroCoverLockShortShotPacingAndHyphenSafeSubtitles() {
+  console.log("23. Engine Intro cover ignores per-row clip trim/speed, short shots never cascade-lag subtitles & hyphen/symbol words stay 1:1...");
+
+  // 23A: All exterior clips carry user per-row manual trim (9.4-10.5s = 1.1s) + 0.35x Slow-Mo (= 3.14s),
+  // while Engine Intro sound is 4.5s (`narratorStartSec = 4.72s`).
+  // Engine Intro Cover (`segments[0]`) MUST ignore those per-row clip overrides and end RIGHT at `narratorStartSec` (~4.72s)!
+  const manualTrimmedClips = Array.from({ length: 4 }, (_, idx) =>
+    makeClip(idx, {
+      duration: 10.5,
+      zone: idx < 3 ? "exterior" : "interior",
+      shotTag: idx === 0 ? "ext_front_hero" : idx === 1 ? "ext_wheel" : idx === 2 ? "ext_rear_34" : "int_hud",
+      trimStartSec: 9.4,
+      trimEndSec: 10.5,
+      manualTrimLocked: true,
+      customSpeed: 0.35,
+    }),
+  );
+
+  // Hyphenated + symbol automotive rows ("21-цолови", "Head-Up", "360-градусови", "59 880 €")
+  const rows: ShotPlanRow[] = [
+    {
+      id: "h1",
+      clipIds: ["clip_0"],
+      text: "Агресивната S-Line визия отпред веднага привлича погледа.",
+      autoText: "Агресивната S-Line визия отпред веднага привлича погледа.",
+      trimStartSec: 0.5,
+      trimEndSec: 3.5, // 3.0s marked shot
+      speed: 1.0,
+    },
+    {
+      id: "h2",
+      clipIds: ["clip_1"],
+      text: "21-цолови джанти и керамични спирачки подчертават спортния характер.",
+      autoText: "21-цолови джанти и керамични спирачки подчертават спортния характер.",
+      trimStartSec: 1.0,
+      trimEndSec: 2.26, // 1.26 / 0.35 = 3.6s marked shot
+      speed: 0.35,
+    },
+    {
+      id: "h3",
+      clipIds: ["clip_2"],
+      text: "Отзад с 360-градусови камери колата изглежда внушително.",
+      autoText: "Отзад с 360-градусови камери колата изглежда внушително.",
+      trimStartSec: 7.0,
+      trimEndSec: 9.8, // 2.8s marked shot
+      speed: 1.0,
+    },
+    {
+      id: "h4",
+      clipIds: ["clip_3"],
+      text: "Head-Up дисплей, 4-зонов климатроник — цена 59 880 €.",
+      autoText: "Head-Up дисплей, 4-зонов климатроник — цена 59 880 €.",
+      trimStartSec: 2.0,
+      trimEndSec: 5.2, // 3.2s marked shot
+      speed: 1.0,
+    },
+  ];
+
+  // Build display-projected wordTimings where EVERY sentence is ~25% LONGER than its marked shot
+  // (3.85s, 4.45s, 3.50s, 3.90s vs marked 3.0s, 3.6s, 2.8s, 3.2s) + 0.24s inter-sentence silence!
+  const targetSpeechDurs = [3.85, 4.45, 3.5, 3.9];
+  const wordTimings: WordTiming[] = [];
+  let wtCur = 0.06;
+  for (let ri = 0; ri < rows.length; ri++) {
+    const rawWords = rows[ri].text.split(/\s+/).filter(Boolean);
+    const step = targetSpeechDurs[ri] / rawWords.length;
+    for (const w of rawWords) {
+      wordTimings.push({
+        word: w,
+        start: Number(wtCur.toFixed(3)),
+        end: Number((wtCur + step * 0.88).toFixed(3)),
+        zone: ri < 3 ? "exterior" : "interior",
+        segmentId: "tts_all",
+      });
+      wtCur += step;
+    }
+    wtCur += 0.24;
+  }
+  const realTtsDur = Number((wtCur + 0.1).toFixed(2));
+
+  const tl = buildAllClipsTimeline({
+    clips: manualTrimmedClips,
+    voiceConfig: DEFAULT_VOICE_MIX_CONFIG,
+    carSoundConfig: {
+      ...DEFAULT_CAR_SOUND_CONFIG,
+      enabled: true,
+      placement: "intro_hook",
+      durationSec: 6.0,
+      trimStartSec: 0.5,
+      trimEndSec: 5.0, // 4.5s engine startup + rev -> narratorStartSec = 4.72s
+      detectedStartupSec: 0.5,
+      detectedFirstGasSec: 2.5,
+    },
+    ttsDurationSec: realTtsDur,
+    outroEnabled: false,
+    voiceoverText: joinShotPlanText(rows),
+    shotPlan: toEngineShotPlan(rows, manualTrimmedClips),
+    wordTimings,
+  });
+
+  assert.equal(tl.segments.length, 5, "Expected 1 Engine Intro cover + 4 marked shots");
+  assert.equal(tl.segments[0].isEngineIntroCover, true, "Segment 0 must be Engine Intro cover");
+  assert.ok(tl.narratorStartSec !== null && tl.narratorStartSec >= 4.65);
+  assert.ok(
+    Math.abs(tl.segments[0].outEnd - tl.narratorStartSec!) <= 0.12,
+    `Engine Intro cover outEnd (${tl.segments[0].outEnd}s) must align tightly with narratorStartSec (${tl.narratorStartSec}s), NOT inherit 3.14s clip trim!`,
+  );
+
+  // 23B & 23C: Verify EVERY shot's voice & subtitles stay strictly INSIDE its marked `[outStart, outEnd]`
+  // with zero bleed into the next shot and exact hyphen/symbol word ownership!
+  const sched = buildShotLockedNarratorSchedule({
+    segments: tl.segments,
+    narratorStartSec: tl.narratorStartSec,
+    totalAudioDurSec: realTtsDur,
+    wordTimings,
+    shotPlanRows: rows,
+  });
+  assert.equal(sched.alignedToShots, true);
+  assert.equal(sched.wordCues.length, wordTimings.length, "All words incl. hyphenated & € preserved");
+  assert.ok(
+    sched.placements.some((p) => (p.playbackRate ?? 1.0) > 1.02 && (p.playbackRate ?? 1.0) <= 1.45),
+    "Shorter marked shots should engage subtle playbackRate micro-pacing (<=1.45x)",
+  );
+
+  const spokenSegs = tl.segments.filter((s) => !s.isEngineIntroCover);
+  for (let ri = 0; ri < rows.length; ri++) {
+    const seg = spokenSegs[ri];
+    const cues = sched.wordCues.filter((c) => c.slotIndex === ri);
+    assert.ok(cues.length > 0, `Shot #${ri + 1} must have word cues`);
+    const expectedFirst = rows[ri].text.split(/\s+/)[0];
+    const expectedLast = rows[ri].text.split(/\s+/).slice(-1)[0];
+    assert.equal(cues[0].text, expectedFirst, `Shot #${ri + 1} first word mismatch`);
+    assert.equal(cues[cues.length - 1].text, expectedLast, `Shot #${ri + 1} last word mismatch`);
+    assert.ok(
+      cues[0].startSec >= seg.outStart - 0.05 && cues[0].startSec <= seg.outStart + 0.25,
+      `Shot #${ri + 1} subtitle start (${cues[0].startSec}s) must lock to shot cut (${seg.outStart}s)!`,
+    );
+    assert.ok(
+      cues[cues.length - 1].endSec <= seg.outEnd + 0.05,
+      `Shot #${ri + 1} subtitle end (${cues[cues.length - 1].endSec}s) must finish inside shot end (${seg.outEnd}s) without bleeding!`,
+    );
+
+    // Also verify Modal Trimmer resolveShotRowNarrationWindow stays exact on hyphenated/symbol rows
+    const modalWin = resolveShotRowNarrationWindow(rows, ri, realTtsDur, wordTimings);
+    assert.ok(modalWin && modalWin.matchedByTimings, `Modal window for row #${ri + 1} must match by timings`);
+  }
+
+  // 23D: Pre-TTS preview mode (`wordTimings: []`) must STILL keep every shot's preview subtitles inside `[outStart, outEnd]`!
+  const previewSched = buildShotLockedNarratorSchedule({
+    segments: tl.segments,
+    narratorStartSec: tl.narratorStartSec,
+    totalAudioDurSec: Math.max(1.5, tl.bodyDurationSec - (tl.narratorStartSec ?? 0.1) - 0.25),
+    wordTimings: [],
+    shotPlanRows: rows,
+  });
+  assert.equal(previewSched.alignedToShots, true);
+  for (let ri = 0; ri < rows.length; ri++) {
+    const seg = spokenSegs[ri];
+    const cues = previewSched.wordCues.filter((c) => c.slotIndex === ri);
+    assert.ok(cues.length > 0);
+    assert.ok(
+      cues[0].startSec >= seg.outStart - 0.05 && cues[cues.length - 1].endSec <= seg.outEnd + 0.05,
+      `Pre-TTS preview Shot #${ri + 1} [${cues[0].startSec}..${cues[cues.length - 1].endSec}s] must stay strictly inside [${seg.outStart}..${seg.outEnd}s]`,
+    );
+  }
+
+  console.log("   ✔ Engine Intro cover, short-shot micro-pacing, hyphen/symbol word alignment & pre-TTS preview sync verified!");
+}
+
 testAutoPlanCoversWholeScript();
 testUserForcedPlanWins();
 testReorderAndEditText();
@@ -1925,4 +2094,5 @@ testNearEndTrimNeverResetsToZeroAndShot6StaysAtEnd();
 testShotLockedNarratorSchedulePreventsOneShotAheadSubtitleDrift();
 testNoUnmarkedOrSilentShotsInConfirmedShotPlan();
 testNoHiddenSecondaryClipsAndEngineIntroPreservesRow1Subtitles();
+testEngineIntroCoverLockShortShotPacingAndHyphenSafeSubtitles();
 console.log("\nAll shot-plan tests passed.");

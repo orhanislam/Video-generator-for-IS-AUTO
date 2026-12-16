@@ -46,6 +46,7 @@ export interface NarratorAudioPlacement {
   srcStartSec: number;
   srcEndSec: number;
   outStartSec: number;
+  playbackRate?: number;
 }
 
 export interface DecodedMediaAudio {
@@ -1258,30 +1259,34 @@ export async function mixMasterTimelineAudio(params: {
       for (const pl of params.narratorPlacements) {
         const dur = Math.max(0.05, Math.min(ttsAudioBuffer.duration - pl.srcStartSec, pl.srcEndSec - pl.srcStartSec));
         if (dur <= 0.04) continue;
+        const rate = pl.playbackRate && pl.playbackRate > 0 ? Math.max(0.5, Math.min(1.5, pl.playbackRate)) : 1.0;
+        const outDur = dur / rate;
         const outS = Math.max(0, pl.outStartSec);
         const srcS = Math.max(0, pl.srcStartSec);
         const ttsNode = master.createBufferSource();
         ttsNode.buffer = ttsAudioBuffer;
+        ttsNode.playbackRate.value = rate;
         const ttsGain = master.createGain();
-        if (hasMultipleSlices) {
-          const fade = Math.min(0.006, dur * 0.25);
+        if (hasMultipleSlices || rate !== 1.0) {
+          const fade = Math.min(0.006, outDur * 0.25);
           ttsGain.gain.setValueAtTime(0.001, outS);
           ttsGain.gain.linearRampToValueAtTime(1.0, outS + fade);
-          ttsGain.gain.setValueAtTime(1.0, outS + Math.max(fade, dur - fade));
-          ttsGain.gain.linearRampToValueAtTime(0.001, outS + dur);
+          ttsGain.gain.setValueAtTime(1.0, outS + Math.max(fade, outDur - fade));
+          ttsGain.gain.linearRampToValueAtTime(0.001, outS + outDur);
         } else {
           ttsGain.gain.setValueAtTime(1.0, outS);
         }
         ttsNode.connect(ttsGain);
         ttsGain.connect(master.destination);
-        ttsNode.start(outS, srcS, dur);
+        ttsNode.start(outS, srcS);
+        ttsNode.stop(outS + outDur);
 
         const dst0 = Math.round(outS * MASTER_SAMPLE_RATE);
-        const outCount = Math.min(Math.round(dur * MASTER_SAMPLE_RATE), totalSamples - dst0);
+        const outCount = Math.min(Math.round(outDur * MASTER_SAMPLE_RATE), totalSamples - dst0);
         for (let k = 0; k < outCount; k++) {
           const srcIdx = Math.min(
             ttsMonoSrc.length - 1,
-            Math.max(0, Math.floor((srcS + k / MASTER_SAMPLE_RATE) * ttsSr)),
+            Math.max(0, Math.floor((srcS + (k / MASTER_SAMPLE_RATE) * rate) * ttsSr)),
           );
           voiceRefPcm[dst0 + k] += ttsMonoSrc[srcIdx];
         }

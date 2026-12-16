@@ -129,14 +129,53 @@ function buildCssGradeFilter(
 function findActiveSubtitleChunk(
   cues: ReadonlyArray<ShotLockedWordCue>,
   timelineSec: number,
+  opts?: {
+    activeSlotOrdinal?: number | null;
+    suppressSubtitles?: boolean;
+    previewFirstWhenPaused?: boolean;
+  },
 ): { words: string[]; activeWordIdx: number } | null {
-  if (cues.length === 0) return null;
-  if (timelineSec < cues[0].startSec - 0.08) return null;
-  const lastEnd = cues[cues.length - 1].endSec;
-  if (timelineSec > lastEnd + 0.35) return null;
+  if (opts?.suppressSubtitles || cues.length === 0) return null;
+
+  // When cues are shot-locked (`slotIndex !== undefined`) and we know which spoken shot is currently
+  // on screen (`activeSlotOrdinal`), restrict strictly to THAT shot's cues so trailing words from the
+  // previous shot NEVER bleed across a cut (even at `seg.outStart + 0.01s` when clicking a shot card!).
+  const hasSlotTags = cues[0].slotIndex !== undefined;
+  let searchStart = 0;
+  let searchEnd = cues.length;
+  if (hasSlotTags && typeof opts?.activeSlotOrdinal === "number") {
+    const targetSlot = opts.activeSlotOrdinal;
+    let firstIdx = -1;
+    let lastIdx = -1;
+    for (let i = 0; i < cues.length; i++) {
+      if (cues[i].slotIndex === targetSlot) {
+        if (firstIdx < 0) firstIdx = i;
+        lastIdx = i;
+      } else if (firstIdx >= 0) {
+        break;
+      }
+    }
+    if (firstIdx < 0) return null;
+    searchStart = firstIdx;
+    searchEnd = lastIdx + 1;
+  }
+
+  const chunkSize = 4;
+  if (timelineSec < cues[searchStart].startSec - 0.06) {
+    if (opts?.previewFirstWhenPaused) {
+      const chunkEnd = Math.min(searchEnd, searchStart + chunkSize);
+      return {
+        words: cues.slice(searchStart, chunkEnd).map((w) => w.text),
+        activeWordIdx: 0,
+      };
+    }
+    return null;
+  }
+  const lastEnd = cues[searchEnd - 1].endSec;
+  if (timelineSec > lastEnd + 0.25) return null;
 
   let activeIdx = -1;
-  for (let i = 0; i < cues.length; i++) {
+  for (let i = searchStart; i < searchEnd; i++) {
     if (timelineSec >= cues[i].startSec - 0.04) {
       activeIdx = i;
     } else {
@@ -148,28 +187,27 @@ function findActiveSubtitleChunk(
   // Hide cleanly during breath pauses between shots so previous shot's text doesn't linger
   // and next shot's text never appears prematurely before the shot cuts!
   const activeCue = cues[activeIdx];
-  const nextCue = cues[activeIdx + 1];
+  const nextCue = activeIdx + 1 < searchEnd ? cues[activeIdx + 1] : undefined;
   const isSlotTail =
     !nextCue ||
     (activeCue.slotIndex !== undefined &&
       nextCue.slotIndex !== undefined &&
       nextCue.slotIndex !== activeCue.slotIndex);
-  if (isSlotTail && timelineSec > activeCue.endSec + 0.28) {
+  if (isSlotTail && timelineSec > activeCue.endSec + 0.22) {
     return null;
   }
 
   // Group into 4-word chunks strictly within the same shot slot so chunks never bleed across shot cuts
   const slotId = activeCue.slotIndex;
   let slotStart = activeIdx;
-  while (slotStart > 0 && cues[slotStart - 1].slotIndex === slotId) {
+  while (slotStart > searchStart && cues[slotStart - 1].slotIndex === slotId) {
     slotStart--;
   }
   let slotEnd = activeIdx + 1;
-  while (slotEnd < cues.length && cues[slotEnd].slotIndex === slotId) {
+  while (slotEnd < searchEnd && cues[slotEnd].slotIndex === slotId) {
     slotEnd++;
   }
 
-  const chunkSize = 4;
   const posInSlot = activeIdx - slotStart;
   const chunkStart = slotStart + Math.floor(posInSlot / chunkSize) * chunkSize;
   const chunkEnd = Math.min(slotEnd, chunkStart + chunkSize);
@@ -720,7 +758,7 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
       if (!ctx || ctx.state === "closed") return;
       const nowCtx = ctx.currentTime;
 
-      // 1. Schedule AI Narrator audio locked 1:1 to each shot's exact `outStart` on the timeline!
+      // 1. Schedule AI Narrator audio locked 1:1 to each shot's exact `[outStart, outEnd]` on the timeline!
       if (narratorAudioOnRef.current && bundle?.audioBuffer) {
         const narBuf = bundle.audioBuffer;
         const schedule = computeNarratorSchedule(bundle);
@@ -730,28 +768,34 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
           const srcEnd = clamp(pl.srcEndSec, srcStart, narBuf.duration);
           const pieceDur = srcEnd - srcStart;
           if (pieceDur <= 0.03) continue;
-          const pieceOutEnd = pl.outStartSec + pieceDur;
+          const rate = pl.playbackRate && pl.playbackRate > 0 ? clamp(pl.playbackRate, 0.5, 1.5) : 1.0;
+          const pieceOutDur = pieceDur / rate;
+          const pieceOutEnd = pl.outStartSec + pieceOutDur;
           if (startTimelineSec >= pieceOutEnd - 0.03) continue;
           try {
             const src = ctx.createBufferSource();
             src.buffer = narBuf;
+            src.playbackRate.value = rate;
             const gain = ctx.createGain();
             if (startTimelineSec <= pl.outStartSec) {
               const when = nowCtx + (pl.outStartSec - startTimelineSec);
-              const fade = Math.min(0.006, pieceDur * 0.25);
+              const fade = Math.min(0.006, pieceOutDur * 0.25);
               gain.gain.setValueAtTime(0.001, when);
               gain.gain.linearRampToValueAtTime(boostGain, when + fade);
-              gain.gain.setValueAtTime(boostGain, when + Math.max(fade, pieceDur - fade));
-              gain.gain.linearRampToValueAtTime(0.001, when + pieceDur);
-              src.start(when, srcStart, pieceDur);
+              gain.gain.setValueAtTime(boostGain, when + Math.max(fade, pieceOutDur - fade));
+              gain.gain.linearRampToValueAtTime(0.001, when + pieceOutDur);
+              src.start(when, srcStart);
+              src.stop(when + pieceOutDur);
             } else {
-              const offset = startTimelineSec - pl.outStartSec;
-              const remDur = Math.max(0.04, pieceDur - offset);
-              const fade = Math.min(0.006, remDur * 0.25);
+              const outOffset = startTimelineSec - pl.outStartSec;
+              const remOutDur = Math.max(0.04, pieceOutDur - outOffset);
+              const srcOffset = clamp(srcStart + outOffset * rate, srcStart, Math.max(srcStart, srcEnd - 0.02));
+              const fade = Math.min(0.006, remOutDur * 0.25);
               gain.gain.setValueAtTime(boostGain, nowCtx);
-              gain.gain.setValueAtTime(boostGain, nowCtx + Math.max(0.002, remDur - fade));
-              gain.gain.linearRampToValueAtTime(0.001, nowCtx + remDur);
-              src.start(nowCtx, srcStart + offset, remDur);
+              gain.gain.setValueAtTime(boostGain, nowCtx + Math.max(0.002, remOutDur - fade));
+              gain.gain.linearRampToValueAtTime(0.001, nowCtx + remOutDur);
+              src.start(nowCtx, srcOffset);
+              src.stop(nowCtx + remOutDur);
             }
             src.connect(gain);
             gain.connect(ctx.destination);
@@ -1077,10 +1121,42 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
     [activeClip, activeZone, colorGrade],
   );
 
+  // Compute the 0-based spoken slot ordinal matching `buildShotLockedNarratorSchedule`'s `slotIndex`
+  const activeSpokenSlotOrdinal = useMemo(() => {
+    if (!activeSeg || activeSeg.isEngineIntroCover || typeof activeSeg.narrationSlot !== "number") {
+      return null;
+    }
+    const seen = new Set<number>();
+    let ordinal = 0;
+    for (const s of segments) {
+      if (typeof s.narrationSlot !== "number") continue;
+      if (seen.has(s.narrationSlot)) continue;
+      const text = (s.narrationText || "").replace(/\s+/g, " ").trim();
+      if (!text) continue;
+      if (s.narrationSlot === activeSeg.narrationSlot) return ordinal;
+      seen.add(s.narrationSlot);
+      ordinal++;
+    }
+    return null;
+  }, [activeSeg, segments]);
+
   const activeSubtitleChunk = useMemo(() => {
     if (!showSubtitles || isOutroActive || !hasNarrationOption) return null;
-    return findActiveSubtitleChunk(narratorSchedule.wordCues, currentTime);
-  }, [currentTime, hasNarrationOption, isOutroActive, narratorSchedule.wordCues, showSubtitles]);
+    return findActiveSubtitleChunk(narratorSchedule.wordCues, currentTime, {
+      activeSlotOrdinal: activeSpokenSlotOrdinal,
+      suppressSubtitles: Boolean(activeSeg?.isEngineIntroCover),
+      previewFirstWhenPaused: !isPlaying && activeSpokenSlotOrdinal !== null,
+    });
+  }, [
+    activeSeg?.isEngineIntroCover,
+    activeSpokenSlotOrdinal,
+    currentTime,
+    hasNarrationOption,
+    isOutroActive,
+    isPlaying,
+    narratorSchedule.wordCues,
+    showSubtitles,
+  ]);
 
   // Subtle entrance transition & cinema zoom motion per segment
   const segLocalT = activeSeg ? Math.max(0, currentTime - activeSeg.outStart) : 0;
