@@ -20,6 +20,7 @@ import type {
   GitHubCloudJobEnvelope,
 } from "../src/client/github-cloud-render-client.js";
 import { renderStandaloneServerClipJob } from "../src/server/clip-director-server-renderer.js";
+import { renderStandaloneServerPresenterJob } from "../src/server/presenter-video-processor.js";
 import { renderCarCommercialVideo } from "../src/server/video-renderer.js";
 import { CLOUD_QUEUE_NTFY_TOPIC } from "../src/shared/cloud-queue-config.js";
 import {
@@ -27,6 +28,7 @@ import {
   decryptEnvelopeFromCloudQueue,
   type EncryptedCloudQueueMessage,
 } from "../src/shared/cloud-queue-crypto.js";
+import type { PresenterQaReport } from "../src/shared/presenter-video-engine.js";
 import type { RenderedVideoJob } from "../src/shared/types.js";
 
 const MAX_SINGLE_VAULT_FILE_BYTES = 65 * 1024 * 1024; // 65 MB threshold
@@ -199,6 +201,10 @@ export async function publishCompletedServerJobToVault(params: {
   vaultDir: string;
   jobIdOverride?: string;
   targetFps?: number;
+  srtText?: string;
+  qaReport?: PresenterQaReport;
+  appliedEditsBg?: string[];
+  skippedEditsBg?: string[];
 }): Promise<RenderedVideoJob> {
   const { completedJob, vaultDir } = params;
   const jobId = params.jobIdOverride || completedJob.id;
@@ -238,6 +244,10 @@ export async function publishCompletedServerJobToVault(params: {
     job: sanitizedJob,
     videoPartPaths,
     coverPath: coverRelPath,
+    ...(params.srtText !== undefined ? { srtText: params.srtText } : {}),
+    ...(params.qaReport ? { qaReport: params.qaReport } : {}),
+    ...(params.appliedEditsBg ? { appliedEditsBg: params.appliedEditsBg } : {}),
+    ...(params.skippedEditsBg ? { skippedEditsBg: params.skippedEditsBg } : {}),
     publishedAt: Date.now(),
   };
 
@@ -272,6 +282,42 @@ export async function publishCompletedServerJobToVault(params: {
   return sanitizedJob;
 }
 
+async function hydrateEnvelopeMediaSlots(
+  envelope: GitHubCloudJobEnvelope,
+  workDir: string,
+  stagingDir?: string,
+): Promise<Map<string, string>> {
+  const uploadedSlots = new Map<string, string>();
+  const reassembledDir = path.join(workDir, "input_media");
+  for (const slotDesc of envelope.mediaSlots || []) {
+    const cleanExt = slotDesc.ext?.startsWith(".") ? slotDesc.ext : `.${slotDesc.ext || "mp4"}`;
+    const destFile = path.join(reassembledDir, `${slotDesc.slot}${cleanExt}`);
+    if (slotDesc.encryptedPartUrls && slotDesc.encryptedPartUrls.length > 0) {
+      if (!envelope.encryptedMediaKeyB64) {
+        throw new Error(`Липсва encryptedMediaKeyB64 за слот ${slotDesc.slot}.`);
+      }
+      console.log(
+        `[24/7-cloud-render] Изтеглям и декриптирам ${slotDesc.slot} (${slotDesc.encryptedPartUrls.length} части)...`,
+      );
+      await downloadAndDecryptSlotParts(
+        slotDesc.encryptedPartUrls,
+        envelope.encryptedMediaKeyB64,
+        destFile,
+      );
+    } else {
+      if (!stagingDir) {
+        throw new Error(`Липсва stagingDir за слот ${slotDesc.slot}.`);
+      }
+      console.log(
+        `[24/7-cloud-render] Сглобявам ${slotDesc.slot} (${slotDesc.partPaths.length} части, ${Math.round(((slotDesc.totalBytes || 0) / (1024 * 1024)) * 10) / 10} MB)...`,
+      );
+      await reassembleSlotParts(stagingDir, slotDesc.partPaths, destFile);
+    }
+    uploadedSlots.set(slotDesc.slot, destFile);
+  }
+  return uploadedSlots;
+}
+
 export async function executeCloudJobEnvelope(params: {
   envelope: GitHubCloudJobEnvelope;
   vaultDir: string;
@@ -292,40 +338,17 @@ export async function executeCloudJobEnvelope(params: {
 
   try {
     let completedJob: RenderedVideoJob;
+    let presenterSrtText: string | undefined;
+    let presenterQaReport: PresenterQaReport | undefined;
+    let presenterAppliedEditsBg: string[] | undefined;
+    let presenterSkippedEditsBg: string[] | undefined;
 
     if (envelope.kind === "clip_director") {
       if (!envelope.clipManifest) {
         throw new Error("Липсва clipManifest за видео клип рендер.");
       }
 
-      const uploadedSlots = new Map<string, string>();
-      const reassembledDir = path.join(workDir, "input_media");
-      for (const slotDesc of envelope.mediaSlots || []) {
-        const cleanExt = slotDesc.ext?.startsWith(".") ? slotDesc.ext : `.${slotDesc.ext || "mp4"}`;
-        const destFile = path.join(reassembledDir, `${slotDesc.slot}${cleanExt}`);
-        if (slotDesc.encryptedPartUrls && slotDesc.encryptedPartUrls.length > 0) {
-          if (!envelope.encryptedMediaKeyB64) {
-            throw new Error(`Липсва encryptedMediaKeyB64 за слот ${slotDesc.slot}.`);
-          }
-          console.log(
-            `[24/7-cloud-render] Изтеглям и декриптирам ${slotDesc.slot} (${slotDesc.encryptedPartUrls.length} части)...`,
-          );
-          await downloadAndDecryptSlotParts(
-            slotDesc.encryptedPartUrls,
-            envelope.encryptedMediaKeyB64,
-            destFile,
-          );
-        } else {
-          if (!stagingDir) {
-            throw new Error(`Липсва stagingDir за слот ${slotDesc.slot}.`);
-          }
-          console.log(
-            `[24/7-cloud-render] Сглобявам ${slotDesc.slot} (${slotDesc.partPaths.length} части, ${Math.round(((slotDesc.totalBytes || 0) / (1024 * 1024)) * 10) / 10} MB)...`,
-          );
-          await reassembleSlotParts(stagingDir, slotDesc.partPaths, destFile);
-        }
-        uploadedSlots.set(slotDesc.slot, destFile);
-      }
+      const uploadedSlots = await hydrateEnvelopeMediaSlots(envelope, workDir, stagingDir);
 
       const hydratedManifest = {
         ...envelope.clipManifest,
@@ -344,6 +367,41 @@ export async function executeCloudJobEnvelope(params: {
           console.log(`[24/7-cloud-render] [${j.progress}%] ${j.stageMessage}`);
         },
       });
+    } else if (envelope.kind === "presenter_video") {
+      const payload = envelope.presenterPayload;
+      if (!payload) {
+        throw new Error("Липсва presenterPayload за 24/7 презентатор рендер.");
+      }
+      const uploadedSlots = await hydrateEnvelopeMediaSlots(envelope, workDir, stagingDir);
+      const sourceFilePath =
+        uploadedSlots.get("presenter_source") || Array.from(uploadedSlots.values())[0];
+      if (!sourceFilePath) {
+        throw new Error("Липсва видео файл (presenter_source) за 24/7 презентатор рендер.");
+      }
+
+      const out = await renderStandaloneServerPresenterJob({
+        jobId,
+        sourceFilePath,
+        filename: payload.filename || path.basename(sourceFilePath),
+        cues: payload.cues || [],
+        callouts: payload.callouts || [],
+        options: {
+          ...(payload.options || {}),
+          targetFps: envelope.targetFps === 30 ? 30 : 60,
+        },
+        cloudProvider: "github_actions",
+        saveToLocalDb: false,
+        workRootDir: path.join(workDir, "presenter_work"),
+        createdAt: envelope.createdAt || Date.now(),
+        onProgress: (pct, msg) => {
+          console.log(`[24/7-cloud-render] [${pct}%] ${msg}`);
+        },
+      });
+      completedJob = out.completedJob;
+      presenterSrtText = out.srtText;
+      presenterQaReport = out.qaReport;
+      presenterAppliedEditsBg = out.appliedEditsBg;
+      presenterSkippedEditsBg = out.skippedEditsBg;
     } else if (envelope.kind === "photo_studio") {
       const payload = envelope.photoStudioPayload;
       if (!payload?.carSnapshot || !payload?.renderRequest) {
@@ -369,6 +427,10 @@ export async function executeCloudJobEnvelope(params: {
       vaultDir,
       jobIdOverride: jobId,
       targetFps: envelope.targetFps || 60,
+      srtText: presenterSrtText,
+      qaReport: presenterQaReport,
+      appliedEditsBg: presenterAppliedEditsBg,
+      skippedEditsBg: presenterSkippedEditsBg,
     });
   } catch (err: any) {
     const errMsg = err?.message || String(err);
@@ -377,15 +439,19 @@ export async function executeCloudJobEnvelope(params: {
       const failedRecord: CloudVaultJobRecord = {
         job: {
           id: jobId,
-          carId: envelope.clipManifest?.selectedCarId || "cloud_error",
+          carId:
+            envelope.clipManifest?.selectedCarId ||
+            (envelope.kind === "presenter_video" ? `presenter_${jobId}` : "cloud_error"),
           carTitle:
+            envelope.presenterPayload?.options?.carTitle ||
+            envelope.presenterPayload?.filename ||
             envelope.clipManifest?.customTitle ||
             envelope.photoStudioPayload?.carSnapshot?.title ||
             "IS AUTO Варна",
-          carPriceText: "",
+          carPriceText: envelope.presenterPayload?.options?.carPriceText || "",
           carSignature: `sig_err_${jobId}`,
           sourceUrl: "https://isautovarna.mobile.bg",
-          aspectRatio: "9:16",
+          aspectRatio: envelope.presenterPayload?.options?.aspectRatio || "9:16",
           framingMode: "cinema_stage",
           fps: envelope.targetFps || 60,
           ttsEngineUsed: "24/7 Облачен Рендер",

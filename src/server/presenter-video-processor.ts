@@ -6,6 +6,8 @@ import { promisify } from "util";
 import { createCanvas, GlobalFonts, loadImage } from "@napi-rs/canvas";
 import { resolveLatestGeminiModels } from "../shared/gemini-model-resolver.js";
 import {
+  alignPresenterWordsToAudioPcm,
+  buildPresenterSubtitleCues,
   buildPresenterTranscriptionPrompt,
   computeSmartKeepIntervals,
   DEFAULT_PRESENTER_EDIT_OPTIONS,
@@ -18,6 +20,7 @@ import {
   IS_AUTO_PRESENTER_SPEECH_EQ_CHAIN,
   mergeProtectedRangesWithCues,
   parseGeminiPresenterTranscriptJson,
+  planAcousticSpeechChunks,
   remapCalloutsAfterJumpCuts,
   remapCuesAfterJumpCuts,
   resolveEffectivePresenterEdits,
@@ -30,6 +33,7 @@ import {
   type PresenterSubtitleCue,
   type PresenterTimeRange,
   type PresenterVideoDiagnostics,
+  type PresenterWordTiming,
 } from "../shared/presenter-video-engine.js";
 import type { RenderedVideoJob, VideoAspectRatio } from "../shared/types.js";
 import {
@@ -487,91 +491,49 @@ export function getPresenterRenderJob(jobId: string): PresenterRenderJobState | 
 
 // ---------------------------------------------------------------------------
 // 3. Bulgarian Word-Level Transcription via Gemini Multimodal Audio API
+//    + Natural-Pause Chunking + 5ms Acoustic PCM Forced Word Alignment
 // ---------------------------------------------------------------------------
 
-export async function transcribePresenterSessionWithGemini(params: {
-  sessionId: string;
-  geminiApiKey?: string;
-  carTitle?: string;
-  carPriceText?: string;
-  maxWordsPerCue?: number;
-}): Promise<ParsedPresenterTranscript & { modelUsed: string }> {
-  const session = getPresenterSession(params.sessionId);
-  if (!session) {
-    throw new Error("Видео сесията не е намерена. Качи видеото отново.");
+function encodeServerPcmToWavBase64(pcm: Float32Array, sampleRate = 16000): string {
+  const outLen = Math.max(1, pcm.length);
+  const buf = Buffer.allocUnsafe(44 + outLen * 2);
+  buf.write("RIFF", 0, "ascii");
+  buf.writeUInt32LE(36 + outLen * 2, 4);
+  buf.write("WAVE", 8, "ascii");
+  buf.write("fmt ", 12, "ascii");
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(1, 22);
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(sampleRate * 2, 28);
+  buf.writeUInt16LE(2, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write("data", 36, "ascii");
+  buf.writeUInt32LE(outLen * 2, 40);
+
+  let off = 44;
+  for (let i = 0; i < outLen; i++) {
+    const clamped = Math.max(-1, Math.min(1, pcm[i] || 0));
+    buf.writeInt16LE(Math.round(clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff), off);
+    off += 2;
   }
-  if (!session.diagnostics.hasAudio) {
-    throw new Error("В това видео няма аудио поток за транскрибиране.");
-  }
+  return buf.toString("base64");
+}
 
-  const settings = await readSettings();
-  const apiKey =
-    sanitizeGeminiApiKey(params.geminiApiKey) ||
-    sanitizeGeminiApiKey(settings.geminiApiKey) ||
-    sanitizeGeminiApiKey(process.env.GEMINI_API_KEY);
-  if (!apiKey) {
-    throw new Error(
-      "Липсва Gemini API ключ за автоматична БГ транскрипция. Въведи го по-долу или във „Видеа & Настройки“, или импортирай .srt файл.",
-    );
-  }
-
-  const sessionDir = path.dirname(session.sourcePath);
-  const audioMp3Path = path.join(sessionDir, "transcribe_16k.mp3");
-  const audioWavPath = path.join(sessionDir, "transcribe_16k.wav");
-  let audioPath = audioMp3Path;
-  let mimeType = "audio/mp3";
-
-  try {
-    await execFileAsync("ffmpeg", [
-      "-hide_banner",
-      "-v",
-      "error",
-      "-y",
-      "-i",
-      session.sourcePath,
-      "-vn",
-      "-ac",
-      "1",
-      "-ar",
-      "16000",
-      "-b:a",
-      "64k",
-      audioMp3Path,
-    ]);
-  } catch {
-    await execFileAsync("ffmpeg", [
-      "-hide_banner",
-      "-v",
-      "error",
-      "-y",
-      "-i",
-      session.sourcePath,
-      "-vn",
-      "-ac",
-      "1",
-      "-ar",
-      "16000",
-      audioWavPath,
-    ]);
-    audioPath = audioWavPath;
-    mimeType = "audio/wav";
-  }
-
-  const audioBuf = await fs.readFile(audioPath);
-  const audioBase64 = audioBuf.toString("base64");
-  const prompt = buildPresenterTranscriptionPrompt({
-    carTitle: params.carTitle,
-    carPriceText: params.carPriceText,
-    durationSec: session.diagnostics.durationSec,
-  });
-
-  const candidates = await resolveLatestGeminiModels(apiKey, "chat");
-  const modelsToTry = candidates.length > 0 ? candidates.slice(0, 4) : ["gemini-2.5-flash", "gemini-2.5-pro"];
+async function transcribeServerChunkWithGemini(params: {
+  apiKey: string;
+  modelsToTry: string[];
+  wavBase64: string;
+  prompt: string;
+  durationSec: number;
+  maxWordsPerCue: number;
+  allowEmptySpeech?: boolean;
+}): Promise<{ parsed: ParsedPresenterTranscript; modelUsed: string }> {
   let lastErr = "Gemini API не успя да транскрибира аудиото.";
 
-  for (const model of modelsToTry) {
+  for (const model of params.modelsToTry) {
     try {
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(params.apiKey)}`;
       const res = await fetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -579,8 +541,8 @@ export async function transcribePresenterSessionWithGemini(params: {
           contents: [
             {
               parts: [
-                { inline_data: { mime_type: mimeType, data: audioBase64 } },
-                { text: prompt },
+                { inline_data: { mime_type: "audio/wav", data: params.wavBase64 } },
+                { text: params.prompt },
               ],
             },
           ],
@@ -606,20 +568,242 @@ export async function transcribePresenterSessionWithGemini(params: {
       }
       const parsed = parseGeminiPresenterTranscriptJson(
         rawText,
-        session.diagnostics.durationSec,
-        params.maxWordsPerCue ?? 3,
+        params.durationSec,
+        params.maxWordsPerCue,
       );
       if (parsed.cues.length === 0) {
+        if (params.allowEmptySpeech) {
+          return { parsed, modelUsed: model };
+        }
         lastErr = `Gemini (${model}) не разпозна реч в аудиото.`;
         continue;
       }
-      return { ...parsed, modelUsed: model };
+      return { parsed, modelUsed: model };
     } catch (err: any) {
       lastErr = err?.message || String(err);
     }
   }
-
   throw new Error(lastErr);
+}
+
+export async function transcribePresenterFileWithGemini(params: {
+  sourcePath: string;
+  durationSec: number;
+  geminiApiKey?: string;
+  carTitle?: string;
+  carPriceText?: string;
+  maxWordsPerCue?: number;
+}): Promise<ParsedPresenterTranscript & { modelUsed: string }> {
+  const settings = await readSettings().catch(() => ({ geminiApiKey: "" }));
+  const apiKey =
+    sanitizeGeminiApiKey(params.geminiApiKey) ||
+    sanitizeGeminiApiKey(settings.geminiApiKey) ||
+    sanitizeGeminiApiKey(process.env.GEMINI_API_KEY);
+  if (!apiKey) {
+    throw new Error(
+      "Липсва Gemini API ключ за автоматична БГ транскрипция. Въведи го по-долу или във „Видеа & Настройки“, или импортирай .srt файл.",
+    );
+  }
+
+  const maxWordsPerCue = params.maxWordsPerCue ?? 3;
+  const targetRate = 16000;
+  const pcmPath = path.join(
+    path.dirname(params.sourcePath),
+    `_transcribe_${Date.now()}_${crypto.randomBytes(3).toString("hex")}.pcm`,
+  );
+
+  try {
+    // Extract sample-accurate 16kHz mono PCM with PTS normalized to 0 (strips AAC priming & trim offsets)
+    await execFileAsync(
+      "ffmpeg",
+      [
+        "-hide_banner",
+        "-v",
+        "error",
+        "-y",
+        "-i",
+        params.sourcePath,
+        "-vn",
+        "-af",
+        "asetpts=PTS-STARTPTS",
+        "-ac",
+        "1",
+        "-ar",
+        String(targetRate),
+        "-f",
+        "s16le",
+        pcmPath,
+      ],
+      { maxBuffer: 16 * 1024 * 1024 },
+    );
+
+    const pcmBytes = await fs.readFile(pcmPath);
+    const sampleCount = Math.floor(pcmBytes.byteLength / 2);
+    if (sampleCount < 400) {
+      throw new Error("В това видео няма достатъчно аудио за транскрибиране.");
+    }
+    const mono16k = new Float32Array(sampleCount);
+    for (let i = 0; i < sampleCount; i++) {
+      mono16k[i] = pcmBytes.readInt16LE(i * 2) / 32768;
+    }
+
+    const effectiveTotalDur = Math.max(
+      0.2,
+      params.durationSec || sampleCount / targetRate,
+    );
+    const chunks = planAcousticSpeechChunks(mono16k, targetRate, {
+      targetChunkSec: 16,
+      maxChunkSec: 22,
+    });
+
+    const candidates = await resolveLatestGeminiModels(apiKey, "chat");
+    const modelsToTry =
+      candidates.length > 0 ? candidates.slice(0, 4) : ["gemini-2.5-flash", "gemini-2.5-pro"];
+
+    interface ChunkResult {
+      words: PresenterWordTiming[];
+      callouts: ParsedPresenterTranscript["callouts"];
+      engineSoundRanges: ParsedPresenterTranscript["engineSoundRanges"];
+      modelUsed: string;
+    }
+
+    const results: Array<ChunkResult | null> = new Array(chunks.length).fill(null);
+    let lockedModel = "";
+
+    const runChunk = async (chunkIdx: number, preferModels: string[]) => {
+      const chunk = chunks[chunkIdx];
+      const startSample = Math.max(0, Math.min(mono16k.length - 1, Math.round(chunk.startSec * targetRate)));
+      const endSample = Math.max(startSample + 1, Math.min(mono16k.length, Math.round(chunk.endSec * targetRate)));
+      const chunkPcm = mono16k.subarray(startSample, endSample);
+      const chunkDurSec = Math.max(0.2, chunk.endSec - chunk.startSec);
+      const wavBase64 = encodeServerPcmToWavBase64(chunkPcm, targetRate);
+      const prompt = buildPresenterTranscriptionPrompt({
+        carTitle: params.carTitle,
+        carPriceText: params.carPriceText,
+        durationSec: chunkDurSec,
+      });
+
+      const res = await transcribeServerChunkWithGemini({
+        apiKey,
+        modelsToTry: preferModels,
+        wavBase64,
+        prompt,
+        durationSec: chunkDurSec,
+        maxWordsPerCue,
+        allowEmptySpeech: chunks.length > 1,
+      });
+      if (!lockedModel && res.modelUsed) lockedModel = res.modelUsed;
+
+      const alignedWords = alignPresenterWordsToAudioPcm({
+        words: res.parsed.words,
+        pcm: chunkPcm,
+        sampleRate: targetRate,
+        chunkOffsetSec: chunk.startSec,
+        totalDurationSec: effectiveTotalDur,
+      });
+
+      results[chunkIdx] = {
+        words: alignedWords,
+        callouts: res.parsed.callouts.map((c, idx) => ({
+          ...c,
+          id: `callout_${chunkIdx}_${idx + 1}`,
+          startSec: Number(Math.min(effectiveTotalDur, chunk.startSec + c.startSec).toFixed(2)),
+          endSec: Number(Math.min(effectiveTotalDur, chunk.startSec + c.endSec).toFixed(2)),
+        })),
+        engineSoundRanges: res.parsed.engineSoundRanges.map((r) => ({
+          startSec: Number(Math.min(effectiveTotalDur, chunk.startSec + r.startSec).toFixed(2)),
+          endSec: Number(Math.min(effectiveTotalDur, chunk.startSec + r.endSec).toFixed(2)),
+        })),
+        modelUsed: res.modelUsed,
+      };
+    };
+
+    await runChunk(0, modelsToTry);
+
+    if (chunks.length > 1) {
+      const orderedModels = lockedModel
+        ? [lockedModel, ...modelsToTry.filter((m) => m !== lockedModel)]
+        : modelsToTry;
+      let nextIdx = 1;
+      const concurrency = Math.min(3, chunks.length - 1);
+      await Promise.all(
+        Array.from({ length: concurrency }, async () => {
+          while (true) {
+            const idx = nextIdx++;
+            if (idx >= chunks.length) break;
+            await runChunk(idx, orderedModels);
+          }
+        }),
+      );
+    }
+
+    const allWords: PresenterWordTiming[] = [];
+    const allCallouts: ParsedPresenterTranscript["callouts"] = [];
+    const allEngineRanges: ParsedPresenterTranscript["engineSoundRanges"] = [];
+    let finalModelUsed = lockedModel || modelsToTry[0];
+
+    for (const r of results) {
+      if (!r) continue;
+      if (r.modelUsed) finalModelUsed = r.modelUsed;
+      for (const w of r.words) {
+        if (allWords.length > 0) {
+          const prev = allWords[allWords.length - 1];
+          const clampedStart = Math.max(prev.endSec, w.startSec);
+          const clampedEnd = Math.max(clampedStart + 0.06, w.endSec);
+          allWords.push({
+            ...w,
+            startSec: Number(clampedStart.toFixed(3)),
+            endSec: Number(Math.min(effectiveTotalDur, clampedEnd).toFixed(3)),
+          });
+        } else {
+          allWords.push(w);
+        }
+      }
+      allCallouts.push(...r.callouts);
+      allEngineRanges.push(...r.engineSoundRanges);
+    }
+
+    const cues = buildPresenterSubtitleCues(allWords, { maxWordsPerCue });
+    if (cues.length === 0) {
+      throw new Error(`Gemini (${finalModelUsed}) не разпозна реч в аудиото.`);
+    }
+
+    return {
+      words: allWords,
+      cues,
+      callouts: allCallouts,
+      engineSoundRanges: allEngineRanges,
+      fullText: allWords.map((w) => w.text).join(" "),
+      modelUsed: `${finalModelUsed} • 5ms Acoustic Sync`,
+    };
+  } finally {
+    await fs.rm(pcmPath, { force: true }).catch(() => {});
+  }
+}
+
+export async function transcribePresenterSessionWithGemini(params: {
+  sessionId: string;
+  geminiApiKey?: string;
+  carTitle?: string;
+  carPriceText?: string;
+  maxWordsPerCue?: number;
+}): Promise<ParsedPresenterTranscript & { modelUsed: string }> {
+  const session = getPresenterSession(params.sessionId);
+  if (!session) {
+    throw new Error("Видео сесията не е намерена. Качи видеото отново.");
+  }
+  if (!session.diagnostics.hasAudio) {
+    throw new Error("В това видео няма аудио поток за транскрибиране.");
+  }
+
+  return transcribePresenterFileWithGemini({
+    sourcePath: session.sourcePath,
+    durationSec: session.diagnostics.durationSec,
+    geminiApiKey: params.geminiApiKey,
+    carTitle: params.carTitle,
+    carPriceText: params.carPriceText,
+    maxWordsPerCue: params.maxWordsPerCue,
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -902,8 +1086,441 @@ export async function runPresenterOutputQaAudit(mp4Path: string): Promise<Presen
 }
 
 // ---------------------------------------------------------------------------
-// 6. Full End-to-End Server Render (Detached Job)
+// 6. Full End-to-End Server Render (Standalone 24/7 Cloud + Detached Node Job)
 // ---------------------------------------------------------------------------
+
+export interface StandalonePresenterRenderOutput {
+  completedJob: RenderedVideoJob;
+  srtText: string;
+  srtUrl: string;
+  qaReport: PresenterQaReport;
+  appliedEditsBg: string[];
+  skippedEditsBg: string[];
+}
+
+export async function renderStandaloneServerPresenterJob(params: {
+  jobId: string;
+  sessionId?: string;
+  sourceFilePath: string;
+  filename: string;
+  precomputedDiagnostics?: PresenterVideoDiagnostics;
+  cues: PresenterSubtitleCue[];
+  callouts?: PresenterCallout[];
+  options?: Partial<PresenterEditOptions>;
+  cloudProvider?: RenderedVideoJob["cloudProvider"];
+  saveToLocalDb?: boolean;
+  workRootDir?: string;
+  createdAt?: number;
+  onProgress?: (progress: number, stageMessage: string) => void;
+}): Promise<StandalonePresenterRenderOutput> {
+  const options: PresenterEditOptions = {
+    ...DEFAULT_PRESENTER_EDIT_OPTIONS,
+    ...(params.options || {}),
+  };
+  const jobId = params.jobId;
+  const createdAt = params.createdAt ?? Date.now();
+  const carTitle = (
+    options.carTitle ||
+    params.filename.replace(/\.[^.]+$/, "") ||
+    "IS AUTO Презентация"
+  ).trim();
+
+  const workDir = path.join(
+    params.workRootDir || path.dirname(params.sourceFilePath),
+    `render_${jobId}`,
+  );
+
+  try {
+    await ensureDataDirs();
+    await fs.mkdir(workDir, { recursive: true });
+    const filters = await getFfmpegAvailableFilters();
+
+    params.onProgress?.(10, "Диагностика на видеото и аудиото (ffprobe / EBU R128)...");
+    const diag = params.precomputedDiagnostics
+      ? evaluatePresenterDiagnostics(params.precomputedDiagnostics, options.aspectRatio)
+      : await diagnosePresenterVideoFile(params.sourceFilePath, options.aspectRatio);
+
+    let activeCues = (params.cues || []).map(ensurePresenterCueWords);
+    let activeCallouts = [...(params.callouts || [])];
+    let effectiveOptions = options;
+
+    // Cloud Auto-Transcription: if cues are empty but subtitlesEnabled is on and server has GEMINI_API_KEY,
+    // automatically generate 5ms acoustically-aligned Bulgarian subtitles right on the 24/7 server!
+    if (
+      activeCues.length === 0 &&
+      options.subtitlesEnabled &&
+      diag.hasAudio &&
+      sanitizeGeminiApiKey(process.env.GEMINI_API_KEY)
+    ) {
+      params.onProgress?.(14, "✨ AI генерира 5ms синхронизирани БГ субтитри на 24/7 сървъра...");
+      try {
+        const tr = await transcribePresenterFileWithGemini({
+          sourcePath: params.sourceFilePath,
+          durationSec: diag.durationSec,
+          carTitle: options.carTitle,
+          carPriceText: options.carPriceText,
+          maxWordsPerCue: options.maxWordsPerCue,
+        });
+        activeCues = tr.cues.map(ensurePresenterCueWords);
+        if (tr.callouts.length > 0 && activeCallouts.length === 0) {
+          activeCallouts = tr.callouts;
+        }
+        if (tr.engineSoundRanges.length > 0) {
+          effectiveOptions = {
+            ...options,
+            protectedEngineRanges: tr.engineSoundRanges,
+          };
+        }
+      } catch (trErr: any) {
+        console.warn(
+          "[presenter-cloud] Автоматичната облачна транскрипция се провали, продължавам без нови реплики:",
+          trErr?.message || trErr,
+        );
+      }
+    }
+
+    const effective = resolveEffectivePresenterEdits(diag, effectiveOptions, activeCues.length);
+    const outputSpec = resolvePresenterOutputSpec(effectiveOptions, diag.durationSec);
+    const outW = outputSpec.width;
+    const outH = outputSpec.height;
+    const targetFps = outputSpec.fps;
+
+    let workingVideoPath = params.sourceFilePath;
+    let effectiveDuration = diag.durationSec;
+
+    // Step 1: Smart Jump-Cuts (ONLY if enabled and meaningful silences exist, NEVER cutting active speech cues!)
+    if (effective.trimSilences && diag.silenceRanges && diag.silenceRanges.length > 0) {
+      const protectedRanges = mergeProtectedRangesWithCues(
+        effectiveOptions.protectedEngineRanges,
+        activeCues,
+      );
+      const keeps = computeSmartKeepIntervals({
+        durationSec: diag.durationSec,
+        silenceRanges: diag.silenceRanges,
+        protectedRanges,
+      });
+      const keptDur = keeps.reduce((acc, k) => acc + (k.srcEnd - k.srcStart), 0);
+      const savedSec = diag.durationSec - keptDur;
+
+      if (savedSec >= 0.3 && keeps.length >= 1 && keeps.length <= 28) {
+        params.onProgress?.(
+          18,
+          `Умно рязане на ${keeps.length > 1 ? "дълги паузи" : "празно начало/край"} (-${savedSec.toFixed(1)} сек.)...`,
+        );
+        const trimmedPath = path.join(workDir, "trimmed_jumpcuts.mp4");
+        const fcParts: string[] = [];
+        const vLabels: string[] = [];
+        const aLabels: string[] = [];
+
+        keeps.forEach((k, idx) => {
+          fcParts.push(
+            `[0:v]trim=start=${k.srcStart.toFixed(3)}:end=${k.srcEnd.toFixed(3)},setpts=PTS-STARTPTS[v${idx}]`,
+          );
+          vLabels.push(`[v${idx}]`);
+          if (diag.hasAudio) {
+            const segDur = Math.max(0.08, k.srcEnd - k.srcStart);
+            const fadeIn = idx > 0 ? ",afade=t=in:st=0:d=0.015" : "";
+            const fadeOut =
+              idx < keeps.length - 1
+                ? `,afade=t=out:st=${Math.max(0, segDur - 0.015).toFixed(3)}:d=0.015`
+                : "";
+            fcParts.push(
+              `[0:a]atrim=start=${k.srcStart.toFixed(3)}:end=${k.srcEnd.toFixed(3)},asetpts=PTS-STARTPTS${fadeIn}${fadeOut}[a${idx}]`,
+            );
+            aLabels.push(`[a${idx}]`);
+          }
+        });
+
+        if (diag.hasAudio) {
+          const interleave = keeps.map((_, idx) => `[v${idx}][a${idx}]`).join("");
+          fcParts.push(`${interleave}concat=n=${keeps.length}:v=1:a=1[vout][aout]`);
+        } else {
+          fcParts.push(`${vLabels.join("")}concat=n=${keeps.length}:v=1:a=0[vout]`);
+        }
+
+        await execFileAsync(
+          "ffmpeg",
+          [
+            "-hide_banner",
+            "-v",
+            "error",
+            "-y",
+            "-i",
+            workingVideoPath,
+            "-filter_complex",
+            fcParts.join(";"),
+            "-map",
+            "[vout]",
+            ...(diag.hasAudio ? ["-map", "[aout]"] : []),
+            "-c:v",
+            "libx264",
+            "-crf",
+            "12",
+            "-preset",
+            "veryfast",
+            "-bf",
+            "0",
+            "-pix_fmt",
+            "yuv420p",
+            ...(diag.hasAudio ? ["-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-ac", "2"] : []),
+            trimmedPath,
+          ],
+          { maxBuffer: 16 * 1024 * 1024 },
+        );
+
+        workingVideoPath = trimmedPath;
+        activeCues = remapCuesAfterJumpCuts(activeCues, keeps);
+        activeCallouts = remapCalloutsAfterJumpCuts(activeCallouts, keeps);
+        effectiveDuration = keptDur;
+      }
+    }
+
+    // Step 2: Build targeted Video Filter Chain (HDR→SDR, Stabilization, Color, Framing)
+    // Always normalize PTS to 0 so trimmed iPhone/WhatsApp clips with non-zero start_time stay locked to subtitles!
+    const videoFilters: string[] = ["setpts=PTS-STARTPTS"];
+
+    // Scale & smart crop to exact target resolution (cover mode, centered)
+    videoFilters.push(
+      `scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos`,
+      `crop=${outW}:${outH}`,
+    );
+
+    // HDR -> SDR BT.709 Tonemapping ONLY if HDR
+    if (effective.hdrTonemap) {
+      if (filters.has("zscale") && filters.has("tonemap")) {
+        videoFilters.push(
+          "zscale=t=linear:npl=100,format=gbrpf32le,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv",
+        );
+      } else {
+        videoFilters.push("eq=gamma=1.06:contrast=1.04:saturation=1.05");
+      }
+    }
+
+    // Face-Safe 2-Pass Stabilization ONLY if shake detected or explicitly enabled
+    if (effective.stabilize && filters.has("vidstabdetect") && filters.has("vidstabtransform")) {
+      params.onProgress?.(36, "Анализ и Face-Safe стабилизация (≤10% кроп)...");
+      const trfPath = path.join(workDir, "face_safe_stab.trf");
+      await execFileAsync(
+        "ffmpeg",
+        [
+          "-hide_banner",
+          "-v",
+          "error",
+          "-i",
+          workingVideoPath,
+          "-an",
+          "-vf",
+          `scale=${outW}:${outH}:force_original_aspect_ratio=increase,crop=${outW}:${outH},vidstabdetect=shakiness=6:accuracy=12:stepsize=6:result='${trfPath.replace(/'/g, "\\'")}'`,
+          "-f",
+          "null",
+          "-",
+        ],
+        { maxBuffer: 16 * 1024 * 1024 },
+      );
+      videoFilters.push(
+        `vidstabtransform=input='${trfPath.replace(/'/g, "\\'")}':smoothing=18:optzoom=2:zoomspeed=0.15:maxangle=0.044:interpol=bicubic`,
+      );
+      if (filters.has("cas")) {
+        videoFilters.push("cas=strength=0.16");
+      }
+    }
+
+    // Subtle skin-safe color/exposure boost ONLY if needed
+    if (effective.colorBoost) {
+      videoFilters.push("eq=contrast=1.04:brightness=0.025:saturation=1.06");
+      if (filters.has("cas") && !effective.stabilize) {
+        videoFilters.push("cas=strength=0.12");
+      }
+    }
+
+    videoFilters.push(`fps=${targetFps}`, "format=yuv420p");
+
+    // Step 3: Render Kinetic IS AUTO Subtitles & HUD Overlays (Pixel-Perfect RGBA PNG Sequence)
+    params.onProgress?.(56, "Генериране на професионални IS AUTO субтитри в Safe-Zone...");
+    const overlayConcatPath = await renderSubtitleOverlayConcat({
+      workDir,
+      width: outW,
+      height: outH,
+      totalDurationSec: effectiveDuration,
+      cues: activeCues,
+      callouts: activeCallouts,
+      options: effectiveOptions,
+    });
+
+    // Step 4: Build 100% Halal IS AUTO Speech Audio Chain (ZERO music!)
+    const audioFilters: string[] = [];
+    if (diag.hasAudio) {
+      audioFilters.push("asetpts=PTS-STARTPTS");
+      if (effective.denoise && filters.has("afftdn")) {
+        audioFilters.push(IS_AUTO_PRESENTER_DENOISE_FILTER);
+      }
+      if (effective.audioMastering) {
+        audioFilters.push(IS_AUTO_PRESENTER_SPEECH_EQ_CHAIN);
+        audioFilters.push(IS_AUTO_PRESENTER_LOUDNORM_FILTER);
+      }
+    }
+
+    // Step 5: Final Golden Master Encode (1080p @ 60/30 FPS, H.264 High CRF 14/16, yuv420p, bf=0, BT.709, AAC 48kHz 256kbps)
+    params.onProgress?.(
+      74,
+      `Финално кодиране ${outW}×${outH} @ ${targetFps} FPS H.264 High (CRF ${outputSpec.ffmpegCrf}) + AAC ${outputSpec.audioBitrateKbps}kbps...`,
+    );
+    const finalMp4Path = path.join(RENDERS_DIR, `${jobId}.mp4`);
+    const finalCoverPath = path.join(RENDERS_DIR, `${jobId}_cover.jpg`);
+    const finalSrtPath = path.join(RENDERS_DIR, `${jobId}.srt`);
+
+    const ffmpegArgs: string[] = ["-hide_banner", "-v", "error", "-y", "-i", workingVideoPath];
+    if (overlayConcatPath) {
+      ffmpegArgs.push("-f", "concat", "-safe", "0", "-i", overlayConcatPath);
+    }
+
+    if (overlayConcatPath) {
+      const fc = `[0:v]${videoFilters.join(",")}[base];[1:v]setpts=PTS-STARTPTS,format=rgba[ov];[base][ov]overlay=0:0:shortest=0:eof_action=pass,format=yuv420p[vout]`;
+      ffmpegArgs.push("-filter_complex", fc, "-map", "[vout]");
+    } else {
+      ffmpegArgs.push("-vf", videoFilters.join(","), "-map", "0:v:0");
+    }
+
+    if (diag.hasAudio) {
+      ffmpegArgs.push("-map", "0:a:0");
+      if (audioFilters.length > 0) {
+        ffmpegArgs.push("-af", audioFilters.join(","));
+      }
+      ffmpegArgs.push(
+        "-c:a",
+        "aac",
+        "-b:a",
+        `${outputSpec.audioBitrateKbps}k`,
+        "-ar",
+        "48000",
+        "-ac",
+        "2",
+      );
+    } else {
+      ffmpegArgs.push("-an");
+    }
+
+    ffmpegArgs.push(
+      "-c:v",
+      "libx264",
+      "-profile:v",
+      "high",
+      "-level:v",
+      targetFps >= 60 ? "5.1" : "4.2",
+      "-bf",
+      "0",
+      "-g",
+      String(targetFps * 2),
+      "-crf",
+      String(outputSpec.ffmpegCrf),
+      "-maxrate",
+      `${outputSpec.ffmpegMaxrateMbps}M`,
+      "-bufsize",
+      `${outputSpec.ffmpegMaxrateMbps * 2}M`,
+      "-preset",
+      "medium",
+      "-pix_fmt",
+      "yuv420p",
+      "-color_primaries",
+      "bt709",
+      "-color_trc",
+      "bt709",
+      "-colorspace",
+      "bt709",
+      "-movflags",
+      "+faststart",
+      finalMp4Path,
+    );
+
+    await execFileAsync("ffmpeg", ffmpegArgs, { maxBuffer: 32 * 1024 * 1024 });
+
+    // Export clean UTF-8 .srt + HD cover thumbnail
+    const srtText = formatPresenterCuesToSrt(activeCues);
+    await fs.writeFile(finalSrtPath, srtText, "utf-8");
+
+    const coverSeek = Math.min(
+      Math.max(0.5, effectiveDuration * 0.25),
+      Math.max(0.2, effectiveDuration - 0.2),
+    );
+    await execFileAsync("ffmpeg", [
+      "-hide_banner",
+      "-v",
+      "error",
+      "-y",
+      "-ss",
+      coverSeek.toFixed(2),
+      "-i",
+      finalMp4Path,
+      "-frames:v",
+      "1",
+      "-q:v",
+      "2",
+      finalCoverPath,
+    ]).catch(() => {});
+
+    // Step 6: Mandatory Post-Render QA Audit
+    params.onProgress?.(92, "Автоматичен QA одит (ffprobe, blackdetect, EBU R128)...");
+    const qaReport = await runPresenterOutputQaAudit(finalMp4Path);
+    const videoSha256 = await computeFileSha256(finalMp4Path);
+
+    const videoUrl = `/media/renders/${encodeURIComponent(`${jobId}.mp4`)}`;
+    const coverUrl = `/media/renders/${encodeURIComponent(`${jobId}_cover.jpg`)}`;
+    const srtUrl = `/media/renders/${encodeURIComponent(`${jobId}.srt`)}`;
+
+    const completedJob: RenderedVideoJob = {
+      id: jobId,
+      carId: `presenter_${params.sessionId || jobId}`,
+      carTitle: `🎤 ${carTitle}`,
+      carPriceText: effectiveOptions.carPriceText || "",
+      carSignature: `presenter_${jobId}`,
+      sourceUrl: "",
+      aspectRatio: effectiveOptions.aspectRatio,
+      framingMode: "full_bleed_pan",
+      fps: targetFps,
+      ttsEngineUsed: "Жив презентатор (100% Халал)",
+      status: "completed",
+      progress: 100,
+      stageMessage: `Готово! QA ${qaReport.score}/100 • ${qaReport.resolution} @ ${qaReport.fps} FPS (${qaReport.videoBitrateMbps} Mbps)`,
+      segments: [],
+      wordTimings: activeCues.flatMap((c) =>
+        c.words.map((w) => ({
+          word: w.text,
+          start: w.startSec,
+          end: w.endSec,
+          zone: "exterior" as const,
+          segmentId: c.id,
+        })),
+      ),
+      durationSec: qaReport.durationSec || effectiveDuration,
+      videoUrl,
+      videoMimeType: "video/mp4",
+      coverUrl,
+      videoFilePath: finalMp4Path,
+      coverFilePath: finalCoverPath,
+      videoSha256,
+      caption: `${carTitle}${effectiveOptions.carPriceText ? ` • ${effectiveOptions.carPriceText}` : ""} — IS AUTO Варна`,
+      createdAt,
+      completedAt: Date.now(),
+      isAutopilot: false,
+      cloudProvider: params.cloudProvider || "node_server",
+    };
+
+    if (params.saveToLocalDb !== false) {
+      await saveJob(completedJob);
+    }
+
+    return {
+      completedJob,
+      srtText,
+      srtUrl,
+      qaReport,
+      appliedEditsBg: effective.appliedSummaryBg,
+      skippedEditsBg: effective.skippedSummaryBg,
+    };
+  } finally {
+    await fs.rm(workDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
 
 export function startPresenterVideoRenderJob(params: {
   sessionId: string;
@@ -933,7 +1550,11 @@ export function startPresenterVideoRenderJob(params: {
   };
   presenterRenderJobs.set(jobId, state);
 
-  const carTitle = (options.carTitle || session.filename.replace(/\.[^.]+$/, "") || "IS AUTO Презентация").trim();
+  const carTitle = (
+    options.carTitle ||
+    session.filename.replace(/\.[^.]+$/, "") ||
+    "IS AUTO Презентация"
+  ).trim();
   const trackLive = (status: RenderedVideoJob["status"], progress: number, stageMessage: string) => {
     state.progress = progress;
     state.stageMessage = stageMessage;
@@ -965,356 +1586,34 @@ export function startPresenterVideoRenderJob(params: {
   };
 
   void (async () => {
-    const workDir = path.join(path.dirname(session.sourcePath), `render_${jobId}`);
     try {
-      await ensureDataDirs();
-      await fs.mkdir(workDir, { recursive: true });
-      const filters = await getFfmpegAvailableFilters();
-
-      // Re-evaluate diagnostics for requested target aspect ratio
-      const diag = evaluatePresenterDiagnostics(session.diagnostics, options.aspectRatio);
-      let activeCues = (params.cues || []).map(ensurePresenterCueWords);
-      let activeCallouts = [...(params.callouts || [])];
-      const effective = resolveEffectivePresenterEdits(diag, options, activeCues.length);
-      state.appliedEditsBg = effective.appliedSummaryBg;
-      state.skippedEditsBg = effective.skippedSummaryBg;
-
-      const outputSpec = resolvePresenterOutputSpec(options, diag.durationSec);
-      const outW = outputSpec.width;
-      const outH = outputSpec.height;
-      const targetFps = outputSpec.fps;
-
-      let workingVideoPath = session.sourcePath;
-      let effectiveDuration = diag.durationSec;
-
-      // Step 1: Smart Jump-Cuts (ONLY if enabled and meaningful silences exist, NEVER cutting active speech cues!)
-      if (effective.trimSilences && diag.silenceRanges && diag.silenceRanges.length > 0) {
-        const protectedRanges = mergeProtectedRangesWithCues(
-          options.protectedEngineRanges,
-          activeCues,
-        );
-        const keeps = computeSmartKeepIntervals({
-          durationSec: diag.durationSec,
-          silenceRanges: diag.silenceRanges,
-          protectedRanges,
-        });
-        const keptDur = keeps.reduce((acc, k) => acc + (k.srcEnd - k.srcStart), 0);
-        const savedSec = diag.durationSec - keptDur;
-
-        if (savedSec >= 0.3 && keeps.length >= 1 && keeps.length <= 28) {
-          trackLive(
-            "rendering_video",
-            18,
-            `Умно рязане на ${keeps.length > 1 ? "дълги паузи" : "празно начало/край"} (-${savedSec.toFixed(1)} сек.)...`,
-          );
-          const trimmedPath = path.join(workDir, "trimmed_jumpcuts.mp4");
-          const fcParts: string[] = [];
-          const vLabels: string[] = [];
-          const aLabels: string[] = [];
-
-          keeps.forEach((k, idx) => {
-            fcParts.push(
-              `[0:v]trim=start=${k.srcStart.toFixed(3)}:end=${k.srcEnd.toFixed(3)},setpts=PTS-STARTPTS[v${idx}]`,
-            );
-            vLabels.push(`[v${idx}]`);
-            if (diag.hasAudio) {
-              const segDur = Math.max(0.08, k.srcEnd - k.srcStart);
-              const fadeIn = idx > 0 ? ",afade=t=in:st=0:d=0.015" : "";
-              const fadeOut =
-                idx < keeps.length - 1
-                  ? `,afade=t=out:st=${Math.max(0, segDur - 0.015).toFixed(3)}:d=0.015`
-                  : "";
-              fcParts.push(
-                `[0:a]atrim=start=${k.srcStart.toFixed(3)}:end=${k.srcEnd.toFixed(3)},asetpts=PTS-STARTPTS${fadeIn}${fadeOut}[a${idx}]`,
-              );
-              aLabels.push(`[a${idx}]`);
-            }
-          });
-
-          if (diag.hasAudio) {
-            const interleave = keeps.map((_, idx) => `[v${idx}][a${idx}]`).join("");
-            fcParts.push(`${interleave}concat=n=${keeps.length}:v=1:a=1[vout][aout]`);
-          } else {
-            fcParts.push(`${vLabels.join("")}concat=n=${keeps.length}:v=1:a=0[vout]`);
-          }
-
-          await execFileAsync(
-            "ffmpeg",
-            [
-              "-hide_banner",
-              "-v",
-              "error",
-              "-y",
-              "-i",
-              workingVideoPath,
-              "-filter_complex",
-              fcParts.join(";"),
-              "-map",
-              "[vout]",
-              ...(diag.hasAudio ? ["-map", "[aout]"] : []),
-              "-c:v",
-              "libx264",
-              "-crf",
-              "12",
-              "-preset",
-              "veryfast",
-              "-bf",
-              "0",
-              "-pix_fmt",
-              "yuv420p",
-              ...(diag.hasAudio ? ["-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-ac", "2"] : []),
-              trimmedPath,
-            ],
-            { maxBuffer: 16 * 1024 * 1024 },
-          );
-
-          workingVideoPath = trimmedPath;
-          activeCues = remapCuesAfterJumpCuts(activeCues, keeps);
-          activeCallouts = remapCalloutsAfterJumpCuts(activeCallouts, keeps);
-          effectiveDuration = keptDur;
-        }
-      }
-
-      // Step 2: Build targeted Video Filter Chain (HDR→SDR, Stabilization, Color, Framing)
-      // Always normalize PTS to 0 so trimmed iPhone/WhatsApp clips with non-zero start_time stay locked to subtitles!
-      const videoFilters: string[] = ["setpts=PTS-STARTPTS"];
-
-      // Scale & smart crop to exact target resolution (cover mode, centered)
-      videoFilters.push(
-        `scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos`,
-        `crop=${outW}:${outH}`,
-      );
-
-      // HDR -> SDR BT.709 Tonemapping ONLY if HDR
-      if (effective.hdrTonemap) {
-        if (filters.has("zscale") && filters.has("tonemap")) {
-          videoFilters.push(
-            "zscale=t=linear:npl=100,format=gbrpf32le,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv",
-          );
-        } else {
-          videoFilters.push("eq=gamma=1.06:contrast=1.04:saturation=1.05");
-        }
-      }
-
-      // Face-Safe 2-Pass Stabilization ONLY if shake detected or explicitly enabled
-      if (effective.stabilize && filters.has("vidstabdetect") && filters.has("vidstabtransform")) {
-        trackLive("rendering_video", 36, "Анализ и Face-Safe стабилизация (≤10% кроп)...");
-        const trfPath = path.join(workDir, "face_safe_stab.trf");
-        await execFileAsync(
-          "ffmpeg",
-          [
-            "-hide_banner",
-            "-v",
-            "error",
-            "-i",
-            workingVideoPath,
-            "-an",
-            "-vf",
-            `scale=${outW}:${outH}:force_original_aspect_ratio=increase,crop=${outW}:${outH},vidstabdetect=shakiness=6:accuracy=12:stepsize=6:result='${trfPath.replace(/'/g, "\\'")}'`,
-            "-f",
-            "null",
-            "-",
-          ],
-          { maxBuffer: 16 * 1024 * 1024 },
-        );
-        videoFilters.push(
-          `vidstabtransform=input='${trfPath.replace(/'/g, "\\'")}':smoothing=18:optzoom=2:zoomspeed=0.15:maxangle=0.044:interpol=bicubic`,
-        );
-        if (filters.has("cas")) {
-          videoFilters.push("cas=strength=0.16");
-        }
-      }
-
-      // Subtle skin-safe color/exposure boost ONLY if needed
-      if (effective.colorBoost) {
-        videoFilters.push("eq=contrast=1.04:brightness=0.025:saturation=1.06");
-        if (filters.has("cas") && !effective.stabilize) {
-          videoFilters.push("cas=strength=0.12");
-        }
-      }
-
-      videoFilters.push(`fps=${targetFps}`, "format=yuv420p");
-
-      // Step 3: Render Kinetic IS AUTO Subtitles & HUD Overlays (Pixel-Perfect RGBA PNG Sequence)
-      trackLive("rendering_video", 56, "Генериране на професионални IS AUTO субтитри в Safe-Zone...");
-      const overlayConcatPath = await renderSubtitleOverlayConcat({
-        workDir,
-        width: outW,
-        height: outH,
-        totalDurationSec: effectiveDuration,
-        cues: activeCues,
-        callouts: activeCallouts,
+      const out = await renderStandaloneServerPresenterJob({
+        jobId,
+        sessionId: params.sessionId,
+        sourceFilePath: session.sourcePath,
+        filename: session.filename,
+        precomputedDiagnostics: session.diagnostics,
+        cues: params.cues,
+        callouts: params.callouts,
         options,
-      });
-
-      // Step 4: Build 100% Halal IS AUTO Speech Audio Chain (ZERO music!)
-      const audioFilters: string[] = [];
-      if (diag.hasAudio) {
-        audioFilters.push("asetpts=PTS-STARTPTS");
-        if (effective.denoise && filters.has("afftdn")) {
-          audioFilters.push(IS_AUTO_PRESENTER_DENOISE_FILTER);
-        }
-        if (effective.audioMastering) {
-          audioFilters.push(IS_AUTO_PRESENTER_SPEECH_EQ_CHAIN);
-          audioFilters.push(IS_AUTO_PRESENTER_LOUDNORM_FILTER);
-        }
-      }
-
-      // Step 5: Final Golden Master Encode (1080p @ 60/30 FPS, H.264 High CRF 14/16, yuv420p, bf=0, BT.709, AAC 48kHz 256kbps)
-      trackLive(
-        "rendering_video",
-        74,
-        `Финално кодиране ${outW}×${outH} @ ${targetFps} FPS H.264 High (CRF ${outputSpec.ffmpegCrf}) + AAC ${outputSpec.audioBitrateKbps}kbps...`,
-      );
-      const finalMp4Path = path.join(RENDERS_DIR, `${jobId}.mp4`);
-      const finalCoverPath = path.join(RENDERS_DIR, `${jobId}_cover.jpg`);
-      const finalSrtPath = path.join(RENDERS_DIR, `${jobId}.srt`);
-
-      const ffmpegArgs: string[] = ["-hide_banner", "-v", "error", "-y", "-i", workingVideoPath];
-      if (overlayConcatPath) {
-        ffmpegArgs.push("-f", "concat", "-safe", "0", "-i", overlayConcatPath);
-      }
-
-      if (overlayConcatPath) {
-        const fc = `[0:v]${videoFilters.join(",")}[base];[1:v]setpts=PTS-STARTPTS,format=rgba[ov];[base][ov]overlay=0:0:shortest=0:eof_action=pass,format=yuv420p[vout]`;
-        ffmpegArgs.push("-filter_complex", fc, "-map", "[vout]");
-      } else {
-        ffmpegArgs.push("-vf", videoFilters.join(","), "-map", "0:v:0");
-      }
-
-      if (diag.hasAudio) {
-        ffmpegArgs.push("-map", "0:a:0");
-        if (audioFilters.length > 0) {
-          ffmpegArgs.push("-af", audioFilters.join(","));
-        }
-        ffmpegArgs.push(
-          "-c:a",
-          "aac",
-          "-b:a",
-          `${outputSpec.audioBitrateKbps}k`,
-          "-ar",
-          "48000",
-          "-ac",
-          "2",
-        );
-      } else {
-        ffmpegArgs.push("-an");
-      }
-
-      ffmpegArgs.push(
-        "-c:v",
-        "libx264",
-        "-profile:v",
-        "high",
-        "-level:v",
-        targetFps >= 60 ? "5.1" : "4.2",
-        "-bf",
-        "0",
-        "-g",
-        String(targetFps * 2),
-        "-crf",
-        String(outputSpec.ffmpegCrf),
-        "-maxrate",
-        `${outputSpec.ffmpegMaxrateMbps}M`,
-        "-bufsize",
-        `${outputSpec.ffmpegMaxrateMbps * 2}M`,
-        "-preset",
-        "medium",
-        "-pix_fmt",
-        "yuv420p",
-        "-color_primaries",
-        "bt709",
-        "-color_trc",
-        "bt709",
-        "-colorspace",
-        "bt709",
-        "-movflags",
-        "+faststart",
-        finalMp4Path,
-      );
-
-      await execFileAsync("ffmpeg", ffmpegArgs, { maxBuffer: 32 * 1024 * 1024 });
-
-      // Export clean UTF-8 .srt + HD cover thumbnail
-      const srtContent = formatPresenterCuesToSrt(activeCues);
-      await fs.writeFile(finalSrtPath, srtContent, "utf-8");
-
-      const coverSeek = Math.min(Math.max(0.5, effectiveDuration * 0.25), Math.max(0.2, effectiveDuration - 0.2));
-      await execFileAsync("ffmpeg", [
-        "-hide_banner",
-        "-v",
-        "error",
-        "-y",
-        "-ss",
-        coverSeek.toFixed(2),
-        "-i",
-        finalMp4Path,
-        "-frames:v",
-        "1",
-        "-q:v",
-        "2",
-        finalCoverPath,
-      ]).catch(() => {});
-
-      // Step 6: Mandatory Post-Render QA Audit
-      trackLive("rendering_video", 92, "Автоматичен QA одит (ffprobe, blackdetect, EBU R128)...");
-      const qaReport = await runPresenterOutputQaAudit(finalMp4Path);
-      const videoSha256 = await computeFileSha256(finalMp4Path);
-
-      const videoUrl = `/media/renders/${encodeURIComponent(`${jobId}.mp4`)}`;
-      const coverUrl = `/media/renders/${encodeURIComponent(`${jobId}_cover.jpg`)}`;
-      const srtUrl = `/media/renders/${encodeURIComponent(`${jobId}.srt`)}`;
-
-      const completedJob: RenderedVideoJob = {
-        id: jobId,
-        carId: `presenter_${params.sessionId}`,
-        carTitle: `🎤 ${carTitle}`,
-        carPriceText: options.carPriceText || "",
-        carSignature: `presenter_${jobId}`,
-        sourceUrl: "",
-        aspectRatio: options.aspectRatio,
-        framingMode: "full_bleed_pan",
-        fps: targetFps,
-        ttsEngineUsed: "Жив презентатор (100% Халал)",
-        status: "completed",
-        progress: 100,
-        stageMessage: `Готово! QA ${qaReport.score}/100 • ${qaReport.resolution} @ ${qaReport.fps} FPS (${qaReport.videoBitrateMbps} Mbps)`,
-        segments: [],
-        wordTimings: activeCues.flatMap((c) =>
-          c.words.map((w) => ({
-            word: w.text,
-            start: w.startSec,
-            end: w.endSec,
-            zone: "exterior" as const,
-            segmentId: c.id,
-          })),
-        ),
-        durationSec: qaReport.durationSec || effectiveDuration,
-        videoUrl,
-        videoMimeType: "video/mp4",
-        coverUrl,
-        videoFilePath: finalMp4Path,
-        coverFilePath: finalCoverPath,
-        videoSha256,
-        caption: `${carTitle}${options.carPriceText ? ` • ${options.carPriceText}` : ""} — IS AUTO Варна`,
-        createdAt: state.createdAt,
-        completedAt: Date.now(),
-        isAutopilot: false,
         cloudProvider: "node_server",
-      };
-
-      await saveJob(completedJob);
+        saveToLocalDb: true,
+        createdAt: state.createdAt,
+        onProgress: (pct, msg) => trackLive("rendering_video", pct, msg),
+      });
 
       state.status = "completed";
       state.progress = 100;
-      state.stageMessage = completedJob.stageMessage;
-      state.videoUrl = videoUrl;
-      state.coverUrl = coverUrl;
-      state.srtUrl = srtUrl;
-      state.qaReport = qaReport;
-      state.renderedJob = completedJob;
-      state.completedAt = Date.now();
-      params.onJobTrack?.(completedJob);
+      state.stageMessage = out.completedJob.stageMessage;
+      state.videoUrl = out.completedJob.videoUrl;
+      state.coverUrl = out.completedJob.coverUrl;
+      state.srtUrl = out.srtUrl;
+      state.qaReport = out.qaReport;
+      state.appliedEditsBg = out.appliedEditsBg;
+      state.skippedEditsBg = out.skippedEditsBg;
+      state.renderedJob = out.completedJob;
+      state.completedAt = out.completedJob.completedAt || Date.now();
+      params.onJobTrack?.(out.completedJob);
     } catch (err: any) {
       const msg = err?.message || String(err);
       state.status = "failed";
@@ -1323,7 +1622,6 @@ export function startPresenterVideoRenderJob(params: {
       trackLive("failed", state.progress, state.stageMessage);
     } finally {
       params.onJobSettled?.(jobId);
-      await fs.rm(workDir, { recursive: true, force: true }).catch(() => {});
     }
   })();
 

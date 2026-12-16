@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { createCanvas, loadImage } from "@napi-rs/canvas";
 import {
+  alignPresenterWordsToAudioPcm,
   applyIsAutoBulgarianGlossary,
   buildPresenterSubtitleCues,
   computeSmartKeepIntervals,
@@ -16,18 +17,26 @@ import {
   parseFlexibleTimestampSec,
   parseGeminiPresenterTranscriptJson,
   parseSrtToPresenterCues,
+  planAcousticSpeechChunks,
   remapCuesAfterJumpCuts,
   resolveEffectivePresenterEdits,
   resolvePresenterOutputSpec,
   retimeEditedCueWords,
   sanitizeGeminiApiKey,
+  shiftPresenterCuesByOffset,
   type PresenterWordTiming,
 } from "../../shared/presenter-video-engine.js";
+import { extractMp4AudioTrimOffsetSec } from "../../shared/mp4-aac-extractor.js";
 import {
   createPresenterVideoSession,
   getPresenterRenderJob,
   startPresenterVideoRenderJob,
 } from "../presenter-video-processor.js";
+import { executeCloudJobEnvelope } from "../../../scripts/run-cloud-render-job.js";
+import type {
+  CloudVaultJobRecord,
+  GitHubCloudJobEnvelope,
+} from "../../client/github-cloud-render-client.js";
 
 function hasFfmpeg(): boolean {
   try {
@@ -489,16 +498,257 @@ async function runTests(): Promise<void> {
       `   ✔ End-to-End FFmpeg QA PASS: ${finished?.qaReport?.score}/100 (${finished?.qaReport?.resolution} @ ${finished?.qaReport?.fps}fps, ${finished?.qaReport?.integratedLufs} LUFS, burned-in subtitles: ${brightSubPx} white px + ${redPillPx} crimson pill px)`,
     );
 
-    // Cleanup synthetic test artifacts
-    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    // Cleanup synthetic test artifacts from step 8
     if (finished?.renderedJob?.videoFilePath) {
       await fs.rm(finished.renderedJob.videoFilePath, { force: true }).catch(() => {});
     }
     if (finished?.renderedJob?.coverFilePath) {
       await fs.rm(finished.renderedJob.coverFilePath, { force: true }).catch(() => {});
     }
+
+    console.log("9) Running End-to-End 24/7 Cloud Envelope Test (kind: 'presenter_video' -> cloud-renders-vault)...");
+    const cloudStagingDir = path.join(tmpDir, "cloud_staging");
+    const cloudVaultDir = path.join(tmpDir, "cloud_vault");
+    await fs.mkdir(path.join(cloudStagingDir, "media"), { recursive: true });
+    await fs.mkdir(cloudVaultDir, { recursive: true });
+
+    const halfIdx = Math.floor(bytes.length / 2);
+    await fs.writeFile(
+      path.join(cloudStagingDir, "media", "presenter_source.mp4.part000"),
+      bytes.subarray(0, halfIdx),
+    );
+    await fs.writeFile(
+      path.join(cloudStagingDir, "media", "presenter_source.mp4.part001"),
+      bytes.subarray(halfIdx),
+    );
+
+    const cloudJobId = `pres_gh_test_${Date.now()}`;
+    const cloudEnvelope: GitHubCloudJobEnvelope = {
+      version: 1,
+      jobId: cloudJobId,
+      kind: "presenter_video",
+      createdAt: Date.now(),
+      targetFps: 60,
+      mediaSlots: [
+        {
+          slot: "presenter_source",
+          filename: "iphone_presenter.mp4",
+          ext: ".mp4",
+          totalBytes: bytes.length,
+          partPaths: [
+            "media/presenter_source.mp4.part000",
+            "media/presenter_source.mp4.part001",
+          ],
+        },
+      ],
+      presenterPayload: {
+        filename: "iphone_presenter.mp4",
+        cues: [
+          {
+            id: "c1",
+            startSec: 1.2,
+            endSec: 3.4,
+            text: "IS AUTO 24/7 ОБЛАК",
+            words: [
+              { text: "IS", startSec: 1.2, endSec: 1.5 },
+              { text: "AUTO", startSec: 1.52, endSec: 2.0 },
+              { text: "24/7", startSec: 2.05, endSec: 2.6, isHighlight: true },
+              { text: "ОБЛАК", startSec: 2.65, endSec: 3.4, isHighlight: true },
+            ],
+          },
+        ],
+        callouts: [],
+        options: {
+          ...DEFAULT_PRESENTER_EDIT_OPTIONS,
+          carTitle: "BMW X5 M50d",
+          carPriceText: "59 900 €",
+          autoTrimSilences: "off",
+        },
+      },
+    };
+
+    await executeCloudJobEnvelope({
+      envelope: cloudEnvelope,
+      vaultDir: cloudVaultDir,
+      stagingDir: cloudStagingDir,
+      jobIdOverride: cloudJobId,
+    });
+
+    const vaultJobJson = JSON.parse(
+      await fs.readFile(path.join(cloudVaultDir, "jobs", cloudJobId, "job.json"), "utf-8"),
+    ) as CloudVaultJobRecord;
+    assert.equal(vaultJobJson.job.status, "completed");
+    assert.equal(vaultJobJson.job.cloudProvider, "github_actions");
+    assert.ok(vaultJobJson.videoPartPaths.length >= 1, "Expected rendered MP4 part in vault");
+    assert.ok(vaultJobJson.srtText?.includes("IS AUTO 24/7 ОБЛАК"), "Expected SRT text stored in vault record");
+    assert.ok(vaultJobJson.qaReport?.passed, `Expected cloud QA pass, got ${JSON.stringify(vaultJobJson.qaReport)}`);
+    assert.equal(vaultJobJson.qaReport?.resolution, "1080×1920");
+    assert.ok((vaultJobJson.qaReport?.fps ?? 0) >= 59.5);
+    const vaultMp4Stat = await fs.stat(path.join(cloudVaultDir, vaultJobJson.videoPartPaths[0]));
+    assert.ok(vaultMp4Stat.size > 20_000, `Expected non-empty vault MP4, got ${vaultMp4Stat.size} bytes`);
+    console.log(
+      `   ✔ 24/7 Cloud presenter_video E2E PASS: ${vaultJobJson.qaReport?.resolution} @ ${vaultJobJson.qaReport?.fps}fps, QA ${vaultJobJson.qaReport?.score}/100, ${(vaultMp4Stat.size / 1024).toFixed(0)} KB`,
+    );
+
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
   } else {
     console.log("8) Skipping live FFmpeg test (ffmpeg not installed in this shell).");
+  }
+
+  console.log("10) Testing 5ms Acoustic Word Sync, Natural-Pause Chunker, MP4 elst Trim Parser & Live Sync Nudge...");
+  // 10a. MP4 edts/elst AAC priming (2112 samples @ 48kHz = 0.044s) & trimmed clip offset (2.0s)
+  {
+    const makeBox = (type: string, body: Uint8Array): Uint8Array => {
+      const out = new Uint8Array(8 + body.length);
+      const dv = new DataView(out.buffer);
+      dv.setUint32(0, out.length, false);
+      for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+      out.set(body, 8);
+      return out;
+    };
+    const concat = (...arrs: Uint8Array[]): Uint8Array => {
+      const len = arrs.reduce((s, a) => s + a.length, 0);
+      const out = new Uint8Array(len);
+      let off = 0;
+      for (const a of arrs) {
+        out.set(a, off);
+        off += a.length;
+      }
+      return out;
+    };
+    const buildSynthAudioMp4 = (movieTimescale: number, mediaTimescale: number, mediaTime: number): Uint8Array => {
+      // mvhd v0: 4(ver/flags)+4(ctime)+4(mtime)+4(timescale)+4(dur) = 20+ bytes
+      const mvhdBody = new Uint8Array(100);
+      new DataView(mvhdBody.buffer).setUint32(12, movieTimescale, false);
+      // mdhd v0: timescale at offset 12
+      const mdhdBody = new Uint8Array(24);
+      new DataView(mdhdBody.buffer).setUint32(12, mediaTimescale, false);
+      // hdlr: handler_type='soun' at offset 8
+      const hdlrBody = new Uint8Array(24);
+      hdlrBody[8] = "s".charCodeAt(0);
+      hdlrBody[9] = "o".charCodeAt(0);
+      hdlrBody[10] = "u".charCodeAt(0);
+      hdlrBody[11] = "n".charCodeAt(0);
+      // elst v0: 4(ver/flags)+4(entryCount=1)+4(segDur)+4(mediaTime)+4(rate)
+      const elstBody = new Uint8Array(20);
+      const elstDv = new DataView(elstBody.buffer);
+      elstDv.setUint32(4, 1, false);
+      elstDv.setUint32(8, movieTimescale * 10, false);
+      elstDv.setInt32(12, mediaTime, false);
+      elstDv.setUint32(16, 0x00010000, false);
+      const edts = makeBox("edts", makeBox("elst", elstBody));
+      const mdia = makeBox("mdia", concat(makeBox("mdhd", mdhdBody), makeBox("hdlr", hdlrBody)));
+      const trak = makeBox("trak", concat(edts, mdia));
+      return makeBox("moov", concat(makeBox("mvhd", mvhdBody), trak));
+    };
+
+    const aacPrimingMp4 = buildSynthAudioMp4(1000, 48000, 2112);
+    const primingSec = extractMp4AudioTrimOffsetSec(aacPrimingMp4);
+    assert.ok(
+      Math.abs(primingSec - 0.044) < 0.001,
+      `Expected ~0.044s AAC priming trim offset, got ${primingSec}`,
+    );
+
+    const trimmedIphoneMp4 = buildSynthAudioMp4(600, 48000, 96000);
+    const trimSec = extractMp4AudioTrimOffsetSec(trimmedIphoneMp4);
+    assert.ok(
+      Math.abs(trimSec - 2.0) < 0.002,
+      `Expected 2.0s trimmed clip offset, got ${trimSec}`,
+    );
+  }
+
+  // 10b. Natural-pause chunk planner on 55s synthetic speech with quiet valleys at 17s & 35s
+  {
+    const sr = 16000;
+    const durSec = 55;
+    const pcm = new Float32Array(sr * durSec);
+    for (let i = 0; i < pcm.length; i++) {
+      const t = i / sr;
+      const inValley1 = t >= 16.5 && t <= 17.5;
+      const inValley2 = t >= 34.5 && t <= 35.5;
+      pcm[i] = inValley1 || inValley2 ? 0 : 0.25 * Math.sin(2 * Math.PI * 260 * t);
+    }
+    const chunks = planAcousticSpeechChunks(pcm, sr, { targetChunkSec: 16, maxChunkSec: 22 });
+    assert.ok(chunks.length >= 3, `Expected >= 3 chunks for 55s audio, got ${chunks.length}`);
+    for (const ch of chunks) {
+      assert.ok(
+        ch.endSec - ch.startSec <= 22.05,
+        `Chunk duration ${(ch.endSec - ch.startSec).toFixed(2)}s exceeded maxChunkSec 22s`,
+      );
+    }
+    assert.ok(
+      Math.abs(chunks[0].endSec - 17.0) <= 0.7,
+      `Expected first chunk boundary inside quiet valley ~17s, got ${chunks[0].endSec.toFixed(2)}s`,
+    );
+    assert.ok(
+      Math.abs(chunks[1].endSec - 35.0) <= 0.7,
+      `Expected second chunk boundary inside quiet valley ~35s, got ${chunks[1].endSec.toFixed(2)}s`,
+    );
+  }
+
+  // 10c. 5ms Acoustic Forced Alignment snaps drifted Gemini timestamps (+0.65s early/late) onto real vocal onsets!
+  {
+    const sr = 16000;
+    const durSec = 8.0;
+    const pcm = new Float32Array(sr * durSec);
+    const addSpeechBurst = (startSec: number, endSec: number) => {
+      const s0 = Math.floor(startSec * sr);
+      const s1 = Math.min(pcm.length, Math.floor(endSec * sr));
+      for (let i = s0; i < s1; i++) {
+        const t = i / sr;
+        // Voiced speech formants (220Hz + 660Hz + 1400Hz)
+        pcm[i] =
+          0.22 * Math.sin(2 * Math.PI * 220 * t) +
+          0.14 * Math.sin(2 * Math.PI * 660 * t) +
+          0.08 * Math.sin(2 * Math.PI * 1400 * t);
+      }
+    };
+    // Phrase 1 really spoken at 1.40s..3.20s; breath pause 3.20s..4.60s; Phrase 2 really spoken at 4.60s..6.40s
+    addSpeechBurst(1.4, 3.2);
+    addSpeechBurst(4.6, 6.4);
+
+    // Simulate badly drifted Gemini timestamps (0.65s too early on phrase 1, 0.55s too late on phrase 2!)
+    const driftedWords: PresenterWordTiming[] = [
+      { text: "Здравейте", startSec: 0.75, endSec: 1.45 },
+      { text: "от", startSec: 1.48, endSec: 1.75 },
+      { text: "IS AUTO", startSec: 1.8, endSec: 2.55 },
+      { text: "Mercedes", startSec: 5.15, endSec: 5.9 },
+      { text: "AMG", startSec: 5.95, endSec: 6.95 },
+    ];
+
+    const aligned = alignPresenterWordsToAudioPcm({
+      words: driftedWords,
+      pcm,
+      sampleRate: sr,
+      chunkOffsetSec: 0,
+      totalDurationSec: durSec,
+    });
+
+    assert.equal(aligned.length, driftedWords.length);
+    assert.ok(
+      Math.abs(aligned[0].startSec - 1.4) <= 0.12,
+      `Expected word #1 ('Здравейте') snapped near real vocal onset 1.40s, got ${aligned[0].startSec}s`,
+    );
+    assert.ok(
+      Math.abs(aligned[3].startSec - 4.6) <= 0.18,
+      `Expected phrase #2 word ('Mercedes') snapped near real vocal onset 4.60s, got ${aligned[3].startSec}s`,
+    );
+    for (let i = 1; i < aligned.length; i++) {
+      assert.ok(
+        aligned[i].startSec >= aligned[i - 1].endSec - 0.002,
+        `Aligned words must remain strictly monotonic: ${JSON.stringify(aligned)}`,
+      );
+    }
+
+    // 10d. Live sync nudge helper shifts cues and word timings cleanly
+    const builtCues = buildPresenterSubtitleCues(aligned, { maxWordsPerCue: 3 });
+    const shifted = shiftPresenterCuesByOffset(builtCues, -0.15, durSec);
+    assert.ok(
+      Math.abs(shifted[0].startSec - Math.max(0, builtCues[0].startSec - 0.15)) < 0.002,
+    );
+    assert.ok(
+      Math.abs(shifted[0].words[0].startSec - Math.max(0, builtCues[0].words[0].startSec - 0.15)) < 0.002,
+    );
   }
 
   console.log("✅ All Presenter Video Studio tests passed!");

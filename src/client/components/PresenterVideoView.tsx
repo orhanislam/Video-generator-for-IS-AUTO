@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckCircle2,
+  Cloud,
   Download,
   FileText,
   Film,
@@ -11,6 +12,7 @@ import {
   Plus,
   ShieldCheck,
   Sliders,
+  Smartphone,
   Sparkles,
   Trash2,
   Upload,
@@ -29,6 +31,7 @@ import {
   resolvePresenterOutputSpec,
   retimeEditedCueWords,
   sanitizeGeminiApiKey,
+  shiftPresenterCuesByOffset,
   type PresenterAutoToggle,
   type PresenterCallout,
   type PresenterEditOptions,
@@ -38,6 +41,18 @@ import {
 } from "../../shared/presenter-video-engine";
 import type { RenderedVideoJob, StudioSettings } from "../../shared/types";
 import type { ClientCarListing } from "../api";
+import {
+  cleanGitHubToken,
+  hasDirectGitHubCloudToken,
+  MAX_ZERO_TOKEN_NTFY_MEDIA_BYTES,
+  pollGitHubCloudPresenterJobToCompletion,
+  readPendingGitHubCloudJobs,
+  resolveGitHubCloudRepo,
+  SAFE_ZERO_TOKEN_PRESENTER_BYTES,
+  submitAndPollGitHubCloudPresenterRender,
+  untrackPendingGitHubCloudJob,
+  verifyGitHubCloudRenderAccess,
+} from "../github-cloud-render-client";
 import {
   startIosBackgroundRenderKeepAlive,
   type BackgroundKeepAliveSession,
@@ -66,6 +81,15 @@ function fmtSec(sec: number): string {
   return `${m}:${s}`;
 }
 
+function detectInitialRuntimeMode(): "node_server" | "static_cloud" {
+  if (typeof window === "undefined") return "node_server";
+  const host = window.location.hostname || "";
+  if (host.endsWith(".github.io") || window.location.protocol === "file:") {
+    return "static_cloud";
+  }
+  return "node_server";
+}
+
 export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
   selectedCar,
   inventory,
@@ -74,7 +98,12 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
   onJobCompleted,
   onNotify,
 }) => {
-  const [runtimeMode, setRuntimeMode] = useState<"node_server" | "static_cloud">("node_server");
+  const [runtimeMode, setRuntimeMode] = useState<"node_server" | "static_cloud">(
+    detectInitialRuntimeMode,
+  );
+  const [renderLocation, setRenderLocation] = useState<"cloud_24_7" | "local_device">(
+    "cloud_24_7",
+  );
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [sourceFile, setSourceFile] = useState<File | null>(null);
   const [filename, setFilename] = useState<string>("");
@@ -89,10 +118,12 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
 
   const [cues, setCues] = useState<PresenterSubtitleCue[]>([]);
   const [callouts, setCallouts] = useState<PresenterCallout[]>([]);
+  const [syncOffsetSec, setSyncOffsetSec] = useState<number>(0);
   const [showSafeZoneGuide, setShowSafeZoneGuide] = useState(false);
 
   const [uploading, setUploading] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
+  const [transcribeStatus, setTranscribeStatus] = useState("");
   const [transcribeModel, setTranscribeModel] = useState<string>("");
   const [rendering, setRendering] = useState(false);
   const [renderProgress, setRenderProgress] = useState(0);
@@ -102,6 +133,16 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
   const [inlineGeminiKey, setInlineGeminiKey] = useState("");
   const [savingKey, setSavingKey] = useState(false);
   const [showInlineKeyBox, setShowInlineKeyBox] = useState(false);
+  const [inlineGhToken, setInlineGhToken] = useState("");
+  const [savingGhToken, setSavingGhToken] = useState(false);
+  const [showInlineGhTokenBox, setShowInlineGhTokenBox] = useState(false);
+  const [activeCloudJob, setActiveCloudJob] = useState<{
+    jobId: string;
+    title: string;
+    progress: number;
+    stage: string;
+    detached: boolean;
+  } | null>(null);
   const [canPip, setCanPip] = useState(false);
   const [pipActive, setPipActive] = useState(false);
 
@@ -112,6 +153,8 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
   const srtInputRef = useRef<HTMLInputElement | null>(null);
   const keepAliveRef = useRef<BackgroundKeepAliveSession | null>(null);
   const renderAbortRef = useRef<AbortController | null>(null);
+  const cloudReconnectAbortRef = useRef<AbortController | null>(null);
+  const activeCloudJobIdRef = useRef<string | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [dragOver, setDragOver] = useState(false);
@@ -119,10 +162,94 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
   useEffect(() => {
     return () => {
       renderAbortRef.current?.abort();
+      cloudReconnectAbortRef.current?.abort();
       keepAliveRef.current?.release();
       keepAliveRef.current = null;
     };
   }, []);
+
+  const hasDirectGhToken = useMemo(
+    () => Boolean(cleanGitHubToken(inlineGhToken)) || hasDirectGitHubCloudToken(settings),
+    [inlineGhToken, settings],
+  );
+  const effectiveGhToken = useMemo(
+    () => cleanGitHubToken(inlineGhToken) || cleanGitHubToken(settings?.githubCloudRenderToken),
+    [inlineGhToken, settings?.githubCloudRenderToken],
+  );
+
+  // Auto-reconnect to any in-flight 24/7 Cloud Presenter render when Safari reopens or returns from background!
+  useEffect(() => {
+    const resumePendingCloudJob = () => {
+      const pendingList = readPendingGitHubCloudJobs().filter(
+        (j) => j.kind === "presenter_video",
+      );
+      const latest = pendingList[0];
+      if (!latest) return;
+      if (activeCloudJobIdRef.current === latest.jobId) return;
+
+      activeCloudJobIdRef.current = latest.jobId;
+      cloudReconnectAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      cloudReconnectAbortRef.current = ctrl;
+
+      setActiveCloudJob({
+        jobId: latest.jobId,
+        title: latest.title || "IS AUTO Презентация",
+        progress: 24,
+        stage:
+          "☁️ Свързвам се с активния 24/7 облачен рендер (продължава на сървъра независимо от телефона)...",
+        detached: true,
+      });
+
+      const repo = latest.repo || resolveGitHubCloudRepo(settings);
+      void pollGitHubCloudPresenterJobToCompletion({
+        repo,
+        token: effectiveGhToken || undefined,
+        jobId: latest.jobId,
+        abortSignal: ctrl.signal,
+        onProgress: (pct, stage) => {
+          setActiveCloudJob((prev) =>
+            prev && prev.jobId === latest.jobId
+              ? { ...prev, progress: pct, stage, detached: true }
+              : prev,
+          );
+        },
+      })
+        .then((completed) => {
+          if (activeCloudJobIdRef.current === latest.jobId) {
+            activeCloudJobIdRef.current = null;
+          }
+          setActiveCloudJob(null);
+          setRenderResult(completed.result);
+          onJobCompleted(completed.job);
+          onNotify?.(
+            `🎉 24/7 Облачният рендер завърши! ${completed.result.qaReport ? `${completed.result.qaReport.resolution} @ ${completed.result.qaReport.fps} FPS • QA ${completed.result.qaReport.score}/100` : "Готово 1080p MP4"} — можеш да го изтеглиш веднага!`,
+          );
+        })
+        .catch((err: any) => {
+          if (activeCloudJobIdRef.current === latest.jobId) {
+            activeCloudJobIdRef.current = null;
+          }
+          if (err?.message === "RENDER_ABORTED" || ctrl.signal.aborted) return;
+          setActiveCloudJob(null);
+          if (err?.message !== "CLOUD_RENDER_POLL_TIMEOUT") {
+            setErrorMsg(err?.message || "Грешка при 24/7 облачния рендер.");
+          }
+        });
+    };
+
+    resumePendingCloudJob();
+
+    const onVis = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "visible") {
+        resumePendingCloudJob();
+      }
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      document.removeEventListener("visibilitychange", onVis);
+    };
+  }, [effectiveGhToken, settings?.githubCloudRenderRepo]);
 
   const cleanLocalGeminiKey = useMemo(
     () => sanitizeGeminiApiKey(inlineGeminiKey) || sanitizeGeminiApiKey(settings?.geminiApiKey),
@@ -218,6 +345,7 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
   }> => {
     setErrorMsg("");
     setTranscribing(true);
+    setTranscribeStatus("🎧 Извличам аудио вълната за 5ms акустичен синхрон...");
     try {
       const res = await transcribePresenterVideo({
         mode: args.mode,
@@ -228,8 +356,10 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
         carTitle: args.carTitle ?? options.carTitle,
         carPriceText: args.carPriceText ?? options.carPriceText,
         maxWordsPerCue: args.maxWordsPerCue ?? options.maxWordsPerCue,
+        onStatus: (msg) => setTranscribeStatus(msg),
       });
       setCues(res.cues);
+      setSyncOffsetSec(0);
       if (res.callouts.length > 0) setCallouts(res.callouts);
       if (res.engineSoundRanges.length > 0) {
         setOptions((prev) => ({
@@ -256,7 +386,7 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
       }
 
       onNotify?.(
-        `✨ Генерирани ${res.cues.length} професионални БГ субтитри (${res.modelUsed}) + приложен IS AUTO Авто Речник.`,
+        `✨ Генерирани ${res.cues.length} синхронизирани БГ субтитри (${res.modelUsed}) + IS AUTO Речник.`,
       );
       return res;
     } catch (err: any) {
@@ -268,6 +398,7 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
       throw err;
     } finally {
       setTranscribing(false);
+      setTranscribeStatus("");
     }
   };
 
@@ -284,6 +415,7 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
       setSourceUrl(res.sourceUrl);
       setDiagnostics(res.diagnostics);
       setCues([]);
+      setSyncOffsetSec(0);
       setCallouts([]);
       setTranscribeModel("");
       setCurrentTime(0);
@@ -369,6 +501,50 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
     }
   };
 
+  const handleSaveInlineGhToken = async () => {
+    const clean = cleanGitHubToken(inlineGhToken);
+    if (!clean) {
+      setErrorMsg("Моля, постави валиден GitHub Personal Access Token (ghp_... или github_pat_...).");
+      return;
+    }
+    setSavingGhToken(true);
+    setErrorMsg("");
+    try {
+      const repo = resolveGitHubCloudRepo(settings);
+      const verified = await verifyGitHubCloudRenderAccess(clean, repo);
+      if (onSaveSettings) {
+        await onSaveSettings({
+          githubCloudRenderToken: clean,
+          githubCloudRenderRepo: repo,
+          preferCloudRender24x7: true,
+        });
+      }
+      setShowInlineGhTokenBox(false);
+      setRenderLocation("cloud_24_7");
+      onNotify?.(verified.messageBg);
+    } catch (err: any) {
+      setErrorMsg(err?.message || "Неуспешна проверка на GitHub токена.");
+    } finally {
+      setSavingGhToken(false);
+    }
+  };
+
+  const handleShiftSubtitlesSync = (deltaSec: number) => {
+    if (cues.length === 0) return;
+    setCues((prev) =>
+      shiftPresenterCuesByOffset(prev, deltaSec, activeDiagnostics?.durationSec),
+    );
+    setSyncOffsetSec((prev) => Number((prev + deltaSec).toFixed(2)));
+  };
+
+  const handleResetSubtitlesSync = () => {
+    if (cues.length === 0 || syncOffsetSec === 0) return;
+    setCues((prev) =>
+      shiftPresenterCuesByOffset(prev, -syncOffsetSec, activeDiagnostics?.durationSec),
+    );
+    setSyncOffsetSec(0);
+  };
+
   const handleImportSrtFile = async (file: File) => {
     try {
       setErrorMsg("");
@@ -378,6 +554,7 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
         throw new Error("Не са намерени валидни субтитри в този .srt файл.");
       }
       setCues(parsed);
+      setSyncOffsetSec(0);
       seekTo(parsed[0].startSec + 0.05);
       onNotify?.(`📥 Импортирани ${parsed.length} реплики от ${file.name}.`);
     } catch (err: any) {
@@ -487,6 +664,17 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
     setCanPip(false);
   };
 
+  const handleDismissCloudMonitor = (jobId: string) => {
+    cloudReconnectAbortRef.current?.abort();
+    renderAbortRef.current?.abort();
+    untrackPendingGitHubCloudJob(jobId);
+    if (activeCloudJobIdRef.current === jobId) {
+      activeCloudJobIdRef.current = null;
+    }
+    setActiveCloudJob(null);
+    onNotify?.("ℹ️ Следенето на облачната задача е затворено (сървърът все пак ще я запази във „Видеа & Настройки“, ако завърши).");
+  };
+
   const handleTogglePip = async () => {
     const ka = keepAliveRef.current;
     if (!ka) return;
@@ -499,6 +687,23 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
     setErrorMsg("");
     setRenderResult(null);
 
+    const use24x7Cloud = runtimeMode === "static_cloud" && renderLocation === "cloud_24_7";
+
+    // Pre-flight check for large (>45 MB) zero-token cloud uploads: prompt inline GitHub token immediately
+    if (
+      use24x7Cloud &&
+      sourceFile &&
+      !hasDirectGhToken &&
+      sourceFile.size > MAX_ZERO_TOKEN_NTFY_MEDIA_BYTES
+    ) {
+      const sizeMb = (sourceFile.size / (1024 * 1024)).toFixed(1);
+      setShowInlineGhTokenBox(true);
+      setErrorMsg(
+        `Видеото е ${sizeMb} MB — за 24/7 Облачен рендер на видеа над 45 MB (до 500 MB, <1 сек. старт) въведи своя GitHub токен веднъж по-долу, или превключи на „📱 На телефона“.`,
+      );
+      return;
+    }
+
     // Pause live preview <video> immediately so no competing hardware decoder steals GPU/CPU
     try {
       videoRef.current?.pause();
@@ -508,10 +713,10 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
     keepAliveRef.current?.release();
     const keepAlive = startIosBackgroundRenderKeepAlive(
       options.carTitle || filename || "IS AUTO Презентация",
-      { mode: "render" },
+      { mode: use24x7Cloud ? "upload" : "render" },
     );
     keepAliveRef.current = keepAlive;
-    setCanPip(keepAlive.canRequestPip());
+    setCanPip(!use24x7Cloud && keepAlive.canRequestPip());
     setPipActive(false);
 
     const abortCtrl = new AbortController();
@@ -526,7 +731,7 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
       if (activeDiagnostics.hasAudio && hasUsableGeminiKey) {
         setRendering(true);
         setRenderProgress(4);
-        setRenderStage("✨ Автоматично генериране на БГ субтитри (AI) преди вграждане...");
+        setRenderStage("✨ Автоматично генериране на 5ms синхронизирани БГ субтитри (AI)...");
         keepAlive.updateProgress(4, "Генериране на БГ субтитри (AI)...", options.carTitle);
         try {
           const tr = await runTranscriptionForSession({
@@ -551,7 +756,7 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
           setRendering(false);
           return;
         }
-      } else {
+      } else if (!use24x7Cloud) {
         keepAlive.release();
         keepAliveRef.current = null;
         renderAbortRef.current = null;
@@ -566,26 +771,74 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
     }
 
     setRendering(true);
-    setRenderProgress(8);
-    setRenderStage(`Инициализация на ${outputSpec.width}×${outputSpec.height} • ${outputSpec.fps} FPS рендер...`);
+    setRenderProgress(6);
+    setRenderStage(
+      use24x7Cloud
+        ? `☁️ Подготвям качването към 24/7 Облачния ${outputSpec.fps} FPS сървър...`
+        : `Инициализация на ${outputSpec.width}×${outputSpec.height} • ${outputSpec.fps} FPS рендер...`,
+    );
     let completedSuccessfully = false;
     try {
-      const res = await renderPresenterVideo({
-        mode: runtimeMode,
-        sessionId,
-        sourceUrl,
-        sourceFile,
-        diagnostics: activeDiagnostics,
-        cues: cuesForRender,
-        callouts: calloutsForRender,
-        options: optionsForRender,
-        keepAliveSession: keepAlive,
-        abortSignal: abortCtrl.signal,
-        onProgress: (p) => {
-          setRenderProgress(p.progress);
-          setRenderStage(p.stageMessage);
-        },
-      });
+      let res: PresenterRenderResult;
+      if (use24x7Cloud && sourceFile) {
+        const cloudTitle =
+          (optionsForRender.carTitle || filename.replace(/\.[^.]+$/, "") || "IS AUTO Презентация").trim();
+        const cloudOut = await submitAndPollGitHubCloudPresenterRender({
+          sourceFile,
+          filename: filename || sourceFile.name,
+          cues: cuesForRender,
+          callouts: calloutsForRender,
+          options: optionsForRender,
+          settings,
+          overrideToken: effectiveGhToken || undefined,
+          abortSignal: abortCtrl.signal,
+          onCloudJobDetached: (cloudJobId) => {
+            activeCloudJobIdRef.current = cloudJobId;
+            setActiveCloudJob({
+              jobId: cloudJobId,
+              title: cloudTitle,
+              progress: 21,
+              stage:
+                "✅ В 24/7 ОБЛАКА Е! Вече можеш да излезеш от Safari или да заключиш телефона — сървърът ще го рендира сам!",
+              detached: true,
+            });
+            onNotify?.(
+              "☁️ Видеото е качено в 24/7 Облака! Вече можеш да излезеш от Safari — сървърът рендира независимо от телефона!",
+            );
+          },
+          onProgress: (pct, stage) => {
+            setRenderProgress(pct);
+            setRenderStage(stage);
+            keepAlive.updateProgress(pct, stage, cloudTitle);
+            if (activeCloudJobIdRef.current) {
+              setActiveCloudJob((prev) =>
+                prev ? { ...prev, progress: pct, stage, detached: pct >= 20 } : prev,
+              );
+            }
+          },
+        });
+        activeCloudJobIdRef.current = null;
+        setActiveCloudJob(null);
+        res = cloudOut.result;
+      } else {
+        res = await renderPresenterVideo({
+          mode: runtimeMode,
+          sessionId,
+          sourceUrl,
+          sourceFile,
+          diagnostics: activeDiagnostics,
+          cues: cuesForRender,
+          callouts: calloutsForRender,
+          options: optionsForRender,
+          keepAliveSession: keepAlive,
+          abortSignal: abortCtrl.signal,
+          onProgress: (p) => {
+            setRenderProgress(p.progress);
+            setRenderStage(p.stageMessage);
+          },
+        });
+      }
+
       completedSuccessfully = true;
       keepAlive.markCompleted(optionsForRender.carTitle || filename || "IS AUTO Презентация");
       setRenderResult(res);
@@ -597,7 +850,17 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
       );
     } catch (err: any) {
       if (err?.message === "RENDER_ABORTED" || abortCtrl.signal.aborted) {
-        onNotify?.("⏹️ Обработката беше спряна.");
+        onNotify?.(
+          activeCloudJobIdRef.current
+            ? "ℹ️ Изчакването е затворено, но задачата продължава на 24/7 сървъра."
+            : "⏹️ Обработката беше спряна.",
+        );
+      } else if (err?.message === "PRESENTER_CLOUD_NEEDS_GITHUB_TOKEN") {
+        setShowInlineGhTokenBox(true);
+        const sizeMb = sourceFile ? (sourceFile.size / (1024 * 1024)).toFixed(1) : "";
+        setErrorMsg(
+          `Безплатният буфер без токен има лимит за големи файлове (${sizeMb} MB). Постави GitHub токен веднъж по-долу за 24/7 Облачен рендер до 500 MB (<1 сек. старт), или превключи на „📱 На телефона“.`,
+        );
       } else {
         setErrorMsg(err?.message || "Грешка при рендирането на видеото.");
       }
@@ -754,6 +1017,139 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
         )}
       </div>
 
+      {/* Persistent 24/7 Cloud Job Monitor (survives closing Safari / phone lock!) */}
+      {activeCloudJob && !rendering && (
+        <div
+          className="panel"
+          style={{
+            padding: 14,
+            border: "1px solid rgba(56, 189, 248, 0.45)",
+            background: "linear-gradient(135deg, rgba(14, 165, 233, 0.14), rgba(15, 23, 42, 0.72))",
+          }}
+        >
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+              flexWrap: "wrap",
+              marginBottom: 8,
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <Cloud size={18} style={{ color: "#38bdf8", flexShrink: 0 }} />
+              <div>
+                <div style={{ fontWeight: 700, fontSize: 14 }}>
+                  ☁️ Активен 24/7 Облачен Рендер: {activeCloudJob.title}
+                </div>
+                <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                  Работи независимо от телефона — можеш да затвориш Safari и да се върнеш по-късно.
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => handleDismissCloudMonitor(activeCloudJob.jobId)}
+            >
+              ✕ Скрий
+            </button>
+          </div>
+          <div style={{ fontSize: 12.5, marginBottom: 6 }}>{activeCloudJob.stage}</div>
+          <div className="progress-bar-track">
+            <div
+              className="progress-bar-fill"
+              style={{ width: `${Math.max(10, activeCloudJob.progress)}%` }}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* Standalone Ready Cloud Video Card (shown when returning to Safari after 24/7 cloud finish!) */}
+      {!sourceUrl && renderResult && (
+        <div className="panel" style={{ padding: 16 }}>
+          <div className="presenter-result-card" style={{ marginTop: 0 }}>
+            <div className="presenter-result-header">
+              <CheckCircle2 size={18} style={{ color: "var(--status-emerald)" }} />
+              <strong>
+                ☁️ Готово видео от 24/7 Облачния Сървър!
+                {renderResult.qaReport ? ` • QA ${renderResult.qaReport.score}/100` : ""}
+              </strong>
+            </div>
+
+            {renderResult.qaReport && (
+              <div className="presenter-qa-grid">
+                <span>📐 {renderResult.qaReport.resolution}</span>
+                <span>🎞️ {renderResult.qaReport.fps} FPS</span>
+                <span>
+                  💎 {renderResult.qaReport.videoBitrateMbps} Mbps{" "}
+                  {renderResult.qaReport.codec.toUpperCase()}
+                </span>
+                <span>🔊 {renderResult.qaReport.integratedLufs?.toFixed(1) ?? "-14.0"} LUFS</span>
+                <span>⬛ {renderResult.qaReport.blackFramesCount} черни</span>
+                <span>✅ 100% Халал</span>
+              </div>
+            )}
+
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 10 }}>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={(e) => {
+                  const actualFps = Math.round(renderResult.qaReport?.fps || 60);
+                  void downloadMediaSafely(
+                    {
+                      kind: "video",
+                      jobId: renderResult.jobId,
+                      blob: renderResult.videoBlob,
+                      url: renderResult.videoUrl,
+                      ext: "mp4",
+                      mimeType: renderResult.videoMimeType || "video/mp4",
+                      fileName: `IS_AUTO_Presenter_${renderResult.renderedJob?.carTitle || renderResult.jobId}_1080p_${actualFps}fps`,
+                    },
+                    e,
+                  ).then((dl) => {
+                    if (!dl.ok && dl.error) setErrorMsg(dl.error);
+                  });
+                }}
+              >
+                <Download size={14} /> Изтегли 1080p •{" "}
+                {Math.round(renderResult.qaReport?.fps || 60)} FPS MP4
+              </button>
+              {renderResult.srtUrl && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => {
+                    const a = document.createElement("a");
+                    a.href = renderResult.srtUrl!;
+                    a.download = `IS_AUTO_${renderResult.jobId}.srt`;
+                    a.click();
+                  }}
+                >
+                  <FileText size={14} /> Изтегли .SRT
+                </button>
+              )}
+            </div>
+
+            <video
+              src={renderResult.videoUrl}
+              poster={renderResult.coverUrl}
+              controls
+              playsInline
+              style={{
+                marginTop: 10,
+                width: "100%",
+                maxHeight: 380,
+                borderRadius: 10,
+                background: "#05070b",
+              }}
+            />
+          </div>
+        </div>
+      )}
+
       {/* Main 2-Column Workspace (shown once a video is loaded) */}
       {sourceUrl && activeDiagnostics && (
         <div className="presenter-workspace-grid">
@@ -850,11 +1246,11 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
             >
               <span>
                 {transcribing
-                  ? "⏳ AI транскрибира говора и генерира БГ субтитри..."
+                  ? transcribeStatus || "⏳ AI транскрибира говора и заключва субтитрите (5ms)..."
                   : !options.subtitlesEnabled
                     ? "ℹ️ Субтитрите са изключени (отметка вдясно)"
                     : cues.length > 0
-                      ? `✅ Субтитри готови: ${cues.length} реплики (виждат се в прегледа)`
+                      ? `✅ Субтитри готови: ${cues.length} реплики${syncOffsetSec !== 0 ? ` (синхрон ${syncOffsetSec > 0 ? "+" : ""}${syncOffsetSec.toFixed(2)}s)` : " (5ms авто-синхрон)"}`
                       : "⚠️ Все още няма генерирани субтитри"}
               </span>
               {options.subtitlesEnabled && cues.length === 0 && !transcribing && (
@@ -887,6 +1283,139 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
               {errorMsg && (
                 <div className="presenter-error-banner" role="alert" style={{ marginBottom: 10 }}>
                   ⚠️ {errorMsg}
+                </div>
+              )}
+
+              {/* 24/7 Phone-Independent Cloud vs On-Device Render Mode (static_cloud mode) */}
+              {runtimeMode === "static_cloud" && (
+                <div
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 8,
+                    padding: "10px 11px",
+                    marginBottom: 10,
+                    borderRadius: 10,
+                    background:
+                      renderLocation === "cloud_24_7"
+                        ? "rgba(14, 165, 233, 0.12)"
+                        : "rgba(15, 23, 42, 0.55)",
+                    border:
+                      renderLocation === "cloud_24_7"
+                        ? "1px solid rgba(56, 189, 248, 0.38)"
+                        : "1px solid rgba(148, 163, 184, 0.22)",
+                  }}
+                >
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${renderLocation === "cloud_24_7" ? "btn-primary" : "btn-ghost"}`}
+                      disabled={rendering}
+                      onClick={() => setRenderLocation("cloud_24_7")}
+                      style={{ flex: "1 1 175px", justifyContent: "center" }}
+                    >
+                      <Cloud size={14} /> 24/7 Облак (независим от телефона)
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${renderLocation === "local_device" ? "btn-primary" : "btn-ghost"}`}
+                      disabled={rendering}
+                      onClick={() => setRenderLocation("local_device")}
+                      style={{ flex: "1 1 135px", justifyContent: "center" }}
+                    >
+                      <Smartphone size={14} /> На телефона
+                    </button>
+                  </div>
+
+                  {renderLocation === "cloud_24_7" ? (
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        flexWrap: "wrap",
+                        fontSize: 11.5,
+                        color: "var(--text-secondary)",
+                      }}
+                    >
+                      <span>
+                        {hasDirectGhToken ? (
+                          <>
+                            ⚡ <strong style={{ color: "var(--status-emerald)" }}>Директен 24/7 GitHub сървър</strong>{" "}
+                            (&lt;1 сек. старт • до 500 MB • работи и при затворен Safari!)
+                          </>
+                        ) : sourceFile && sourceFile.size > SAFE_ZERO_TOKEN_PRESENTER_BYTES ? (
+                          <>
+                            ☁️ Видеото е{" "}
+                            <strong>{(sourceFile.size / (1024 * 1024)).toFixed(1)} MB</strong> — за
+                            мигновен 24/7 Облачен рендер (до 500 MB) добави GitHub токен веднъж.
+                          </>
+                        ) : (
+                          <>
+                            ☁️ <strong style={{ color: "var(--status-emerald)" }}>24/7 Облак активен</strong>{" "}
+                            (без токен • работи и при затворен Safari / заключен iPhone!)
+                          </>
+                        )}
+                      </span>
+                      {!hasDirectGhToken && (
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={() => setShowInlineGhTokenBox((v) => !v)}
+                        >
+                          <KeyRound size={12} />{" "}
+                          {showInlineGhTokenBox ? "Скрий" : "🔑 GitHub токен (до 500 MB)"}
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                      📱 Рендира директно на iPhone без качване (изисква отворен Safari или плаващ прозорец PiP).
+                    </div>
+                  )}
+
+                  {renderLocation === "cloud_24_7" &&
+                    !hasDirectGhToken &&
+                    (showInlineGhTokenBox ||
+                      Boolean(sourceFile && sourceFile.size > MAX_ZERO_TOKEN_NTFY_MEDIA_BYTES)) && (
+                      <div
+                        style={{
+                          padding: "9px 10px",
+                          borderRadius: 8,
+                          background: "rgba(15, 23, 42, 0.72)",
+                          border: "1px solid rgba(56, 189, 248, 0.35)",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 6,
+                        }}
+                      >
+                        <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45 }}>
+                          🔑 Постави <strong>GitHub Token</strong> (<code>repo</code> +{" "}
+                          <code>workflow</code>) <strong>само веднъж</strong> — запазва се на
+                          телефона и отключва неограничен 24/7 облачен 60 FPS рендер до{" "}
+                          <strong>500 MB</strong> със старт под 1 сек.:
+                        </div>
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                          <input
+                            type="password"
+                            className="studio-input"
+                            style={{ flex: "1 1 200px" }}
+                            placeholder="ghp_... или github_pat_..."
+                            value={inlineGhToken}
+                            onChange={(e) => setInlineGhToken(e.target.value)}
+                          />
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            disabled={savingGhToken}
+                            onClick={() => void handleSaveInlineGhToken()}
+                          >
+                            {savingGhToken ? "Проверявам..." : "Запази за 24/7 Облак"}
+                          </button>
+                        </div>
+                      </div>
+                    )}
                 </div>
               )}
 
@@ -966,14 +1495,22 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
                 disabled={rendering || transcribing}
                 onClick={() => void handleStartRender()}
               >
-                <Sparkles size={16} />
+                {runtimeMode === "static_cloud" && renderLocation === "cloud_24_7" ? (
+                  <Cloud size={16} />
+                ) : (
+                  <Sparkles size={16} />
+                )}
                 {rendering
-                  ? `Обработка ${outputSpec.fps} FPS (${renderProgress}%)...`
+                  ? runtimeMode === "static_cloud" && renderLocation === "cloud_24_7"
+                    ? `☁️ 24/7 Облак (${renderProgress}%)...`
+                    : `Обработка ${outputSpec.fps} FPS (${renderProgress}%)...`
                   : transcribing
-                    ? "AI генерира БГ субтитри..."
-                    : cues.length === 0 && options.subtitlesEnabled
-                      ? `🎬 Генерирай Субтитри + 1080p ${outputSpec.fps} FPS MP4`
-                      : `🎬 Обработи 1080p • ${outputSpec.fps} FPS (${outputSpec.qualityPreset === "max" ? "Макс" : "Бал."} MP4 + SRT)`}
+                    ? "AI генерира БГ субтитри (5ms синхрон)..."
+                    : runtimeMode === "static_cloud" && renderLocation === "cloud_24_7"
+                      ? `☁️ Рендирай в 24/7 Облака • 1080p ${outputSpec.fps} FPS MP4`
+                      : cues.length === 0 && options.subtitlesEnabled
+                        ? `🎬 Генерирай Субтитри + 1080p ${outputSpec.fps} FPS MP4`
+                        : `🎬 Обработи 1080p • ${outputSpec.fps} FPS (${outputSpec.qualityPreset === "max" ? "Макс" : "Бал."} MP4 + SRT)`}
               </button>
 
               {rendering && (
@@ -1012,7 +1549,11 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
                       className="btn btn-ghost btn-sm"
                       onClick={handleCancelRender}
                     >
-                      ✕ Откажи
+                      {runtimeMode === "static_cloud" &&
+                      renderLocation === "cloud_24_7" &&
+                      renderProgress >= 20
+                        ? "✕ Затвори екрана (облакът продължава)"
+                        : "✕ Откажи"}
                     </button>
                   </div>
                   {runtimeMode === "static_cloud" && (
@@ -1024,9 +1565,26 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
                         lineHeight: 1.4,
                       }}
                     >
-                      💡 За максимална скорост на iPhone дръж Safari отворен (или включи{" "}
-                      <strong>Плаващ прозорец PiP</strong>). При излизане и връщане енкодерът се
-                      възстановява автоматично без загуба на прогрес.
+                      {renderLocation === "cloud_24_7" ? (
+                        renderProgress < 20 ? (
+                          <>
+                            ⬆️ <strong>Изчакай до 20%</strong> видеото да се качи към 24/7 Облака —
+                            след това можеш спокойно да затвориш Safari или да заключиш телефона!
+                          </>
+                        ) : (
+                          <>
+                            ✅ <strong>Видеото вече се рендира на 24/7 облачния сървър!</strong>{" "}
+                            Можеш да излезеш от Safari — като се върнеш, готовият 1080p • 60 FPS MP4
+                            ще те чака тук и във „Видеа & Настройки“.
+                          </>
+                        )
+                      ) : (
+                        <>
+                          💡 За максимална скорост на iPhone дръж Safari отворен (или включи{" "}
+                          <strong>Плаващ прозорец PiP</strong>). За рендер при затворен Safari
+                          използвай <strong>☁️ 24/7 Облак</strong>.
+                        </>
+                      )}
                     </div>
                   )}
                 </div>
@@ -1363,6 +1921,77 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
                   <Plus size={13} /> Добави реплика
                 </button>
               </div>
+
+              {cues.length > 0 && (
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 6,
+                    flexWrap: "wrap",
+                    padding: "7px 9px",
+                    marginBottom: 8,
+                    borderRadius: 8,
+                    background: "rgba(15, 23, 42, 0.55)",
+                    border: "1px solid rgba(148, 163, 184, 0.22)",
+                    fontSize: 11.5,
+                  }}
+                >
+                  <span style={{ color: "var(--text-secondary)", fontWeight: 600 }}>
+                    ⏱️ Синхрон с гласа:{" "}
+                    <strong style={{ color: syncOffsetSec === 0 ? "var(--status-emerald)" : "#38bdf8" }}>
+                      {syncOffsetSec === 0
+                        ? "5ms авто"
+                        : `${syncOffsetSec > 0 ? "+" : ""}${syncOffsetSec.toFixed(2)}s`}
+                    </strong>
+                  </span>
+                  <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => handleShiftSubtitlesSync(-0.25)}
+                      title="Измести всички субтитри с 0.25 сек. по-рано"
+                    >
+                      -0.25s
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => handleShiftSubtitlesSync(-0.05)}
+                      title="Измести всички субтитри с 0.05 сек. по-рано"
+                    >
+                      -0.05s
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => handleShiftSubtitlesSync(0.05)}
+                      title="Измести всички субтитри с 0.05 сек. по-късно"
+                    >
+                      +0.05s
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => handleShiftSubtitlesSync(0.25)}
+                      title="Измести всички субтитри с 0.25 сек. по-късно"
+                    >
+                      +0.25s
+                    </button>
+                    {syncOffsetSec !== 0 && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={handleResetSubtitlesSync}
+                        title="Върни оригиналния 5ms акустичен синхрон"
+                      >
+                        ↺ 0.00s
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
 
               {cues.length === 0 ? (
                 <div className="presenter-empty-cues">

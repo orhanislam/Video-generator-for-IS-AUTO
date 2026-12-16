@@ -27,6 +27,12 @@ import type {
   DirectorShotPlanRow,
 } from "../shared/clip-director-engine";
 import type {
+  PresenterCallout,
+  PresenterEditOptions,
+  PresenterQaReport,
+  PresenterSubtitleCue,
+} from "../shared/presenter-video-engine";
+import type {
   CarListing,
   RenderedVideoJob,
   RenderRequest,
@@ -35,6 +41,7 @@ import type {
 import type { ClientCarListing } from "./api";
 import type { LoadedDirectorClip } from "./clip-analyzer";
 import type { ClipDirectorRenderResult } from "./clip-director-renderer";
+import type { PresenterRenderResult } from "./presenter-video-client";
 import {
   getPersistedRenderedVideoById,
   saveRenderedVideoToVault,
@@ -57,6 +64,8 @@ export const CLOUD_RENDER_WORKFLOW_FILE = "cloud-render-24-7.yml";
 export const CLOUD_RENDER_VAULT_BRANCH = "cloud-renders-vault";
 const LS_PENDING_GH_CLOUD_JOBS = "isauto_pending_gh_cloud_jobs_v1";
 const UPLOAD_SLICE_BYTES = 16 * 1024 * 1024; // 16 MB raw -> ~21.3 MB base64 JSON (well below 100 MB GitHub blob limit)
+export const MAX_DIRECT_GITHUB_CLOUD_MEDIA_BYTES = 500 * 1024 * 1024; // 500 MB via direct GitHub Blobs (Mode A)
+export const SAFE_ZERO_TOKEN_PRESENTER_BYTES = 18 * 1024 * 1024; // ntfy.sh anonymous IP cap is ~20 MB total
 
 export interface CloudRenderMediaSlotDescriptor {
   slot: string;
@@ -67,10 +76,17 @@ export interface CloudRenderMediaSlotDescriptor {
   encryptedPartUrls?: string[];
 }
 
+export interface CloudPresenterJobPayload {
+  filename: string;
+  cues: PresenterSubtitleCue[];
+  callouts: PresenterCallout[];
+  options: PresenterEditOptions;
+}
+
 export interface GitHubCloudJobEnvelope {
   version: 1;
   jobId: string;
-  kind: "clip_director" | "photo_studio";
+  kind: "clip_director" | "photo_studio" | "presenter_video";
   createdAt: number;
   targetFps: 30 | 60;
   encryptedMediaKeyB64?: string;
@@ -80,12 +96,17 @@ export interface GitHubCloudJobEnvelope {
     carSnapshot: CarListing;
     renderRequest: RenderRequest;
   };
+  presenterPayload?: CloudPresenterJobPayload;
 }
 
 export interface CloudVaultJobRecord {
   job: RenderedVideoJob;
   videoPartPaths: string[];
   coverPath?: string;
+  srtText?: string;
+  qaReport?: PresenterQaReport;
+  appliedEditsBg?: string[];
+  skippedEditsBg?: string[];
   publishedAt: number;
 }
 
@@ -110,7 +131,7 @@ export interface CloudVaultIndex {
 export interface PendingLocalGitHubCloudJob {
   jobId: string;
   repo: string;
-  kind: "clip_director" | "photo_studio";
+  kind: "clip_director" | "photo_studio" | "presenter_video";
   title: string;
   createdAt: number;
 }
@@ -751,7 +772,10 @@ export async function pollGitHubCloudRenderJobToCompletion(params: {
   };
 
   await saveRenderedVideoToVault({
-    source: finishedJob.id.startsWith("clip_job_") ? "clip_director" : "photo_studio",
+    source:
+      finishedJob.id.startsWith("clip_job_") || finishedJob.id.startsWith("pres_gh_")
+        ? "clip_director"
+        : "photo_studio",
     job: finishedJob,
     videoBlob,
     coverBlob,
@@ -1367,7 +1391,10 @@ export async function syncCompletedGitHubCloudRendersToVault(
       };
 
       await saveRenderedVideoToVault({
-        source: hydratedJob.id.startsWith("clip_job_") ? "clip_director" : "photo_studio",
+        source:
+          hydratedJob.id.startsWith("clip_job_") || hydratedJob.id.startsWith("pres_gh_")
+            ? "clip_director"
+            : "photo_studio",
         job: hydratedJob,
         videoBlob,
         coverBlob,
@@ -1380,4 +1407,547 @@ export async function syncCompletedGitHubCloudRendersToVault(
   }
 
   return newlySynced;
+}
+
+async function putEncryptedNtfyChunkWithRetry(params: {
+  slotTopic: string;
+  partIdx: number;
+  encryptedBytes: Uint8Array;
+  abortSignal?: AbortSignal;
+}): Promise<string> {
+  const bodyBuf = params.encryptedBytes.buffer.slice(
+    params.encryptedBytes.byteOffset,
+    params.encryptedBytes.byteOffset + params.encryptedBytes.byteLength,
+  ) as ArrayBuffer;
+
+  let lastErr = "Грешка при качване към облачния буфер.";
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (params.abortSignal?.aborted) throw new Error("RENDER_ABORTED");
+    try {
+      const putRes = await fetchWithTimeout(
+        `https://ntfy.sh/${params.slotTopic}`,
+        {
+          method: "PUT",
+          headers: {
+            Filename: `p${String(params.partIdx).padStart(3, "0")}.enc`,
+          },
+          body: bodyBuf,
+        },
+        20_000,
+        params.abortSignal,
+      );
+      if (putRes.status === 413 || putRes.status === 429) {
+        throw new Error("PRESENTER_CLOUD_NEEDS_GITHUB_TOKEN");
+      }
+      const putData: any = await putRes.json().catch(() => null);
+      if (putRes.ok && putData?.attachment?.url) {
+        return String(putData.attachment.url);
+      }
+      lastErr = putData?.error || `Облачният буфер върна HTTP ${putRes.status}.`;
+    } catch (err: any) {
+      if (
+        err?.message === "RENDER_ABORTED" ||
+        err?.message === "PRESENTER_CLOUD_NEEDS_GITHUB_TOKEN"
+      ) {
+        throw err;
+      }
+      lastErr = err?.message || String(err);
+    }
+    await new Promise((r) => globalThis.setTimeout(r, 800 * (attempt + 1)));
+  }
+  throw new Error(lastErr);
+}
+
+export async function pollGitHubCloudPresenterJobToCompletion(params: {
+  repo: string;
+  token?: string;
+  jobId: string;
+  abortSignal?: AbortSignal;
+  maxWaitMs?: number;
+  onProgress?: (pct: number, stage: string) => void;
+}): Promise<{ job: RenderedVideoJob; result: PresenterRenderResult }> {
+  const { repo, jobId } = params;
+  const cleanTok = cleanGitHubToken(params.token);
+  const startedPollAt = Date.now();
+  const baseMaxWaitMs = Math.max(20_000, params.maxWaitMs ?? 15 * 60 * 1000);
+  let sawActiveCloudRunner = false;
+  let completedRecord: CloudVaultJobRecord | null = null;
+  let consecutiveFailures = 0;
+
+  while (!completedRecord) {
+    if (params.abortSignal?.aborted) throw new Error("RENDER_ABORTED");
+
+    // 1. Check cloud-renders-vault for finished presenter video job
+    const vaultRecord = await fetchVaultJsonFile<CloudVaultJobRecord>(
+      repo,
+      `jobs/${jobId}/job.json`,
+      cleanTok,
+      params.abortSignal,
+    );
+    if (vaultRecord && vaultRecord.job) {
+      if (vaultRecord.job.status === "failed") {
+        untrackPendingGitHubCloudJob(jobId);
+        throw new Error(
+          vaultRecord.job.error ||
+            vaultRecord.job.stageMessage ||
+            "24/7 облачният рендер завърши с грешка.",
+        );
+      }
+      if (vaultRecord.job.status === "completed" && vaultRecord.videoPartPaths?.length > 0) {
+        completedRecord = vaultRecord;
+        break;
+      }
+    }
+
+    // Also check if background vault sync in App.tsx already pulled this job into IndexedDB!
+    const cachedVault = await getPersistedRenderedVideoById(jobId).catch(() => null);
+    if (cachedVault?.videoBlob && cachedVault.job?.status === "completed") {
+      untrackPendingGitHubCloudJob(jobId);
+      const videoUrl = URL.createObjectURL(cachedVault.videoBlob);
+      const coverUrl = cachedVault.coverBlob
+        ? URL.createObjectURL(cachedVault.coverBlob)
+        : undefined;
+      const srtText = vaultRecord?.srtText || "";
+      const srtUrl = srtText
+        ? URL.createObjectURL(new Blob([srtText], { type: "text/plain;charset=utf-8" }))
+        : undefined;
+      const hydratedJob: RenderedVideoJob = {
+        ...cachedVault.job,
+        videoUrl,
+        coverUrl,
+        cloudProvider: "github_actions",
+      };
+      return {
+        job: hydratedJob,
+        result: {
+          jobId: hydratedJob.id,
+          videoUrl,
+          videoBlob: cachedVault.videoBlob,
+          videoMimeType: "video/mp4",
+          coverUrl,
+          srtUrl,
+          srtText,
+          qaReport: vaultRecord?.qaReport,
+          appliedEditsBg: vaultRecord?.appliedEditsBg || [
+            "☁️ 24/7 Облачен FFmpeg 60 FPS рендер",
+          ],
+          skippedEditsBg: vaultRecord?.skippedEditsBg || [],
+          renderedJob: hydratedJob,
+        },
+      };
+    }
+
+    const elapsedMs = Date.now() - startedPollAt;
+    const effectiveMaxWaitMs = sawActiveCloudRunner
+      ? Math.max(baseMaxWaitMs, 18 * 60 * 1000)
+      : baseMaxWaitMs;
+    if (elapsedMs >= effectiveMaxWaitMs) {
+      throw new Error("CLOUD_RENDER_POLL_TIMEOUT");
+    }
+
+    // 2. Query GitHub Actions runs for live progress
+    const elapsedSec = Math.max(1, Math.round(elapsedMs / 1000));
+    let stageText = `☁️ 24/7 Облачният сървър рендира презентацията (${elapsedSec} сек.) — можеш да излезеш от Safari!`;
+    let estPct = Math.min(94, 22 + Math.round((elapsedSec / (cleanTok ? 160 : 240)) * 70));
+
+    const shouldProbeRuns = Boolean(cleanTok) || Math.floor(elapsedSec / 4) % 6 === 0;
+    if (shouldProbeRuns) {
+      try {
+        const reqHeaders: Record<string, string> = cleanTok
+          ? ghHeaders(cleanTok)
+          : { Accept: "application/vnd.github+json" };
+        const runsRes = await fetch(
+          `https://api.github.com/repos/${repo}/actions/workflows/${CLOUD_RENDER_WORKFLOW_FILE}/runs?per_page=6`,
+          {
+            headers: reqHeaders,
+            cache: "no-store",
+            signal: params.abortSignal,
+          },
+        );
+        if (runsRes.ok) {
+          const runsJson: any = await runsRes.json();
+          const runs: any[] = Array.isArray(runsJson?.workflow_runs) ? runsJson.workflow_runs : [];
+          const activeRun = runs.find(
+            (r) => r.status === "in_progress" || r.status === "queued" || r.status === "waiting",
+          );
+          if (activeRun) {
+            sawActiveCloudRunner = true;
+            if (activeRun.status === "queued" || activeRun.status === "waiting") {
+              estPct = Math.max(21, Math.min(30, estPct));
+              stageText =
+                "☁️ Задачата е в 24/7 облачната опашка — стартира 4-ядрен сървър (можеш да затвориш Safari)...";
+            } else {
+              estPct = Math.max(34, estPct);
+              stageText = `☁️ 24/7 GitHub сървърът вгражда субтитрите и кодира 1080p MP4 (${elapsedSec} сек.) — работи и при заключен телефон!`;
+            }
+          } else if (elapsedSec > 45 && runs.length > 0) {
+            const latest = runs[0];
+            const latestCreatedMs = Date.parse(latest?.created_at || "") || 0;
+            if (
+              latest?.status === "completed" &&
+              latest?.conclusion === "failure" &&
+              latestCreatedMs >= startedPollAt - 30_000
+            ) {
+              const retryVault = await fetchVaultJsonFile<CloudVaultJobRecord>(
+                repo,
+                `jobs/${jobId}/job.json`,
+                cleanTok,
+                params.abortSignal,
+              );
+              if (retryVault?.job?.status === "completed") {
+                completedRecord = retryVault;
+                break;
+              }
+              consecutiveFailures++;
+              if (consecutiveFailures >= 2) {
+                untrackPendingGitHubCloudJob(jobId);
+                throw new Error(
+                  "24/7 GitHub Actions задачата завърши с грешка. Проверете Actions логовете в GitHub.",
+                );
+              }
+            }
+          }
+        }
+      } catch (pollErr: any) {
+        if (
+          pollErr?.message === "RENDER_ABORTED" ||
+          pollErr?.message === "CLOUD_RENDER_POLL_TIMEOUT" ||
+          String(pollErr?.message || "").includes("завърши с грешка")
+        ) {
+          throw pollErr;
+        }
+      }
+    }
+
+    params.onProgress?.(estPct, stageText);
+
+    await new Promise<void>((resolve) => {
+      const tid = globalThis.setTimeout(resolve, 4200);
+      params.abortSignal?.addEventListener(
+        "abort",
+        () => {
+          globalThis.clearTimeout(tid);
+          resolve();
+        },
+        { once: true },
+      );
+    });
+  }
+
+  params.onProgress?.(
+    96,
+    "Изтеглям готовото 1080p • 60 FPS MP4 видео от 24/7 облака и го запазвам на устройството...",
+  );
+
+  // Reuse cached IndexedDB blob if App.tsx background sync already finished downloading it
+  const existingLocal = await getPersistedRenderedVideoById(jobId).catch(() => null);
+  const videoBlob =
+    existingLocal?.videoBlob ??
+    (await downloadVaultBinaryPartsAsBlob({
+      repo,
+      partPaths: completedRecord.videoPartPaths,
+      mimeType: "video/mp4",
+      abortSignal: params.abortSignal,
+      onPartProgress: (done, total) => {
+        if (total > 1) {
+          params.onProgress?.(
+            96 + Math.min(3, Math.round((done / total) * 3)),
+            `Изтеглям облачен видео сегмент ${done}/${total}...`,
+          );
+        }
+      },
+    }));
+
+  let coverBlob: Blob | undefined = existingLocal?.coverBlob ?? undefined;
+  if (!coverBlob && completedRecord.coverPath) {
+    try {
+      coverBlob = await downloadVaultBinaryPartsAsBlob({
+        repo,
+        partPaths: [completedRecord.coverPath],
+        mimeType: "image/jpeg",
+        abortSignal: params.abortSignal,
+      });
+    } catch {}
+  }
+
+  const videoUrl = URL.createObjectURL(videoBlob);
+  const coverUrl = coverBlob ? URL.createObjectURL(coverBlob) : undefined;
+  const srtText = completedRecord.srtText || "";
+  const srtUrl = srtText
+    ? URL.createObjectURL(new Blob([srtText], { type: "text/plain;charset=utf-8" }))
+    : undefined;
+
+  const finishedJob: RenderedVideoJob = {
+    ...completedRecord.job,
+    status: "completed",
+    progress: 100,
+    videoUrl,
+    coverUrl,
+    cloudProvider: "github_actions",
+  };
+
+  if (!existingLocal?.videoBlob) {
+    await saveRenderedVideoToVault({
+      source: "clip_director",
+      job: finishedJob,
+      videoBlob,
+      coverBlob,
+    });
+  }
+  untrackPendingGitHubCloudJob(jobId);
+
+  return {
+    job: finishedJob,
+    result: {
+      jobId: finishedJob.id,
+      videoUrl,
+      videoBlob,
+      videoMimeType: "video/mp4",
+      coverUrl,
+      srtUrl,
+      srtText,
+      qaReport: completedRecord.qaReport,
+      appliedEditsBg: completedRecord.appliedEditsBg || [
+        "☁️ 24/7 Облачен FFmpeg 1080p • 60 FPS рендер",
+      ],
+      skippedEditsBg: completedRecord.skippedEditsBg || [],
+      renderedJob: finishedJob,
+    },
+  };
+}
+
+export async function submitAndPollGitHubCloudPresenterRender(params: {
+  sourceFile: File;
+  filename: string;
+  cues: PresenterSubtitleCue[];
+  callouts: PresenterCallout[];
+  options: PresenterEditOptions;
+  settings?: StudioSettings | null;
+  overrideToken?: string;
+  abortSignal?: AbortSignal;
+  onCloudJobDetached?: (cloudJobId: string, repo: string) => Promise<void> | void;
+  onProgress?: (pct: number, stage: string) => void;
+}): Promise<{ job: RenderedVideoJob; result: PresenterRenderResult }> {
+  const token = cleanGitHubToken(
+    params.overrideToken || params.settings?.githubCloudRenderToken,
+  );
+  const repo = resolveGitHubCloudRepo(params.settings);
+  const targetFps: 30 | 60 = params.options.targetFps === 30 ? 30 : 60;
+  const nowTs = Date.now();
+  const randSlug = Math.random().toString(36).slice(2, 7);
+  const jobId = `pres_gh_${nowTs}_${randSlug}`;
+
+  const extMatch = String(params.filename || params.sourceFile.name || "").match(
+    /\.[a-zA-Z0-9]{2,5}$/,
+  );
+  const ext = extMatch ? extMatch[0].toLowerCase() : ".mp4";
+  const displayTitle =
+    (params.options.carTitle || params.filename.replace(/\.[^.]+$/, "") || "IS AUTO Презентация").trim();
+
+  if (params.sourceFile.size > MAX_DIRECT_GITHUB_CLOUD_MEDIA_BYTES) {
+    throw new Error(
+      `Видеото е ${(params.sourceFile.size / (1024 * 1024)).toFixed(0)} MB (над 500 MB лимит за облачно качване). Изрежи видеото или рендирай локално.`,
+    );
+  }
+
+  const presenterPayload: CloudPresenterJobPayload = {
+    filename: params.filename || params.sourceFile.name || `presenter${ext}`,
+    cues: params.cues,
+    callouts: params.callouts,
+    options: params.options,
+  };
+
+  if (token) {
+    // ── Mode A: Direct GitHub Blobs (up to 500 MB) + Instant workflow_dispatch (< 1s start!) ──
+    const treeEntries: Array<{ path: string; mode: "100644"; type: "blob"; sha: string }> = [];
+    const totalParts = Math.max(1, Math.ceil(params.sourceFile.size / UPLOAD_SLICE_BYTES));
+    const partPaths: string[] = [];
+    let uploadedBytes = 0;
+
+    for (let partIdx = 0; partIdx < totalParts; partIdx++) {
+      if (params.abortSignal?.aborted) throw new Error("RENDER_ABORTED");
+      const start = partIdx * UPLOAD_SLICE_BYTES;
+      const end = Math.min(params.sourceFile.size, start + UPLOAD_SLICE_BYTES);
+      const slice = params.sourceFile.slice(start, end);
+      const pct =
+        6 + Math.min(12, Math.round((uploadedBytes / Math.max(1, params.sourceFile.size)) * 12));
+      params.onProgress?.(
+        pct,
+        `⬆️ Качвам видеото към 24/7 Облака (${partIdx + 1}/${totalParts}) — изчакай до 20% преди да излезеш от Safari...`,
+      );
+
+      const b64 = await blobSliceToBase64(slice);
+      const sha = await createGitBlobBase64({
+        repo,
+        token,
+        base64Content: b64,
+        abortSignal: params.abortSignal,
+      });
+
+      const partPath = `media/presenter_source${ext}.part${String(partIdx).padStart(3, "0")}`;
+      partPaths.push(partPath);
+      treeEntries.push({
+        path: partPath,
+        mode: "100644",
+        type: "blob",
+        sha,
+      });
+      uploadedBytes += end - start;
+    }
+
+    const envelope: GitHubCloudJobEnvelope = {
+      version: 1,
+      jobId,
+      kind: "presenter_video",
+      createdAt: nowTs,
+      targetFps,
+      mediaSlots: [
+        {
+          slot: "presenter_source",
+          filename: presenterPayload.filename,
+          ext,
+          totalBytes: params.sourceFile.size,
+          partPaths,
+        },
+      ],
+      presenterPayload,
+    };
+
+    params.onProgress?.(19, "☁️ Стартирам 24/7 GitHub 60 FPS сървъра (< 1 сек.)...");
+    const envelopeSha = await createGitBlobBase64({
+      repo,
+      token,
+      base64Content: utf8ToBase64(JSON.stringify(envelope, null, 2)),
+      abortSignal: params.abortSignal,
+    });
+    treeEntries.push({
+      path: "job-envelope.json",
+      mode: "100644",
+      type: "blob",
+      sha: envelopeSha,
+    });
+
+    await publishOrphanStagingBranchAndDispatch({
+      repo,
+      token,
+      jobId,
+      treeEntries,
+      abortSignal: params.abortSignal,
+    });
+  } else {
+    // ── Mode B: Zero-Token E2EE Cloud Queue (ECDH P-256 + AES-256-GCM) ──
+    if (params.sourceFile.size > MAX_ZERO_TOKEN_NTFY_MEDIA_BYTES) {
+      throw new Error("PRESENTER_CLOUD_NEEDS_GITHUB_TOKEN");
+    }
+
+    params.onProgress?.(
+      6,
+      "⬆️ Криптирам и качвам видеото към 24/7 Облака (изчакай до 20% преди да излезеш от Safari)...",
+    );
+
+    const mediaKeyB64 = generateRandomMediaKeyB64();
+    const totalParts = Math.max(1, Math.ceil(params.sourceFile.size / CLOUD_QUEUE_CHUNK_PLAIN_BYTES));
+    const encryptedPartUrls = new Array<string>(totalParts);
+    const randRunTag = Math.random().toString(36).slice(2, 10);
+    const slotTopic = `${CLOUD_QUEUE_MEDIA_TOPIC_PREFIX}p_${randRunTag}`;
+
+    let nextPartIdx = 0;
+    let uploadedBytes = 0;
+    const concurrency = Math.min(3, totalParts);
+    const workers = Array.from({ length: concurrency }, async () => {
+      while (true) {
+        const partIdx = nextPartIdx++;
+        if (partIdx >= totalParts) break;
+        if (params.abortSignal?.aborted) throw new Error("RENDER_ABORTED");
+
+        const start = partIdx * CLOUD_QUEUE_CHUNK_PLAIN_BYTES;
+        const end = Math.min(params.sourceFile.size, start + CLOUD_QUEUE_CHUNK_PLAIN_BYTES);
+        const sliceAb = await readBlobSliceWithTimeout(params.sourceFile, start, end, 9000);
+        const encryptedBytes = await encryptBinaryChunkAesGcm(
+          new Uint8Array(sliceAb),
+          mediaKeyB64,
+        );
+
+        const attUrl = await putEncryptedNtfyChunkWithRetry({
+          slotTopic,
+          partIdx,
+          encryptedBytes,
+          abortSignal: params.abortSignal,
+        });
+
+        encryptedPartUrls[partIdx] = attUrl;
+        uploadedBytes += end - start;
+        const pct =
+          6 + Math.min(12, Math.round((uploadedBytes / Math.max(1, params.sourceFile.size)) * 12));
+        params.onProgress?.(
+          pct,
+          `⬆️ Качвам видеото към 24/7 Облака (${Math.min(totalParts, Math.round((uploadedBytes / Math.max(1, params.sourceFile.size)) * totalParts))}/${totalParts}) — изчакай до 20%...`,
+        );
+      }
+    });
+
+    await Promise.all(workers);
+
+    const envelope: GitHubCloudJobEnvelope = {
+      version: 1,
+      jobId,
+      kind: "presenter_video",
+      createdAt: nowTs,
+      targetFps,
+      encryptedMediaKeyB64: mediaKeyB64,
+      mediaSlots: [
+        {
+          slot: "presenter_source",
+          filename: presenterPayload.filename,
+          ext,
+          totalBytes: params.sourceFile.size,
+          partPaths: [],
+          encryptedPartUrls,
+        },
+      ],
+      presenterPayload,
+    };
+
+    params.onProgress?.(19, "☁️ Изпращам криптираната задача към 24/7 Облачния сървър...");
+    const encryptedMsg = await encryptEnvelopeForCloudQueue(envelope, CLOUD_QUEUE_PUBLIC_KEY_B64);
+
+    const postRes = await fetchWithTimeout(
+      `https://ntfy.sh/${CLOUD_QUEUE_NTFY_TOPIC}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "text/plain;charset=utf-8" },
+        body: JSON.stringify(encryptedMsg),
+      },
+      15_000,
+      params.abortSignal,
+    );
+    if (!postRes.ok) {
+      if (postRes.status === 413 || postRes.status === 429) {
+        throw new Error("PRESENTER_CLOUD_NEEDS_GITHUB_TOKEN");
+      }
+      throw new Error(`Грешка при свързване с 24/7 облачната опашка (HTTP ${postRes.status}).`);
+    }
+  }
+
+  trackPendingGitHubCloudJob({
+    jobId,
+    repo,
+    kind: "presenter_video",
+    title: displayTitle,
+    createdAt: nowTs,
+  });
+  await params.onCloudJobDetached?.(jobId, `github:${repo}`);
+
+  params.onProgress?.(
+    21,
+    `✅ В 24/7 ОБЛАКА Е (${targetFps} FPS)! Вече можеш да излезеш от Safari или да заключиш телефона — сървърът ще го рендира сам и видеото ще те чака готово!`,
+  );
+
+  return pollGitHubCloudPresenterJobToCompletion({
+    repo,
+    token,
+    jobId,
+    abortSignal: params.abortSignal,
+    onProgress: params.onProgress,
+  });
 }

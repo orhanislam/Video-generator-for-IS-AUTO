@@ -2,6 +2,7 @@ import { ArrayBufferTarget, Muxer as Mp4Muxer } from "mp4-muxer";
 import { resolveLatestGeminiModels } from "../shared/gemini-model-resolver";
 import {
   extractAdtsAacFromMp4Buffer,
+  extractMp4AudioTrimOffsetSec,
   isLikelyMp4Container,
 } from "../shared/mp4-aac-extractor";
 import {
@@ -9,6 +10,8 @@ import {
   WebCodecsSegmentVideoReader,
 } from "../shared/mp4-video-demuxer";
 import {
+  alignPresenterWordsToAudioPcm,
+  buildPresenterSubtitleCues,
   buildPresenterTranscriptionPrompt,
   computeSmartKeepIntervals,
   drawPresenterOverlayFrame,
@@ -17,6 +20,7 @@ import {
   formatPresenterCuesToSrt,
   mergeProtectedRangesWithCues,
   parseGeminiPresenterTranscriptJson,
+  planAcousticSpeechChunks,
   remapCalloutsAfterJumpCuts,
   remapCuesAfterJumpCuts,
   resolveEffectivePresenterEdits,
@@ -30,6 +34,7 @@ import {
   type PresenterSubtitleCue,
   type PresenterTimeRange,
   type PresenterVideoDiagnostics,
+  type PresenterWordTiming,
 } from "../shared/presenter-video-engine";
 import type { RenderedVideoJob, VideoAspectRatio } from "../shared/types";
 import {
@@ -115,12 +120,88 @@ function waitForVideoEvent(video: HTMLVideoElement, event: string, timeoutMs = 8
   });
 }
 
+async function detectMp4AudioTrimOffsetFromFile(file: File): Promise<number> {
+  if (!file || file.size < 32) return 0;
+  try {
+    // Walk top-level ISO-BMFF box headers (reading 16 bytes/box -> <1 KB total!) to locate `moov`
+    let pos = 0;
+    let steps = 0;
+    while (pos + 8 <= file.size && steps < 40) {
+      steps++;
+      const hdrAb = await file.slice(pos, Math.min(file.size, pos + 16)).arrayBuffer();
+      if (hdrAb.byteLength < 8) break;
+      const dv = new DataView(hdrAb);
+      const u8 = new Uint8Array(hdrAb);
+      const rawSize = dv.getUint32(0, false);
+      const type = String.fromCharCode(u8[4], u8[5], u8[6], u8[7]);
+      let boxSize = rawSize;
+      if (rawSize === 1 && hdrAb.byteLength >= 16) {
+        boxSize = dv.getUint32(8, false) * 4294967296 + dv.getUint32(12, false);
+      } else if (rawSize === 0) {
+        boxSize = file.size - pos;
+      }
+      if (boxSize < 8) break;
+
+      if (type === "moov") {
+        if (boxSize > 24 * 1024 * 1024) return 0;
+        const moovAb = await file.slice(pos, Math.min(file.size, pos + boxSize)).arrayBuffer();
+        return extractMp4AudioTrimOffsetSec(moovAb);
+      }
+      pos += boxSize;
+    }
+  } catch {}
+  return 0;
+}
+
+function applyAudioBufferStartOffset(buf: AudioBuffer, trimOffsetSec: number): AudioBuffer {
+  if (!Number.isFinite(trimOffsetSec) || Math.abs(trimOffsetSec) < 0.015) return buf;
+  const sr = buf.sampleRate;
+  const shiftSamples = Math.round(trimOffsetSec * sr);
+  if (shiftSamples === 0) return buf;
+
+  const chCount = buf.numberOfChannels;
+  const newLen = buf.length - shiftSamples;
+  if (newLen < Math.round(sr * 0.25)) return buf;
+
+  if (typeof AudioBuffer !== "function") return buf;
+  try {
+    const out = new AudioBuffer({
+      numberOfChannels: chCount,
+      length: newLen,
+      sampleRate: sr,
+    });
+    for (let ch = 0; ch < chCount; ch++) {
+      const src = buf.getChannelData(ch);
+      const dst = out.getChannelData(ch);
+      if (shiftSamples > 0) {
+        dst.set(src.subarray(shiftSamples, shiftSamples + newLen), 0);
+      } else {
+        const pad = -shiftSamples;
+        dst.set(src.subarray(0, Math.min(src.length, newLen - pad)), pad);
+      }
+    }
+    return out;
+  } catch {
+    return buf;
+  }
+}
+
 async function decodeVideoAudioBuffer(file: File): Promise<AudioBuffer | null> {
   try {
     // Uses gesture-free OfflineAudioContext + pure-TS ISO-BMFF -> ADTS AAC extraction
     // so iPhone HEVC .MOV / .MP4 clips decode cleanly without Safari EncodingError or OOM!
-    const decoded = await decodeMediaAudioFromFile(file, { allowRealtimeElementFallback: false });
-    if (decoded?.buffer) return decoded.buffer;
+    const [decoded, elstOffsetSec] = await Promise.all([
+      decodeMediaAudioFromFile(file, { allowRealtimeElementFallback: false }),
+      detectMp4AudioTrimOffsetFromFile(file),
+    ]);
+    if (decoded?.buffer) {
+      // Only strip `elst` offset on large MP4s where decodeMediaAudioFromFile used raw ADTS extraction
+      // (WebKit's direct container decoder already applies `elst` on small <=4 MB files)
+      if (file.size > 4 * 1024 * 1024 && Math.abs(elstOffsetSec) >= 0.015) {
+        return applyAudioBufferStartOffset(decoded.buffer, elstOffsetSec);
+      }
+      return decoded.buffer;
+    }
   } catch {}
   return null;
 }
@@ -361,13 +442,34 @@ export async function uploadAndDiagnosePresenterVideo(
 // 3. Bulgarian Word-Level AI Transcription (Server OR Direct Browser Gemini)
 // ---------------------------------------------------------------------------
 
-function encodeMonoWavBase64(audio: AudioBuffer, targetRate = 16000): string {
+function downsampleAudioBufferToMonoPcm(
+  audio: AudioBuffer,
+  targetRate = 16000,
+): Float32Array {
   const srcRate = audio.sampleRate;
   const src0 = audio.getChannelData(0);
   const src1 = audio.numberOfChannels > 1 ? audio.getChannelData(1) : null;
   const ratio = srcRate / targetRate;
   const outLen = Math.max(1, Math.floor(src0.length / ratio));
+  const out = new Float32Array(outLen);
 
+  // Box-average downsampling prevents aliasing when going from 48kHz/44.1kHz -> 16kHz
+  for (let i = 0; i < outLen; i++) {
+    const startF = i * ratio;
+    const endF = Math.min(src0.length, (i + 1) * ratio);
+    const s0 = Math.floor(startF);
+    const s1 = Math.max(s0 + 1, Math.min(src0.length, Math.ceil(endF)));
+    let sum = 0;
+    for (let j = s0; j < s1; j++) {
+      sum += src1 ? 0.5 * (src0[j] + src1[j]) : src0[j];
+    }
+    out[i] = sum / Math.max(1, s1 - s0);
+  }
+  return out;
+}
+
+function encodeFloat32PcmToWavBase64(pcm: Float32Array, sampleRate = 16000): string {
+  const outLen = Math.max(1, pcm.length);
   const buf = new ArrayBuffer(44 + outLen * 2);
   const view = new DataView(buf);
   const writeStr = (off: number, s: string) => {
@@ -380,8 +482,8 @@ function encodeMonoWavBase64(audio: AudioBuffer, targetRate = 16000): string {
   view.setUint32(16, 16, true);
   view.setUint16(20, 1, true);
   view.setUint16(22, 1, true);
-  view.setUint32(24, targetRate, true);
-  view.setUint32(28, targetRate * 2, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
   view.setUint16(32, 2, true);
   view.setUint16(34, 16, true);
   writeStr(36, "data");
@@ -389,14 +491,17 @@ function encodeMonoWavBase64(audio: AudioBuffer, targetRate = 16000): string {
 
   let offset = 44;
   for (let i = 0; i < outLen; i++) {
-    const srcIdx = Math.min(src0.length - 1, Math.floor(i * ratio));
-    const sample = src1 ? 0.5 * (src0[srcIdx] + src1[srcIdx]) : src0[srcIdx];
-    const clamped = Math.max(-1, Math.min(1, sample));
+    const clamped = Math.max(-1, Math.min(1, pcm[i] || 0));
     view.setInt16(offset, clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff, true);
     offset += 2;
   }
 
   return uint8ToBase64(new Uint8Array(buf));
+}
+
+function encodeMonoWavBase64(audio: AudioBuffer, targetRate = 16000): string {
+  const pcm = downsampleAudioBufferToMonoPcm(audio, targetRate);
+  return encodeFloat32PcmToWavBase64(pcm, targetRate);
 }
 
 const MAX_GEMINI_INLINE_RAW_BYTES = 13_500_000; // ~18 MB base64, safely under Gemini 20 MB inline_data limit
@@ -457,6 +562,73 @@ async function extractGeminiMediaPayloadFromFile(
   );
 }
 
+async function transcribeSinglePayloadWithGemini(params: {
+  cleanKey: string;
+  modelsToTry: string[];
+  mimeType: string;
+  dataBase64: string;
+  prompt: string;
+  durationSec: number;
+  maxWordsPerCue: number;
+  allowEmptySpeech?: boolean;
+}): Promise<{ parsed: ParsedPresenterTranscript; modelUsed: string }> {
+  let lastErr = "Gemini API не успя да транскрибира аудиото.";
+
+  for (const model of params.modelsToTry) {
+    try {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(params.cleanKey)}`;
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contents: [
+            {
+              parts: [
+                { inline_data: { mime_type: params.mimeType, data: params.dataBase64 } },
+                { text: params.prompt },
+              ],
+            },
+          ],
+          generationConfig: {
+            temperature: 0.1,
+            responseMimeType: "application/json",
+          },
+        }),
+      });
+      if (!res.ok) {
+        const errText = await res.text().catch(() => "");
+        lastErr = `Gemini (${model}) HTTP ${res.status}: ${errText.slice(0, 160)}`;
+        continue;
+      }
+      const data: any = await res.json();
+      const rawText =
+        data?.candidates?.[0]?.content?.parts
+          ?.map((p: any) => p?.text || "")
+          .join("\n") || "";
+      if (!rawText.trim()) {
+        lastErr = `Gemini (${model}) върна празен отговор.`;
+        continue;
+      }
+      const parsed = parseGeminiPresenterTranscriptJson(
+        rawText,
+        params.durationSec,
+        params.maxWordsPerCue,
+      );
+      if (parsed.cues.length === 0) {
+        if (params.allowEmptySpeech) {
+          return { parsed, modelUsed: model };
+        }
+        lastErr = `Gemini (${model}) не разпозна реч в аудиото.`;
+        continue;
+      }
+      return { parsed, modelUsed: model };
+    } catch (err: any) {
+      lastErr = err?.message || String(err);
+    }
+  }
+  throw new Error(lastErr);
+}
+
 export async function transcribePresenterVideo(params: {
   mode: "node_server" | "static_cloud";
   sessionId: string;
@@ -466,8 +638,10 @@ export async function transcribePresenterVideo(params: {
   carTitle?: string;
   carPriceText?: string;
   maxWordsPerCue?: number;
+  onStatus?: (message: string) => void;
 }): Promise<ParsedPresenterTranscript & { modelUsed: string }> {
   const cleanKey = sanitizeGeminiApiKey(params.geminiApiKey);
+  const maxWordsPerCue = params.maxWordsPerCue ?? 3;
 
   if (params.mode === "node_server") {
     const res = await fetch(
@@ -479,7 +653,7 @@ export async function transcribePresenterVideo(params: {
           geminiApiKey: cleanKey || undefined,
           carTitle: params.carTitle || "",
           carPriceText: params.carPriceText || "",
-          maxWordsPerCue: params.maxWordsPerCue ?? 3,
+          maxWordsPerCue,
         }),
       },
     );
@@ -500,63 +674,188 @@ export async function transcribePresenterVideo(params: {
     throw new Error("Липсва локален видео файл за транскрипция.");
   }
 
+  const candidates = await resolveLatestGeminiModels(cleanKey, "chat");
+  const modelsToTry =
+    candidates.length > 0 ? candidates.slice(0, 4) : ["gemini-2.5-flash", "gemini-2.5-pro"];
+
+  // Tier A (100% Sample-Locked Acoustic Sync):
+  // Decode PCM audio (with QuickTime edts/elst priming offset stripped), split long audio (>22s)
+  // at natural quiet pauses (~16–20s chunks), transcribe each chunk, and run 5ms DSP acoustic
+  // forced word alignment (`alignPresenterWordsToAudioPcm`) against the real vocal waveform!
+  params.onStatus?.("🎧 Извличам аудио вълната за 5ms акустичен синхрон...");
+  const decodedAudio = await decodeVideoAudioBuffer(params.file);
+
+  if (decodedAudio && decodedAudio.length > 0) {
+    const targetRate = 16000;
+    const mono16k = downsampleAudioBufferToMonoPcm(decodedAudio, targetRate);
+    const effectiveTotalDur = Math.max(
+      0.2,
+      params.durationSec || decodedAudio.duration || mono16k.length / targetRate,
+    );
+    const chunks = planAcousticSpeechChunks(mono16k, targetRate, {
+      targetChunkSec: 16,
+      maxChunkSec: 22,
+    });
+
+    interface ChunkTranscriptionResult {
+      words: PresenterWordTiming[];
+      callouts: ParsedPresenterTranscript["callouts"];
+      engineSoundRanges: ParsedPresenterTranscript["engineSoundRanges"];
+      modelUsed: string;
+    }
+
+    const results: Array<ChunkTranscriptionResult | null> = new Array(chunks.length).fill(null);
+    let lockedModel = "";
+    let doneCount = 0;
+
+    const runChunk = async (chunkIdx: number, preferModels: string[]) => {
+      const chunk = chunks[chunkIdx];
+      const startSample = Math.max(0, Math.min(mono16k.length - 1, Math.round(chunk.startSec * targetRate)));
+      const endSample = Math.max(startSample + 1, Math.min(mono16k.length, Math.round(chunk.endSec * targetRate)));
+      const chunkPcm = mono16k.subarray(startSample, endSample);
+      const chunkDurSec = Math.max(0.2, chunk.endSec - chunk.startSec);
+      const wavBase64 = encodeFloat32PcmToWavBase64(chunkPcm, targetRate);
+      const chunkPrompt = buildPresenterTranscriptionPrompt({
+        carTitle: params.carTitle,
+        carPriceText: params.carPriceText,
+        durationSec: chunkDurSec,
+      });
+
+      const res = await transcribeSinglePayloadWithGemini({
+        cleanKey,
+        modelsToTry: preferModels,
+        mimeType: "audio/wav",
+        dataBase64: wavBase64,
+        prompt: chunkPrompt,
+        durationSec: chunkDurSec,
+        maxWordsPerCue,
+        allowEmptySpeech: chunks.length > 1,
+      });
+
+      if (!lockedModel && res.modelUsed) {
+        lockedModel = res.modelUsed;
+      }
+
+      const alignedWords = alignPresenterWordsToAudioPcm({
+        words: res.parsed.words,
+        pcm: chunkPcm,
+        sampleRate: targetRate,
+        chunkOffsetSec: chunk.startSec,
+        totalDurationSec: effectiveTotalDur,
+      });
+
+      const shiftedCallouts = res.parsed.callouts.map((c, idx) => ({
+        ...c,
+        id: `callout_${chunkIdx}_${idx + 1}`,
+        startSec: Number(Math.min(effectiveTotalDur, chunk.startSec + c.startSec).toFixed(2)),
+        endSec: Number(Math.min(effectiveTotalDur, chunk.startSec + c.endSec).toFixed(2)),
+      }));
+      const shiftedEngineRanges = res.parsed.engineSoundRanges.map((r) => ({
+        startSec: Number(Math.min(effectiveTotalDur, chunk.startSec + r.startSec).toFixed(2)),
+        endSec: Number(Math.min(effectiveTotalDur, chunk.startSec + r.endSec).toFixed(2)),
+      }));
+
+      results[chunkIdx] = {
+        words: alignedWords,
+        callouts: shiftedCallouts,
+        engineSoundRanges: shiftedEngineRanges,
+        modelUsed: res.modelUsed,
+      };
+      doneCount++;
+      if (chunks.length > 1) {
+        params.onStatus?.(
+          `✨ AI субтитри + 5ms акустичен синхрон (${doneCount}/${chunks.length} части)...`,
+        );
+      }
+    };
+
+    if (chunks.length > 1) {
+      params.onStatus?.(
+        `✨ Разделих аудиото на ${chunks.length} естествени части за 100% точен синхрон (1/${chunks.length})...`,
+      );
+    } else {
+      params.onStatus?.("✨ AI транскрибира говора и заключва думите към гласа (5ms)...");
+    }
+
+    // Run chunk 0 first to lock the fastest working Gemini model cleanly
+    await runChunk(0, modelsToTry);
+
+    // Run remaining chunks in parallel (up to 3 concurrent requests) reusing lockedModel first
+    if (chunks.length > 1) {
+      const orderedModels = lockedModel
+        ? [lockedModel, ...modelsToTry.filter((m) => m !== lockedModel)]
+        : modelsToTry;
+      let nextIdx = 1;
+      const concurrency = Math.min(3, chunks.length - 1);
+      await Promise.all(
+        Array.from({ length: concurrency }, async () => {
+          while (true) {
+            const idx = nextIdx++;
+            if (idx >= chunks.length) break;
+            await runChunk(idx, orderedModels);
+          }
+        }),
+      );
+    }
+
+    const allWords: PresenterWordTiming[] = [];
+    const allCallouts: ParsedPresenterTranscript["callouts"] = [];
+    const allEngineRanges: ParsedPresenterTranscript["engineSoundRanges"] = [];
+    let finalModelUsed = lockedModel || modelsToTry[0];
+
+    for (const r of results) {
+      if (!r) continue;
+      if (r.modelUsed) finalModelUsed = r.modelUsed;
+      for (const w of r.words) {
+        if (allWords.length > 0) {
+          const prev = allWords[allWords.length - 1];
+          const clampedStart = Math.max(prev.endSec, w.startSec);
+          const clampedEnd = Math.max(clampedStart + 0.06, w.endSec);
+          allWords.push({
+            ...w,
+            startSec: Number(clampedStart.toFixed(3)),
+            endSec: Number(Math.min(effectiveTotalDur, clampedEnd).toFixed(3)),
+          });
+        } else {
+          allWords.push(w);
+        }
+      }
+      allCallouts.push(...r.callouts);
+      allEngineRanges.push(...r.engineSoundRanges);
+    }
+
+    const cues = buildPresenterSubtitleCues(allWords, { maxWordsPerCue });
+    if (cues.length === 0) {
+      throw new Error(`Gemini (${finalModelUsed}) не разпозна реч в аудиото.`);
+    }
+
+    return {
+      words: allWords,
+      cues,
+      callouts: allCallouts,
+      engineSoundRanges: allEngineRanges,
+      fullText: allWords.map((w) => w.text).join(" "),
+      modelUsed: `${finalModelUsed} • 5ms Acoustic Sync`,
+    };
+  }
+
+  // Tier B Fallback (only if WebAudio decode failed on an unusual container): single-shot media upload
   const mediaPayload = await extractGeminiMediaPayloadFromFile(params.file);
   const prompt = buildPresenterTranscriptionPrompt({
     carTitle: params.carTitle,
     carPriceText: params.carPriceText,
     durationSec: params.durationSec,
   });
-
-  const candidates = await resolveLatestGeminiModels(cleanKey, "chat");
-  const modelsToTry = candidates.length > 0 ? candidates.slice(0, 4) : ["gemini-2.5-flash", "gemini-2.5-pro"];
-  let lastErr = "Gemini API не успя да транскрибира аудиото.";
-
-  for (const model of modelsToTry) {
-    try {
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(cleanKey)}`;
-      const res = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          contents: [
-            {
-              parts: [
-                { inline_data: { mime_type: mediaPayload.mimeType, data: mediaPayload.dataBase64 } },
-                { text: prompt },
-              ],
-            },
-          ],
-          generationConfig: {
-            temperature: 0.1,
-            responseMimeType: "application/json",
-          },
-        }),
-      });
-      if (!res.ok) {
-        const errText = await res.text().catch(() => "");
-        lastErr = `Gemini (${model}) HTTP ${res.status}: ${errText.slice(0, 160)}`;
-        continue;
-      }
-      const data: any = await res.json();
-      const rawText =
-        data?.candidates?.[0]?.content?.parts
-          ?.map((p: any) => p?.text || "")
-          .join("\n") || "";
-      const parsed = parseGeminiPresenterTranscriptJson(
-        rawText,
-        params.durationSec,
-        params.maxWordsPerCue ?? 3,
-      );
-      if (parsed.cues.length === 0) {
-        lastErr = `Gemini (${model}) не разпозна реч в аудиото.`;
-        continue;
-      }
-      return { ...parsed, modelUsed: model };
-    } catch (err: any) {
-      lastErr = err?.message || String(err);
-    }
-  }
-  throw new Error(lastErr);
+  const single = await transcribeSinglePayloadWithGemini({
+    cleanKey,
+    modelsToTry,
+    mimeType: mediaPayload.mimeType,
+    dataBase64: mediaPayload.dataBase64,
+    prompt,
+    durationSec: params.durationSec,
+    maxWordsPerCue,
+  });
+  return { ...single.parsed, modelUsed: single.modelUsed };
 }
 
 // ---------------------------------------------------------------------------

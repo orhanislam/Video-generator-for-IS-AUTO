@@ -572,3 +572,96 @@ export function extractAdtsAacFromMp4Buffer(input: ArrayBuffer | Uint8Array): Ui
 
   return out;
 }
+
+function readI64AsNumber(dv: DataView, offset: number): number {
+  const hi = dv.getInt32(offset, false);
+  const lo = dv.getUint32(offset + 4, false);
+  return hi * 4294967296 + lo;
+}
+
+/**
+ * Parses ISO-BMFF / QuickTime `moov -> trak(soun) -> edts -> elst` to compute the exact audio start offset
+ * in seconds relative to movie presentation time `t = 0`:
+ * - Positive return value (e.g. `+0.044` for 2112-sample Apple AAC priming, or `+2.400` for an iPhone Photos trimmed clip):
+ *   skip that many leading seconds from raw extracted ADTS AAC samples so audio & subtitles lock 1:1 to `<video>`.
+ * - Negative return value (leading empty edit `media_time === -1`):
+ *   audio starts `|offset|` seconds after video `t = 0`.
+ */
+export function extractMp4AudioTrimOffsetSec(input: ArrayBuffer | Uint8Array): number {
+  const u8 = input instanceof Uint8Array ? input : new Uint8Array(input);
+  if (!isLikelyMp4Container(u8)) return 0;
+
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  const topBoxes = listBoxes(u8, dv, 0, u8.length);
+  const moov = topBoxes.find((b) => b.type === "moov");
+  if (!moov) return 0;
+
+  const moovChildren = listBoxes(u8, dv, moov.dataStart, moov.end);
+  let movieTimescale = 1000;
+  const mvhd = moovChildren.find((b) => b.type === "mvhd");
+  if (mvhd && mvhd.dataStart + 16 <= mvhd.end) {
+    const ver = u8[mvhd.dataStart];
+    const tsOff = ver === 1 ? mvhd.dataStart + 20 : mvhd.dataStart + 12;
+    if (tsOff + 4 <= mvhd.end) {
+      movieTimescale = Math.max(1, readU32(dv, tsOff));
+    }
+  }
+
+  for (const trak of moovChildren.filter((b) => b.type === "trak")) {
+    const trakBoxes = listBoxes(u8, dv, trak.dataStart, trak.end);
+    const mdia = trakBoxes.find((b) => b.type === "mdia");
+    if (!mdia) continue;
+    const mdiaBoxes = listBoxes(u8, dv, mdia.dataStart, mdia.end);
+    const hdlr = mdiaBoxes.find((b) => b.type === "hdlr");
+    const handlerType =
+      hdlr && hdlr.dataStart + 12 <= hdlr.end ? readAscii(u8, hdlr.dataStart + 8, 4) : "";
+    if (handlerType !== "soun") continue;
+
+    let mediaTimescale = 48000;
+    const mdhd = mdiaBoxes.find((b) => b.type === "mdhd");
+    if (mdhd && mdhd.dataStart + 16 <= mdhd.end) {
+      const ver = u8[mdhd.dataStart];
+      const tsOff = ver === 1 ? mdhd.dataStart + 20 : mdhd.dataStart + 12;
+      if (tsOff + 4 <= mdhd.end) {
+        mediaTimescale = Math.max(1, readU32(dv, tsOff));
+      }
+    }
+
+    const edts = trakBoxes.find((b) => b.type === "edts");
+    if (!edts) return 0;
+    const elst = listBoxes(u8, dv, edts.dataStart, edts.end).find((b) => b.type === "elst");
+    if (!elst || elst.dataStart + 8 > elst.end) return 0;
+
+    const ver = u8[elst.dataStart];
+    const entryCount = readU32(dv, elst.dataStart + 4);
+    let pos = elst.dataStart + 8;
+    let leadingEmptyDelaySec = 0;
+
+    for (let i = 0; i < entryCount; i++) {
+      let segDur = 0;
+      let mediaTime = 0;
+      if (ver === 1) {
+        if (pos + 20 > elst.end) break;
+        segDur = readU64AsNumber(dv, pos);
+        mediaTime = readI64AsNumber(dv, pos + 8);
+        pos += 20;
+      } else {
+        if (pos + 12 > elst.end) break;
+        segDur = readU32(dv, pos);
+        mediaTime = readI32(dv, pos + 4);
+        pos += 12;
+      }
+      if (mediaTime < 0) {
+        leadingEmptyDelaySec += segDur / movieTimescale;
+      } else {
+        const trimSec = mediaTime / mediaTimescale;
+        const netOffset = trimSec - leadingEmptyDelaySec;
+        return Number.isFinite(netOffset) ? Number(netOffset.toFixed(4)) : 0;
+      }
+    }
+    return 0;
+  }
+
+  return 0;
+}
+

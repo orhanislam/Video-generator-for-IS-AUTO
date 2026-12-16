@@ -1,3 +1,7 @@
+import {
+  alignAcousticPcmToSpokenTokens,
+  buildSingleTextDisplayToSpokenMap,
+} from "./acoustic-subtitle-aligner.js";
 import type { TikTokCaptionStyleId } from "./cinema-pro-fx.js";
 import type { VideoAspectRatio } from "./types.js";
 
@@ -1475,6 +1479,492 @@ export function parseGeminiPresenterTranscriptJson(
     engineSoundRanges,
     fullText: cues.map((c) => c.text).join(" "),
   };
+}
+
+// ---------------------------------------------------------------------------
+// 6b. DSP Acoustic Pause-Chunking & 5ms Forced Word-to-Voice Alignment
+// ---------------------------------------------------------------------------
+
+export interface AcousticSpeechChunk {
+  startSec: number;
+  endSec: number;
+}
+
+function highPassFilterSpeechPcm(pcm: Float32Array, sampleRate: number, cutoffHz = 120): Float32Array {
+  const out = new Float32Array(pcm.length);
+  if (pcm.length === 0) return out;
+  const dt = 1 / Math.max(8000, sampleRate);
+  const rc = 1 / (2 * Math.PI * cutoffHz);
+  const alpha = rc / (rc + dt);
+  let prevY = 0;
+  let prevX = pcm[0];
+  out[0] = 0;
+  for (let i = 1; i < pcm.length; i++) {
+    const x = pcm[i];
+    const y = alpha * (prevY + x - prevX);
+    out[i] = y;
+    prevY = y;
+    prevX = x;
+  }
+  return out;
+}
+
+/**
+ * Splits long presenter audio (> 22s) at genuine quiet silence valleys every ~16–20s
+ * so Gemini multimodal transcription resets its clock at every natural pause and NEVER drifts!
+ */
+export function planAcousticSpeechChunks(
+  pcm: Float32Array,
+  sampleRate: number,
+  opts?: { targetChunkSec?: number; maxChunkSec?: number; minChunkSec?: number },
+): AcousticSpeechChunk[] {
+  const sr = Math.max(8000, sampleRate || 16000);
+  const totalDur = pcm.length / sr;
+  const maxChunkSec = Math.max(12, opts?.maxChunkSec ?? 22);
+  const targetChunkSec = Math.max(8, Math.min(maxChunkSec - 2, opts?.targetChunkSec ?? 16));
+  const minChunkSec = Math.max(6, Math.min(targetChunkSec - 2, opts?.minChunkSec ?? 10));
+
+  if (totalDur <= maxChunkSec || pcm.length < sr * 2) {
+    return [{ startSec: 0, endSec: Number(Math.max(0.1, totalDur).toFixed(3)) }];
+  }
+
+  const hpf = highPassFilterSpeechPcm(pcm, sr, 120);
+  const frameSec = 0.01; // 10ms RMS resolution
+  const frameSamples = Math.max(1, Math.floor(sr * frameSec));
+  const nFrames = Math.max(1, Math.floor(hpf.length / frameSamples));
+  const rms = new Float32Array(nFrames);
+
+  for (let f = 0; f < nFrames; f++) {
+    const off = f * frameSamples;
+    let sq = 0;
+    for (let i = 0; i < frameSamples; i++) {
+      const s = hpf[off + i] || 0;
+      sq += s * s;
+    }
+    rms[f] = Math.sqrt(sq / frameSamples);
+  }
+
+  // Smooth over 80ms (8 frames) so we select true breath pauses, never 10ms consonant dips mid-word
+  const smoothRms = new Float32Array(nFrames);
+  let sum = 0;
+  const win = 8;
+  for (let f = 0; f < nFrames; f++) {
+    sum += rms[f];
+    if (f >= win) sum -= rms[f - win];
+    smoothRms[f] = sum / Math.min(f + 1, win);
+  }
+
+  const sorted = Array.from(smoothRms).sort((a, b) => a - b);
+  const peakRef = Math.max(1e-4, sorted[Math.floor(nFrames * 0.92)] || 1e-4);
+
+  const chunks: AcousticSpeechChunk[] = [];
+  let cursorSec = 0;
+
+  while (totalDur - cursorSec > maxChunkSec) {
+    const idealSec = cursorSec + targetChunkSec;
+    const minSearchSec = cursorSec + minChunkSec;
+    const maxSearchSec = Math.min(totalDur - 5.0, cursorSec + maxChunkSec);
+    const fMin = Math.max(0, Math.floor(minSearchSec / frameSec));
+    const fMax = Math.min(nFrames - 1, Math.floor(maxSearchSec / frameSec));
+
+    let bestFrame = Math.round(idealSec / frameSec);
+    let bestScore = Infinity;
+
+    for (let f = fMin; f <= fMax; f++) {
+      const tSec = f * frameSec;
+      const normEnergy = smoothRms[f] / peakRef;
+      const distPenalty = (Math.abs(tSec - idealSec) / Math.max(1, maxSearchSec - minSearchSec)) * 0.14;
+      const score = normEnergy + distPenalty;
+      if (score < bestScore) {
+        bestScore = score;
+        bestFrame = f;
+      }
+    }
+
+    const splitSec = Number(Math.max(cursorSec + 4, bestFrame * frameSec).toFixed(3));
+    chunks.push({ startSec: Number(cursorSec.toFixed(3)), endSec: splitSec });
+    cursorSec = splitSec;
+  }
+
+  if (totalDur - cursorSec > 0.15) {
+    chunks.push({
+      startSec: Number(cursorSec.toFixed(3)),
+      endSec: Number(totalDur.toFixed(3)),
+    });
+  }
+
+  return chunks;
+}
+
+/**
+ * Guided 5ms Acoustic PCM Forced Word Aligner for Live Presenter Recordings:
+ * 1. High-pass filters outdoor wind/engine rumble (120 Hz) and detects exact 5ms vocal speech islands
+ *    (voiced energy + unvoiced Bulgarian sibilant ZCR).
+ * 2. Anchors Gemini's word phrases strictly onto the real vocal onsets & breath pauses in the waveform
+ *    (eliminating LLM start/end lag and cumulative drift!).
+ * 3. Runs our 2-Stage 5ms Sibilant-Aware Monotonic Viterbi Forced Aligner (`alignAcousticPcmToSpokenTokens`)
+ *    inside each spoken phrase so every individual highlighted word pops in lockstep with the voice!
+ */
+export function alignPresenterWordsToAudioPcm(params: {
+  words: ReadonlyArray<PresenterWordTiming>;
+  pcm: Float32Array;
+  sampleRate: number;
+  chunkOffsetSec?: number;
+  totalDurationSec?: number;
+}): PresenterWordTiming[] {
+  const offset = Math.max(0, params.chunkOffsetSec ?? 0);
+  const sr = Math.max(8000, params.sampleRate || 16000);
+  const chunkDur = params.pcm.length / sr;
+  const maxDur = params.totalDurationSec ?? offset + chunkDur;
+
+  if (params.words.length === 0) return [];
+
+  const cleanWords: PresenterWordTiming[] = params.words.map((w) => ({
+    ...w,
+    startSec: Math.max(0, Math.min(chunkDur, Number.isFinite(w.startSec) ? w.startSec : 0)),
+    endSec: Math.max(0.05, Math.min(chunkDur, Number.isFinite(w.endSec) ? w.endSec : 0.25)),
+  }));
+
+  if (params.pcm.length < sr * 0.15) {
+    return cleanWords.map((w) => ({
+      ...w,
+      startSec: Number(Math.min(maxDur, offset + w.startSec).toFixed(3)),
+      endSec: Number(Math.min(maxDur, offset + Math.max(w.startSec + 0.05, w.endSec)).toFixed(3)),
+    }));
+  }
+
+  // 1. Strip wind / engine low-frequency rumble & build 5ms RMS + ZCR speech envelope
+  const hpf = highPassFilterSpeechPcm(params.pcm, sr, 120);
+  const frameSec = 0.005;
+  const frameSamples = Math.max(1, Math.floor(sr * frameSec));
+  const nFrames = Math.max(1, Math.floor(hpf.length / frameSamples));
+  const rms = new Float32Array(nFrames);
+  const zcr = new Float32Array(nFrames);
+
+  for (let f = 0; f < nFrames; f++) {
+    const off = f * frameSamples;
+    let sq = 0;
+    let crossings = 0;
+    let prev = hpf[off] || 0;
+    for (let i = 0; i < frameSamples; i++) {
+      const s = hpf[off + i] || 0;
+      sq += s * s;
+      if (i > 0 && ((s >= 0 && prev < 0) || (s < 0 && prev >= 0))) crossings++;
+      prev = s;
+    }
+    rms[f] = Math.sqrt(sq / frameSamples);
+    zcr[f] = crossings / frameSamples;
+  }
+
+  const sortedRms = Array.from(rms).sort((a, b) => a - b);
+  const noiseFloor = sortedRms[Math.floor(nFrames * 0.15)] || 0;
+  const p95 = sortedRms[Math.floor(nFrames * 0.95)] || sortedRms[nFrames - 1] || 0;
+  const snr = p95 / Math.max(1e-5, noiseFloor);
+
+  if (p95 < 1e-4) {
+    return cleanWords.map((w) => ({
+      ...w,
+      startSec: Number(Math.min(maxDur, offset + w.startSec).toFixed(3)),
+      endSec: Number(Math.min(maxDur, offset + Math.max(w.startSec + 0.05, w.endSec)).toFixed(3)),
+    }));
+  }
+
+  const voicedThresh = Math.max(noiseFloor * 2.4, p95 * 0.045);
+  const sibilantThresh = Math.max(noiseFloor * 1.8, p95 * 0.015);
+  const softThresh = Math.max(noiseFloor * 1.5, p95 * 0.012);
+
+  const isActive = (f: number) =>
+    rms[f] >= voicedThresh || (zcr[f] >= 0.16 && rms[f] >= sibilantThresh);
+
+  // 2. Build merged acoustic speech islands (merging intra-word consonant gaps <= 240ms)
+  interface SpeechIsland {
+    startSec: number;
+    endSec: number;
+  }
+  const rawIslands: Array<{ startF: number; endF: number }> = [];
+  let inSpeech = false;
+  let segStartF = 0;
+  for (let f = 0; f < nFrames; f++) {
+    if (isActive(f)) {
+      if (!inSpeech) {
+        inSpeech = true;
+        segStartF = f;
+      }
+    } else if (inSpeech) {
+      rawIslands.push({ startF: segStartF, endF: f - 1 });
+      inSpeech = false;
+    }
+  }
+  if (inSpeech) rawIslands.push({ startF: segStartF, endF: nFrames - 1 });
+
+  const maxMergeGapFrames = Math.round(0.24 / frameSec);
+  const mergedIslands: Array<{ startF: number; endF: number }> = [];
+  for (const isl of rawIslands) {
+    const prev = mergedIslands[mergedIslands.length - 1];
+    if (prev && isl.startF - prev.endF <= maxMergeGapFrames) {
+      prev.endF = isl.endF;
+    } else {
+      mergedIslands.push({ ...isl });
+    }
+  }
+
+  const islands: SpeechIsland[] = [];
+  for (const isl of mergedIslands) {
+    // Refine vocal onset backward up to 50ms & tail forward up to 35ms
+    let sF = isl.startF;
+    const minSF = Math.max(0, sF - 10);
+    while (sF > minSF && rms[sF - 1] >= softThresh) sF--;
+    let eF = isl.endF;
+    const maxEF = Math.min(nFrames - 1, eF + 7);
+    while (eF < maxEF && rms[eF + 1] >= softThresh) eF++;
+
+    const startSec = sF * frameSec;
+    const endSec = (eF + 1) * frameSec;
+    if (endSec - startSec >= 0.06) {
+      islands.push({ startSec, endSec });
+    }
+  }
+
+  if (islands.length === 0) {
+    return cleanWords.map((w) => ({
+      ...w,
+      startSec: Number(Math.min(maxDur, offset + w.startSec).toFixed(3)),
+      endSec: Number(Math.min(maxDur, offset + Math.max(w.startSec + 0.05, w.endSec)).toFixed(3)),
+    }));
+  }
+
+  // 3. Filter islands close to Gemini's global speech span (excludes distant engine revs / door slams)
+  const gemFirst = cleanWords[0].startSec;
+  const gemLast = Math.max(gemFirst + 0.15, cleanWords[cleanWords.length - 1].endSec);
+  const speechIslands = islands.filter(
+    (isl) => isl.endSec >= gemFirst - 1.6 && isl.startSec <= gemLast + 1.6,
+  );
+  const usableIslands = speechIslands.length > 0 ? speechIslands : islands;
+
+  const acFirst = usableIslands[0].startSec;
+  const acLast = usableIslands[usableIslands.length - 1].endSec;
+  const gemSpan = Math.max(0.2, gemLast - gemFirst);
+  const acSpan = Math.max(0.2, acLast - acFirst);
+  const spanRatio = acSpan / gemSpan;
+
+  // Apply gentle global linear anchor when acoustic span plausibly matches spoken duration
+  const anchoredWords: PresenterWordTiming[] =
+    spanRatio >= 0.62 && spanRatio <= 1.55
+      ? cleanWords.map((w) => {
+          const s = acFirst + (w.startSec - gemFirst) * spanRatio;
+          const e = acFirst + (w.endSec - gemFirst) * spanRatio;
+          return {
+            ...w,
+            startSec: Math.max(0, Math.min(chunkDur, s)),
+            endSec: Math.max(Math.max(0, Math.min(chunkDur, s)) + 0.05, Math.min(chunkDur, e)),
+          };
+        })
+      : cleanWords;
+
+  // 4. Split into natural pause/breath phrase groups
+  const groups: PresenterWordTiming[][] = [];
+  let curGroup: PresenterWordTiming[] = [];
+  for (let i = 0; i < anchoredWords.length; i++) {
+    const w = anchoredWords[i];
+    if (curGroup.length > 0) {
+      const prev = curGroup[curGroup.length - 1];
+      const gap = w.startSec - prev.endSec;
+      const endsSentence = /[.!?…]+$/.test(prev.text);
+      if (gap >= 0.24 || (endsSentence && gap >= 0.14)) {
+        groups.push(curGroup);
+        curGroup = [w];
+        continue;
+      }
+    }
+    curGroup.push(w);
+  }
+  if (curGroup.length > 0) groups.push(curGroup);
+
+  // 5. Snap each phrase group onto its real acoustic speech island(s) & run 5ms Viterbi forced alignment!
+  const alignedLocal: PresenterWordTiming[] = [];
+  let prevGroupEndSec = 0;
+
+  for (let gIdx = 0; gIdx < groups.length; gIdx++) {
+    const g = groups[gIdx];
+    const gStartPrior = Math.max(prevGroupEndSec, g[0].startSec);
+    const gEndPrior = Math.max(gStartPrior + 0.12, g[g.length - 1].endSec);
+    const nextPriorStart =
+      gIdx + 1 < groups.length ? Math.max(gEndPrior, groups[gIdx + 1][0].startSec) : chunkDur;
+
+    // Find acoustic islands overlapping or within ±0.45s of this phrase group
+    const matchingIslands = usableIslands.filter(
+      (isl) => isl.endSec >= gStartPrior - 0.35 && isl.startSec <= gEndPrior + 0.35,
+    );
+
+    let winStart = gStartPrior;
+    let winEnd = gEndPrior;
+    if (matchingIslands.length > 0) {
+      const firstIsl = matchingIslands[0];
+      const lastIsl = matchingIslands[matchingIslands.length - 1];
+      // Snap start strictly to real vocal onset when an island starts nearby
+      if (Math.abs(firstIsl.startSec - gStartPrior) <= 0.55 && firstIsl.startSec >= prevGroupEndSec - 0.02) {
+        winStart = Math.max(prevGroupEndSec, firstIsl.startSec);
+      }
+      // Clamp/snap end to real vocal offset without stealing time from the next group
+      if (Math.abs(lastIsl.endSec - gEndPrior) <= 0.55) {
+        winEnd = Math.min(nextPriorStart, lastIsl.endSec);
+      }
+      if (winEnd < winStart + Math.min(0.18, g.length * 0.06)) {
+        winEnd = Math.min(chunkDur, Math.max(winStart + 0.12, gEndPrior));
+      }
+    }
+
+    const winDur = Math.max(0.08, winEnd - winStart);
+
+    if (g.length === 1) {
+      const clampedEnd = Math.min(winEnd, winStart + Math.max(0.25, Math.min(1.6, gEndPrior - gStartPrior + 0.25)));
+      alignedLocal.push({
+        ...g[0],
+        startSec: winStart,
+        endSec: Math.max(winStart + 0.06, clampedEnd),
+      });
+      prevGroupEndSec = Math.max(winStart + 0.06, clampedEnd);
+      continue;
+    }
+
+    // Slice exact HPF-cleaned PCM for this phrase and run 5ms Bulgarian Acoustic Viterbi Forced Alignment!
+    const sSample = Math.max(0, Math.min(hpf.length - 1, Math.floor(winStart * sr)));
+    const eSample = Math.max(sSample + 1, Math.min(hpf.length, Math.ceil(winEnd * sr)));
+    const phrasePcm = hpf.subarray(sSample, eSample);
+
+    let viterbiProjected: Array<{ startSec: number; endSec: number }> | null = null;
+    if (phrasePcm.length >= sr * 0.12 && snr >= 2.4) {
+      try {
+        const phraseText = g.map((w) => w.text).join(" ");
+        const map = buildSingleTextDisplayToSpokenMap(phraseText, "exterior", `pres_g_${gIdx}`);
+        if (map.displayTokens.length === g.length && map.flatSpokenTokens.length > 0) {
+          const spokenTimings = alignAcousticPcmToSpokenTokens(
+            phrasePcm,
+            sr,
+            map.flatSpokenTokens,
+          );
+          if (spokenTimings.length === map.flatSpokenTokens.length) {
+            const proj: Array<{ startSec: number; endSec: number }> = [];
+            for (const dt of map.displayTokens) {
+              const firstSp = spokenTimings[dt.firstSpokenIdx];
+              const lastSp = spokenTimings[dt.lastSpokenIdx];
+              if (!firstSp || !lastSp) {
+                proj.length = 0;
+                break;
+              }
+              proj.push({
+                startSec: winStart + firstSp.start,
+                endSec: winStart + lastSp.end,
+              });
+            }
+            if (proj.length === g.length) {
+              viterbiProjected = proj;
+            }
+          }
+        }
+      } catch {
+        viterbiProjected = null;
+      }
+    }
+
+    // Build fallback/guide relative ratios from Gemini timestamps & syllable weights
+    const gSpan = Math.max(0.08, g[g.length - 1].endSec - g[0].startSec);
+    const sylWeights = g.map((w) => {
+      const vowels = (w.text.toLowerCase().match(/[аеиоуъюяaeiouy]/gu) || []).length;
+      return Math.max(0.45, vowels * 0.8 + w.text.length * 0.16);
+    });
+    const totalSylW = sylWeights.reduce((a, b) => a + b, 0) || 1;
+    let sylCursor = winStart;
+    const guideTimings = g.map((w, idx) => {
+      const sylStart = sylCursor;
+      const sylDur = (sylWeights[idx] / totalSylW) * winDur;
+      const sylEnd = sylStart + sylDur;
+      sylCursor = sylEnd;
+
+      const gemRelStart = winStart + ((w.startSec - g[0].startSec) / gSpan) * winDur;
+      const gemRelEnd = winStart + ((w.endSec - g[0].startSec) / gSpan) * winDur;
+      return {
+        startSec: 0.55 * sylStart + 0.45 * gemRelStart,
+        endSec: 0.55 * sylEnd + 0.45 * gemRelEnd,
+      };
+    });
+
+    const acWeight = snr >= 3.2 ? 0.82 : 0.65;
+    let cursor = winStart;
+    for (let i = 0; i < g.length; i++) {
+      const vit = viterbiProjected?.[i];
+      const gui = guideTimings[i];
+      let s = vit ? acWeight * vit.startSec + (1 - acWeight) * gui.startSec : gui.startSec;
+      let e = vit ? acWeight * vit.endSec + (1 - acWeight) * gui.endSec : gui.endSec;
+
+      if (i === 0) s = winStart;
+      s = Math.max(cursor, Math.min(winEnd - 0.05, s));
+      if (i === g.length - 1) {
+        e = Math.max(s + 0.06, winEnd);
+      } else {
+        e = Math.max(s + 0.055, Math.min(winEnd - 0.05 * (g.length - 1 - i), e));
+      }
+      alignedLocal.push({
+        ...g[i],
+        startSec: s,
+        endSec: e,
+      });
+      cursor = e;
+    }
+    prevGroupEndSec = Math.max(prevGroupEndSec, cursor);
+  }
+
+  // 6. Apply chunkOffsetSec & enforce strict monotonic timestamps
+  const finalWords: PresenterWordTiming[] = [];
+  let lastEnd = 0;
+  for (const w of alignedLocal) {
+    const startSec = Number(Math.max(lastEnd, Math.min(maxDur - 0.05, offset + w.startSec)).toFixed(3));
+    const endSec = Number(Math.max(startSec + 0.05, Math.min(maxDur, offset + w.endSec)).toFixed(3));
+    finalWords.push({ ...w, startSec, endSec });
+    lastEnd = endSec;
+  }
+  return finalWords;
+}
+
+/**
+ * Shifts all presenter subtitle cues and word-level timings cleanly by `deltaSec` (positive = later, negative = earlier).
+ */
+export function shiftPresenterCuesByOffset(
+  cues: ReadonlyArray<PresenterSubtitleCue>,
+  deltaSec: number,
+  maxDurationSec?: number,
+): PresenterSubtitleCue[] {
+  if (!Number.isFinite(deltaSec) || Math.abs(deltaSec) < 1e-4) {
+    return cues.map(ensurePresenterCueWords);
+  }
+  const limit =
+    typeof maxDurationSec === "number" && Number.isFinite(maxDurationSec) && maxDurationSec > 0.2
+      ? maxDurationSec
+      : Number.POSITIVE_INFINITY;
+
+  return cues.map((raw) => {
+    const cue = ensurePresenterCueWords(raw);
+    const words = cue.words.map((w) => {
+      const dur = Math.max(0.05, w.endSec - w.startSec);
+      const startSec = Number(Math.max(0, Math.min(limit - 0.05, w.startSec + deltaSec)).toFixed(3));
+      const endSec = Number(Math.max(startSec + 0.05, Math.min(limit, startSec + dur)).toFixed(3));
+      return { ...w, startSec, endSec };
+    });
+    const startSec =
+      words.length > 0
+        ? words[0].startSec
+        : Number(Math.max(0, Math.min(limit - 0.1, cue.startSec + deltaSec)).toFixed(3));
+    const endSec =
+      words.length > 0
+        ? Math.max(startSec + 0.12, words[words.length - 1].endSec)
+        : Number(Math.max(startSec + 0.12, Math.min(limit, cue.endSec + deltaSec)).toFixed(3));
+    return {
+      ...cue,
+      startSec: Number(startSec.toFixed(3)),
+      endSec: Number(endSec.toFixed(3)),
+      words,
+    };
+  });
 }
 
 // ---------------------------------------------------------------------------
