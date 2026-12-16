@@ -85,6 +85,8 @@ export interface ClipStabilizationTrajectory {
   srcWidth: number;
   srcHeight: number;
   viewportAspect: number;
+  availXFactor?: number;
+  availYFactor?: number;
   startSec: number;
   endSec: number;
   keyframes: StabilizedKeyframeTransform[];
@@ -453,10 +455,13 @@ export function estimateFramePairSimilarityMotion(
     const meanUx = sumUx / sw;
     const meanUy = sumUy / sw;
 
-    if (canFit4Dof && activeCount >= 5) {
-      let denom = 0;
-      let numA = 0;
-      let numB = 0;
+    if (canFit4Dof && activeCount >= 7) {
+      let sumQx2 = 0;
+      let sumQy2 = 0;
+      let sumQxDux = 0;
+      let sumQyDuy = 0;
+      let sumQxDuy = 0;
+      let sumQyDux = 0;
       for (let i = 0; i < totalPatches; i++) {
         const w = weights[i];
         if (w <= 1e-6) continue;
@@ -465,14 +470,38 @@ export function estimateFramePairSimilarityMotion(
         const qy = o.py - meanPy;
         const dux = o.ux - meanUx;
         const duy = o.uy - meanUy;
-        denom += w * (qx * qx + qy * qy);
-        numA += w * (qx * dux + qy * duy);
-        numB += w * (qx * duy - qy * dux);
+        sumQx2 += w * qx * qx;
+        sumQy2 += w * qy * qy;
+        sumQxDux += w * qx * dux;
+        sumQyDuy += w * qy * duy;
+        sumQxDuy += w * qx * duy;
+        sumQyDux += w * qy * dux;
       }
 
-      if (denom > sw * 32) {
-        aScale = clamp(numA / denom, -0.055, 0.055);
-        bRot = clamp(numB / denom, -0.085, 0.085);
+      if (sumQx2 > sw * 80 && sumQy2 > sw * 80) {
+        // Independent shear consensus rejects dealership walkaround parallax (close asphalt moving faster
+        // horizontally than distant sky produces huge -dux/dy while duy/dx ~= 0 -> true rigid roll is 0!)
+        const rotFromX = sumQxDuy / sumQx2;
+        const rotFromY = -sumQyDux / sumQy2;
+        if (rotFromX * rotFromY > 0) {
+          const consensusRot =
+            Math.sign(rotFromX) * Math.min(Math.abs(rotFromX), Math.abs(rotFromY));
+          bRot = clamp(consensusRot, -0.055, 0.055);
+        } else {
+          bRot = 0;
+        }
+
+        // Independent isotropic scale consensus rejects horizontal/vertical perspective foreshortening
+        const scaleFromX = sumQxDux / sumQx2;
+        const scaleFromY = sumQyDuy / sumQy2;
+        if (scaleFromX * scaleFromY > 0) {
+          const consensusScale =
+            Math.sign(scaleFromX) * Math.min(Math.abs(scaleFromX), Math.abs(scaleFromY));
+          aScale = clamp(consensusScale, -0.045, 0.045);
+        } else {
+          aScale = 0;
+        }
+
         tx = meanUx - aScale * meanPx + bRot * meanPy;
         ty = meanUy - bRot * meanPx - aScale * meanPy;
       } else {
@@ -683,9 +712,9 @@ export function solveMinimumJerkCameraPath(
 // ============================================================================
 
 /**
- * Computes the EXACT minimum magnification `z >= 1.0` needed so that drawing a source frame shifted by
- * `(txNorm, tyNorm)` (fractions of viewport width/height) and rotated clockwise by `angleRad` leaves
- * ZERO uncovered / black pixels at all 4 corners of the viewport.
+ * Computes the EXACT minimum magnification `z >= 1.0` needed for the exact cinema stabilization
+ * warp order `scale(z) -> rotate(angleRad) -> translate(txNorm, tyNorm)` so that ZERO uncovered
+ * or black pixels appear at any of the 4 viewport corners.
  */
 export function computeBorderSafeInscribedZoom(
   txNorm: number,
@@ -700,25 +729,20 @@ export function computeBorderSafeInscribedZoom(
   const ay = Math.max(1.0, availYFactor);
   const halfW = 0.5 * aspect;
   const halfH = 0.5;
-  const sx = txNorm * aspect;
-  const sy = tyNorm;
-  const cosA = Math.cos(angleRad);
-  const sinA = Math.sin(angleRad);
+  const absSx = Math.abs(txNorm * aspect);
+  const absSy = Math.abs(tyNorm);
+  const absCos = Math.abs(Math.cos(angleRad));
+  const absSin = Math.abs(Math.sin(angleRad));
 
-  let reqZoom = 1.0;
-  for (let cxSign = -1; cxSign <= 1; cxSign += 2) {
-    for (let cySign = -1; cySign <= 1; cySign += 2) {
-      const rx = cxSign * halfW - sx;
-      const ry = cySign * halfH - sy;
-      const u = Math.abs(rx * cosA + ry * sinA);
-      const v = Math.abs(-rx * sinA + ry * cosA);
-      const zx = u / (halfW * ax);
-      const zy = v / (halfH * ay);
-      if (zx > reqZoom) reqZoom = zx;
-      if (zy > reqZoom) reqZoom = zy;
-    }
+  const availHalfW = halfW * ax - absSx;
+  const availHalfH = halfH * ay - absSy;
+  if (availHalfW <= 1e-5 || availHalfH <= 1e-5) {
+    return 10.0;
   }
-  return reqZoom;
+
+  const rotHalfW = halfW * absCos + halfH * absSin;
+  const rotHalfH = halfW * absSin + halfH * absCos;
+  return Math.max(1.0, rotHalfW / availHalfW, rotHalfH / availHalfH);
 }
 
 /**
@@ -1090,31 +1114,45 @@ export function buildStabilizationTrajectoryFromMotions(params: {
   // Integrate cumulative camera pose `C[t] = C[t-1] - apparentSceneDelta[t]`
   // (Sign verified: camera shakes RIGHT +dx -> scene shifts LEFT -dx -> C_x increases by +dx ->
   //  correction +(C_x - P_x) shifts rendered frame RIGHT to cancel the shake!)
-  const camX = new Array<number>(n).fill(0);
-  const camY = new Array<number>(n).fill(0);
-  const camTheta = new Array<number>(n).fill(0);
-  const camLogScale = new Array<number>(n).fill(0);
-
+  const rawStepX = new Array<number>(n - 1);
+  const rawStepY = new Array<number>(n - 1);
+  const rawStepTheta = new Array<number>(n - 1);
   let confSum = 0;
   let jelloSum = 0;
+
   for (let i = 1; i < n; i++) {
     const m = pairMotions[i - 1];
     const conf = clamp(m?.confidence ?? 0, 0, 1);
     confSum += conf;
-    // Dampen untrusted low-texture jumps smoothly so dark transitions never jerk
-    const trust = conf >= 0.25 ? 1.0 : conf / 0.25;
-    const stepX = -(m.dx / Math.max(8, baseAnaW)) * trust;
-    const stepY = -(m.dy / Math.max(8, baseAnaH)) * trust;
-    const stepTheta = -m.dThetaRad * trust;
-    const stepScale = -m.dLogScale * trust;
-
-    camX[i] = camX[i - 1] + stepX;
-    camY[i] = camY[i - 1] + stepY;
-    camTheta[i] = camTheta[i - 1] + stepTheta;
-    camLogScale[i] = camLogScale[i - 1] + stepScale;
+    // Dampen untrusted low-texture jumps smoothly so blurry/dark frames never inject phantom wobble
+    const trust = conf >= 0.32 ? 1.0 : conf / 0.32;
+    rawStepX[i - 1] = clamp(-(m.dx / Math.max(8, baseAnaW)) * trust, -0.14, 0.14);
+    rawStepY[i - 1] = clamp(-(m.dy / Math.max(8, baseAnaH)) * trust, -0.14, 0.14);
+    rawStepTheta[i - 1] = clamp(-m.dThetaRad * trust, -0.035, 0.035);
     jelloSum += Math.abs(m.rollingShutterSkewPx || 0);
   }
   const avgConfidence = confSum / Math.max(1, n - 1);
+
+  // Guard against isolated 1-frame motion-blur/saturation glitches that could otherwise create rubber-band swings
+  const camX = new Array<number>(n).fill(0);
+  const camY = new Array<number>(n).fill(0);
+  const camTheta = new Array<number>(n).fill(0);
+  for (let i = 1; i < n; i++) {
+    let sx = rawStepX[i - 1];
+    let sy = rawStepY[i - 1];
+    const st = rawStepTheta[i - 1];
+    const conf = clamp(pairMotions[i - 1]?.confidence ?? 0, 0, 1);
+    if (conf < 0.45 && i > 1 && i < n - 1) {
+      const nbX = 0.5 * (rawStepX[i - 2] + rawStepX[i]);
+      const nbY = 0.5 * (rawStepY[i - 2] + rawStepY[i]);
+      const blend = clamp(conf / 0.45, 0, 1);
+      sx = nbX * (1 - blend) + sx * blend;
+      sy = nbY * (1 - blend) + sy * blend;
+    }
+    camX[i] = camX[i - 1] + sx;
+    camY[i] = camY[i - 1] + sy;
+    camTheta[i] = camTheta[i - 1] + st;
+  }
 
   // Detect walking-cadence vertical oscillation (~1.4..2.65 Hz vertical bounce via spectral DFT)
   const rawJitterY = measureHighFreqJitterRms(camY);
@@ -1122,8 +1160,12 @@ export function buildStabilizationTrajectoryFromMotions(params: {
   const walkingAmpY = measureWalkingCadenceAmplitude(camY, timesSec);
   const walkingBounceDetected = walkingAmpY >= 0.0075;
 
+  // Attenuate stabilization gracefully only when overall clip tracking confidence is very poor
+  const effectiveStrength =
+    avgConfidence >= 0.28 ? strength : strength * clamp(avgConfidence / 0.28, 0.15, 1.0);
+
   // Solve globally optimal Minimum-Jerk cinema paths independently on each axis
-  const wXY = resolvePathWeightsForMode(mode, effectiveFps, strength, "xy", horizonLock);
+  const wXY = resolvePathWeightsForMode(mode, effectiveFps, effectiveStrength, "xy", horizonLock);
   const wY: PathSmoothingWeights =
     walkingBounceDetected && (mode === "cinema_pro" || mode === "gimbal")
       ? {
@@ -1132,8 +1174,7 @@ export function buildStabilizationTrajectoryFromMotions(params: {
           lambda3: wXY.lambda3 * 1.6,
         }
       : wXY;
-  const wRoll = resolvePathWeightsForMode(mode, effectiveFps, strength, "roll", horizonLock);
-  const wScale = resolvePathWeightsForMode(mode, effectiveFps, strength, "scale", horizonLock);
+  const wRoll = resolvePathWeightsForMode(mode, effectiveFps, effectiveStrength, "roll", horizonLock);
 
   // Rolling-shutter anti-jello boost: slightly tighter jerk damping when high skew energy is detected
   const avgJelloPx = jelloSum / Math.max(1, n - 1);
@@ -1152,11 +1193,15 @@ export function buildStabilizationTrajectoryFromMotions(params: {
   const smoothTheta = horizonLock
     ? solveMinimumJerkCameraPath(camTheta, wRoll)
     : [...camTheta];
-  const smoothLogScale = solveMinimumJerkCameraPath(camLogScale, wScale);
 
   // Maximum permissible magnification from user's `maxCropPct`
   const maxZoom = 1 / Math.max(0.75, 1 - maxCropPct / 100);
-  const maxRollRad = ((options.hasHumanSpeech ? 4.5 : 7.5) * Math.PI) / 180;
+  const maxRollDeg = options.hasHumanSpeech
+    ? 2.5
+    : mode === "cinema_pro" || mode === "tripod_lock"
+      ? 4.2
+      : 3.2;
+  const maxRollRad = (maxRollDeg * Math.PI) / 180;
 
   const rawTx = new Array<number>(n);
   const rawTy = new Array<number>(n);
@@ -1168,13 +1213,12 @@ export function buildStabilizationTrajectoryFromMotions(params: {
   let maxRollCorrRad = 0;
 
   for (let i = 0; i < n; i++) {
-    // Blending raw correction by user `strength`
-    const corrX = (camX[i] - smoothX[i]) * strength;
-    const corrY = (camY[i] - smoothY[i]) * strength;
+    // Blending raw correction by effective strength (zero noisy scale-pumping!)
+    const corrX = (camX[i] - smoothX[i]) * effectiveStrength;
+    const corrY = (camY[i] - smoothY[i]) * effectiveStrength;
     const corrAngle = horizonLock
-      ? clamp((camTheta[i] - smoothTheta[i]) * strength, -maxRollRad, maxRollRad)
+      ? clamp((camTheta[i] - smoothTheta[i]) * effectiveStrength, -maxRollRad, maxRollRad)
       : 0;
-    const scaleComp = clamp(Math.exp((camLogScale[i] - smoothLogScale[i]) * strength * 0.55), 0.96, 1.05);
 
     const clamped = softClampTransformToMaxZoom(
       corrX,
@@ -1189,7 +1233,7 @@ export function buildStabilizationTrajectoryFromMotions(params: {
     rawTx[i] = clamped.txNorm;
     rawTy[i] = clamped.tyNorm;
     rawAngle[i] = clamped.angleRad;
-    requiredZooms[i] = Math.min(maxZoom, Math.max(clamped.requiredZoom, clamped.requiredZoom * scaleComp));
+    requiredZooms[i] = Math.min(maxZoom, Math.max(1.0, clamped.requiredZoom));
 
     if (Math.abs(clamped.angleRad) > maxRollCorrRad) {
       maxRollCorrRad = Math.abs(clamped.angleRad);
@@ -1235,6 +1279,8 @@ export function buildStabilizationTrajectoryFromMotions(params: {
     srcWidth,
     srcHeight,
     viewportAspect,
+    availXFactor,
+    availYFactor,
     startSec,
     endSec,
     keyframes,
@@ -1260,25 +1306,34 @@ export function buildStabilizationTrajectoryFromMotions(params: {
 }
 
 // ============================================================================
-// 4. SUB-FRAME CATMULL-ROM INTERPOLATOR (60 FPS & SLOW-MO SILKY SAMPLING)
+// 4. ZERO-OVERSHOOT MONOTONE PCHIP HERMITE INTERPOLATOR (60 FPS & SLOW-MO)
 // ============================================================================
 
-function catmullRom(p0: number, p1: number, p2: number, p3: number, t: number): number {
-  const t2 = t * t;
-  const t3 = t2 * t;
+/**
+ * Fritsch-Carlson Monotone Cubic Hermite interpolation (PCHIP):
+ * Guaranteed C^1-smooth AND strictly bounded between [min(p1, p2), max(p1, p2)] with ZERO
+ * cubic overshoot or rebound ringing on sharp handheld jolts.
+ */
+function monotoneHermite(p0: number, p1: number, p2: number, p3: number, u: number): number {
+  const d0 = p1 - p0;
+  const d1 = p2 - p1;
+  const d2 = p3 - p2;
+  const m1 = d0 * d1 > 0 ? (2 * d0 * d1) / (d0 + d1) : 0;
+  const m2 = d1 * d2 > 0 ? (2 * d1 * d2) / (d1 + d2) : 0;
+  const u2 = u * u;
+  const u3 = u2 * u;
   return (
-    0.5 *
-    (2 * p1 +
-      (-p0 + p2) * t +
-      (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 +
-      (-p0 + 3 * p1 - 3 * p2 + p3) * t3)
+    (2 * u3 - 3 * u2 + 1) * p1 +
+    (u3 - 2 * u2 + u) * m1 +
+    (-2 * u3 + 3 * u2) * p2 +
+    (u3 - u2) * m2
   );
 }
 
 /**
  * Evaluates the exact border-safe stabilized frame transform `(txNorm, tyNorm, angleRad, zoom)`
- * at ANY arbitrary source timestamp `srcSec` (e.g. 60 FPS or 0.35× Slow-Mo) via $C^1$-smooth
- * Catmull-Rom spline interpolation with an automatic safety check on zoom.
+ * at ANY arbitrary source timestamp `srcSec` (e.g. 60 FPS or 0.35× Slow-Mo) via zero-overshoot
+ * Fritsch-Carlson Monotone Cubic Hermite interpolation with exact border safety.
  */
 export function sampleStabilizedFrameTransform(
   trajectory: ClipStabilizationTrajectory | null | undefined,
@@ -1309,13 +1364,19 @@ export function sampleStabilizedFrameTransform(
   const k0 = kfs[Math.max(0, lo - 1)];
   const k3 = kfs[Math.min(n - 1, hi + 1)];
 
-  const txNorm = catmullRom(k0.txNorm, k1.txNorm, k2.txNorm, k3.txNorm, u);
-  const tyNorm = catmullRom(k0.tyNorm, k1.tyNorm, k2.tyNorm, k3.tyNorm, u);
-  const angleRad = catmullRom(k0.angleRad, k1.angleRad, k2.angleRad, k3.angleRad, u);
-  // Linear upper-safe interpolation on zoom + exact inscribed check so Catmull-Rom overshoot never reveals 1px black edge!
+  const txNorm = monotoneHermite(k0.txNorm, k1.txNorm, k2.txNorm, k3.txNorm, u);
+  const tyNorm = monotoneHermite(k0.tyNorm, k1.tyNorm, k2.tyNorm, k3.tyNorm, u);
+  const angleRad = monotoneHermite(k0.angleRad, k1.angleRad, k2.angleRad, k3.angleRad, u);
   const interpZoom = k1.zoom + (k2.zoom - k1.zoom) * u;
   const minSafeZoom =
-    computeBorderSafeInscribedZoom(txNorm, tyNorm, angleRad, trajectory.viewportAspect) * 1.003;
+    computeBorderSafeInscribedZoom(
+      txNorm,
+      tyNorm,
+      angleRad,
+      trajectory.viewportAspect,
+      trajectory.availXFactor ?? 1.0,
+      trajectory.availYFactor ?? 1.0,
+    ) * 1.002;
 
   return {
     tSec: srcSec,

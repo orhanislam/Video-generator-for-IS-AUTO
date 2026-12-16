@@ -6,6 +6,7 @@ import {
   type VideoStabilizationMode,
 } from "../../shared/cinema-pro-fx";
 import {
+  computeBorderSafeInscribedZoom,
   sampleStabilizedFrameTransform,
   type ClipStabilizationTrajectory,
 } from "../../shared/pro-stabilizer";
@@ -75,7 +76,6 @@ export const SuperProStabilizerPanel: React.FC<SuperProStabilizerPanelProps> = (
   const [compareOpen, setCompareOpen] = useState(false);
   const [comparePlaying, setComparePlaying] = useState(false);
   const [compareShowStab, setCompareShowStab] = useState(true);
-  const [compareTransformCss, setCompareTransformCss] = useState("none");
 
   const abortRef = useRef<AbortController | null>(null);
   const compareVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -208,34 +208,59 @@ export const SuperProStabilizerPanel: React.FC<SuperProStabilizerPanelProps> = (
 
   useEffect(() => {
     if (!compareOpen) return;
+    const v = compareVideoRef.current;
+    if (!v) return;
     let active = true;
     const loopEnd = rawMotion?.endSec ?? Math.min(clipEndSec, clipStartSec + 6.0);
 
-    const tick = () => {
-      if (!active) return;
-      const v = compareVideoRef.current;
-      if (v && v.readyState >= 2) {
-        if (v.currentTime >= loopEnd - 0.04 || v.currentTime < clipStartSec - 0.05) {
-          try {
-            v.currentTime = clipStartSec;
-          } catch {}
-        }
-        if (compareShowStab && solvedTrajectory) {
-          const sample = sampleStabilizedFrameTransform(solvedTrajectory, v.currentTime);
-          const deg = (sample.angleRad * 180) / Math.PI;
-          setCompareTransformCss(
-            `translate3d(${(sample.txNorm * 100).toFixed(3)}%, ${(sample.tyNorm * 100).toFixed(3)}%, 0) rotate(${deg.toFixed(3)}deg) scale(${sample.zoom.toFixed(4)})`,
-          );
-        } else {
-          setCompareTransformCss("none");
-        }
+    const applyAt = (mediaT: number) => {
+      if (mediaT >= loopEnd - 0.04 || mediaT < clipStartSec - 0.05) {
+        try {
+          v.currentTime = clipStartSec;
+        } catch {}
       }
-      compareRafRef.current = requestAnimationFrame(tick);
+      if (compareShowStab && solvedTrajectory) {
+        const sample = sampleStabilizedFrameTransform(solvedTrajectory, mediaT);
+        const cssZoom = Math.max(
+          sample.zoom,
+          computeBorderSafeInscribedZoom(sample.txNorm, sample.tyNorm, sample.angleRad, 9 / 16, 1.0, 1.0) * 1.003,
+        );
+        const deg = (sample.angleRad * 180) / Math.PI;
+        v.style.transform = `scale(${cssZoom.toFixed(4)}) rotate(${deg.toFixed(3)}deg) translate3d(${(sample.txNorm * 100).toFixed(3)}%, ${(sample.tyNorm * 100).toFixed(3)}%, 0)`;
+      } else {
+        v.style.transform = "none";
+      }
     };
 
-    compareRafRef.current = requestAnimationFrame(tick);
+    const anyV = v as HTMLVideoElement & {
+      requestVideoFrameCallback?: (cb: (now: number, meta: { mediaTime: number }) => void) => number;
+      cancelVideoFrameCallback?: (id: number) => void;
+    };
+    let rvfcId = 0;
+    if (typeof anyV.requestVideoFrameCallback === "function") {
+      const onFrame = (_now: number, meta: { mediaTime: number }) => {
+        if (!active) return;
+        applyAt(meta.mediaTime);
+        rvfcId = anyV.requestVideoFrameCallback!(onFrame);
+      };
+      rvfcId = anyV.requestVideoFrameCallback(onFrame);
+      if (v.readyState >= 2) applyAt(v.currentTime);
+    } else {
+      const tick = () => {
+        if (!active) return;
+        if (v.readyState >= 2) applyAt(v.currentTime);
+        compareRafRef.current = requestAnimationFrame(tick);
+      };
+      compareRafRef.current = requestAnimationFrame(tick);
+    }
+
     return () => {
       active = false;
+      if (rvfcId) {
+        try {
+          anyV.cancelVideoFrameCallback?.(rvfcId);
+        } catch {}
+      }
       if (compareRafRef.current != null) {
         cancelAnimationFrame(compareRafRef.current);
         compareRafRef.current = null;
@@ -618,7 +643,6 @@ export const SuperProStabilizerPanel: React.FC<SuperProStabilizerPanelProps> = (
                             width: "100%",
                             height: "100%",
                             objectFit: "cover",
-                            transform: compareTransformCss,
                             willChange: "transform",
                           }}
                         />

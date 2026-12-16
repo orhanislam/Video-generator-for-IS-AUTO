@@ -201,8 +201,128 @@ async function main() {
     Math.abs(mOutlier.dx - 3.0) < 0.6 && Math.abs(mOutlier.dy - -1.5) < 0.6,
     `IRLS must ignore moving outlier box! Expected ~(3.0, -1.5), got (${mOutlier.dx.toFixed(2)}, ${mOutlier.dy.toFixed(2)})`,
   );
+  // Test 2d: Dealership car walkaround parallax (close asphalt moves fast horizontally, distant sky moves slow,
+  // ZERO actual camera rotation!) — rigid-rotation consensus MUST NOT invent fake boat-rolling wobble!
+  const pW = 90;
+  const pH = 160;
+  const parallaxPrev = renderTransformedSceneLuma(pW, pH, 0, 0, 0, 1.0);
+  const parallaxCurr = new Uint8Array(pW * pH);
+  for (let y = 0; y < pH; y++) {
+    // Pure horizontal depth shear: top (y=0) shifts -1px, bottom (y=160) shifts -9px, vertical dy = 0!
+    const rowShiftX = -1 - 8 * (y / pH);
+    const shiftedRowImg = renderTransformedSceneLuma(pW, pH, rowShiftX, 0, 0, 1.0);
+    for (let x = 0; x < pW; x++) {
+      parallaxCurr[y * pW + x] = shiftedRowImg[y * pW + x];
+    }
+  }
+  const mParallax = estimateFramePairSimilarityMotion(parallaxPrev, parallaxCurr, pW, pH);
+  const parallaxFakeRollDeg = Math.abs((mParallax.dThetaRad * 180) / Math.PI);
+  assert.ok(
+    parallaxFakeRollDeg < 0.25,
+    `Walkaround parallax must NOT cause fake camera roll! Got ${parallaxFakeRollDeg.toFixed(2)}°`,
+  );
+
+  // Test 2e: Closed-loop REAL PIXEL-WARP verification (proves exact signs & scale->rotate->translate order
+  // physically CANCEL camera shake & roll on rendered pixels instead of amplifying them!)
+  const loopN = 32;
+  const loopFps = 20;
+  const loopW = 90;
+  const loopH = 160;
+  const loopTimes = Array.from({ length: loopN }, (_, i) => i / loopFps);
+  const shakyFrames: Uint8Array[] = [];
+  for (let i = 0; i < loopN; i++) {
+    const t = loopTimes[i];
+    // Real handheld camera shake (camera moves +camDx, +camDy, +camRoll -> scene shifts -camDx, -camDy, -camRoll)
+    const camDx = 3.2 * Math.sin(2 * Math.PI * 2.4 * t) + 1.4 * Math.cos(2 * Math.PI * 4.5 * t);
+    const camDy = 4.6 * Math.sin(2 * Math.PI * 2.0 * t) + 1.6 * Math.sin(2 * Math.PI * 4.1 * t);
+    const camRoll = ((2.1 * Math.PI) / 180) * Math.sin(2 * Math.PI * 1.9 * t);
+    shakyFrames.push(renderTransformedSceneLuma(loopW, loopH, -camDx, -camDy, -camRoll, 1.0));
+  }
+  const measuredRawMotions: FramePairMotion[] = [];
+  for (let i = 1; i < loopN; i++) {
+    measuredRawMotions.push(
+      estimateFramePairSimilarityMotion(shakyFrames[i - 1], shakyFrames[i], loopW, loopH),
+    );
+  }
+  const loopTraj = buildStabilizationTrajectoryFromMotions({
+    timesSec: loopTimes,
+    pairMotions: measuredRawMotions,
+    analysisWidth: loopW,
+    analysisHeight: loopH,
+    srcWidth: 1080,
+    srcHeight: 1920,
+    options: {
+      mode: "cinema_pro",
+      strength: 0.95,
+      horizonLock: true,
+      maxCropPct: 16,
+      adaptiveZoom: true,
+    },
+  });
+
+  // Physically warp EVERY shaky frame with our exact CSS/Canvas `scale(z) -> rotate(angle) -> translate(tx, ty)` order!
+  const warpFrame = (
+    src: Uint8Array,
+    w: number,
+    h: number,
+    txNorm: number,
+    tyNorm: number,
+    angleRad: number,
+    zoom: number,
+  ): Uint8Array => {
+    const dst = new Uint8Array(w * h);
+    const cx = w * 0.5;
+    const cy = h * 0.5;
+    const txPx = txNorm * w;
+    const tyPx = tyNorm * h;
+    const cosA = Math.cos(angleRad);
+    const sinA = Math.sin(angleRad);
+    const invZ = 1 / Math.max(1e-4, zoom);
+    for (let y = 0; y < h; y++) {
+      const oy = (y - cy) * invZ;
+      for (let x = 0; x < w; x++) {
+        const ox = (x - cx) * invZ;
+        // Exact inverse of `scale(z) * rotate(angle) * translate(tx, ty)`
+        const sx = cx + (ox * cosA + oy * sinA) - txPx;
+        const sy = cy + (-ox * sinA + oy * cosA) - tyPx;
+        const x0 = Math.max(0, Math.min(w - 2, Math.floor(sx)));
+        const y0 = Math.max(0, Math.min(h - 2, Math.floor(sy)));
+        const fx = Math.max(0, Math.min(1, sx - x0));
+        const fy = Math.max(0, Math.min(1, sy - y0));
+        const v00 = src[y0 * w + x0];
+        const v10 = src[y0 * w + x0 + 1];
+        const v01 = src[(y0 + 1) * w + x0];
+        const v11 = src[(y0 + 1) * w + x0 + 1];
+        dst[y * w + x] = Math.round(
+          (v00 * (1 - fx) + v10 * fx) * (1 - fy) + (v01 * (1 - fx) + v11 * fx) * fy,
+        );
+      }
+    }
+    return dst;
+  };
+
+  const warpedFrames = shakyFrames.map((fr, idx) => {
+    const s = sampleStabilizedFrameTransform(loopTraj, loopTimes[idx]);
+    return warpFrame(fr, loopW, loopH, s.txNorm, s.tyNorm, s.angleRad, s.zoom);
+  });
+  let rawPxSq = 0;
+  let warpedPxSq = 0;
+  for (let i = 1; i < loopN; i++) {
+    const rm = measuredRawMotions[i - 1];
+    const wm = estimateFramePairSimilarityMotion(warpedFrames[i - 1], warpedFrames[i], loopW, loopH);
+    rawPxSq += rm.dx * rm.dx + rm.dy * rm.dy;
+    warpedPxSq += wm.dx * wm.dx + wm.dy * wm.dy;
+  }
+  const rawPxRms = Math.sqrt(rawPxSq / (loopN - 1));
+  const warpedPxRms = Math.sqrt(warpedPxSq / (loopN - 1));
+  const closedLoopRedPct = (1 - warpedPxRms / Math.max(1e-5, rawPxRms)) * 100;
+  assert.ok(
+    closedLoopRedPct >= 75,
+    `Closed-loop pixel-warp stabilization MUST reduce real shake >= 75%! Got ${closedLoopRedPct.toFixed(1)}% (${rawPxRms.toFixed(2)}px -> ${warpedPxRms.toFixed(2)}px)`,
+  );
+
   console.log(
-    `   ✔ 4-DOF Estimator verified: sub-px (${mTrans.dx.toFixed(2)}, ${mTrans.dy.toFixed(2)}), roll ${estDeg.toFixed(2)}° vs 3.20°, outlier-immune (${mOutlier.dx.toFixed(2)}, ${mOutlier.dy.toFixed(2)}).`,
+    `   ✔ 4-DOF Estimator verified: sub-px (${mTrans.dx.toFixed(2)}, ${mTrans.dy.toFixed(2)}), roll ${estDeg.toFixed(2)}° vs 3.20°, outlier-immune (${mOutlier.dx.toFixed(2)}, ${mOutlier.dy.toFixed(2)}), parallax fake-roll=${parallaxFakeRollDeg.toFixed(2)}°, closed-loop pixel-warp: ${rawPxRms.toFixed(2)}px -> ${warpedPxRms.toFixed(2)}px (-${closedLoopRedPct.toFixed(1)}%)!`,
   );
 
   console.log("3️⃣  Testing Global Zero-Phase Minimum-Jerk Cholesky Path Solver...");

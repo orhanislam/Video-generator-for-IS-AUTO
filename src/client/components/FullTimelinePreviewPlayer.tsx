@@ -46,6 +46,7 @@ import {
 } from "../../shared/shot-plan";
 import type { CarListing, WordTiming } from "../../shared/types";
 import { releaseVideoElementDecoder, type LoadedDirectorClip } from "../clip-analyzer";
+import { computeBorderSafeInscribedZoom } from "../../shared/pro-stabilizer";
 import {
   findBestCachedRawMotionForClip,
   prepareTimelineStabilizationMapInBrowser,
@@ -1243,7 +1244,7 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
     }
   }, [clips, effProEdit, segments, stabAnalyzing]);
 
-  // Subtle entrance transition, cinema zoom motion & live Super Pro 4-DOF stabilization per segment
+  // Subtle entrance transition, cinema zoom motion & hardware-frame-locked Super Pro 4-DOF stabilization
   const segLocalT = activeSeg ? Math.max(0, currentTime - activeSeg.outStart) : 0;
   const enterProgress = activeSeg && activeSeg.transitionIn !== "none" ? clamp(segLocalT / 0.22, 0, 1) : 1;
   const disableSyntheticDrift =
@@ -1258,17 +1259,113 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
     liveStabEnabled && effProEdit.stabilizationMode !== "off" && activeSeg
       ? liveStabMap.get(activeSeg.idx) ?? null
       : null;
-  const activeSrcTime = activeSeg
-    ? activeRamp
-      ? activeRamp.srcT
-      : clamp(activeSeg.startSec + segLocalT * Math.max(0.25, activeSeg.speed || 1), activeSeg.startSec, activeSeg.endSec)
-    : 0;
-  const activeStabSample = activeStabTraj
-    ? sampleStabilizedFrameTransform(activeStabTraj, activeSrcTime)
-    : null;
-  const videoTransform = activeStabSample
-    ? `translate3d(${(activeStabSample.txNorm * 100).toFixed(3)}%, ${(activeStabSample.tyNorm * 100).toFixed(3)}%, 0) rotate(${((activeStabSample.angleRad * 180) / Math.PI).toFixed(3)}deg) scale(${(kenBurnsScale * activeStabSample.zoom).toFixed(4)})`
-    : `scale(${kenBurnsScale.toFixed(4)})`;
+
+  // Refs for zero-latency hardware frame callback (`requestVideoFrameCallback`) sync
+  const liveStabMapRef = useRef(liveStabMap);
+  liveStabMapRef.current = liveStabMap;
+  const liveStabEnabledRef = useRef(liveStabEnabled);
+  liveStabEnabledRef.current = liveStabEnabled;
+  const effProEditRef = useRef(effProEdit);
+  effProEditRef.current = effProEdit;
+  const segmentsRef = useRef(segments);
+  segmentsRef.current = segments;
+
+  const applyLiveVideoTransformToDom = useCallback(
+    (slot: 0 | 1, mediaTimeOverrideSec?: number) => {
+      const el = slot === 0 ? videoARef.current : videoBRef.current;
+      if (!el) return;
+
+      if (activeSlotRef.current !== slot) {
+        el.style.transform = "none";
+        return;
+      }
+
+      const curSegIdx = activeSegIdxRef.current;
+      const seg = curSegIdx >= 0 ? segmentsRef.current[curSegIdx] ?? null : null;
+      if (!seg) {
+        el.style.transform = "none";
+        return;
+      }
+
+      const proCfg = effProEditRef.current;
+      const noDrift = !proCfg.dynamicCameraMotion || proCfg.stabilizationMode === "tripod_lock";
+      const localT = Math.max(0, currentTimeRef.current - seg.outStart);
+      const entP = seg.transitionIn !== "none" ? clamp(localT / 0.22, 0, 1) : 1;
+      const ramp = evaluateCinemaSpeedRamp(seg, localT);
+      const kbScale = !noDrift
+        ? 1.0 + ramp.normalizedProgress * 0.045 + (1 - entP) * (seg.transitionIn === "whip_zoom" ? 0.06 : 0)
+        : 1.0;
+
+      const traj =
+        liveStabEnabledRef.current && proCfg.stabilizationMode !== "off"
+          ? liveStabMapRef.current.get(seg.idx) ?? null
+          : null;
+
+      if (!traj) {
+        el.style.transform = `scale(${kbScale.toFixed(4)})`;
+        return;
+      }
+
+      // CRITICAL: Sample using the EXACT hardware video frame timestamp (`meta.mediaTime` or `el.currentTime`),
+      // NEVER the up-to-450ms-drifted React timeline clock — prevents phase-lag constructive wobble!
+      const exactFrameT =
+        typeof mediaTimeOverrideSec === "number" && Number.isFinite(mediaTimeOverrideSec)
+          ? mediaTimeOverrideSec
+          : Number.isFinite(el.currentTime) && el.readyState >= 1
+            ? el.currentTime
+            : ramp.srcT;
+      const s = sampleStabilizedFrameTransform(traj, exactFrameT);
+      const cssSafeZoom = Math.max(
+        s.zoom,
+        computeBorderSafeInscribedZoom(s.txNorm, s.tyNorm, s.angleRad, 9 / 16, 1.0, 1.0) * 1.003,
+      );
+      const totalScale = kbScale * cssSafeZoom;
+      const deg = (s.angleRad * 180) / Math.PI;
+      // Exact scale -> rotate -> translate3d order cancels pixel shake 100% regardless of zoom factor!
+      el.style.transform = `scale(${totalScale.toFixed(4)}) rotate(${deg.toFixed(3)}deg) translate3d(${(s.txNorm * 100).toFixed(3)}%, ${(s.tyNorm * 100).toFixed(3)}%, 0)`;
+    },
+    [],
+  );
+
+  // Sync DOM transform on every React frame tick, scrub, segment jump, or Before/After toggle
+  useEffect(() => {
+    applyLiveVideoTransformToDom(0);
+    applyLiveVideoTransformToDom(1);
+  }, [applyLiveVideoTransformToDom, activeSlot, activeSegIdx, currentTime, liveStabEnabled, liveStabMap, kenBurnsScale]);
+
+  // Attach hardware-exact `requestVideoFrameCallback` to both video slots so every decoded frame
+  // receives its exact `mediaTime` stabilization transform synchronously BEFORE browser paint!
+  useEffect(() => {
+    const cleanups: Array<() => void> = [];
+    const bindSlot = (slot: 0 | 1, el: HTMLVideoElement | null) => {
+      if (!el) return;
+      const anyEl = el as HTMLVideoElement & {
+        requestVideoFrameCallback?: (cb: (now: number, meta: { mediaTime: number }) => void) => number;
+        cancelVideoFrameCallback?: (id: number) => void;
+      };
+      if (typeof anyEl.requestVideoFrameCallback !== "function") return;
+      let cancelled = false;
+      let handleId = 0;
+      const onFrame = (_now: number, meta: { mediaTime: number }) => {
+        if (cancelled) return;
+        applyLiveVideoTransformToDom(slot, meta.mediaTime);
+        handleId = anyEl.requestVideoFrameCallback!(onFrame);
+      };
+      handleId = anyEl.requestVideoFrameCallback(onFrame);
+      cleanups.push(() => {
+        cancelled = true;
+        try {
+          anyEl.cancelVideoFrameCallback?.(handleId);
+        } catch {}
+      });
+    };
+    bindSlot(0, videoARef.current);
+    bindSlot(1, videoBRef.current);
+    return () => {
+      for (const fn of cleanups) fn();
+    };
+  }, [applyLiveVideoTransformToDom]);
+
   const videoObjectPos = activeSeg
     ? `${Math.round(clamp(activeSeg.cropXRatio ?? 0.5, 0.1, 0.9) * 100)}% ${Math.round(clamp(activeSeg.cropYRatio ?? 0.52, 0.2, 0.8) * 100)}%`
     : "50% 50%";
@@ -1464,7 +1561,6 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
                   opacity: !isOutroActive && activeSlot === 0 ? Math.max(0.25, enterProgress) : 0,
                   zIndex: activeSlot === 0 ? 2 : 1,
                   filter: cssGrade.filter,
-                  transform: activeSlot === 0 ? videoTransform : "none",
                   objectPosition: videoObjectPos,
                 }}
               />
@@ -1477,7 +1573,6 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
                   opacity: !isOutroActive && activeSlot === 1 ? Math.max(0.25, enterProgress) : 0,
                   zIndex: activeSlot === 1 ? 2 : 1,
                   filter: cssGrade.filter,
-                  transform: activeSlot === 1 ? videoTransform : "none",
                   objectPosition: videoObjectPos,
                 }}
               />

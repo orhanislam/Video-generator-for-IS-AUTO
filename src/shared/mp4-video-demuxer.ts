@@ -1526,10 +1526,14 @@ export class WebCodecsSegmentVideoReader {
         : 4;
   }
 
+  get lastPaintedPtsSec(): number {
+    return this.lastPaintedPtsUs >= 0 ? this.lastPaintedPtsUs / 1_000_000 : -1;
+  }
+
   static async tryCreate(
     file: Blob,
     initialStartSec: number,
-    opts?: { maxFileSizeBytes?: number; skipHdrDolbyVision?: boolean },
+    opts?: { maxFileSizeBytes?: number; skipHdrDolbyVision?: boolean; maxCanvasDim?: number },
   ): Promise<WebCodecsSegmentVideoReader | null> {
     if (
       typeof VideoDecoder === "undefined" ||
@@ -1567,10 +1571,10 @@ export class WebCodecsSegmentVideoReader {
     }
     if (!chosenConfig) return null;
 
-    // Cap staging canvas max dimension to 2160px (still supersampled above 1080x1920 output while
-    // cutting 4K 2160x3840 2D canvas backing-store RAM on iOS Safari by 68%!)
+    // Cap staging canvas max dimension to `maxCanvasDim` (default 2160px for render, ~220px for stabilizer analysis)
+    const dimCap = Math.max(64, Math.min(2160, Math.round(opts?.maxCanvasDim ?? 2160)));
     const maxDim = Math.max(track.displayWidth, track.displayHeight);
-    const scale = maxDim > 2160 ? 2160 / maxDim : 1;
+    const scale = maxDim > dimCap ? dimCap / maxDim : 1;
     const canvasW = Math.max(16, Math.round(track.displayWidth * scale));
     const canvasH = Math.max(16, Math.round(track.displayHeight * scale));
 
