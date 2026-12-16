@@ -18,6 +18,20 @@ import type { VideoAspectRatio } from "./types.js";
 
 export type PresenterAutoToggle = "auto" | "on" | "off";
 export type PresenterSubtitleCase = "upper" | "smart" | "sentence";
+export type PresenterTargetFps = 30 | 60;
+export type PresenterQualityPreset = "max" | "balanced";
+
+export interface PresenterOutputSpec {
+  width: number;
+  height: number;
+  fps: PresenterTargetFps;
+  qualityPreset: PresenterQualityPreset;
+  ffmpegCrf: number;
+  ffmpegMaxrateMbps: number;
+  webCodecsBitrateBps: number;
+  audioBitrateKbps: number;
+  labelBg: string;
+}
 
 export interface PresenterWordTiming {
   text: string;
@@ -107,6 +121,8 @@ export interface PresenterVideoDiagnostics extends PresenterRawDiagnosticsInput 
 export interface PresenterEditOptions {
   captionStyle: TikTokCaptionStyleId;
   aspectRatio: VideoAspectRatio;
+  targetFps: PresenterTargetFps;
+  qualityPreset: PresenterQualityPreset;
   subtitleCase: PresenterSubtitleCase;
   subtitlesEnabled: boolean;
   maxWordsPerCue: number;
@@ -126,6 +142,8 @@ export interface PresenterEditOptions {
 export const DEFAULT_PRESENTER_EDIT_OPTIONS: PresenterEditOptions = {
   captionStyle: "capcut_pro",
   aspectRatio: "9:16",
+  targetFps: 60,
+  qualityPreset: "max",
   subtitleCase: "upper",
   subtitlesEnabled: true,
   maxWordsPerCue: 3,
@@ -141,6 +159,65 @@ export const DEFAULT_PRESENTER_EDIT_OPTIONS: PresenterEditOptions = {
   showOutro: false,
   protectedEngineRanges: [],
 };
+
+export function resolvePresenterOutputSpec(
+  options?: Partial<Pick<PresenterEditOptions, "aspectRatio" | "targetFps" | "qualityPreset">>,
+  durationSec = 30,
+): PresenterOutputSpec {
+  const is169 = options?.aspectRatio === "16:9";
+  const width = is169 ? 1920 : 1080;
+  const height = is169 ? 1080 : 1920;
+  const fps: PresenterTargetFps = options?.targetFps === 30 ? 30 : 60;
+  const qualityPreset: PresenterQualityPreset =
+    options?.qualityPreset === "balanced" ? "balanced" : "max";
+  const safeDur = Math.max(1, Number.isFinite(durationSec) ? durationSec : 30);
+
+  let webCodecsBitrateBps: number;
+  if (fps === 60) {
+    if (qualityPreset === "max") {
+      webCodecsBitrateBps =
+        safeDur <= 45
+          ? 24_000_000
+          : safeDur <= 75
+            ? 20_000_000
+            : safeDur <= 120
+              ? 16_000_000
+              : 12_000_000;
+    } else {
+      webCodecsBitrateBps =
+        safeDur <= 45 ? 16_000_000 : safeDur <= 75 ? 13_000_000 : 10_000_000;
+    }
+  } else if (qualityPreset === "max") {
+    webCodecsBitrateBps =
+      safeDur <= 60 ? 18_000_000 : safeDur <= 120 ? 14_000_000 : 10_000_000;
+  } else {
+    webCodecsBitrateBps = safeDur <= 60 ? 12_000_000 : 9_000_000;
+  }
+
+  const ffmpegCrf = qualityPreset === "max" ? 14 : 16;
+  const ffmpegMaxrateMbps =
+    fps === 60
+      ? qualityPreset === "max"
+        ? 26
+        : 18
+      : qualityPreset === "max"
+        ? 18
+        : 14;
+  const audioBitrateKbps = 256;
+  const qualityLabel = qualityPreset === "max" ? "Макс качество" : "Балансиран";
+
+  return {
+    width,
+    height,
+    fps,
+    qualityPreset,
+    ffmpegCrf,
+    ffmpegMaxrateMbps,
+    webCodecsBitrateBps,
+    audioBitrateKbps,
+    labelBg: `1080p (${width}×${height}) • ${fps} FPS • ${qualityLabel} (H.264 + AAC ${audioBitrateKbps}kbps)`,
+  };
+}
 
 export interface EffectivePresenterEdits {
   trimSilences: boolean;
@@ -393,7 +470,8 @@ export function resolveEffectivePresenterEdits(
         (options.aspectRatio === "16:9" && diag.isPortrait)
       : false;
 
-  const appliedSummaryBg: string[] = [];
+  const outputSpec = resolvePresenterOutputSpec(options, diag?.durationSec ?? 30);
+  const appliedSummaryBg: string[] = [outputSpec.labelBg];
   const skippedSummaryBg: string[] = [];
 
   if (options.subtitlesEnabled && (cuesCount === undefined || cuesCount > 0)) {

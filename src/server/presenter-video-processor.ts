@@ -21,6 +21,7 @@ import {
   remapCalloutsAfterJumpCuts,
   remapCuesAfterJumpCuts,
   resolveEffectivePresenterEdits,
+  resolvePresenterOutputSpec,
   sanitizeGeminiApiKey,
   type ParsedPresenterTranscript,
   type PresenterCallout,
@@ -660,12 +661,14 @@ async function renderSubtitleOverlayConcat(params: {
   if (options.subtitlesEnabled) {
     for (const cue of cues) {
       addT(cue.startSec);
-      addT(cue.startSec + 0.045); // cue pop peak
-      addT(cue.startSec + 0.095); // cue settled
+      addT(cue.startSec + 0.025); // 60fps cue spring rise
+      addT(cue.startSec + 0.055); // cue pop peak
+      addT(cue.startSec + 0.10); // cue settled
       addT(cue.endSec + 0.045);
       for (const w of cue.words) {
         addT(w.startSec);
-        addT(w.startSec + 0.045); // active word spring peak
+        addT(w.startSec + 0.025); // 60fps active word spring rise
+        addT(w.startSec + 0.055); // active word spring peak
         addT(w.startSec + 0.115); // active word settled
       }
     }
@@ -677,10 +680,11 @@ async function renderSubtitleOverlayConcat(params: {
     addT(co.endSec + 0.02);
   }
 
+  const minStepSec = options.targetFps === 30 ? 0.025 : 0.016;
   const sortedTimes = [...timeSet].sort((a, b) => a - b);
   const compactTimes: number[] = [sortedTimes[0]];
   for (let i = 1; i < sortedTimes.length; i++) {
-    if (sortedTimes[i] - compactTimes[compactTimes.length - 1] >= 0.025) {
+    if (sortedTimes[i] - compactTimes[compactTimes.length - 1] >= minStepSec) {
       compactTimes.push(sortedTimes[i]);
     }
   }
@@ -699,7 +703,7 @@ async function renderSubtitleOverlayConcat(params: {
     const t1 = compactTimes[i + 1];
     const dur = t1 - t0;
     if (dur <= 0.005) continue;
-    const sampleT = t0 + Math.min(0.012, dur * 0.25);
+    const sampleT = t0 + Math.min(0.01, dur * 0.25);
 
     const cueIdx = options.subtitlesEnabled
       ? cues.findIndex((c) => sampleT >= c.startSec - 0.01 && sampleT <= c.endSec + 0.04)
@@ -721,7 +725,7 @@ async function renderSubtitleOverlayConcat(params: {
         if (activeWordIdx === -1) activeWordIdx = 0;
       }
       const wAge = Math.max(0, sampleT - cue.words[activeWordIdx].startSec);
-      popBucket = wAge < 0.03 ? 1 : wAge < 0.09 ? 2 : 3;
+      popBucket = wAge < 0.025 ? 1 : wAge < 0.055 ? 2 : wAge < 0.1 ? 3 : 4;
     }
     const calloutIdx = callouts.findIndex(
       (c) => sampleT >= c.startSec && sampleT <= c.endSec,
@@ -975,9 +979,10 @@ export function startPresenterVideoRenderJob(params: {
       state.appliedEditsBg = effective.appliedSummaryBg;
       state.skippedEditsBg = effective.skippedSummaryBg;
 
-      const outW = options.aspectRatio === "16:9" ? 1920 : 1080;
-      const outH = options.aspectRatio === "16:9" ? 1080 : 1920;
-      const targetFps = diag.fps >= 45 ? 60 : 30;
+      const outputSpec = resolvePresenterOutputSpec(options, diag.durationSec);
+      const outW = outputSpec.width;
+      const outH = outputSpec.height;
+      const targetFps = outputSpec.fps;
 
       let workingVideoPath = session.sourcePath;
       let effectiveDuration = diag.durationSec;
@@ -1050,7 +1055,7 @@ export function startPresenterVideoRenderJob(params: {
               "-c:v",
               "libx264",
               "-crf",
-              "13",
+              "12",
               "-preset",
               "veryfast",
               "-bf",
@@ -1155,8 +1160,12 @@ export function startPresenterVideoRenderJob(params: {
         }
       }
 
-      // Step 5: Final Golden Master Encode (H.264 High, yuv420p, bf=0, CRF 16, AAC 48kHz 256kbps)
-      trackLive("rendering_video", 74, "Финално кодиране H.264 High + AAC 256kbps (100% Халал)...");
+      // Step 5: Final Golden Master Encode (1080p @ 60/30 FPS, H.264 High CRF 14/16, yuv420p, bf=0, BT.709, AAC 48kHz 256kbps)
+      trackLive(
+        "rendering_video",
+        74,
+        `Финално кодиране ${outW}×${outH} @ ${targetFps} FPS H.264 High (CRF ${outputSpec.ffmpegCrf}) + AAC ${outputSpec.audioBitrateKbps}kbps...`,
+      );
       const finalMp4Path = path.join(RENDERS_DIR, `${jobId}.mp4`);
       const finalCoverPath = path.join(RENDERS_DIR, `${jobId}_cover.jpg`);
       const finalSrtPath = path.join(RENDERS_DIR, `${jobId}.srt`);
@@ -1178,7 +1187,16 @@ export function startPresenterVideoRenderJob(params: {
         if (audioFilters.length > 0) {
           ffmpegArgs.push("-af", audioFilters.join(","));
         }
-        ffmpegArgs.push("-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-ac", "2");
+        ffmpegArgs.push(
+          "-c:a",
+          "aac",
+          "-b:a",
+          `${outputSpec.audioBitrateKbps}k`,
+          "-ar",
+          "48000",
+          "-ac",
+          "2",
+        );
       } else {
         ffmpegArgs.push("-an");
       }
@@ -1189,17 +1207,27 @@ export function startPresenterVideoRenderJob(params: {
         "-profile:v",
         "high",
         "-level:v",
-        targetFps >= 60 ? "5.0" : "4.2",
+        targetFps >= 60 ? "5.1" : "4.2",
         "-bf",
         "0",
         "-g",
         String(targetFps * 2),
         "-crf",
-        "16",
+        String(outputSpec.ffmpegCrf),
+        "-maxrate",
+        `${outputSpec.ffmpegMaxrateMbps}M`,
+        "-bufsize",
+        `${outputSpec.ffmpegMaxrateMbps * 2}M`,
         "-preset",
         "medium",
         "-pix_fmt",
         "yuv420p",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
+        "-colorspace",
+        "bt709",
         "-movflags",
         "+faststart",
         finalMp4Path,
@@ -1250,7 +1278,7 @@ export function startPresenterVideoRenderJob(params: {
         ttsEngineUsed: "Жив презентатор (100% Халал)",
         status: "completed",
         progress: 100,
-        stageMessage: `Готово! QA ${qaReport.score}/100 • ${qaReport.resolution} @ ${qaReport.fps}fps`,
+        stageMessage: `Готово! QA ${qaReport.score}/100 • ${qaReport.resolution} @ ${qaReport.fps} FPS (${qaReport.videoBitrateMbps} Mbps)`,
         segments: [],
         wordTimings: activeCues.flatMap((c) =>
           c.words.map((w) => ({

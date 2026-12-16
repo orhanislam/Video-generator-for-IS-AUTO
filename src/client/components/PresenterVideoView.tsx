@@ -26,6 +26,7 @@ import {
   formatPresenterCuesToSrt,
   parseSrtToPresenterCues,
   resolveEffectivePresenterEdits,
+  resolvePresenterOutputSpec,
   retimeEditedCueWords,
   sanitizeGeminiApiKey,
   type PresenterAutoToggle,
@@ -137,6 +138,11 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
   const effectiveEdits = useMemo(
     () => resolveEffectivePresenterEdits(activeDiagnostics, options, cues.length),
     [activeDiagnostics, options, cues.length],
+  );
+
+  const outputSpec = useMemo(
+    () => resolvePresenterOutputSpec(options, activeDiagnostics?.durationSec ?? 30),
+    [options, activeDiagnostics?.durationSec],
   );
 
   // Real-time 60fps overlay canvas rendering synced to <video> currentTime
@@ -501,12 +507,13 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
 
     setRendering(true);
     setRenderProgress(8);
-    setRenderStage("Инициализация на диагностичния рендер...");
+    setRenderStage(`Инициализация на ${outputSpec.width}×${outputSpec.height} • ${outputSpec.fps} FPS рендер...`);
     try {
       const res = await renderPresenterVideo({
         mode: runtimeMode,
         sessionId,
         sourceUrl,
+        sourceFile,
         diagnostics: activeDiagnostics,
         cues: cuesForRender,
         callouts: calloutsForRender,
@@ -521,7 +528,7 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
         onJobCompleted(res.renderedJob);
       }
       onNotify?.(
-        `🎉 Готово! Видеото${cuesForRender.length > 0 && optionsForRender.subtitlesEnabled ? ` с ${cuesForRender.length} вградени IS AUTO субтитри` : ""} е рендирано${res.qaReport ? ` (QA ${res.qaReport.score}/100)` : ""}.`,
+        `🎉 Готово! ${res.qaReport ? `${res.qaReport.resolution} @ ${res.qaReport.fps} FPS ` : ""}видеото${cuesForRender.length > 0 && optionsForRender.subtitlesEnabled ? ` с ${cuesForRender.length} вградени IS AUTO субтитри` : ""} е готово за изтегляне${res.qaReport ? ` (QA ${res.qaReport.score}/100)` : ""}.`,
       );
     } catch (err: any) {
       setErrorMsg(err?.message || "Грешка при рендирането на видеото.");
@@ -802,6 +809,74 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
                 </div>
               )}
 
+              {/* Export Resolution, FPS & Max-Quality Selector */}
+              <div
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 6,
+                  padding: "9px 10px",
+                  marginBottom: 10,
+                  borderRadius: 10,
+                  background: "rgba(15, 23, 42, 0.55)",
+                  border: "1px solid rgba(148, 163, 184, 0.22)",
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 6,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${options.targetFps === 60 ? "btn-primary" : "btn-ghost"}`}
+                      disabled={rendering}
+                      onClick={() => setOptions((p) => ({ ...p, targetFps: 60 }))}
+                    >
+                      ⚡ 60 FPS • 1080p
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${options.targetFps === 30 ? "btn-primary" : "btn-ghost"}`}
+                      disabled={rendering}
+                      onClick={() => setOptions((p) => ({ ...p, targetFps: 30 }))}
+                    >
+                      30 FPS • 1080p
+                    </button>
+                  </div>
+
+                  <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${options.qualityPreset === "max" ? "btn-primary" : "btn-ghost"}`}
+                      disabled={rendering}
+                      onClick={() => setOptions((p) => ({ ...p, qualityPreset: "max" }))}
+                      title="Най-високо качество: H.264 до 24 Mbps / CRF 14 + AAC 256kbps 48kHz"
+                    >
+                      💎 Макс качество
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${options.qualityPreset === "balanced" ? "btn-primary" : "btn-ghost"}`}
+                      disabled={rendering}
+                      onClick={() => setOptions((p) => ({ ...p, qualityPreset: "balanced" }))}
+                      title="По-малък файл с много добро качество"
+                    >
+                      Балансиран
+                    </button>
+                  </div>
+                </div>
+
+                <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                  🎯 Изход за сваляне: <strong>{outputSpec.labelBg}</strong>
+                </div>
+              </div>
+
               <button
                 id="btn-presenter-render"
                 type="button"
@@ -812,12 +887,12 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
               >
                 <Sparkles size={16} />
                 {rendering
-                  ? `Обработка (${renderProgress}%)...`
+                  ? `Обработка ${outputSpec.fps} FPS (${renderProgress}%)...`
                   : transcribing
                     ? "AI генерира БГ субтитри..."
                     : cues.length === 0 && options.subtitlesEnabled
-                      ? "🎬 Генерирай Субтитри + Вгради във Видеото"
-                      : "🎬 Обработи и Вгради Субтитрите (MP4 + SRT)"}
+                      ? `🎬 Генерирай Субтитри + 1080p ${outputSpec.fps} FPS MP4`
+                      : `🎬 Обработи 1080p • ${outputSpec.fps} FPS (${outputSpec.qualityPreset === "max" ? "Макс" : "Бал."} MP4 + SRT)`}
               </button>
 
               {rendering && (
@@ -849,6 +924,10 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
                     <div className="presenter-qa-grid">
                       <span>📐 {renderResult.qaReport.resolution}</span>
                       <span>🎞️ {renderResult.qaReport.fps} FPS</span>
+                      <span>
+                        💎 {renderResult.qaReport.videoBitrateMbps} Mbps{" "}
+                        {renderResult.qaReport.codec.toUpperCase()}
+                      </span>
                       <span>🔊 {renderResult.qaReport.integratedLufs?.toFixed(1) ?? "-14.0"} LUFS</span>
                       <span>⬛ {renderResult.qaReport.blackFramesCount} черни</span>
                       <span>✅ 100% Халал</span>
@@ -873,20 +952,31 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
                       className="btn btn-primary btn-sm"
                       onClick={(e) => {
                         const isWebm = Boolean(renderResult.videoMimeType?.includes("webm"));
+                        const actualFps = Math.round(
+                          renderResult.qaReport?.fps || options.targetFps || 60,
+                        );
                         void downloadMediaSafely(
                           {
                             kind: "video",
                             jobId: renderResult.jobId,
+                            blob: renderResult.videoBlob,
                             url: renderResult.videoUrl,
                             ext: isWebm ? "webm" : "mp4",
-                            mimeType: renderResult.videoMimeType || (isWebm ? "video/webm" : "video/mp4"),
-                            fileName: `IS_AUTO_Presenter_${options.carTitle || filename || renderResult.jobId}`,
+                            mimeType:
+                              renderResult.videoMimeType || (isWebm ? "video/webm" : "video/mp4"),
+                            fileName: `IS_AUTO_Presenter_${options.carTitle || filename || renderResult.jobId}_1080p_${actualFps}fps`,
                           },
                           e,
-                        );
+                        ).then((dl) => {
+                          if (!dl.ok && dl.error) {
+                            setErrorMsg(dl.error);
+                          }
+                        });
                       }}
                     >
-                      <Download size={14} /> Изтегли {renderResult.videoMimeType?.includes("webm") ? "Видео" : "MP4"}
+                      <Download size={14} /> Изтегли 1080p •{" "}
+                      {Math.round(renderResult.qaReport?.fps || options.targetFps || 60)} FPS{" "}
+                      {renderResult.videoMimeType?.includes("webm") ? "Видео" : "MP4"}
                     </button>
 
                     <button

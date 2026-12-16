@@ -18,6 +18,7 @@ import {
   parseSrtToPresenterCues,
   remapCuesAfterJumpCuts,
   resolveEffectivePresenterEdits,
+  resolvePresenterOutputSpec,
   retimeEditedCueWords,
   sanitizeGeminiApiKey,
   type PresenterWordTiming,
@@ -418,10 +419,36 @@ async function runTests(): Promise<void> {
       await new Promise((r) => setTimeout(r, 300));
       finished = getPresenterRenderJob(jobStart.jobId);
     }
+    assert.equal(DEFAULT_PRESENTER_EDIT_OPTIONS.targetFps, 60);
+    assert.equal(DEFAULT_PRESENTER_EDIT_OPTIONS.qualityPreset, "max");
+    const max916 = resolvePresenterOutputSpec(DEFAULT_PRESENTER_EDIT_OPTIONS, 30);
+    assert.equal(max916.width, 1080);
+    assert.equal(max916.height, 1920);
+    assert.equal(max916.fps, 60);
+    assert.equal(max916.ffmpegCrf, 14);
+    assert.equal(max916.webCodecsBitrateBps, 24_000_000);
+    assert.equal(max916.audioBitrateKbps, 256);
+    const max169 = resolvePresenterOutputSpec({ aspectRatio: "16:9", targetFps: 60, qualityPreset: "max" }, 30);
+    assert.equal(max169.width, 1920);
+    assert.equal(max169.height, 1080);
+    const bal30 = resolvePresenterOutputSpec({ aspectRatio: "9:16", targetFps: 30, qualityPreset: "balanced" }, 30);
+    assert.equal(bal30.fps, 30);
+    assert.equal(bal30.ffmpegCrf, 16);
+
     assert.equal(finished?.status, "completed", `Render failed: ${finished?.error}`);
     assert.ok(finished?.qaReport?.passed, `QA report did not pass: ${JSON.stringify(finished?.qaReport)}`);
     assert.equal(finished?.qaReport?.resolution, "1080×1920");
+    assert.ok(
+      (finished?.qaReport?.fps ?? 0) >= 59.5,
+      `Expected true 60 FPS output even from 30fps input, got ${finished?.qaReport?.fps}fps`,
+    );
+    assert.equal(finished?.qaReport?.hasBFrames, 0);
     assert.equal(finished?.qaReport?.pixFmt, "yuv420p");
+    assert.equal(finished?.qaReport?.audioSampleRate, 48000);
+    assert.ok(
+      (finished?.qaReport?.audioBitrateKbps ?? 0) >= 200,
+      `Expected high-quality ~256kbps AAC audio, got ${finished?.qaReport?.audioBitrateKbps}kbps`,
+    );
     assert.equal(finished?.qaReport?.blackFramesCount, 0);
     assert.equal(finished?.qaReport?.halalCompliant, true);
     assert.ok(finished?.videoUrl?.startsWith("/media/renders/"), `Expected /media/renders/ videoUrl, got ${finished?.videoUrl}`);
