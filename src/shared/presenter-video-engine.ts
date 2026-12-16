@@ -1,6 +1,7 @@
 import {
   alignAcousticPcmToSpokenTokens,
   buildSingleTextDisplayToSpokenMap,
+  type SpokenTokenEntry,
 } from "./acoustic-subtitle-aligner.js";
 import type { TikTokCaptionStyleId } from "./cinema-pro-fx.js";
 import type { VideoAspectRatio } from "./types.js";
@@ -42,6 +43,8 @@ export interface PresenterWordTiming {
   startSec: number;
   endSec: number;
   isHighlight?: boolean;
+  /** Optional verbatim spoken Bulgarian form when pronunciation differs from formatted text (e.g. "340 к.с." -> "триста и четиридесет коня"). */
+  spoken?: string;
 }
 
 export interface PresenterSubtitleCue {
@@ -741,11 +744,13 @@ export function mergeAtomicAutomotiveWords(
   for (const w of words) {
     const cleanText = applyIsAutoBulgarianGlossary(w.text);
     if (!cleanText) continue;
+    const rawSpoken = typeof w.spoken === "string" && w.spoken.trim() ? w.spoken.trim() : undefined;
     const item: PresenterWordTiming = {
       text: cleanText,
       startSec: Math.max(0, Number(w.startSec) || 0),
       endSec: Math.max(Number(w.startSec) || 0, Number(w.endSec) || 0),
       isHighlight: w.isHighlight ?? isHighlightAutomotiveWord(cleanText),
+      ...(rawSpoken ? { spoken: rawSpoken } : {}),
     };
     const prev = out[out.length - 1];
     if (
@@ -754,9 +759,14 @@ export function mergeAtomicAutomotiveWords(
       shouldGluePair(prev.text, item.text)
     ) {
       const mergedText = applyIsAutoBulgarianGlossary(`${prev.text} ${item.text}`);
+      const mergedSpoken =
+        prev.spoken || item.spoken
+          ? `${prev.spoken || prev.text} ${item.spoken || item.text}`.trim()
+          : undefined;
       prev.text = mergedText;
       prev.endSec = Math.max(prev.endSec, item.endSec);
       prev.isHighlight = prev.isHighlight || item.isHighlight || isHighlightAutomotiveWord(mergedText);
+      if (mergedSpoken) prev.spoken = mergedSpoken;
     } else {
       out.push(item);
     }
@@ -1192,19 +1202,20 @@ export function buildPresenterTranscriptionPrompt(hint?: {
 
   return [
     "Ти си професионален български редактор на субтитри за автокъща IS AUTO Варна.",
-    "Транскрибирай ТОЧНО човешката реч от аудиото на чист книжовен български език с прецизни тайминги в секунди (десетични числа, напр. 1.24) за ВСЯКА дума (word-level timestamps).",
+    "Транскрибирай ДОСЛОВНО и ТОЧНО всяка изречена дума от аудиото на чист български език (без да пропускаш или измисляш думи!) с тайминги в секунди (десетични числа, напр. 1.24) за ВСЯКА дума (word-level timestamps).",
     ctxLines.length > 0 ? `Контекст:\n${ctxLines.join("\n")}` : "",
     "ЗАДЪЛЖИТЕЛНИ ПРАВИЛА:",
     "1. Изписвай правилно автомобилните термини и бранда: IS AUTO, Mercedes-Benz, AMG, 4MATIC, BMW, xDrive, M-Paket, Audi, Quattro, S-Line, RS, DSG, S-Tronic, 9G-Tronic, Distronic, LED Matrix, 360° камера, Head-Up Display, Keyless-Go, Soft Close, Burmester, Harman/Kardon, Bang & Olufsen, Apple CarPlay, Android Auto.",
-    "2. Изписвай цифри и мерни единици чисто: `340 к.с.`, `600 Нм`, `29 900 €`, `145 000 км`, `2021 г.`.",
-    "3. Премахни паразитни звуци като `ъъъ`, `ммм`, но НЕ променяй смисъла на казаното.",
+    "2. Изписвай цифри и мерни единици чисто в `text`: `340 к.с.`, `600 Нм`, `29 900 €`, `145 000 км`, `2021 г.`. Когато произношението се различава от изписването (цифри, чужди марки, съкращения или разговорна форма като 'коня' / 'двайсет'), добави опционално поле `spoken` с ТОЧНО произнесените думи на кирилица (напр. `{\"text\":\"340 к.с.\",\"spoken\":\"триста и четиридесет коня\",...}`, `{\"text\":\"IS AUTO\",\"spoken\":\"ис ауто\",...}`).",
+    "3. Премахни само паразитни звуци като `ъъъ`, `ммм`, но НЕ пропускай и НЕ пренаписвай реално изречените думи (запази точния ред на говора за милисекунден синхрон).",
     "4. Ако има момент, в който се пали или форсира двигателят без реч, НЕ измисляй субтитри там — вместо това запиши интервала в `engineSoundRanges`.",
     "5. Предложи до 3 кратки инфо-табелки (`callouts`) за най-важните факти, споменати от презентатора (напр. мощност, километри, цена).",
     "6. Върни САМО валиден JSON без markdown обяснения в следния формат:",
     `{
   "words": [
     { "text": "Здравейте,", "startSec": 0.12, "endSec": 0.64 },
-    { "text": "представям", "startSec": 0.66, "endSec": 1.18 }
+    { "text": "IS AUTO", "spoken": "ис ауто", "startSec": 0.66, "endSec": 1.18 },
+    { "text": "340 к.с.", "spoken": "триста и четиридесет коня", "startSec": 1.20, "endSec": 2.10 }
   ],
   "engineSoundRanges": [
     { "startSec": 12.0, "endSec": 15.2 }
@@ -1347,6 +1358,7 @@ export function parseGeminiPresenterTranscriptJson(
     for (const w of rawWordItems) {
       const txt = applyIsAutoBulgarianGlossary(String(w?.text ?? w?.word ?? w?.token ?? ""));
       if (!txt) continue;
+      const rawSpokenStr = typeof w?.spoken === "string" && w.spoken.trim() ? w.spoken.trim() : undefined;
       const parsedStart = pickStartField(w);
       const parsedEnd = pickEndField(w);
       const rawStart = parsedStart !== null ? parsedStart * tsScale : cursorSec;
@@ -1356,12 +1368,20 @@ export function parseGeminiPresenterTranscriptJson(
       cursorSec = endSec;
 
       const parts = txt.split(/\s+/).filter(Boolean);
-      if (parts.length <= 1) {
+      const isAtomicMultiWord =
+        parts.length > 1 &&
+        (rawSpokenStr !== undefined ||
+          /^(?:\d[\d\s]*\s*(?:€|к\.с\.|км|нм|г\.|лв\.?)|IS AUTO|LED Matrix|Soft Close|Apple CarPlay|Android Auto|Head-Up Display|360°\s*камер\p{L}*)$/iu.test(
+            txt,
+          ));
+
+      if (parts.length <= 1 || isAtomicMultiWord) {
         rawWords.push({
           text: txt,
           startSec: Number(startSec.toFixed(3)),
           endSec: Number(endSec.toFixed(3)),
           isHighlight: isHighlightAutomotiveWord(txt),
+          ...(rawSpokenStr ? { spoken: rawSpokenStr } : {}),
         });
       } else {
         const slice = (endSec - startSec) / parts.length;
@@ -1835,19 +1855,48 @@ export function alignPresenterWordsToAudioPcm(params: {
     let viterbiProjected: Array<{ startSec: number; endSec: number }> | null = null;
     if (phrasePcm.length >= sr * 0.12 && snr >= 2.4) {
       try {
-        const phraseText = g.map((w) => w.text).join(" ");
-        const map = buildSingleTextDisplayToSpokenMap(phraseText, "exterior", `pres_g_${gIdx}`);
-        if (map.displayTokens.length === g.length && map.flatSpokenTokens.length > 0) {
+        // Map each PresenterWordTiming individually to its spoken tokens so multi-word
+        // atomic tokens ("29 900 €", "340 к.с.", "IS AUTO") preserve exact 1:1 spans.
+        const flatSpokenTokens: SpokenTokenEntry[] = [];
+        const wordSpokenRanges: Array<{ firstIdx: number; lastIdx: number }> = [];
+        for (let wi = 0; wi < g.length; wi++) {
+          const w = g[wi];
+          const sourceForSpoken = w.spoken && w.spoken.trim().length > 0 ? w.spoken.trim() : w.text;
+          const subMap = buildSingleTextDisplayToSpokenMap(
+            sourceForSpoken,
+            "exterior",
+            `pres_g_${gIdx}_w_${wi}`,
+          );
+          const fallbackClean = w.text.trim().toLowerCase() || "а";
+          const pieces: SpokenTokenEntry[] =
+            subMap.flatSpokenTokens.length > 0
+              ? subMap.flatSpokenTokens
+              : [
+                  {
+                    clean: fallbackClean,
+                    raw: w.text.trim() || "а",
+                    phonWeight: Math.max(0.5, fallbackClean.length * 0.25),
+                    pausePrior: 0,
+                    displayIdx: wi,
+                    segmentIndex: 0,
+                  },
+                ];
+          const firstIdx = flatSpokenTokens.length;
+          for (const p of pieces) flatSpokenTokens.push(p);
+          wordSpokenRanges.push({ firstIdx, lastIdx: flatSpokenTokens.length - 1 });
+        }
+
+        if (flatSpokenTokens.length > 0 && wordSpokenRanges.length === g.length) {
           const spokenTimings = alignAcousticPcmToSpokenTokens(
             phrasePcm,
             sr,
-            map.flatSpokenTokens,
+            flatSpokenTokens,
           );
-          if (spokenTimings.length === map.flatSpokenTokens.length) {
+          if (spokenTimings.length === flatSpokenTokens.length) {
             const proj: Array<{ startSec: number; endSec: number }> = [];
-            for (const dt of map.displayTokens) {
-              const firstSp = spokenTimings[dt.firstSpokenIdx];
-              const lastSp = spokenTimings[dt.lastSpokenIdx];
+            for (const rng of wordSpokenRanges) {
+              const firstSp = spokenTimings[rng.firstIdx];
+              const lastSp = spokenTimings[rng.lastIdx];
               if (!firstSp || !lastSp) {
                 proj.length = 0;
                 break;
@@ -1924,6 +1973,139 @@ export function alignPresenterWordsToAudioPcm(params: {
     lastEnd = endSec;
   }
   return finalWords;
+}
+
+/**
+ * Flattens all word-level entries from a list of presenter cues in exact display order.
+ */
+export function flattenPresenterCueWords(
+  cues: ReadonlyArray<PresenterSubtitleCue>,
+): PresenterWordTiming[] {
+  const out: PresenterWordTiming[] = [];
+  for (const raw of cues) {
+    const cue = ensurePresenterCueWords(raw);
+    for (const w of cue.words) out.push(w);
+  }
+  return out;
+}
+
+/**
+ * Projects newly aligned word-level timestamps back into existing presenter cues while
+ * preserving user cue splits, IDs, edited display wording, and highlight flags.
+ */
+export function realignPresenterCuesWithAlignedWords(
+  cues: ReadonlyArray<PresenterSubtitleCue>,
+  alignedWords: ReadonlyArray<PresenterWordTiming>,
+): PresenterSubtitleCue[] {
+  const normalizedCues = cues.map(ensurePresenterCueWords);
+  const totalWords = normalizedCues.reduce((sum, c) => sum + c.words.length, 0);
+  if (totalWords === 0 || alignedWords.length !== totalWords) {
+    return normalizedCues;
+  }
+
+  let cursor = 0;
+  const out: PresenterSubtitleCue[] = [];
+  for (const cue of normalizedCues) {
+    const nextWords: PresenterWordTiming[] = [];
+    for (let i = 0; i < cue.words.length; i++) {
+      const orig = cue.words[i];
+      const aligned = alignedWords[cursor++];
+      const startSec = Number(Math.max(0, aligned.startSec).toFixed(3));
+      const endSec = Number(Math.max(startSec + 0.04, aligned.endSec).toFixed(3));
+      nextWords.push({
+        ...orig,
+        startSec,
+        endSec,
+        ...(aligned.spoken && !orig.spoken ? { spoken: aligned.spoken } : {}),
+      });
+    }
+    const startSec =
+      nextWords.length > 0 ? nextWords[0].startSec : Number(Math.max(0, cue.startSec).toFixed(3));
+    const endSec =
+      nextWords.length > 0
+        ? Math.max(startSec + 0.08, nextWords[nextWords.length - 1].endSec)
+        : Number(Math.max(startSec + 0.08, cue.endSec).toFixed(3));
+    out.push({
+      ...cue,
+      startSec: Number(startSec.toFixed(3)),
+      endSec: Number(endSec.toFixed(3)),
+      text: nextWords.length > 0 ? nextWords.map((w) => w.text).join(" ") : cue.text,
+      words: nextWords,
+    });
+  }
+  return out;
+}
+
+export interface ActivePresenterSubtitleSelection {
+  cueIndex: number;
+  cue: PresenterSubtitleCue;
+  activeWordIndex: number;
+  isPausedPreviewFallback: boolean;
+}
+
+/**
+ * Zero-lag deterministic selector for the active subtitle cue and highlighted word at `timeSec`.
+ *
+ * Uses latest-onset priority (`timeSec >= startSec - leadSec`) so consecutive cues and words
+ * switch immediately on the exact neural/acoustic onset frame (0ms handoff lag instead of the
+ * legacy +45ms tail bleed), while retaining a short `tailHoldSec` release ONLY when transitioning
+ * into silence.
+ */
+export function selectActivePresenterCueAndWord(
+  cues: ReadonlyArray<PresenterSubtitleCue>,
+  timeSec: number,
+  opts?: {
+    previewFirstWhenPaused?: boolean;
+    leadSec?: number;
+    tailHoldSec?: number;
+  },
+): ActivePresenterSubtitleSelection | null {
+  if (!cues || cues.length === 0) return null;
+  const leadSec = opts?.leadSec ?? 0.012;
+  const tailHoldSec = opts?.tailHoldSec ?? 0.04;
+  const previewFirstWhenPaused = Boolean(opts?.previewFirstWhenPaused);
+
+  let cueIndex = -1;
+  for (let i = cues.length - 1; i >= 0; i--) {
+    const c = cues[i];
+    if (!c || !String(c.text || "").trim()) continue;
+    const cueEnd = Math.max(c.startSec + 0.05, c.endSec);
+    if (timeSec >= c.startSec - leadSec && timeSec <= cueEnd + tailHoldSec) {
+      cueIndex = i;
+      break;
+    }
+  }
+
+  let isPausedPreviewFallback = false;
+  if (cueIndex === -1 && previewFirstWhenPaused) {
+    cueIndex = cues.findIndex(
+      (c) => c.endSec >= timeSec && String(c.text || "").trim().length > 0,
+    );
+    if (cueIndex === -1) {
+      cueIndex = cues.findIndex((c) => String(c.text || "").trim().length > 0);
+    }
+    isPausedPreviewFallback = cueIndex !== -1;
+  }
+
+  if (cueIndex === -1) return null;
+  const cue = ensurePresenterCueWords(cues[cueIndex]);
+  if (cue.words.length === 0) return null;
+
+  const effectiveT = isPausedPreviewFallback ? cue.words[0].startSec + 0.06 : timeSec;
+  let activeWordIndex = 0;
+  for (let i = cue.words.length - 1; i >= 0; i--) {
+    if (effectiveT >= cue.words[i].startSec - leadSec) {
+      activeWordIndex = i;
+      break;
+    }
+  }
+
+  return {
+    cueIndex,
+    cue,
+    activeWordIndex,
+    isPausedPreviewFallback,
+  };
 }
 
 /**
@@ -2191,16 +2373,11 @@ export function drawPresenterOverlayFrame(params: DrawPresenterOverlayParams): v
 
   // 4. Kinetic IS AUTO Subtitles (strictly inside Safe-Zone)
   if (!options.subtitlesEnabled || cues.length === 0) return;
-  let matchedCue = cues.find((c) => t >= c.startSec - 0.01 && t <= c.endSec + 0.04);
-  let isPausedPreviewFallback = false;
-  if (!matchedCue && previewFirstWhenPaused) {
-    matchedCue =
-      cues.find((c) => c.endSec >= t && String(c.text || "").trim().length > 0) ||
-      cues.find((c) => String(c.text || "").trim().length > 0);
-    isPausedPreviewFallback = Boolean(matchedCue);
-  }
-  if (!matchedCue) return;
-  const cue = ensurePresenterCueWords(matchedCue);
+  const activeSelection = selectActivePresenterCueAndWord(cues, t, {
+    previewFirstWhenPaused,
+  });
+  if (!activeSelection) return;
+  const { cue, activeWordIndex: activeIdx, isPausedPreviewFallback } = activeSelection;
   if (cue.words.length === 0) return;
   const effectiveT = isPausedPreviewFallback ? cue.words[0].startSec + 0.06 : t;
 
@@ -2267,19 +2444,6 @@ export function drawPresenterOverlayFrame(params: DrawPresenterOverlayParams): v
     }
   }
   if (curLine.length > 0) lines.push(curLine);
-
-  let activeIdx = items.findIndex(
-    (it) => effectiveT >= it.wt.startSec - 0.015 && effectiveT <= it.wt.endSec + 0.045,
-  );
-  if (activeIdx === -1) {
-    for (let i = items.length - 1; i >= 0; i--) {
-      if (effectiveT >= items[i].wt.startSec) {
-        activeIdx = i;
-        break;
-      }
-    }
-    if (activeIdx === -1) activeIdx = 0;
-  }
 
   const activeItem = items[activeIdx];
   const wordAge = isPausedPreviewFallback

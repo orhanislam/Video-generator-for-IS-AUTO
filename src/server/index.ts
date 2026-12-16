@@ -49,6 +49,7 @@ import {
 } from "./script-generator.js";
 import { getSofiaTime } from "./sofia-time.js";
 import {
+  alignPresenterSessionCues,
   createPresenterVideoSession,
   getPresenterRenderJob,
   getPresenterSession,
@@ -990,6 +991,19 @@ app.post("/api/presenter/sessions/:sessionId/transcribe", async (req, res) => {
   }
 });
 
+app.post("/api/presenter/sessions/:sessionId/align", async (req, res) => {
+  try {
+    const body = req.body || {};
+    const result = await alignPresenterSessionCues({
+      sessionId: req.params.sessionId,
+      cues: Array.isArray(body.cues) ? body.cues : [],
+    });
+    res.json({ ok: true, ...result });
+  } catch (err: any) {
+    res.status(400).json({ ok: false, error: err?.message || String(err) });
+  }
+});
+
 app.post("/api/presenter/sessions/:sessionId/render", async (req, res) => {
   try {
     const body = req.body || {};
@@ -998,6 +1012,8 @@ app.post("/api/presenter/sessions/:sessionId/render", async (req, res) => {
       cues: Array.isArray(body.cues) ? body.cues : [],
       callouts: Array.isArray(body.callouts) ? body.callouts : [],
       options: body.options || {},
+      cuesAlreadyNeuralAligned: Boolean(body.cuesAlreadyNeuralAligned),
+      preserveManualCueTimings: Boolean(body.preserveManualCueTimings),
       onJobTrack: (live) => {
         if (live.status === "completed" || live.status === "failed") {
           inFlightRenders.delete(live.id);

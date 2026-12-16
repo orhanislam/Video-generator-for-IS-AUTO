@@ -1640,7 +1640,7 @@ export function projectSpokenTimingsToDisplaySegments(params: {
 
     if (st < prevWordEnd) st = prevWordEnd;
     if (st >= safeDur - 0.04) st = Math.max(0, safeDur - 0.16);
-    if (en <= st + 0.04) en = st + 0.08;
+    if (en <= st + 0.015) en = st + 0.03;
     if (en > safeDur) en = safeDur;
 
     prevWordEnd = en;

@@ -20,6 +20,7 @@ import {
   Wrench,
 } from "lucide-react";
 import type { TikTokCaptionStyleId } from "../../shared/cinema-pro-fx";
+import { isLowMemoryMobileBrowser } from "../../shared/neural-ctc-forced-aligner";
 import {
   applyIsAutoBulgarianGlossary,
   DEFAULT_PRESENTER_EDIT_OPTIONS,
@@ -31,6 +32,7 @@ import {
   resolvePresenterOutputSpec,
   retimeEditedCueWords,
   sanitizeGeminiApiKey,
+  selectActivePresenterCueAndWord,
   shiftPresenterCuesByOffset,
   type PresenterAutoToggle,
   type PresenterCallout,
@@ -58,6 +60,7 @@ import {
   type BackgroundKeepAliveSession,
 } from "../ios-background-keepalive";
 import {
+  alignPresenterCuesWithNeuralCtc,
   renderPresenterVideo,
   transcribePresenterVideo,
   uploadAndDiagnosePresenterVideo,
@@ -119,7 +122,12 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
   const [cues, setCues] = useState<PresenterSubtitleCue[]>([]);
   const [callouts, setCallouts] = useState<PresenterCallout[]>([]);
   const [syncOffsetSec, setSyncOffsetSec] = useState<number>(0);
+  const [cuesNeuralAligned, setCuesNeuralAligned] = useState<boolean>(false);
+  const [hasManualTimingEdits, setHasManualTimingEdits] = useState<boolean>(false);
+  const [aligningNeural, setAligningNeural] = useState<boolean>(false);
+  const [alignStatus, setAlignStatus] = useState<string>("");
   const [showSafeZoneGuide, setShowSafeZoneGuide] = useState(false);
+  const isLowRamMobile = useMemo(() => isLowMemoryMobileBrowser(), []);
 
   const [uploading, setUploading] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
@@ -342,10 +350,11 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
     callouts: PresenterCallout[];
     engineSoundRanges: Array<{ startSec: number; endSec: number }>;
     modelUsed: string;
+    neuralAligned?: boolean;
   }> => {
     setErrorMsg("");
     setTranscribing(true);
-    setTranscribeStatus("🎧 Извличам аудио вълната за 5ms акустичен синхрон...");
+    setTranscribeStatus("🎧 Извличам аудио вълната за Neural CTC (ms) синхрон...");
     try {
       const res = await transcribePresenterVideo({
         mode: args.mode,
@@ -360,6 +369,8 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
       });
       setCues(res.cues);
       setSyncOffsetSec(0);
+      setCuesNeuralAligned(Boolean(res.neuralAligned));
+      setHasManualTimingEdits(false);
       if (res.callouts.length > 0) setCallouts(res.callouts);
       if (res.engineSoundRanges.length > 0) {
         setOptions((prev) => ({
@@ -416,6 +427,8 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
       setDiagnostics(res.diagnostics);
       setCues([]);
       setSyncOffsetSec(0);
+      setCuesNeuralAligned(false);
+      setHasManualTimingEdits(false);
       setCallouts([]);
       setTranscribeModel("");
       setCurrentTime(0);
@@ -468,6 +481,44 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
       });
     } catch {
       // errorMsg already set
+    }
+  };
+
+  const handleNeuralAlignCues = async () => {
+    if (!sessionId || !activeDiagnostics || cues.length === 0) return;
+    setErrorMsg("");
+    setAligningNeural(true);
+    setAlignStatus("🎯 Зареждам OmniASR Neural CTC за ms синхронизация...");
+    try {
+      const res = await alignPresenterCuesWithNeuralCtc({
+        mode: runtimeMode,
+        sessionId,
+        file: sourceFile,
+        cues,
+        durationSec: activeDiagnostics.durationSec,
+        onStatus: (msg) => setAlignStatus(msg),
+      });
+      setCues(res.cues);
+      setSyncOffsetSec(0);
+      setCuesNeuralAligned(res.neuralAligned);
+      setHasManualTimingEdits(false);
+      if (res.neuralAligned) {
+        setTranscribeModel((prev) =>
+          prev
+            ? prev.includes("Neural CTC")
+              ? prev
+              : `${prev.split("•")[0].trim()} • Neural CTC (ms)`
+            : "OmniASR Neural CTC (ms)",
+        );
+      }
+      onNotify?.(
+        `🎯 ${res.cues.length} субтитри заключени по гласа (${res.engineLabel} • ${(res.alignedMs / 1000).toFixed(1)}s).`,
+      );
+    } catch (err: any) {
+      setErrorMsg(err?.message || "Грешка при Neural CTC синхронизация на субтитрите.");
+    } finally {
+      setAligningNeural(false);
+      setAlignStatus("");
     }
   };
 
@@ -535,6 +586,7 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
       shiftPresenterCuesByOffset(prev, deltaSec, activeDiagnostics?.durationSec),
     );
     setSyncOffsetSec((prev) => Number((prev + deltaSec).toFixed(2)));
+    setHasManualTimingEdits(true);
   };
 
   const handleResetSubtitlesSync = () => {
@@ -543,6 +595,7 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
       shiftPresenterCuesByOffset(prev, -syncOffsetSec, activeDiagnostics?.durationSec),
     );
     setSyncOffsetSec(0);
+    setHasManualTimingEdits(false);
   };
 
   const handleImportSrtFile = async (file: File) => {
@@ -555,8 +608,12 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
       }
       setCues(parsed);
       setSyncOffsetSec(0);
+      setCuesNeuralAligned(false);
+      setHasManualTimingEdits(false);
       seekTo(parsed[0].startSec + 0.05);
-      onNotify?.(`📥 Импортирани ${parsed.length} реплики от ${file.name}.`);
+      onNotify?.(
+        `📥 Импортирани ${parsed.length} реплики от ${file.name}. Натисни „🎯 Neural Синхрон (ms)“ за ms точност.`,
+      );
     } catch (err: any) {
       setErrorMsg(err?.message || "Грешка при импорт на .srt файл.");
     }
@@ -587,6 +644,7 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
     setCues((prev) =>
       prev.map((c) => (c.id === cueId ? retimeEditedCueWords(c, newText) : c)),
     );
+    setCuesNeuralAligned(false);
   };
 
   const handleCueTimeChange = (cueId: string, field: "startSec" | "endSec", val: number) => {
@@ -599,6 +657,7 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
         return retimeEditedCueWords({ ...c, startSec, endSec }, c.text);
       }),
     );
+    setHasManualTimingEdits(true);
   };
 
   const handleAddManualCue = () => {
@@ -617,6 +676,7 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
       "Нов субтитър тук",
     );
     setCues((prev) => [...prev, newCue].sort((a, b) => a.startSec - b.startSec));
+    setHasManualTimingEdits(true);
   };
 
   const handleDeleteCue = (cueId: string) => {
@@ -725,13 +785,15 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
     let cuesForRender = cues;
     let calloutsForRender = callouts;
     let optionsForRender = options;
+    let cuesAlignedForRender = cuesNeuralAligned;
+    let preserveManualForRender = hasManualTimingEdits;
 
     // Never silently render an empty-subtitle video when subtitlesEnabled is checked!
     if (options.subtitlesEnabled && cuesForRender.length === 0) {
       if (activeDiagnostics.hasAudio && hasUsableGeminiKey) {
         setRendering(true);
         setRenderProgress(4);
-        setRenderStage("✨ Автоматично генериране на 5ms синхронизирани БГ субтитри (AI)...");
+        setRenderStage("✨ Автоматично генериране на Neural CTC (ms) БГ субтитри (AI)...");
         keepAlive.updateProgress(4, "Генериране на БГ субтитри (AI)...", options.carTitle);
         try {
           const tr = await runTranscriptionForSession({
@@ -741,6 +803,8 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
             durationSec: activeDiagnostics.durationSec,
           });
           cuesForRender = tr.cues;
+          cuesAlignedForRender = Boolean(tr.neuralAligned);
+          preserveManualForRender = false;
           if (tr.callouts.length > 0 && calloutsForRender.length === 0) {
             calloutsForRender = tr.callouts;
           }
@@ -789,6 +853,8 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
           cues: cuesForRender,
           callouts: calloutsForRender,
           options: optionsForRender,
+          cuesAlreadyNeuralAligned: cuesAlignedForRender,
+          preserveManualCueTimings: preserveManualForRender,
           settings,
           overrideToken: effectiveGhToken || undefined,
           abortSignal: abortCtrl.signal,
@@ -830,6 +896,8 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
           cues: cuesForRender,
           callouts: calloutsForRender,
           options: optionsForRender,
+          cuesAlreadyNeuralAligned: cuesAlignedForRender,
+          preserveManualCueTimings: preserveManualForRender,
           keepAliveSession: keepAlive,
           abortSignal: abortCtrl.signal,
           onProgress: (p) => {
@@ -882,8 +950,8 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
   };
 
   const activeCueId = useMemo(() => {
-    const found = cues.find((c) => currentTime >= c.startSec - 0.02 && currentTime <= c.endSec + 0.05);
-    return found?.id || null;
+    const sel = selectActivePresenterCueAndWord(cues, currentTime);
+    return sel?.cue.id || null;
   }, [cues, currentTime]);
 
   const toggleButtonGroup = (
@@ -1246,12 +1314,22 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
             >
               <span>
                 {transcribing
-                  ? transcribeStatus || "⏳ AI транскрибира говора и заключва субтитрите (5ms)..."
-                  : !options.subtitlesEnabled
-                    ? "ℹ️ Субтитрите са изключени (отметка вдясно)"
-                    : cues.length > 0
-                      ? `✅ Субтитри готови: ${cues.length} реплики${syncOffsetSec !== 0 ? ` (синхрон ${syncOffsetSec > 0 ? "+" : ""}${syncOffsetSec.toFixed(2)}s)` : " (5ms авто-синхрон)"}`
-                      : "⚠️ Все още няма генерирани субтитри"}
+                  ? transcribeStatus || "⏳ AI транскрибира говора и заключва субтитрите (Neural CTC ms)..."
+                  : aligningNeural
+                    ? alignStatus || "🎯 Neural CTC синхронизира всяка дума с гласа (ms)..."
+                    : !options.subtitlesEnabled
+                      ? "ℹ️ Субтитрите са изключени (отметка вдясно)"
+                      : cues.length > 0
+                        ? `✅ Субтитри готови: ${cues.length} реплики${
+                            syncOffsetSec !== 0
+                              ? ` (синхрон ${syncOffsetSec > 0 ? "+" : ""}${syncOffsetSec.toFixed(2)}s)`
+                              : cuesNeuralAligned
+                                ? " (🎯 Neural CTC ms синхрон)"
+                                : isLowRamMobile && runtimeMode === "static_cloud"
+                                  ? " (5ms преглед • ☁️ 24/7 Облакът ще заключи с Neural CTC)"
+                                  : " (5ms авто-синхрон)"
+                          }`
+                        : "⚠️ Все още няма генерирани субтитри"}
               </span>
               {options.subtitlesEnabled && cues.length === 0 && !transcribing && (
                 <button
@@ -1747,6 +1825,15 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
                     <>
                       <button
                         type="button"
+                        className="btn btn-secondary btn-sm"
+                        disabled={aligningNeural || transcribing || !activeDiagnostics.hasAudio}
+                        onClick={() => void handleNeuralAlignCues()}
+                        title="Заключи всяка дума към реалния глас с OmniASR Neural CTC (ms точност) — идеално след редакция или импорт на .SRT"
+                      >
+                        {aligningNeural ? "⏳ Neural Синхрон..." : "🎯 Neural Синхрон (ms)"}
+                      </button>
+                      <button
+                        type="button"
                         className="btn btn-ghost btn-sm"
                         onClick={handleApplyGlossaryAll}
                         title="Поправи автомобилни термини (AMG, 4MATIC, к.с., €)"
@@ -1809,7 +1896,13 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
                 </div>
               )}
 
-              {transcribeModel && (
+              {aligningNeural && alignStatus && (
+                <div style={{ fontSize: 12, color: "#38bdf8", marginBottom: 10 }}>
+                  {alignStatus}
+                </div>
+              )}
+
+              {transcribeModel && !aligningNeural && (
                 <div style={{ fontSize: 12, color: "var(--status-emerald)", marginBottom: 10 }}>
                   ✅ Транскрибирано с {transcribeModel} • {cues.length} реплики • Приложен IS AUTO Автомобилен Речник
                 </div>
@@ -1942,7 +2035,11 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
                     ⏱️ Синхрон с гласа:{" "}
                     <strong style={{ color: syncOffsetSec === 0 ? "var(--status-emerald)" : "#38bdf8" }}>
                       {syncOffsetSec === 0
-                        ? "5ms авто"
+                        ? cuesNeuralAligned
+                          ? "🎯 Neural CTC (ms)"
+                          : isLowRamMobile && runtimeMode === "static_cloud"
+                            ? "5ms • ☁️ Облак Neural CTC"
+                            : "5ms авто"
                         : `${syncOffsetSec > 0 ? "+" : ""}${syncOffsetSec.toFixed(2)}s`}
                     </strong>
                   </span>
@@ -1984,7 +2081,7 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
                         type="button"
                         className="btn btn-secondary btn-sm"
                         onClick={handleResetSubtitlesSync}
-                        title="Върни оригиналния 5ms акустичен синхрон"
+                        title="Върни оригиналния синхрон"
                       >
                         ↺ 0.00s
                       </button>

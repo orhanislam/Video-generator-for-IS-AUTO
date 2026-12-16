@@ -10,6 +10,10 @@ import {
   WebCodecsSegmentVideoReader,
 } from "../shared/mp4-video-demuxer";
 import {
+  alignDisplayWordsWithNeuralCtc,
+  isLowMemoryMobileBrowser,
+} from "../shared/neural-ctc-forced-aligner";
+import {
   alignPresenterWordsToAudioPcm,
   buildPresenterSubtitleCues,
   buildPresenterTranscriptionPrompt,
@@ -17,15 +21,19 @@ import {
   drawPresenterOverlayFrame,
   ensurePresenterCueWords,
   evaluatePresenterDiagnostics,
+  flattenPresenterCueWords,
   formatPresenterCuesToSrt,
+  mergeAtomicAutomotiveWords,
   mergeProtectedRangesWithCues,
   parseGeminiPresenterTranscriptJson,
   planAcousticSpeechChunks,
+  realignPresenterCuesWithAlignedWords,
   remapCalloutsAfterJumpCuts,
   remapCuesAfterJumpCuts,
   resolveEffectivePresenterEdits,
   resolvePresenterOutputSpec,
   sanitizeGeminiApiKey,
+  selectActivePresenterCueAndWord,
   type ParsedPresenterTranscript,
   type PresenterCallout,
   type PresenterEditOptions,
@@ -629,6 +637,114 @@ async function transcribeSinglePayloadWithGemini(params: {
   throw new Error(lastErr);
 }
 
+export async function alignPresenterCuesWithNeuralCtc(params: {
+  mode: "node_server" | "static_cloud";
+  sessionId: string;
+  file?: File | null;
+  cues: ReadonlyArray<PresenterSubtitleCue>;
+  durationSec?: number;
+  onStatus?: (message: string) => void;
+}): Promise<{
+  cues: PresenterSubtitleCue[];
+  words: PresenterWordTiming[];
+  neuralAligned: boolean;
+  engineLabel: string;
+  alignedMs: number;
+}> {
+  const t0 = performance.now();
+  const normalizedCues = (params.cues || []).map(ensurePresenterCueWords);
+  const flatWords = flattenPresenterCueWords(normalizedCues);
+  if (flatWords.length === 0) {
+    return {
+      cues: normalizedCues,
+      words: [],
+      neuralAligned: false,
+      engineLabel: "Без реплики",
+      alignedMs: 0,
+    };
+  }
+
+  if (params.mode === "node_server") {
+    params.onStatus?.("🎯 Сървърният OmniASR Neural CTC синхронизира всяка дума по гласа...");
+    const res = await fetch(
+      `/api/presenter/sessions/${encodeURIComponent(params.sessionId)}/align`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ cues: normalizedCues }),
+      },
+    );
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data?.ok === false) {
+      throw new Error(data?.error || `Грешка при Neural CTC синхронизация (${res.status})`);
+    }
+    return {
+      cues: Array.isArray(data.cues) ? data.cues.map(ensurePresenterCueWords) : normalizedCues,
+      words: Array.isArray(data.words) ? data.words : flatWords,
+      neuralAligned: Boolean(data.neuralAligned),
+      engineLabel: String(data.engineLabel || "OmniASR Neural CTC (ms)"),
+      alignedMs: Number(data.alignedMs || Math.round(performance.now() - t0)),
+    };
+  }
+
+  if (!params.file) {
+    throw new Error("Липсва видео файл за синхронизация.");
+  }
+
+  params.onStatus?.("🎧 Извличам аудио вълната за Neural CTC (ms) синхрон...");
+  const decodedAudio = await decodeVideoAudioBuffer(params.file);
+  if (!decodedAudio || decodedAudio.length === 0) {
+    throw new Error("Браузърът не успя да декодира аудиото на видеото за синхронизация.");
+  }
+
+  const targetRate = 16000;
+  const mono16k = downsampleAudioBufferToMonoPcm(decodedAudio, targetRate);
+  const totalDurSec = Math.max(
+    0.2,
+    params.durationSec || decodedAudio.duration || mono16k.length / targetRate,
+  );
+
+  const neuralResult = await alignDisplayWordsWithNeuralCtc({
+    words: flatWords.map((w) => ({ text: w.text, spoken: w.spoken })),
+    pcm: mono16k,
+    sampleRate: targetRate,
+    onProgress: (ev) => params.onStatus?.(ev.messageBg),
+  });
+
+  if (neuralResult && neuralResult.length === flatWords.length) {
+    const mergedWords: PresenterWordTiming[] = flatWords.map((orig, idx) => ({
+      ...orig,
+      startSec: neuralResult[idx].startSec,
+      endSec: neuralResult[idx].endSec,
+    }));
+    const updatedCues = realignPresenterCuesWithAlignedWords(normalizedCues, mergedWords);
+    return {
+      cues: updatedCues,
+      words: flattenPresenterCueWords(updatedCues),
+      neuralAligned: true,
+      engineLabel: "OmniASR Neural CTC (ms)",
+      alignedMs: Math.round(performance.now() - t0),
+    };
+  }
+
+  params.onStatus?.("⚡ Прилагам 5ms акустичен синхрон като резервен режим...");
+  const dspWords = alignPresenterWordsToAudioPcm({
+    words: flatWords,
+    pcm: mono16k,
+    sampleRate: targetRate,
+    chunkOffsetSec: 0,
+    totalDurationSec: totalDurSec,
+  });
+  const updatedCues = realignPresenterCuesWithAlignedWords(normalizedCues, dspWords);
+  return {
+    cues: updatedCues,
+    words: flattenPresenterCueWords(updatedCues),
+    neuralAligned: false,
+    engineLabel: "5ms Acoustic Sync",
+    alignedMs: Math.round(performance.now() - t0),
+  };
+}
+
 export async function transcribePresenterVideo(params: {
   mode: "node_server" | "static_cloud";
   sessionId: string;
@@ -639,7 +755,7 @@ export async function transcribePresenterVideo(params: {
   carPriceText?: string;
   maxWordsPerCue?: number;
   onStatus?: (message: string) => void;
-}): Promise<ParsedPresenterTranscript & { modelUsed: string }> {
+}): Promise<ParsedPresenterTranscript & { modelUsed: string; neuralAligned?: boolean }> {
   const cleanKey = sanitizeGeminiApiKey(params.geminiApiKey);
   const maxWordsPerCue = params.maxWordsPerCue ?? 3;
 
@@ -678,11 +794,12 @@ export async function transcribePresenterVideo(params: {
   const modelsToTry =
     candidates.length > 0 ? candidates.slice(0, 4) : ["gemini-2.5-flash", "gemini-2.5-pro"];
 
-  // Tier A (100% Sample-Locked Acoustic Sync):
-  // Decode PCM audio (with QuickTime edts/elst priming offset stripped), split long audio (>22s)
-  // at natural quiet pauses (~16–20s chunks), transcribe each chunk, and run 5ms DSP acoustic
-  // forced word alignment (`alignPresenterWordsToAudioPcm`) against the real vocal waveform!
-  params.onStatus?.("🎧 Извличам аудио вълната за 5ms акустичен синхрон...");
+  // Tier A (Sample-Locked OmniASR Neural CTC + 5ms Acoustic Sync):
+  // Decode PCM audio (with QuickTime edts/elst priming offset stripped), transcribe in larger
+  // natural-pause chunks (42–58s so typical Reels finish in 1 call!), then run ONE continuous
+  // OmniASR Neural CTC forced alignment pass across the entire audio on desktop/capable devices
+  // (keeping low-RAM mobile Safari fast & safe, with automatic server Neural CTC on 24/7 Cloud Render).
+  params.onStatus?.("🎧 Извличам аудио вълната за точен ms синхрон...");
   const decodedAudio = await decodeVideoAudioBuffer(params.file);
 
   if (decodedAudio && decodedAudio.length > 0) {
@@ -693,12 +810,14 @@ export async function transcribePresenterVideo(params: {
       params.durationSec || decodedAudio.duration || mono16k.length / targetRate,
     );
     const chunks = planAcousticSpeechChunks(mono16k, targetRate, {
-      targetChunkSec: 16,
-      maxChunkSec: 22,
+      targetChunkSec: 42,
+      maxChunkSec: 58,
     });
 
     interface ChunkTranscriptionResult {
-      words: PresenterWordTiming[];
+      rawWords: PresenterWordTiming[];
+      chunkOffsetSec: number;
+      chunkPcm: Float32Array;
       callouts: ParsedPresenterTranscript["callouts"];
       engineSoundRanges: ParsedPresenterTranscript["engineSoundRanges"];
       modelUsed: string;
@@ -710,8 +829,14 @@ export async function transcribePresenterVideo(params: {
 
     const runChunk = async (chunkIdx: number, preferModels: string[]) => {
       const chunk = chunks[chunkIdx];
-      const startSample = Math.max(0, Math.min(mono16k.length - 1, Math.round(chunk.startSec * targetRate)));
-      const endSample = Math.max(startSample + 1, Math.min(mono16k.length, Math.round(chunk.endSec * targetRate)));
+      const startSample = Math.max(
+        0,
+        Math.min(mono16k.length - 1, Math.round(chunk.startSec * targetRate)),
+      );
+      const endSample = Math.max(
+        startSample + 1,
+        Math.min(mono16k.length, Math.round(chunk.endSec * targetRate)),
+      );
       const chunkPcm = mono16k.subarray(startSample, endSample);
       const chunkDurSec = Math.max(0.2, chunk.endSec - chunk.startSec);
       const wavBase64 = encodeFloat32PcmToWavBase64(chunkPcm, targetRate);
@@ -736,14 +861,6 @@ export async function transcribePresenterVideo(params: {
         lockedModel = res.modelUsed;
       }
 
-      const alignedWords = alignPresenterWordsToAudioPcm({
-        words: res.parsed.words,
-        pcm: chunkPcm,
-        sampleRate: targetRate,
-        chunkOffsetSec: chunk.startSec,
-        totalDurationSec: effectiveTotalDur,
-      });
-
       const shiftedCallouts = res.parsed.callouts.map((c, idx) => ({
         ...c,
         id: `callout_${chunkIdx}_${idx + 1}`,
@@ -756,25 +873,25 @@ export async function transcribePresenterVideo(params: {
       }));
 
       results[chunkIdx] = {
-        words: alignedWords,
+        rawWords: res.parsed.words,
+        chunkOffsetSec: chunk.startSec,
+        chunkPcm,
         callouts: shiftedCallouts,
         engineSoundRanges: shiftedEngineRanges,
         modelUsed: res.modelUsed,
       };
       doneCount++;
       if (chunks.length > 1) {
-        params.onStatus?.(
-          `✨ AI субтитри + 5ms акустичен синхрон (${doneCount}/${chunks.length} части)...`,
-        );
+        params.onStatus?.(`✨ AI разпозна БГ текста (${doneCount}/${chunks.length} части)...`);
       }
     };
 
     if (chunks.length > 1) {
       params.onStatus?.(
-        `✨ Разделих аудиото на ${chunks.length} естествени части за 100% точен синхрон (1/${chunks.length})...`,
+        `✨ AI транскрибира говора на ${chunks.length} естествени части (1/${chunks.length})...`,
       );
     } else {
-      params.onStatus?.("✨ AI транскрибира говора и заключва думите към гласа (5ms)...");
+      params.onStatus?.("✨ AI транскрибира БГ говора с IS AUTO речник...");
     }
 
     // Run chunk 0 first to lock the fastest working Gemini model cleanly
@@ -798,7 +915,7 @@ export async function transcribePresenterVideo(params: {
       );
     }
 
-    const allWords: PresenterWordTiming[] = [];
+    const combinedRawWords: PresenterWordTiming[] = [];
     const allCallouts: ParsedPresenterTranscript["callouts"] = [];
     const allEngineRanges: ParsedPresenterTranscript["engineSoundRanges"] = [];
     let finalModelUsed = lockedModel || modelsToTry[0];
@@ -806,36 +923,93 @@ export async function transcribePresenterVideo(params: {
     for (const r of results) {
       if (!r) continue;
       if (r.modelUsed) finalModelUsed = r.modelUsed;
-      for (const w of r.words) {
-        if (allWords.length > 0) {
-          const prev = allWords[allWords.length - 1];
-          const clampedStart = Math.max(prev.endSec, w.startSec);
-          const clampedEnd = Math.max(clampedStart + 0.06, w.endSec);
-          allWords.push({
-            ...w,
-            startSec: Number(clampedStart.toFixed(3)),
-            endSec: Number(Math.min(effectiveTotalDur, clampedEnd).toFixed(3)),
-          });
-        } else {
-          allWords.push(w);
-        }
+      for (const w of r.rawWords) {
+        combinedRawWords.push({
+          ...w,
+          startSec: Number(Math.min(effectiveTotalDur, r.chunkOffsetSec + w.startSec).toFixed(3)),
+          endSec: Number(Math.min(effectiveTotalDur, r.chunkOffsetSec + w.endSec).toFixed(3)),
+        });
       }
       allCallouts.push(...r.callouts);
       allEngineRanges.push(...r.engineSoundRanges);
     }
 
-    const cues = buildPresenterSubtitleCues(allWords, { maxWordsPerCue });
+    const mergedWords = mergeAtomicAutomotiveWords(combinedRawWords);
+    if (mergedWords.length === 0) {
+      throw new Error(`Gemini (${finalModelUsed}) не разпозна реч в аудиото.`);
+    }
+
+    const lowRamMobile = isLowMemoryMobileBrowser();
+    let alignedWords: PresenterWordTiming[] = [];
+    let neuralAligned = false;
+
+    if (!lowRamMobile) {
+      const neuralResult = await alignDisplayWordsWithNeuralCtc({
+        words: mergedWords.map((w) => ({ text: w.text, spoken: w.spoken })),
+        pcm: mono16k,
+        sampleRate: targetRate,
+        onProgress: (ev) => params.onStatus?.(ev.messageBg),
+      });
+      if (neuralResult && neuralResult.length === mergedWords.length) {
+        alignedWords = mergedWords.map((orig, idx) => ({
+          ...orig,
+          startSec: neuralResult[idx].startSec,
+          endSec: neuralResult[idx].endSec,
+        }));
+        neuralAligned = true;
+      }
+    }
+
+    if (!neuralAligned) {
+      params.onStatus?.(
+        lowRamMobile
+          ? "⚡ Бърз 5ms преглед на телефона (24/7 Облакът ще заключи с Neural CTC при рендер)..."
+          : "⚡ 5ms акустичен синхрон на думите...",
+      );
+      for (const r of results) {
+        if (!r || r.rawWords.length === 0) continue;
+        const chunkMerged = mergeAtomicAutomotiveWords(r.rawWords);
+        const dspChunk = alignPresenterWordsToAudioPcm({
+          words: chunkMerged,
+          pcm: r.chunkPcm,
+          sampleRate: targetRate,
+          chunkOffsetSec: r.chunkOffsetSec,
+          totalDurationSec: effectiveTotalDur,
+        });
+        for (const w of dspChunk) {
+          if (alignedWords.length > 0) {
+            const prev = alignedWords[alignedWords.length - 1];
+            const clampedStart = Math.max(prev.endSec, w.startSec);
+            const clampedEnd = Math.max(clampedStart + 0.05, w.endSec);
+            alignedWords.push({
+              ...w,
+              startSec: Number(clampedStart.toFixed(3)),
+              endSec: Number(Math.min(effectiveTotalDur, clampedEnd).toFixed(3)),
+            });
+          } else {
+            alignedWords.push(w);
+          }
+        }
+      }
+    }
+
+    const cues = buildPresenterSubtitleCues(alignedWords, { maxWordsPerCue });
     if (cues.length === 0) {
       throw new Error(`Gemini (${finalModelUsed}) не разпозна реч в аудиото.`);
     }
 
     return {
-      words: allWords,
+      words: alignedWords,
       cues,
       callouts: allCallouts,
       engineSoundRanges: allEngineRanges,
-      fullText: allWords.map((w) => w.text).join(" "),
-      modelUsed: `${finalModelUsed} • 5ms Acoustic Sync`,
+      fullText: alignedWords.map((w) => w.text).join(" "),
+      modelUsed: neuralAligned
+        ? `${finalModelUsed} • Neural CTC (ms)`
+        : lowRamMobile
+          ? `${finalModelUsed} • 5ms Преглед (Облакът ще заключи с Neural CTC)`
+          : `${finalModelUsed} • 5ms Acoustic Sync`,
+      neuralAligned,
     };
   }
 
@@ -855,7 +1029,7 @@ export async function transcribePresenterVideo(params: {
     durationSec: params.durationSec,
     maxWordsPerCue,
   });
-  return { ...single.parsed, modelUsed: single.modelUsed };
+  return { ...single.parsed, modelUsed: single.modelUsed, neuralAligned: false };
 }
 
 // ---------------------------------------------------------------------------
@@ -1267,29 +1441,9 @@ function createPresenterOverlayCache(params: {
   const stripBottom = Math.min(outH, Math.ceil((1310 / 1920) * outH));
   const stripH = Math.max(1, stripBottom - stripY);
 
-  let cueHint = 0;
   let calloutHint = 0;
   let lastKey = "";
   let lastWasEmpty = true;
-
-  const findCueIdx = (t: number): number => {
-    if (!hasSubtitles) return -1;
-    if (cueHint >= cues.length) cueHint = cues.length - 1;
-    while (cueHint > 0 && cues[cueHint].startSec - 0.01 > t) {
-      cueHint--;
-    }
-    while (cueHint < cues.length && cues[cueHint].endSec + 0.04 < t) {
-      cueHint++;
-    }
-    if (
-      cueHint < cues.length &&
-      t >= cues[cueHint].startSec - 0.01 &&
-      t <= cues[cueHint].endSec + 0.04
-    ) {
-      return cueHint;
-    }
-    return -1;
-  };
 
   const findCalloutIdx = (t: number): number => {
     if (!hasCallouts) return -1;
@@ -1310,7 +1464,8 @@ function createPresenterOverlayCache(params: {
 
   return {
     drawOnto(targetCtx: CanvasRenderingContext2D, outTime: number) {
-      const cueIdx = findCueIdx(outTime);
+      const sel = hasSubtitles ? selectActivePresenterCueAndWord(cues, outTime) : null;
+      const cueIdx = sel ? sel.cueIndex : -1;
       const calloutIdx = findCalloutIdx(outTime);
 
       if (cueIdx === -1 && calloutIdx === -1 && !hasBrand) {
@@ -1321,29 +1476,14 @@ function createPresenterOverlayCache(params: {
       let activeWordIdx = -1;
       let wordPopStep = 99;
 
-      if (cueIdx !== -1) {
-        const cue = cues[cueIdx];
+      if (sel) {
+        const cue = sel.cue;
         const cueAge = Math.max(0, outTime - cue.startSec);
         cuePopStep = cueAge < 0.09 ? Math.round(cueAge * fps) : 99;
-
-        const words = cue.words;
-        for (let i = 0; i < words.length; i++) {
-          if (outTime >= words[i].startSec - 0.015 && outTime <= words[i].endSec + 0.045) {
-            activeWordIdx = i;
-            break;
-          }
-        }
-        if (activeWordIdx === -1 && words.length > 0) {
-          for (let i = words.length - 1; i >= 0; i--) {
-            if (outTime >= words[i].startSec) {
-              activeWordIdx = i;
-              break;
-            }
-          }
-          if (activeWordIdx === -1) activeWordIdx = 0;
-        }
-        if (activeWordIdx >= 0 && words[activeWordIdx]) {
-          const wAge = Math.max(0, outTime - words[activeWordIdx].startSec);
+        activeWordIdx = sel.activeWordIndex;
+        const activeWord = cue.words[activeWordIdx];
+        if (activeWord) {
+          const wAge = Math.max(0, outTime - activeWord.startSec);
           wordPopStep = wAge < 0.115 ? Math.round(wAge * fps) : 99;
         }
       }
@@ -2429,6 +2569,8 @@ export async function renderPresenterVideo(params: {
   cues: PresenterSubtitleCue[];
   callouts: PresenterCallout[];
   options: PresenterEditOptions;
+  cuesAlreadyNeuralAligned?: boolean;
+  preserveManualCueTimings?: boolean;
   keepAliveSession?: BackgroundKeepAliveSession | null;
   abortSignal?: AbortSignal;
   onProgress?: (p: PresenterRenderProgress) => void;
@@ -2455,6 +2597,8 @@ export async function renderPresenterVideo(params: {
           cues: normalizedInputCues,
           callouts: params.callouts,
           options: params.options,
+          cuesAlreadyNeuralAligned: Boolean(params.cuesAlreadyNeuralAligned),
+          preserveManualCueTimings: Boolean(params.preserveManualCueTimings),
         }),
       },
     );

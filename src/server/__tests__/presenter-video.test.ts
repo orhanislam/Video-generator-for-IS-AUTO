@@ -4,6 +4,12 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createCanvas, loadImage } from "@napi-rs/canvas";
+import { trimAndCalibrateSpeechPcm } from "../../shared/acoustic-subtitle-aligner.js";
+import {
+  alignDisplayWordsWithNeuralCtc,
+  expandSingleDisplayWordToSpokenPieces,
+  forcedAlignCtcViterbi,
+} from "../../shared/neural-ctc-forced-aligner.js";
 import {
   alignPresenterWordsToAudioPcm,
   applyIsAutoBulgarianGlossary,
@@ -18,12 +24,15 @@ import {
   parseGeminiPresenterTranscriptJson,
   parseSrtToPresenterCues,
   planAcousticSpeechChunks,
+  realignPresenterCuesWithAlignedWords,
   remapCuesAfterJumpCuts,
   resolveEffectivePresenterEdits,
   resolvePresenterOutputSpec,
   retimeEditedCueWords,
   sanitizeGeminiApiKey,
+  selectActivePresenterCueAndWord,
   shiftPresenterCuesByOffset,
+  type PresenterSubtitleCue,
   type PresenterWordTiming,
 } from "../../shared/presenter-video-engine.js";
 import { extractMp4AudioTrimOffsetSec } from "../../shared/mp4-aac-extractor.js";
@@ -749,6 +758,260 @@ async function runTests(): Promise<void> {
     assert.ok(
       Math.abs(shifted[0].words[0].startSec - Math.max(0, builtCues[0].words[0].startSec - 0.15)) < 0.002,
     );
+  }
+
+  console.log("11) Testing Zero-Lag Switching, Bulgarian Automotive Spoken Expansion, CTC Viterbi & OmniASR Neural CTC (ms) Accuracy...");
+  // 11a. Zero-lag word & cue handoff (fixes legacy +45ms switching lag!)
+  {
+    const testCues: PresenterSubtitleCue[] = [
+      {
+        id: "c1",
+        startSec: 0.5,
+        endSec: 1.2,
+        text: "Здравейте от IS AUTO",
+        words: [
+          { text: "Здравейте", startSec: 0.5, endSec: 0.85 },
+          { text: "от", startSec: 0.85, endSec: 1.0 },
+          { text: "IS AUTO", startSec: 1.0, endSec: 1.2, isHighlight: true },
+        ],
+      },
+      {
+        id: "c2",
+        startSec: 1.2,
+        endSec: 2.1,
+        text: "340 к.с. 4MATIC",
+        words: [
+          { text: "340 к.с.", startSec: 1.2, endSec: 1.65, isHighlight: true },
+          { text: "4MATIC", startSec: 1.65, endSec: 2.1, isHighlight: true },
+        ],
+      },
+    ];
+    const atW1Start = selectActivePresenterCueAndWord(testCues, 0.85);
+    assert.equal(atW1Start?.cue.id, "c1");
+    assert.equal(
+      atW1Start?.activeWordIndex,
+      1,
+      `Word #2 ('от') must activate immediately at 0.850s without +45ms lag, got idx=${atW1Start?.activeWordIndex}`,
+    );
+    const atW2Start = selectActivePresenterCueAndWord(testCues, 1.0);
+    assert.equal(atW2Start?.activeWordIndex, 2);
+    const atCue2Start = selectActivePresenterCueAndWord(testCues, 1.2);
+    assert.equal(
+      atCue2Start?.cue.id,
+      "c2",
+      `Cue #2 must activate immediately at 1.200s handoff without +45ms lag, got ${atCue2Start?.cue.id}`,
+    );
+    assert.equal(atCue2Start?.activeWordIndex, 0);
+    const inSilence = selectActivePresenterCueAndWord(testCues, 2.5);
+    assert.equal(inSilence, null, "Silence pause after cue end must hide subtitle cleanly");
+  }
+
+  // 11b. Bulgarian automotive display-to-spoken expansion for Neural CTC
+  {
+    const pricePieces = expandSingleDisplayWordToSpokenPieces({ text: "29 900 €" });
+    assert.ok(pricePieces.includes("двадесет") && pricePieces.includes("хиляди") && pricePieces.includes("евро"), `Unexpected price expansion: ${pricePieces.join(" ")}`);
+    const hpPieces = expandSingleDisplayWordToSpokenPieces({ text: "340 к.с." });
+    assert.ok(hpPieces.includes("триста") && hpPieces.includes("конски") && hpPieces.includes("сили"), `Unexpected hp expansion: ${hpPieces.join(" ")}`);
+    const yearPieces = expandSingleDisplayWordToSpokenPieces({ text: "2021 г." });
+    assert.ok(yearPieces.includes("две") && yearPieces.includes("хиляди") && yearPieces.includes("година"), `Unexpected year expansion: ${yearPieces.join(" ")}`);
+    assert.deepEqual(expandSingleDisplayWordToSpokenPieces({ text: "IS AUTO" }), ["и", "ес", "ауто"]);
+    const fourMaticPieces = expandSingleDisplayWordToSpokenPieces({ text: "4MATIC" });
+    assert.ok(
+      fourMaticPieces.join("").includes("матик") &&
+        (fourMaticPieces.join("").includes("фор") || fourMaticPieces.join("").includes("четири")),
+      `Unexpected 4MATIC expansion: ${fourMaticPieces.join(" ")}`,
+    );
+    assert.deepEqual(
+      expandSingleDisplayWordToSpokenPieces({ text: "340 к.с.", spoken: "триста и четиридесет коня" }),
+      ["триста", "и", "четиридесет", "коня"],
+    );
+  }
+
+  // 11c. Synthetic CTC Viterbi forced alignment recovers exact frame spans with <star> edges
+  {
+    const T = 36;
+    const C = 6; // 0=blank, 1='а', 2='б', 3='в', 4=sep, 5=<star>
+    const emissions = new Float32Array(T * C).fill(-8.0);
+    for (let t = 0; t < T; t++) {
+      emissions[t * C + 0] = -0.1; // default blank
+      emissions[t * C + 5] = -0.35; // edge <star> wildcard
+    }
+    const paint = (t0: number, t1: number, col: number) => {
+      for (let t = t0; t <= t1; t++) {
+        emissions[t * C + 0] = -6.0;
+        emissions[t * C + col] = -0.02;
+      }
+    };
+    paint(8, 11, 1);
+    paint(15, 19, 2);
+    paint(24, 27, 3);
+    const targets = new Int32Array([5, 1, 2, 3, 5]);
+    const { path: vPath } = forcedAlignCtcViterbi(emissions, T, C, targets, 0);
+    const firstOf = (col: number) => vPath.indexOf(col);
+    const lastOf = (col: number) => vPath.lastIndexOf(col);
+    assert.equal(firstOf(1), 8);
+    assert.equal(lastOf(1), 11);
+    assert.equal(firstOf(2), 15);
+    assert.equal(lastOf(2), 19);
+    assert.equal(firstOf(3), 24);
+    assert.equal(lastOf(3), 27);
+  }
+
+  // 11d. realignPresenterCuesWithAlignedWords preserves cue splits/highlights while locking word timestamps
+  {
+    const origCues: PresenterSubtitleCue[] = [
+      {
+        id: "custom_1",
+        startSec: 0.1,
+        endSec: 1.5,
+        text: "Нов Mercedes",
+        words: [
+          { text: "Нов", startSec: 0.1, endSec: 0.6 },
+          { text: "Mercedes", startSec: 0.6, endSec: 1.5, isHighlight: true },
+        ],
+      },
+    ];
+    const updated = realignPresenterCuesWithAlignedWords(origCues, [
+      { text: "Нов", startSec: 0.42, endSec: 0.71 },
+      { text: "Mercedes", startSec: 0.74, endSec: 1.38 },
+    ]);
+    assert.equal(updated[0].id, "custom_1");
+    assert.equal(updated[0].startSec, 0.42);
+    assert.equal(updated[0].endSec, 1.38);
+    assert.equal(updated[0].words[1].isHighlight, true);
+  }
+
+  // 11e. Real End-to-End Bulgarian Speech + Noisy Outdoor Engine/Wind OmniASR Neural CTC Benchmark
+  if (hasFfmpeg()) {
+    const tmpBenchDir = await fs.mkdtemp(path.join(os.tmpdir(), "isauto-neural-ctc-bench-"));
+    try {
+      const txtPath = path.join(tmpBenchDir, "speech.txt");
+      const mp3Path = path.join(tmpBenchDir, "speech.mp3");
+      const jsonPath = path.join(tmpBenchDir, "gt.json");
+      const pcmPath = path.join(tmpBenchDir, "speech_16k.pcm");
+      const scriptText =
+        "Здравейте от ИС Ауто Варна! Днес ви представяме страхотен Мерцедес Бенц с триста и четиридесет конски сили, четири матик и цена двадесет и девет хиляди и деветстотин евро.";
+      await fs.writeFile(txtPath, scriptText, "utf-8");
+
+      let synthesizedOk = false;
+      try {
+        execFileSync(
+          "python3",
+          [
+            path.resolve("scripts/edge_tts_align.py"),
+            "--text-file",
+            txtPath,
+            "--voice",
+            "bg-BG-BorislavNeural",
+            "--rate=-3%",
+            "--write-media",
+            mp3Path,
+            "--write-json",
+            jsonPath,
+          ],
+          { stdio: "pipe", timeout: 45_000 },
+        );
+        synthesizedOk = true;
+      } catch {
+        console.log("   ℹ️ Skipping live EdgeTTS neural benchmark (python3/edge-tts offline).");
+      }
+
+      if (synthesizedOk) {
+        execFileSync("ffmpeg", [
+          "-hide_banner",
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          mp3Path,
+          "-ac",
+          "1",
+          "-ar",
+          "16000",
+          "-f",
+          "s16le",
+          pcmPath,
+        ]);
+        const pcmBuf = await fs.readFile(pcmPath);
+        const rawPcm = new Float32Array(Math.floor(pcmBuf.byteLength / 2));
+        for (let i = 0; i < rawPcm.length; i++) {
+          rawPcm[i] = pcmBuf.readInt16LE(i * 2) / 32768;
+        }
+        const rawGtWords: Array<{ word: string; start: number; end: number }> = JSON.parse(
+          await fs.readFile(jsonPath, "utf-8"),
+        );
+        // Strip Edge-TTS MP3 encoder priming silence (~80-95ms) so ground-truth timestamps align to waveform sample 0
+        const calibrated = trimAndCalibrateSpeechPcm({
+          pcm: rawPcm,
+          sampleRate: 16000,
+          nativeSpokenWords: rawGtWords,
+        });
+        const cleanPcm = calibrated.pcm;
+        const gtWords = calibrated.calibratedNativeWords || rawGtWords;
+
+        const evaluateAccuracy = (
+          label: string,
+          aligned: Array<{ startSec: number; endSec: number }> | null,
+        ) => {
+          assert.ok(aligned && aligned.length === gtWords.length, `${label}: neural alignment returned null or wrong length`);
+          const startErrsMs = gtWords
+            .map((g, i) => Math.abs(aligned[i].startSec - g.start) * 1000)
+            .sort((a, b) => a - b);
+          const maeMs = startErrsMs.reduce((a, b) => a + b, 0) / startErrsMs.length;
+          const medianMs = startErrsMs[Math.floor(startErrsMs.length / 2)];
+          const pctLe50 = (startErrsMs.filter((e) => e <= 50).length / startErrsMs.length) * 100;
+          console.log(
+            `   ✔ OmniASR Neural CTC (${label}): ${gtWords.length} BG words | Start MAE=${maeMs.toFixed(1)}ms | Median=${medianMs.toFixed(1)}ms | ≤50ms: ${pctLe50.toFixed(0)}%`,
+          );
+          assert.ok(medianMs <= 25, `${label}: expected median start error ≤ 25ms, got ${medianMs.toFixed(1)}ms`);
+          assert.ok(maeMs <= 30, `${label}: expected start MAE ≤ 30ms, got ${maeMs.toFixed(1)}ms`);
+          assert.ok(pctLe50 >= 90, `${label}: expected ≥90% words ≤ 50ms, got ${pctLe50.toFixed(1)}%`);
+        };
+
+        const cleanAligned = await alignDisplayWordsWithNeuralCtc({
+          words: gtWords.map((g) => ({ text: g.word })),
+          pcm: cleanPcm,
+          sampleRate: 16000,
+        });
+        if (!cleanAligned) {
+          console.log("   ℹ️ OmniASR ONNX model unavailable in offline test env; skipped live accuracy assert.");
+        } else {
+          evaluateAccuracy("Clean BG Speech", cleanAligned);
+
+          // Mix realistic outdoor car lot engine rumble (70Hz/140Hz) + broadband wind noise
+          const noisyPcm = new Float32Array(cleanPcm.length);
+          let seed = 1337;
+          for (let i = 0; i < cleanPcm.length; i++) {
+            const t = i / 16000;
+            seed = (seed * 1664525 + 1013904223) >>> 0;
+            const white = (seed / 0xffffffff) * 2 - 1;
+            const engine = 0.032 * Math.sin(2 * Math.PI * 72 * t) + 0.018 * Math.sin(2 * Math.PI * 144 * t);
+            noisyPcm[i] = Math.max(-1, Math.min(1, cleanPcm[i] + engine + 0.012 * white));
+          }
+          const noisyAligned = await alignDisplayWordsWithNeuralCtc({
+            words: gtWords.map((g) => ({ text: g.word })),
+            pcm: noisyPcm,
+            sampleRate: 16000,
+          });
+          evaluateAccuracy("Noisy Engine+Wind BG Speech", noisyAligned);
+
+          // Non-speech rejection guard: pure 440Hz sine wave must return null instead of bogus timings!
+          const sinePcm = new Float32Array(16000 * 3);
+          for (let i = 0; i < sinePcm.length; i++) {
+            sinePcm[i] = 0.25 * Math.sin((2 * Math.PI * 440 * i) / 16000);
+          }
+          const sineResult = await alignDisplayWordsWithNeuralCtc({
+            words: [{ text: "Мерцедес" }, { text: "АМГ" }, { text: "Варна" }],
+            pcm: sinePcm,
+            sampleRate: 16000,
+          });
+          assert.equal(sineResult, null, "Pure non-speech sine wave must be rejected by CTC confidence guard");
+          console.log("   ✔ Non-speech CTC confidence guard PASS (pure 440Hz tone cleanly rejected)");
+        }
+      }
+    } finally {
+      await fs.rm(tmpBenchDir, { recursive: true, force: true }).catch(() => {});
+    }
   }
 
   console.log("✅ All Presenter Video Studio tests passed!");

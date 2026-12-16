@@ -181,6 +181,8 @@ jobs:
       ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
       GOOGLE_CLOUD_TTS_API_KEY: ${{ secrets.GOOGLE_CLOUD_TTS_API_KEY }}
       MOBILE_BG_PROXY_URL: ${{ secrets.MOBILE_BG_PROXY_URL }}
+      HF_HOME: ${{ github.workspace }}/.hf-cache
+      TRANSFORMERS_CACHE: ${{ github.workspace }}/.hf-cache
     steps:
       - name: Checkout main Studio repository
         uses: actions/checkout@v4
@@ -211,6 +213,14 @@ jobs:
         with:
           node-version: "22"
           cache: "npm"
+
+      - name: Cache OmniASR Neural CTC Forced Aligner (350 MB ONNX)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ github.workspace }}/.hf-cache
+            ~/.cache/huggingface
+          key: omniasr-ctc-300m-q8-v1
 
       - name: Install dependencies
         run: npm ci --no-audit --no-fund

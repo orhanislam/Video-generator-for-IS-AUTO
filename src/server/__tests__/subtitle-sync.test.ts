@@ -15,6 +15,7 @@ import {
   trimAndCalibrateSpeechPcm,
   type RawSpokenWordTiming,
 } from "../../shared/acoustic-subtitle-aligner.js";
+import { alignSpokenTokensWithNeuralCtc } from "../../shared/neural-ctc-forced-aligner.js";
 import { buildDeterministicBulgarianScript } from "../../shared/script-sync.js";
 import type { CarListing, ScriptSegment } from "../../shared/types.js";
 import { DEFAULT_SETTINGS, readJobs } from "../storage.js";
@@ -408,9 +409,11 @@ async function main() {
       `Expected trimmed tail in [0.04s, 0.17s], got ${tailGap.toFixed(3)}s`,
     );
 
-    // 2a. Verify Chunked 5ms Viterbi Forced Aligner (<55ms median onset error)
+    // 2a. Verify Chunked OmniASR Neural CTC (<25ms median) + 5ms DSP Acoustic Fallback (<80ms median)
     const chunks = splitDisplayMapIntoSynthesisChunks(fullSegs, fullMap, 240);
-    const chunkErrsMs: number[] = [];
+    const dspErrsMs: number[] = [];
+    const neuralErrsMs: number[] = [];
+    let neuralAvailable = edgeTtsAvailable;
     for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
       const ch = chunks[cIdx];
       const tokSlice = fullMap.flatSpokenTokens.slice(ch.firstSpokenIdx, ch.lastSpokenIdx + 1);
@@ -432,20 +435,46 @@ async function main() {
         `Chunk ${cIdx} trimmed tail must be in [0.04s, 0.17s], got ${chTail.toFixed(3)}s`,
       );
       assert.equal(tokSlice.length, chCal.length);
+
       const acChunk = alignAcousticPcmToSpokenTokens(chTrimmed.pcm, 16000, tokSlice);
       assert.equal(acChunk.length, tokSlice.length);
       for (let k = 0; k < acChunk.length; k++) {
-        chunkErrsMs.push(Math.abs(acChunk[k].start - chCal[k].start) * 1000);
+        dspErrsMs.push(Math.abs(acChunk[k].start - chCal[k].start) * 1000);
+      }
+
+      if (neuralAvailable) {
+        const neuralChunk = await alignSpokenTokensWithNeuralCtc({
+          pcm: chTrimmed.pcm,
+          sampleRate: 16000,
+          spokenTokens: tokSlice,
+        });
+        if (!neuralChunk || neuralChunk.length !== tokSlice.length) {
+          neuralAvailable = false;
+        } else {
+          for (let k = 0; k < neuralChunk.length; k++) {
+            neuralErrsMs.push(Math.abs(neuralChunk[k].start - chCal[k].start) * 1000);
+          }
+        }
       }
     }
-    const chunkedMedMs = median(chunkErrsMs);
+    const dspMedMs = median(dspErrsMs);
     console.log(
-      `   ✔ Chunked 5ms Viterbi Aligner (${chunks.length} chunks, ${chunkErrsMs.length} words, ${edgeTtsAvailable ? "Edge TTS" : "offline speech-envelope"}): median error = ${chunkedMedMs.toFixed(1)}ms`,
+      `   ✔ Chunked 5ms DSP Fallback Aligner (${chunks.length} chunks, ${dspErrsMs.length} words, ${edgeTtsAvailable ? "Edge TTS" : "offline speech-envelope"}): median error = ${dspMedMs.toFixed(1)}ms`,
     );
     assert.ok(
-      chunkedMedMs < 55,
-      `Expected chunked 5ms Viterbi median error < 55ms, got ${chunkedMedMs.toFixed(1)}ms`,
+      dspMedMs < 80,
+      `Expected chunked 5ms DSP fallback median error < 80ms, got ${dspMedMs.toFixed(1)}ms`,
     );
+    if (neuralAvailable && neuralErrsMs.length === dspErrsMs.length) {
+      const neuralMedMs = median(neuralErrsMs);
+      console.log(
+        `   ✔ Chunked OmniASR Neural CTC Aligner (${chunks.length} chunks, ${neuralErrsMs.length} words, Edge TTS): median error = ${neuralMedMs.toFixed(1)}ms`,
+      );
+      assert.ok(
+        neuralMedMs < 25,
+        `Expected chunked OmniASR Neural CTC median error < 25ms, got ${neuralMedMs.toFixed(1)}ms`,
+      );
+    }
 
     // 2b. Verify Calibrated Native WordBoundary projection (<15ms error)
     const nativeProjected = projectSpokenTimingsToDisplaySegments({

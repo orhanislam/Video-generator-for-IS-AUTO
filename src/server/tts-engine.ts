@@ -19,6 +19,7 @@ import {
   buildGeminiBulgarianTtsRequestBody,
   resolveLatestGeminiModels,
 } from "../shared/gemini-model-resolver.js";
+import { alignSpokenTokensWithNeuralCtc } from "../shared/neural-ctc-forced-aligner.js";
 import { splitSpokenTextForGeminiTts } from "../shared/bulgarian-tts-normalizer.js";
 import {
   normalizeBulgarianCarTextForTts,
@@ -1294,10 +1295,24 @@ export async function synthesizeSegmentedNarration(params: {
         tc.firstSpokenIdx,
         tc.lastSpokenIdx + 1,
       );
-      const localSpoken =
-        tc.calibratedWords && tc.calibratedWords.length > 0
-          ? alignExternalSpokenTimingsToExpected(tc.calibratedWords, expectedSlice, chunkDurSec)
-          : alignAcousticPcmToSpokenTokens(tc.pcm, sampleRate, expectedSlice);
+      let localSpoken: RawSpokenWordTiming[];
+      if (tc.calibratedWords && tc.calibratedWords.length > 0) {
+        localSpoken = alignExternalSpokenTimingsToExpected(
+          tc.calibratedWords,
+          expectedSlice,
+          chunkDurSec,
+        );
+      } else {
+        const neuralSpoken = await alignSpokenTokensWithNeuralCtc({
+          pcm: tc.pcm,
+          sampleRate,
+          spokenTokens: expectedSlice,
+        });
+        localSpoken =
+          neuralSpoken && neuralSpoken.length === expectedSlice.length
+            ? neuralSpoken
+            : alignAcousticPcmToSpokenTokens(tc.pcm, sampleRate, expectedSlice);
+      }
 
       for (const w of localSpoken) {
         stitchedSpokenTimings.push({

@@ -19,6 +19,10 @@ import {
   buildGeminiBulgarianTtsRequestBody,
   resolveLatestGeminiModels,
 } from "../shared/gemini-model-resolver";
+import {
+  alignSpokenTokensWithNeuralCtc,
+  isLowMemoryMobileBrowser,
+} from "../shared/neural-ctc-forced-aligner";
 import type { ScriptSegment, TtsEngineType, WordTiming } from "../shared/types";
 import {
   createGestureFreeAudioBuffer,
@@ -1271,10 +1275,26 @@ export async function synthesizeSampleLockedBrowserTimeline(params: {
       piece.lastSpokenIdx + 1,
     );
 
-    const localSpoken =
-      piece.calibratedWords && piece.calibratedWords.length > 0
-        ? alignExternalSpokenTimingsToExpected(piece.calibratedWords, chunkExpected, chunkDurSec)
-        : alignAcousticPcmToSpokenTokens(piece.pcm, targetRate, chunkExpected);
+    let localSpoken: RawSpokenWordTiming[];
+    if (piece.calibratedWords && piece.calibratedWords.length > 0) {
+      localSpoken = alignExternalSpokenTimingsToExpected(
+        piece.calibratedWords,
+        chunkExpected,
+        chunkDurSec,
+      );
+    } else {
+      const neuralSpoken = !isLowMemoryMobileBrowser()
+        ? await alignSpokenTokensWithNeuralCtc({
+            pcm: piece.pcm,
+            sampleRate: targetRate,
+            spokenTokens: chunkExpected,
+          })
+        : null;
+      localSpoken =
+        neuralSpoken && neuralSpoken.length === chunkExpected.length
+          ? neuralSpoken
+          : alignAcousticPcmToSpokenTokens(piece.pcm, targetRate, chunkExpected);
+    }
 
     for (const w of localSpoken) {
       stitchedSpokenTimings.push({

@@ -81,6 +81,8 @@ export interface CloudPresenterJobPayload {
   cues: PresenterSubtitleCue[];
   callouts: PresenterCallout[];
   options: PresenterEditOptions;
+  cuesAlreadyNeuralAligned?: boolean;
+  preserveManualCueTimings?: boolean;
 }
 
 export interface GitHubCloudJobEnvelope {
@@ -1722,6 +1724,8 @@ export async function submitAndPollGitHubCloudPresenterRender(params: {
   cues: PresenterSubtitleCue[];
   callouts: PresenterCallout[];
   options: PresenterEditOptions;
+  cuesAlreadyNeuralAligned?: boolean;
+  preserveManualCueTimings?: boolean;
   settings?: StudioSettings | null;
   overrideToken?: string;
   abortSignal?: AbortSignal;
@@ -1755,6 +1759,12 @@ export async function submitAndPollGitHubCloudPresenterRender(params: {
     cues: params.cues,
     callouts: params.callouts,
     options: params.options,
+    ...(params.cuesAlreadyNeuralAligned !== undefined
+      ? { cuesAlreadyNeuralAligned: params.cuesAlreadyNeuralAligned }
+      : {}),
+    ...(params.preserveManualCueTimings !== undefined
+      ? { preserveManualCueTimings: params.preserveManualCueTimings }
+      : {}),
   };
 
   if (token) {

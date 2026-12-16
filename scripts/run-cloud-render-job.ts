@@ -389,6 +389,8 @@ export async function executeCloudJobEnvelope(params: {
           ...(payload.options || {}),
           targetFps: envelope.targetFps === 30 ? 30 : 60,
         },
+        cuesAlreadyNeuralAligned: Boolean(payload.cuesAlreadyNeuralAligned),
+        preserveManualCueTimings: Boolean(payload.preserveManualCueTimings),
         cloudProvider: "github_actions",
         saveToLocalDb: false,
         workRootDir: path.join(workDir, "presenter_work"),

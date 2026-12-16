@@ -4,6 +4,8 @@ ENV DEBIAN_FRONTEND=noninteractive
 ENV TZ=Europe/Sofia
 ENV NODE_ENV=production
 ENV PORT=7860
+ENV HF_HOME=/app/data/hf-cache
+ENV TRANSFORMERS_CACHE=/app/data/hf-cache
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
@@ -24,8 +26,8 @@ RUN npm ci --no-audit --no-fund
 COPY . .
 RUN npm run build
 
-# Ensure /app/data is writable for both root and non-root containers (e.g. Hugging Face Spaces UID 1000, Render, Fly.io)
-RUN mkdir -p /app/data/cache/photos /app/data/renders && chmod -R 777 /app/data
+# Ensure /app/data (including OmniASR Neural CTC model cache) is writable for both root and non-root containers (e.g. Hugging Face Spaces UID 1000, Render, Fly.io)
+RUN mkdir -p /app/data/cache/photos /app/data/renders /app/data/hf-cache && chmod -R 777 /app/data
 
 EXPOSE 7860 3030
 

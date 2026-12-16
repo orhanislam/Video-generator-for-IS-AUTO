@@ -1750,18 +1750,16 @@ function drawServerHudFrame(params: {
       }
       if (curLine.length > 0) lines.push(curLine);
 
-      let activeIdx = items.findIndex(
-        (it) => t >= it.wt.startSec - 0.015 && t <= it.wt.endSec + 0.045,
-      );
-      if (activeIdx === -1) {
-        for (let i = items.length - 1; i >= 0; i--) {
-          if (t >= items[i].wt.startSec) {
-            activeIdx = i;
-            break;
-          }
+      const WORD_LEAD_SEC = 0.012;
+      let activeIdx = -1;
+      for (let i = 0; i < items.length; i++) {
+        if (t >= items[i].wt.startSec - WORD_LEAD_SEC) {
+          activeIdx = i;
+        } else {
+          break;
         }
-        if (activeIdx === -1) activeIdx = 0;
       }
+      if (activeIdx === -1) activeIdx = 0;
 
       const activeItem = items[activeIdx];
       const wordAge = activeItem ? Math.max(0, t - activeItem.wt.startSec) : 1;

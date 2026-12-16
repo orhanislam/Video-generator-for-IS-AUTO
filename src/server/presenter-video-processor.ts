@@ -5,6 +5,7 @@ import path from "path";
 import { promisify } from "util";
 import { createCanvas, GlobalFonts, loadImage } from "@napi-rs/canvas";
 import { resolveLatestGeminiModels } from "../shared/gemini-model-resolver.js";
+import { alignDisplayWordsWithNeuralCtc } from "../shared/neural-ctc-forced-aligner.js";
 import {
   alignPresenterWordsToAudioPcm,
   buildPresenterSubtitleCues,
@@ -14,18 +15,22 @@ import {
   drawPresenterOverlayFrame,
   ensurePresenterCueWords,
   evaluatePresenterDiagnostics,
+  flattenPresenterCueWords,
   formatPresenterCuesToSrt,
   IS_AUTO_PRESENTER_DENOISE_FILTER,
   IS_AUTO_PRESENTER_LOUDNORM_FILTER,
   IS_AUTO_PRESENTER_SPEECH_EQ_CHAIN,
+  mergeAtomicAutomotiveWords,
   mergeProtectedRangesWithCues,
   parseGeminiPresenterTranscriptJson,
   planAcousticSpeechChunks,
+  realignPresenterCuesWithAlignedWords,
   remapCalloutsAfterJumpCuts,
   remapCuesAfterJumpCuts,
   resolveEffectivePresenterEdits,
   resolvePresenterOutputSpec,
   sanitizeGeminiApiKey,
+  selectActivePresenterCueAndWord,
   type ParsedPresenterTranscript,
   type PresenterCallout,
   type PresenterEditOptions,
@@ -586,34 +591,74 @@ async function transcribeServerChunkWithGemini(params: {
   throw new Error(lastErr);
 }
 
-export async function transcribePresenterFileWithGemini(params: {
-  sourcePath: string;
-  durationSec: number;
-  geminiApiKey?: string;
-  carTitle?: string;
-  carPriceText?: string;
-  maxWordsPerCue?: number;
-}): Promise<ParsedPresenterTranscript & { modelUsed: string }> {
-  const settings = await readSettings().catch(() => ({ geminiApiKey: "" }));
-  const apiKey =
-    sanitizeGeminiApiKey(params.geminiApiKey) ||
-    sanitizeGeminiApiKey(settings.geminiApiKey) ||
-    sanitizeGeminiApiKey(process.env.GEMINI_API_KEY);
-  if (!apiKey) {
-    throw new Error(
-      "Липсва Gemini API ключ за автоматична БГ транскрипция. Въведи го по-долу или във „Видеа & Настройки“, или импортирай .srt файл.",
+/**
+ * Probes the relative start_time difference between the audio stream and video stream (`audioStart - videoStart`).
+ * - Returns 0 when both streams start together (including `-output_ts_offset 5.0` clips where both start at 5.0s).
+ * - Returns positive seconds when audio starts later than video (needs leading silence pad).
+ * - Returns negative seconds when audio starts earlier than video (e.g. AAC edit-list pre-roll; needs leading trim).
+ */
+async function probeVideoAudioStartOffsetSec(videoPath: string): Promise<number> {
+  try {
+    const { stdout } = await execFileAsync(
+      "ffprobe",
+      [
+        "-v",
+        "error",
+        "-show_entries",
+        "stream=codec_type,start_time",
+        "-of",
+        "json",
+        videoPath,
+      ],
+      { maxBuffer: 4 * 1024 * 1024 },
     );
+    const parsed = JSON.parse(stdout || "{}");
+    const streams: any[] = Array.isArray(parsed.streams) ? parsed.streams : [];
+    const v = streams.find((s) => s.codec_type === "video");
+    const a = streams.find((s) => s.codec_type === "audio");
+    if (!v || !a) return 0;
+    const vStart = Number(v.start_time);
+    const aStart = Number(a.start_time);
+    if (!Number.isFinite(vStart) || !Number.isFinite(aStart)) return 0;
+    const diff = aStart - vStart;
+    // Ignore tiny container rounding (< 5ms) or corrupt huge container timestamps (> 2s)
+    if (Math.abs(diff) < 0.005 || Math.abs(diff) > 2.0) return 0;
+    return Number(diff.toFixed(4));
+  } catch {
+    return 0;
   }
+}
 
-  const maxWordsPerCue = params.maxWordsPerCue ?? 3;
+/**
+ * Extracts sample-accurate 16kHz mono PCM aligned strictly to video frame 0 (`t = 0.000s`),
+ * compensating for any relative `audio.start_time - video.start_time` offset on trimmed iPhone/WhatsApp clips.
+ */
+export async function extract16kMonoPcmForVideo(
+  videoPath: string,
+): Promise<{
+  pcm: Float32Array;
+  sampleRate: number;
+  durationSec: number;
+  avOffsetSec: number;
+}> {
   const targetRate = 16000;
+  const avOffsetSec = await probeVideoAudioStartOffsetSec(videoPath);
   const pcmPath = path.join(
-    path.dirname(params.sourcePath),
-    `_transcribe_${Date.now()}_${crypto.randomBytes(3).toString("hex")}.pcm`,
+    path.dirname(videoPath),
+    `_pcm16k_${Date.now()}_${crypto.randomBytes(3).toString("hex")}.pcm`,
   );
 
+  const afParts: string[] = ["asetpts=PTS-STARTPTS"];
+  if (avOffsetSec <= -0.005) {
+    // Audio starts before video frame 0 (e.g., AAC pre-roll) -> trim leading pre-roll
+    afParts.push(`atrim=start=${Math.abs(avOffsetSec).toFixed(4)}`, "asetpts=PTS-STARTPTS");
+  } else if (avOffsetSec >= 0.005) {
+    // Audio starts after video frame 0 -> prepend exact delay in ms
+    const delayMs = Math.round(avOffsetSec * 1000);
+    if (delayMs > 0) afParts.push(`adelay=${delayMs}:all=1`);
+  }
+
   try {
-    // Extract sample-accurate 16kHz mono PCM with PTS normalized to 0 (strips AAC priming & trim offsets)
     await execFileAsync(
       "ffmpeg",
       [
@@ -622,10 +667,10 @@ export async function transcribePresenterFileWithGemini(params: {
         "error",
         "-y",
         "-i",
-        params.sourcePath,
+        videoPath,
         "-vn",
         "-af",
-        "asetpts=PTS-STARTPTS",
+        afParts.join(","),
         "-ac",
         "1",
         "-ar",
@@ -640,145 +685,332 @@ export async function transcribePresenterFileWithGemini(params: {
     const pcmBytes = await fs.readFile(pcmPath);
     const sampleCount = Math.floor(pcmBytes.byteLength / 2);
     if (sampleCount < 400) {
-      throw new Error("В това видео няма достатъчно аудио за транскрибиране.");
+      throw new Error("В това видео няма достатъчно аудио за синхронизация.");
     }
     const mono16k = new Float32Array(sampleCount);
     for (let i = 0; i < sampleCount; i++) {
       mono16k[i] = pcmBytes.readInt16LE(i * 2) / 32768;
     }
+    return {
+      pcm: mono16k,
+      sampleRate: targetRate,
+      durationSec: sampleCount / targetRate,
+      avOffsetSec,
+    };
+  } finally {
+    await fs.rm(pcmPath, { force: true }).catch(() => {});
+  }
+}
 
-    const effectiveTotalDur = Math.max(
-      0.2,
-      params.durationSec || sampleCount / targetRate,
+export async function alignPresenterCuesToVideoFile(params: {
+  sourcePath: string;
+  cues: ReadonlyArray<PresenterSubtitleCue>;
+  durationSec?: number;
+  allowDspFallback?: boolean;
+  onStatus?: (messageBg: string) => void;
+}): Promise<{
+  cues: PresenterSubtitleCue[];
+  words: PresenterWordTiming[];
+  neuralAligned: boolean;
+  engineLabel: string;
+  alignedMs: number;
+}> {
+  const t0 = Date.now();
+  const normalizedCues = (params.cues || []).map(ensurePresenterCueWords);
+  const flatWords = flattenPresenterCueWords(normalizedCues);
+  if (flatWords.length === 0) {
+    return {
+      cues: normalizedCues,
+      words: [],
+      neuralAligned: false,
+      engineLabel: "Без думи",
+      alignedMs: Date.now() - t0,
+    };
+  }
+
+  const { pcm, sampleRate, durationSec } = await extract16kMonoPcmForVideo(params.sourcePath);
+  const totalDurSec = Math.max(0.2, params.durationSec || durationSec);
+
+  const neuralAligned = await alignDisplayWordsWithNeuralCtc({
+    words: flatWords.map((w) => ({ text: w.text, spoken: w.spoken })),
+    pcm,
+    sampleRate,
+    onProgress: (ev) => params.onStatus?.(ev.messageBg),
+  });
+
+  if (neuralAligned && neuralAligned.length === flatWords.length) {
+    const mergedWords: PresenterWordTiming[] = flatWords.map((orig, idx) => ({
+      ...orig,
+      startSec: neuralAligned[idx].startSec,
+      endSec: neuralAligned[idx].endSec,
+    }));
+    const updatedCues = realignPresenterCuesWithAlignedWords(normalizedCues, mergedWords);
+    return {
+      cues: updatedCues,
+      words: flattenPresenterCueWords(updatedCues),
+      neuralAligned: true,
+      engineLabel: "OmniASR Neural CTC (ms)",
+      alignedMs: Date.now() - t0,
+    };
+  }
+
+  if (params.allowDspFallback === false) {
+    return {
+      cues: normalizedCues,
+      words: flatWords,
+      neuralAligned: false,
+      engineLabel: "Запазени тайминги",
+      alignedMs: Date.now() - t0,
+    };
+  }
+
+  const dspWords = alignPresenterWordsToAudioPcm({
+    words: flatWords,
+    pcm,
+    sampleRate,
+    chunkOffsetSec: 0,
+    totalDurationSec: totalDurSec,
+  });
+  const updatedCues = realignPresenterCuesWithAlignedWords(normalizedCues, dspWords);
+  return {
+    cues: updatedCues,
+    words: flattenPresenterCueWords(updatedCues),
+    neuralAligned: false,
+    engineLabel: "5ms Acoustic Sync",
+    alignedMs: Date.now() - t0,
+  };
+}
+
+export async function alignPresenterSessionCues(params: {
+  sessionId: string;
+  cues: ReadonlyArray<PresenterSubtitleCue>;
+}): Promise<{
+  cues: PresenterSubtitleCue[];
+  words: PresenterWordTiming[];
+  neuralAligned: boolean;
+  engineLabel: string;
+  alignedMs: number;
+}> {
+  const session = getPresenterSession(params.sessionId);
+  if (!session) {
+    throw new Error("Видео сесията не е намерена. Качи видеото отново.");
+  }
+  if (!session.diagnostics.hasAudio) {
+    throw new Error("В това видео няма аудио поток за синхронизиране.");
+  }
+  return alignPresenterCuesToVideoFile({
+    sourcePath: session.sourcePath,
+    cues: params.cues,
+    durationSec: session.diagnostics.durationSec,
+    allowDspFallback: true,
+  });
+}
+
+export async function transcribePresenterFileWithGemini(params: {
+  sourcePath: string;
+  durationSec: number;
+  geminiApiKey?: string;
+  carTitle?: string;
+  carPriceText?: string;
+  maxWordsPerCue?: number;
+  onStatus?: (messageBg: string) => void;
+}): Promise<ParsedPresenterTranscript & { modelUsed: string; neuralAligned: boolean }> {
+  const settings = await readSettings().catch(() => ({ geminiApiKey: "" }));
+  const apiKey =
+    sanitizeGeminiApiKey(params.geminiApiKey) ||
+    sanitizeGeminiApiKey(settings.geminiApiKey) ||
+    sanitizeGeminiApiKey(process.env.GEMINI_API_KEY);
+  if (!apiKey) {
+    throw new Error(
+      "Липсва Gemini API ключ за автоматична БГ транскрипция. Въведи го по-долу или във „Видеа & Настройки“, или импортирай .srt файл.",
     );
-    const chunks = planAcousticSpeechChunks(mono16k, targetRate, {
-      targetChunkSec: 16,
-      maxChunkSec: 22,
+  }
+
+  const maxWordsPerCue = params.maxWordsPerCue ?? 3;
+  const { pcm: mono16k, sampleRate: targetRate, durationSec: pcmDur } =
+    await extract16kMonoPcmForVideo(params.sourcePath);
+
+  const effectiveTotalDur = Math.max(0.2, params.durationSec || pcmDur);
+  // Larger natural-pause chunks (42s target / 58s max) so typical TikTok/Reels videos transcribe
+  // in 1 continuous Gemini pass without mid-sentence boundary splits; millisecond timing is locked
+  // afterwards in a single continuous Neural CTC pass across the entire audio!
+  const chunks = planAcousticSpeechChunks(mono16k, targetRate, {
+    targetChunkSec: 42,
+    maxChunkSec: 58,
+  });
+
+  const candidates = await resolveLatestGeminiModels(apiKey, "chat");
+  const modelsToTry =
+    candidates.length > 0 ? candidates.slice(0, 4) : ["gemini-2.5-flash", "gemini-2.5-pro"];
+
+  interface ChunkResult {
+    rawWords: PresenterWordTiming[];
+    chunkOffsetSec: number;
+    chunkPcm: Float32Array;
+    callouts: ParsedPresenterTranscript["callouts"];
+    engineSoundRanges: ParsedPresenterTranscript["engineSoundRanges"];
+    modelUsed: string;
+  }
+
+  const results: Array<ChunkResult | null> = new Array(chunks.length).fill(null);
+  let lockedModel = "";
+
+  const runChunk = async (chunkIdx: number, preferModels: string[]) => {
+    const chunk = chunks[chunkIdx];
+    const startSample = Math.max(
+      0,
+      Math.min(mono16k.length - 1, Math.round(chunk.startSec * targetRate)),
+    );
+    const endSample = Math.max(
+      startSample + 1,
+      Math.min(mono16k.length, Math.round(chunk.endSec * targetRate)),
+    );
+    const chunkPcm = mono16k.subarray(startSample, endSample);
+    const chunkDurSec = Math.max(0.2, chunk.endSec - chunk.startSec);
+    const wavBase64 = encodeServerPcmToWavBase64(chunkPcm, targetRate);
+    const prompt = buildPresenterTranscriptionPrompt({
+      carTitle: params.carTitle,
+      carPriceText: params.carPriceText,
+      durationSec: chunkDurSec,
     });
 
-    const candidates = await resolveLatestGeminiModels(apiKey, "chat");
-    const modelsToTry =
-      candidates.length > 0 ? candidates.slice(0, 4) : ["gemini-2.5-flash", "gemini-2.5-pro"];
+    const res = await transcribeServerChunkWithGemini({
+      apiKey,
+      modelsToTry: preferModels,
+      wavBase64,
+      prompt,
+      durationSec: chunkDurSec,
+      maxWordsPerCue,
+      allowEmptySpeech: chunks.length > 1,
+    });
+    if (!lockedModel && res.modelUsed) lockedModel = res.modelUsed;
 
-    interface ChunkResult {
-      words: PresenterWordTiming[];
-      callouts: ParsedPresenterTranscript["callouts"];
-      engineSoundRanges: ParsedPresenterTranscript["engineSoundRanges"];
-      modelUsed: string;
+    results[chunkIdx] = {
+      rawWords: res.parsed.words,
+      chunkOffsetSec: chunk.startSec,
+      chunkPcm,
+      callouts: res.parsed.callouts.map((c, idx) => ({
+        ...c,
+        id: `callout_${chunkIdx}_${idx + 1}`,
+        startSec: Number(Math.min(effectiveTotalDur, chunk.startSec + c.startSec).toFixed(2)),
+        endSec: Number(Math.min(effectiveTotalDur, chunk.startSec + c.endSec).toFixed(2)),
+      })),
+      engineSoundRanges: res.parsed.engineSoundRanges.map((r) => ({
+        startSec: Number(Math.min(effectiveTotalDur, chunk.startSec + r.startSec).toFixed(2)),
+        endSec: Number(Math.min(effectiveTotalDur, chunk.startSec + r.endSec).toFixed(2)),
+      })),
+      modelUsed: res.modelUsed,
+    };
+  };
+
+  await runChunk(0, modelsToTry);
+
+  if (chunks.length > 1) {
+    const orderedModels = lockedModel
+      ? [lockedModel, ...modelsToTry.filter((m) => m !== lockedModel)]
+      : modelsToTry;
+    let nextIdx = 1;
+    const concurrency = Math.min(3, chunks.length - 1);
+    await Promise.all(
+      Array.from({ length: concurrency }, async () => {
+        while (true) {
+          const idx = nextIdx++;
+          if (idx >= chunks.length) break;
+          await runChunk(idx, orderedModels);
+        }
+      }),
+    );
+  }
+
+  const combinedRawWords: PresenterWordTiming[] = [];
+  const allCallouts: ParsedPresenterTranscript["callouts"] = [];
+  const allEngineRanges: ParsedPresenterTranscript["engineSoundRanges"] = [];
+  let finalModelUsed = lockedModel || modelsToTry[0];
+
+  for (const r of results) {
+    if (!r) continue;
+    if (r.modelUsed) finalModelUsed = r.modelUsed;
+    for (const w of r.rawWords) {
+      combinedRawWords.push({
+        ...w,
+        startSec: Number(Math.min(effectiveTotalDur, r.chunkOffsetSec + w.startSec).toFixed(3)),
+        endSec: Number(Math.min(effectiveTotalDur, r.chunkOffsetSec + w.endSec).toFixed(3)),
+      });
     }
+    allCallouts.push(...r.callouts);
+    allEngineRanges.push(...r.engineSoundRanges);
+  }
 
-    const results: Array<ChunkResult | null> = new Array(chunks.length).fill(null);
-    let lockedModel = "";
+  // Merge atomic Bulgarian automotive tokens BEFORE neural alignment so e.g. "29" + "900" + "евро"
+  // becomes "29 900 €" and expands accurately to "двадесет и девет хиляди и деветстотин евро".
+  const mergedWords = mergeAtomicAutomotiveWords(combinedRawWords);
+  if (mergedWords.length === 0) {
+    throw new Error(`Gemini (${finalModelUsed}) не разпозна реч в аудиото.`);
+  }
 
-    const runChunk = async (chunkIdx: number, preferModels: string[]) => {
-      const chunk = chunks[chunkIdx];
-      const startSample = Math.max(0, Math.min(mono16k.length - 1, Math.round(chunk.startSec * targetRate)));
-      const endSample = Math.max(startSample + 1, Math.min(mono16k.length, Math.round(chunk.endSec * targetRate)));
-      const chunkPcm = mono16k.subarray(startSample, endSample);
-      const chunkDurSec = Math.max(0.2, chunk.endSec - chunk.startSec);
-      const wavBase64 = encodeServerPcmToWavBase64(chunkPcm, targetRate);
-      const prompt = buildPresenterTranscriptionPrompt({
-        carTitle: params.carTitle,
-        carPriceText: params.carPriceText,
-        durationSec: chunkDurSec,
-      });
+  // Run ONE continuous OmniASR Neural CTC forced alignment pass across the entire audio!
+  let alignedWords: PresenterWordTiming[] = [];
+  let neuralAligned = false;
 
-      const res = await transcribeServerChunkWithGemini({
-        apiKey,
-        modelsToTry: preferModels,
-        wavBase64,
-        prompt,
-        durationSec: chunkDurSec,
-        maxWordsPerCue,
-        allowEmptySpeech: chunks.length > 1,
-      });
-      if (!lockedModel && res.modelUsed) lockedModel = res.modelUsed;
+  const neuralResult = await alignDisplayWordsWithNeuralCtc({
+    words: mergedWords.map((w) => ({ text: w.text, spoken: w.spoken })),
+    pcm: mono16k,
+    sampleRate: targetRate,
+    onProgress: (ev) => params.onStatus?.(ev.messageBg),
+  });
 
-      const alignedWords = alignPresenterWordsToAudioPcm({
-        words: res.parsed.words,
-        pcm: chunkPcm,
+  if (neuralResult && neuralResult.length === mergedWords.length) {
+    alignedWords = mergedWords.map((orig, idx) => ({
+      ...orig,
+      startSec: neuralResult[idx].startSec,
+      endSec: neuralResult[idx].endSec,
+    }));
+    neuralAligned = true;
+  } else {
+    // Graceful DSP fallback (5ms acoustic Viterbi per chunk) if ONNX model is offline/unavailable
+    for (const r of results) {
+      if (!r || r.rawWords.length === 0) continue;
+      const chunkMerged = mergeAtomicAutomotiveWords(r.rawWords);
+      const dspChunk = alignPresenterWordsToAudioPcm({
+        words: chunkMerged,
+        pcm: r.chunkPcm,
         sampleRate: targetRate,
-        chunkOffsetSec: chunk.startSec,
+        chunkOffsetSec: r.chunkOffsetSec,
         totalDurationSec: effectiveTotalDur,
       });
-
-      results[chunkIdx] = {
-        words: alignedWords,
-        callouts: res.parsed.callouts.map((c, idx) => ({
-          ...c,
-          id: `callout_${chunkIdx}_${idx + 1}`,
-          startSec: Number(Math.min(effectiveTotalDur, chunk.startSec + c.startSec).toFixed(2)),
-          endSec: Number(Math.min(effectiveTotalDur, chunk.startSec + c.endSec).toFixed(2)),
-        })),
-        engineSoundRanges: res.parsed.engineSoundRanges.map((r) => ({
-          startSec: Number(Math.min(effectiveTotalDur, chunk.startSec + r.startSec).toFixed(2)),
-          endSec: Number(Math.min(effectiveTotalDur, chunk.startSec + r.endSec).toFixed(2)),
-        })),
-        modelUsed: res.modelUsed,
-      };
-    };
-
-    await runChunk(0, modelsToTry);
-
-    if (chunks.length > 1) {
-      const orderedModels = lockedModel
-        ? [lockedModel, ...modelsToTry.filter((m) => m !== lockedModel)]
-        : modelsToTry;
-      let nextIdx = 1;
-      const concurrency = Math.min(3, chunks.length - 1);
-      await Promise.all(
-        Array.from({ length: concurrency }, async () => {
-          while (true) {
-            const idx = nextIdx++;
-            if (idx >= chunks.length) break;
-            await runChunk(idx, orderedModels);
-          }
-        }),
-      );
-    }
-
-    const allWords: PresenterWordTiming[] = [];
-    const allCallouts: ParsedPresenterTranscript["callouts"] = [];
-    const allEngineRanges: ParsedPresenterTranscript["engineSoundRanges"] = [];
-    let finalModelUsed = lockedModel || modelsToTry[0];
-
-    for (const r of results) {
-      if (!r) continue;
-      if (r.modelUsed) finalModelUsed = r.modelUsed;
-      for (const w of r.words) {
-        if (allWords.length > 0) {
-          const prev = allWords[allWords.length - 1];
+      for (const w of dspChunk) {
+        if (alignedWords.length > 0) {
+          const prev = alignedWords[alignedWords.length - 1];
           const clampedStart = Math.max(prev.endSec, w.startSec);
-          const clampedEnd = Math.max(clampedStart + 0.06, w.endSec);
-          allWords.push({
+          const clampedEnd = Math.max(clampedStart + 0.05, w.endSec);
+          alignedWords.push({
             ...w,
             startSec: Number(clampedStart.toFixed(3)),
             endSec: Number(Math.min(effectiveTotalDur, clampedEnd).toFixed(3)),
           });
         } else {
-          allWords.push(w);
+          alignedWords.push(w);
         }
       }
-      allCallouts.push(...r.callouts);
-      allEngineRanges.push(...r.engineSoundRanges);
     }
-
-    const cues = buildPresenterSubtitleCues(allWords, { maxWordsPerCue });
-    if (cues.length === 0) {
-      throw new Error(`Gemini (${finalModelUsed}) не разпозна реч в аудиото.`);
-    }
-
-    return {
-      words: allWords,
-      cues,
-      callouts: allCallouts,
-      engineSoundRanges: allEngineRanges,
-      fullText: allWords.map((w) => w.text).join(" "),
-      modelUsed: `${finalModelUsed} • 5ms Acoustic Sync`,
-    };
-  } finally {
-    await fs.rm(pcmPath, { force: true }).catch(() => {});
   }
+
+  const cues = buildPresenterSubtitleCues(alignedWords, { maxWordsPerCue });
+  if (cues.length === 0) {
+    throw new Error(`Gemini (${finalModelUsed}) не разпозна реч в аудиото.`);
+  }
+
+  return {
+    words: alignedWords,
+    cues,
+    callouts: allCallouts,
+    engineSoundRanges: allEngineRanges,
+    fullText: alignedWords.map((w) => w.text).join(" "),
+    modelUsed: neuralAligned
+      ? `${finalModelUsed} • Neural CTC (ms)`
+      : `${finalModelUsed} • 5ms Acoustic Sync`,
+    neuralAligned,
+  };
 }
 
 export async function transcribePresenterSessionWithGemini(params: {
@@ -787,7 +1019,7 @@ export async function transcribePresenterSessionWithGemini(params: {
   carTitle?: string;
   carPriceText?: string;
   maxWordsPerCue?: number;
-}): Promise<ParsedPresenterTranscript & { modelUsed: string }> {
+}): Promise<ParsedPresenterTranscript & { modelUsed: string; neuralAligned: boolean }> {
   const session = getPresenterSession(params.sessionId);
   if (!session) {
     throw new Error("Видео сесията не е намерена. Качи видеото отново.");
@@ -812,7 +1044,8 @@ export async function transcribePresenterSessionWithGemini(params: {
 
 interface OverlaySegmentEntry {
   pngPath: string;
-  durationSec: number;
+  startSec: number;
+  endSec: number;
 }
 
 async function renderSubtitleOverlayConcat(params: {
@@ -835,45 +1068,77 @@ async function renderSubtitleOverlayConcat(params: {
   const ovDir = path.join(workDir, "overlays");
   await fs.mkdir(ovDir, { recursive: true });
 
-  // Collect exact visual change timestamps (word starts, spring-pop keyframes, cue ends, callouts)
-  const timeSet = new Set<number>([0, Number(totalDurationSec.toFixed(3))]);
-  const addT = (t: number) => {
-    const clamped = Math.max(0, Math.min(totalDurationSec, Number(t.toFixed(3))));
-    timeSet.add(clamped);
+  // Separate CRITICAL boundaries (exact cue/word/callout switches that MUST NEVER be dropped)
+  // from interior spring-pop animation keyframes (which can be thinned to target frame spacing).
+  const CUE_LEAD = 0.012;
+  const CUE_TAIL_RELEASE = 0.042;
+  const criticalSet = new Set<number>([0, Number(totalDurationSec.toFixed(4))]);
+  const animSet = new Set<number>();
+
+  const addCritical = (t: number) => {
+    const clamped = Math.max(0, Math.min(totalDurationSec, Number(t.toFixed(4))));
+    criticalSet.add(clamped);
+  };
+  const addAnim = (t: number) => {
+    const clamped = Math.max(0, Math.min(totalDurationSec, Number(t.toFixed(4))));
+    animSet.add(clamped);
   };
 
   if (options.subtitlesEnabled) {
     for (const cue of cues) {
-      addT(cue.startSec);
-      addT(cue.startSec + 0.025); // 60fps cue spring rise
-      addT(cue.startSec + 0.055); // cue pop peak
-      addT(cue.startSec + 0.10); // cue settled
-      addT(cue.endSec + 0.045);
+      addCritical(cue.startSec - CUE_LEAD);
+      addAnim(cue.startSec + 0.025); // 60fps cue spring rise
+      addAnim(cue.startSec + 0.055); // cue pop peak
+      addAnim(cue.startSec + 0.1); // cue settled
+      addCritical(cue.endSec + CUE_TAIL_RELEASE);
       for (const w of cue.words) {
-        addT(w.startSec);
-        addT(w.startSec + 0.025); // 60fps active word spring rise
-        addT(w.startSec + 0.055); // active word spring peak
-        addT(w.startSec + 0.115); // active word settled
+        addCritical(w.startSec - CUE_LEAD);
+        addAnim(w.startSec + 0.025); // 60fps active word spring rise
+        addAnim(w.startSec + 0.055); // active word spring peak
+        addAnim(w.startSec + 0.115); // active word settled
       }
     }
   }
   for (const co of callouts) {
-    addT(co.startSec);
-    addT(co.startSec + 0.08);
-    addT(co.startSec + 0.17);
-    addT(co.endSec + 0.02);
+    addCritical(co.startSec);
+    addAnim(co.startSec + 0.08);
+    addAnim(co.startSec + 0.17);
+    addCritical(co.endSec + 0.01);
   }
 
-  const minStepSec = options.targetFps === 30 ? 0.025 : 0.016;
-  const sortedTimes = [...timeSet].sort((a, b) => a - b);
-  const compactTimes: number[] = [sortedTimes[0]];
-  for (let i = 1; i < sortedTimes.length; i++) {
-    if (sortedTimes[i] - compactTimes[compactTimes.length - 1] >= minStepSec) {
-      compactTimes.push(sortedTimes[i]);
+  // Merge critical timestamps only when essentially identical (< 4ms)
+  const rawCriticals = [...criticalSet].sort((a, b) => a - b);
+  const criticalTimes: number[] = [rawCriticals[0]];
+  for (let i = 1; i < rawCriticals.length; i++) {
+    if (rawCriticals[i] - criticalTimes[criticalTimes.length - 1] >= 0.004) {
+      criticalTimes.push(rawCriticals[i]);
     }
   }
-  if (compactTimes[compactTimes.length - 1] < totalDurationSec - 0.01) {
-    compactTimes.push(Number(totalDurationSec.toFixed(3)));
+  if (criticalTimes[criticalTimes.length - 1] < totalDurationSec - 0.004) {
+    criticalTimes.push(Number(totalDurationSec.toFixed(4)));
+  }
+
+  // Insert interior spring-pop animation keyframes ONLY where they don't crowd a critical boundary
+  const minAnimStepSec = options.targetFps === 30 ? 0.025 : 0.016;
+  const sortedAnims = [...animSet].sort((a, b) => a - b);
+  const compactTimes: number[] = [];
+  let animIdx = 0;
+
+  for (let ci = 0; ci < criticalTimes.length; ci++) {
+    const crit = criticalTimes[ci];
+    const nextCrit = ci + 1 < criticalTimes.length ? criticalTimes[ci + 1] : Number.POSITIVE_INFINITY;
+    compactTimes.push(crit);
+
+    while (animIdx < sortedAnims.length && sortedAnims[animIdx] <= crit + 0.0005) {
+      animIdx++;
+    }
+    while (animIdx < sortedAnims.length && sortedAnims[animIdx] < nextCrit - 0.0005) {
+      const cand = sortedAnims[animIdx++];
+      const prevT = compactTimes[compactTimes.length - 1];
+      if (cand - prevT >= minAnimStepSec && nextCrit - cand >= minAnimStepSec * 0.6) {
+        compactTimes.push(cand);
+      }
+    }
   }
 
   const canvas = createCanvas(width, height);
@@ -886,29 +1151,17 @@ async function renderSubtitleOverlayConcat(params: {
     const t0 = compactTimes[i];
     const t1 = compactTimes[i + 1];
     const dur = t1 - t0;
-    if (dur <= 0.005) continue;
-    const sampleT = t0 + Math.min(0.01, dur * 0.25);
+    if (dur <= 0.002) continue;
+    const sampleT = t0 + Math.min(0.006, dur * 0.5);
 
-    const cueIdx = options.subtitlesEnabled
-      ? cues.findIndex((c) => sampleT >= c.startSec - 0.01 && sampleT <= c.endSec + 0.04)
-      : -1;
-    let activeWordIdx = -1;
+    const sel = options.subtitlesEnabled
+      ? selectActivePresenterCueAndWord(cues, sampleT, { leadSec: CUE_LEAD })
+      : null;
+    const cueIdx = sel ? sel.cueIndex : -1;
+    const activeWordIdx = sel ? sel.activeWordIndex : -1;
     let popBucket = 0;
-    if (cueIdx !== -1) {
-      const cue = cues[cueIdx];
-      activeWordIdx = cue.words.findIndex(
-        (w) => sampleT >= w.startSec - 0.015 && sampleT <= w.endSec + 0.045,
-      );
-      if (activeWordIdx === -1) {
-        for (let wi = cue.words.length - 1; wi >= 0; wi--) {
-          if (sampleT >= cue.words[wi].startSec) {
-            activeWordIdx = wi;
-            break;
-          }
-        }
-        if (activeWordIdx === -1) activeWordIdx = 0;
-      }
-      const wAge = Math.max(0, sampleT - cue.words[activeWordIdx].startSec);
+    if (sel) {
+      const wAge = Math.max(0, sampleT - sel.cue.words[activeWordIdx].startSec);
       popBucket = wAge < 0.025 ? 1 : wAge < 0.055 ? 2 : wAge < 0.1 ? 3 : 4;
     }
     const calloutIdx = callouts.findIndex(
@@ -943,21 +1196,29 @@ async function renderSubtitleOverlayConcat(params: {
 
     const prev = entries[entries.length - 1];
     if (prev && prev.pngPath === pngPath) {
-      prev.durationSec += dur;
+      prev.endSec = t1;
     } else {
-      entries.push({ pngPath, durationSec: dur });
+      entries.push({ pngPath, startSec: t0, endSec: t1 });
     }
   }
 
   if (entries.length === 0) return null;
 
+  // Emit cumulative-locked durations so ffconcat has 0.000ms drift even across hundreds of words
   const lines: string[] = ["ffconcat version 1.0"];
+  let emittedSec = 0;
+  let lastPngPath = entries[0].pngPath;
   for (const e of entries) {
+    const targetEnd = Number(e.endSec.toFixed(4));
+    const dur = Number((targetEnd - emittedSec).toFixed(4));
+    if (dur <= 0.0005) continue;
     lines.push(`file '${escapeConcatPath(e.pngPath)}'`);
-    lines.push(`duration ${e.durationSec.toFixed(4)}`);
+    lines.push(`duration ${dur.toFixed(4)}`);
+    emittedSec = Number((emittedSec + dur).toFixed(4));
+    lastPngPath = e.pngPath;
   }
   // FFmpeg concat demuxer requires repeating the final file without duration
-  lines.push(`file '${escapeConcatPath(entries[entries.length - 1].pngPath)}'`);
+  lines.push(`file '${escapeConcatPath(lastPngPath)}'`);
 
   const concatFilePath = path.join(ovDir, "overlay_concat.txt");
   await fs.writeFile(concatFilePath, lines.join("\n") + "\n", "utf-8");
@@ -1107,6 +1368,8 @@ export async function renderStandaloneServerPresenterJob(params: {
   cues: PresenterSubtitleCue[];
   callouts?: PresenterCallout[];
   options?: Partial<PresenterEditOptions>;
+  cuesAlreadyNeuralAligned?: boolean;
+  preserveManualCueTimings?: boolean;
   cloudProvider?: RenderedVideoJob["cloudProvider"];
   saveToLocalDb?: boolean;
   workRootDir?: string;
@@ -1143,16 +1406,17 @@ export async function renderStandaloneServerPresenterJob(params: {
     let activeCues = (params.cues || []).map(ensurePresenterCueWords);
     let activeCallouts = [...(params.callouts || [])];
     let effectiveOptions = options;
+    let cuesAreNeuralAligned = Boolean(params.cuesAlreadyNeuralAligned);
 
     // Cloud Auto-Transcription: if cues are empty but subtitlesEnabled is on and server has GEMINI_API_KEY,
-    // automatically generate 5ms acoustically-aligned Bulgarian subtitles right on the 24/7 server!
+    // automatically generate Neural CTC (ms) synchronized Bulgarian subtitles right on the 24/7 server!
     if (
       activeCues.length === 0 &&
       options.subtitlesEnabled &&
       diag.hasAudio &&
       sanitizeGeminiApiKey(process.env.GEMINI_API_KEY)
     ) {
-      params.onProgress?.(14, "✨ AI генерира 5ms синхронизирани БГ субтитри на 24/7 сървъра...");
+      params.onProgress?.(14, "✨ AI генерира Neural CTC (ms) БГ субтитри на 24/7 сървъра...");
       try {
         const tr = await transcribePresenterFileWithGemini({
           sourcePath: params.sourceFilePath,
@@ -1160,8 +1424,10 @@ export async function renderStandaloneServerPresenterJob(params: {
           carTitle: options.carTitle,
           carPriceText: options.carPriceText,
           maxWordsPerCue: options.maxWordsPerCue,
+          onStatus: (msg) => params.onProgress?.(15, msg),
         });
         activeCues = tr.cues.map(ensurePresenterCueWords);
+        cuesAreNeuralAligned = tr.neuralAligned;
         if (tr.callouts.length > 0 && activeCallouts.length === 0) {
           activeCallouts = tr.callouts;
         }
@@ -1179,6 +1445,37 @@ export async function renderStandaloneServerPresenterJob(params: {
       }
     }
 
+    // Cloud/Server Neural CTC Millisecond Upgrade:
+    // If cues came from mobile Safari (DSP fallback) or an imported .srt without manual timing nudges,
+    // lock every single word to ~13ms precision via OmniASR Neural CTC BEFORE jump-cuts so speech is protected accurately!
+    if (
+      activeCues.length > 0 &&
+      options.subtitlesEnabled &&
+      diag.hasAudio &&
+      !params.preserveManualCueTimings &&
+      !cuesAreNeuralAligned
+    ) {
+      params.onProgress?.(16, "🎯 Neural CTC заключва всяка дума по гласа (ms точност)...");
+      try {
+        const aligned = await alignPresenterCuesToVideoFile({
+          sourcePath: params.sourceFilePath,
+          cues: activeCues,
+          durationSec: diag.durationSec,
+          allowDspFallback: false,
+          onStatus: (msg) => params.onProgress?.(16, msg),
+        });
+        if (aligned.neuralAligned) {
+          activeCues = aligned.cues;
+          cuesAreNeuralAligned = true;
+        }
+      } catch (alignErr: any) {
+        console.warn(
+          "[presenter-cloud] Neural CTC pre-cut синхронът беше пропуснат, запазвам подадените тайминги:",
+          alignErr?.message || alignErr,
+        );
+      }
+    }
+
     const effective = resolveEffectivePresenterEdits(diag, effectiveOptions, activeCues.length);
     const outputSpec = resolvePresenterOutputSpec(effectiveOptions, diag.durationSec);
     const outW = outputSpec.width;
@@ -1187,6 +1484,7 @@ export async function renderStandaloneServerPresenterJob(params: {
 
     let workingVideoPath = params.sourceFilePath;
     let effectiveDuration = diag.durationSec;
+    let didJumpCut = false;
 
     // Step 1: Smart Jump-Cuts (ONLY if enabled and meaningful silences exist, NEVER cutting active speech cues!)
     if (effective.trimSilences && diag.silenceRanges && diag.silenceRanges.length > 0) {
@@ -1272,6 +1570,36 @@ export async function renderStandaloneServerPresenterJob(params: {
         activeCues = remapCuesAfterJumpCuts(activeCues, keeps);
         activeCallouts = remapCalloutsAfterJumpCuts(activeCallouts, keeps);
         effectiveDuration = keptDur;
+        didJumpCut = true;
+      }
+    }
+
+    // Post-Jump-Cut Re-Lock: re-align subtitles directly to the post-cut audio master so AAC
+    // splice boundaries introduce 0ms cumulative drift (per Phase 2 §4.1 workflow spec).
+    if (
+      didJumpCut &&
+      activeCues.length > 0 &&
+      options.subtitlesEnabled &&
+      diag.hasAudio &&
+      !params.preserveManualCueTimings
+    ) {
+      params.onProgress?.(26, "🎯 Финален Neural CTC синхрон след рязане на паузите...");
+      try {
+        const postCut = await alignPresenterCuesToVideoFile({
+          sourcePath: workingVideoPath,
+          cues: activeCues,
+          durationSec: effectiveDuration,
+          allowDspFallback: false,
+          onStatus: (msg) => params.onProgress?.(27, msg),
+        });
+        if (postCut.neuralAligned) {
+          activeCues = postCut.cues;
+        }
+      } catch (postCutErr: any) {
+        console.warn(
+          "[presenter-cloud] Post-cut Neural CTC синхронът беше пропуснат, запазвам ремапнатите реплики:",
+          postCutErr?.message || postCutErr,
+        );
       }
     }
 
@@ -1348,9 +1676,20 @@ export async function renderStandaloneServerPresenterJob(params: {
     });
 
     // Step 4: Build 100% Halal IS AUTO Speech Audio Chain (ZERO music!)
+    // Preserve exact relative audio-to-video start_time offset so trimmed iPhone clips keep exact lip-sync.
     const audioFilters: string[] = [];
     if (diag.hasAudio) {
+      const workingAvOffsetSec = await probeVideoAudioStartOffsetSec(workingVideoPath);
       audioFilters.push("asetpts=PTS-STARTPTS");
+      if (workingAvOffsetSec <= -0.005) {
+        audioFilters.push(
+          `atrim=start=${Math.abs(workingAvOffsetSec).toFixed(4)}`,
+          "asetpts=PTS-STARTPTS",
+        );
+      } else if (workingAvOffsetSec >= 0.005) {
+        const delayMs = Math.round(workingAvOffsetSec * 1000);
+        if (delayMs > 0) audioFilters.push(`adelay=${delayMs}:all=1`);
+      }
       if (effective.denoise && filters.has("afftdn")) {
         audioFilters.push(IS_AUTO_PRESENTER_DENOISE_FILTER);
       }
@@ -1375,7 +1714,7 @@ export async function renderStandaloneServerPresenterJob(params: {
     }
 
     if (overlayConcatPath) {
-      const fc = `[0:v]${videoFilters.join(",")}[base];[1:v]setpts=PTS-STARTPTS,format=rgba[ov];[base][ov]overlay=0:0:shortest=0:eof_action=pass,format=yuv420p[vout]`;
+      const fc = `[0:v]${videoFilters.join(",")}[base];[1:v]fps=${targetFps},setpts=PTS-STARTPTS,format=rgba[ov];[base][ov]overlay=0:0:shortest=0:eof_action=pass,format=yuv420p[vout]`;
       ffmpegArgs.push("-filter_complex", fc, "-map", "[vout]");
     } else {
       ffmpegArgs.push("-vf", videoFilters.join(","), "-map", "0:v:0");
@@ -1527,6 +1866,8 @@ export function startPresenterVideoRenderJob(params: {
   cues: PresenterSubtitleCue[];
   callouts?: PresenterCallout[];
   options?: Partial<PresenterEditOptions>;
+  cuesAlreadyNeuralAligned?: boolean;
+  preserveManualCueTimings?: boolean;
   onJobTrack?: (job: RenderedVideoJob) => void;
   onJobSettled?: (jobId: string) => void;
 }): PresenterRenderJobState {
@@ -1596,6 +1937,8 @@ export function startPresenterVideoRenderJob(params: {
         cues: params.cues,
         callouts: params.callouts,
         options,
+        cuesAlreadyNeuralAligned: params.cuesAlreadyNeuralAligned,
+        preserveManualCueTimings: params.preserveManualCueTimings,
         cloudProvider: "node_server",
         saveToLocalDb: true,
         createdAt: state.createdAt,
