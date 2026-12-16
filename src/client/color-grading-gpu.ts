@@ -47,6 +47,7 @@ const FRAGMENT_SHADER_SRC = `
   uniform float u_splitX; // -1 = full graded, 0..1 = left original / right graded
   uniform float u_cinemaLutAmt; // 0 = off, 0..1 = automotive selective color sculpting strength
   uniform float u_tealShift; // sky hue shift (-0.048 teal-orange, -0.018 luxury)
+  uniform vec2 u_motionBlurVec; // directional 180°/270° shutter half-vector in UV space (0,0 = off)
 
   float getLuma(vec3 c) {
     return dot(c, vec3(0.2126, 0.7152, 0.0722));
@@ -119,8 +120,24 @@ const FRAGMENT_SHADER_SRC = `
   }
 
   void main() {
-    vec4 rawSample = texture2D(u_tex, v_uv);
-    vec3 orig = rawSample.rgb;
+    vec3 orig;
+    float mbLen = length(u_motionBlurVec);
+    if (mbLen > 0.00035) {
+      // 9-tap centered Gaussian Cinema Shutter integral along true optical motion vector (zero ghosting!)
+      vec2 mb = u_motionBlurVec;
+      orig =
+        texture2D(u_tex, clamp(v_uv - mb, 0.001, 0.999)).rgb * 0.04 +
+        texture2D(u_tex, clamp(v_uv - mb * 0.75, 0.001, 0.999)).rgb * 0.08 +
+        texture2D(u_tex, clamp(v_uv - mb * 0.50, 0.001, 0.999)).rgb * 0.12 +
+        texture2D(u_tex, clamp(v_uv - mb * 0.25, 0.001, 0.999)).rgb * 0.16 +
+        texture2D(u_tex, v_uv).rgb * 0.20 +
+        texture2D(u_tex, clamp(v_uv + mb * 0.25, 0.001, 0.999)).rgb * 0.16 +
+        texture2D(u_tex, clamp(v_uv + mb * 0.50, 0.001, 0.999)).rgb * 0.12 +
+        texture2D(u_tex, clamp(v_uv + mb * 0.75, 0.001, 0.999)).rgb * 0.08 +
+        texture2D(u_tex, clamp(v_uv + mb, 0.001, 0.999)).rgb * 0.04;
+    } else {
+      orig = texture2D(u_tex, v_uv).rgb;
+    }
 
     if (u_enabled < 0.5 || (u_splitX >= 0.0 && v_uv.x < u_splitX)) {
       gl_FragColor = vec4(orig, 1.0);
@@ -337,6 +354,7 @@ export class WebGlColorGrader {
         "u_splitX",
         "u_cinemaLutAmt",
         "u_tealShift",
+        "u_motionBlurVec",
       ];
       for (const n of names) {
         this.uniforms[n] = gl.getUniformLocation(prog, n);
@@ -389,6 +407,8 @@ export class WebGlColorGrader {
     cinemaLutOptions?: {
       enabled?: boolean;
       presetId?: string;
+      /** Directional 180°/270° cinema motion blur UV half-vector `[vx, vy]` (clamped safely <= 0.022). */
+      motionBlurVecUv?: [number, number];
     },
   ): HTMLCanvasElement | null {
     if (!this.ready || !this.gl || !this.program || !this.texture) return null;
@@ -481,6 +501,11 @@ export class WebGlColorGrader {
       pid === "teal_orange_commercial" ? -0.048 : pid === "dark_matte_stealth" ? -0.022 : -0.018;
     gl.uniform1f(this.uniforms.u_cinemaLutAmt, lutAmt);
     gl.uniform1f(this.uniforms.u_tealShift, tealShift);
+
+    const mbRaw = cinemaLutOptions?.motionBlurVecUv;
+    const mbX = mbRaw && Number.isFinite(mbRaw[0]) ? Math.max(-0.022, Math.min(0.022, mbRaw[0])) : 0;
+    const mbY = mbRaw && Number.isFinite(mbRaw[1]) ? Math.max(-0.022, Math.min(0.022, mbRaw[1])) : 0;
+    gl.uniform2f(this.uniforms.u_motionBlurVec, mbX, mbY);
 
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     gl.flush();

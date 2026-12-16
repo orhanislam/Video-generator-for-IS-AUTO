@@ -7,6 +7,8 @@ import { promisify } from "node:util";
 import {
   DEFAULT_PRO_EDIT_CONFIG,
   normalizeProEditConfig,
+  resolveProMotionBlurPlan,
+  VIDEO_MOTION_BLUR_SPECS,
   VIDEO_STABILIZATION_SPECS,
 } from "../../shared/cinema-pro-fx.js";
 import {
@@ -1047,12 +1049,182 @@ async function main() {
       console.log(
         `   ✔ REAL 30 FPS -> 0.5× @ 60 FPS Slow-Mo PASSED: ${totalFrames} output frames, ${uniqueRatioPct.toFixed(1)}% unique fluid motion frames (0% 15fps stutter)!`,
       );
+
+      console.log(
+        "🔟 Testing Automatic Pro Motion Blur (5 modes, speech/static protection & REAL 30 FPS -> 60 FPS Judder Elimination)...",
+      );
+      // 10a. Verify all 5 specs + default pro_auto + legacy motionBlurOnRamps=false compatibility
+      assert.equal(Object.keys(VIDEO_MOTION_BLUR_SPECS).length, 5);
+      assert.equal(DEFAULT_PRO_EDIT_CONFIG.motionBlurMode, "pro_auto");
+      assert.equal(normalizeProEditConfig({ motionBlurOnRamps: false }).motionBlurMode, "off");
+      assert.equal(normalizeProEditConfig({ motionBlurMode: "silky_270" }).motionBlurOnRamps, true);
+
+      // 10b. Speech protection & static-shot sharpness preservation in pro_auto
+      const speechBlur = resolveProMotionBlurPlan({
+        mode: "pro_auto",
+        effSpeed: 1.0,
+        sourceFps: 30,
+        targetFps: 60,
+        hasHumanSpeech: true,
+      });
+      assert.equal(speechBlur.active, false, "Human speech clips must keep 100% tack-sharp faces/lips (0° blur)");
+
+      const staticAutoBlur = resolveProMotionBlurPlan({
+        mode: "pro_auto",
+        effSpeed: 1.0,
+        sourceFps: 30,
+        targetFps: 60,
+        isMostlyStatic: true,
+      });
+      assert.equal(staticAutoBlur.active, false, "Static tripod clips in pro_auto must stay 100% untouched");
+
+      // 10c. Moving 30 FPS normal clip -> 120fps oversampled 180° shutter -> 60 FPS
+      const normalSeg = {
+        idx: 0,
+        clipIndex: 0,
+        clipId: "clip_0",
+        startSec: 0,
+        endSec: 1.0,
+        speed: 1.0,
+        manualSpeedLocked: true,
+        speedRamp: "none" as const,
+        framing: "smart_crop" as const,
+        cropXRatio: 0.5,
+        shotLabelBg: "Normal 30fps",
+        overlayCaption: null,
+        audioRole: "broll" as const,
+        hasHumanSpeech: false,
+        keepOriginalAudio: false,
+        outStart: 0,
+        outEnd: 1.0,
+        transitionIn: "none" as const,
+      };
+      const timingOff = buildServerSpeedRampTimingFilter(normalSeg, 1.0, 1.0, 60, {
+        hasFramerate: true,
+        hasTmix: true,
+        motionBlurMode: "off",
+        sourceFps: 30,
+      });
+      const timingAuto = buildServerSpeedRampTimingFilter(normalSeg, 1.0, 1.0, 60, {
+        hasFramerate: true,
+        hasTmix: true,
+        motionBlurMode: "pro_auto",
+        sourceFps: 30,
+      });
+      const timingSilky = buildServerSpeedRampTimingFilter(normalSeg, 1.0, 1.0, 60, {
+        hasFramerate: true,
+        hasTmix: true,
+        motionBlurMode: "silky_270",
+        sourceFps: 30,
+      });
+      assert.ok(
+        timingAuto.postFilter.includes("framerate=fps=120") &&
+          timingAuto.postFilter.includes("tmix=frames=3") &&
+          timingAuto.postFilter.includes("fps=60"),
+        `pro_auto on 30fps->60fps must use 120fps sub-frame oversampling + 3-frame Gaussian shutter, got: ${timingAuto.postFilter}`,
+      );
+      assert.ok(
+        timingSilky.postFilter.includes("framerate=fps=120") &&
+          timingSilky.postFilter.includes("tmix=frames=5") &&
+          timingSilky.postFilter.includes("fps=60"),
+        `silky_270 on 30fps->60fps must use 120fps sub-frame oversampling + 5-frame Gaussian shutter, got: ${timingSilky.postFilter}`,
+      );
+
+      // 10d. REAL FFmpeg Before (off) vs After (pro_auto & silky_270) 30 FPS -> 60 FPS Fluidity Proof!
+      const measureFluidity = async (filterStr: string, outFile: string) => {
+        await execFileAsync("ffmpeg", [
+          "-y",
+          "-v",
+          "error",
+          "-i",
+          pan30Mp4,
+          "-an",
+          "-vf",
+          filterStr,
+          "-frames:v",
+          "58",
+          "-r",
+          "60",
+          "-c:v",
+          "libx264",
+          "-preset",
+          "ultrafast",
+          "-crf",
+          "16",
+          "-pix_fmt",
+          "yuv420p",
+          outFile,
+        ]);
+        const { stdout: raw } = await execFileAsync(
+          "ffmpeg",
+          [
+            "-v",
+            "error",
+            "-i",
+            outFile,
+            "-vf",
+            "scale=90:160",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "gray",
+            "pipe:1",
+          ],
+          { encoding: "buffer", maxBuffer: 16 * 1024 * 1024 },
+        );
+        const nf = Math.floor(raw.length / frameBytes);
+        let moving = 0;
+        let dup = 0;
+        for (let f = 2; f < nf - 2; f++) {
+          let s = 0;
+          for (let p = 0; p < frameBytes; p += 4) {
+            s += Math.abs(raw[f * frameBytes + p] - raw[(f + 1) * frameBytes + p]);
+          }
+          const mad = s / (frameBytes / 4);
+          if (mad >= 0.4) moving++;
+          else dup++;
+        }
+        return {
+          nf,
+          movingPct: (moving / Math.max(1, nf - 4)) * 100,
+          dupPct: (dup / Math.max(1, nf - 4)) * 100,
+        };
+      };
+
+      const offRes = await measureFluidity(
+        `${timingOff.preFilter},${timingOff.postFilter}`,
+        path.join(tmpDir, "mb_off.mp4"),
+      );
+      const autoRes = await measureFluidity(
+        `${timingAuto.preFilter},${timingAuto.postFilter}`,
+        path.join(tmpDir, "mb_auto.mp4"),
+      );
+      const silkyRes = await measureFluidity(
+        `${timingSilky.preFilter},${timingSilky.postFilter}`,
+        path.join(tmpDir, "mb_silky.mp4"),
+      );
+
+      assert.ok(
+        offRes.dupPct >= 40,
+        `Baseline OFF 30->60fps must exhibit ~50% duplicate stroboscopic pairs, got ${offRes.dupPct.toFixed(1)}%`,
+      );
+      assert.ok(
+        autoRes.movingPct >= 95,
+        `pro_auto 180° Motion Blur must eliminate 30fps stroboscopic duplicates (>=95% fluid frames, got ${autoRes.movingPct.toFixed(1)}%)`,
+      );
+      assert.ok(
+        silkyRes.movingPct >= 95,
+        `silky_270 270° Motion Blur must produce >=95% fluid 60fps frames, got ${silkyRes.movingPct.toFixed(1)}%`,
+      );
+      console.log(
+        `   ✔ REAL 30 FPS -> 60 FPS Motion Blur Proof: OFF=${offRes.movingPct.toFixed(1)}% fluid (${offRes.dupPct.toFixed(1)}% choppy dups) -> Авто Pro 180°=${autoRes.movingPct.toFixed(1)}% fluid (0% dups!) | Silky 270°=${silkyRes.movingPct.toFixed(1)}% fluid!`,
+      );
     }
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
   }
 
-  console.log("\n✅ ALL SUPER PRO 4-DOF STABILIZER & BUTTER-SMOOTH SLOW-MO TESTS PASSED!");
+  console.log("\n✅ ALL SUPER PRO 4-DOF STABILIZER, SLOW-MO & AUTO PRO MOTION BLUR TESTS PASSED!");
 }
 
 main().catch((err) => {

@@ -18,9 +18,12 @@ import {
   DEFAULT_PRO_EDIT_CONFIG,
   generateCinemaCubeLutText,
   normalizeProEditConfig,
+  resolveProMotionBlurPlan,
   type FfmpegXfadeName,
   type ProEditConfig,
+  type ProMotionBlurPlan,
   type TikTokCaptionStyleId,
+  type VideoMotionBlurMode,
 } from "../shared/cinema-pro-fx.js";
 import {
   applyTransientProtectedEngineCleaner,
@@ -2092,6 +2095,9 @@ export function buildServerSpeedRampTimingFilter(
     hasTmix?: boolean;
     usedRife?: boolean;
     motionBlurOnRamps?: boolean;
+    motionBlurMode?: VideoMotionBlurMode;
+    sourceFps?: number;
+    isMostlyStatic?: boolean;
     dynamicCameraMotion?: boolean;
     stabilizationActive?: boolean;
     segRenderFrames?: number;
@@ -2101,6 +2107,7 @@ export function buildServerSpeedRampTimingFilter(
   postFilter: string;
   canRamp: boolean;
   interpolationMode: "mci_slowmo" | "blend_slowmo" | "blur_fastmo" | "ramp" | "linear";
+  motionBlurPlan: ProMotionBlurPlan;
 } {
   const effSpeed = Math.max(0.25, Math.min(3.0, srcDur / Math.max(0.15, renderOutDur)));
   const style = seg.speedRamp || "none";
@@ -2133,27 +2140,69 @@ export function buildServerSpeedRampTimingFilter(
       options?.hasTmix,
   );
 
+  const motionBlurPlan = resolveProMotionBlurPlan({
+    mode: options?.motionBlurMode,
+    legacyMotionBlurOnRamps: options?.motionBlurOnRamps,
+    effSpeed,
+    sourceFps: options?.sourceFps,
+    targetFps: fps,
+    canRamp,
+    hasHumanSpeech: seg.hasHumanSpeech,
+    isMostlyStatic: options?.isMostlyStatic,
+    isOpticalFlowSlowMo: useOpticalFlowSlowMo,
+  });
+
+  const canApplyTmix = Boolean(options?.hasTmix && motionBlurPlan.active && motionBlurPlan.tmixFrames > 0);
+  const tmixExpr = canApplyTmix
+    ? `tmix=frames=${motionBlurPlan.tmixFrames}:weights='${motionBlurPlan.tmixWeights}'`
+    : "";
+
   let rateFilter: string;
   let interpolationMode: "mci_slowmo" | "blend_slowmo" | "blur_fastmo" | "ramp" | "linear";
   if (useOpticalFlowSlowMo) {
-    // True motion-compensated optical flow (OBMC + bilateral Hexagon-Based Search + scd=none):
-    // 100% unique fluid 60 FPS frames AND ~8× faster than `me=ds:aobmc:search_param=48:vsbmc=1`,
-    // which exceeded 240s single-threaded on 1080×1920 CPU renders! Combined with multi-core
-    // chunk parallelization in the server renderer, 1080×1920 @ 60 FPS Slow-Mo renders in ~30s.
-    rateFilter = `minterpolate=fps=${fps}:mi_mode=mci:mc_mode=obmc:me_mode=bilat:me=hexbs:mb_size=16:search_param=16:vsbmc=0:scd=none`;
+    // True motion-compensated optical flow (OBMC + bilateral Hexagon-Based Search + scd=none)
+    // followed by optional 180°/270° Pro Cinema shutter integration directly on the synthesized 60 FPS frames
+    // (zero ghosting because optical flow already aligned moving edges, completely eliminating 15fps stutter!).
+    const baseMci = `minterpolate=fps=${fps}:mi_mode=mci:mc_mode=obmc:me_mode=bilat:me=hexbs:mb_size=16:search_param=16:vsbmc=0:scd=none`;
+    rateFilter = tmixExpr ? `${baseMci},${tmixExpr}` : baseMci;
     interpolationMode = "mci_slowmo";
   } else if (useTemporalBlend) {
-    // `scene=100:flags=0` completely disables false scene-cut aborts on bright car paint reflections & fast pans
-    rateFilter = `framerate=fps=${fps}:interp_start=0:interp_end=255:scene=100:flags=0`;
+    // `scene=100:flags=0` completely disables false scene-cut aborts on bright car paint reflections & fast pans.
+    // On Speed Ramps with Pro Auto / 180° / 270°, oversample to 2× FPS (120fps) -> Gaussian shutter `tmix` -> `fps=${fps}`
+    // so both the fast whip edges and slow-mo glide stay silky smooth with zero double-image ghosting!
+    if (canApplyTmix && !motionBlurPlan.edgesOnlyOnRamp) {
+      if (canRamp && motionBlurPlan.oversample2xForShutter) {
+        rateFilter = `framerate=fps=${fps * 2}:interp_start=0:interp_end=255:scene=100:flags=0,${tmixExpr},fps=${fps}`;
+      } else {
+        rateFilter = `framerate=fps=${fps}:interp_start=0:interp_end=255:scene=100:flags=0,${tmixExpr}`;
+      }
+    } else {
+      rateFilter = `framerate=fps=${fps}:interp_start=0:interp_end=255:scene=100:flags=0`;
+    }
     interpolationMode = canRamp ? "ramp" : "blend_slowmo";
   } else if (useFastMoShutterBlur) {
-    // Integrate skipped intermediate frames into 180° cinema shutter motion blur BEFORE `fps=${fps}` decimation!
-    const tmixFilter =
-      effSpeed >= 2.15
-        ? `tmix=frames=5:weights='0.10 0.22 0.36 0.22 0.10'`
-        : `tmix=frames=3:weights='0.22 0.56 0.22'`;
-    rateFilter = `${tmixFilter},fps=${fps}`;
-    interpolationMode = "blur_fastmo";
+    // Integrate skipped intermediate frames into 180°/270° cinema shutter motion blur BEFORE `fps=${fps}` decimation!
+    if (motionBlurPlan.mode === "off") {
+      rateFilter = `fps=${fps}`;
+      interpolationMode = "linear";
+    } else {
+      const fastTmix =
+        tmixExpr ||
+        (effSpeed >= 2.15
+          ? `tmix=frames=5:weights='0.10 0.22 0.36 0.22 0.10'`
+          : `tmix=frames=3:weights='0.22 0.56 0.22'`);
+      rateFilter = `${fastTmix},fps=${fps}`;
+      interpolationMode = "blur_fastmo";
+    }
+  } else if (canApplyTmix && !motionBlurPlan.edgesOnlyOnRamp && options?.hasFramerate && !canRamp) {
+    // Normal-speed 24/30 FPS smartphone clips -> 120 FPS sub-frame temporal oversampling + 180°/270° Gaussian shutter -> 60 FPS!
+    // Eliminates high-shutter-speed (1/2000s) stroboscopic low-FPS feel on pans/walkarounds while keeping static cars 100% razor-sharp!
+    if (motionBlurPlan.oversample2xForShutter) {
+      rateFilter = `framerate=fps=${fps * 2}:interp_start=0:interp_end=255:scene=100:flags=0,${tmixExpr},fps=${fps}`;
+    } else {
+      rateFilter = `fps=${fps},${tmixExpr}`;
+    }
+    interpolationMode = "linear";
   } else {
     rateFilter = `fps=${fps}`;
     interpolationMode = canRamp ? "ramp" : "linear";
@@ -2185,11 +2234,11 @@ export function buildServerSpeedRampTimingFilter(
     );
   }
 
-  // Genuine 180° cinema shutter motion blur ONLY during fast whip-ramp edges (center slow-mo stays 100% razor-sharp!)
-  if (canRamp && options?.motionBlurOnRamps && options?.hasTmix && renderOutDur >= 1.1) {
+  // `ramps_only` mode: genuine 180° cinema shutter motion blur ONLY during fast whip-ramp edges
+  if (canRamp && canApplyTmix && motionBlurPlan.edgesOnlyOnRamp && renderOutDur >= 1.1) {
     const exitStart = Math.max(0.32, renderOutDur - 0.26).toFixed(3);
     postParts.push(
-      `tmix=frames=3:weights='0.22 0.56 0.22':enable='lt(t,0.22)+gt(t,${exitStart})'`,
+      `tmix=frames=${motionBlurPlan.tmixFrames}:weights='${motionBlurPlan.tmixWeights}':enable='lt(t,0.22)+gt(t,${exitStart})'`,
     );
   }
 
@@ -2200,6 +2249,7 @@ export function buildServerSpeedRampTimingFilter(
       postFilter: postParts.join(","),
       canRamp: false,
       interpolationMode,
+      motionBlurPlan,
     };
   }
 
@@ -2221,6 +2271,7 @@ export function buildServerSpeedRampTimingFilter(
     postFilter: postParts.join(","),
     canRamp: true,
     interpolationMode,
+    motionBlurPlan,
   };
 }
 
@@ -2480,6 +2531,8 @@ async function runParallelOpticalFlowSlowMoSegment(params: {
   stagingDir: string;
   segIdx: number;
   outPath: string;
+  motionBlurPlan?: ProMotionBlurPlan;
+  hasTmix?: boolean;
 }): Promise<void> {
   const {
     clipPath,
@@ -2497,7 +2550,14 @@ async function runParallelOpticalFlowSlowMoSegment(params: {
     stagingDir,
     segIdx,
     outPath,
+    motionBlurPlan,
+    hasTmix,
   } = params;
+
+  const shutterSuffix =
+    hasTmix && motionBlurPlan?.active && motionBlurPlan.tmixFrames > 0
+      ? `,tmix=frames=${motionBlurPlan.tmixFrames}:weights='${motionBlurPlan.tmixWeights}'`
+      : "";
 
   const preFps = Math.max(24, Math.min(60, Math.round(Number.isFinite(sourceFps) && sourceFps > 5 ? sourceFps : 30)));
   const effSpeed = Math.max(0.25, Math.min(0.95, renderSrcDur / Math.max(0.15, renderOutDur)));
@@ -2557,7 +2617,7 @@ async function runParallelOpticalFlowSlowMoSegment(params: {
           "-i",
           preMciPath,
           "-vf",
-          `settb=1/90000,setpts=${ptsFactor}*(PTS-STARTPTS),framerate=fps=${targetFps}:interp_start=0:interp_end=255:scene=100:flags=0,tpad=stop_mode=clone:stop_duration=0.40`,
+          `settb=1/90000,setpts=${ptsFactor}*(PTS-STARTPTS),framerate=fps=${targetFps}:interp_start=0:interp_end=255:scene=100:flags=0${shutterSuffix},tpad=stop_mode=clone:stop_duration=0.40`,
           "-an",
           "-frames:v",
           String(segRenderFrames),
@@ -2607,7 +2667,8 @@ async function runParallelOpticalFlowSlowMoSegment(params: {
           const readDurSrc = ((leadOutFrames + sl.chunkFrames) / targetFps) * effSpeed + 0.32;
           const mciGraph =
             `settb=1/90000,setpts=${ptsFactor}*(PTS-STARTPTS),` +
-            `minterpolate=fps=${targetFps}:mi_mode=mci:mc_mode=obmc:me_mode=bilat:me=hexbs:mb_size=16:search_param=16:vsbmc=0:scd=none,` +
+            `minterpolate=fps=${targetFps}:mi_mode=mci:mc_mode=obmc:me_mode=bilat:me=hexbs:mb_size=16:search_param=16:vsbmc=0:scd=none` +
+            `${shutterSuffix},` +
             `tpad=stop_mode=clone:stop_duration=0.40,` +
             `trim=start_frame=${leadOutFrames}:end_frame=${leadOutFrames + sl.chunkFrames},setpts=PTS-STARTPTS`;
           await execFileAsync(
@@ -3534,8 +3595,9 @@ async function executeServerClipRenderPipeline(
       // 4b. Super Pro 2-Pass Handheld Stabilization (FPS-Aware VidStab + .trf Outlier Sanitizer + Deshake Fallback)
       let stabPrefix = "";
       let stabTagLabel = "";
+      let segIsMostlyStatic = false;
+      const effectiveSrcFps = effectiveInputPath !== clipPath ? clipStream.fps * 2 : clipStream.fps;
       if (proEdit.stabilizationMode !== "off" && renderSrcDur >= 0.35) {
-        const effectiveSrcFps = effectiveInputPath !== clipPath ? clipStream.fps * 2 : clipStream.fps;
         if (fxCap.hasVidstab) {
           const trfPath = path.join(stagingDir, `stab_seg_${String(i).padStart(3, "0")}.trf`);
           updateState({
@@ -3552,6 +3614,15 @@ async function executeServerClipRenderPipeline(
             frameHeight: clipStream.height,
           });
           if (detected) {
+            if (
+              detected.analysis &&
+              detected.analysis.frameCount >= 8 &&
+              detected.analysis.isMostlyStatic &&
+              detected.analysis.rawShakeRmsPx < 0.35 &&
+              detected.analysis.totalDriftPx < 3.0
+            ) {
+              segIsMostlyStatic = true;
+            }
             const escTrf = escapeFfmpegFilterPath(detected.trfPath);
             const built = buildServerVidstabTransformFilter({
               proEdit,
@@ -3606,23 +3677,27 @@ async function executeServerClipRenderPipeline(
           useCas: fxCap.hasCas,
         },
       );
-      const { preFilter, postFilter, interpolationMode } = buildServerSpeedRampTimingFilter(
-        seg,
-        renderSrcDur,
-        renderOutDur,
-        targetFps,
-        {
-          tailPadSec: tailPadFrames / targetFps,
-          hasFramerate: fxCap.hasFramerate,
-          hasMinterpolate: fxCap.hasMinterpolate,
-          hasTmix: fxCap.hasTmix,
-          usedRife: effectiveInputPath !== clipPath,
-          motionBlurOnRamps: proEdit.motionBlurOnRamps,
-          dynamicCameraMotion: proEdit.dynamicCameraMotion,
-          stabilizationActive: proEdit.stabilizationMode !== "off",
-          segRenderFrames,
-        },
-      );
+      const { preFilter, postFilter, interpolationMode, motionBlurPlan } =
+        buildServerSpeedRampTimingFilter(
+          seg,
+          renderSrcDur,
+          renderOutDur,
+          targetFps,
+          {
+            tailPadSec: tailPadFrames / targetFps,
+            hasFramerate: fxCap.hasFramerate,
+            hasMinterpolate: fxCap.hasMinterpolate,
+            hasTmix: fxCap.hasTmix,
+            usedRife: effectiveInputPath !== clipPath,
+            motionBlurOnRamps: proEdit.motionBlurOnRamps,
+            motionBlurMode: proEdit.motionBlurMode,
+            sourceFps: effectiveSrcFps,
+            isMostlyStatic: segIsMostlyStatic,
+            dynamicCameraMotion: proEdit.dynamicCameraMotion,
+            stabilizationActive: proEdit.stabilizationMode !== "off",
+            segRenderFrames,
+          },
+        );
 
       const segMp4 = path.join(stagingDir, `norm_seg_${String(i).padStart(3, "0")}.mp4`);
       const useComplex = vfBody.includes("[bg]");
@@ -3633,6 +3708,9 @@ async function executeServerClipRenderPipeline(
       if (effectiveInputPath !== clipPath) fxTags.push("RIFE 2×");
       if (interpolationMode === "mci_slowmo") fxTags.push("Slow-Mo MCI");
       else if (interpolationMode === "blur_fastmo") fxTags.push("Fast-Mo Blur");
+      if (motionBlurPlan.active && fxCap.hasTmix && interpolationMode !== "blur_fastmo") {
+        fxTags.push(motionBlurPlan.labelBg);
+      }
       const fxSuffix = fxTags.length > 0 ? ` • ${fxTags.join("+")}` : "";
 
       updateState({
@@ -3648,7 +3726,7 @@ async function executeServerClipRenderPipeline(
           renderSrcDur,
           renderOutDur,
           segRenderFrames,
-          sourceFps: effectiveInputPath !== clipPath ? clipStream.fps * 2 : clipStream.fps,
+          sourceFps: effectiveSrcFps,
           targetFps,
           stabPrefix,
           vfBody,
@@ -3657,6 +3735,8 @@ async function executeServerClipRenderPipeline(
           stagingDir,
           segIdx: i,
           outPath: segMp4,
+          motionBlurPlan,
+          hasTmix: fxCap.hasTmix,
         });
       } else {
         const ffArgs = [

@@ -16,6 +16,7 @@ import type { PrebundledTtsEntry } from "../shared/acoustic-subtitle-aligner";
 import {
   buildZeroDriftTransitionSchedule,
   normalizeProEditConfig,
+  resolveProMotionBlurPlan,
   type ClientTransitionEffectKind,
   type ProEditConfig,
   type TikTokCaptionStyleId,
@@ -3063,6 +3064,59 @@ function applySegmentCutTransition(
   ctx.restore();
 }
 
+function computeClientFrameMotionBlur(params: {
+  proEdit: ProEditConfig;
+  seg: DirectorCutSegment;
+  stabTransform: StabilizedKeyframeTransform | null;
+  instVelocity: number;
+  whipIntensity: number;
+  targetFps: number;
+}): {
+  motionBlurVecUv?: [number, number];
+  temporalShutterAlpha: number;
+} {
+  const { proEdit, seg, stabTransform, instVelocity, whipIntensity, targetFps } = params;
+  const plan = resolveProMotionBlurPlan({
+    mode: proEdit.motionBlurMode,
+    legacyMotionBlurOnRamps: proEdit.motionBlurOnRamps,
+    effSpeed: seg.speed,
+    sourceFps: 30,
+    targetFps,
+    canRamp: Boolean(seg.speedRamp && seg.speedRamp !== "none" && !seg.manualSpeedLocked),
+    hasHumanSpeech: seg.hasHumanSpeech,
+  });
+  if (!plan.active || plan.gpuShutterScale <= 0) {
+    return { temporalShutterAlpha: 0 };
+  }
+  if (plan.edgesOnlyOnRamp && whipIntensity < 0.25 && seg.speed <= 1.15) {
+    return { temporalShutterAlpha: 0 };
+  }
+
+  // Compute physical 180°/270° shutter half-displacement in UV space from stabilized intentional pan velocity
+  const velX = stabTransform?.velXNormPerSec ?? 0;
+  const velY = stabTransform?.velYNormPerSec ?? 0;
+  const shutterFrac = plan.shutterAngleDeg / 360; // 0.50 (180°) or 0.75 (270°)
+  const speedScale = Math.max(0.55, Math.min(2.4, Number.isFinite(instVelocity) ? instVelocity : seg.speed));
+  // Effective half-exposure time (~16ms..25ms scaled smoothly with instant velocity)
+  const dtHalf = (shutterFrac / Math.max(24, targetFps * 0.5)) * 0.55 * speedScale * plan.gpuShutterScale;
+  const vx = Math.max(-0.02, Math.min(0.02, velX * dtHalf));
+  const vy = Math.max(-0.02, Math.min(0.02, velY * dtHalf));
+  const mag = Math.hypot(vx, vy);
+  const motionBlurVecUv: [number, number] | undefined = mag >= 0.00045 ? [vx, vy] : undefined;
+
+  // Lightweight same-clip temporal shutter integration (zero cross-cut leak, smooths moving rims/objects + Slow-Mo)
+  let temporalShutterAlpha = 0;
+  if (plan.mode === "silky_270") {
+    temporalShutterAlpha = seg.speed <= 0.88 ? 0.22 : 0.24;
+  } else if (plan.mode === "cinema_180" || plan.mode === "pro_auto") {
+    temporalShutterAlpha = seg.speed <= 0.88 ? 0.14 : seg.speed > 1.15 ? 0.22 : 0.16;
+  } else if (plan.mode === "ramps_only" && (whipIntensity >= 0.25 || seg.speed > 1.15)) {
+    temporalShutterAlpha = 0.20;
+  }
+
+  return { motionBlurVecUv, temporalShutterAlpha };
+}
+
 async function captureAndDrawGradedVideoFrame(params: {
   ctx: CanvasRenderingContext2D;
   clip: LoadedDirectorClip;
@@ -3074,7 +3128,8 @@ async function captureAndDrawGradedVideoFrame(params: {
   stabilization?: StabilizedKeyframeTransform | null;
   postWarpClarityBoost?: number;
   gradeUniforms: ReturnType<typeof resolveEffectiveColorGrade>;
-  cinemaLutOptions?: { enabled?: boolean; presetId?: string };
+  cinemaLutOptions?: { enabled?: boolean; presetId?: string; motionBlurVecUv?: [number, number] };
+  temporalShutterAlpha?: number;
   gpuGrader: WebGlColorGrader | null;
   stageCanvas: HTMLCanvasElement;
   stageCtx: CanvasRenderingContext2D;
@@ -3097,6 +3152,7 @@ async function captureAndDrawGradedVideoFrame(params: {
     postWarpClarityBoost = 0,
     gradeUniforms,
     cinemaLutOptions,
+    temporalShutterAlpha = 0,
     gpuGrader,
     stageCanvas,
     safetyState,
@@ -3105,6 +3161,14 @@ async function captureAndDrawGradedVideoFrame(params: {
     isNewSegmentBoundary = false,
     abortSignal,
   } = params;
+
+  // Capture same-clip continuity BEFORE updating activeClipLastGoodIndex (guarantees 0% cross-cut ghosting!)
+  const canBlendSameClipShutter = Boolean(
+    temporalShutterAlpha > 0.01 &&
+      !isNewSegmentBoundary &&
+      safetyState.hasLastGradedCleanFrame &&
+      safetyState.activeClipLastGoodIndex === clip.clipIndex,
+  );
 
   // Snapshot outgoing segment's clean graded 1080x1920 frame BEFORE drawing incoming segment!
   if (isNewSegmentBoundary && safetyState.hasLastGradedCleanFrame) {
@@ -3211,14 +3275,23 @@ async function captureAndDrawGradedVideoFrame(params: {
     }
   }
 
-  // Step 2: Run 9-Tap GPU Optical Unsharp Mask & Cinema 3D-LUT Color Grading at exact 1:1 1080x1920 pixel pitch!
+  // Step 2: Run 9-Tap GPU Directional Motion Blur, Optical Unsharp Mask & Cinema 3D-LUT Color Grading at 1:1 1080x1920!
   const effectiveGrade =
     postWarpClarityBoost > 0.005 && gradeUniforms.enabled
       ? { ...gradeUniforms, clarity: Math.min(0.68, gradeUniforms.clarity + postWarpClarityBoost) }
       : gradeUniforms;
+  const hasGpuMotionBlur = Boolean(
+    cinemaLutOptions?.motionBlurVecUv &&
+      Math.hypot(cinemaLutOptions.motionBlurVecUv[0], cinemaLutOptions.motionBlurVecUv[1]) >= 0.0004,
+  );
 
   let usedGpu = false;
-  if (effectiveGrade.enabled && gpuGrader && gpuGrader.ready && !safetyState.gpuBlackoutDetected) {
+  if (
+    (effectiveGrade.enabled || hasGpuMotionBlur) &&
+    gpuGrader &&
+    gpuGrader.ready &&
+    !safetyState.gpuBlackoutDetected
+  ) {
     gpuGrader.resize(W, H);
     const graded = gpuGrader.grade(rawClipCanvas, W, H, effectiveGrade, -1, cinemaLutOptions);
     if (graded) {
@@ -3242,7 +3315,15 @@ async function captureAndDrawGradedVideoFrame(params: {
     }
   }
 
-  // Cache clean graded 1080x1920 frame (prior to HUD/subtitles) for seamless whip-zoom transition into next cut
+  // Step 2b: Same-clip 180°/270° temporal shutter integration (zero cross-cut ghosting, buttery 60fps flow!)
+  if (canBlendSameClipShutter) {
+    ctx.save();
+    ctx.globalAlpha = Math.max(0.05, Math.min(0.28, temporalShutterAlpha));
+    ctx.drawImage(safetyState.lastGradedCleanCanvas, 0, 0, W, H);
+    ctx.restore();
+  }
+
+  // Cache clean graded 1080x1920 frame (prior to HUD/subtitles) for seamless whip-zoom transition & temporal shutter
   safetyState.lastGradedCleanCtx.clearRect(0, 0, W, H);
   safetyState.lastGradedCleanCtx.drawImage(ctx.canvas, 0, 0, W, H);
   safetyState.hasLastGradedCleanFrame = true;
@@ -4319,6 +4400,14 @@ export async function tryRenderWebCodecsMp4(
 
         const activeVision = resolveClipActiveVisionAtTime(clip, srcT);
         const gradeUniforms = resolveEffectiveColorGrade(input.colorGrade, clip, activeVision.zone);
+        const frameBlur = computeClientFrameMotionBlur({
+          proEdit,
+          seg,
+          stabTransform,
+          instVelocity: ramp.instantaneousVelocity,
+          whipIntensity: ramp.whipIntensity,
+          targetFps: activeFps,
+        });
         await captureAndDrawGradedVideoFrame({
           ctx,
           clip,
@@ -4333,7 +4422,9 @@ export async function tryRenderWebCodecsMp4(
           cinemaLutOptions: {
             enabled: proEdit.cinemaLutEnabled,
             presetId: input.colorGrade.preset,
+            motionBlurVecUv: frameBlur.motionBlurVecUv,
           },
+          temporalShutterAlpha: frameBlur.temporalShutterAlpha,
           gpuGrader,
           stageCanvas,
           stageCtx,
@@ -4989,6 +5080,14 @@ export async function renderFallbackMediaRecorder(
 
     const activeVision = resolveClipActiveVisionAtTime(clip, srcT);
     const gradeUniforms = resolveEffectiveColorGrade(input.colorGrade, clip, activeVision.zone);
+    const frameBlur = computeClientFrameMotionBlur({
+      proEdit,
+      seg,
+      stabTransform,
+      instVelocity: ramp.instantaneousVelocity,
+      whipIntensity: ramp.whipIntensity,
+      targetFps: 30,
+    });
     await captureAndDrawGradedVideoFrame({
       ctx: backCtx,
       clip,
@@ -5003,7 +5102,9 @@ export async function renderFallbackMediaRecorder(
       cinemaLutOptions: {
         enabled: proEdit.cinemaLutEnabled,
         presetId: input.colorGrade.preset,
+        motionBlurVecUv: frameBlur.motionBlurVecUv,
       },
+      temporalShutterAlpha: frameBlur.temporalShutterAlpha,
       gpuGrader,
       stageCanvas,
       stageCtx,

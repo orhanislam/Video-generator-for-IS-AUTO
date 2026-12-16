@@ -249,6 +249,7 @@ export class LiveSlowMoCanvasSmoother {
   renderAt(
     overlayCanvas: HTMLCanvasElement,
     nowMs: number = performance.now(),
+    motionBlurStrength = 0,
   ): LiveSlowMoRenderResult {
     if (!this.isReady || !this.prevCanvas || !this.currCanvas) {
       return {
@@ -280,20 +281,26 @@ export class LiveSlowMoCanvasSmoother {
     const visualMediaTimeSec =
       this.prevMediaTimeSec + rawAlpha * Math.max(0, this.currMediaTimeSec - this.prevMediaTimeSec);
 
+    const flowMag = Math.hypot(this.pairDx, this.pairDy);
     const hasFlow = Math.abs(this.pairDx) > 0.35 || Math.abs(this.pairDy) > 0.35;
+    const blurAmt = Math.max(0, Math.min(1, Number.isFinite(motionBlurStrength) ? motionBlurStrength : 0));
+    const applyDirectionalShutter = blurAmt > 0.05 && flowMag >= 0.85;
     ctx.save();
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = "medium";
 
-    if (hasFlow && rawAlpha > 0.015 && rawAlpha < 0.985) {
+    if (hasFlow && (applyDirectionalShutter || (rawAlpha > 0.015 && rawAlpha < 0.985))) {
       const shiftAX = rawAlpha * this.pairDx;
       const shiftAY = rawAlpha * this.pairDy;
       const shiftBX = -(1 - rawAlpha) * this.pairDx;
       const shiftBY = -(1 - rawAlpha) * this.pairDy;
-      const maxX = Math.max(Math.abs(shiftAX), Math.abs(shiftBX));
-      const maxY = Math.max(Math.abs(shiftAY), Math.abs(shiftBY));
+      const blurSpan = applyDirectionalShutter ? 0.30 * blurAmt : 0;
+      const blurOffX = this.pairDx * blurSpan;
+      const blurOffY = this.pairDy * blurSpan;
+      const maxX = Math.max(Math.abs(shiftAX), Math.abs(shiftBX)) + Math.abs(blurOffX);
+      const maxY = Math.max(Math.abs(shiftAY), Math.abs(shiftBY)) + Math.abs(blurOffY);
       const padScale =
-        1 + Math.max(maxX / Math.max(1, this.width), maxY / Math.max(1, this.height)) * 2.05;
+        1 + Math.max(maxX / Math.max(1, this.width), maxY / Math.max(1, this.height)) * 2.08;
       const hw = this.width * 0.5;
       const hh = this.height * 0.5;
 
@@ -301,8 +308,20 @@ export class LiveSlowMoCanvasSmoother {
       ctx.scale(padScale, padScale);
       ctx.globalAlpha = 1;
       ctx.drawImage(this.prevCanvas, -hw + shiftAX, -hh + shiftAY, this.width, this.height);
-      ctx.globalAlpha = rawAlpha;
-      ctx.drawImage(this.currCanvas, -hw + shiftBX, -hh + shiftBY, this.width, this.height);
+      if (rawAlpha > 0.015) {
+        ctx.globalAlpha = rawAlpha;
+        ctx.drawImage(this.currCanvas, -hw + shiftBX, -hh + shiftBY, this.width, this.height);
+      }
+      // Ultra-light GPU-composited directional cinema shutter taps (0 CPU readback, zero lag!)
+      if (applyDirectionalShutter) {
+        const tapAlpha = 0.14 + 0.10 * blurAmt;
+        const primaryCanvas = rawAlpha >= 0.5 ? this.currCanvas : this.prevCanvas;
+        const baseX = rawAlpha >= 0.5 ? shiftBX : shiftAX;
+        const baseY = rawAlpha >= 0.5 ? shiftBY : shiftAY;
+        ctx.globalAlpha = tapAlpha;
+        ctx.drawImage(primaryCanvas, -hw + baseX - blurOffX, -hh + baseY - blurOffY, this.width, this.height);
+        ctx.drawImage(primaryCanvas, -hw + baseX + blurOffX, -hh + baseY + blurOffY, this.width, this.height);
+      }
     } else if (rawAlpha <= 0.015) {
       ctx.globalAlpha = 1;
       ctx.drawImage(this.prevCanvas, 0, 0, this.width, this.height);

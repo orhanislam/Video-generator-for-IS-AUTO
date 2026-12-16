@@ -34,6 +34,7 @@ import {
 } from "../../shared/clip-director-engine";
 import {
   normalizeProEditConfig,
+  resolveProMotionBlurPlan,
   type ProEditConfig,
 } from "../../shared/cinema-pro-fx";
 import { formatShortZoneBadge, PHOTO_SHOT_LABELS_BG } from "../../shared/photo-shot-tags";
@@ -875,7 +876,17 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
                 now,
               );
             }
-            const res = slowMoSmootherRef.current.renderAt(slowCanvas, now);
+            const liveBlurPlan = resolveProMotionBlurPlan({
+              mode: effProEdit.motionBlurMode,
+              legacyMotionBlurOnRamps: effProEdit.motionBlurOnRamps,
+              effSpeed: seg.speed,
+              hasHumanSpeech: seg.hasHumanSpeech,
+            });
+            const res = slowMoSmootherRef.current.renderAt(
+              slowCanvas,
+              now,
+              liveBlurPlan.active ? liveBlurPlan.gpuShutterScale : 0,
+            );
             if (res.painted) {
               slowMoOverlayActiveRef.current = true;
               slowCanvas.style.visibility = "visible";
@@ -899,6 +910,8 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
     },
     [
       clipById,
+      effProEdit.motionBlurMode,
+      effProEdit.motionBlurOnRamps,
       findSegmentIndexAt,
       getVideoEl,
       hideSlowMoOverlay,

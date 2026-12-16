@@ -957,7 +957,7 @@ function testButterSmoothServerFfmpegFilters() {
     transitionIn: "none" as const,
   };
 
-  // Manual 0.5x Slow-Mo with minterpolate available -> bidirectional MCI + AOBMC optical-flow
+  // Manual 0.5x Slow-Mo with minterpolate available -> crash-proof optical-flow MCI + OBMC + hexbs
   const slowMci = buildServerSpeedRampTimingFilter(baseSeg, 2.0, 4.0, 60, {
     hasMinterpolate: true,
     hasFramerate: true,
@@ -965,7 +965,7 @@ function testButterSmoothServerFfmpegFilters() {
   });
   assert.equal(slowMci.interpolationMode, "mci_slowmo");
   assert.ok(
-    slowMci.postFilter.includes("minterpolate=fps=60:mi_mode=mci:mc_mode=aobmc:me_mode=bidir"),
+    slowMci.postFilter.includes("minterpolate=fps=60:mi_mode=mci:mc_mode=obmc:me_mode=bilat:me=hexbs"),
     `Expected optical-flow minterpolate filter, got: ${slowMci.postFilter}`,
   );
   assert.ok(slowMci.preFilter.includes("setpts=2.00000*(PTS-STARTPTS)"));

@@ -811,7 +811,7 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
           if (nowMs - lastRvfcWallMsRef.current > 260) {
             slowMoSmootherRef.current.ingestVideoFrame(v, t, speedNow, nowMs);
           }
-          const res = slowMoSmootherRef.current.renderAt(slowCanvas, nowMs);
+          const res = slowMoSmootherRef.current.renderAt(slowCanvas, nowMs, 0.62);
           if (res.painted) {
             slowCanvas.style.visibility = "visible";
             slowCanvas.style.opacity = "1";

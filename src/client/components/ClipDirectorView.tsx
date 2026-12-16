@@ -46,10 +46,12 @@ import {
   normalizeProEditConfig,
   PRO_TRANSITION_PACK_SPECS,
   TIKTOK_CAPTION_STYLE_SPECS,
+  VIDEO_MOTION_BLUR_SPECS,
   VIDEO_STABILIZATION_SPECS,
   type ProEditConfig,
   type ProTransitionPackId,
   type TikTokCaptionStyleId,
+  type VideoMotionBlurMode,
   type VideoStabilizationMode,
 } from "../../shared/cinema-pro-fx";
 import {
@@ -7355,6 +7357,42 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                       </div>
 
                       <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                        <div>
+                          <div style={{ fontSize: 11.5, fontWeight: 700, color: "#cbd5e1", marginBottom: 4 }}>
+                            💨 Автоматичен Pro Motion Blur (180° / 270° кино затвор — маха ниския FPS ефект):
+                          </div>
+                          <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
+                            {(
+                              ["off", "ramps_only", "pro_auto", "cinema_180", "silky_270"] as VideoMotionBlurMode[]
+                            ).map((modeId) => {
+                              const spec = VIDEO_MOTION_BLUR_SPECS[modeId];
+                              const active = (proEdit.motionBlurMode || "pro_auto") === modeId;
+                              return (
+                                <button
+                                  key={modeId}
+                                  type="button"
+                                  disabled={rendering}
+                                  title={spec.descBg}
+                                  className={`btn btn-sm ${active ? "btn-primary" : "btn-ghost"}`}
+                                  style={{ fontSize: 11.5, padding: "5px 9px" }}
+                                  onClick={() =>
+                                    setProEdit((prev) => ({
+                                      ...prev,
+                                      motionBlurMode: modeId,
+                                      motionBlurOnRamps: modeId !== "off",
+                                    }))
+                                  }
+                                >
+                                  {spec.nameBg}
+                                </button>
+                              );
+                            })}
+                          </div>
+                          <div style={{ fontSize: 11, color: "#94a3b8", marginTop: 4 }}>
+                            {VIDEO_MOTION_BLUR_SPECS[proEdit.motionBlurMode || "pro_auto"].descBg}
+                          </div>
+                        </div>
+
                         <label className="toggle-pill" style={{ fontSize: 12 }}>
                           <input
                             type="checkbox"
@@ -7365,17 +7403,6 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                             }
                           />
                           <span>🎨 Кино 3D .cube LUT + FidelityFX CAS острота (1:1 WebGL/FFmpeg)</span>
-                        </label>
-                        <label className="toggle-pill" style={{ fontSize: 12 }}>
-                          <input
-                            type="checkbox"
-                            disabled={rendering}
-                            checked={proEdit.motionBlurOnRamps}
-                            onChange={(e) =>
-                              setProEdit((prev) => ({ ...prev, motionBlurOnRamps: e.target.checked }))
-                            }
-                          />
-                          <span>💨 180° Cinema Motion Blur при бързите Speed Ramp преходи</span>
                         </label>
                         <label className="toggle-pill" style={{ fontSize: 12 }}>
                           <input

@@ -31,6 +31,13 @@ export type VideoStabilizationMode =
   | "cinema_pro"
   | "tripod_lock";
 
+export type VideoMotionBlurMode =
+  | "off"
+  | "ramps_only"
+  | "pro_auto"
+  | "cinema_180"
+  | "silky_270";
+
 export type TikTokCaptionStyleId = "capcut_pro" | "luxury_glass" | "minimal_editorial";
 
 export interface ProEditConfig {
@@ -47,7 +54,10 @@ export interface ProEditConfig {
   stabilizationAdaptiveZoom: boolean;
   /** High-frequency anti-jello / rolling-shutter damping + post-warp micro-sharpness recovery. */
   stabilizationRollingShutter: boolean;
+  /** Legacy toggle mirrored automatically with `motionBlurMode !== "off"`. */
   motionBlurOnRamps: boolean;
+  /** Automatic Pro 180°/270° Cinema Motion Blur mode (eliminates choppy low-FPS smartphone look!). */
+  motionBlurMode: VideoMotionBlurMode;
   rifeSlowMoEnabled: boolean;
   captionStyle: TikTokCaptionStyleId;
   dynamicCameraMotion: boolean;
@@ -63,6 +73,7 @@ export const DEFAULT_PRO_EDIT_CONFIG: ProEditConfig = {
   stabilizationAdaptiveZoom: true,
   stabilizationRollingShutter: true,
   motionBlurOnRamps: true,
+  motionBlurMode: "pro_auto",
   rifeSlowMoEnabled: true,
   captionStyle: "capcut_pro",
   dynamicCameraMotion: true,
@@ -85,6 +96,13 @@ export function normalizeProEditConfig(
     "cinema_pro",
     "tripod_lock",
   ];
+  const validBlur: VideoMotionBlurMode[] = [
+    "off",
+    "ramps_only",
+    "pro_auto",
+    "cinema_180",
+    "silky_270",
+  ];
   const validCaptions: TikTokCaptionStyleId[] = [
     "capcut_pro",
     "luxury_glass",
@@ -100,6 +118,14 @@ export function normalizeProEditConfig(
   const stabilizationMaxCropPct = Number.isFinite(rawMaxCrop)
     ? Math.round(Math.max(4, Math.min(18, rawMaxCrop)))
     : DEFAULT_PRO_EDIT_CONFIG.stabilizationMaxCropPct;
+
+  const motionBlurMode: VideoMotionBlurMode =
+    raw?.motionBlurMode && validBlur.includes(raw.motionBlurMode)
+      ? raw.motionBlurMode
+      : raw?.motionBlurOnRamps === false
+        ? "off"
+        : DEFAULT_PRO_EDIT_CONFIG.motionBlurMode;
+  const motionBlurOnRamps = motionBlurMode !== "off";
 
   return {
     transitionPack:
@@ -128,10 +154,8 @@ export function normalizeProEditConfig(
       typeof raw?.stabilizationRollingShutter === "boolean"
         ? raw.stabilizationRollingShutter
         : DEFAULT_PRO_EDIT_CONFIG.stabilizationRollingShutter,
-    motionBlurOnRamps:
-      typeof raw?.motionBlurOnRamps === "boolean"
-        ? raw.motionBlurOnRamps
-        : DEFAULT_PRO_EDIT_CONFIG.motionBlurOnRamps,
+    motionBlurOnRamps,
+    motionBlurMode,
     rifeSlowMoEnabled:
       typeof raw?.rifeSlowMoEnabled === "boolean"
         ? raw.rifeSlowMoEnabled
@@ -241,6 +265,221 @@ export const VIDEO_STABILIZATION_SPECS: Record<
     defaultHorizonLock: true,
   },
 };
+
+export interface VideoMotionBlurSpec {
+  id: VideoMotionBlurMode;
+  nameBg: string;
+  shortBg: string;
+  descBg: string;
+  shutterAngleDeg: number;
+}
+
+export const VIDEO_MOTION_BLUR_SPECS: Record<VideoMotionBlurMode, VideoMotionBlurSpec> = {
+  off: {
+    id: "off",
+    nameBg: "Изкл.",
+    shortBg: "Изкл.",
+    descBg: "Без допълнителен motion blur — 100% суров остър затвор на камерата",
+    shutterAngleDeg: 0,
+  },
+  ramps_only: {
+    id: "ramps_only",
+    nameBg: "⚡ Само Ramps",
+    shortBg: "Ramps",
+    descBg: "180° кино blur само при бързите Speed Ramp преходи и Fast-Mo (> 1.15×)",
+    shutterAngleDeg: 180,
+  },
+  pro_auto: {
+    id: "pro_auto",
+    nameBg: "✨ Авто Pro (180°)",
+    shortBg: "Авто Pro",
+    descBg: "Автоматичен 180° кино затвор (120fps суб-кадри + оптичен поток) — маха усещането за ниски FPS, пази лицата и статичните кадри 100% остри",
+    shutterAngleDeg: 180,
+  },
+  cinema_180: {
+    id: "cinema_180",
+    nameBg: "🎬 Кино 180°",
+    shortBg: "Кино 180°",
+    descBg: "Постоянен Холивудски 180° кино затвор върху всички кадри (идеален баланс между острота и копринено движение)",
+    shutterAngleDeg: 180,
+  },
+  silky_270: {
+    id: "silky_270",
+    nameBg: "🧈 Ултра-плавно 270°",
+    shortBg: "270° Silky",
+    descBg: "Максимално маслен 270° TikTok Car Edit motion blur (5-кадрова Гаусова интеграция) — тотално елиминира накъсването при панорами и Slow-Mo",
+    shutterAngleDeg: 270,
+  },
+};
+
+export interface ProMotionBlurPlan {
+  active: boolean;
+  mode: VideoMotionBlurMode;
+  shutterAngleDeg: 0 | 180 | 270;
+  /** Number of temporal sub-frames integrated by `tmix` (0 = disabled, 3 = 180°, 5 = 270°, 7 = extreme Fast-Mo). */
+  tmixFrames: 0 | 3 | 5 | 7;
+  /** Normalized Gaussian shutter kernel weights summing strictly to 1.00. */
+  tmixWeights: string;
+  /** True when normal/ramp clips should oversample to 2× target FPS (e.g. 120fps) BEFORE `tmix` -> `fps=60` to prevent 30fps double-image ghosting! */
+  oversample2xForShutter: boolean;
+  /** When true, only apply `tmix` on the fast entry/exit whip-ramp edges (`ramps_only` mode). */
+  edgesOnlyOnRamp: boolean;
+  /** Normalized strength `[0..1]` for 9-tap WebGL GPU directional motion blur & Live Preview smoother. */
+  gpuShutterScale: number;
+  labelBg: string;
+}
+
+/**
+ * Shared cinema shutter physics engine for Server FFmpeg, WebCodecs GPU, and Live Preview.
+ * Computes the exact zero-ghosting shutter-angle kernel for any segment speed, source FPS,
+ * speech state, and motion profile.
+ */
+export function resolveProMotionBlurPlan(params: {
+  mode?: VideoMotionBlurMode | null;
+  legacyMotionBlurOnRamps?: boolean;
+  effSpeed: number;
+  sourceFps?: number;
+  targetFps?: number;
+  canRamp?: boolean;
+  hasHumanSpeech?: boolean;
+  isMostlyStatic?: boolean;
+  isOpticalFlowSlowMo?: boolean;
+}): ProMotionBlurPlan {
+  const mode: VideoMotionBlurMode =
+    params.mode ??
+    (params.legacyMotionBlurOnRamps === false ? "off" : DEFAULT_PRO_EDIT_CONFIG.motionBlurMode);
+
+  const inactive: ProMotionBlurPlan = {
+    active: false,
+    mode,
+    shutterAngleDeg: 0,
+    tmixFrames: 0,
+    tmixWeights: "",
+    oversample2xForShutter: false,
+    edgesOnlyOnRamp: false,
+    gpuShutterScale: 0,
+    labelBg: "",
+  };
+
+  if (mode === "off" || params.hasHumanSpeech) {
+    return inactive;
+  }
+
+  const speed = Number.isFinite(params.effSpeed) ? params.effSpeed : 1.0;
+  const srcFps = Number.isFinite(params.sourceFps) && (params.sourceFps || 0) > 5 ? params.sourceFps! : 30;
+  const tgtFps = Number.isFinite(params.targetFps) && (params.targetFps || 0) > 5 ? params.targetFps! : 60;
+  const isSlowMo = speed <= 0.88;
+  const isFastMo = speed > 1.15;
+  const isRamp = Boolean(params.canRamp);
+
+  // `ramps_only`: preserve legacy behavior (blur ONLY on Fast-Mo or fast Speed Ramp edges)
+  if (mode === "ramps_only") {
+    if (isFastMo) {
+      const f5 = speed >= 2.15;
+      return {
+        active: true,
+        mode,
+        shutterAngleDeg: 180,
+        tmixFrames: f5 ? 5 : 3,
+        tmixWeights: f5 ? "0.10 0.22 0.36 0.22 0.10" : "0.22 0.56 0.22",
+        oversample2xForShutter: false,
+        edgesOnlyOnRamp: false,
+        gpuShutterScale: f5 ? 0.85 : 0.65,
+        labelBg: "Ramp Blur 180°",
+      };
+    }
+    if (isRamp) {
+      return {
+        active: true,
+        mode,
+        shutterAngleDeg: 180,
+        tmixFrames: 3,
+        tmixWeights: "0.22 0.56 0.22",
+        oversample2xForShutter: false,
+        edgesOnlyOnRamp: true,
+        gpuShutterScale: 0.65,
+        labelBg: "Ramp Blur 180°",
+      };
+    }
+    return inactive;
+  }
+
+  // `pro_auto`: skip stationary tripod/gimbal normal-speed shots to preserve 100% tack-sharp detail
+  if (mode === "pro_auto" && params.isMostlyStatic && !isSlowMo && !isFastMo && !isRamp) {
+    return inactive;
+  }
+
+  const isSilky270 = mode === "silky_270";
+  const shutterAngleDeg: 180 | 270 = isSilky270 ? 270 : 180;
+
+  // 1) Fast-Mo (> 1.15×): pre-decimation shutter integration BEFORE `fps=${targetFps}`
+  if (isFastMo) {
+    if (isSilky270) {
+      const f7 = speed >= 2.05;
+      return {
+        active: true,
+        mode,
+        shutterAngleDeg: 270,
+        tmixFrames: f7 ? 7 : 5,
+        tmixWeights: f7
+          ? "0.06 0.11 0.19 0.28 0.19 0.11 0.06"
+          : "0.10 0.22 0.36 0.22 0.10",
+        oversample2xForShutter: false,
+        edgesOnlyOnRamp: false,
+        gpuShutterScale: f7 ? 1.0 : 0.92,
+        labelBg: "Pro Blur 270°",
+      };
+    }
+    const f5 = speed >= 2.15;
+    return {
+      active: true,
+      mode,
+      shutterAngleDeg: 180,
+      tmixFrames: f5 ? 5 : 3,
+      tmixWeights: f5 ? "0.10 0.22 0.36 0.22 0.10" : "0.22 0.56 0.22",
+      oversample2xForShutter: false,
+      edgesOnlyOnRamp: false,
+      gpuShutterScale: f5 ? 0.85 : 0.68,
+      labelBg: "Pro Blur 180°",
+    };
+  }
+
+  // 2) Slow-Mo (<= 0.88×): post-optical-flow shutter integration directly on synthesized 60 FPS sub-frames
+  //    (zero double-image ghosting because frames are already motion-compensated along optical flow!)
+  if (isSlowMo) {
+    return {
+      active: true,
+      mode,
+      shutterAngleDeg,
+      tmixFrames: isSilky270 ? 5 : 3,
+      tmixWeights: isSilky270
+        ? "0.10 0.22 0.36 0.22 0.10"
+        : "0.20 0.60 0.20",
+      oversample2xForShutter: !params.isOpticalFlowSlowMo && tgtFps >= 50,
+      edgesOnlyOnRamp: false,
+      gpuShutterScale: isSilky270 ? 0.94 : mode === "cinema_180" ? 0.72 : 0.64,
+      labelBg: isSilky270 ? "Pro Blur 270°" : "Pro Blur 180°",
+    };
+  }
+
+  // 3) Speed Ramps & Normal-Speed (24-30 FPS -> 60 FPS):
+  //    Oversample via multi-core SIMD `framerate=fps=120:flags=0` BEFORE `tmix` -> `fps=60` so moving edges
+  //    integrate 8.3ms sub-frames (ZERO 30fps triple-ghosting!) while static car/background stays 100% sharp!
+  const needs2xOversample = srcFps < tgtFps * 0.9 || isRamp || isSilky270;
+  return {
+    active: true,
+    mode,
+    shutterAngleDeg,
+    tmixFrames: isSilky270 ? 5 : 3,
+    tmixWeights: isSilky270
+      ? "0.10 0.22 0.36 0.22 0.10"
+      : "0.22 0.56 0.22",
+    oversample2xForShutter: needs2xOversample,
+    edgesOnlyOnRamp: false,
+    gpuShutterScale: isSilky270 ? 0.96 : isRamp ? 0.74 : mode === "cinema_180" ? 0.68 : 0.56,
+    labelBg: isSilky270 ? "Pro Blur 270°" : "Pro Blur 180°",
+  };
+}
 
 export const TIKTOK_CAPTION_STYLE_SPECS: Record<
   TikTokCaptionStyleId,

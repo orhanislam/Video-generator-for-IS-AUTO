@@ -51,6 +51,10 @@ export interface StabilizedKeyframeTransform {
   angleRad: number;
   /** Border-safe magnification factor (`>= 1.0`, guaranteed zero black corners). */
   zoom: number;
+  /** Stabilized intentional horizontal camera velocity (normalized viewport width / sec) for directional GPU motion blur. */
+  velXNormPerSec?: number;
+  /** Stabilized intentional vertical camera velocity (normalized viewport height / sec) for directional GPU motion blur. */
+  velYNormPerSec?: number;
 }
 
 export interface StabilizationTelemetry {
@@ -1272,12 +1276,19 @@ export function buildStabilizationTrajectoryFromMotions(params: {
     const cropPct = Math.max(0, (1 - 1 / Math.max(1, z)) * 100);
     cropSum += cropPct;
     if (cropPct > cropMax) cropMax = cropPct;
+    const iPrev = Math.max(0, i - 1);
+    const iNext = Math.min(n - 1, i + 1);
+    const dtVel = Math.max(1e-3, timesSec[iNext] - timesSec[iPrev]);
+    const velXNormPerSec = (actualEffectiveX[iNext] - actualEffectiveX[iPrev]) / dtVel;
+    const velYNormPerSec = (actualEffectiveY[iNext] - actualEffectiveY[iPrev]) / dtVel;
     keyframes[i] = {
       tSec: timesSec[i],
       txNorm: rawTx[i],
       tyNorm: rawTy[i],
       angleRad: rawAngle[i],
       zoom: z,
+      velXNormPerSec,
+      velYNormPerSec,
     };
   }
 
@@ -1358,7 +1369,7 @@ export function sampleStabilizedFrameTransform(
   srcSec: number,
 ): StabilizedKeyframeTransform {
   if (!trajectory || trajectory.mode === "off" || trajectory.keyframes.length === 0) {
-    return { tSec: srcSec, txNorm: 0, tyNorm: 0, angleRad: 0, zoom: 1 };
+    return { tSec: srcSec, txNorm: 0, tyNorm: 0, angleRad: 0, zoom: 1, velXNormPerSec: 0, velYNormPerSec: 0 };
   }
   const kfs = trajectory.keyframes;
   const n = kfs.length;
@@ -1386,6 +1397,10 @@ export function sampleStabilizedFrameTransform(
   const tyNorm = monotoneHermite(k0.tyNorm, k1.tyNorm, k2.tyNorm, k3.tyNorm, u);
   const angleRad = monotoneHermite(k0.angleRad, k1.angleRad, k2.angleRad, k3.angleRad, u);
   const interpZoom = k1.zoom + (k2.zoom - k1.zoom) * u;
+  const velXNormPerSec =
+    (k1.velXNormPerSec ?? 0) + ((k2.velXNormPerSec ?? 0) - (k1.velXNormPerSec ?? 0)) * u;
+  const velYNormPerSec =
+    (k1.velYNormPerSec ?? 0) + ((k2.velYNormPerSec ?? 0) - (k1.velYNormPerSec ?? 0)) * u;
   const minSafeZoom =
     computeBorderSafeInscribedZoom(
       txNorm,
@@ -1402,6 +1417,8 @@ export function sampleStabilizedFrameTransform(
     tyNorm,
     angleRad,
     zoom: Math.max(1.0, interpZoom, minSafeZoom),
+    velXNormPerSec,
+    velYNormPerSec,
   };
 }
 
