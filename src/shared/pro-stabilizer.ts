@@ -539,13 +539,17 @@ export function estimateFramePairSimilarityMotion(
   let topSkewW = 0;
   let botSkewSum = 0;
   let botSkewW = 0;
+  const inlierResiduals: number[] = [];
   for (let i = 0; i < totalPatches; i++) {
     const w = weights[i];
     if (w <= 1e-4) continue;
     inlierCount++;
     const o = observations[i];
     const predX = tx + aScale * o.px - bRot * o.py;
+    const predY = ty + bRot * o.px + aScale * o.py;
     const rx = o.ux - predX;
+    const ry = o.uy - predY;
+    inlierResiduals.push(Math.hypot(rx, ry));
     if (o.py < 0) {
       topSkewSum += w * rx;
       topSkewW += w;
@@ -559,7 +563,11 @@ export function estimateFramePairSimilarityMotion(
     topSkewW > 0 && botSkewW > 0 ? topSkewSum / topSkewW - botSkewSum / botSkewW : 0;
 
   const dLogScale = Math.log(Math.max(0.85, Math.min(1.15, 1 + aScale)));
-  const confidence = clamp(inlierCount / Math.max(6, Math.min(16, cols * rows * 0.55)), 0, 1);
+  const countConf = clamp(inlierCount / Math.max(6, Math.min(16, cols * rows * 0.55)), 0, 1);
+  const medInlierRes = inlierResiduals.length > 0 ? medianOf(inlierResiduals) : 4.0;
+  // Attenuate confidence smoothly when inliers disagree (motion blur, rolling reflections, dark paint)
+  const residualQuality = medInlierRes <= 1.35 ? 1.0 : clamp(1.35 / medInlierRes, 0.15, 1.0);
+  const confidence = countConf * residualQuality;
 
   return {
     dx: Number.isFinite(tx) ? tx : 0,
@@ -962,34 +970,34 @@ function resolvePathWeightsForMode(
   if (mode === "cinema_pro") {
     if (axis === "roll") {
       return horizonLock
-        ? { lambda1: 110 * s * f2, lambda2: 1400 * s * f4, lambda3: 650 * s * f6 }
+        ? { lambda1: 55 * s * f2, lambda2: 520 * s * f4, lambda3: 240 * s * f6 }
         : { lambda1: 0, lambda2: 0, lambda3: 0 };
     }
     if (axis === "scale") {
-      return { lambda1: 35 * s * f2, lambda2: 420 * s * f4, lambda3: 140 * s * f6 };
+      return { lambda1: 25 * s * f2, lambda2: 220 * s * f4, lambda3: 80 * s * f6 };
     }
-    // Zero l1 on XY preserves intentional constant-velocity pans with 0.0ms lag while
-    // ultra-strong l2+l3 crushes walking steps & micro hand tremor!
+    // Zero l1 on XY preserves intentional pans & curved car walkarounds with 0ms lag while
+    // crushing 1.5-6Hz walking steps & hand tremor without slamming into the crop limit!
     return {
       lambda1: 0,
-      lambda2: 540 * s * s * f4,
-      lambda3: 980 * s * s * f6,
+      lambda2: 195 * s * s * f4,
+      lambda3: 320 * s * s * f6,
     };
   }
 
   if (mode === "gimbal") {
     if (axis === "roll") {
       return horizonLock
-        ? { lambda1: 45 * s * f2, lambda2: 680 * s * f4, lambda3: 240 * s * f6 }
+        ? { lambda1: 28 * s * f2, lambda2: 320 * s * f4, lambda3: 120 * s * f6 }
         : { lambda1: 0, lambda2: 0, lambda3: 0 };
     }
     if (axis === "scale") {
-      return { lambda1: 15 * s * f2, lambda2: 200 * s * f4, lambda3: 60 * s * f6 };
+      return { lambda1: 12 * s * f2, lambda2: 120 * s * f4, lambda3: 40 * s * f6 };
     }
     return {
       lambda1: 0,
-      lambda2: 240 * s * s * f4,
-      lambda3: 320 * s * s * f6,
+      lambda2: 115 * s * s * f4,
+      lambda3: 150 * s * s * f6,
     };
   }
 
@@ -1142,9 +1150,19 @@ export function buildStabilizationTrajectoryFromMotions(params: {
     let sy = rawStepY[i - 1];
     const st = rawStepTheta[i - 1];
     const conf = clamp(pairMotions[i - 1]?.confidence ?? 0, 0, 1);
-    if (conf < 0.45 && i > 1 && i < n - 1) {
-      const nbX = 0.5 * (rawStepX[i - 2] + rawStepX[i]);
-      const nbY = 0.5 * (rawStepY[i - 2] + rawStepY[i]);
+    if (conf < 0.45 && n >= 4) {
+      const nbX =
+        i === 1
+          ? rawStepX[1]
+          : i === n - 1
+            ? rawStepX[n - 3]
+            : 0.5 * (rawStepX[i - 2] + rawStepX[i]);
+      const nbY =
+        i === 1
+          ? rawStepY[1]
+          : i === n - 1
+            ? rawStepY[n - 3]
+            : 0.5 * (rawStepY[i - 2] + rawStepY[i]);
       const blend = clamp(conf / 0.45, 0, 1);
       sx = nbX * (1 - blend) + sx * blend;
       sy = nbY * (1 - blend) + sy * blend;

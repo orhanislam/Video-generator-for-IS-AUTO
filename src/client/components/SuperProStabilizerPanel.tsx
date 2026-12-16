@@ -6,7 +6,6 @@ import {
   type VideoStabilizationMode,
 } from "../../shared/cinema-pro-fx";
 import {
-  computeBorderSafeInscribedZoom,
   sampleStabilizedFrameTransform,
   type ClipStabilizationTrajectory,
 } from "../../shared/pro-stabilizer";
@@ -125,6 +124,16 @@ export const SuperProStabilizerPanel: React.FC<SuperProStabilizerPanelProps> = (
     });
   }, [rawMotion, proEdit, activeClip?.hasHumanSpeech]);
 
+  // Smooth CSS `<video>` preview trajectory solved directly for the 9:16 CSS box (`availXFactor = 1.0`)
+  // so 16:9 landscape clips NEVER suffer per-frame zoom pumping in Before/After preview!
+  const cssPreviewTrajectory: ClipStabilizationTrajectory | null = useMemo(() => {
+    if (!rawMotion || proEdit.stabilizationMode === "off") return null;
+    return solveSegmentStabilizationFromRaw(rawMotion, proEdit, {
+      hasHumanSpeech: Boolean(activeClip?.hasHumanSpeech),
+      availXFactor: 1.0,
+    });
+  }, [rawMotion, proEdit, activeClip?.hasHumanSpeech]);
+
   const handleAnalyzeActiveClip = useCallback(async () => {
     if (!activeClip || analyzing || disabled) return;
     setAnalyzing(true);
@@ -182,11 +191,18 @@ export const SuperProStabilizerPanel: React.FC<SuperProStabilizerPanelProps> = (
     const v = compareVideoRef.current;
     if (v) {
       v.src = url;
-      v.currentTime = clipStartSec;
-      void v.play().then(
-        () => setComparePlaying(true),
-        () => setComparePlaying(false),
-      );
+      v.load();
+      const onMeta = () => {
+        try {
+          v.currentTime = clipStartSec;
+        } catch {}
+        void v.play().then(
+          () => setComparePlaying(true),
+          () => setComparePlaying(false),
+        );
+      };
+      v.addEventListener("loadedmetadata", onMeta, { once: true });
+      if (v.readyState >= 1) onMeta();
     }
 
     return () => {
@@ -219,12 +235,9 @@ export const SuperProStabilizerPanel: React.FC<SuperProStabilizerPanelProps> = (
           v.currentTime = clipStartSec;
         } catch {}
       }
-      if (compareShowStab && solvedTrajectory) {
-        const sample = sampleStabilizedFrameTransform(solvedTrajectory, mediaT);
-        const cssZoom = Math.max(
-          sample.zoom,
-          computeBorderSafeInscribedZoom(sample.txNorm, sample.tyNorm, sample.angleRad, 9 / 16, 1.0, 1.0) * 1.003,
-        );
+      if (compareShowStab && cssPreviewTrajectory) {
+        const sample = sampleStabilizedFrameTransform(cssPreviewTrajectory, mediaT);
+        const cssZoom = sample.zoom * 1.005;
         const deg = (sample.angleRad * 180) / Math.PI;
         v.style.transform = `scale(${cssZoom.toFixed(4)}) rotate(${deg.toFixed(3)}deg) translate3d(${(sample.txNorm * 100).toFixed(3)}%, ${(sample.tyNorm * 100).toFixed(3)}%, 0)`;
       } else {
@@ -237,13 +250,32 @@ export const SuperProStabilizerPanel: React.FC<SuperProStabilizerPanelProps> = (
       cancelVideoFrameCallback?: (id: number) => void;
     };
     let rvfcId = 0;
-    if (typeof anyV.requestVideoFrameCallback === "function") {
+    const armRvfc = () => {
+      if (!active || typeof anyV.requestVideoFrameCallback !== "function") return;
+      if (rvfcId) {
+        try {
+          anyV.cancelVideoFrameCallback?.(rvfcId);
+        } catch {}
+        rvfcId = 0;
+      }
       const onFrame = (_now: number, meta: { mediaTime: number }) => {
         if (!active) return;
         applyAt(meta.mediaTime);
         rvfcId = anyV.requestVideoFrameCallback!(onFrame);
       };
       rvfcId = anyV.requestVideoFrameCallback(onFrame);
+    };
+
+    const onVideoReady = () => {
+      if (!active) return;
+      if (v.readyState >= 2) applyAt(v.currentTime);
+      armRvfc();
+    };
+
+    if (typeof anyV.requestVideoFrameCallback === "function") {
+      armRvfc();
+      v.addEventListener("loadeddata", onVideoReady);
+      v.addEventListener("seeked", onVideoReady);
       if (v.readyState >= 2) applyAt(v.currentTime);
     } else {
       const tick = () => {
@@ -256,6 +288,8 @@ export const SuperProStabilizerPanel: React.FC<SuperProStabilizerPanelProps> = (
 
     return () => {
       active = false;
+      v.removeEventListener("loadeddata", onVideoReady);
+      v.removeEventListener("seeked", onVideoReady);
       if (rvfcId) {
         try {
           anyV.cancelVideoFrameCallback?.(rvfcId);
@@ -266,7 +300,7 @@ export const SuperProStabilizerPanel: React.FC<SuperProStabilizerPanelProps> = (
         compareRafRef.current = null;
       }
     };
-  }, [compareOpen, compareShowStab, solvedTrajectory, clipStartSec, clipEndSec, rawMotion?.endSec]);
+  }, [compareOpen, compareShowStab, cssPreviewTrajectory, clipStartSec, clipEndSec, rawMotion?.endSec]);
 
   const activeSpec = VIDEO_STABILIZATION_SPECS[proEdit.stabilizationMode];
 

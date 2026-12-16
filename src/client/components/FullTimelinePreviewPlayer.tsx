@@ -46,7 +46,7 @@ import {
 } from "../../shared/shot-plan";
 import type { CarListing, WordTiming } from "../../shared/types";
 import { releaseVideoElementDecoder, type LoadedDirectorClip } from "../clip-analyzer";
-import { computeBorderSafeInscribedZoom } from "../../shared/pro-stabilizer";
+import { LiveSlowMoCanvasSmoother } from "../live-slowmo-smoother";
 import {
   findBestCachedRawMotionForClip,
   prepareTimelineStabilizationMapInBrowser,
@@ -274,12 +274,32 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
   const stabAbortRef = useRef<AbortController | null>(null);
   const videoARef = useRef<HTMLVideoElement | null>(null);
   const videoBRef = useRef<HTMLVideoElement | null>(null);
+  const slowMoCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const slowMoSmootherRef = useRef<LiveSlowMoCanvasSmoother | null>(null);
+  const slowMoOverlayActiveRef = useRef<boolean>(false);
+  const lastRvfcMediaTimeRef = useRef<[number, number]>([-1, -1]);
+  const lastRvfcWallMsRef = useRef<[number, number]>([0, 0]);
+  const applyLiveVideoTransformRef = useRef<(slot: 0 | 1, mediaTimeOverrideSec?: number) => void>(
+    () => {},
+  );
   const slotMetaRef = useRef<[VideoSlotMeta, VideoSlotMeta]>([
     createEmptySlotMeta(),
     createEmptySlotMeta(),
   ]);
   const activeSlotRef = useRef<0 | 1>(0);
   const activeSegIdxRef = useRef<number>(-1);
+
+  const hideSlowMoOverlay = useCallback((resetBuffer = false) => {
+    slowMoOverlayActiveRef.current = false;
+    if (resetBuffer) {
+      slowMoSmootherRef.current?.reset();
+    }
+    const c = slowMoCanvasRef.current;
+    if (c) {
+      c.style.opacity = "0";
+      c.style.visibility = "hidden";
+    }
+  }, []);
 
   const scrubberRef = useRef<HTMLDivElement | null>(null);
   const stripCardRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -519,6 +539,11 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
         const clampedTarget = clamp(desired, 0, Math.max(0, dur - 0.04));
         if (Math.abs(video.currentTime - clampedTarget) <= 0.45) {
           curMeta.pendingSeekSec = null;
+          lastRvfcMediaTimeRef.current[slot] = video.currentTime;
+          if (slot === activeSlotRef.current) {
+            hideSlowMoOverlay(true);
+            applyLiveVideoTransformRef.current(slot, video.currentTime);
+          }
           tryStartActivePlaybackIfReady();
         } else if (!video.seeking) {
           // Stale `seeked` event from initial 0.0s load on iOS Safari — re-issue seek to real target!
@@ -530,24 +555,69 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
         }
       };
 
+      lastRvfcMediaTimeRef.current[slot] = -1;
+      lastRvfcWallMsRef.current[slot] = 0;
+
       video.addEventListener("loadedmetadata", applyPendingSeek);
       video.addEventListener("loadeddata", applyPendingSeek);
       video.addEventListener("canplay", applyPendingSeek);
       video.addEventListener("seeked", onSeeked);
+
+      video.src = nextUrl;
+      video.load();
+
+      // CRITICAL: Bind `requestVideoFrameCallback` AFTER `video.load()` (because `video.load()`
+      // cancels any pre-existing rVFC callbacks on Shot #1 in Safari/Chrome!).
+      const anyVideo = video as HTMLVideoElement & {
+        requestVideoFrameCallback?: (cb: (now: number, meta: { mediaTime: number }) => void) => number;
+        cancelVideoFrameCallback?: (id: number) => void;
+      };
+      let rvfcCancelled = false;
+      let rvfcHandleId = 0;
+      if (typeof anyVideo.requestVideoFrameCallback === "function") {
+        const onRvfcFrame = (nowMs: number, meta: { mediaTime: number }) => {
+          if (rvfcCancelled || slotMetaRef.current[slot].blobUrl !== nextUrl) return;
+          lastRvfcMediaTimeRef.current[slot] = meta.mediaTime;
+          lastRvfcWallMsRef.current[slot] = nowMs;
+          if (slot === activeSlotRef.current) {
+            if (isPlayingRef.current && video.playbackRate < 0.88 && !video.paused) {
+              if (!slowMoSmootherRef.current) {
+                slowMoSmootherRef.current = new LiveSlowMoCanvasSmoother(720);
+              }
+              slowMoSmootherRef.current.ingestVideoFrame(
+                video,
+                meta.mediaTime,
+                video.playbackRate,
+                nowMs,
+              );
+            }
+            if (!slowMoOverlayActiveRef.current) {
+              applyLiveVideoTransformRef.current(slot, meta.mediaTime);
+            }
+          }
+          rvfcHandleId = anyVideo.requestVideoFrameCallback!(onRvfcFrame);
+        };
+        rvfcHandleId = anyVideo.requestVideoFrameCallback(onRvfcFrame);
+      }
+
       nextMeta.cleanupListeners = () => {
+        rvfcCancelled = true;
+        if (rvfcHandleId) {
+          try {
+            anyVideo.cancelVideoFrameCallback?.(rvfcHandleId);
+          } catch {}
+        }
         video.removeEventListener("loadedmetadata", applyPendingSeek);
         video.removeEventListener("loadeddata", applyPendingSeek);
         video.removeEventListener("canplay", applyPendingSeek);
         video.removeEventListener("seeked", onSeeked);
       };
 
-      video.src = nextUrl;
-      video.load();
       if (video.readyState >= 1) {
         applyPendingSeek();
       }
     },
-    [getVideoEl, issueSlotSeek],
+    [getVideoEl, hideSlowMoOverlay, issueSlotSeek],
   );
 
   const syncVideosForTime = useCallback(
@@ -567,6 +637,7 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
           vA?.pause();
           vB?.pause();
         } catch {}
+        hideSlowMoOverlay(true);
         activeSegIdxRef.current = segIdx;
         return;
       }
@@ -574,6 +645,9 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
       const seg = segments[segIdx];
       const clip = clipById.get(seg.clipId);
       if (!clip) return;
+
+      const segChanged = activeSegIdxRef.current !== segIdx;
+      activeSegIdxRef.current = segIdx;
 
       const localT = Math.max(0, t - seg.outStart);
       const ramp = evaluateCinemaSpeedRamp(seg, localT);
@@ -635,9 +709,9 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
         } catch {}
 
         const curMeta = slotMetaRef.current[curSlot];
-        const segChanged = activeSegIdxRef.current !== segIdx;
 
         if (segChanged || explicitSeek) {
+          hideSlowMoOverlay(true);
           const farFromTarget =
             activeVideo.readyState < 2 || Math.abs(activeVideo.currentTime - targetSrcT) > 0.3;
           if (farFromTarget && !activeVideo.paused) {
@@ -647,6 +721,7 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
           }
           issueSlotSeek(curSlot, activeVideo, targetSrcT, effectiveClipDur, farFromTarget || explicitSeek);
         } else if (!shouldPlay) {
+          hideSlowMoOverlay(true);
           // Paused or scrubbing: seek cleanly without aborting an in-flight seek toward the same position
           issueSlotSeek(curSlot, activeVideo, targetSrcT, effectiveClipDur, false);
         } else {
@@ -690,19 +765,51 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
               } catch {}
             });
           }
-        } else if (!activeVideo.paused) {
-          try {
-            activeVideo.pause();
-          } catch {}
+
+          // Butter-smooth 60 FPS motion-compensated Slow-Mo canvas synthesis whenever playbackRate < 0.88x
+          const slowCanvas = slowMoCanvasRef.current;
+          if (targetRate < 0.88 && slowCanvas && !activeVideo.paused && activeVideo.readyState >= 2) {
+            const nowMs = performance.now();
+            if (!slowMoSmootherRef.current) {
+              slowMoSmootherRef.current = new LiveSlowMoCanvasSmoother(720);
+            }
+            // Fallback ingest for browsers without requestVideoFrameCallback
+            if (nowMs - lastRvfcWallMsRef.current[curSlot] > 260) {
+              slowMoSmootherRef.current.ingestVideoFrame(
+                activeVideo,
+                activeVideo.currentTime,
+                targetRate,
+                nowMs,
+              );
+            }
+            const res = slowMoSmootherRef.current.renderAt(slowCanvas, nowMs);
+            if (res.painted) {
+              const entP = seg.transitionIn !== "none" ? clamp(localT / 0.22, 0, 1) : 1;
+              slowMoOverlayActiveRef.current = true;
+              slowCanvas.style.visibility = "visible";
+              slowCanvas.style.opacity = String(Math.max(0.25, entP));
+              applyLiveVideoTransformRef.current(curSlot, res.visualMediaTimeSec);
+            } else {
+              hideSlowMoOverlay(false);
+            }
+          } else {
+            hideSlowMoOverlay(targetRate >= 0.88);
+          }
+        } else {
+          hideSlowMoOverlay(true);
+          if (!activeVideo.paused) {
+            try {
+              activeVideo.pause();
+            } catch {}
+          }
         }
       }
-
-      activeSegIdxRef.current = segIdx;
     },
     [
       clipById,
       findSegmentIndexAt,
       getVideoEl,
+      hideSlowMoOverlay,
       issueSlotSeek,
       loadClipIntoSlot,
       outroEnabled,
@@ -889,12 +996,13 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
   const pauseFullPlayback = useCallback(() => {
     playSessionIdRef.current++;
     stopScheduledAudio();
+    hideSlowMoOverlay(true);
     try {
       videoARef.current?.pause();
       videoBRef.current?.pause();
     } catch {}
     setIsPlaying(false);
-  }, [stopScheduledAudio]);
+  }, [hideSlowMoOverlay, stopScheduledAudio]);
 
   const startFullPlayback = useCallback(
     async (fromSec?: number) => {
@@ -995,6 +1103,8 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
         rafRef.current = null;
       }
       stopScheduledAudio();
+      slowMoSmootherRef.current?.dispose();
+      slowMoSmootherRef.current = null;
       if (audioCtxRef.current) {
         try {
           void audioCtxRef.current.close();
@@ -1193,7 +1303,9 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
     }
     const hydrated = new Map<number, ClipStabilizationTrajectory>();
     for (const seg of segments) {
-      const clip = clips[seg.clipIndex];
+      // ALWAYS match by `seg.clipId` first so Shot #1 / Engine Intro / reordered clips NEVER grab the wrong clip!
+      const clip =
+        clipById.get(seg.clipId) ?? clips.find((c) => c.clipIndex === seg.clipIndex);
       if (!clip) continue;
       const raw = findBestCachedRawMotionForClip(clip, seg.startSec, seg.endSec);
       if (raw) {
@@ -1201,12 +1313,14 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
           seg.idx,
           solveSegmentStabilizationFromRaw(raw, effProEdit, {
             hasHumanSpeech: seg.hasHumanSpeech,
+            // CSS `<video>` is clipped to its 9:16 box -> solve border-safe zoom smoothly at availX=1.0 (zero zoom pumping!)
+            availXFactor: 1.0,
           }),
         );
       }
     }
     setLiveStabMap(hydrated);
-  }, [clips, effProEdit, segments]);
+  }, [clipById, clips, effProEdit, segments]);
 
   useEffect(() => {
     return () => {
@@ -1227,6 +1341,7 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
         segments,
         clips,
         proEdit: effProEdit,
+        availXFactor: 1.0,
         abortSignal: ctrl.signal,
         onProgress: (idx, total) => {
           setStabAnalyzeText(`Стабилизатор ${idx + 1}/${total}...`);
@@ -1274,6 +1389,7 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
     (slot: 0 | 1, mediaTimeOverrideSec?: number) => {
       const el = slot === 0 ? videoARef.current : videoBRef.current;
       if (!el) return;
+      const slowCanvas = slot === activeSlotRef.current ? slowMoCanvasRef.current : null;
 
       if (activeSlotRef.current !== slot) {
         el.style.transform = "none";
@@ -1284,6 +1400,7 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
       const seg = curSegIdx >= 0 ? segmentsRef.current[curSegIdx] ?? null : null;
       if (!seg) {
         el.style.transform = "none";
+        if (slowCanvas) slowCanvas.style.transform = "none";
         return;
       }
 
@@ -1302,69 +1419,50 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
           : null;
 
       if (!traj) {
-        el.style.transform = `scale(${kbScale.toFixed(4)})`;
+        const plainTf = `scale(${kbScale.toFixed(4)})`;
+        el.style.transform = plainTf;
+        if (slowCanvas) slowCanvas.style.transform = plainTf;
         return;
       }
 
-      // CRITICAL: Sample using the EXACT hardware video frame timestamp (`meta.mediaTime` or `el.currentTime`),
-      // NEVER the up-to-450ms-drifted React timeline clock — prevents phase-lag constructive wobble!
+      // CRITICAL: While playing, NEVER slide a frozen 30fps / Slow-Mo video frame using continuous
+      // `el.currentTime` between decoded frames! Lock strictly to the exact hardware-painted frame's
+      // `lastRvfcMediaTimeRef` (or explicit `mediaTimeOverrideSec` from rVFC / Slow-Mo synthesizer).
+      const now = performance.now();
+      const rvfcAlive =
+        isPlayingRef.current &&
+        lastRvfcMediaTimeRef.current[slot] >= 0 &&
+        now - lastRvfcWallMsRef.current[slot] < 480;
       const exactFrameT =
         typeof mediaTimeOverrideSec === "number" && Number.isFinite(mediaTimeOverrideSec)
           ? mediaTimeOverrideSec
-          : Number.isFinite(el.currentTime) && el.readyState >= 1
-            ? el.currentTime
-            : ramp.srcT;
+          : rvfcAlive
+            ? lastRvfcMediaTimeRef.current[slot]
+            : Number.isFinite(el.currentTime) && el.readyState >= 1
+              ? el.currentTime
+              : ramp.srcT;
       const s = sampleStabilizedFrameTransform(traj, exactFrameT);
-      const cssSafeZoom = Math.max(
-        s.zoom,
-        computeBorderSafeInscribedZoom(s.txNorm, s.tyNorm, s.angleRad, 9 / 16, 1.0, 1.0) * 1.003,
-      );
-      const totalScale = kbScale * cssSafeZoom;
+      // Trajectory was solved directly for CSS `availXFactor = 1.0`, so `s.zoom` is already
+      // smoothly enveloped & border-safe with ZERO per-frame zoom pumping!
+      const totalScale = kbScale * s.zoom * 1.005;
       const deg = (s.angleRad * 180) / Math.PI;
       // Exact scale -> rotate -> translate3d order cancels pixel shake 100% regardless of zoom factor!
-      el.style.transform = `scale(${totalScale.toFixed(4)}) rotate(${deg.toFixed(3)}deg) translate3d(${(s.txNorm * 100).toFixed(3)}%, ${(s.tyNorm * 100).toFixed(3)}%, 0)`;
+      const tf = `scale(${totalScale.toFixed(4)}) rotate(${deg.toFixed(3)}deg) translate3d(${(s.txNorm * 100).toFixed(3)}%, ${(s.tyNorm * 100).toFixed(3)}%, 0)`;
+      el.style.transform = tf;
+      if (slowCanvas) slowCanvas.style.transform = tf;
     },
     [],
   );
 
-  // Sync DOM transform on every React frame tick, scrub, segment jump, or Before/After toggle
+  applyLiveVideoTransformRef.current = applyLiveVideoTransformToDom;
+
+  // Sync DOM transform on scrub, pause, segment jump, or Before/After toggle (skip overwriting
+  // active 60 FPS Slow-Mo sub-frame transforms while playing!)
   useEffect(() => {
+    if (isPlayingRef.current && slowMoOverlayActiveRef.current) return;
     applyLiveVideoTransformToDom(0);
     applyLiveVideoTransformToDom(1);
   }, [applyLiveVideoTransformToDom, activeSlot, activeSegIdx, currentTime, liveStabEnabled, liveStabMap, kenBurnsScale]);
-
-  // Attach hardware-exact `requestVideoFrameCallback` to both video slots so every decoded frame
-  // receives its exact `mediaTime` stabilization transform synchronously BEFORE browser paint!
-  useEffect(() => {
-    const cleanups: Array<() => void> = [];
-    const bindSlot = (slot: 0 | 1, el: HTMLVideoElement | null) => {
-      if (!el) return;
-      const anyEl = el as HTMLVideoElement & {
-        requestVideoFrameCallback?: (cb: (now: number, meta: { mediaTime: number }) => void) => number;
-        cancelVideoFrameCallback?: (id: number) => void;
-      };
-      if (typeof anyEl.requestVideoFrameCallback !== "function") return;
-      let cancelled = false;
-      let handleId = 0;
-      const onFrame = (_now: number, meta: { mediaTime: number }) => {
-        if (cancelled) return;
-        applyLiveVideoTransformToDom(slot, meta.mediaTime);
-        handleId = anyEl.requestVideoFrameCallback!(onFrame);
-      };
-      handleId = anyEl.requestVideoFrameCallback(onFrame);
-      cleanups.push(() => {
-        cancelled = true;
-        try {
-          anyEl.cancelVideoFrameCallback?.(handleId);
-        } catch {}
-      });
-    };
-    bindSlot(0, videoARef.current);
-    bindSlot(1, videoBRef.current);
-    return () => {
-      for (const fn of cleanups) fn();
-    };
-  }, [applyLiveVideoTransformToDom]);
 
   const videoObjectPos = activeSeg
     ? `${Math.round(clamp(activeSeg.cropXRatio ?? 0.5, 0.1, 0.9) * 100)}% ${Math.round(clamp(activeSeg.cropYRatio ?? 0.52, 0.2, 0.8) * 100)}%`
@@ -1572,6 +1670,21 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
                 style={{
                   opacity: !isOutroActive && activeSlot === 1 ? Math.max(0.25, enterProgress) : 0,
                   zIndex: activeSlot === 1 ? 2 : 1,
+                  filter: cssGrade.filter,
+                  objectPosition: videoObjectPos,
+                }}
+              />
+              {/* 60 FPS Motion-Compensated Live Slow-Mo Overlay (active only when playing < 0.88x) */}
+              <canvas
+                ref={slowMoCanvasRef}
+                className="full-player-video"
+                aria-hidden="true"
+                style={{
+                  opacity: 0,
+                  visibility: "hidden",
+                  zIndex: 3,
+                  pointerEvents: "none",
+                  transition: "none",
                   filter: cssGrade.filter,
                   objectPosition: videoObjectPos,
                 }}

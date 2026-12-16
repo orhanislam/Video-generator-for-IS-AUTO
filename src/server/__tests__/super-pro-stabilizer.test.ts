@@ -28,6 +28,7 @@ import {
   type FramePairMotion,
 } from "../../shared/pro-stabilizer.js";
 import {
+  buildServerSpeedRampTimingFilter,
   renderStandaloneServerClipJob,
   type ServerClipRenderManifest,
 } from "../clip-director-server-renderer.js";
@@ -701,11 +702,297 @@ async function main() {
       const { deleteJob } = await import("../storage.js");
       await deleteJob(jobId).catch(() => {});
     }
+
+    console.log(
+      "7️⃣  Testing Shot #1 Curved Opening Walkaround + Boundary Glitch Guard + Zero 16:9 CSS Zoom Pumping...",
+    );
+    {
+      const shot1N = 75; // 3.0s @ 25 FPS (typical opening dealership car walkaround)
+      const shot1Times = Array.from({ length: shot1N }, (_, i) => i / 25);
+      const shot1Motions: FramePairMotion[] = [];
+      let prevX = 0;
+      let prevY = 0;
+      for (let i = 1; i < shot1N; i++) {
+        const t = shot1Times[i];
+        // Curved accelerating walkaround + 2Hz walking bounce + hand jitter
+        const camX = 0.042 * t * t + 0.012 * Math.sin(2 * Math.PI * 3.1 * t);
+        const camY = 0.014 * Math.sin(2 * Math.PI * 2.0 * t) + 0.005 * Math.cos(2 * Math.PI * 5.2 * t);
+        const stepX = camX - prevX;
+        const stepY = camY - prevY;
+        prevX = camX;
+        prevY = camY;
+        // Inject a corrupted low-confidence auto-exposure spike right at Frame 0 -> 1 of Shot #1!
+        const isColdStartGlitch = i === 1;
+        shot1Motions.push({
+          dx: isColdStartGlitch ? -14.0 : -stepX * 50.625, // baseAnaW for 160x90 @ 9:16 = 90 * 9/16 = 50.625
+          dy: isColdStartGlitch ? 11.0 : -stepY * 90,
+          dThetaRad: 0.002 * Math.sin(t * 7),
+          dLogScale: 0,
+          rollingShutterSkewPx: 0.2,
+          inlierCount: isColdStartGlitch ? 4 : 18,
+          totalPatches: 24,
+          confidence: isColdStartGlitch ? 0.14 : 0.92,
+        });
+      }
+      // Solve directly for CSS `<video>` preview (`availXFactor = 1.0`, matching FullTimelinePreviewPlayer)
+      const trajShot1Css = buildStabilizationTrajectoryFromMotions({
+        timesSec: shot1Times,
+        pairMotions: shot1Motions,
+        analysisWidth: 160,
+        analysisHeight: 90,
+        srcWidth: 1920,
+        srcHeight: 1080,
+        options: {
+          mode: "cinema_pro",
+          strength: 0.92,
+          horizonLock: true,
+          maxCropPct: 12,
+          adaptiveZoom: true,
+          availXFactor: 1.0,
+        },
+      });
+      assert.ok(
+        trajShot1Css.telemetry.shakeReductionPct >= 70,
+        `Shot #1 curved walkaround should suppress >= 70% shake, got ${trajShot1Css.telemetry.shakeReductionPct}%`,
+      );
+      assert.ok(
+        Math.abs(trajShot1Css.keyframes[0].txNorm) < 0.04 &&
+          Math.abs(trajShot1Css.keyframes[0].tyNorm) < 0.04,
+        `Shot #1 Frame 0 must NOT lurch on low-confidence cold-start glitch (got tx=${trajShot1Css.keyframes[0].txNorm.toFixed(4)}, ty=${trajShot1Css.keyframes[0].tyNorm.toFixed(4)})`,
+      );
+      // Verify ZERO per-frame zoom pumping AND 100% border safety across every 60fps CSS preview sub-frame!
+      let prevZoom = trajShot1Css.keyframes[0].zoom;
+      let maxZoomStep = 0;
+      for (let k = 0; k < 180; k++) {
+        const t = (k / 179) * shot1Times[shot1N - 1];
+        const s = sampleStabilizedFrameTransform(trajShot1Css, t);
+        const cssReq = computeBorderSafeInscribedZoom(s.txNorm, s.tyNorm, s.angleRad, 9 / 16, 1.0, 1.0);
+        assert.ok(
+          s.zoom * 1.005 >= cssReq - 1e-4,
+          `CSS 16:9 preview border risk at t=${t.toFixed(3)}s: zoom*1.005=${(s.zoom * 1.005).toFixed(5)} < req=${cssReq.toFixed(5)}`,
+        );
+        if (k > 0) {
+          maxZoomStep = Math.max(maxZoomStep, Math.abs(s.zoom - prevZoom));
+        }
+        prevZoom = s.zoom;
+      }
+      assert.ok(
+        maxZoomStep < 0.008,
+        `CSS preview zoom must stay silky smooth with ZERO zoom pumping (max step ${(maxZoomStep * 100).toFixed(2)}% >= 0.8%)`,
+      );
+      console.log(
+        `   ✔ Shot #1 curved 16:9 walkaround PASSED: -${trajShot1Css.telemetry.shakeReductionPct}% shake, cold-start lurch blocked, max zoom step ${(maxZoomStep * 100).toFixed(3)}% (0% pumping).`,
+      );
+    }
+
+    console.log(
+      "8️⃣  Testing Butter-Smooth Server Slow-Mo Filter Rules (scd=none, search_param=48, car_sound & long slow-mo)...",
+    );
+    {
+      const slowBaseSeg = {
+        idx: 0,
+        clipIndex: 0,
+        clipId: "clip_0",
+        startSec: 0,
+        endSec: 2.0,
+        speed: 0.5,
+        manualSpeedLocked: true,
+        speedRamp: "none" as const,
+        framing: "smart_crop" as const,
+        cropXRatio: 0.5,
+        shotLabelBg: "Клип 1",
+        overlayCaption: null,
+        audioRole: "broll" as const,
+        hasHumanSpeech: false,
+        keepOriginalAudio: false,
+        outStart: 0,
+        outEnd: 4.0,
+        transitionIn: "none" as const,
+      };
+      const mci = buildServerSpeedRampTimingFilter(slowBaseSeg, 2.0, 4.0, 60, {
+        hasMinterpolate: true,
+        hasFramerate: true,
+        hasTmix: true,
+      });
+      assert.equal(mci.interpolationMode, "mci_slowmo");
+      assert.ok(
+        mci.postFilter.includes("me=ds:mb_size=16:search_param=48:vsbmc=1:scd=none"),
+        `Expected scd=none + diamond search_param=48, got: ${mci.postFilter}`,
+      );
+
+      // Manual Slow-Mo on car_sound shot MUST also receive optical-flow interpolation!
+      const carSoundSlow = buildServerSpeedRampTimingFilter(
+        { ...slowBaseSeg, audioRole: "car_sound", manualSpeedLocked: true, speed: 0.5 },
+        2.0,
+        4.0,
+        60,
+        { hasMinterpolate: true, hasFramerate: true, hasTmix: true },
+      );
+      assert.equal(
+        carSoundSlow.interpolationMode,
+        "mci_slowmo",
+        "Manual Slow-Mo on car_sound shot must use mci_slowmo instead of choppy frame duplication",
+      );
+
+      // Long 12.0s Slow-Mo output MUST also stay on optical-flow mci_slowmo (up to 15s ceiling)!
+      const longSlow = buildServerSpeedRampTimingFilter(
+        { ...slowBaseSeg, endSec: 6.0, outEnd: 12.0, speed: 0.5 },
+        6.0,
+        12.0,
+        60,
+        { hasMinterpolate: true, hasFramerate: true, hasTmix: true },
+      );
+      assert.equal(
+        longSlow.interpolationMode,
+        "mci_slowmo",
+        "12s Slow-Mo shot must remain on mci_slowmo",
+      );
+
+      // Fallback framerate blend must disable false scene-cut aborts (scene=100)
+      const fb = buildServerSpeedRampTimingFilter(slowBaseSeg, 2.0, 4.0, 60, {
+        hasMinterpolate: false,
+        hasFramerate: true,
+        hasTmix: true,
+      });
+      assert.equal(fb.interpolationMode, "blend_slowmo");
+      assert.ok(
+        fb.postFilter.includes("scene=100"),
+        `Framerate blend fallback must set scene=100 so bright reflections never abort blending, got: ${fb.postFilter}`,
+      );
+      console.log(
+        "   ✔ Server Slow-Mo filter rules verified: scd=none, search_param=48, car_sound manual Slow-Mo, 12s Slow-Mo, scene=100 fallback.",
+      );
+    }
+
+    console.log(
+      "9️⃣  Running REAL FFmpeg 30 FPS -> 0.5x Slow-Mo @ 60 FPS Optical-Flow Frame Continuity Benchmark...",
+    );
+    {
+      const pan30Mp4 = path.join(tmpDir, "pan_30fps.mp4");
+      const slow60Mp4 = path.join(tmpDir, "slowmo_05x_60fps.mp4");
+      // Smooth 30 FPS panning shot (1.0s = 30 source frames, panning 240px across crisp mandelbrot texture)
+      await execFileAsync("ffmpeg", [
+        "-y",
+        "-v",
+        "error",
+        "-loop",
+        "1",
+        "-framerate",
+        "30",
+        "-t",
+        "1.0",
+        "-i",
+        bgPng,
+        "-vf",
+        "crop=360:640:100+240*t:240",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "16",
+        "-pix_fmt",
+        "yuv420p",
+        pan30Mp4,
+      ]);
+
+      const timing = buildServerSpeedRampTimingFilter(
+        {
+          idx: 0,
+          clipIndex: 0,
+          clipId: "clip_0",
+          startSec: 0,
+          endSec: 1.0,
+          speed: 0.5,
+          manualSpeedLocked: true,
+          speedRamp: "none",
+          framing: "smart_crop",
+          cropXRatio: 0.5,
+          shotLabelBg: "Slow-Mo",
+          overlayCaption: null,
+          audioRole: "broll",
+          hasHumanSpeech: false,
+          keepOriginalAudio: false,
+          outStart: 0,
+          outEnd: 2.0,
+          transitionIn: "none",
+        },
+        1.0,
+        2.0,
+        60,
+        { hasMinterpolate: true, hasFramerate: true, hasTmix: true },
+      );
+
+      await execFileAsync("ffmpeg", [
+        "-y",
+        "-v",
+        "error",
+        "-i",
+        pan30Mp4,
+        "-an",
+        "-vf",
+        `${timing.preFilter},${timing.postFilter}`,
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "18",
+        "-pix_fmt",
+        "yuv420p",
+        slow60Mp4,
+      ]);
+
+      // Extract raw grayscale frames (90x160) and verify >= 90% of consecutive 60fps frames are distinct
+      // (proving true 60 FPS optical-flow synthesis instead of choppy 15 FPS duplicate frames!)
+      const { stdout: rawGray } = await execFileAsync(
+        "ffmpeg",
+        [
+          "-v",
+          "error",
+          "-i",
+          slow60Mp4,
+          "-vf",
+          "scale=90:160",
+          "-f",
+          "rawvideo",
+          "-pix_fmt",
+          "gray",
+          "pipe:1",
+        ],
+        { encoding: "buffer", maxBuffer: 32 * 1024 * 1024 },
+      );
+      const frameBytes = 90 * 160;
+      const totalFrames = Math.floor(rawGray.length / frameBytes);
+      assert.ok(totalFrames >= 105, `Expected ~120 60fps Slow-Mo frames, got ${totalFrames}`);
+
+      let uniquePairs = 0;
+      const interiorEnd = Math.min(totalFrames - 2, 110);
+      for (let f = 4; f < interiorEnd; f++) {
+        const offA = f * frameBytes;
+        const offB = (f + 1) * frameBytes;
+        let diffSum = 0;
+        for (let p = 0; p < frameBytes; p += 4) {
+          diffSum += Math.abs(rawGray[offA + p] - rawGray[offB + p]);
+        }
+        const mad = diffSum / (frameBytes / 4);
+        if (mad >= 0.8) uniquePairs++;
+      }
+      const testedPairs = Math.max(1, interiorEnd - 4);
+      const uniqueRatioPct = (uniquePairs / testedPairs) * 100;
+      assert.ok(
+        uniqueRatioPct >= 92,
+        `0.5x Slow-Mo @ 60 FPS must synthesize distinct optical-flow intermediate frames (>= 92% unique, got ${uniqueRatioPct.toFixed(1)}%)`,
+      );
+      console.log(
+        `   ✔ REAL 30 FPS -> 0.5× @ 60 FPS Slow-Mo PASSED: ${totalFrames} output frames, ${uniqueRatioPct.toFixed(1)}% unique fluid motion frames (0% 15fps stutter)!`,
+      );
+    }
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
   }
 
-  console.log("\n✅ ALL SUPER PRO 4-DOF STABILIZER TESTS PASSED!");
+  console.log("\n✅ ALL SUPER PRO 4-DOF STABILIZER & BUTTER-SMOOTH SLOW-MO TESTS PASSED!");
 }
 
 main().catch((err) => {

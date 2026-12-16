@@ -56,7 +56,7 @@ function buildRawMotionKey(
 ): string {
   const fSize = clip.file?.size || 0;
   const fMod = clip.file?.lastModified || 0;
-  return `v2|${clip.clipId}|${fSize}|${fMod}|${startSec.toFixed(2)}..${endSec.toFixed(2)}`;
+  return `v3|${clip.clipId}|${fSize}|${fMod}|${startSec.toFixed(2)}..${endSec.toFixed(2)}`;
 }
 
 function storeRawMotionCache(entry: CachedRawSegmentMotion): void {
@@ -466,6 +466,7 @@ export function solveSegmentStabilizationFromRaw(
   options?: {
     hasHumanSpeech?: boolean;
     viewportAspect?: number;
+    availXFactor?: number;
   },
 ): ClipStabilizationTrajectory {
   const cfg = normalizeProEditConfig(proEditRaw);
@@ -485,6 +486,7 @@ export function solveSegmentStabilizationFromRaw(
       rollingShutterFix: cfg.stabilizationRollingShutter,
       hasHumanSpeech: options?.hasHumanSpeech,
       viewportAspect: options?.viewportAspect ?? 9 / 16,
+      availXFactor: options?.availXFactor,
     },
   });
 }
@@ -499,6 +501,7 @@ export async function analyzeAndSolveClipStabilizationInBrowser(params: {
   endSec: number;
   proEdit: Partial<ProEditConfig>;
   hasHumanSpeech?: boolean;
+  availXFactor?: number;
   abortSignal?: AbortSignal;
   onProgress?: (fraction: number) => void;
 }): Promise<{
@@ -515,6 +518,7 @@ export async function analyzeAndSolveClipStabilizationInBrowser(params: {
   if (!raw) return null;
   const trajectory = solveSegmentStabilizationFromRaw(raw, params.proEdit, {
     hasHumanSpeech: params.hasHumanSpeech,
+    availXFactor: params.availXFactor,
   });
   return { raw, trajectory };
 }
@@ -527,6 +531,7 @@ export async function prepareTimelineStabilizationMapInBrowser(params: {
   segments: ReadonlyArray<DirectorCutSegment>;
   clips: ReadonlyArray<LoadedDirectorClip>;
   proEdit: Partial<ProEditConfig>;
+  availXFactor?: number;
   abortSignal?: AbortSignal;
   onProgress?: (segIdx: number, totalSegs: number, stageText: string) => void;
 }): Promise<Map<number, ClipStabilizationTrajectory>> {
@@ -536,11 +541,15 @@ export async function prepareTimelineStabilizationMapInBrowser(params: {
     return map;
   }
 
+  const clipById = new Map(params.clips.map((c) => [c.clipId, c]));
   const total = params.segments.length;
   for (let i = 0; i < total; i++) {
     if (params.abortSignal?.aborted) break;
     const seg = params.segments[i];
-    const clip = params.clips[seg.clipIndex];
+    // ALWAYS match by `seg.clipId` first so Shot #1 / Engine Intro / reordered clips NEVER analyze the wrong clip!
+    const clip =
+      clipById.get(seg.clipId) ??
+      params.clips.find((c) => c.clipIndex === seg.clipIndex);
     if (!clip) continue;
 
     params.onProgress?.(
@@ -559,6 +568,7 @@ export async function prepareTimelineStabilizationMapInBrowser(params: {
       if (raw) {
         const traj = solveSegmentStabilizationFromRaw(raw, cfg, {
           hasHumanSpeech: seg.hasHumanSpeech,
+          availXFactor: params.availXFactor,
         });
         map.set(seg.idx, traj);
       }

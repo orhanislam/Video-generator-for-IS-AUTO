@@ -2113,12 +2113,11 @@ export function buildServerSpeedRampTimingFilter(
   const useOpticalFlowSlowMo = Boolean(
     !canRamp &&
       !seg.hasHumanSpeech &&
-      seg.audioRole !== "car_sound" &&
-      seg.manualSpeedLocked &&
+      (seg.audioRole !== "car_sound" || seg.manualSpeedLocked) &&
       effSpeed <= 0.88 &&
       options?.hasMinterpolate &&
       !options?.usedRife &&
-      renderOutDur <= 8.0,
+      renderOutDur <= 15.0,
   );
   const useTemporalBlend = Boolean(
     !useOpticalFlowSlowMo && options?.hasFramerate && (canRamp || effSpeed < 0.94),
@@ -2134,12 +2133,14 @@ export function buildServerSpeedRampTimingFilter(
   let rateFilter: string;
   let interpolationMode: "mci_slowmo" | "blend_slowmo" | "blur_fastmo" | "ramp" | "linear";
   if (useOpticalFlowSlowMo) {
-    // True bidirectional motion-compensated optical flow (MCI + AOBMC) synthesizes intermediate frames
-    // so 30fps phone footage slowed down to 0.25x-0.85x plays butter-smooth at 60fps with zero stepping.
-    rateFilter = `minterpolate=fps=${fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:me=epzs:mb_size=16:search_param=16:vsbmc=1:scd=fdiff`;
+    // True bidirectional motion-compensated optical flow (MCI + AOBMC + wide 48px Diamond Search + scd=none):
+    // `scd=none` is CRITICAL because every segment is a single continuous shot — default `scd=fdiff`
+    // falsely triggered on handheld car pans and disabled optical flow, turning slow-mo into choppy 12-15fps!
+    rateFilter = `minterpolate=fps=${fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:me=ds:mb_size=16:search_param=48:vsbmc=1:scd=none`;
     interpolationMode = "mci_slowmo";
   } else if (useTemporalBlend) {
-    rateFilter = `framerate=fps=${fps}:interp_start=0:interp_end=255:scene=8.2`;
+    // `scene=100` prevents bright car paint reflections from falsely aborting smooth frame blending
+    rateFilter = `framerate=fps=${fps}:interp_start=0:interp_end=255:scene=100`;
     interpolationMode = canRamp ? "ramp" : "blend_slowmo";
   } else if (useFastMoShutterBlur) {
     // Integrate skipped intermediate frames into 180° cinema shutter motion blur BEFORE `fps=${fps}` decimation!
@@ -2156,11 +2157,13 @@ export function buildServerSpeedRampTimingFilter(
 
   const postParts: string[] = [rateFilter, `tpad=stop_mode=clone:stop_duration=${padDur}`];
 
-  // Sub-pixel smooth DJI Ronin gimbal zoom/drift on non-speech smart_crop shots
+  // Sub-pixel smooth DJI Ronin gimbal zoom/drift on normal/fast smart_crop shots
+  // (Skip during Slow-Mo because FFmpeg `zoompan` truncates x/y to integer pixels, causing visible 1px stepping!)
   if (
     options?.dynamicCameraMotion &&
     seg.framing === "smart_crop" &&
     !seg.hasHumanSpeech &&
+    effSpeed >= 0.9 &&
     renderOutDur >= 0.85
   ) {
     const totalF = Math.max(30, options.segRenderFrames || Math.round(renderOutDur * fps));

@@ -40,6 +40,7 @@ import {
   releaseVideoElementDecoder,
   type LoadedDirectorClip,
 } from "../clip-analyzer";
+import { LiveSlowMoCanvasSmoother } from "../live-slowmo-smoother";
 
 const MIN_TRIM_SPAN_SEC = 0.3;
 const FILMSTRIP_CACHE_MAX = 14;
@@ -266,6 +267,9 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
   containerRef,
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const slowMoCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const slowMoSmootherRef = useRef<LiveSlowMoCanvasSmoother | null>(null);
+  const lastRvfcWallMsRef = useRef<number>(0);
   const trackRef = useRef<HTMLDivElement | null>(null);
   const rafRef = useRef<number | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -275,6 +279,24 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
   onDurationResolvedRef.current = onDurationResolved;
   const clipDurationRef = useRef(clip.duration);
   clipDurationRef.current = clip.duration;
+
+  const hideSlowMoOverlay = useCallback((resetBuffer = false) => {
+    if (resetBuffer) {
+      slowMoSmootherRef.current?.reset();
+    }
+    const c = slowMoCanvasRef.current;
+    if (c) {
+      c.style.opacity = "0";
+      c.style.visibility = "hidden";
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      slowMoSmootherRef.current?.dispose();
+      slowMoSmootherRef.current = null;
+    };
+  }, []);
 
   const [videoDuration, setVideoDuration] = useState<number>(Math.max(0.4, clip.duration || 0.4));
   const [currentTime, setCurrentTime] = useState<number>(
@@ -704,9 +726,10 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
     };
   }, [clip.clipId, clip.file, clip.thumbDataUrl, clip.keyframeAssets, collapsed]);
 
-  // Smooth 60fps playhead loop + exact trimEndSec range stop / loop enforcement (keeps narration audio in sync on loop!)
+  // Smooth 60fps playhead loop + exact trimEndSec range stop / loop enforcement + 60fps motion-compensated Slow-Mo preview
   useEffect(() => {
     if (playMode === "paused" || collapsed) {
+      hideSlowMoOverlay(true);
       if (rafRef.current !== null) {
         window.cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
@@ -714,11 +737,40 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
       return;
     }
 
+    const vEl = videoRef.current;
+    const anyV = vEl as (HTMLVideoElement & {
+      requestVideoFrameCallback?: (cb: (now: number, meta: { mediaTime: number }) => void) => number;
+      cancelVideoFrameCallback?: (id: number) => void;
+    }) | null;
+    let rvfcActive = true;
+    let rvfcId = 0;
+
+    if (vEl && anyV && typeof anyV.requestVideoFrameCallback === "function") {
+      const onVideoFrame = (nowMs: number, meta: { mediaTime: number }) => {
+        if (!rvfcActive) return;
+        lastRvfcWallMsRef.current = nowMs;
+        if (effectiveSpeedRef.current < 0.88 && !vEl.paused && vEl.readyState >= 2) {
+          if (!slowMoSmootherRef.current) {
+            slowMoSmootherRef.current = new LiveSlowMoCanvasSmoother(720);
+          }
+          slowMoSmootherRef.current.ingestVideoFrame(
+            vEl,
+            meta.mediaTime,
+            effectiveSpeedRef.current,
+            nowMs,
+          );
+        }
+        rvfcId = anyV.requestVideoFrameCallback!(onVideoFrame);
+      };
+      rvfcId = anyV.requestVideoFrameCallback(onVideoFrame);
+    }
+
     const tick = () => {
       const v = videoRef.current;
       if (!v) return;
       const t = Number.isFinite(v.currentTime) ? v.currentTime : 0;
       if (playModeRef.current === "range" && t >= trimEndRef.current - 0.025) {
+        hideSlowMoOverlay(true);
         if (loopRangeRef.current) {
           try {
             v.currentTime = trimStartRef.current;
@@ -743,9 +795,31 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
         currentTimeRef.current = t;
         setCurrentTime(t);
       }
+
       if (!v.paused && !v.ended) {
+        const speedNow = effectiveSpeedRef.current;
+        const slowCanvas = slowMoCanvasRef.current;
+        if (speedNow < 0.88 && slowCanvas && v.readyState >= 2) {
+          const nowMs = performance.now();
+          if (!slowMoSmootherRef.current) {
+            slowMoSmootherRef.current = new LiveSlowMoCanvasSmoother(720);
+          }
+          if (nowMs - lastRvfcWallMsRef.current > 260) {
+            slowMoSmootherRef.current.ingestVideoFrame(v, t, speedNow, nowMs);
+          }
+          const res = slowMoSmootherRef.current.renderAt(slowCanvas, nowMs);
+          if (res.painted) {
+            slowCanvas.style.visibility = "visible";
+            slowCanvas.style.opacity = "1";
+          } else {
+            hideSlowMoOverlay(false);
+          }
+        } else {
+          hideSlowMoOverlay(speedNow >= 0.88);
+        }
         rafRef.current = window.requestAnimationFrame(tick);
       } else {
+        hideSlowMoOverlay(true);
         stopNarrationAudio();
         setPlayMode("paused");
       }
@@ -753,12 +827,19 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
 
     rafRef.current = window.requestAnimationFrame(tick);
     return () => {
+      rvfcActive = false;
+      if (rvfcId && anyV) {
+        try {
+          anyV.cancelVideoFrameCallback?.(rvfcId);
+        } catch {}
+      }
+      hideSlowMoOverlay(true);
       if (rafRef.current !== null) {
         window.cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
       }
     };
-  }, [playMode, collapsed, startNarrationAudioAt, stopNarrationAudio]);
+  }, [playMode, collapsed, hideSlowMoOverlay, startNarrationAudioAt, stopNarrationAudio]);
 
   // Close modal on Escape key
   useEffect(() => {
@@ -774,17 +855,21 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [mode, onClose, stopNarrationAudio]);
 
-  const seekTo = useCallback((sec: number) => {
-    const target = clamp(sec, 0, Math.max(0, durationRef.current - 0.02));
-    currentTimeRef.current = target;
-    setCurrentTime(target);
-    const v = videoRef.current;
-    if (v) {
-      try {
-        v.currentTime = target;
-      } catch {}
-    }
-  }, []);
+  const seekTo = useCallback(
+    (sec: number) => {
+      hideSlowMoOverlay(true);
+      const target = clamp(sec, 0, Math.max(0, durationRef.current - 0.02));
+      currentTimeRef.current = target;
+      setCurrentTime(target);
+      const v = videoRef.current;
+      if (v) {
+        try {
+          v.currentTime = target;
+        } catch {}
+      }
+    },
+    [hideSlowMoOverlay],
+  );
 
   const pausePlayback = useCallback(() => {
     const v = videoRef.current;
@@ -1533,6 +1618,21 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
                   playMode === "range" ? "range" : shotContext ? "range" : "full",
                 )
               }
+            />
+            {/* 60 FPS Motion-Compensated Live Slow-Mo Overlay (active only when previewing < 0.88x) */}
+            <canvas
+              ref={slowMoCanvasRef}
+              aria-hidden="true"
+              style={{
+                position: "absolute",
+                inset: 0,
+                width: "100%",
+                height: "100%",
+                objectFit: "contain",
+                pointerEvents: "none",
+                opacity: 0,
+                visibility: "hidden",
+              }}
             />
 
             {/* Top HUD inside viewport */}

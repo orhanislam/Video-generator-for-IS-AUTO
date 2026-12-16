@@ -54,6 +54,7 @@ import {
   hasMp4ValidVideoAndAudioConfigs,
   type SanitizedVideoChunk,
 } from "../shared/webcodecs-audio-mux-guard";
+import { estimateFramePairSimilarityMotion } from "../shared/pro-stabilizer";
 import {
   prepareTimelineStabilizationMapInBrowser,
   sampleStabilizedFrameTransform,
@@ -2010,6 +2011,18 @@ class SequentialHtmlVideoSegmentReader {
   private cachedFrameIndex = -1;
   private cachedVideoTimeSec = -1;
   private hasCachedFrame = false;
+  private canvasIsSlowMoBlended = false;
+
+  // Lazy Safari Tier-2 bidirectional motion-compensated Slow-Mo buffers (allocated ONLY when velocity < 0.94)
+  private slowPrevCanvas: HTMLCanvasElement | null = null;
+  private slowPrevCtx: CanvasRenderingContext2D | null = null;
+  private slowPrevIdx = -1;
+  private slowNextCanvas: HTMLCanvasElement | null = null;
+  private slowNextCtx: CanvasRenderingContext2D | null = null;
+  private slowNextIdx = -1;
+  private slowProbeCanvas: HTMLCanvasElement | null = null;
+  private slowProbeCtx: CanvasRenderingContext2D | null = null;
+  private slowPairMotion: { key: string; dx: number; dy: number } | null = null;
 
   private constructor(
     clip: LoadedDirectorClip,
@@ -2084,6 +2097,105 @@ class SequentialHtmlVideoSegmentReader {
     return Math.max(0.1, this.clip.duration || 1);
   }
 
+  private ensureSlowMoBuffers(): boolean {
+    if (typeof document === "undefined" || this.canvas.width <= 0 || this.canvas.height <= 0) {
+      return false;
+    }
+    const cw = this.canvas.width;
+    const ch = this.canvas.height;
+    if (!this.slowPrevCanvas || this.slowPrevCanvas.width !== cw || this.slowPrevCanvas.height !== ch) {
+      this.slowPrevCanvas = document.createElement("canvas");
+      this.slowPrevCanvas.width = cw;
+      this.slowPrevCanvas.height = ch;
+      this.slowPrevCtx = this.slowPrevCanvas.getContext("2d");
+      this.slowPrevIdx = -1;
+    }
+    if (!this.slowNextCanvas || this.slowNextCanvas.width !== cw || this.slowNextCanvas.height !== ch) {
+      this.slowNextCanvas = document.createElement("canvas");
+      this.slowNextCanvas.width = cw;
+      this.slowNextCanvas.height = ch;
+      this.slowNextCtx = this.slowNextCanvas.getContext("2d");
+      this.slowNextIdx = -1;
+    }
+    const longSide = 96;
+    const pw = cw >= ch ? longSide : Math.max(48, Math.round((cw / Math.max(1, ch)) * longSide));
+    const ph = ch > cw ? longSide : Math.max(48, Math.round((ch / Math.max(1, cw)) * longSide));
+    if (!this.slowProbeCanvas || this.slowProbeCanvas.width !== pw || this.slowProbeCanvas.height !== ph) {
+      this.slowProbeCanvas = document.createElement("canvas");
+      this.slowProbeCanvas.width = pw;
+      this.slowProbeCanvas.height = ph;
+      this.slowProbeCtx = this.slowProbeCanvas.getContext("2d", { willReadFrequently: true });
+    }
+    return Boolean(this.slowPrevCtx && this.slowNextCtx && this.slowProbeCtx);
+  }
+
+  private getSlowMoPairMotion(pairKey: string): { dx: number; dy: number } {
+    if (this.slowPairMotion && this.slowPairMotion.key === pairKey) {
+      return { dx: this.slowPairMotion.dx, dy: this.slowPairMotion.dy };
+    }
+    let dx = 0;
+    let dy = 0;
+    try {
+      const pCtx = this.slowProbeCtx;
+      const pCan = this.slowProbeCanvas;
+      if (pCtx && pCan && this.slowPrevCanvas && this.slowNextCanvas) {
+        const pw = pCan.width;
+        const ph = pCan.height;
+        const toLuma = (src: HTMLCanvasElement): Uint8Array => {
+          pCtx.drawImage(src, 0, 0, pw, ph);
+          const data = pCtx.getImageData(0, 0, pw, ph).data;
+          const out = new Uint8Array(pw * ph);
+          for (let i = 0, p = 0; p < out.length; i += 4, p++) {
+            out[p] = (77 * data[i] + 150 * data[i + 1] + 29 * data[i + 2]) >> 8;
+          }
+          return out;
+        };
+        const est = estimateFramePairSimilarityMotion(
+          toLuma(this.slowPrevCanvas),
+          toLuma(this.slowNextCanvas),
+          pw,
+          ph,
+          { maxSearchPx: 10, patchHalf: 4 },
+        );
+        if (est.confidence >= 0.35 && est.inlierCount >= 6) {
+          const maxShiftX = this.canvas.width * 0.042;
+          const maxShiftY = this.canvas.height * 0.042;
+          dx = Math.max(-maxShiftX, Math.min(maxShiftX, (est.dx / pw) * this.canvas.width));
+          dy = Math.max(-maxShiftY, Math.min(maxShiftY, (est.dy / ph) * this.canvas.height));
+        }
+      }
+    } catch {
+      dx = 0;
+      dy = 0;
+    }
+    this.slowPairMotion = { key: pairKey, dx, dy };
+    return { dx, dy };
+  }
+
+  private resolveSlowMoBracket(
+    targetSec: number,
+    dur: number,
+  ): { idxA: number; ptsA: number; idxB: number; ptsB: number } | null {
+    if (this.sortedPtsSec && this.sortedPtsSec.length >= 2) {
+      const tbl = this.sortedPtsSec;
+      let lo = 0;
+      let hi = tbl.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1;
+        if (tbl[mid] <= targetSec + 0.0015) lo = mid;
+        else hi = mid - 1;
+      }
+      if (lo + 1 >= tbl.length) return null;
+      return { idxA: lo, ptsA: tbl[lo], idxB: lo + 1, ptsB: tbl[lo + 1] };
+    }
+    const step = Math.max(0.012, this.meanFrameDurSec);
+    const idxA = Math.max(0, Math.floor((targetSec + 0.001) / step));
+    const ptsA = idxA * step;
+    const ptsB = Math.min(Math.max(ptsA + 0.004, dur - 0.02), (idxA + 1) * step);
+    if (ptsB - ptsA <= 0.004) return null;
+    return { idxA, ptsA, idxB: idxA + 1, ptsB };
+  }
+
   private snapshotCurrentVideoFrame(
     targetFrameIndex: number,
     expectedTargetSec?: number,
@@ -2121,6 +2233,7 @@ class SequentialHtmlVideoSegmentReader {
         : Math.max(targetFrameIndex, Math.min(targetFrameIndex + 1, actual.frameIndex));
       this.cachedVideoTimeSec = v.currentTime;
       this.hasCachedFrame = true;
+      this.canvasIsSlowMoBlended = false;
       return true;
     } catch {
       return false;
@@ -2131,9 +2244,118 @@ class SequentialHtmlVideoSegmentReader {
     targetSec: number,
     isCutBoundary: boolean,
     abortSignal?: AbortSignal,
+    instantaneousVelocity = 1.0,
   ): Promise<HTMLCanvasElement | null> {
     if (abortSignal?.aborted) return null;
     const dur = Math.max(this.getVideoDurationSec(), targetSec + 0.05);
+    const v = this.clip.videoEl;
+
+    if (isCutBoundary) {
+      this.slowPrevIdx = -1;
+      this.slowNextIdx = -1;
+      this.slowPairMotion = null;
+      this.canvasIsSlowMoBlended = false;
+    }
+
+    // Butter-smooth 60 FPS bidirectional motion-compensated Slow-Mo synthesis for Tier-2 Safari fallback!
+    if (
+      instantaneousVelocity < 0.94 &&
+      !isCutBoundary &&
+      this.hasCachedFrame &&
+      this.ensureSlowMoBuffers() &&
+      this.slowPrevCanvas &&
+      this.slowPrevCtx &&
+      this.slowNextCanvas &&
+      this.slowNextCtx
+    ) {
+      const bracket = this.resolveSlowMoBracket(targetSec, dur);
+      if (bracket) {
+        const span = bracket.ptsB - bracket.ptsA;
+        if (
+          span > 0.004 &&
+          span <= 0.12 &&
+          targetSec > bracket.ptsA + 0.0012 &&
+          targetSec < bracket.ptsB - 0.0012
+        ) {
+          // Zero-seek handoff: if previous `nextCanvas` is now our new `prevCanvas`, swap pointers!
+          if (this.slowNextIdx === bracket.idxA) {
+            const tmpC = this.slowPrevCanvas;
+            const tmpCtx = this.slowPrevCtx;
+            this.slowPrevCanvas = this.slowNextCanvas;
+            this.slowPrevCtx = this.slowNextCtx;
+            this.slowNextCanvas = tmpC;
+            this.slowNextCtx = tmpCtx;
+            this.slowPrevIdx = bracket.idxA;
+            this.slowNextIdx = -1;
+          }
+          if (this.slowPrevIdx !== bracket.idxA) {
+            if (!this.canvasIsSlowMoBlended && this.cachedFrameIndex === bracket.idxA) {
+              this.slowPrevCtx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+              this.slowPrevCtx.drawImage(this.canvas, 0, 0, this.canvas.width, this.canvas.height);
+              this.slowPrevIdx = bracket.idxA;
+            } else {
+              await seekFastForRender(v, bracket.ptsA + 0.0015, false, abortSignal, 550);
+              if (abortSignal?.aborted) return null;
+              if (v.readyState >= 2) {
+                this.slowPrevCtx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+                this.slowPrevCtx.drawImage(v, 0, 0, this.canvas.width, this.canvas.height);
+                this.slowPrevIdx = bracket.idxA;
+              }
+            }
+          }
+          if (this.slowNextIdx !== bracket.idxB) {
+            await seekFastForRender(v, bracket.ptsB + 0.0015, false, abortSignal, 550);
+            if (abortSignal?.aborted) return null;
+            if (v.readyState >= 2) {
+              this.slowNextCtx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+              this.slowNextCtx.drawImage(v, 0, 0, this.canvas.width, this.canvas.height);
+              this.slowNextIdx = bracket.idxB;
+              this.cachedFrameIndex = bracket.idxB;
+              this.cachedVideoTimeSec = v.currentTime;
+            }
+          }
+
+          if (this.slowPrevIdx === bracket.idxA && this.slowNextIdx === bracket.idxB) {
+            const rawAlpha = Math.max(0, Math.min(1, (targetSec - bracket.ptsA) / span));
+            const { dx, dy } = this.getSlowMoPairMotion(`${bracket.idxA}_${bracket.idxB}`);
+            const hasFlow = Math.abs(dx) > 0.35 || Math.abs(dy) > 0.35;
+            const cw = this.canvas.width;
+            const ch = this.canvas.height;
+            this.ctx.save();
+            this.ctx.imageSmoothingEnabled = true;
+            this.ctx.imageSmoothingQuality = "high";
+            this.ctx.clearRect(0, 0, cw, ch);
+            if (hasFlow) {
+              const shiftAX = rawAlpha * dx;
+              const shiftAY = rawAlpha * dy;
+              const shiftBX = -(1 - rawAlpha) * dx;
+              const shiftBY = -(1 - rawAlpha) * dy;
+              const maxX = Math.max(Math.abs(shiftAX), Math.abs(shiftBX));
+              const maxY = Math.max(Math.abs(shiftAY), Math.abs(shiftBY));
+              const padScale = 1 + Math.max(maxX / Math.max(1, cw), maxY / Math.max(1, ch)) * 2.05;
+              const hw = cw * 0.5;
+              const hh = ch * 0.5;
+              this.ctx.translate(hw, hh);
+              this.ctx.scale(padScale, padScale);
+              this.ctx.globalAlpha = 1;
+              this.ctx.drawImage(this.slowPrevCanvas, -hw + shiftAX, -hh + shiftAY, cw, ch);
+              this.ctx.globalAlpha = rawAlpha;
+              this.ctx.drawImage(this.slowNextCanvas, -hw + shiftBX, -hh + shiftBY, cw, ch);
+            } else {
+              const smoothAlpha = rawAlpha * rawAlpha * (3 - 2 * rawAlpha);
+              this.ctx.globalAlpha = 1;
+              this.ctx.drawImage(this.slowPrevCanvas, 0, 0, cw, ch);
+              this.ctx.globalAlpha = smoothAlpha;
+              this.ctx.drawImage(this.slowNextCanvas, 0, 0, cw, ch);
+            }
+            this.ctx.restore();
+            this.canvasIsSlowMoBlended = true;
+            return this.canvas;
+          }
+        }
+      }
+    }
+
     const target = resolveCanonicalPtsFrameTarget(
       this.sortedPtsSec,
       this.meanFrameDurSec,
@@ -2141,8 +2363,8 @@ class SequentialHtmlVideoSegmentReader {
       dur,
     );
 
-    // 0.00ms Fast Path: exact same source frame already decoded & cached on `this.canvas`!
-    if (!isCutBoundary && this.hasCachedFrame) {
+    // 0.00ms Fast Path: exact same source frame already decoded & cached unblended on `this.canvas`!
+    if (!isCutBoundary && this.hasCachedFrame && !this.canvasIsSlowMoBlended) {
       if (target.frameIndex === this.cachedFrameIndex) {
         return this.canvas;
       }
@@ -2156,7 +2378,22 @@ class SequentialHtmlVideoSegmentReader {
       }
     }
 
-    const v = this.clip.videoEl;
+    // Reuse already-decoded Slow-Mo prev/next canvas on exact anchor boundary with 0ms seek!
+    if (!isCutBoundary && this.slowPrevCanvas && this.slowPrevIdx === target.frameIndex) {
+      this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+      this.ctx.drawImage(this.slowPrevCanvas, 0, 0, this.canvas.width, this.canvas.height);
+      this.cachedFrameIndex = target.frameIndex;
+      this.canvasIsSlowMoBlended = false;
+      return this.canvas;
+    }
+    if (!isCutBoundary && this.slowNextCanvas && this.slowNextIdx === target.frameIndex) {
+      this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+      this.ctx.drawImage(this.slowNextCanvas, 0, 0, this.canvas.width, this.canvas.height);
+      this.cachedFrameIndex = target.frameIndex;
+      this.canvasIsSlowMoBlended = false;
+      return this.canvas;
+    }
+
     const deltaSec = target.seekTargetSec - v.currentTime;
     const isBackwardOrBigJump =
       isCutBoundary ||
@@ -2193,8 +2430,24 @@ class SequentialHtmlVideoSegmentReader {
     this.hasCachedFrame = false;
     this.cachedFrameIndex = -1;
     this.cachedVideoTimeSec = -1;
+    this.canvasIsSlowMoBlended = false;
     this.canvas.width = 1;
     this.canvas.height = 1;
+    for (const c of [this.slowPrevCanvas, this.slowNextCanvas, this.slowProbeCanvas]) {
+      if (c) {
+        c.width = 1;
+        c.height = 1;
+      }
+    }
+    this.slowPrevCanvas = null;
+    this.slowPrevCtx = null;
+    this.slowNextCanvas = null;
+    this.slowNextCtx = null;
+    this.slowProbeCanvas = null;
+    this.slowProbeCtx = null;
+    this.slowPrevIdx = -1;
+    this.slowNextIdx = -1;
+    this.slowPairMotion = null;
   }
 }
 
@@ -3966,7 +4219,7 @@ export async function tryRenderWebCodecsMp4(
             }
           }
 
-          // Tier 2: PTS-aware sequential HTMLVideoElement reader (0ms sub-frame slow-mo cache + adaptive forward playback)
+          // Tier 2: PTS-aware sequential HTMLVideoElement reader (0ms sub-frame slow-mo cache + optical-flow slow-mo)
           if (!activeWebCodecsReader) {
             activeTier2Reader = await SequentialHtmlVideoSegmentReader.create(
               clip,
@@ -3977,6 +4230,7 @@ export async function tryRenderWebCodecsMp4(
               srcT,
               false,
               input.abortSignal,
+              1.0,
             );
             wokeNewDecoderThisFrame = true;
           }
@@ -4012,6 +4266,7 @@ export async function tryRenderWebCodecsMp4(
                 srcT,
                 false,
                 input.abortSignal,
+                isCutBoundary ? 1.0 : ramp.instantaneousVelocity,
               );
               wokeNewDecoderThisFrame = true;
             }
@@ -4028,6 +4283,7 @@ export async function tryRenderWebCodecsMp4(
             srcT,
             isCutBoundary,
             input.abortSignal,
+            isCutBoundary ? 1.0 : ramp.instantaneousVelocity,
           );
         }
 
@@ -4048,7 +4304,15 @@ export async function tryRenderWebCodecsMp4(
           : computeGimbalCameraPose(seg, ramp.normalizedProgress, ramp.whipIntensity, vw > vh);
 
         const segStabTraj = stabilizationBySegIdx.get(seg.idx) ?? null;
-        const stabTransform = segStabTraj ? sampleStabilizedFrameTransform(segStabTraj, srcT) : null;
+        // At normal speed (>= 0.94x), sample stabilization at the EXACT decoded frame PTS so
+        // 30fps clips rendered into 60fps MP4 NEVER slide frozen frames between decoded ticks!
+        const stabSampleT =
+          ramp.instantaneousVelocity >= 0.94 &&
+          activeWebCodecsReader &&
+          activeWebCodecsReader.lastPaintedPtsSec >= 0
+            ? activeWebCodecsReader.lastPaintedPtsSec
+            : srcT;
+        const stabTransform = segStabTraj ? sampleStabilizedFrameTransform(segStabTraj, stabSampleT) : null;
 
         const activeVision = resolveClipActiveVisionAtTime(clip, srcT);
         const gradeUniforms = resolveEffectiveColorGrade(input.colorGrade, clip, activeVision.zone);
@@ -4635,6 +4899,7 @@ export async function renderFallbackMediaRecorder(
           srcT,
           false,
           input.abortSignal,
+          1.0,
         );
         wokeNewDecoderThisFrame = true;
       }
@@ -4668,6 +4933,7 @@ export async function renderFallbackMediaRecorder(
             srcT,
             false,
             input.abortSignal,
+            isCutBoundary ? 1.0 : ramp.instantaneousVelocity,
           );
           wokeNewDecoderThisFrame = true;
         }
@@ -4684,6 +4950,7 @@ export async function renderFallbackMediaRecorder(
         srcT,
         isCutBoundary,
         input.abortSignal,
+        isCutBoundary ? 1.0 : ramp.instantaneousVelocity,
       );
     }
 
@@ -4709,7 +4976,13 @@ export async function renderFallbackMediaRecorder(
         );
 
     const segStabTraj = stabilizationBySegIdx.get(seg.idx) ?? null;
-    const stabTransform = segStabTraj ? sampleStabilizedFrameTransform(segStabTraj, srcT) : null;
+    const stabSampleT =
+      ramp.instantaneousVelocity >= 0.94 &&
+      activeWebCodecsReader &&
+      activeWebCodecsReader.lastPaintedPtsSec >= 0
+        ? activeWebCodecsReader.lastPaintedPtsSec
+        : srcT;
+    const stabTransform = segStabTraj ? sampleStabilizedFrameTransform(segStabTraj, stabSampleT) : null;
 
     const activeVision = resolveClipActiveVisionAtTime(clip, srcT);
     const gradeUniforms = resolveEffectiveColorGrade(input.colorGrade, clip, activeVision.zone);

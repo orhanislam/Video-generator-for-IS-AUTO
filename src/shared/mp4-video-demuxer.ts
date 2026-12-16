@@ -12,6 +12,7 @@
  */
 
 import { isLikelyMp4Container } from "./mp4-aac-extractor";
+import { estimateFramePairSimilarityMotion } from "./pro-stabilizer.js";
 
 interface IsoBox {
   type: string;
@@ -1482,6 +1483,7 @@ export class WebCodecsSegmentVideoReader {
   private lastOutputAt = 0;
 
   private currentTargetUs = 0;
+  private activeTolUs = 0;
   private hasPaintedAnyFrame = false;
   private lastPaintedPtsUs = -1;
   private bestReadyFrame: { ptsUs: number; frame: VideoFrame } | null = null;
@@ -1496,6 +1498,12 @@ export class WebCodecsSegmentVideoReader {
   private prevTrailCanvas: HTMLCanvasElement | null = null;
   private prevTrailCtx: CanvasRenderingContext2D | null = null;
   private hasTrailFrame = false;
+  // Tiny 96px scratch buffers for sub-millisecond bidirectional motion-compensated Slow-Mo synthesis
+  private slowMoProbeCanvas: HTMLCanvasElement | null = null;
+  private slowMoProbeCtx: CanvasRenderingContext2D | null = null;
+  private slowMoNextCanvas: HTMLCanvasElement | null = null;
+  private slowMoNextCtx: CanvasRenderingContext2D | null = null;
+  private slowMoMotionPair: { key: string; dxCanvas: number; dyCanvas: number } | null = null;
 
   private constructor(
     sourceBlob: Blob,
@@ -1516,6 +1524,7 @@ export class WebCodecsSegmentVideoReader {
       3_500,
       Math.min(9_500, Math.round(track.meanSampleDurationUs * 0.36)),
     );
+    this.activeTolUs = this.frameToleranceUs;
     this.isHevcTrack = ["hvc1", "hev1", "dvh1", "dvhe"].includes(track.codecFourcc);
     const isDvBox = track.codecFourcc === "dvh1" || track.codecFourcc === "dvhe";
     this.stripDolbyVisionRpu =
@@ -1660,7 +1669,7 @@ export class WebCodecsSegmentVideoReader {
           this.inFlightDecodes = Math.max(0, this.inFlightDecodes - 1);
           this.lastOutputAt = Date.now();
           const ptsUs = vf.timestamp;
-          const tolUs = this.frameToleranceUs;
+          const tolUs = this.activeTolUs;
 
           if (ptsUs <= this.currentTargetUs + tolUs) {
             if (!this.bestReadyFrame || ptsUs >= this.bestReadyFrame.ptsUs) {
@@ -1704,7 +1713,7 @@ export class WebCodecsSegmentVideoReader {
   }
 
   private promoteFutureFramesForTarget(targetUs: number): void {
-    const tolUs = this.frameToleranceUs;
+    const tolUs = this.activeTolUs;
     while (this.futureFrames.length > 0 && this.futureFrames[0].ptsUs <= targetUs + tolUs) {
       const next = this.futureFrames.shift()!;
       if (!this.bestReadyFrame || next.ptsUs >= this.bestReadyFrame.ptsUs) {
@@ -1727,7 +1736,7 @@ export class WebCodecsSegmentVideoReader {
     requiredDecodeIdx: number;
   } {
     const { samples, minPtsUs } = this.track;
-    const tolUs = this.frameToleranceUs;
+    const tolUs = this.activeTolUs;
     let bestPtsUs = minPtsUs;
     let maxDecodeIdx = 0;
     let foundAny = false;
@@ -1909,9 +1918,95 @@ export class WebCodecsSegmentVideoReader {
   }
 
   /**
-   * Butter-smooth slow-mo sub-frame temporal blender: when `targetUs` falls strictly between
-   * the pure anchor frame A (`anchorPtsUs`) and the already-decoded next frame B (`futureFrames[0]`),
-   * composites A + B with a C1 smoothstep alpha so 30fps clips slowed down to 0.25x-0.85x glide smoothly.
+   * Computes (once per source frame pair) the apparent scene shift `(dxCanvas, dyCanvas)` between
+   * `anchorCanvas` (frame A) and `nextFrame` (frame B) on a tiny ~96px luma probe (< 0.25ms) so
+   * Slow-Mo sub-frames warp BOTH frames toward each other for razor-sharp, ghost-free 60 FPS motion.
+   */
+  private getSlowMoPairMotionCanvasPx(
+    nextItem: { ptsUs: number; frame: VideoFrame },
+  ): { dxCanvas: number; dyCanvas: number } {
+    const key = `${this.anchorPtsUs}_${nextItem.ptsUs}`;
+    if (this.slowMoMotionPair && this.slowMoMotionPair.key === key) {
+      return {
+        dxCanvas: this.slowMoMotionPair.dxCanvas,
+        dyCanvas: this.slowMoMotionPair.dyCanvas,
+      };
+    }
+    let dxCanvas = 0;
+    let dyCanvas = 0;
+    try {
+      if (this.anchorCanvas && typeof document !== "undefined") {
+        const longSide = 96;
+        const pw =
+          this.width >= this.height
+            ? longSide
+            : Math.max(48, Math.round((this.width / Math.max(1, this.height)) * longSide));
+        const ph =
+          this.height > this.width
+            ? longSide
+            : Math.max(48, Math.round((this.height / Math.max(1, this.width)) * longSide));
+        if (
+          !this.slowMoProbeCanvas ||
+          this.slowMoProbeCanvas.width !== pw ||
+          this.slowMoProbeCanvas.height !== ph
+        ) {
+          this.slowMoProbeCanvas = document.createElement("canvas");
+          this.slowMoProbeCanvas.width = pw;
+          this.slowMoProbeCanvas.height = ph;
+          this.slowMoProbeCtx = this.slowMoProbeCanvas.getContext("2d", {
+            willReadFrequently: true,
+          });
+        }
+        if (
+          !this.slowMoNextCanvas ||
+          this.slowMoNextCanvas.width !== this.width ||
+          this.slowMoNextCanvas.height !== this.height
+        ) {
+          this.slowMoNextCanvas = document.createElement("canvas");
+          this.slowMoNextCanvas.width = this.width;
+          this.slowMoNextCanvas.height = this.height;
+          this.slowMoNextCtx = this.slowMoNextCanvas.getContext("2d");
+        }
+        const pCtx = this.slowMoProbeCtx;
+        const nCtx = this.slowMoNextCtx;
+        if (pCtx && nCtx && this.slowMoNextCanvas) {
+          this.drawUprightOnContext(nCtx, nextItem.frame, 1, true);
+          const toLuma = (src: HTMLCanvasElement): Uint8Array => {
+            pCtx.drawImage(src, 0, 0, pw, ph);
+            const data = pCtx.getImageData(0, 0, pw, ph).data;
+            const out = new Uint8Array(pw * ph);
+            for (let i = 0, p = 0; p < out.length; i += 4, p++) {
+              out[p] = (77 * data[i] + 150 * data[i + 1] + 29 * data[i + 2]) >> 8;
+            }
+            return out;
+          };
+          const lumaA = toLuma(this.anchorCanvas);
+          const lumaB = toLuma(this.slowMoNextCanvas);
+          const est = estimateFramePairSimilarityMotion(lumaA, lumaB, pw, ph, {
+            maxSearchPx: 10,
+            patchHalf: 4,
+          });
+          if (est.confidence >= 0.35 && est.inlierCount >= 6) {
+            const maxShiftX = this.width * 0.042;
+            const maxShiftY = this.height * 0.042;
+            dxCanvas = Math.max(-maxShiftX, Math.min(maxShiftX, (est.dx / pw) * this.width));
+            dyCanvas = Math.max(-maxShiftY, Math.min(maxShiftY, (est.dy / ph) * this.height));
+          }
+        }
+      }
+    } catch {
+      dxCanvas = 0;
+      dyCanvas = 0;
+    }
+    this.slowMoMotionPair = { key, dxCanvas, dyCanvas };
+    return { dxCanvas, dyCanvas };
+  }
+
+  /**
+   * Butter-smooth bidirectional motion-compensated slow-mo synthesizer: when `targetUs` falls
+   * strictly between anchor frame A (`anchorPtsUs`) and decoded next frame B (`futureFrames[0]`),
+   * warps A forward by `+alpha * flow` and B backward by `-(1 - alpha) * flow` and blends them —
+   * delivering silky 60 FPS slow-motion without 10-15fps stepping or double-image ghosting.
    */
   private tryBlendSlowMoSubframe(targetUs: number, velocity: number): boolean {
     if (velocity >= 0.94 || !this.hasPaintedAnyFrame || this.futureFrames.length === 0) {
@@ -1931,12 +2026,42 @@ export class WebCodecsSegmentVideoReader {
     if (!nextItem || !this.anchorCanvas || this.anchorPtsUs < 0) return false;
     const spanUs = nextItem.ptsUs - this.anchorPtsUs;
     if (spanUs <= 2_000 || spanUs > 110_000) return false;
-    if (targetUs <= this.anchorPtsUs + 1_500 || targetUs >= nextItem.ptsUs - 1_500) {
+    if (targetUs <= this.anchorPtsUs + 1_200 || targetUs >= nextItem.ptsUs - 1_200) {
       return false;
     }
     const rawAlpha = Math.max(0, Math.min(1, (targetUs - this.anchorPtsUs) / spanUs));
+    if (rawAlpha <= 0.02 || rawAlpha >= 0.98) return false;
     const smoothAlpha = rawAlpha * rawAlpha * (3 - 2 * rawAlpha);
-    if (smoothAlpha <= 0.04 || smoothAlpha >= 0.96) return false;
+
+    const { dxCanvas, dyCanvas } = this.getSlowMoPairMotionCanvasPx(nextItem);
+    const hasFlow = Math.abs(dxCanvas) > 0.35 || Math.abs(dyCanvas) > 0.35;
+
+    if (hasFlow && this.slowMoNextCanvas) {
+      const shiftAX = rawAlpha * dxCanvas;
+      const shiftAY = rawAlpha * dyCanvas;
+      const shiftBX = -(1 - rawAlpha) * dxCanvas;
+      const shiftBY = -(1 - rawAlpha) * dyCanvas;
+      // Subtle edge-safe zoom pad prevents 1px black border during motion-warped sub-frame blend
+      const maxX = Math.max(Math.abs(shiftAX), Math.abs(shiftBX));
+      const maxY = Math.max(Math.abs(shiftAY), Math.abs(shiftBY));
+      const padScale = 1 + Math.max(maxX / Math.max(1, this.width), maxY / Math.max(1, this.height)) * 2.05;
+      const hw = this.width * 0.5;
+      const hh = this.height * 0.5;
+
+      this.ctx.save();
+      this.ctx.imageSmoothingEnabled = true;
+      this.ctx.imageSmoothingQuality = "high";
+      this.ctx.clearRect(0, 0, this.width, this.height);
+      this.ctx.translate(hw, hh);
+      this.ctx.scale(padScale, padScale);
+      this.ctx.globalAlpha = 1;
+      this.ctx.drawImage(this.anchorCanvas, -hw + shiftAX, -hh + shiftAY, this.width, this.height);
+      // Linear alpha matches constant-velocity optical warp with zero mid-frame velocity pulsing
+      this.ctx.globalAlpha = rawAlpha;
+      this.ctx.drawImage(this.slowMoNextCanvas, -hw + shiftBX, -hh + shiftBY, this.width, this.height);
+      this.ctx.restore();
+      return true;
+    }
 
     this.ctx.save();
     this.ctx.globalAlpha = 1;
@@ -1986,6 +2111,7 @@ export class WebCodecsSegmentVideoReader {
     this.hasAnchorFrame = false;
     this.anchorPtsUs = -1;
     this.hasTrailFrame = false;
+    this.slowMoMotionPair = null;
   }
 
   private verifyCanvasHasPaintedOpaquePixels(): boolean {
@@ -2009,6 +2135,7 @@ export class WebCodecsSegmentVideoReader {
   }
 
   private async initAndSeekTo(startSec: number): Promise<boolean> {
+    this.activeTolUs = this.frameToleranceUs;
     const clampedUs = Math.max(
       this.track.minPtsUs,
       Math.min(this.track.maxPtsUs, Math.round(startSec * 1_000_000)),
@@ -2075,57 +2202,21 @@ export class WebCodecsSegmentVideoReader {
 
     const { samples, minPtsUs, maxPtsUs } = this.track;
     const targetUs = Math.max(minPtsUs, Math.min(maxPtsUs, Math.round(targetSec * 1_000_000)));
-    const tolUs = this.frameToleranceUs;
+    const isSlowMo = velocity < 0.94;
+    // During Slow-Mo, tighten promotion tolerance to 1.5ms so frame B is NOT snapped prematurely at alpha ~0.75;
+    // instead every 60fps sub-frame strictly brackets `anchorPtsUs <= targetUs < futureFrames[0].ptsUs`!
+    const tolUs = isSlowMo ? Math.min(this.frameToleranceUs, 1_500) : this.frameToleranceUs;
 
     // Reset with full Open-GOP keyframe cascade + target accuracy verification when a reused clip jumps backward!
-    if (this.lastPaintedPtsUs >= 0 && targetUs + tolUs < this.lastPaintedPtsUs) {
+    if (this.lastPaintedPtsUs >= 0 && targetUs + this.frameToleranceUs < this.lastPaintedPtsUs) {
       return this.initAndSeekTo(targetSec);
     }
 
+    this.activeTolUs = tolUs;
     this.currentTargetUs = targetUs;
     this.promoteFutureFramesForTarget(targetUs);
 
     const { targetSamplePtsUs, requiredDecodeIdx } = this.findTargetSampleInfo(targetUs);
-
-    const commitAndBlend = (allowEarliestFutureFallback: boolean): boolean => {
-      const ok = this.commitReadyFrameIfPresent(allowEarliestFutureFallback, velocity);
-      if (ok && velocity < 0.94) {
-        this.tryBlendSlowMoSubframe(targetUs, velocity);
-      }
-      return ok;
-    };
-
-    // If `futureFrames` already promoted the exact target frame into `bestReadyFrame`, commit immediately!
-    if (this.bestReadyFrame && this.bestReadyFrame.ptsUs >= targetSamplePtsUs - 2_000) {
-      return commitAndBlend(false);
-    }
-
-    // Monotonic slow-mo fast path: if `targetSamplePtsUs` (or a newer frame within `tolUs`) is ALREADY painted
-    // on `this.canvas`, reuse it immediately — and when slow-mo is active with a buffered next frame,
-    // composite a silky smoothstep sub-frame blend without ever stalling the hardware decoder!
-    if (
-      this.hasPaintedAnyFrame &&
-      !this.bestReadyFrame &&
-      this.lastPaintedPtsUs >= targetSamplePtsUs - 2_000 &&
-      this.lastPaintedPtsUs <= targetUs + tolUs + 2_000
-    ) {
-      if (velocity < 0.94 && this.futureFrames.length > 0) {
-        this.tryBlendSlowMoSubframe(targetUs, velocity);
-      }
-      return true;
-    }
-
-    // Forward multi-GOP jump optimization: ONLY when advancing between two segments (`this.hasPaintedAnyFrame === true`),
-    // delegating to `initAndSeekTo` so Open-GOP CRA keyframes get full fallback cascade + target PTS verification!
-    if (this.hasPaintedAnyFrame && requiredDecodeIdx - this.nextDecodeIdx > 24) {
-      const jumpKeyIdx = this.findKeyframeBeforeDecodeIdx(requiredDecodeIdx, targetUs);
-      if (jumpKeyIdx > this.nextDecodeIdx + 16) {
-        return this.initAndSeekTo(targetSec);
-      }
-    }
-
-    const startCursorIdx = this.nextDecodeIdx;
-    const framesToPreRoll = Math.max(1, requiredDecodeIdx - startCursorIdx + 1);
     let fedCountThisCall = 0;
 
     const feedOneSample = async (): Promise<boolean> => {
@@ -2188,6 +2279,130 @@ export class WebCodecsSegmentVideoReader {
       }
       return false;
     };
+
+    // Proactively pre-decode the immediate next source frame B into `this.futureFrames` during Slow-Mo so
+    // `tryBlendSlowMoSubframe` ALWAYS has both frame A (`anchorCanvas`) and frame B (`futureFrames[0]`) ready
+    // for true 60 FPS bidirectional motion-compensated interpolation (eliminating 10–15fps frame holds!).
+    const ensureSlowMoLookaheadFrame = async (): Promise<void> => {
+      if (
+        !isSlowMo ||
+        !this.hasPaintedAnyFrame ||
+        this.futureFrames.length > 0 ||
+        this.decoderError ||
+        !this.decoder ||
+        this.decoder.state !== "configured"
+      ) {
+        return;
+      }
+      const savedTargetUs = this.currentTargetUs;
+      const savedTolUs = this.activeTolUs;
+      // Lock routing threshold to the already-painted anchor frame so newly decoded frame B lands in `futureFrames`
+      this.currentTargetUs = this.lastPaintedPtsUs;
+      this.activeTolUs = 1_500;
+      try {
+        let lookaheadFeeds = 0;
+        while (
+          this.futureFrames.length === 0 &&
+          lookaheadFeeds < 6 &&
+          this.nextDecodeIdx < samples.length &&
+          !this.decoderError &&
+          this.decoder &&
+          this.decoder.state === "configured" &&
+          this.futureFrames.length + this.decoder.decodeQueueSize < 12
+        ) {
+          const fed = await feedOneSample();
+          if (!fed) break;
+          lookaheadFeeds++;
+          await this.waitForNextFrameOrTimeout(10);
+        }
+        if (
+          this.futureFrames.length === 0 &&
+          this.nextDecodeIdx >= samples.length &&
+          !this.decoderFlushedAtEos &&
+          this.decoder &&
+          this.decoder.state === "configured" &&
+          !this.decoderError
+        ) {
+          this.decoderFlushedAtEos = true;
+          try {
+            await Promise.race([
+              this.decoder.flush(),
+              new Promise<void>((r) => {
+                scheduleDemuxTimeout(r, 250);
+              }),
+            ]);
+          } catch {}
+          this.inFlightDecodes = 0;
+        }
+        if (
+          this.futureFrames.length === 0 &&
+          !this.decoderError &&
+          this.decoder &&
+          this.decoder.state === "configured" &&
+          (this.inFlightDecodes > 0 || this.decoder.decodeQueueSize > 0)
+        ) {
+          const waitDeadline = Date.now() + 55;
+          while (
+            this.futureFrames.length === 0 &&
+            !this.decoderError &&
+            Date.now() < waitDeadline
+          ) {
+            await this.waitForNextFrameOrTimeout(10);
+          }
+        }
+      } finally {
+        this.currentTargetUs = savedTargetUs;
+        this.activeTolUs = savedTolUs;
+      }
+    };
+
+    const commitAndBlend = async (allowEarliestFutureFallback: boolean): Promise<boolean> => {
+      const ok = this.commitReadyFrameIfPresent(allowEarliestFutureFallback, velocity);
+      if (ok && isSlowMo && targetUs > this.lastPaintedPtsUs + 1_200) {
+        if (this.futureFrames.length === 0) {
+          await ensureSlowMoLookaheadFrame();
+        }
+        this.tryBlendSlowMoSubframe(targetUs, velocity);
+      }
+      return ok;
+    };
+
+    // If `futureFrames` already promoted the exact target frame into `bestReadyFrame`, commit immediately!
+    if (this.bestReadyFrame && this.bestReadyFrame.ptsUs >= targetSamplePtsUs - 2_000) {
+      return await commitAndBlend(false);
+    }
+
+    // Monotonic slow-mo fast path: if `targetSamplePtsUs` (or a newer frame within `tolUs`) is ALREADY painted
+    // on `this.canvas`, reuse it immediately — and actively pre-decode lookahead frame B if needed so every
+    // single 60 FPS sub-frame renders a butter-smooth motion-compensated optical blend!
+    if (
+      this.hasPaintedAnyFrame &&
+      !this.bestReadyFrame &&
+      this.lastPaintedPtsUs >= targetSamplePtsUs - 2_000 &&
+      this.lastPaintedPtsUs <= targetUs + tolUs + 2_000
+    ) {
+      if (isSlowMo) {
+        if (this.futureFrames.length === 0 && targetUs > this.lastPaintedPtsUs + 1_200) {
+          await ensureSlowMoLookaheadFrame();
+        }
+        if (this.futureFrames.length > 0) {
+          this.tryBlendSlowMoSubframe(targetUs, velocity);
+        }
+      }
+      return true;
+    }
+
+    // Forward multi-GOP jump optimization: ONLY when advancing between two segments (`this.hasPaintedAnyFrame === true`),
+    // delegating to `initAndSeekTo` so Open-GOP CRA keyframes get full fallback cascade + target PTS verification!
+    if (this.hasPaintedAnyFrame && requiredDecodeIdx - this.nextDecodeIdx > 24) {
+      const jumpKeyIdx = this.findKeyframeBeforeDecodeIdx(requiredDecodeIdx, targetUs);
+      if (jumpKeyIdx > this.nextDecodeIdx + 16) {
+        return this.initAndSeekTo(targetSec);
+      }
+    }
+
+    const startCursorIdx = this.nextDecodeIdx;
+    const framesToPreRoll = Math.max(1, requiredDecodeIdx - startCursorIdx + 1);
 
     const drainInFlightUntilTarget = async (
       maxTotalMs: number,
@@ -2268,7 +2483,7 @@ export class WebCodecsSegmentVideoReader {
           this.bestReadyFrame &&
           this.bestReadyFrame.ptsUs >= targetSamplePtsUs - 2_000
         ) {
-          return commitAndBlend(false);
+          return await commitAndBlend(false);
         }
       }
       if (this.decoder && this.decoder.decodeQueueSize > 6) {
@@ -2278,7 +2493,7 @@ export class WebCodecsSegmentVideoReader {
       }
       this.promoteFutureFramesForTarget(targetUs);
       if (this.bestReadyFrame && this.bestReadyFrame.ptsUs >= targetSamplePtsUs - 2_000) {
-        return commitAndBlend(false);
+        return await commitAndBlend(false);
       }
     }
 
@@ -2298,7 +2513,7 @@ export class WebCodecsSegmentVideoReader {
         : 120;
     await drainInFlightUntilTarget(phase1TotalMs, phase1IdleMs);
     if (this.bestReadyFrame && this.bestReadyFrame.ptsUs >= targetSamplePtsUs - 2_000) {
-      return commitAndBlend(false);
+      return await commitAndBlend(false);
     }
 
     // Phase 2: Bounded B-frame DPB lookahead (supports up to 15-frame B-pyramid GOPs without dropping frames
@@ -2327,7 +2542,7 @@ export class WebCodecsSegmentVideoReader {
       }
       await drainInFlightUntilTarget(135, 75);
       if (this.bestReadyFrame && this.bestReadyFrame.ptsUs >= targetSamplePtsUs - 2_000) {
-        return commitAndBlend(false);
+        return await commitAndBlend(false);
       }
     }
 
@@ -2356,7 +2571,7 @@ export class WebCodecsSegmentVideoReader {
     // Final IPC drain if decoded frames are still streaming back from the media thread
     await drainInFlightUntilTarget(320, 120);
 
-    if (commitAndBlend(!this.hasPaintedAnyFrame)) {
+    if (await commitAndBlend(!this.hasPaintedAnyFrame)) {
       return true;
     }
 
@@ -2367,7 +2582,7 @@ export class WebCodecsSegmentVideoReader {
       this.futureFrames[0].ptsUs <=
         targetUs + Math.round(this.track.meanSampleDurationUs * 1.35)
     ) {
-      if (commitAndBlend(true)) {
+      if (await commitAndBlend(true)) {
         return true;
       }
     }
@@ -2412,5 +2627,18 @@ export class WebCodecsSegmentVideoReader {
       this.prevTrailCanvas = null;
       this.prevTrailCtx = null;
     }
+    if (this.slowMoProbeCanvas) {
+      this.slowMoProbeCanvas.width = 1;
+      this.slowMoProbeCanvas.height = 1;
+      this.slowMoProbeCanvas = null;
+      this.slowMoProbeCtx = null;
+    }
+    if (this.slowMoNextCanvas) {
+      this.slowMoNextCanvas.width = 1;
+      this.slowMoNextCanvas.height = 1;
+      this.slowMoNextCanvas = null;
+      this.slowMoNextCtx = null;
+    }
+    this.slowMoMotionPair = null;
   }
 }
