@@ -407,19 +407,19 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
       const now = performance.now();
 
       if (!force) {
-        // NEVER cancel an in-flight hardware seek toward the same target on every 16ms rAF tick!
+        // NEVER cancel an in-flight hardware seek toward the same neighborhood on every 16ms rAF tick!
         if (
           video.seeking &&
           meta.lastSeekTargetSec >= 0 &&
-          Math.abs(clampedTarget - meta.lastSeekTargetSec) < 0.65 &&
-          now - meta.lastSeekIssuedAt < 1100
+          Math.abs(clampedTarget - meta.lastSeekTargetSec) < 0.9 &&
+          now - meta.lastSeekIssuedAt < 1800
         ) {
           return;
         }
         if (
           !video.seeking &&
           video.readyState >= 1 &&
-          Math.abs(video.currentTime - clampedTarget) <= 0.1
+          Math.abs(video.currentTime - clampedTarget) <= 0.35
         ) {
           meta.pendingSeekSec = null;
           return;
@@ -455,7 +455,7 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
         // - For the active slot, `syncVideosForTime` manages seeking cleanly below.
         if (
           isStandbyPreload &&
-          (meta.lastSeekTargetSec < 0 || Math.abs(meta.lastSeekTargetSec - initialSeekSec) > 0.14)
+          (meta.lastSeekTargetSec < 0 || Math.abs(meta.lastSeekTargetSec - initialSeekSec) > 0.22)
         ) {
           issueSlotSeek(slot, video, initialSeekSec, clip.duration, false);
         }
@@ -493,7 +493,14 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
         (video as unknown as { preservesPitch?: boolean; webkitPreservesPitch?: boolean }).webkitPreservesPitch = true;
       } catch {}
 
+      const revealIfDecoded = () => {
+        if (video.readyState >= 2 && video.style.visibility !== "visible") {
+          video.style.visibility = "visible";
+        }
+      };
+
       const tryStartActivePlaybackIfReady = () => {
+        revealIfDecoded();
         if (
           slot === activeSlotRef.current &&
           isPlayingRef.current &&
@@ -513,15 +520,18 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
         const curMeta = slotMetaRef.current[slot];
         if (curMeta.blobUrl !== nextUrl) return;
         const desired = curMeta.pendingSeekSec;
-        if (desired === null) return;
+        if (desired === null) {
+          tryStartActivePlaybackIfReady();
+          return;
+        }
         const dur =
           Number.isFinite(video.duration) && video.duration > 0.2
             ? video.duration
             : Math.max(clip.duration || 0, desired + 0.05);
         const clampedTarget = clamp(desired, 0, Math.max(0, dur - 0.04));
-        if (Math.abs(video.currentTime - clampedTarget) > 0.08) {
+        if (Math.abs(video.currentTime - clampedTarget) > 0.22) {
           const now = performance.now();
-          if (!video.seeking || now - curMeta.lastSeekIssuedAt > 900) {
+          if (!video.seeking || now - curMeta.lastSeekIssuedAt > 1400) {
             curMeta.lastSeekTargetSec = clampedTarget;
             curMeta.lastSeekIssuedAt = now;
             try {
@@ -530,10 +540,15 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
           }
         } else if (video.readyState >= 2) {
           curMeta.pendingSeekSec = null;
+          lastRvfcMediaTimeRef.current[slot] = video.currentTime;
+          if (slot === activeSlotRef.current) {
+            applyLiveVideoTransformRef.current(slot, video.currentTime);
+          }
           tryStartActivePlaybackIfReady();
         }
       };
 
+      let retriedStaleZeroSeek = false;
       const onSeeked = () => {
         const curMeta = slotMetaRef.current[slot];
         if (curMeta.blobUrl !== nextUrl) return;
@@ -547,26 +562,33 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
             ? video.duration
             : Math.max(clip.duration || 0, desired + 0.05);
         const clampedTarget = clamp(desired, 0, Math.max(0, dur - 0.04));
-        if (Math.abs(video.currentTime - clampedTarget) <= 0.45) {
-          curMeta.pendingSeekSec = null;
-          lastRvfcMediaTimeRef.current[slot] = video.currentTime;
-          if (slot === activeSlotRef.current) {
-            hideSlowMoOverlay(true);
-            applyLiveVideoTransformRef.current(slot, video.currentTime);
-          }
-          tryStartActivePlaybackIfReady();
-        } else if (!video.seeking) {
-          // Stale `seeked` event from initial 0.0s load on iOS Safari — re-issue seek to real target!
+        // Only retry ONCE if iOS Safari fired a stale `seeked` at 0.0s when targeting > 0.6s;
+        // otherwise ACCEPT the landed hardware frame immediately so 4K clips NEVER enter an infinite seek freeze!
+        const isStaleIosZeroSeek =
+          !retriedStaleZeroSeek && clampedTarget > 0.6 && video.currentTime < 0.15;
+        if (isStaleIosZeroSeek && !video.seeking) {
+          retriedStaleZeroSeek = true;
           curMeta.lastSeekTargetSec = clampedTarget;
           curMeta.lastSeekIssuedAt = performance.now();
           try {
             video.currentTime = clampedTarget;
           } catch {}
+          return;
         }
+        curMeta.pendingSeekSec = null;
+        lastRvfcMediaTimeRef.current[slot] = video.currentTime;
+        if (slot === activeSlotRef.current) {
+          hideSlowMoOverlay(true);
+          applyLiveVideoTransformRef.current(slot, video.currentTime);
+        }
+        tryStartActivePlaybackIfReady();
       };
 
       lastRvfcMediaTimeRef.current[slot] = -1;
       lastRvfcWallMsRef.current[slot] = 0;
+
+      // Keep blank/reloading video hidden until readyState >= 2 so the clip thumbnail backdrop shows cleanly instead of black!
+      video.style.visibility = "hidden";
 
       video.addEventListener("loadedmetadata", applyPendingSeek);
       video.addEventListener("loadeddata", applyPendingSeek);
@@ -587,6 +609,7 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
       if (typeof anyVideo.requestVideoFrameCallback === "function") {
         const onRvfcFrame = (nowMs: number, meta: { mediaTime: number }) => {
           if (rvfcCancelled || slotMetaRef.current[slot].blobUrl !== nextUrl) return;
+          revealIfDecoded();
           lastRvfcMediaTimeRef.current[slot] = meta.mediaTime;
           lastRvfcWallMsRef.current[slot] = nowMs;
           if (slot === activeSlotRef.current) {
@@ -674,6 +697,7 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
       // Check whether this clip is already preloaded in the standby slot for 0ms cut swap!
       let curSlot = activeSlotRef.current;
       const standbySlot: 0 | 1 = curSlot === 0 ? 1 : 0;
+      let swappedSlot = false;
       if (
         slotMetaRef.current[curSlot].clipId !== clip.clipId &&
         slotMetaRef.current[standbySlot].clipId === clip.clipId
@@ -681,6 +705,7 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
         curSlot = standbySlot;
         activeSlotRef.current = curSlot;
         setActiveSlot(curSlot);
+        swappedSlot = true;
       }
 
       const nextStandby: 0 | 1 = curSlot === 0 ? 1 : 0;
@@ -688,15 +713,29 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
       const standbyVideo = getVideoEl(nextStandby);
 
       loadClipIntoSlot(curSlot, clip, targetSrcT, false);
+      if (swappedSlot) {
+        applyLiveVideoTransformRef.current(curSlot);
+      }
 
-      // Pause standby video and preload the NEXT distinct clip seamlessly!
+      // Pause standby video immediately so only 1 hardware decoder plays audio/frames
       if (standbyVideo && !standbyVideo.paused) {
         try {
           standbyVideo.pause();
         } catch {}
       }
+
+      // CRITICAL: Defer preloading the NEXT clip into `nextStandby` until `activeVideo` is already
+      // decoded and smoothly playing (`readyState >= 2 && !seeking` and >= 0.28s into the shot, or paused)!
+      // Preloading a 2nd 4K HEVC stream at the exact millisecond of a cut stalls the GPU decoder
+      // and wipes the old slot to black while the newly active slot is still warming up!
       const nextSeg = segments[segIdx + 1];
-      if (nextSeg && nextSeg.clipId !== clip.clipId) {
+      const safeToPreloadStandby =
+        !shouldPlay ||
+        (Boolean(activeVideo) &&
+          activeVideo!.readyState >= 2 &&
+          !activeVideo!.seeking &&
+          localT >= 0.28);
+      if (safeToPreloadStandby && nextSeg && nextSeg.clipId !== clip.clipId) {
         const nextClip = clipById.get(nextSeg.clipId);
         if (nextClip) {
           loadClipIntoSlot(nextStandby, nextClip, nextSeg.startSec, true);
@@ -704,6 +743,9 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
       }
 
       if (activeVideo) {
+        if (activeVideo.readyState >= 2 && activeVideo.style.visibility !== "visible") {
+          activeVideo.style.visibility = "visible";
+        }
         const now = performance.now();
         const curMeta = slotMetaRef.current[curSlot];
 
@@ -732,14 +774,23 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
 
         if (segChanged || explicitSeek) {
           hideSlowMoOverlay(true);
-          const farFromTarget =
-            activeVideo.readyState < 2 || Math.abs(activeVideo.currentTime - targetSrcT) > 0.3;
-          if (farFromTarget && !activeVideo.paused) {
-            try {
-              activeVideo.pause();
-            } catch {}
+          const alreadyNearTarget =
+            activeVideo.readyState >= 2 &&
+            !activeVideo.seeking &&
+            Math.abs(activeVideo.currentTime - targetSrcT) <= 0.38;
+          if (alreadyNearTarget && !explicitSeek) {
+            // 0ms preloaded cut: DO NOT re-seek — play straight from the preloaded ready frame!
+            curMeta.pendingSeekSec = null;
+          } else if (!alreadyNearTarget) {
+            const farFromTarget =
+              activeVideo.readyState < 2 || Math.abs(activeVideo.currentTime - targetSrcT) > 0.55;
+            if (farFromTarget && !activeVideo.paused) {
+              try {
+                activeVideo.pause();
+              } catch {}
+            }
+            issueSlotSeek(curSlot, activeVideo, targetSrcT, effectiveClipDur, farFromTarget || explicitSeek);
           }
-          issueSlotSeek(curSlot, activeVideo, targetSrcT, effectiveClipDur, farFromTarget || explicitSeek);
           try {
             if (Math.abs(activeVideo.playbackRate - desiredRate) > 0.02) {
               activeVideo.playbackRate = desiredRate;
@@ -751,28 +802,28 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
           // Paused or scrubbing: seek cleanly without aborting an in-flight seek toward the same position
           issueSlotSeek(curSlot, activeVideo, targetSrcT, effectiveClipDur, false);
         } else {
-          // Playing continuously: keep `pendingSeekSec` fresh if waiting on a slow 4K seek,
-          // and NEVER cancel an active `video.seeking` operation every 16ms!
+          // Playing continuously: NEVER move `curMeta.pendingSeekSec` forward while a 4K seek is in flight
+          // (moving the goalpost caused infinite seek retries & total freeze on 4K HEVC clips!).
           if (curMeta.pendingSeekSec !== null) {
-            curMeta.pendingSeekSec = targetSrcT;
-            const landed =
+            const seekLanded =
               activeVideo.readyState >= 2 &&
               !activeVideo.seeking &&
-              Math.abs(activeVideo.currentTime - targetSrcT) <= 0.45;
-            if (landed) {
+              (Math.abs(activeVideo.currentTime - curMeta.pendingSeekSec) <= 0.85 ||
+                now - curMeta.lastSeekIssuedAt > 900);
+            if (seekLanded) {
               curMeta.pendingSeekSec = null;
             } else if (
               activeVideo.readyState >= 1 &&
               !activeVideo.seeking &&
-              now - curMeta.lastSeekIssuedAt > 280
+              now - curMeta.lastSeekIssuedAt > 650
             ) {
               issueSlotSeek(curSlot, activeVideo, targetSrcT, effectiveClipDur, false);
             }
           } else if (activeVideo.readyState >= 2 && !activeVideo.seeking) {
             const signedDrift = targetSrcT - activeVideo.currentTime;
             const absDrift = Math.abs(signedDrift);
-            if (absDrift > 1.15 && now - curMeta.lastSeekIssuedAt > 1200) {
-              // Only hard-seek mid-clip on huge desync (> 1.15s); moderate drift catches up smoothly via rate nudge!
+            if (absDrift > 1.25 && now - curMeta.lastSeekIssuedAt > 1600) {
+              // Only hard-seek mid-clip on huge desync (> 1.25s); moderate drift catches up smoothly via rate nudge!
               issueSlotSeek(curSlot, activeVideo, targetSrcT, effectiveClipDur, false);
             } else if (absDrift > 0.18 && !isTrueSlowMo) {
               desiredRate = clamp(targetRate + clamp(signedDrift * 0.42, -0.16, 0.16), 0.25, 3.0);
@@ -792,10 +843,12 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
           }
         }
 
+        // Only hold play while the hardware decoder is actively seeking or has no decoded frame yet
         const waitingForTargetSeek =
-          curMeta.pendingSeekSec !== null &&
-          (activeVideo.readyState < 2 ||
-            Math.abs(activeVideo.currentTime - curMeta.pendingSeekSec) > 0.45);
+          activeVideo.readyState < 2 ||
+          (curMeta.pendingSeekSec !== null &&
+            activeVideo.seeking &&
+            now - curMeta.lastSeekIssuedAt < 1100);
 
         if (shouldPlay && !waitingForTargetSeek) {
           if (activeVideo.paused) {
@@ -824,10 +877,9 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
             }
             const res = slowMoSmootherRef.current.renderAt(slowCanvas, now);
             if (res.painted) {
-              const entP = seg.transitionIn !== "none" ? clamp(localT / 0.22, 0, 1) : 1;
               slowMoOverlayActiveRef.current = true;
               slowCanvas.style.visibility = "visible";
-              slowCanvas.style.opacity = String(Math.max(0.25, entP));
+              slowCanvas.style.opacity = "1";
               applyLiveVideoTransformRef.current(curSlot, res.visualMediaTimeSec);
             } else {
               hideSlowMoOverlay(false);
@@ -837,7 +889,7 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
           }
         } else {
           hideSlowMoOverlay(true);
-          if (!activeVideo.paused) {
+          if (!shouldPlay && !activeVideo.paused) {
             try {
               activeVideo.pause();
             } catch {}
@@ -1035,6 +1087,7 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
 
   const pauseFullPlayback = useCallback(() => {
     playSessionIdRef.current++;
+    isPlayingRef.current = false;
     stopScheduledAudio();
     hideSlowMoOverlay(true);
     try {
@@ -1086,8 +1139,9 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
       currentTimeRef.current = startAt;
       setCurrentTime(startAt);
       lastFrameWallMsRef.current = performance.now();
+      isPlayingRef.current = true;
       setIsPlaying(true);
-      syncVideosForTime(startAt, true, true);
+      syncVideosForTime(startAt, true, false);
       scheduleAudioTracksFrom(startAt, bundle);
     },
     [
@@ -1384,6 +1438,9 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
 
   const handleAnalyzeLiveStabilizer = useCallback(async () => {
     if (stabAnalyzing || effProEdit.stabilizationMode === "off") return;
+    if (isPlayingRef.current) {
+      pauseFullPlayback();
+    }
     setStabAnalyzing(true);
     setStabAnalyzeText("Анализирам треперенето...");
     const ctrl = new AbortController();
@@ -1409,19 +1466,8 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
       setStabAnalyzing(false);
       setStabAnalyzeText("");
     }
-  }, [clips, effProEdit, segments, stabAnalyzing]);
+  }, [clips, effProEdit, pauseFullPlayback, segments, stabAnalyzing]);
 
-  // Subtle entrance transition, cinema zoom motion & hardware-frame-locked Super Pro 4-DOF stabilization
-  const segLocalT = activeSeg ? Math.max(0, currentTime - activeSeg.outStart) : 0;
-  const enterProgress = activeSeg && activeSeg.transitionIn !== "none" ? clamp(segLocalT / 0.22, 0, 1) : 1;
-  const disableSyntheticDrift =
-    !effProEdit.dynamicCameraMotion || effProEdit.stabilizationMode === "tripod_lock";
-  const kenBurnsScale =
-    activeRamp && !disableSyntheticDrift
-      ? 1.0 +
-        activeRamp.normalizedProgress * 0.045 +
-        (1 - enterProgress) * (activeSeg?.transitionIn === "whip_zoom" ? 0.06 : 0)
-      : 1;
   const activeStabTraj =
     liveStabEnabled && effProEdit.stabilizationMode !== "off" && activeSeg
       ? liveStabMap.get(activeSeg.idx) ?? null
@@ -1457,23 +1503,16 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
       }
 
       const proCfg = effProEditRef.current;
-      const noDrift = !proCfg.dynamicCameraMotion || proCfg.stabilizationMode === "tripod_lock";
-      const localT = Math.max(0, currentTimeRef.current - seg.outStart);
-      const entP = seg.transitionIn !== "none" ? clamp(localT / 0.22, 0, 1) : 1;
-      const ramp = evaluateCinemaSpeedRamp(seg, localT);
-      const kbScale = !noDrift
-        ? 1.0 + ramp.normalizedProgress * 0.045 + (1 - entP) * (seg.transitionIn === "whip_zoom" ? 0.06 : 0)
-        : 1.0;
-
       const traj =
         liveStabEnabledRef.current && proCfg.stabilizationMode !== "off"
           ? liveStabMapRef.current.get(seg.idx) ?? null
           : null;
 
+      // Without active stabilization trajectory, keep `transform: none` so `<video>` composites at
+      // pure zero-copy hardware 60 FPS with ZERO synthetic zoom-lag or whip-zoom stutter!
       if (!traj) {
-        const plainTf = `scale(${kbScale.toFixed(4)})`;
-        el.style.transform = plainTf;
-        if (slowCanvas) slowCanvas.style.transform = plainTf;
+        el.style.transform = "none";
+        if (slowCanvas) slowCanvas.style.transform = "none";
         return;
       }
 
@@ -1485,6 +1524,7 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
         isPlayingRef.current &&
         lastRvfcMediaTimeRef.current[slot] >= 0 &&
         now - lastRvfcWallMsRef.current[slot] < 480;
+      const localT = Math.max(0, currentTimeRef.current - seg.outStart);
       const exactFrameT =
         typeof mediaTimeOverrideSec === "number" && Number.isFinite(mediaTimeOverrideSec)
           ? mediaTimeOverrideSec
@@ -1492,11 +1532,11 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
             ? lastRvfcMediaTimeRef.current[slot]
             : Number.isFinite(el.currentTime) && el.readyState >= 1
               ? el.currentTime
-              : ramp.srcT;
+              : evaluateCinemaSpeedRamp(seg, localT).srcT;
       const s = sampleStabilizedFrameTransform(traj, exactFrameT);
       // Trajectory was solved directly for CSS `availXFactor = 1.0`, so `s.zoom` is already
-      // smoothly enveloped & border-safe with ZERO per-frame zoom pumping!
-      const totalScale = kbScale * s.zoom * 1.005;
+      // smoothly enveloped & border-safe with ZERO per-frame zoom pumping or synthetic zoom lag!
+      const totalScale = s.zoom * 1.005;
       const deg = (s.angleRad * 180) / Math.PI;
       // Exact scale -> rotate -> translate3d order cancels pixel shake 100% regardless of zoom factor!
       const tf = `scale(${totalScale.toFixed(4)}) rotate(${deg.toFixed(3)}deg) translate3d(${(s.txNorm * 100).toFixed(3)}%, ${(s.tyNorm * 100).toFixed(3)}%, 0)`;
@@ -1529,7 +1569,7 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
     }
     applyLiveVideoTransformToDom(0);
     applyLiveVideoTransformToDom(1);
-  }, [applyLiveVideoTransformToDom, currentTime, kenBurnsScale]);
+  }, [applyLiveVideoTransformToDom, currentTime]);
 
   const videoObjectPos = activeSeg
     ? `${Math.round(clamp(activeSeg.cropXRatio ?? 0.5, 0.1, 0.9) * 100)}% ${Math.round(clamp(activeSeg.cropYRatio ?? 0.52, 0.2, 0.8) * 100)}%`
@@ -1716,46 +1756,65 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
                 else void startFullPlayback();
               }}
             >
-              {/* Dual-Video Pool (max 2 hardware decoders for iOS Safari safety) */}
-              <video
-                ref={videoARef}
-                className="full-player-video"
-                playsInline
-                preload="auto"
+              {/* Static Color-Grade Wrapper: keeps CSS filter off transforming <video> layers so GPU never re-rasterizes 4K filters during zoom/stabilization! */}
+              <div
+                className="full-player-grade-layer"
                 style={{
-                  opacity: !isOutroActive && activeSlot === 0 ? Math.max(0.25, enterProgress) : 0,
-                  zIndex: activeSlot === 0 ? 2 : 1,
                   filter: cssGrade.filter,
-                  objectPosition: videoObjectPos,
+                  opacity: isOutroActive ? 0 : 1,
                 }}
-              />
-              <video
-                ref={videoBRef}
-                className="full-player-video"
-                playsInline
-                preload="auto"
-                style={{
-                  opacity: !isOutroActive && activeSlot === 1 ? Math.max(0.25, enterProgress) : 0,
-                  zIndex: activeSlot === 1 ? 2 : 1,
-                  filter: cssGrade.filter,
-                  objectPosition: videoObjectPos,
-                }}
-              />
-              {/* 60 FPS Motion-Compensated Live Slow-Mo Overlay (active only when playing < 0.88x) */}
-              <canvas
-                ref={slowMoCanvasRef}
-                className="full-player-video"
-                aria-hidden="true"
-                style={{
-                  opacity: 0,
-                  visibility: "hidden",
-                  zIndex: 3,
-                  pointerEvents: "none",
-                  transition: "none",
-                  filter: cssGrade.filter,
-                  objectPosition: videoObjectPos,
-                }}
-              />
+              >
+                {/* Instant clip thumbnail backdrop prevents any black frame while a cold 4K clip seeks */}
+                {activeClip?.thumbDataUrl && (
+                  <img
+                    src={activeClip.thumbDataUrl}
+                    alt=""
+                    aria-hidden="true"
+                    className="full-player-video"
+                    style={{
+                      zIndex: 0,
+                      opacity: 1,
+                      objectPosition: videoObjectPos,
+                    }}
+                  />
+                )}
+                {/* Dual-Video Pool (max 2 hardware decoders for iOS Safari safety) */}
+                <video
+                  ref={videoARef}
+                  className="full-player-video"
+                  playsInline
+                  preload="auto"
+                  style={{
+                    opacity: activeSlot === 0 ? 1 : 0,
+                    zIndex: activeSlot === 0 ? 2 : 1,
+                    objectPosition: videoObjectPos,
+                  }}
+                />
+                <video
+                  ref={videoBRef}
+                  className="full-player-video"
+                  playsInline
+                  preload="auto"
+                  style={{
+                    opacity: activeSlot === 1 ? 1 : 0,
+                    zIndex: activeSlot === 1 ? 2 : 1,
+                    objectPosition: videoObjectPos,
+                  }}
+                />
+                {/* 60 FPS Motion-Compensated Live Slow-Mo Overlay (active only on genuine Slow-Mo <= 0.78x) */}
+                <canvas
+                  ref={slowMoCanvasRef}
+                  className="full-player-video"
+                  aria-hidden="true"
+                  style={{
+                    opacity: 0,
+                    visibility: "hidden",
+                    zIndex: 3,
+                    pointerEvents: "none",
+                    objectPosition: videoObjectPos,
+                  }}
+                />
+              </div>
 
               {/* Cinema Vignette */}
               {!isOutroActive && cssGrade.vignetteOpacity > 0.02 && (
