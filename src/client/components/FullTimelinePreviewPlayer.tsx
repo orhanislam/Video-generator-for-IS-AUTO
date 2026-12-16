@@ -1098,7 +1098,7 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
 
   // Map current segment back to ShotPlan row index (accounting for any opening engine/cover slots!)
   const activeShotPlanRowIdx = useMemo(() => {
-    if (!activeSeg || !shotPlan || shotPlan.length === 0) return -1;
+    if (!activeSeg || activeSeg.isEngineIntroCover || !shotPlan || shotPlan.length === 0) return -1;
     if (typeof activeSeg.narrationSlot === "number") {
       const distinctSlots: number[] = [];
       for (const s of segments) {
@@ -1119,6 +1119,21 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
     }
     return shotPlan.findIndex((r) => r.clipIds.includes(activeSeg.clipId));
   }, [activeSeg, segments, shotPlan]);
+
+  // Keep shot numbering 1..N aligned 1:1 with Shot Plan / Modal Trimmer when an Engine Intro cover precedes Row #1
+  const engineIntroCount = useMemo(
+    () => segments.filter((s) => s.isEngineIntroCover).length,
+    [segments],
+  );
+  const regularShotCount = Math.max(0, segments.length - engineIntroCount);
+  const segDisplayNumbers = useMemo(() => {
+    let n = 0;
+    return segments.map((s) => (s.isEngineIntroCover ? null : ++n));
+  }, [segments]);
+  const activeDisplayNum =
+    activeSegIdx >= 0 && activeSegIdx < segDisplayNumbers.length
+      ? segDisplayNumbers[activeSegIdx]
+      : null;
 
   const displayTitle = customTitle.trim() || selectedCar?.title || IS_AUTO_DEALER.name;
   const displayPrice =
@@ -1150,7 +1165,9 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
               <Tv size={16} style={{ color: "var(--brand-crimson)", flexShrink: 0 }} />
               <strong>Цял видео плеър — Пълен преглед</strong>
               <span className="full-player-meta-pill">
-                {segments.length} кадъра • {totalDuration.toFixed(1)}s
+                {engineIntroCount > 0
+                  ? `${regularShotCount} кадъра + интро двигател • ${totalDuration.toFixed(1)}s`
+                  : `${segments.length} кадъра • ${totalDuration.toFixed(1)}s`}
               </span>
             </div>
             <span className="full-player-subtitle">
@@ -1175,7 +1192,10 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
                 }}
                 title="Отвори този кадър за фина настройка на секунди и скорост"
               >
-                <Scissors size={13} /> Редактирай кадър #{activeSeg.idx + 1}
+                <Scissors size={13} />{" "}
+                {activeSeg.isEngineIntroCover
+                  ? "Редактирай интро клипа"
+                  : `Редактирай кадър #${activeDisplayNum ?? activeSeg.idx + 1}`}
               </button>
             )}
             <button
@@ -1270,7 +1290,9 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
                   </div>
                   <div className="full-player-hud-right">
                     <span className="full-player-shot-pill">
-                      {activeSegIdx + 1}/{segments.length}
+                      {activeSeg.isEngineIntroCover
+                        ? "🔥 Интро"
+                        : `${activeDisplayNum ?? activeSegIdx + 1}/${engineIntroCount > 0 ? regularShotCount : segments.length}`}
                     </span>
                     {activeRamp && Math.abs(activeRamp.instantaneousVelocity - 1.0) >= 0.08 && (
                       <span
@@ -1335,16 +1357,22 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
                   {isOutroActive
                     ? "🏁 Финална визитка IS AUTO"
                     : activeSeg
-                      ? `🎬 Кадър #${activeSeg.idx + 1} • ${activeSeg.shotLabelBg} (${activeSeg.startSec.toFixed(1)}–${activeSeg.endSec.toFixed(1)}s)`
+                      ? activeSeg.isEngineIntroCover
+                        ? `${activeSeg.shotLabelBg} (${activeSeg.startSec.toFixed(1)}–${activeSeg.endSec.toFixed(1)}s)`
+                        : `🎬 Кадър #${activeDisplayNum ?? activeSeg.idx + 1} • ${activeSeg.shotLabelBg} (${activeSeg.startSec.toFixed(1)}–${activeSeg.endSec.toFixed(1)}s)`
                       : "Готов за преглед"}
                 </span>
                 <span className="full-player-clock">
                   {formatClock(currentTime)} / {formatClock(totalDuration)}
                 </span>
               </div>
-              {activeSeg?.narrationText && (
+              {activeSeg?.narrationText ? (
                 <p className="full-player-now-narration">„{activeSeg.narrationText}“</p>
-              )}
+              ) : activeSeg?.isEngineIntroCover ? (
+                <p className="full-player-now-narration">
+                  Звук от двигателя (интро) — дикторът и Кадър #1 започват веднага след него.
+                </p>
+              ) : null}
               {narrationError && <p className="full-player-err">{narrationError}</p>}
             </div>
 
@@ -1364,24 +1392,29 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
                 aria-valuemax={Math.round(totalDuration * 10) / 10}
                 aria-valuenow={Math.round(currentTime * 10) / 10}
               >
-                {segments.map((seg) => {
+                {segments.map((seg, i) => {
                   const leftPct = (seg.outStart / totalDuration) * 100;
                   const widthPct = Math.max(1.2, ((seg.outEnd - seg.outStart) / totalDuration) * 100);
                   const kind =
-                    seg.audioRole === "car_sound"
+                    seg.audioRole === "car_sound" || seg.isEngineIntroCover
                       ? "engine"
                       : seg.zone === "interior"
                         ? "interior"
                         : "exterior";
                   const isActiveSeg = !isOutroActive && activeSeg?.idx === seg.idx;
+                  const dispNum = segDisplayNumbers[i];
                   return (
                     <div
                       key={`${seg.idx}-${seg.clipId}`}
                       className={`full-player-seg-block ${kind} ${isActiveSeg ? "active" : ""}`}
                       style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
-                      title={`#${seg.idx + 1} ${seg.shotLabelBg} (${seg.outStart.toFixed(1)}–${seg.outEnd.toFixed(1)}s • ${seg.speed}×)`}
+                      title={
+                        seg.isEngineIntroCover
+                          ? `${seg.shotLabelBg} (${seg.outStart.toFixed(1)}–${seg.outEnd.toFixed(1)}s • ${seg.speed}×)`
+                          : `#${dispNum ?? seg.idx + 1} ${seg.shotLabelBg} (${seg.outStart.toFixed(1)}–${seg.outEnd.toFixed(1)}s • ${seg.speed}×)`
+                      }
                     >
-                      <span>{seg.idx + 1}</span>
+                      <span>{seg.isEngineIntroCover ? "🔥" : (dispNum ?? seg.idx + 1)}</span>
                     </div>
                   );
                 })}
@@ -1515,7 +1548,11 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
             {/* Scrollable Interactive Shot Cards Strip */}
             <div className="full-player-strip-wrap">
               <div className="full-player-strip-header">
-                <span>Кадри във видеото ({segments.length}) — кликни за скок:</span>
+                <span>
+                  {engineIntroCount > 0
+                    ? `Кадри във видеото (${regularShotCount} + интро двигател) — кликни за скок:`
+                    : `Кадри във видеото (${segments.length}) — кликни за скок:`}
+                </span>
                 <div className="full-player-strip-arrows">
                   <button
                     type="button"
@@ -1546,7 +1583,12 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
                     seg.manualSpeedLocked || Math.abs(seg.speed - 1.0) >= 0.08
                       ? formatSpeedLabelBg(seg.speed)
                       : null;
-                  const tagText = seg.shotTag ? PHOTO_SHOT_LABELS_BG[seg.shotTag] : `Клип #${seg.clipIndex + 1}`;
+                  const dispNum = segDisplayNumbers[i];
+                  const tagText = seg.isEngineIntroCover
+                    ? "🔥 Звук двигател (Интро)"
+                    : seg.shotTag
+                      ? PHOTO_SHOT_LABELS_BG[seg.shotTag]
+                      : `Клип #${seg.clipIndex + 1}`;
                   return (
                     <button
                       key={`${seg.idx}-${seg.clipId}`}
@@ -1556,13 +1598,19 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
                       type="button"
                       className={`full-player-shot-card ${isActive ? "active" : ""}`}
                       onClick={() => jumpToSegment(i)}
-                      title={`Кадър #${i + 1} (${tagText}) • Във видеото: ${seg.outStart.toFixed(1)}–${seg.outEnd.toFixed(1)}s • От клипа: ${seg.startSec.toFixed(1)}–${seg.endSec.toFixed(1)}s`}
+                      title={
+                        seg.isEngineIntroCover
+                          ? `Интро двигател (${tagText}) • Във видеото: ${seg.outStart.toFixed(1)}–${seg.outEnd.toFixed(1)}s • От клипа: ${seg.startSec.toFixed(1)}–${seg.endSec.toFixed(1)}s`
+                          : `Кадър #${dispNum ?? i + 1} (${tagText}) • Във видеото: ${seg.outStart.toFixed(1)}–${seg.outEnd.toFixed(1)}s • От клипа: ${seg.startSec.toFixed(1)}–${seg.endSec.toFixed(1)}s`
+                      }
                     >
                       <div className="full-player-shot-thumb-wrap">
                         {cl?.thumbDataUrl && (
                           <img src={cl.thumbDataUrl} alt="" className="full-player-shot-thumb" />
                         )}
-                        <span className="full-player-shot-num">#{i + 1}</span>
+                        <span className="full-player-shot-num">
+                          {seg.isEngineIntroCover ? "🔥 Интро" : `#${dispNum ?? i + 1}`}
+                        </span>
                         {speedText && (
                           <span
                             className={`full-player-shot-speed ${

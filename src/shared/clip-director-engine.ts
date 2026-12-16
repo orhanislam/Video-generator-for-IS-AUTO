@@ -562,6 +562,8 @@ export interface DirectorCutSegment {
   narrationText?: string;
   /** Index of the consolidated narration slot this segment belongs to (stable per timeline build). */
   narrationSlot?: number;
+  /** True when this opening visual segment covers solo engine startup/rev audio before Row #1 begins. */
+  isEngineIntroCover?: boolean;
 }
 
 /**
@@ -4403,21 +4405,28 @@ export function buildAllClipsTimeline(params: {
         const sl = allSlots[si];
         const entries = slotAssignments[si];
         const prevCons = consolidated[consolidated.length - 1];
+        // NEVER merge an opening `isEngineCoverSlot` (`isCover: true`) with a spoken shot slot,
+        // and NEVER collapse distinct user-confirmed `shotPlan` rows (`planRows.length > 0`)!
+        // Merging `isEngineCoverSlot` forward into Row #1 previously left `isCover: true` on Row #1,
+        // stripping Row #1's `narrationSlot` and shifting EVERY subtitle & voice line +1 full shot late!
+        const sameCoverKind = prevCons !== undefined && prevCons.isCover === Boolean(sl.isEngineCoverSlot);
         const canMergeIntoPrev =
+          planRows.length === 0 &&
           entries.length === 0 &&
-          prevCons !== undefined &&
+          sameCoverKind &&
+          !sl.isEngineCoverSlot &&
           prevCons.zone === sl.zone &&
           (sl.featureKey === null || sl.featureKey === prevCons.featureKey);
         if (canMergeIntoPrev) {
           // Extend previous same-zone slot to cover this unassigned generic/same-feature clause smoothly
           prevCons.outEnd = Math.max(prevCons.outEnd, sl.outEnd);
-          if (!sl.isEngineCoverSlot) {
-            prevCons.text = `${prevCons.text} ${sl.text}`.trim();
-          }
+          prevCons.text = `${prevCons.text} ${sl.text}`.trim();
           continue;
         }
         const canMergePrevForward =
-          prevCons !== undefined &&
+          planRows.length === 0 &&
+          sameCoverKind &&
+          !sl.isEngineCoverSlot &&
           prevCons.entries.length === 0 &&
           prevCons.zone === sl.zone &&
           (prevCons.featureKey === null || prevCons.featureKey === sl.featureKey);
@@ -4426,7 +4435,7 @@ export function buildAllClipsTimeline(params: {
           prevCons.featureKey = sl.featureKey ?? prevCons.featureKey;
           prevCons.preferredTags = sl.preferredTags;
           prevCons.entries.push(...entries);
-          if (!sl.isEngineCoverSlot) prevCons.text = `${prevCons.text} ${sl.text}`.trim();
+          prevCons.text = `${prevCons.text} ${sl.text}`.trim();
           continue;
         }
         consolidated.push({
@@ -4544,7 +4553,8 @@ export function buildAllClipsTimeline(params: {
         );
         const lockedSlot =
           !cSlot.isCover && (cSlot.featureKey !== null || planRows.length > 0 || hasManualEntryTrim);
-        const minFitSpeed = lockedSlot ? 0.45 : 0.74;
+        // Allow smooth slow-mo down to 0.45x on engine intro cover too so it stays ONE single hero shot
+        const minFitSpeed = lockedSlot || cSlot.isCover ? 0.45 : 0.74;
         for (const entry of cSlot.entries) {
           // Guarantee every primary uploaded clip plays for a full clear showcase duration (never chopped to 0.6s!)
           const minPrimaryOutDur =
@@ -4593,7 +4603,13 @@ export function buildAllClipsTimeline(params: {
 
           let entryAllocatedOut = 0;
           for (const seg of built) {
-            if (!cSlot.isCover && cSlot.text) {
+            if (cSlot.isCover) {
+              seg.isEngineIntroCover = true;
+              const cleanBase = seg.shotLabelBg.replace(/\s*•\s*Детайл$/, "");
+              if (!cleanBase.startsWith("🔥")) {
+                seg.shotLabelBg = `🔥 Интро двигател • ${cleanBase}`;
+              }
+            } else if (cSlot.text) {
               seg.narrationText = cSlot.text;
               seg.narrationSlot = ci;
             }
@@ -4648,7 +4664,8 @@ export function buildAllClipsTimeline(params: {
           const sameZonePool = brollClips.filter(
             (c) => (c.zone || inferZoneFromShotTag(c.shotTag) || "exterior") === cSlot.zone,
           );
-          while (rem > 0.55 && padGuard < (lockedSlot ? 4 : 2) && brollClips.length > 0) {
+          const maxPadGuards = cSlot.isCover ? 1 : lockedSlot ? 4 : 2;
+          while (rem > 0.55 && padGuard < maxPadGuards && brollClips.length > 0) {
             if (lockedSlot) {
               // Keep the matched footage on screen: another part of the SAME clip (or same locked range), slowed down if needed
               const selfSegs = buildStandardClipSegments(entry.clip, {
@@ -5052,7 +5069,19 @@ export function buildAllClipsTimeline(params: {
     });
   }
 
-  if (carSoundSchedule && params.carSoundConfig.duckCompetingAudio) {
+  const hasEngineIntroHead =
+    params.carSoundConfig.placement === "intro_hook" ||
+    segments.length === 0 ||
+    segments[0].narrationSlot === undefined ||
+    segments[0].isEngineIntroCover === true ||
+    segments[0].audioRole === "car_sound";
+  const hasConfirmedPlan = (params.shotPlan || []).some((r) => r.text.trim().length > 0);
+
+  if (
+    carSoundSchedule &&
+    params.carSoundConfig.duckCompetingAudio &&
+    (hasEngineIntroHead || carSoundSchedule.outStart >= 1.0 || !hasConfirmedPlan)
+  ) {
     narratorDuckWindows.push({
       startSec: Math.max(0, round2(carSoundSchedule.outStart - 0.08)),
       endSec: round2(carSoundSchedule.outEnd + 0.18),
@@ -5072,10 +5101,13 @@ export function buildAllClipsTimeline(params: {
 
   // Pick cleanest start time for AI narrator (if enabled):
   // RULE 1 (Engine First -> AI Voice After!): Whenever engine sound (or opening Startup -> Gas Rev clips)
-  // is at the start (outStart < 1.0s), ALWAYS let the car startup + throttle rev finish FIRST, then start AI Narrator!
+  // plays as a solo intro head (intro_hook / engine cover / car_sound opening), let the car startup + rev
+  // finish FIRST, then start AI Narrator right as Row #1 enters!
+  // Conversely, when `placement !== "intro_hook"` and Row #1 is ALREADY a spoken shot starting at 0.0s,
+  // start AI Narrator immediately at 0.1s so Row #1's voice & subtitles stay locked 1:1 to Row #1!
   let narratorStartSec: number | null = null;
   if (params.voiceConfig.mode !== "human_only" && params.voiceConfig.aiVoiceChoice !== "none") {
-    if (carSoundSchedule && carSoundSchedule.outStart < 1.0) {
+    if (carSoundSchedule && carSoundSchedule.outStart < 1.0 && hasEngineIntroHead) {
       let afterEngine = carSoundSchedule.outEnd + 0.22;
       if (
         params.voiceConfig.mode === "smart_human_first" &&

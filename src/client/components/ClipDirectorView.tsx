@@ -86,6 +86,7 @@ import {
   findLiveSegmentForShotRow,
   joinShotPlanText,
   moveShotPlanRow,
+  normalizeShotPlanSingleClipPerRow,
   preserveShotPlanUserEdits,
   pruneShotPlan,
   removeShotPlanRow,
@@ -977,7 +978,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
           if (saved.customPriceEur > 0) setCustomPriceEur(saved.customPriceEur);
           const hasRestoredShotPlan = Boolean(saved.shotPlan && saved.shotPlan.length > 0);
           if (hasRestoredShotPlan) {
-            setShotPlan(saved.shotPlan!);
+            setShotPlan(normalizeShotPlanSingleClipPerRow(saved.shotPlan!));
             setShotPlanVoiceover(saved.shotPlanVoiceover || saved.voiceoverText || "");
           }
           if ((saved.voiceoverManuallyEdited || hasRestoredShotPlan) && (saved.voiceoverText || "").trim()) {
@@ -995,7 +996,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
           }
         }
         if (pendingCp && saved.shotPlan && saved.shotPlan.length > 0) {
-          setShotPlan(saved.shotPlan);
+          setShotPlan(normalizeShotPlanSingleClipPerRow(saved.shotPlan));
           setShotPlanVoiceover(saved.shotPlanVoiceover || pendingCp.voiceoverText || saved.voiceoverText || "");
         }
 

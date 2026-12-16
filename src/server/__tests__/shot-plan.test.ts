@@ -23,6 +23,7 @@ import {
   isShotPlanInSync,
   joinShotPlanText,
   moveShotPlanRow,
+  normalizeShotPlanSingleClipPerRow,
   preserveShotPlanUserEdits,
   removeShotPlanRow,
   resolveShotRowNarrationWindow,
@@ -1671,6 +1672,237 @@ function testNoUnmarkedOrSilentShotsInConfirmedShotPlan() {
   console.log("   ✔ Confirmed shotPlan emitted exact 5/5 marked shots with zero silent/unmarked extras and 100% audible TTS!");
 }
 
+function testNoHiddenSecondaryClipsAndEngineIntroPreservesRow1Subtitles() {
+  console.log("22. Hidden secondary clips never leak into Full Player & Engine Intro never strips Row #1 subtitles...");
+
+  const clips = Array.from({ length: 8 }, (_, idx) =>
+    makeClip(idx, {
+      duration: 11.0,
+      zone: idx < 5 ? "exterior" : "interior",
+      shotTag:
+        idx === 0
+          ? "ext_front_hero"
+          : idx === 1
+            ? "ext_brakes"
+            : idx === 2
+              ? "ext_rear_34"
+              : idx === 3
+                ? "ext_rear"
+                : idx === 4
+                  ? "ext_wheel"
+                  : "int_cockpit",
+      trimStartSec: 0,
+      trimEndSec: 11.0,
+    }),
+  );
+
+  // 22A: buildAutoShotPlan with MORE clips (8) than sentences (4) must keep strictly ONE clipId per row
+  const shortScript =
+    "Агресивната визия отпред веднага привлича погледа. " +
+    "Спортните спирачки и апарати подчертават високата сигурност и характер. " +
+    "Отзад колата изглежда също толкова внушително. " +
+    "В салона ви посреща дигитален кокпит.";
+  const autoRows = buildAutoShotPlan({
+    clips,
+    voiceConfig: DEFAULT_VOICE_MIX_CONFIG,
+    carSoundConfig: DEFAULT_CAR_SOUND_CONFIG,
+    ttsDurationSec: 16.0,
+    outroEnabled: false,
+    voiceoverText: shortScript,
+  });
+  assert.ok(autoRows.length >= 4, `Expected >=4 auto rows, got ${autoRows.length}`);
+  for (const r of autoRows) {
+    assert.equal(
+      r.clipIds.length,
+      1,
+      `Every ShotPlanRow must own strictly 1 clip (row "${r.text}" had ${r.clipIds.join(",")})`,
+    );
+  }
+
+  // Legacy saved IndexedDB session where Row #2 had a hidden 2nd clip ("clip_4" = Алуминиева джанта)
+  const legacySavedRows: ShotPlanRow[] = [
+    {
+      id: "r1",
+      clipIds: ["clip_0"],
+      text: "Агресивната визия отпред веднага привлича погледа.",
+      autoText: "Агресивната визия отпред веднага привлича погледа.",
+      trimStartSec: 1.0,
+      trimEndSec: 2.4,
+      speed: 0.35,
+    },
+    {
+      id: "r2",
+      clipIds: ["clip_1", "clip_4"], // hidden secondary clip_4 from older buildAutoShotPlan!
+      text: "Спортните спирачки и апарати подчертават високата сигурност и характер.",
+      autoText: "Спортните спирачки и апарати подчертават високата сигурност и характер.",
+      trimStartSec: 0.0,
+      trimEndSec: 1.7,
+      speed: 0.35,
+    },
+    {
+      id: "r3",
+      clipIds: ["clip_2"],
+      text: "Отзад колата изглежда също толкова внушително.",
+      autoText: "Отзад колата изглежда също толкова внушително.",
+      trimStartSec: 9.4,
+      trimEndSec: 10.5,
+      speed: 0.35,
+    },
+    {
+      id: "r4",
+      clipIds: ["clip_5", "clip_6"], // another hidden secondary clip!
+      text: "В салона ви посреща дигитален кокпит.",
+      autoText: "В салона ви посреща дигитален кокпит.",
+      trimStartSec: 2.0,
+      trimEndSec: 3.4,
+      speed: 0.5,
+    },
+  ];
+
+  // normalizeShotPlanSingleClipPerRow heals legacy saved rows immediately
+  const healedRows = normalizeShotPlanSingleClipPerRow(legacySavedRows);
+  for (const r of healedRows) {
+    assert.equal(r.clipIds.length, 1, `Normalized row ${r.id} must have strictly 1 clipId`);
+  }
+  assert.equal(healedRows[1].clipIds[0], "clip_1");
+  assert.equal(healedRows[3].clipIds[0], "clip_5");
+
+  // Even calling toEngineShotPlan directly on unsanitized legacy rows MUST drop hidden clipIds[1+]!
+  const enginePlanFromLegacy = toEngineShotPlan(legacySavedRows, clips);
+  assert.equal(enginePlanFromLegacy.length, 4);
+  for (const row of enginePlanFromLegacy) {
+    assert.equal(row.clipIndices.length, 1, "toEngineShotPlan must pass strictly 1 clipIndex per row");
+  }
+
+  // Build synthetic TTS word timings matching all 4 sentences
+  const wordsPerRow = legacySavedRows.map((r) => r.text.split(/\s+/).filter(Boolean));
+  const wordTimings: WordTiming[] = [];
+  let wtCur = 0.05;
+  for (let ri = 0; ri < wordsPerRow.length; ri++) {
+    for (const w of wordsPerRow[ri]) {
+      wordTimings.push({
+        word: w,
+        start: Number(wtCur.toFixed(3)),
+        end: Number((wtCur + 0.36).toFixed(3)),
+        zone: ri < 3 ? "exterior" : "interior",
+        segmentId: "tts_all",
+      });
+      wtCur += 0.42;
+    }
+    wtCur += 0.2;
+  }
+  const realTtsDur = Number((wtCur + 0.1).toFixed(2));
+
+  // 22B: Engine Intro ON (`placement: "intro_hook"`) + confirmed shotPlan:
+  // - Engine Intro Cover is Bar #0 (`isEngineIntroCover: true`, `narrationSlot: undefined`)
+  // - Row #1 is Bar #1 (NEVER swallowed into `isCover: true`!), keeping its `narrationSlot` & exact trim!
+  // - Row #2 is Bar #2 (`clip_1` ONLY — NO hidden `clip_4`!)
+  // - Row #3 is Bar #3 (`clip_2`, `9.4-10.5s @ 0.35x`)
+  // - Row #4 is Bar #4 (`clip_5` ONLY — NO hidden `clip_6`!)
+  // - Subtitles for Row #1 play DURING Row #1, Row #2 DURING Row #2, Row #3 DURING Row #3!
+  const tlIntro = buildAllClipsTimeline({
+    clips,
+    voiceConfig: DEFAULT_VOICE_MIX_CONFIG,
+    carSoundConfig: {
+      ...DEFAULT_CAR_SOUND_CONFIG,
+      enabled: true,
+      placement: "intro_hook",
+      durationSec: 5.5,
+      trimStartSec: 0.4,
+      trimEndSec: 4.6, // 4.2s engine startup + rev
+      detectedStartupSec: 0.4,
+      detectedFirstGasSec: 2.2,
+    },
+    ttsDurationSec: realTtsDur,
+    outroEnabled: false,
+    voiceoverText: joinShotPlanText(legacySavedRows),
+    shotPlan: enginePlanFromLegacy,
+    wordTimings,
+  });
+
+  const introCoverSegs = tlIntro.segments.filter((s) => s.isEngineIntroCover);
+  const spokenSegs = tlIntro.segments.filter((s) => !s.isEngineIntroCover);
+  assert.equal(introCoverSegs.length, 1, `Expected 1 Engine Intro cover shot, got ${introCoverSegs.length}`);
+  assert.equal(
+    spokenSegs.length,
+    4,
+    `Expected exact 4 spoken shots (NO hidden clip_4/clip_6!), got ${spokenSegs.length}: ${spokenSegs.map((s) => s.clipId).join(", ")}`,
+  );
+  assert.equal(tlIntro.segments[0].isEngineIntroCover, true, "Segment 0 must be Engine Intro cover");
+  assert.equal(tlIntro.segments[0].narrationSlot, undefined, "Engine Intro cover must have no narrationSlot");
+  assert.equal(spokenSegs[0].clipId, "clip_0", "Spoken Shot #1 must be clip_0");
+  assert.equal(spokenSegs[1].clipId, "clip_1", "Spoken Shot #2 must be clip_1 (NO hidden clip_4)");
+  assert.equal(spokenSegs[2].clipId, "clip_2", "Spoken Shot #3 must be clip_2");
+  assert.equal(spokenSegs[3].clipId, "clip_5", "Spoken Shot #4 must be clip_5 (NO hidden clip_6)");
+  assert.ok(
+    !spokenSegs.some((s) => s.clipId === "clip_4" || s.clipId === "clip_6"),
+    "Hidden secondary clips clip_4 / clip_6 must NEVER appear in timeline",
+  );
+  for (let i = 0; i < 4; i++) {
+    assert.notEqual(
+      spokenSegs[i].narrationSlot,
+      undefined,
+      `Spoken Shot #${i + 1} MUST preserve its narrationSlot (never stripped by Pass C merge!)`,
+    );
+  }
+
+  const schedIntro = buildShotLockedNarratorSchedule({
+    segments: tlIntro.segments,
+    narratorStartSec: tlIntro.narratorStartSec,
+    totalAudioDurSec: realTtsDur,
+    wordTimings,
+    shotPlanRows: healedRows,
+  });
+  assert.equal(schedIntro.alignedToShots, true);
+  // Row #1 words ("Агресивната ... погледа.") MUST start inside Row #1 (`spokenSegs[0]`), NOT Row #2!
+  const row1Cues = schedIntro.wordCues.filter((c) => c.slotIndex === 0);
+  const row2Cues = schedIntro.wordCues.filter((c) => c.slotIndex === 1);
+  const row3Cues = schedIntro.wordCues.filter((c) => c.slotIndex === 2);
+  assert.ok(row1Cues[0].text.startsWith("Агресивната"), `Row #1 cue must start with Row #1 word, got ${row1Cues[0].text}`);
+  assert.ok(
+    row1Cues[0].startSec >= spokenSegs[0].outStart - 0.1 && row1Cues[0].startSec < spokenSegs[0].outEnd,
+    `Row #1 subtitle (${row1Cues[0].startSec}s) must start inside Row #1 [${spokenSegs[0].outStart}..${spokenSegs[0].outEnd}s]`,
+  );
+  assert.ok(row2Cues[0].text.startsWith("Спортните"), `Row #2 cue must start with Row #2 word, got ${row2Cues[0].text}`);
+  assert.ok(
+    row2Cues[0].startSec >= spokenSegs[1].outStart - 0.1 && row2Cues[0].startSec < spokenSegs[1].outEnd,
+    `Row #2 subtitle (${row2Cues[0].startSec}s) must start inside Row #2 [${spokenSegs[1].outStart}..${spokenSegs[1].outEnd}s]`,
+  );
+  assert.ok(row3Cues[0].text.startsWith("Отзад"), `Row #3 cue must start with Row #3 word, got ${row3Cues[0].text}`);
+  assert.ok(
+    row3Cues[0].startSec >= spokenSegs[2].outStart - 0.1 && row3Cues[0].startSec < spokenSegs[2].outEnd,
+    `Row #3 subtitle (${row3Cues[0].startSec}s) must start inside Row #3 [${spokenSegs[2].outStart}..${spokenSegs[2].outEnd}s]`,
+  );
+
+  // 22C: Non-intro placement (`auto_smart`) + confirmed shotPlan:
+  // No engine cover slot is created -> Row #1 starts at 0.0s -> narratorStartSec MUST stay 0.1s (NOT delayed to ~4.7s!)
+  const tlAutoSmart = buildAllClipsTimeline({
+    clips,
+    voiceConfig: DEFAULT_VOICE_MIX_CONFIG,
+    carSoundConfig: {
+      ...DEFAULT_CAR_SOUND_CONFIG,
+      enabled: true,
+      placement: "auto_smart",
+      durationSec: 4.5,
+      trimStartSec: 0,
+      trimEndSec: 4.5,
+    },
+    ttsDurationSec: realTtsDur,
+    outroEnabled: false,
+    voiceoverText: joinShotPlanText(healedRows),
+    shotPlan: toEngineShotPlan(healedRows, clips),
+    wordTimings,
+  });
+  assert.equal(tlAutoSmart.segments.length, 4, "auto_smart + 4-row plan emits exact 4 segments");
+  assert.equal(tlAutoSmart.segments[0].outStart, 0);
+  assert.ok(
+    tlAutoSmart.narratorStartSec !== null && tlAutoSmart.narratorStartSec <= 0.25,
+    `auto_smart over spoken Row #1 must start narrator immediately (~0.1s), got ${tlAutoSmart.narratorStartSec}`,
+  );
+
+  console.log("   ✔ Zero hidden secondary clips, Engine Intro keeps Row #1..#4 1:1 synced, and auto_smart starts narrator on Row #1!");
+}
+
 testAutoPlanCoversWholeScript();
 testUserForcedPlanWins();
 testReorderAndEditText();
@@ -1692,4 +1924,5 @@ testShotPlanMarkedTrimsSurviveRealTtsWordExpansionAndEngineTags();
 testNearEndTrimNeverResetsToZeroAndShot6StaysAtEnd();
 testShotLockedNarratorSchedulePreventsOneShotAheadSubtitleDrift();
 testNoUnmarkedOrSilentShotsInConfirmedShotPlan();
+testNoHiddenSecondaryClipsAndEngineIntroPreservesRow1Subtitles();
 console.log("\nAll shot-plan tests passed.");

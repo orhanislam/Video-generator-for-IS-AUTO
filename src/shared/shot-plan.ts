@@ -156,7 +156,9 @@ export function buildAutoShotPlan(params: Omit<TimelineParams, "shotPlan">): Sho
       bySlot.set(seg.narrationSlot, row);
       rows.push(row);
     }
-    if (!row.clipIds.includes(seg.clipId)) row.clipIds.push(seg.clipId);
+    // Each shot-plan row owns strictly ONE primary clip (matching what the Shot Plan editor and
+    // per-shot Modal Trimmer display and trim — never hiding extra secondary clips inside a row).
+    if (row.clipIds.length === 0) row.clipIds.push(seg.clipId);
   }
   return rows;
 }
@@ -324,6 +326,20 @@ export function isShotPlanInSync(rows: ReadonlyArray<ShotPlanRow>, voiceoverText
   return rows.length > 0 && collapse(joinShotPlanText(rows)) === collapse(voiceoverText);
 }
 
+/**
+ * Sanitizes legacy/saved shot plans so every row owns strictly ONE primary clip (`clipIds[0]`),
+ * matching what the Shot Plan editor and per-shot Modal Trimmer show and trim.
+ */
+export function normalizeShotPlanSingleClipPerRow(rows: ReadonlyArray<ShotPlanRow>): ShotPlanRow[] {
+  let changed = false;
+  const normalized = rows.map((r) => {
+    if (r.clipIds.length <= 1) return r;
+    changed = true;
+    return { ...r, clipIds: [r.clipIds[0]] };
+  });
+  return changed ? normalized : [...rows];
+}
+
 /** Converts the UI plan into the engine format (clip ids → current clip indices). */
 export function toEngineShotPlan(
   rows: ReadonlyArray<ShotPlanRow>,
@@ -332,9 +348,12 @@ export function toEngineShotPlan(
   const idxById = new Map(clips.map((c) => [c.clipId, c.clipIndex] as const));
   const out: DirectorShotPlanRow[] = [];
   for (const r of rows) {
-    const clipIndices = r.clipIds
+    const resolvedIndices = r.clipIds
       .map((id) => idxById.get(id))
       .filter((v): v is number => typeof v === "number");
+    // Strictly pass only the single visible primary clip per row so hidden secondary clips
+    // from older saved sessions can never spawn unexpected extra shots in Full Player / Render.
+    const clipIndices = resolvedIndices.length > 0 ? [resolvedIndices[0]] : [];
     if (r.text.trim()) {
       const hasRowTrim =
         typeof r.trimStartSec === "number" &&
@@ -401,7 +420,16 @@ export function setShotPlanRowTrim(
 ): ShotPlanRow[] {
   const s = Math.max(0, Math.round(trimStartSec * 100) / 100);
   const e = Math.max(s + 0.3, Math.round(trimEndSec * 100) / 100);
-  return rows.map((r, i) => (i === rowIndex ? { ...r, trimStartSec: s, trimEndSec: e } : r));
+  return rows.map((r, i) =>
+    i === rowIndex
+      ? {
+          ...r,
+          clipIds: r.clipIds.length > 1 ? [r.clipIds[0]] : r.clipIds,
+          trimStartSec: s,
+          trimEndSec: e,
+        }
+      : r,
+  );
 }
 
 /** Clears any per-row manual trim override so the row falls back to the clip's own trim/auto timing. */
@@ -421,7 +449,15 @@ export function setShotPlanRowSpeed(
   speed: number,
 ): ShotPlanRow[] {
   const clamped = clampShotSpeed(speed);
-  return rows.map((r, i) => (i === rowIndex ? { ...r, speed: clamped } : r));
+  return rows.map((r, i) =>
+    i === rowIndex
+      ? {
+          ...r,
+          clipIds: r.clipIds.length > 1 ? [r.clipIds[0]] : r.clipIds,
+          speed: clamped,
+        }
+      : r,
+  );
 }
 
 /** Clears any per-row manual speed override so the row falls back to automatic cinema speed. */
@@ -447,6 +483,7 @@ export function setShotPlanRowSpeedAndResizeTrim(
 ): ShotPlanRow[] {
   return rows.map((r, i) => {
     if (i !== rowIndex) return r;
+    const primaryClipIds = r.clipIds.length > 1 ? [r.clipIds[0]] : r.clipIds;
     const nextSpeed =
       typeof speed === "number" && Number.isFinite(speed) ? clampShotSpeed(speed) : undefined;
     const resolvedSpeed = nextSpeed ?? 1.0;
@@ -456,7 +493,7 @@ export function setShotPlanRowSpeedAndResizeTrim(
         : estimateRowSpeechDurationSec(r.text);
     const hasValidClip = Number.isFinite(clipDurationSec) && clipDurationSec > 0.35;
     if (!hasValidClip || speechDur <= 0.1) {
-      return { ...r, speed: nextSpeed };
+      return { ...r, clipIds: primaryClipIds, speed: nextSpeed };
     }
     const anchorStart =
       typeof r.trimStartSec === "number" && Number.isFinite(r.trimStartSec)
@@ -472,6 +509,7 @@ export function setShotPlanRowSpeedAndResizeTrim(
     });
     return {
       ...r,
+      clipIds: primaryClipIds,
       speed: nextSpeed,
       trimStartSec: win.startSec,
       trimEndSec: win.endSec,
@@ -633,7 +671,7 @@ export function duplicateShotPlanRow(
   const copy: ShotPlanRow = {
     ...src,
     id: newId,
-    clipIds: [...src.clipIds],
+    clipIds: src.clipIds.slice(0, 1),
     text: src.text,
     autoText: src.autoText,
     trimStartSec: undefined,
