@@ -2091,6 +2091,7 @@ export function buildServerSpeedRampTimingFilter(
     usedRife?: boolean;
     motionBlurOnRamps?: boolean;
     dynamicCameraMotion?: boolean;
+    stabilizationActive?: boolean;
     segRenderFrames?: number;
   },
 ): {
@@ -2157,10 +2158,12 @@ export function buildServerSpeedRampTimingFilter(
 
   const postParts: string[] = [rateFilter, `tpad=stop_mode=clone:stop_duration=${padDur}`];
 
-  // Sub-pixel smooth DJI Ronin gimbal zoom/drift on normal/fast smart_crop shots
-  // (Skip during Slow-Mo because FFmpeg `zoompan` truncates x/y to integer pixels, causing visible 1px stepping!)
+  // Subtle gimbal zoom/drift ONLY on unstabilized normal/fast smart_crop shots:
+  // FFmpeg `zoompan` truncates x/y to integer pixels (1px stepping judder), so NEVER apply it
+  // during Slow-Mo OR on top of sub-pixel bicubic Super Pro stabilization!
   if (
     options?.dynamicCameraMotion &&
+    !options?.stabilizationActive &&
     seg.framing === "smart_crop" &&
     !seg.hasHumanSpeech &&
     effSpeed >= 0.9 &&
@@ -3404,6 +3407,7 @@ async function executeServerClipRenderPipeline(
           usedRife: effectiveInputPath !== clipPath,
           motionBlurOnRamps: proEdit.motionBlurOnRamps,
           dynamicCameraMotion: proEdit.dynamicCameraMotion,
+          stabilizationActive: proEdit.stabilizationMode !== "off",
           segRenderFrames,
         },
       );

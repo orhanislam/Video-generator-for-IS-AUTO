@@ -1936,15 +1936,15 @@ export class WebCodecsSegmentVideoReader {
     let dyCanvas = 0;
     try {
       if (this.anchorCanvas && typeof document !== "undefined") {
-        const longSide = 96;
+        const longSide = 64;
         const pw =
           this.width >= this.height
             ? longSide
-            : Math.max(48, Math.round((this.width / Math.max(1, this.height)) * longSide));
+            : Math.max(32, Math.round((this.width / Math.max(1, this.height)) * longSide));
         const ph =
           this.height > this.width
             ? longSide
-            : Math.max(48, Math.round((this.height / Math.max(1, this.width)) * longSide));
+            : Math.max(32, Math.round((this.height / Math.max(1, this.width)) * longSide));
         if (
           !this.slowMoProbeCanvas ||
           this.slowMoProbeCanvas.width !== pw ||
@@ -1954,6 +1954,7 @@ export class WebCodecsSegmentVideoReader {
           this.slowMoProbeCanvas.width = pw;
           this.slowMoProbeCanvas.height = ph;
           this.slowMoProbeCtx = this.slowMoProbeCanvas.getContext("2d", {
+            alpha: false,
             willReadFrequently: true,
           });
         }
@@ -1983,8 +1984,8 @@ export class WebCodecsSegmentVideoReader {
           const lumaA = toLuma(this.anchorCanvas);
           const lumaB = toLuma(this.slowMoNextCanvas);
           const est = estimateFramePairSimilarityMotion(lumaA, lumaB, pw, ph, {
-            maxSearchPx: 10,
-            patchHalf: 4,
+            maxSearchPx: 6,
+            patchHalf: 3,
           });
           if (est.confidence >= 0.35 && est.inlierCount >= 6) {
             const maxShiftX = this.width * 0.042;

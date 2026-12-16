@@ -859,8 +859,27 @@ async function main() {
         fb.postFilter.includes("scene=100"),
         `Framerate blend fallback must set scene=100 so bright reflections never abort blending, got: ${fb.postFilter}`,
       );
+
+      // Stabilized normal-speed clips MUST skip integer-pixel zoompan to prevent 12Hz 1px stepping judder!
+      const stabNormal = buildServerSpeedRampTimingFilter(
+        { ...slowBaseSeg, speed: 1.0, outEnd: 2.0 },
+        2.0,
+        2.0,
+        60,
+        {
+          hasMinterpolate: true,
+          hasFramerate: true,
+          hasTmix: true,
+          dynamicCameraMotion: true,
+          stabilizationActive: true,
+        },
+      );
+      assert.ok(
+        !stabNormal.postFilter.includes("zoompan="),
+        `Stabilized clips must not add integer-pixel zoompan stepping, got: ${stabNormal.postFilter}`,
+      );
       console.log(
-        "   ✔ Server Slow-Mo filter rules verified: scd=none, search_param=48, car_sound manual Slow-Mo, 12s Slow-Mo, scene=100 fallback.",
+        "   ✔ Server Slow-Mo & judder-free filter rules verified: scd=none, search_param=48, car_sound manual Slow-Mo, 12s Slow-Mo, scene=100, zero zoompan on stabilized shots.",
       );
     }
 

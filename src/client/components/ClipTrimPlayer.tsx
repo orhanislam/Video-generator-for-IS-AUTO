@@ -749,9 +749,9 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
       const onVideoFrame = (nowMs: number, meta: { mediaTime: number }) => {
         if (!rvfcActive) return;
         lastRvfcWallMsRef.current = nowMs;
-        if (effectiveSpeedRef.current < 0.88 && !vEl.paused && vEl.readyState >= 2) {
+        if (effectiveSpeedRef.current <= 0.78 && !vEl.paused && vEl.readyState >= 2) {
           if (!slowMoSmootherRef.current) {
-            slowMoSmootherRef.current = new LiveSlowMoCanvasSmoother(720);
+            slowMoSmootherRef.current = new LiveSlowMoCanvasSmoother(480);
           }
           slowMoSmootherRef.current.ingestVideoFrame(
             vEl,
@@ -765,7 +765,8 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
       rvfcId = anyV.requestVideoFrameCallback(onVideoFrame);
     }
 
-    const tick = () => {
+    let lastUiSyncMs = 0;
+    const tick = (nowMs: number) => {
       const v = videoRef.current;
       if (!v) return;
       const t = Number.isFinite(v.currentTime) ? v.currentTime : 0;
@@ -775,6 +776,7 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
           try {
             v.currentTime = trimStartRef.current;
             currentTimeRef.current = trimStartRef.current;
+            lastUiSyncMs = nowMs;
             setCurrentTime(trimStartRef.current);
             if (narratorEnabledRef.current) {
               void startNarrationAudioAt(0);
@@ -793,16 +795,18 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
         }
       } else {
         currentTimeRef.current = t;
-        setCurrentTime(t);
+        if (nowMs - lastUiSyncMs >= 60) {
+          lastUiSyncMs = nowMs;
+          setCurrentTime(t);
+        }
       }
 
       if (!v.paused && !v.ended) {
         const speedNow = effectiveSpeedRef.current;
         const slowCanvas = slowMoCanvasRef.current;
-        if (speedNow < 0.88 && slowCanvas && v.readyState >= 2) {
-          const nowMs = performance.now();
+        if (speedNow <= 0.78 && slowCanvas && v.readyState >= 2) {
           if (!slowMoSmootherRef.current) {
-            slowMoSmootherRef.current = new LiveSlowMoCanvasSmoother(720);
+            slowMoSmootherRef.current = new LiveSlowMoCanvasSmoother(480);
           }
           if (nowMs - lastRvfcWallMsRef.current > 260) {
             slowMoSmootherRef.current.ingestVideoFrame(v, t, speedNow, nowMs);
@@ -815,7 +819,7 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
             hideSlowMoOverlay(false);
           }
         } else {
-          hideSlowMoOverlay(speedNow >= 0.88);
+          hideSlowMoOverlay(speedNow > 0.78);
         }
         rafRef.current = window.requestAnimationFrame(tick);
       } else {

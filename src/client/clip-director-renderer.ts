@@ -2117,14 +2117,17 @@ class SequentialHtmlVideoSegmentReader {
       this.slowNextCtx = this.slowNextCanvas.getContext("2d");
       this.slowNextIdx = -1;
     }
-    const longSide = 96;
-    const pw = cw >= ch ? longSide : Math.max(48, Math.round((cw / Math.max(1, ch)) * longSide));
-    const ph = ch > cw ? longSide : Math.max(48, Math.round((ch / Math.max(1, cw)) * longSide));
+    const longSide = 64;
+    const pw = cw >= ch ? longSide : Math.max(32, Math.round((cw / Math.max(1, ch)) * longSide));
+    const ph = ch > cw ? longSide : Math.max(32, Math.round((ch / Math.max(1, cw)) * longSide));
     if (!this.slowProbeCanvas || this.slowProbeCanvas.width !== pw || this.slowProbeCanvas.height !== ph) {
       this.slowProbeCanvas = document.createElement("canvas");
       this.slowProbeCanvas.width = pw;
       this.slowProbeCanvas.height = ph;
-      this.slowProbeCtx = this.slowProbeCanvas.getContext("2d", { willReadFrequently: true });
+      this.slowProbeCtx = this.slowProbeCanvas.getContext("2d", {
+        alpha: false,
+        willReadFrequently: true,
+      });
     }
     return Boolean(this.slowPrevCtx && this.slowNextCtx && this.slowProbeCtx);
   }
@@ -2155,7 +2158,7 @@ class SequentialHtmlVideoSegmentReader {
           toLuma(this.slowNextCanvas),
           pw,
           ph,
-          { maxSearchPx: 10, patchHalf: 4 },
+          { maxSearchPx: 6, patchHalf: 3 },
         );
         if (est.confidence >= 0.35 && est.inlierCount >= 6) {
           const maxShiftX = this.canvas.width * 0.042;

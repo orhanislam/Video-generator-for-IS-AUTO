@@ -93,6 +93,7 @@ interface VideoSlotMeta {
   pendingSeekSec: number | null;
   lastSeekTargetSec: number;
   lastSeekIssuedAt: number;
+  lastRateChangeAt: number;
   cleanupListeners: (() => void) | null;
 }
 
@@ -103,6 +104,7 @@ function createEmptySlotMeta(): VideoSlotMeta {
     pendingSeekSec: null,
     lastSeekTargetSec: -1,
     lastSeekIssuedAt: 0,
+    lastRateChangeAt: 0,
     cleanupListeners: null,
   };
 }
@@ -277,6 +279,7 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
   const slowMoCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const slowMoSmootherRef = useRef<LiveSlowMoCanvasSmoother | null>(null);
   const slowMoOverlayActiveRef = useRef<boolean>(false);
+  const activeSegIsTrueSlowMoRef = useRef<boolean>(false);
   const lastRvfcMediaTimeRef = useRef<[number, number]>([-1, -1]);
   const lastRvfcWallMsRef = useRef<[number, number]>([0, 0]);
   const applyLiveVideoTransformRef = useRef<(slot: 0 | 1, mediaTimeOverrideSec?: number) => void>(
@@ -302,9 +305,11 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
   }, []);
 
   const scrubberRef = useRef<HTMLDivElement | null>(null);
+  const playheadElRef = useRef<HTMLDivElement | null>(null);
   const stripCardRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const rafRef = useRef<number | null>(null);
   const lastFrameWallMsRef = useRef<number>(0);
+  const lastUiTimeSyncMsRef = useRef<number>(0);
 
   const audioCtxRef = useRef<AudioContext | null>(null);
   const activeAudioNodesRef = useRef<AudioBufferSourceNode[]>([]);
@@ -479,9 +484,14 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
         pendingSeekSec: targetSeek,
         lastSeekTargetSec: targetSeek,
         lastSeekIssuedAt: performance.now(),
+        lastRateChangeAt: 0,
         cleanupListeners: null,
       };
       slotMetaRef.current[slot] = nextMeta;
+      try {
+        (video as unknown as { preservesPitch?: boolean; webkitPreservesPitch?: boolean }).preservesPitch = true;
+        (video as unknown as { preservesPitch?: boolean; webkitPreservesPitch?: boolean }).webkitPreservesPitch = true;
+      } catch {}
 
       const tryStartActivePlaybackIfReady = () => {
         if (
@@ -580,9 +590,9 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
           lastRvfcMediaTimeRef.current[slot] = meta.mediaTime;
           lastRvfcWallMsRef.current[slot] = nowMs;
           if (slot === activeSlotRef.current) {
-            if (isPlayingRef.current && video.playbackRate < 0.88 && !video.paused) {
+            if (isPlayingRef.current && activeSegIsTrueSlowMoRef.current && !video.paused) {
               if (!slowMoSmootherRef.current) {
-                slowMoSmootherRef.current = new LiveSlowMoCanvasSmoother(720);
+                slowMoSmootherRef.current = new LiveSlowMoCanvasSmoother(480);
               }
               slowMoSmootherRef.current.ingestVideoFrame(
                 video,
@@ -637,6 +647,7 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
           vA?.pause();
           vB?.pause();
         } catch {}
+        activeSegIsTrueSlowMoRef.current = false;
         hideSlowMoOverlay(true);
         activeSegIdxRef.current = segIdx;
         return;
@@ -654,6 +665,11 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
       const effectiveClipDur = Math.max(clip.duration || 0, seg.endSec || 0);
       const targetSrcT = clamp(ramp.srcT, 0, Math.max(0, effectiveClipDur - 0.03));
       const targetRate = clamp(ramp.instantaneousVelocity, 0.25, 3.0);
+      // Activate 60 FPS motion-compensated Slow-Mo canvas ONLY for genuine Slow-Mo clips
+      // (`seg.speed <= 0.78`, e.g. 0.35x/0.5x/0.75x) — NEVER toggle it on/off mid-clip during
+      // normal 1.0x speed ramps (which otherwise creates a 1-frame jump & GPU readback hitch)!
+      const isTrueSlowMo = seg.speed <= 0.78 && targetRate < 0.82;
+      activeSegIsTrueSlowMoRef.current = isTrueSlowMo;
 
       // Check whether this clip is already preloaded in the standby slot for 0ms cut swap!
       let curSlot = activeSlotRef.current;
@@ -688,27 +704,31 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
       }
 
       if (activeVideo) {
-        // Decide clip audio mute/volume: keep speech & car_sound clips audible, duck B-roll when narrator is speaking
+        const now = performance.now();
+        const curMeta = slotMetaRef.current[curSlot];
+
+        // Only write muted/volume when changed so WebKit/Chromium audio pipelines stay glitch-free!
         const wantsRawAudio =
           clipAudioOnRef.current &&
           clip.hasAudioTrack &&
           (seg.keepOriginalAudio || seg.hasHumanSpeech || seg.audioRole === "car_sound" || !narratorAudioOnRef.current);
-        activeVideo.muted = !wantsRawAudio;
-        try {
-          activeVideo.volume =
-            seg.hasHumanSpeech || seg.audioRole === "car_sound"
-              ? 1.0
-              : narratorAudioOnRef.current
-                ? 0.16
-                : 0.72;
-          if (Math.abs(activeVideo.playbackRate - targetRate) > 0.04) {
-            activeVideo.playbackRate = targetRate;
-          }
-          (activeVideo as unknown as { preservesPitch?: boolean; webkitPreservesPitch?: boolean }).preservesPitch = true;
-          (activeVideo as unknown as { preservesPitch?: boolean; webkitPreservesPitch?: boolean }).webkitPreservesPitch = true;
-        } catch {}
+        const wantMuted = !wantsRawAudio;
+        if (activeVideo.muted !== wantMuted) {
+          activeVideo.muted = wantMuted;
+        }
+        const wantVol =
+          seg.hasHumanSpeech || seg.audioRole === "car_sound"
+            ? 1.0
+            : narratorAudioOnRef.current
+              ? 0.16
+              : 0.72;
+        if (Math.abs(activeVideo.volume - wantVol) > 0.01) {
+          try {
+            activeVideo.volume = wantVol;
+          } catch {}
+        }
 
-        const curMeta = slotMetaRef.current[curSlot];
+        let desiredRate = targetRate;
 
         if (segChanged || explicitSeek) {
           hideSlowMoOverlay(true);
@@ -720,6 +740,12 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
             } catch {}
           }
           issueSlotSeek(curSlot, activeVideo, targetSrcT, effectiveClipDur, farFromTarget || explicitSeek);
+          try {
+            if (Math.abs(activeVideo.playbackRate - desiredRate) > 0.02) {
+              activeVideo.playbackRate = desiredRate;
+              curMeta.lastRateChangeAt = now;
+            }
+          } catch {}
         } else if (!shouldPlay) {
           hideSlowMoOverlay(true);
           // Paused or scrubbing: seek cleanly without aborting an in-flight seek toward the same position
@@ -727,7 +753,6 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
         } else {
           // Playing continuously: keep `pendingSeekSec` fresh if waiting on a slow 4K seek,
           // and NEVER cancel an active `video.seeking` operation every 16ms!
-          const now = performance.now();
           if (curMeta.pendingSeekSec !== null) {
             curMeta.pendingSeekSec = targetSrcT;
             const landed =
@@ -739,15 +764,31 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
             } else if (
               activeVideo.readyState >= 1 &&
               !activeVideo.seeking &&
-              now - curMeta.lastSeekIssuedAt > 250
+              now - curMeta.lastSeekIssuedAt > 280
             ) {
               issueSlotSeek(curSlot, activeVideo, targetSrcT, effectiveClipDur, false);
             }
           } else if (activeVideo.readyState >= 2 && !activeVideo.seeking) {
-            const drift = Math.abs(activeVideo.currentTime - targetSrcT);
-            if (drift > 0.45 && now - curMeta.lastSeekIssuedAt > 500) {
+            const signedDrift = targetSrcT - activeVideo.currentTime;
+            const absDrift = Math.abs(signedDrift);
+            if (absDrift > 1.15 && now - curMeta.lastSeekIssuedAt > 1200) {
+              // Only hard-seek mid-clip on huge desync (> 1.15s); moderate drift catches up smoothly via rate nudge!
               issueSlotSeek(curSlot, activeVideo, targetSrcT, effectiveClipDur, false);
+            } else if (absDrift > 0.18 && !isTrueSlowMo) {
+              desiredRate = clamp(targetRate + clamp(signedDrift * 0.42, -0.16, 0.16), 0.25, 3.0);
             }
+          }
+
+          // Quantize live `playbackRate` mutations (`> 0.14` and `>= 140ms` cooldown) so speed ramps
+          // NEVER flush the browser's hardware media resampler every 32ms (zero micro-lag)!
+          if (
+            Math.abs(activeVideo.playbackRate - desiredRate) > 0.14 &&
+            now - curMeta.lastRateChangeAt > 140
+          ) {
+            try {
+              activeVideo.playbackRate = desiredRate;
+              curMeta.lastRateChangeAt = now;
+            } catch {}
           }
         }
 
@@ -766,23 +807,22 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
             });
           }
 
-          // Butter-smooth 60 FPS motion-compensated Slow-Mo canvas synthesis whenever playbackRate < 0.88x
+          // Butter-smooth 60 FPS GPU-accelerated Slow-Mo canvas synthesis ONLY for genuine Slow-Mo clips
           const slowCanvas = slowMoCanvasRef.current;
-          if (targetRate < 0.88 && slowCanvas && !activeVideo.paused && activeVideo.readyState >= 2) {
-            const nowMs = performance.now();
+          if (isTrueSlowMo && slowCanvas && !activeVideo.paused && activeVideo.readyState >= 2) {
             if (!slowMoSmootherRef.current) {
-              slowMoSmootherRef.current = new LiveSlowMoCanvasSmoother(720);
+              slowMoSmootherRef.current = new LiveSlowMoCanvasSmoother(480);
             }
             // Fallback ingest for browsers without requestVideoFrameCallback
-            if (nowMs - lastRvfcWallMsRef.current[curSlot] > 260) {
+            if (now - lastRvfcWallMsRef.current[curSlot] > 260) {
               slowMoSmootherRef.current.ingestVideoFrame(
                 activeVideo,
                 activeVideo.currentTime,
                 targetRate,
-                nowMs,
+                now,
               );
             }
-            const res = slowMoSmootherRef.current.renderAt(slowCanvas, nowMs);
+            const res = slowMoSmootherRef.current.renderAt(slowCanvas, now);
             if (res.painted) {
               const entP = seg.transitionIn !== "none" ? clamp(localT / 0.22, 0, 1) : 1;
               slowMoOverlayActiveRef.current = true;
@@ -793,7 +833,7 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
               hideSlowMoOverlay(false);
             }
           } else {
-            hideSlowMoOverlay(targetRate >= 0.88);
+            hideSlowMoOverlay(!isTrueSlowMo);
           }
         } else {
           hideSlowMoOverlay(true);
@@ -1122,7 +1162,7 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
     };
   }, [stopScheduledAudio]);
 
-  // Master 60fps playback clock
+  // Master 60fps playback clock (updates playhead DOM at 60fps directly; throttles React UI state to ~12Hz to prevent re-render micro-lag!)
   useEffect(() => {
     if (!isPlaying) {
       if (rafRef.current !== null) {
@@ -1133,19 +1173,31 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
     }
 
     lastFrameWallMsRef.current = performance.now();
+    lastUiTimeSyncMsRef.current = lastFrameWallMsRef.current;
     const tick = (nowMs: number) => {
       const dt = Math.min(0.12, Math.max(0, (nowMs - lastFrameWallMsRef.current) / 1000));
       lastFrameWallMsRef.current = nowMs;
+      const prevSegIdx = activeSegIdxRef.current;
       const nextT = currentTimeRef.current + dt;
       if (nextT >= totalDuration) {
         currentTimeRef.current = totalDuration;
+        if (playheadElRef.current) {
+          playheadElRef.current.style.left = "100%";
+        }
         setCurrentTime(totalDuration);
         pauseFullPlayback();
         return;
       }
       currentTimeRef.current = nextT;
-      setCurrentTime(nextT);
+      if (playheadElRef.current) {
+        playheadElRef.current.style.left = `${clamp((nextT / totalDuration) * 100, 0, 100).toFixed(3)}%`;
+      }
       syncVideosForTime(nextT, true);
+      const segChangedNow = activeSegIdxRef.current !== prevSegIdx;
+      if (segChangedNow || nowMs - lastUiTimeSyncMsRef.current >= 85) {
+        lastUiTimeSyncMsRef.current = nowMs;
+        setCurrentTime(nextT);
+      }
       rafRef.current = window.requestAnimationFrame(tick);
     };
 
@@ -1456,13 +1508,28 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
 
   applyLiveVideoTransformRef.current = applyLiveVideoTransformToDom;
 
-  // Sync DOM transform on scrub, pause, segment jump, or Before/After toggle (skip overwriting
-  // active 60 FPS Slow-Mo sub-frame transforms while playing!)
+  // Immediate DOM transform sync on shot switch, slot swap, pause/play, or Before/After toggle
   useEffect(() => {
     if (isPlayingRef.current && slowMoOverlayActiveRef.current) return;
     applyLiveVideoTransformToDom(0);
     applyLiveVideoTransformToDom(1);
-  }, [applyLiveVideoTransformToDom, activeSlot, activeSegIdx, currentTime, liveStabEnabled, liveStabMap, kenBurnsScale]);
+  }, [applyLiveVideoTransformToDom, activeSlot, activeSegIdx, isPlaying, liveStabEnabled, liveStabMap]);
+
+  // Scrubbing / paused / non-rVFC fallback transform sync (never fights active hardware rVFC during playback!)
+  useEffect(() => {
+    if (isPlayingRef.current) {
+      if (slowMoOverlayActiveRef.current) return;
+      const slot = activeSlotRef.current;
+      if (
+        lastRvfcMediaTimeRef.current[slot] >= 0 &&
+        performance.now() - lastRvfcWallMsRef.current[slot] < 480
+      ) {
+        return;
+      }
+    }
+    applyLiveVideoTransformToDom(0);
+    applyLiveVideoTransformToDom(1);
+  }, [applyLiveVideoTransformToDom, currentTime, kenBurnsScale]);
 
   const videoObjectPos = activeSeg
     ? `${Math.round(clamp(activeSeg.cropXRatio ?? 0.5, 0.1, 0.9) * 100)}% ${Math.round(clamp(activeSeg.cropYRatio ?? 0.52, 0.2, 0.8) * 100)}%`
@@ -1889,7 +1956,11 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
                     <span>END</span>
                   </div>
                 )}
-                <div className="full-player-playhead" style={{ left: `${playheadPct}%` }}>
+                <div
+                  ref={playheadElRef}
+                  className="full-player-playhead"
+                  style={{ left: `${playheadPct}%` }}
+                >
                   <span className="full-player-playhead-dot" />
                 </div>
               </div>
