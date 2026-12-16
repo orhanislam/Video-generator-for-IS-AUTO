@@ -1,5 +1,5 @@
 import type { CarListing, GeminiTextModelChoice, PhotoShotTag, ScriptSegment } from "../shared/types.js";
-import { shotTagsToLabelsBg } from "../shared/listing-facts.js";
+import { shotTagsToLabelsBg, type AnalyzedClipForScript } from "../shared/listing-facts.js";
 import { calculateCarLeasingQuote } from "../shared/leasing-calculator.js";
 import {
   assignSynchronizedPhotosToSegments,
@@ -48,6 +48,8 @@ export async function generateSynchronizedBulgarianScriptWithMeta(
     previousHookText?: string;
     randomize?: boolean;
     clipShotTags?: PhotoShotTag[];
+    analyzedClips?: AnalyzedClipForScript[];
+    recognizedInteriorFeaturesBg?: string[];
   },
 ): Promise<{
   segments: ScriptSegment[];
@@ -71,9 +73,13 @@ export async function generateSynchronizedBulgarianScriptWithMeta(
         modelChoice: options?.geminiTextModel || "auto_pro",
         preset,
         previousHookText: options?.previousHookText,
-        recognizedClipShotsBg: options?.clipShotTags?.length
-          ? shotTagsToLabelsBg(options.clipShotTags)
-          : undefined,
+        recognizedInteriorFeaturesBg: options?.recognizedInteriorFeaturesBg,
+        recognizedClipShotsBg: options?.analyzedClips?.length
+          ? options.analyzedClips.map((c) => c.shotLabelBg)
+          : options?.clipShotTags?.length
+            ? shotTagsToLabelsBg(options.clipShotTags)
+            : undefined,
+        analyzedClips: options?.analyzedClips?.length ? options.analyzedClips : undefined,
       });
       if (llmRes && llmRes.segments.length >= 2) {
         rememberServerHookId(llmRes.hookMeta.hookId);
@@ -93,6 +99,7 @@ export async function generateSynchronizedBulgarianScriptWithMeta(
     avoidHookIds: mergedAvoid,
     randomize: options?.randomize !== false,
     clipShotTags: options?.clipShotTags,
+    analyzedClips: options?.analyzedClips?.length ? options.analyzedClips : undefined,
   });
   rememberServerHookId(built.hookMeta.hookId);
   return {
@@ -113,6 +120,8 @@ export async function generateSynchronizedBulgarianScript(
     previousHookText?: string;
     randomize?: boolean;
     clipShotTags?: PhotoShotTag[];
+    analyzedClips?: AnalyzedClipForScript[];
+    recognizedInteriorFeaturesBg?: string[];
   },
 ): Promise<ScriptSegment[]> {
   const res = await generateSynchronizedBulgarianScriptWithMeta(car, options);

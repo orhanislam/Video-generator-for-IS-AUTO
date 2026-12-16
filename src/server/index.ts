@@ -686,6 +686,8 @@ app.post("/api/script/generate", async (req, res) => {
       randomize,
       geminiTextModel,
       clipShotTags,
+      analyzedClips,
+      recognizedInteriorFeaturesBg,
     } = req.body as {
       carId: string;
       preset?: ScriptStylePreset;
@@ -695,6 +697,8 @@ app.post("/api/script/generate", async (req, res) => {
       randomize?: boolean;
       geminiTextModel?: string;
       clipShotTags?: PhotoShotTag[];
+      analyzedClips?: import("../shared/listing-facts.js").AnalyzedClipForScript[];
+      recognizedInteriorFeaturesBg?: string[];
     };
     const inventory = await readInventory();
     const car = inventory.find((c) => c.id === carId);
@@ -712,6 +716,10 @@ app.post("/api/script/generate", async (req, res) => {
       previousHookText: typeof previousHookText === "string" ? previousHookText : undefined,
       randomize: randomize !== false,
       clipShotTags: Array.isArray(clipShotTags) ? clipShotTags : undefined,
+      analyzedClips: Array.isArray(analyzedClips) ? analyzedClips : undefined,
+      recognizedInteriorFeaturesBg: Array.isArray(recognizedInteriorFeaturesBg)
+        ? recognizedInteriorFeaturesBg
+        : undefined,
     });
     res.json({
       ok: true,

@@ -11,16 +11,23 @@ import { resolveGeminiTextModelsForChoice } from "./gemini-model-resolver.js";
 import { calculateCarLeasingQuote } from "./leasing-calculator.js";
 import { DETAIL_CLOSEUP_SHOT_TAGS, PHOTO_SHOT_LABELS_BG } from "./photo-shot-tags.js";
 import {
+  buildAnalyzedClipsSignature,
   buildClipDetailMentionsBg,
   buildClipSignature,
   cleanDescriptionForPrompt,
   ensureSentenceEnd,
   extractListingFacts,
+  formatAnalyzedClipsManifestForPromptBg,
+  getAnalyzedClipsZoneSummary,
   getFactConnectorsBg,
+  getNaturalClipPhraseBg,
   lowerFirstIfPlainWord,
   pickListingFactsForScenes,
+  type AnalyzedClipForScript,
+  type AnalyzedClipsZoneSummary,
 } from "./listing-facts.js";
 
+export type { AnalyzedClipForScript };
 export type ScriptStylePreset = "dynamic_reel" | "luxury_review" | "leasing_offer";
 
 const INTERIOR_TEXT_TRIGGERS = [
@@ -1320,6 +1327,12 @@ export interface ScriptVariationOptions {
    * really visible on screen.
    */
   clipShotTags?: ReadonlyArray<PhotoShotTag>;
+  /**
+   * Full per-clip visual & audio analysis manifest from uploaded clips.
+   * When present, the generated script strictly follows ONLY the zones and visual details
+   * present in the analyzed clips in their exact on-screen order.
+   */
+  analyzedClips?: ReadonlyArray<AnalyzedClipForScript>;
 }
 
 export const CREATIVE_HOOK_ANGLES_BG = [
@@ -1605,6 +1618,324 @@ const CTA_TEMPLATES: string[] = [
   "Проверете го на място в Автокъща ИС АУТО Варна, Бизнес Парк, сграда Б 6 — ключовете ви чакат!",
 ];
 
+const INTERIOR_ONLY_HOOK_TEMPLATES: Array<(ctx: HookTemplateContext) => string> = [
+  (c) =>
+    `Настанете се вътре в този ${c.cleanBrandModel}${c.colorPhrase} — само вижте как изглежда салонът в ИС АУТО Варна!`,
+  (c) =>
+    `Отваряме вратата към салона на този ${c.cleanBrandModel}${c.colorPhrase} — класа, която се усеща веднага!`,
+  (c) =>
+    `Погледнете отблизо интериора на този ${c.cleanBrandModel}${c.colorPhrase}, наличен в ИС АУТО Варна!`,
+];
+
+const WIDE_EXTERIOR_CLIP_TAGS = new Set<PhotoShotTag>([
+  "ext_front_hero",
+  "ext_front_34",
+  "ext_side_profile",
+  "ext_rear_34",
+  "ext_rear",
+]);
+
+const WHOLE_CAR_EXTERIOR_EXTRA_RX =
+  /4x4|4matic|xdrive|quattro|4motion|awd|окачван|suspension|airmatic|pasm|shadow\s+line|нощен\s+пакет|m[\s\-]*пакет|mpack|s[\-\s]?line|amg\s+line|amg\s+advanced|стайлинг\s+пакет/iu;
+
+const EXTERIOR_DETAIL_CLIP_TAGS = new Set<PhotoShotTag>([
+  "ext_wheel",
+  "ext_brakes",
+  "ext_headlight",
+  "ext_taillight",
+  "ext_grille",
+  "ext_exhaust",
+  "ext_roof",
+  "ext_mirror",
+  "ext_engine",
+]);
+
+function isTagCompatibleForFeature(primaryTag: PhotoShotTag, clipTag: PhotoShotTag): boolean {
+  if (primaryTag === clipTag) return true;
+  if (
+    (primaryTag === "ext_roof" && clipTag === "int_sunroof") ||
+    (primaryTag === "int_sunroof" && clipTag === "ext_roof")
+  ) {
+    return true;
+  }
+  if (
+    (primaryTag === "ext_rear_34" && clipTag === "ext_rear") ||
+    (primaryTag === "ext_rear" && clipTag === "ext_rear_34")
+  ) {
+    return true;
+  }
+  if (
+    (primaryTag === "ext_front_34" && clipTag === "ext_front_hero") ||
+    (primaryTag === "ext_front_hero" && clipTag === "ext_front_34")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export interface ClipGroundedFeaturesResult {
+  summary: AnalyzedClipsZoneSummary;
+  exteriorHighlights: string[];
+  interiorHighlights: string[];
+  unshownExcludedCount: number;
+}
+
+/**
+ * Matches car listing extras strictly against the analyzed video clips:
+ * - Keeps ONLY visual features actually seen in the analyzed clips (ordered 1:1 with clip sequence).
+ * - Enriches analyzed clip tags with exact listing details (e.g. `ext_wheel` + "20-цолови AMG джанти",
+ *   `int_audio` + "премиум озвучаване Burmester", `ext_brakes` + "керамични спирачки").
+ * - Injects natural Bulgarian descriptions for analyzed clip details missing from the listing extras.
+ * - Excludes unshown visual listing extras so the narrator never talks about parts absent from the video.
+ */
+export function resolveClipGroundedFeaturesForScript(
+  analyzedClips: ReadonlyArray<AnalyzedClipForScript>,
+  listingExteriorExtras: ReadonlyArray<string>,
+  listingInteriorExtras: ReadonlyArray<string>,
+  extraRecognizedInteriorFeaturesBg?: ReadonlyArray<string>,
+): ClipGroundedFeaturesResult {
+  const summary = getAnalyzedClipsZoneSummary(analyzedClips);
+
+  interface OrderedClipEntry {
+    order: number;
+    zone: PhotoZone;
+    shotTag: PhotoShotTag;
+    exactBadgeBg?: string;
+    detectedFeaturesBg: string[];
+  }
+
+  const orderedEntries: OrderedClipEntry[] = [];
+  let entrySeq = 0;
+  for (const c of analyzedClips) {
+    if (c.keyframes && c.keyframes.length > 1) {
+      for (const kf of c.keyframes) {
+        orderedEntries.push({
+          order: entrySeq++,
+          zone: kf.zone,
+          shotTag: kf.shotTag,
+          exactBadgeBg: kf.labelBg,
+          detectedFeaturesBg: kf.zone === "interior" ? [...(c.detectedFeaturesBg || [])] : [],
+        });
+      }
+    } else {
+      orderedEntries.push({
+        order: entrySeq++,
+        zone: c.zone,
+        shotTag: c.shotTag,
+        exactBadgeBg: c.exactBadgeBg || c.shotLabelBg,
+        detectedFeaturesBg: [...(c.detectedFeaturesBg || [])],
+      });
+    }
+  }
+
+  const hasWideExterior = orderedEntries.some(
+    (e) => e.zone === "exterior" && WIDE_EXTERIOR_CLIP_TAGS.has(e.shotTag),
+  );
+
+  const matchExtraToClipEntry = (
+    cleanExtra: string,
+    zone: PhotoZone,
+  ): { matched: boolean; order: number; featureKey: string | null; isWholeCar: boolean } => {
+    const feat = detectVisualFeatureFromText(cleanExtra, zone);
+    if (feat.featureKey === null) {
+      if (zone === "exterior") {
+        return { matched: summary.hasExterior, order: 500, featureKey: null, isWholeCar: true };
+      }
+      return { matched: summary.hasInterior, order: 500, featureKey: null, isWholeCar: true };
+    }
+    if (zone === "exterior" && feat.featureKey === "side_profile" && WHOLE_CAR_EXTERIOR_EXTRA_RX.test(cleanExtra)) {
+      const wideIdx = orderedEntries.findIndex(
+        (e) => e.zone === "exterior" && WIDE_EXTERIOR_CLIP_TAGS.has(e.shotTag),
+      );
+      return {
+        matched: wideIdx >= 0,
+        order: wideIdx >= 0 ? 400 + wideIdx : -1,
+        featureKey: feat.featureKey,
+        isWholeCar: true,
+      };
+    }
+
+    const primaryTag = feat.preferredTags[0];
+    for (const entry of orderedEntries) {
+      if (primaryTag && isTagCompatibleForFeature(primaryTag, entry.shotTag)) {
+        return { matched: true, order: entry.order, featureKey: feat.featureKey, isWholeCar: false };
+      }
+      const badgeHint = [entry.exactBadgeBg || "", ...entry.detectedFeaturesBg].join(" ");
+      if (badgeHint.trim()) {
+        const hintFeat = detectVisualFeatureFromText(badgeHint, entry.zone);
+        if (hintFeat.featureKey && hintFeat.featureKey === feat.featureKey) {
+          return { matched: true, order: entry.order, featureKey: feat.featureKey, isWholeCar: false };
+        }
+      }
+    }
+    return { matched: false, order: -1, featureKey: feat.featureKey, isWholeCar: false };
+  };
+
+  let unshownExcludedCount = 0;
+
+  const cleanListingList = (items: ReadonlyArray<string>, maxLen: number): string[] => {
+    const res: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of items) {
+      const trimmed = String(raw || "").trim();
+      if (!trimmed || MUNDANE_EXTRA_FILTER_RX.test(trimmed)) continue;
+      const clean = cleanShortExtra(trimmed);
+      if (clean.length < 3 || clean.length > maxLen) continue;
+      if (MUNDANE_EXTRA_FILTER_RX.test(clean) || FORBIDDEN_SPOKEN_PAINT_JARGON_RX.test(clean)) continue;
+      const key = getExtraConceptKey(clean);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      res.push(clean);
+    }
+    return res;
+  };
+
+  // --- Exterior highlights (strictly grounded in analyzed exterior clips) ---
+  const exteriorHighlights: string[] = [];
+  if (summary.hasExterior) {
+    const extCandidates = cleanListingList(listingExteriorExtras, 48);
+    const matchedByOrder: Array<{ text: string; order: number; featureKey: string | null; isWholeCar: boolean }> = [];
+    for (const clean of extCandidates) {
+      const m = matchExtraToClipEntry(clean, "exterior");
+      if (m.matched) {
+        matchedByOrder.push({ text: clean, order: m.order, featureKey: m.featureKey, isWholeCar: m.isWholeCar });
+      } else {
+        unshownExcludedCount++;
+      }
+    }
+
+    const usedConcepts = new Set<string>();
+    const usedFeatureKeys = new Set<string>();
+    const pushExt = (text: string, fk?: string | null) => {
+      const clean = text.trim();
+      if (!clean) return;
+      const concept = getExtraConceptKey(clean);
+      if (usedConcepts.has(concept)) return;
+      if (fk && usedFeatureKeys.has(fk)) return;
+      usedConcepts.add(concept);
+      if (fk) usedFeatureKeys.add(fk);
+      exteriorHighlights.push(clean);
+    };
+
+    // Walk exterior detail clips in exact on-screen order
+    for (const entry of orderedEntries) {
+      if (entry.zone !== "exterior") continue;
+      if (!EXTERIOR_DETAIL_CLIP_TAGS.has(entry.shotTag)) continue;
+      const directMatch = matchedByOrder.find(
+        (m) => !m.isWholeCar && m.order === entry.order && (!m.featureKey || !usedFeatureKeys.has(m.featureKey)),
+      );
+      if (directMatch) {
+        pushExt(directMatch.text, directMatch.featureKey);
+      } else {
+        const phrase = getNaturalClipPhraseBg(entry.shotTag, entry.exactBadgeBg);
+        if (phrase) {
+          const fk = detectVisualFeatureFromText(phrase, "exterior").featureKey;
+          pushExt(phrase, fk);
+        }
+      }
+      if (exteriorHighlights.length >= 5) break;
+    }
+
+    // Add matched whole-car styling/drivetrain extras (e.g. M пакет, 4Matic) when wide exterior clips exist
+    if (hasWideExterior && exteriorHighlights.length < 4) {
+      const wholeCarExtras = matchedByOrder
+        .filter((m) => m.isWholeCar)
+        .sort((a, b) => a.order - b.order);
+      for (const m of wholeCarExtras) {
+        pushExt(m.text, m.featureKey);
+        if (exteriorHighlights.length >= 4) break;
+      }
+    }
+  } else {
+    unshownExcludedCount += cleanListingList(listingExteriorExtras, 48).length;
+  }
+
+  // --- Interior highlights (strictly grounded in analyzed interior clips) ---
+  const interiorHighlights: string[] = [];
+  if (summary.hasInterior) {
+    const intCandidates = cleanListingList(listingInteriorExtras, 52);
+    const matchedByOrder: Array<{ text: string; order: number; featureKey: string | null; isWholeCar: boolean }> = [];
+    for (const clean of intCandidates) {
+      const m = matchExtraToClipEntry(clean, "interior");
+      if (m.matched) {
+        matchedByOrder.push({ text: clean, order: m.order, featureKey: m.featureKey, isWholeCar: m.isWholeCar });
+      } else {
+        unshownExcludedCount++;
+      }
+    }
+
+    const usedConcepts = new Set<string>();
+    const usedFeatureKeys = new Set<string>();
+    const pushInt = (text: string, fk?: string | null, allowSameFeatureKey = false) => {
+      const clean = text.trim();
+      if (!clean) return;
+      const concept = getExtraConceptKey(clean);
+      if (usedConcepts.has(concept)) return;
+      if (!allowSameFeatureKey && fk && usedFeatureKeys.has(fk)) return;
+      usedConcepts.add(concept);
+      if (fk) usedFeatureKeys.add(fk);
+      interiorHighlights.push(clean);
+    };
+
+    // Walk interior clips in exact on-screen order
+    for (const entry of orderedEntries) {
+      if (entry.zone !== "interior") continue;
+      const matchesForClip = matchedByOrder.filter((m) => !m.isWholeCar && m.order === entry.order);
+      if (matchesForClip.length > 0) {
+        // Keep up to 2 distinct concepts for rich seat/cockpit clips (e.g. "кожен салон" + "подгрев на седалките")
+        let addedForEntry = 0;
+        for (const m of matchesForClip) {
+          pushInt(m.text, m.featureKey, addedForEntry > 0 && entry.shotTag === "int_front_seats");
+          addedForEntry++;
+          if (addedForEntry >= 2 || interiorHighlights.length >= 6) break;
+        }
+      } else {
+        // Prefer a visually detected feature from this clip that matches its shotTag
+        const detectedForTag = entry.detectedFeaturesBg
+          .map((f) => cleanShortExtra(f))
+          .filter((f) => f.length >= 3 && !FORBIDDEN_SPOKEN_PAINT_JARGON_RX.test(f))
+          .find((f) => {
+            const df = detectVisualFeatureFromText(f, "interior");
+            return df.preferredTags[0] && isTagCompatibleForFeature(df.preferredTags[0], entry.shotTag);
+          });
+        const phrase = detectedForTag || getNaturalClipPhraseBg(entry.shotTag, entry.exactBadgeBg);
+        if (phrase) {
+          const fk = detectVisualFeatureFromText(phrase, "interior").featureKey;
+          pushInt(phrase, fk);
+        }
+      }
+      if (interiorHighlights.length >= 6) break;
+    }
+
+    // Include any additional visually-confirmed interior features from Gemini/SigLIP on the analyzed clips
+    const extraVisualInt = Array.from(
+      new Set([
+        ...orderedEntries.filter((e) => e.zone === "interior").flatMap((e) => e.detectedFeaturesBg),
+        ...(extraRecognizedInteriorFeaturesBg || []),
+      ]),
+    )
+      .map((f) => cleanShortExtra(f))
+      .filter((f) => f.length >= 3 && !FORBIDDEN_SPOKEN_PAINT_JARGON_RX.test(f));
+
+    for (const vf of extraVisualInt) {
+      if (interiorHighlights.length >= 6) break;
+      const m = matchExtraToClipEntry(vf, "interior");
+      if (m.matched) {
+        pushInt(vf, m.featureKey);
+      }
+    }
+  } else {
+    unshownExcludedCount += cleanListingList(listingInteriorExtras, 52).length;
+  }
+
+  return {
+    summary,
+    exteriorHighlights,
+    interiorHighlights,
+    unshownExcludedCount,
+  };
+}
+
 function rotateHighlightsWithSeed(items: string[], rng: () => number, isRandomized: boolean): string[] {
   if (!isRandomized || items.length <= 2) return items;
   // Keep top photo-matched highlight near front while rotating secondary order for fresh scripts
@@ -1621,6 +1952,7 @@ function rotateHighlightsWithSeed(items: string[], rng: () => number, isRandomiz
  * Generates a fresh, varied Bulgarian automotive script along with metadata about the chosen hook.
  * - Different cars automatically get different hooks based on their ID/title.
  * - Passing `{ randomize: true, avoidHookIds }` guarantees a brand-new hook & varied wording every click!
+ * - Passing `{ analyzedClips }` builds the script STRICTLY from the analyzed clips' zones, visual details, and order.
  * - Strictly isolates Exterior vs Interior features per segment and announces exact IS AUTO Calculator leasing figures.
  */
 export function buildBulgarianScriptWithMeta(
@@ -1646,8 +1978,14 @@ export function buildBulgarianScriptWithMeta(
       : car.title.split("/")[0].trim();
 
   const quote = calculateCarLeasingQuote(car);
+  const analyzedClips = options?.analyzedClips && options.analyzedClips.length > 0
+    ? options.analyzedClips
+    : null;
 
   const isRandomized = Boolean(options?.randomize || options?.variantSeed !== undefined);
+  const clipSigInput = analyzedClips
+    ? buildAnalyzedClipsSignature(analyzedClips)
+    : buildClipSignature(options?.clipShotTags || []);
   const seed =
     options?.variantSeed !== undefined
       ? typeof options.variantSeed === "number"
@@ -1656,14 +1994,62 @@ export function buildBulgarianScriptWithMeta(
       : options?.randomize
         ? ((Date.now() ^ Math.floor(Math.random() * 0xffffffff)) >>> 0)
         : hashStringToUint32(
-            `${car.id || car.title}::${preset}::${String(car.description || "").trim().slice(0, 600)}::${buildClipSignature(
-              options?.clipShotTags || [],
-            )}`,
+            `${car.id || car.title}::${preset}::${String(car.description || "").trim().slice(0, 600)}::${clipSigInput}`,
           );
 
   const rng = makeSeededRng(seed);
+  // Defensively re-categorize both exterior & interior arrays so zero leaks happen even on older cached data
+  const cleanCat = categorizeExtras([
+    ...(car.exteriorExtras || []),
+    ...(car.interiorExtras || []),
+  ]);
+
+  const clipGrounded = analyzedClips
+    ? resolveClipGroundedFeaturesForScript(
+        analyzedClips,
+        cleanCat.exteriorExtras,
+        cleanCat.interiorExtras,
+      )
+    : null;
+
+  const hasExteriorScene = clipGrounded ? clipGrounded.summary.hasExterior : true;
+  const hasInteriorScene = clipGrounded ? clipGrounded.summary.hasInterior : true;
+
+  const isFactCompatibleWithAnalyzedClips = (factText: string, zone?: PhotoZone): boolean => {
+    if (!clipGrounded) return true;
+    const zonesToCheck: PhotoZone[] = zone ? [zone, zone === "exterior" ? "interior" : "exterior"] : ["exterior", "interior"];
+    for (const z of zonesToCheck) {
+      const feat = detectVisualFeatureFromText(factText, z);
+      if (!feat.featureKey) continue;
+      if (z === "interior" && !hasInteriorScene) return false;
+      if (z === "exterior" && !hasExteriorScene) return false;
+      const primaryTag = feat.preferredTags[0];
+      if (!primaryTag) continue;
+      let matched = false;
+      for (const t of clipGrounded.summary.allTags) {
+        if (isTagCompatibleForFeature(primaryTag, t)) {
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) return false;
+    }
+    return true;
+  };
+
   // Facts mined from the ad description (service history, owner, condition, mechanics...)
-  const pickedFacts = pickListingFactsForScenes(extractListingFacts(car.description, 10), rng);
+  const rawListingFacts = extractListingFacts(car.description, 10);
+  const clipSafeListingFacts = clipGrounded
+    ? rawListingFacts.filter((f) => {
+        if (f.kind === "interior" && !hasInteriorScene) return false;
+        if (f.kind === "exterior" && !hasExteriorScene) return false;
+        return isFactCompatibleWithAnalyzedClips(
+          f.text,
+          f.kind === "interior" ? "interior" : f.kind === "exterior" ? "exterior" : undefined,
+        );
+      })
+    : rawListingFacts;
+  const pickedFacts = pickListingFactsForScenes(clipSafeListingFacts, rng);
   const factConnectors = getFactConnectorsBg();
   const renderFact = (text: string): string => {
     const connector = factConnectors[Math.floor(rng() * factConnectors.length)];
@@ -1672,41 +2058,44 @@ export function buildBulgarianScriptWithMeta(
     );
   };
 
-  // Defensively re-categorize both exterior & interior arrays so zero leaks happen even on older cached data
-  const cleanCat = categorizeExtras([
-    ...(car.exteriorExtras || []),
-    ...(car.interiorExtras || []),
-  ]);
+  let extHighlights: string[];
+  let intHighlights: string[];
 
-  const availableTags = new Set<PhotoShotTag>(
-    (car.photos || [])
-      .filter((p) => !p.excluded && p.shotTag)
-      .map((p) => p.shotTag as PhotoShotTag),
-  );
+  if (clipGrounded) {
+    // Strictly preserve analyzed clip order so narration flows 1:1 with the uploaded clips!
+    extHighlights = clipGrounded.exteriorHighlights;
+    intHighlights = clipGrounded.interiorHighlights;
+  } else {
+    const availableTags = new Set<PhotoShotTag>(
+      (car.photos || [])
+        .filter((p) => !p.excluded && p.shotTag)
+        .map((p) => p.shotTag as PhotoShotTag),
+    );
 
-  let extHighlights = selectSpokenHighlights(
-    cleanCat.exteriorExtras,
-    42,
-    5,
-    availableTags,
-    "exterior",
-  );
-  if (
-    availableTags.has("ext_wheel") &&
-    !extHighlights.some((h) => /джант|гуми/i.test(h))
-  ) {
-    extHighlights = ["алуминиеви джанти", ...extHighlights].slice(0, 5);
+    let extRaw = selectSpokenHighlights(
+      cleanCat.exteriorExtras,
+      42,
+      5,
+      availableTags,
+      "exterior",
+    );
+    if (
+      availableTags.has("ext_wheel") &&
+      !extRaw.some((h) => /джант|гуми/i.test(h))
+    ) {
+      extRaw = ["алуминиеви джанти", ...extRaw].slice(0, 5);
+    }
+    const intHighlightsRaw = selectSpokenHighlights(
+      cleanCat.interiorExtras,
+      46,
+      6,
+      availableTags,
+      "interior",
+    );
+
+    extHighlights = rotateHighlightsWithSeed(extRaw, rng, isRandomized);
+    intHighlights = rotateHighlightsWithSeed(intHighlightsRaw, rng, isRandomized);
   }
-  const intHighlightsRaw = selectSpokenHighlights(
-    cleanCat.interiorExtras,
-    46,
-    6,
-    availableTags,
-    "interior",
-  );
-
-  extHighlights = rotateHighlightsWithSeed(extHighlights, rng, isRandomized);
-  const intHighlights = rotateHighlightsWithSeed(intHighlightsRaw, rng, isRandomized);
 
   const descHighlights = extractDescriptionHighlights(car.description);
 
@@ -1750,46 +2139,71 @@ export function buildBulgarianScriptWithMeta(
     EXTERIOR_BRIDGE_TEMPLATES[Math.floor(rng() * EXTERIOR_BRIDGE_TEMPLATES.length)];
   const extFallback =
     EXTERIOR_FALLBACK_TEMPLATES[Math.floor(rng() * EXTERIOR_FALLBACK_TEMPLATES.length)];
+  const maxExtInBridge = clipGrounded ? 5 : 3;
   const extPackPhrase =
-    extHighlights.length > 0 ? extBridgeFn(extHighlights.slice(0, 3).join(", ")) : extFallback;
+    extHighlights.length > 0
+      ? extBridgeFn(extHighlights.slice(0, maxExtInBridge).join(", "))
+      : extFallback;
 
   const extHighlightFeatureKeys = new Set(
     extHighlights
-      .slice(0, 3)
+      .slice(0, maxExtInBridge)
       .map((h) => detectVisualFeatureFromText(h, "exterior").featureKey)
       .filter((k): k is string => Boolean(k)),
   );
-  const clipDetailMentions = buildClipDetailMentionsBg(options?.clipShotTags || [], 6)
+  const clipDetailMentions = buildClipDetailMentionsBg(
+    clipGrounded ? clipGrounded.summary.orderedExteriorTags : options?.clipShotTags || [],
+    6,
+  )
     .filter((m) => {
       const fk = detectVisualFeatureFromText(m, "exterior").featureKey;
       return !fk || !extHighlightFeatureKeys.has(fk);
     })
     .slice(0, 3);
   const clipDetailPhrase =
-    clipDetailMentions.length >= 2
+    clipDetailMentions.length >= (clipGrounded ? 1 : 2)
       ? ` Вижте отблизо ${clipDetailMentions.join(", ").replace(/, ([^,]*)$/, " и $1")}.`
       : "";
-  const extFactPhrase = pickedFacts.exterior ? ` ${renderFact(pickedFacts.exterior.text)}` : "";
+  const usableExtFact =
+    pickedFacts.exterior && isFactCompatibleWithAnalyzedClips(pickedFacts.exterior.text, "exterior")
+      ? pickedFacts.exterior
+      : undefined;
+  const extFactPhrase = usableExtFact ? ` ${renderFact(usableExtFact.text)}` : "";
 
-  const seg1Text = `${chosenHook.render(hookCtx)}${extPackPhrase}${extFactPhrase || clipDetailPhrase}`;
+  const seg1Text = `${chosenHook.render(hookCtx)}${extPackPhrase}${
+    clipGrounded ? `${clipDetailPhrase}${extFactPhrase}` : extFactPhrase || clipDetailPhrase
+  }`;
 
   const defaultIntFallback =
     "комфортен салон, мултифункционален волан, климатроник и богата мултимедийна система";
+  const maxIntInScene = clipGrounded ? 6 : 4;
   const intListPhrase =
-    intHighlights.length > 0 ? intHighlights.slice(0, 4).join(", ") : defaultIntFallback;
+    intHighlights.length > 0
+      ? intHighlights.slice(0, maxIntInScene).join(", ")
+      : defaultIntFallback;
 
-  // Only include a description highlight in Segment 2 if it genuinely speaks about the interior!
-  const interiorDescNote = pickedFacts.interior
-    ? renderFact(pickedFacts.interior.text)
+  // Only include a description highlight in Segment 2 if it genuinely speaks about the interior (and matches analyzed clips)!
+  const usableIntFact =
+    pickedFacts.interior && isFactCompatibleWithAnalyzedClips(pickedFacts.interior.text, "interior")
+      ? pickedFacts.interior
+      : undefined;
+  const interiorDescNote = usableIntFact
+    ? renderFact(usableIntFact.text)
     : descHighlights.find(
         (line) =>
-          line.length <= 105 && detectZoneFromBulgarianText(line, "exterior") === "interior",
+          line.length <= 105 &&
+          detectZoneFromBulgarianText(line, "exterior") === "interior" &&
+          isFactCompatibleWithAnalyzedClips(line, "interior"),
       );
   const extraDescNote = interiorDescNote ? ` ${interiorDescNote}` : "";
 
   const intOpeningFn =
     INTERIOR_OPENING_TEMPLATES[Math.floor(rng() * INTERIOR_OPENING_TEMPLATES.length)];
-  const seg2Text = `${intOpeningFn(intListPhrase)}${extraDescNote}`.trim();
+  const intOnlyHookFn =
+    INTERIOR_ONLY_HOOK_TEMPLATES[Math.floor(rng() * INTERIOR_ONLY_HOOK_TEMPLATES.length)];
+  const seg2Text = !hasExteriorScene && hasInteriorScene
+    ? `${intOnlyHookFn(hookCtx)} Вътре разполагате с ${intListPhrase}.${extraDescNote}`.trim()
+    : `${intOpeningFn(intListPhrase)}${extraDescNote}`.trim();
 
   const engineBits: string[] = [];
   if (specs.fuel) engineBits.push(`${specs.fuel.toLowerCase()} двигател`);
@@ -1808,6 +2222,7 @@ export function buildBulgarianScriptWithMeta(
   const ctaSentence = CTA_TEMPLATES[Math.floor(rng() * CTA_TEMPLATES.length)];
 
   const closingFactsPhrase = pickedFacts.closing
+    .filter((f) => isFactCompatibleWithAnalyzedClips(f.text))
     .slice(0, preset === "leasing_offer" ? 1 : 2)
     .map((f) => renderFact(f.text))
     .join(" ");
@@ -1819,35 +2234,43 @@ export function buildBulgarianScriptWithMeta(
   } ${priceSentence} ${ctaSentence}`;
 
   const exactColorForSanitize = resolveExactSpokenCarColorBg(car);
-  const rawSegments: ScriptSegment[] = [
-    {
+  const rawSegments: ScriptSegment[] = [];
+
+  if (hasExteriorScene) {
+    rawSegments.push({
       id: "seg_ext_hook",
-      order: 0,
+      order: rawSegments.length,
       label: `Външна визия и Hook (${chosenHook.labelBg})`,
       zone: "exterior",
       zoneAutoDetected: true,
       text: sanitizeSpokenBulgarianScriptCopy(seg1Text, exactColorForSanitize),
       assignedPhotoIds: [],
-    },
-    {
+    });
+  }
+
+  if (hasInteriorScene) {
+    rawSegments.push({
       id: "seg_int_cabin",
-      order: 1,
-      label: "Интериор, салон и вътрешни екстри",
+      order: rawSegments.length,
+      label: hasExteriorScene
+        ? "Интериор, салон и вътрешни екстри"
+        : `Интериор и Hook (${chosenHook.labelBg})`,
       zone: "interior",
       zoneAutoDetected: true,
       text: sanitizeSpokenBulgarianScriptCopy(seg2Text, exactColorForSanitize),
       assignedPhotoIds: [],
-    },
-    {
-      id: "seg_ext_specs_cta",
-      order: 2,
-      label: "Двигател, лизинг (20% + мес. вноска) и ИС АУТО Варна",
-      zone: "exterior",
-      zoneAutoDetected: true,
-      text: seg3Text,
-      assignedPhotoIds: [],
-    },
-  ];
+    });
+  }
+
+  rawSegments.push({
+    id: "seg_ext_specs_cta",
+    order: rawSegments.length,
+    label: "Двигател, лизинг (20% + мес. вноска) и ИС АУТО Варна",
+    zone: hasExteriorScene ? "exterior" : "interior",
+    zoneAutoDetected: true,
+    text: seg3Text,
+    assignedPhotoIds: [],
+  });
 
   return {
     segments: assignSynchronizedPhotosToSegments(car, rawSegments),
@@ -1938,14 +2361,19 @@ export function buildGeminiBulgarianScriptPrompt(
   previousHookText?: string,
   extraRecognizedInteriorFeaturesBg?: ReadonlyArray<string>,
   recognizedClipShotsBg?: ReadonlyArray<string>,
+  analyzedClips?: ReadonlyArray<AnalyzedClipForScript>,
 ): string {
   const quote = calculateCarLeasingQuote(car);
   const listingFacts = extractListingFacts(car.description, 8);
   const cleanDescription = cleanDescriptionForPrompt(car.description, 1400);
+  const hasAnalyzedClips = Boolean(analyzedClips && analyzedClips.length > 0);
+  const clipManifest = hasAnalyzedClips ? formatAnalyzedClipsManifestForPromptBg(analyzedClips!) : "";
   const clipShotsLine =
     recognizedClipShotsBg && recognizedClipShotsBg.length > 0
       ? recognizedClipShotsBg.join(" → ")
-      : "";
+      : hasAnalyzedClips
+        ? analyzedClips!.map((c) => c.shotLabelBg).join(" → ")
+        : "";
   const uniqueNonce = Math.random().toString(36).slice(2, 8).toUpperCase();
   const cleanCat = categorizeExtras([
     ...(car.exteriorExtras || []),
@@ -1953,13 +2381,56 @@ export function buildGeminiBulgarianScriptPrompt(
     ...(car.extras || []),
   ]);
   const exactColor = resolveExactSpokenCarColorBg(car);
-  const cleanExtFeatures = selectSpokenHighlights(cleanCat.exteriorExtras, 54, 6, undefined, "exterior");
-  const cleanIntFeatures = Array.from(
-    new Set([
-      ...(extraRecognizedInteriorFeaturesBg || []).map((x) => cleanShortExtra(x)).filter(Boolean),
-      ...selectSpokenHighlights(cleanCat.interiorExtras, 56, 7, undefined, "interior"),
-    ]),
-  );
+
+  const clipGrounded = hasAnalyzedClips
+    ? resolveClipGroundedFeaturesForScript(
+        analyzedClips!,
+        cleanCat.exteriorExtras,
+        cleanCat.interiorExtras,
+        extraRecognizedInteriorFeaturesBg,
+      )
+    : null;
+
+  const hasExteriorScene = clipGrounded ? clipGrounded.summary.hasExterior : true;
+  const hasInteriorScene = clipGrounded ? clipGrounded.summary.hasInterior : true;
+  const hasEngineSound = clipGrounded ? clipGrounded.summary.hasEngineSound : false;
+
+  const promptListingFacts = clipGrounded
+    ? listingFacts.filter((f) => {
+        if (f.kind === "interior" && !hasInteriorScene) return false;
+        if (f.kind === "exterior" && !hasExteriorScene) return false;
+        for (const z of ["exterior", "interior"] as const) {
+          const feat = detectVisualFeatureFromText(f.text, z);
+          if (!feat.featureKey) continue;
+          if (z === "interior" && !hasInteriorScene) return false;
+          if (z === "exterior" && !hasExteriorScene) return false;
+          const primaryTag = feat.preferredTags[0];
+          if (!primaryTag) continue;
+          let matched = false;
+          for (const t of clipGrounded.summary.allTags) {
+            if (isTagCompatibleForFeature(primaryTag, t)) {
+              matched = true;
+              break;
+            }
+          }
+          if (!matched) return false;
+        }
+        return true;
+      })
+    : listingFacts;
+
+  const cleanExtFeatures = clipGrounded
+    ? clipGrounded.exteriorHighlights
+    : selectSpokenHighlights(cleanCat.exteriorExtras, 54, 6, undefined, "exterior");
+  const cleanIntFeatures = clipGrounded
+    ? clipGrounded.interiorHighlights
+    : Array.from(
+        new Set([
+          ...(extraRecognizedInteriorFeaturesBg || []).map((x) => cleanShortExtra(x)).filter(Boolean),
+          ...selectSpokenHighlights(cleanCat.interiorExtras, 56, 7, undefined, "interior"),
+        ]),
+      );
+
   const cleanBrandModel =
     car.specs.make && car.specs.model
       ? `${car.specs.make} ${car.specs.model}`
@@ -1969,31 +2440,96 @@ export function buildGeminiBulgarianScriptPrompt(
     ? `\nЗАБРАНА ЗА ПОВТОРЕНИЕ: Предишният вариант започваше с „${previousHookText.trim().slice(0, 140)}“. Напиши ИЗЦЯЛО НОВ, свеж и различен начален Hook с различно първо изречение!`
     : "";
 
-  return `Ти си главен автомобилен водещ и копирайтър за вирусни видео реклами (TikTok/Reels/Shorts) на Автокъща ИС АУТО Варна.
-Напиши кратък, естествен и въздействащ рекламен сценарий на чист книжовен говорим български език (общо 65-90 думи, около 24-30 секунди) САМО по реалните данни на автомобила:
+  const targetLengthBg = clipGrounded
+    ? clipGrounded.summary.totalVisualDurationSec <= 12
+      ? "общо 45-65 думи, около 18-24 секунди"
+      : clipGrounded.summary.totalVisualDurationSec <= 22
+        ? "общо 60-85 думи, около 24-32 секунди"
+        : "общо 75-105 думи, около 28-40 секунди"
+    : "общо 65-90 думи, около 24-30 секунди";
+
+  const extFeaturesPromptLine = clipGrounded
+    ? hasExteriorScene
+      ? `Външни екстри от обявата и клиповете, КОИТО РЕАЛНО СЕ ВИЖДАТ В АНАЛИЗИРАНИТЕ КЛИПОВЕ (екстериор): ${cleanExtFeatures.join(", ") || "външната визия и силуетът на автомобила"}`
+      : `Външни екстри (екстериор): НЯМА качени външни клипове — НЕ описвай екстериора, джантите или фаровете!`
+    : `Ключови външни екстри (екстериор): ${cleanExtFeatures.join(", ") || "спортен силует и оригинални джанти"}`;
+
+  const intFeaturesPromptLine = clipGrounded
+    ? hasInteriorScene
+      ? `Вътрешни екстри от обявата и клиповете, КОИТО РЕАЛНО СЕ ВИЖДАТ В АНАЛИЗИРАНИТЕ КЛИПОВЕ (интериор): ${cleanIntFeatures.join(", ") || "комфортният салон и таблото"}`
+      : `Вътрешни екстри (интериор): НЯМА качени интериорни клипове — НЕ пиши сцена за интериора и НЕ казвай „Влизаме вътре в салона“!`
+    : `Ключови вътрешни екстри (интериор): ${cleanIntFeatures.join(", ") || "комфортен салон, мултиволан и мултимедия"}`;
+
+  const analyzedClipsSection = hasAnalyzedClips
+    ? `АНАЛИЗИРАНИ КЛИПОВЕ В ТОЧЕН РЕД НА ПОКАЗВАНЕ (${analyzedClips!.length} клипа, ~${clipGrounded!.summary.totalVisualDurationSec} сек. видео — ГЕНЕРИРАЙ СЦЕНАРИЯ СТРОГО ПО ТЯХ):
+${clipManifest}
+Последователност на кадрите: ${clipShotsLine}`
+    : `Кадри в качените видеа/снимки, В РЕД НА ПОКАЗВАНЕ (текстът трябва да следва тази последователност и да говори само за това, което зрителят вижда): ${clipShotsLine || "не са разпознати — следвай външна визия → интериор → двигател и цена"}`;
+
+  const jsonSchemaBlock =
+    hasExteriorScene && hasInteriorScene
+      ? `Върни САМО валиден JSON масив от 3 обекта със следната структура:
+[
+  { "label": "Външна визия и Hook", "zone": "exterior", "text": "..." },
+  { "label": "Интериор и екстри вътре", "zone": "interior", "text": "..." },
+  { "label": "Двигател, лизинг и ИС АУТО Варна", "zone": "exterior", "text": "..." }
+]`
+      : hasExteriorScene
+        ? `Върни САМО валиден JSON масив от 2 обекта (САМО екстериор + финал, защото няма качени интериорни клипове):
+[
+  { "label": "Външна визия и Hook", "zone": "exterior", "text": "..." },
+  { "label": "Двигател, лизинг и ИС АУТО Варна", "zone": "exterior", "text": "..." }
+]`
+        : `Върни САМО валиден JSON масив от 2 обекта (САМО интериор + финал, защото всички качени клипове са вътре в салона):
+[
+  { "label": "Интериор и Hook", "zone": "interior", "text": "..." },
+  { "label": "Двигател, лизинг и ИС АУТО Варна", "zone": "interior", "text": "..." }
+]`;
+
+  const clipDirectorRulesBlock = hasAnalyzedClips
+    ? `
+ПРАВИЛА ЗА ПРОФЕСИОНАЛЕН СИНХРОН С АНАЛИЗИРАНИТЕ КЛИПОВЕ (ЗАДЪЛЖИТЕЛНО!):
+- Сценарият ТРЯБВА да бъде написан специално по списъка „АНАЛИЗИРАНИ КЛИПОВЕ“ по-горе и да следва техния ТОЧЕН ред (1 → 2 → 3 → ...).
+- За ВСЕКИ отделен визуален детайл в анализираните клипове (напр. керамични спирачки, джанти, фарове, стопове, решетка, ауспуси, панорамен покрив, волан/табло, Head-Up дисплей, 360° камери, амбиентно осветление, аудио система, седалки, багажник) отдели ясна, естествена фраза или изречение, за да може монтажът да реже 1:1 точно на този клип, докато дикторът го казва.
+- Свързвай наблюденията от клиповете („Вижда се: ...“) с реалните данни от обявата (напр. ако клипът показва джанти, а обявата казва „20-цолови AMG алуминиеви джанти“ — назови ги точно; ако клипът показва Burmester колонка — подчертай „премиум озвучаване Burmester“).
+- КАТЕГОРИЧНА ЗАБРАНА да описваш визуални части или екстри (джанти, фарове, спирачки, панорама, ауспуси, HUD, 360° камери, амбиентно осветление, озвучаване, багажник и др.), които НЕ присъстват в списъка „АНАЛИЗИРАНИ КЛИПОВЕ“!${
+        hasEngineSound
+          ? "\n- РЕАЛЕН ЗВУК НА ДВИГАТЕЛЯ: Видеото започва със записания звук от двигателя/ауспуха точно преди диктора — нека първото ти изречение влезе естествено и уверено веднага след рева на мотора!"
+          : ""
+      }`
+    : "";
+
+  const sceneRulesBlock =
+    hasExteriorScene && hasInteriorScene
+      ? `3) Сцена 1 (zone: "exterior"): силен TikTok/Reels hook + точния модел, точния цвят и само външните детайли от анализираните външни клипове в техния ред.
+4) Сцена 2 (zone: "interior"): започни с „Влизаме вътре в салона“ или „В интериора“ и представи ясно само вътрешните екстри и кадри от анализираните интериорни клипове в техния ред.
+5) Сцена 3 (zone: "exterior"): спомени двигателя и конските сили, 1-2 факта от обявата, точната цена и лизинг (20% първоначална вноска ${quote.downPaymentValueText} и месечна вноска ${quote.monthlyValueText}) и покани на оглед и тест драйв в Автокъща ИС АУТО Варна, Бизнес Парк, сграда Б 6!`
+      : hasExteriorScene
+        ? `3) Сцена 1 (zone: "exterior"): силен TikTok/Reels hook + точния модел, точния цвят и всички ключови външни детайли от анализираните клипове в техния ред (БЕЗ да споменаваш интериора, тъй като няма интериорни клипове).
+4) Сцена 2 (zone: "exterior"): спомени двигателя и конските сили, 1-2 факта от обявата, точната цена и лизинг (20% първоначална вноска ${quote.downPaymentValueText} и месечна вноска ${quote.monthlyValueText}) и покани на оглед и тест драйв в Автокъща ИС АУТО Варна, Бизнес Парк, сграда Б 6!`
+        : `3) Сцена 1 (zone: "interior"): силен TikTok/Reels hook директно от салона + точния модел, точния цвят и всички ключови интериорни детайли от анализираните клипове в техния ред (БЕЗ да описваш външния екстериор).
+4) Сцена 2 (zone: "interior"): спомени двигателя и конските сили, 1-2 факта от обявата, точната цена и лизинг (20% първоначална вноска ${quote.downPaymentValueText} и месечна вноска ${quote.monthlyValueText}) и покани на оглед и тест драйв в Автокъща ИС АУТО Варна, Бизнес Парк, сграда Б 6!`;
+
+  return `Ти си главен автомобилен водещ, режисьор и копирайтър за вирусни видео реклами (TikTok/Reels/Shorts) на Автокъща ИС АУТО Варна.
+Напиши кратък, естествен, професионален и въздействащ рекламен сценарий на чист книжовен говорим български език (${targetLengthBg}) САМО по реалните данни на автомобила и анализираните видео клипове:
 Автомобил: ${cleanBrandModel} (пълно заглавие: ${car.title})
 Точен цвят: ${exactColor || car.specs.color || "не е посочен"}
 Цена: ${quote.priceBadgeText} (${quote.vatStatusLabel})
 Точно изречение за цена и лизинг (IS AUTO калкулатор, 60 мес.): ${quote.spokenOfferSentence}
 Година: ${car.specs.year || ""}, Гориво: ${car.specs.fuel}, Мощност: ${car.specs.powerHp || ""} конски сили, Скоростна кутия: ${car.specs.transmission}, Пробег: ${car.specs.mileageKm || ""} километра
-Ключови външни екстри (екстериор): ${cleanExtFeatures.join(", ") || "спортен силует и оригинални джанти"}
-Ключови вътрешни екстри (интериор): ${cleanIntFeatures.join(", ") || "комфортен салон, мултиволан и мултимедия"}
+${extFeaturesPromptLine}
+${intFeaturesPromptLine}
 Пълно описание от обявата (ИЗТОЧНИК НА УНИКАЛНИ ФАКТИ):
 """
 ${cleanDescription || "(няма описание)"}
 """
-Готови факти от описанието, които можеш да използваш (парафразирай ги естествено): ${listingFacts.map((f) => `„${f.text}“`).join("; ") || "няма"}
-Кадри в качените видеа/снимки, В РЕД НА ПОКАЗВАНЕ (текстът трябва да следва тази последователност и да говори само за това, което зрителят вижда): ${clipShotsLine || "не са разпознати — следвай външна визия → интериор → двигател и цена"}
+Готови факти от описанието, които можеш да използваш (парафразирай ги естествено): ${promptListingFacts.map((f) => `„${f.text}“`).join("; ") || "няма"}
+${analyzedClipsSection}
 Код за уникалност на този вариант: ${uniqueNonce}
 Стил: ${preset}
 ЗАДЪЛЖИТЕЛЕН УНИКАЛЕН HOOK ЪГЪЛ ЗА ТОЗИ ВАРИАНТ: ${angleBg}${avoidClause}
 
-Върни САМО валиден JSON масив от 3 обекта със следната структура:
-[
-  { "label": "Външна визия и Hook", "zone": "exterior", "text": "..." },
-  { "label": "Интериор и екстри вътре", "zone": "interior", "text": "..." },
-  { "label": "Двигател, лизинг и ИС АУТО Варна", "zone": "exterior", "text": "..." }
-]
+${jsonSchemaBlock}${clipDirectorRulesBlock}
 ПРАВИЛА ЗА УНИКАЛНОСТ:
 0а) Текстът ТРЯБВА да е уникален за ТОЗИ автомобил и ТОВА видео: включи поне 2 конкретни факта от описанието на обявата (напр. сервизна история, собственик, състояние, направени ремонти/подмени, специфично оборудване) и споменавай детайли само от списъка с кадри. Не копирай описанието дословно — преразкажи го като водещ.
 0в) Използвай 3-4 различни факта от описанието (ако има толкова), разпределени по сцените, и ги преразкажи точно: НЕ прехвърляй факт върху друг елемент (напр. „нови гуми“ не е свойство на джантите, „нов ангренаж“ не е екстра на салона).
@@ -2002,9 +2538,7 @@ ${cleanDescription || "(няма описание)"}
 СТРОГИ ПРАВИЛА ЗА ЕЗИКА И ОЗВУЧАВАНЕТО (TTS):
 1) ЧИСТ БЪЛГАРСКИ БЕЗ РУСИЗМИ: Пиши САМО на автентичен съвременен български език! КАТЕГОРИЧНА ЗАБРАНА за руски думи и русизми („металическа боя“, „металик боя“, „плътно боядисване“, „подогрев“, „сидения“, „комплектация“, „коробка передач“, „диски“, мек знак „ь“), сурови кодове или съкращения като „мет.“, „HuD“, „Dist.“, „Пано.“, „Обдух.“. Казвай директно ТОЧНИЯ ЦВЯТ естествено (напр. „в ${exactColor || "черен металик"}“).
 2) ОБЯСНЯВАЙ ЯСНО КОЕ КОЕ Е: Не изреждай сухи съкращения едно до друго — назовавай ясно всяка екстра на естествен български (напр. „премиум озвучаване Burmester“, „дистроник адаптивен автопилот“, „Head-Up дисплей на предното стъкло“, „360-градусови камери“, „обдухване и подгрев на седалките“, „задвижване 4Matic на четирите колела“, „оригинален M пакет“).
-3) Сцена 1 (zone: "exterior"): силен TikTok/Reels hook + точния модел, точния цвят и най-впечатляващите външни детайли.
-4) Сцена 2 (zone: "interior"): започни с „Влизаме вътре в салона“ или „В интериора“ и представи ясно вътрешните екстри и комфорта.
-5) Сцена 3 (zone: "exterior"): спомени двигателя и конските сили, точната цена и лизинг (20% първоначална вноска ${quote.downPaymentValueText} и месечна вноска ${quote.monthlyValueText}) и покани на оглед и тест драйв в Автокъща ИС АУТО Варна, Бизнес Парк, сграда Б 6!`;
+${sceneRulesBlock}`;
 }
 
 let sharedAngleCursor = Math.floor(Math.random() * CREATIVE_HOOK_ANGLES_BG.length);
@@ -2034,6 +2568,8 @@ export async function generateBulgarianScriptWithGeminiChoice(params: {
   recognizedInteriorFeaturesBg?: ReadonlyArray<string>;
   /** Ordered Bulgarian shot labels of what the uploaded clips show (defaults to the car's photo tags). */
   recognizedClipShotsBg?: ReadonlyArray<string>;
+  /** Rich per-clip visual & audio analysis manifest from uploaded clips (preferred when available). */
+  analyzedClips?: ReadonlyArray<AnalyzedClipForScript>;
   throwOnError?: boolean;
 }): Promise<{
   segments: ScriptSegment[];
@@ -2060,22 +2596,28 @@ export async function generateBulgarianScriptWithGeminiChoice(params: {
   sharedAngleCursor++;
   const angleBg = CREATIVE_HOOK_ANGLES_BG[angleIdx];
   const exactColor = resolveExactSpokenCarColorBg(params.car);
+  const clipShotLabelsForPrompt =
+    params.recognizedClipShotsBg && params.recognizedClipShotsBg.length > 0
+      ? params.recognizedClipShotsBg
+      : params.analyzedClips && params.analyzedClips.length > 0
+        ? params.analyzedClips.map((c) => c.shotLabelBg)
+        : Array.from(
+            new Set(
+              (params.car.photos || [])
+                .filter((p) => !p.excluded && p.shotTag)
+                .map((p) => PHOTO_SHOT_LABELS_BG[p.shotTag as PhotoShotTag])
+                .filter(Boolean),
+            ),
+          ).slice(0, 18);
+
   const prompt = buildGeminiBulgarianScriptPrompt(
     params.car,
     preset,
     angleBg,
     params.previousHookText,
     params.recognizedInteriorFeaturesBg,
-    params.recognizedClipShotsBg && params.recognizedClipShotsBg.length > 0
-      ? params.recognizedClipShotsBg
-      : Array.from(
-          new Set(
-            (params.car.photos || [])
-              .filter((p) => !p.excluded && p.shotTag)
-              .map((p) => PHOTO_SHOT_LABELS_BG[p.shotTag as PhotoShotTag])
-              .filter(Boolean),
-          ),
-        ).slice(0, 18),
+    clipShotLabelsForPrompt,
+    params.analyzedClips,
   );
 
   const models = await resolveGeminiTextModelsForChoice(cleanKey, pref);
@@ -2138,28 +2680,52 @@ export async function generateBulgarianScriptWithGeminiChoice(params: {
       }
 
       if (!Array.isArray(parsed) || parsed.length < 2) {
-        lastErrorMsg = `${model} не върна 3 сцени.`;
+        lastErrorMsg = `${model} не върна валиден списък от сцени.`;
         continue;
       }
 
+      const clipSummary =
+        params.analyzedClips && params.analyzedClips.length > 0
+          ? getAnalyzedClipsZoneSummary(params.analyzedClips)
+          : null;
       const shortAngle = angleBg.split("(")[0].trim();
       const rawSegments: ScriptSegment[] = parsed
-        .map((item: any, idx: number): ScriptSegment => ({
-          id: `seg_${idx + 1}_${Date.now()}`,
-          order: idx,
-          label: String(
-            item?.label ||
-              (idx === 0
-                ? `Външна визия и Hook (${shortAngle})`
+        .map((item: any, idx: number): ScriptSegment => {
+          const fallbackZone: PhotoZone =
+            clipSummary && !clipSummary.hasExterior && clipSummary.hasInterior
+              ? "interior"
+              : clipSummary && clipSummary.hasExterior && !clipSummary.hasInterior
+                ? "exterior"
                 : item?.zone === "interior"
-                  ? "Интериор и екстри вътре"
-                  : "Двигател, лизинг и ИС АУТО Варна"),
-          ),
-          zone: item?.zone === "interior" ? "interior" : "exterior",
-          zoneAutoDetected: true,
-          text: sanitizeSpokenBulgarianScriptCopy(String(item?.text || ""), exactColor),
-          assignedPhotoIds: [],
-        }))
+                  ? "interior"
+                  : "exterior";
+          const resolvedZone: PhotoZone =
+            clipSummary && !clipSummary.hasInterior
+              ? "exterior"
+              : clipSummary && !clipSummary.hasExterior
+                ? "interior"
+                : item?.zone === "interior"
+                  ? "interior"
+                  : fallbackZone;
+          return {
+            id: `seg_${idx + 1}_${Date.now()}`,
+            order: idx,
+            label: String(
+              item?.label ||
+                (idx === 0
+                  ? resolvedZone === "interior"
+                    ? `Интериор и Hook (${shortAngle})`
+                    : `Външна визия и Hook (${shortAngle})`
+                  : resolvedZone === "interior"
+                    ? "Интериор и екстри вътре"
+                    : "Двигател, лизинг и ИС АУТО Варна"),
+            ),
+            zone: resolvedZone,
+            zoneAutoDetected: true,
+            text: sanitizeSpokenBulgarianScriptCopy(String(item?.text || ""), exactColor),
+            assignedPhotoIds: [],
+          };
+        })
         .filter((s) => s.text.length >= 6);
 
       if (rawSegments.length < 2) continue;

@@ -602,6 +602,8 @@ export const serverlessStudioApi = {
       randomize?: boolean;
       geminiTextModel?: string;
       clipShotTags?: PhotoShotTag[];
+      analyzedClips?: import("../shared/listing-facts").AnalyzedClipForScript[];
+      recognizedInteriorFeaturesBg?: string[];
     },
   ): Promise<{
     ok: boolean;
@@ -628,9 +630,13 @@ export const serverlessStudioApi = {
         modelChoice: chosenModel,
         preset: style,
         previousHookText: options?.previousHookText,
-        recognizedClipShotsBg: options?.clipShotTags?.length
-          ? shotTagsToLabelsBg(options.clipShotTags)
-          : undefined,
+        recognizedInteriorFeaturesBg: options?.recognizedInteriorFeaturesBg,
+        recognizedClipShotsBg: options?.analyzedClips?.length
+          ? options.analyzedClips.map((c) => c.shotLabelBg)
+          : options?.clipShotTags?.length
+            ? shotTagsToLabelsBg(options.clipShotTags)
+            : undefined,
+        analyzedClips: options?.analyzedClips?.length ? options.analyzedClips : undefined,
       });
       if (llmRes && llmRes.segments.length >= 2) {
         return {
@@ -647,6 +653,7 @@ export const serverlessStudioApi = {
       avoidHookIds: mergedAvoid,
       randomize: options?.randomize !== false,
       clipShotTags: options?.clipShotTags,
+      analyzedClips: options?.analyzedClips?.length ? options.analyzedClips : undefined,
     });
     const nextRecent = [...mergedAvoid, built.hookMeta.hookId].slice(-10);
     writeLs(LS_RECENT_HOOKS, nextRecent);

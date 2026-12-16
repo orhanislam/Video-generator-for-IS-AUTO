@@ -1,5 +1,5 @@
-import type { PhotoShotTag } from "./types.js";
-import { PHOTO_SHOT_LABELS_BG } from "./photo-shot-tags.js";
+import type { PhotoShotTag, PhotoZone } from "./types.js";
+import { inferZoneFromShotTag, PHOTO_SHOT_LABELS_BG } from "./photo-shot-tags.js";
 
 /**
  * Listing-facts mining: turns the free-text ad description (mobile.bg / bazar.bg / isauto.net)
@@ -195,7 +195,8 @@ const EXT_CLIP_MENTION_BG: Partial<Record<PhotoShotTag, string>> = {
   ext_headlight: "предните фарове",
   ext_taillight: "задните светлини",
   ext_grille: "предната решетка",
-  ext_exhaust: "ауспуха",
+  ext_exhaust: "ауспусите",
+  ext_roof: "панорамния покрив",
   ext_engine: "двигателното отделение",
   ext_mirror: "огледалата",
 };
@@ -271,6 +272,402 @@ export function buildClipShotLabelsBg(
     if (labels.length >= max) break;
   }
   return labels.slice(0, max);
+}
+
+/** Compact per-keyframe observation carried from analyzed video clips into script generation. */
+export interface AnalyzedClipKeyframeForScript {
+  tSec: number;
+  zone: PhotoZone;
+  shotTag: PhotoShotTag;
+  labelBg: string;
+  visualDescriptionBg?: string;
+}
+
+/** JSON-serializable summary of one analyzed clip used by both Gemini AI and local Bulgarian script generators. */
+export interface AnalyzedClipForScript {
+  clipIndex: number;
+  zone: PhotoZone;
+  shotTag: PhotoShotTag;
+  shotLabelBg: string;
+  exactBadgeBg?: string;
+  visualDescriptionBg?: string;
+  durationSec: number;
+  isWalkaround?: boolean;
+  audioRole?: "speech" | "broll" | "car_sound";
+  engineEventRole?: "startup" | "rev" | "startup_and_rev" | "none";
+  detectedFeaturesBg?: string[];
+  visionSource?: "heuristic" | "siglip2_neural" | "clip_neural" | "gemini_vision" | "manual";
+  keyframes?: AnalyzedClipKeyframeForScript[];
+}
+
+export interface AnalyzedClipInputLike {
+  clipIndex?: number;
+  clipId?: string;
+  included?: boolean;
+  zone?: PhotoZone;
+  shotTag?: PhotoShotTag;
+  shotLabelBg?: string;
+  exactBadgeBg?: string;
+  visionDescriptionBg?: string;
+  visionSource?: "heuristic" | "siglip2_neural" | "clip_neural" | "gemini_vision" | "manual";
+  duration?: number;
+  trimStartSec?: number;
+  trimEndSec?: number;
+  isMixedWalkaround?: boolean;
+  audioRole?: "speech" | "broll" | "car_sound";
+  engineEventRole?: "startup" | "rev" | "startup_and_rev" | "none";
+  detectedInteriorFeaturesBg?: ReadonlyArray<string>;
+  keyframeVisions?: ReadonlyArray<{
+    tSec: number;
+    zone: PhotoZone;
+    shotTag: PhotoShotTag;
+    exactBadgeBg?: string;
+    confidence?: number;
+    visualDescriptionBg?: string;
+  }>;
+}
+
+const KNOWN_AUDIO_BRANDS: Array<[RegExp, string]> = [
+  [/burmester/i, "Burmester"],
+  [/harman[\s\-]*kardon/i, "Harman Kardon"],
+  [/bowers\s*(?:&|and|енд)?\s*wilkins/i, "Bowers & Wilkins"],
+  [/bang\s*(?:&|and|енд)?\s*olufsen/i, "Bang & Olufsen"],
+  [/mark\s*levinson/i, "Mark Levinson"],
+  [/bose/i, "Bose"],
+  [/meridian/i, "Meridian"],
+  [/dynaudio/i, "Dynaudio"],
+  [/focal/i, "Focal"],
+  [/canton/i, "Canton"],
+  [/naim/i, "Naim"],
+];
+
+function stripZonePrefixFromBadge(rawBadge?: string): string {
+  return String(rawBadge || "")
+    .replace(/^(?:екстериор|интериор)\s*[•:\-–—/|]\s*/iu, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function formatReadableBadgeDetail(rawBadge: string): string {
+  const stripped = stripZonePrefixFromBadge(rawBadge);
+  if (!stripped) return "";
+  // If badge is ALL CAPS ("ОЗВУЧАВАНЕ BURMESTER", "КЕРАМИЧНИ СПИРАЧКИ"), convert nicely while preserving known brands/acronyms.
+  const letters = stripped.replace(/[^\p{L}]/gu, "");
+  if (letters.length >= 4 && letters === letters.toUpperCase()) {
+    let lower = stripped.toLowerCase();
+    for (const [rx, canonical] of KNOWN_AUDIO_BRANDS) {
+      lower = lower.replace(rx, canonical);
+    }
+    lower = lower
+      .replace(/\bhead[\-\s]?up\b/gi, "Head-Up")
+      .replace(/\bhud\b/gi, "HUD")
+      .replace(/\bled\b/gi, "LED")
+      .replace(/\bamg\b/gi, "AMG")
+      .replace(/\bpccb\b/gi, "PCCB")
+      .replace(/\b360°?/g, "360°");
+    return lower.charAt(0).toUpperCase() + lower.slice(1);
+  }
+  return stripped;
+}
+
+/**
+ * Extracts a clean, ordered JSON-serializable manifest of all included analyzed clips
+ * (preserving vision observations, exact badges, detected features, walkaround keyframes, and audio roles).
+ */
+export function buildAnalyzedClipsForScript(
+  clips: ReadonlyArray<AnalyzedClipInputLike>,
+  maxClips = 24,
+): AnalyzedClipForScript[] {
+  const out: AnalyzedClipForScript[] = [];
+  for (let i = 0; i < clips.length; i++) {
+    const c = clips[i];
+    if (c.included === false) continue;
+    const tag: PhotoShotTag =
+      c.shotTag || (c.zone === "interior" ? "int_cockpit" : "ext_front_34");
+    const zone: PhotoZone = inferZoneFromShotTag(tag) || c.zone || "exterior";
+    const defaultLabel = PHOTO_SHOT_LABELS_BG[tag] || (zone === "interior" ? "Интериор • Салон" : "Екстериор • Визия");
+    const badgeDetail = c.exactBadgeBg ? formatReadableBadgeDetail(c.exactBadgeBg) : "";
+    const defaultDetail = stripZonePrefixFromBadge(defaultLabel);
+    const hasRicherBadge =
+      badgeDetail.length >= 3 &&
+      badgeDetail.toLowerCase() !== defaultDetail.toLowerCase() &&
+      !/^(?:салон|визия)$/iu.test(badgeDetail);
+    const zonePrefixBg = zone === "interior" ? "Интериор" : "Екстериор";
+    const shotLabelBg = hasRicherBadge ? `${zonePrefixBg} • ${badgeDetail}` : defaultLabel;
+
+    const rawTrimSpan =
+      typeof c.trimStartSec === "number" &&
+      typeof c.trimEndSec === "number" &&
+      c.trimEndSec > c.trimStartSec + 0.2
+        ? c.trimEndSec - c.trimStartSec
+        : c.duration;
+    const durationSec = Math.round(Math.max(0.5, Number(rawTrimSpan) || 3.0) * 10) / 10;
+
+    const visualDescriptionBg = String(c.visionDescriptionBg || "")
+      .replace(/[\r\n]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 140);
+
+    const detectedFeaturesBg = Array.from(
+      new Set(
+        (c.detectedInteriorFeaturesBg || [])
+          .map((f) => String(f || "").replace(/\s+/g, " ").trim())
+          .filter((f) => f.length >= 2 && f.length <= 64),
+      ),
+    ).slice(0, 8);
+
+    // Keep distinct confident keyframes so walkarounds or multi-detail pans convey every detail seen inside the clip
+    const keyframes: AnalyzedClipKeyframeForScript[] = [];
+    const seenKfKeys = new Set<string>();
+    for (const kf of c.keyframeVisions || []) {
+      if ((kf.confidence ?? 1) < 0.55) continue;
+      const kfZone: PhotoZone = inferZoneFromShotTag(kf.shotTag) || kf.zone || zone;
+      const kfDefault = PHOTO_SHOT_LABELS_BG[kf.shotTag] || kf.shotTag;
+      const kfBadge = kf.exactBadgeBg ? formatReadableBadgeDetail(kf.exactBadgeBg) : "";
+      const kfLabel =
+        kfBadge && kfBadge.toLowerCase() !== stripZonePrefixFromBadge(kfDefault).toLowerCase()
+          ? `${kfZone === "interior" ? "Интериор" : "Екстериор"} • ${kfBadge}`
+          : kfDefault;
+      const kfDesc = String(kf.visualDescriptionBg || "")
+        .replace(/[\r\n]+/g, " ")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 110);
+      const dedupeKey = `${kf.shotTag}|${kfLabel.toLowerCase()}`;
+      if (seenKfKeys.has(dedupeKey)) continue;
+      seenKfKeys.add(dedupeKey);
+      keyframes.push({
+        tSec: Math.round((Number(kf.tSec) || 0) * 10) / 10,
+        zone: kfZone,
+        shotTag: kf.shotTag,
+        labelBg: kfLabel,
+        ...(kfDesc ? { visualDescriptionBg: kfDesc } : {}),
+      });
+    }
+
+    out.push({
+      clipIndex: typeof c.clipIndex === "number" ? c.clipIndex : i,
+      zone,
+      shotTag: tag,
+      shotLabelBg,
+      ...(c.exactBadgeBg ? { exactBadgeBg: c.exactBadgeBg } : {}),
+      ...(visualDescriptionBg ? { visualDescriptionBg } : {}),
+      durationSec,
+      ...(c.isMixedWalkaround ? { isWalkaround: true } : {}),
+      ...(c.audioRole ? { audioRole: c.audioRole } : {}),
+      ...(c.engineEventRole && c.engineEventRole !== "none"
+        ? { engineEventRole: c.engineEventRole }
+        : {}),
+      ...(detectedFeaturesBg.length > 0 ? { detectedFeaturesBg } : {}),
+      ...(c.visionSource ? { visionSource: c.visionSource } : {}),
+      ...(keyframes.length > 1 || (keyframes.length === 1 && keyframes[0].shotTag !== tag)
+        ? { keyframes: keyframes.slice(0, 5) }
+        : {}),
+    });
+    if (out.length >= maxClips) break;
+  }
+  return out;
+}
+
+/** Deterministic fingerprint of analyzed clips so UI auto-script generation only fires when analysis actually changes. */
+export function buildAnalyzedClipsSignature(clips: ReadonlyArray<AnalyzedClipInputLike>): string {
+  const parts: string[] = [];
+  for (let i = 0; i < clips.length; i++) {
+    const c = clips[i];
+    if (c.included === false) continue;
+    const kfTags = (c.keyframeVisions || [])
+      .filter((k) => (k.confidence ?? 1) >= 0.55)
+      .map((k) => k.shotTag)
+      .join(",");
+    parts.push(
+      [
+        c.clipId || String(c.clipIndex ?? i),
+        c.zone || "",
+        c.shotTag || "",
+        c.visionSource || "",
+        c.exactBadgeBg || "",
+        (c.visionDescriptionBg || "").slice(0, 48),
+        (c.detectedInteriorFeaturesBg || []).join("+"),
+        c.audioRole || "",
+        c.engineEventRole || "",
+        c.isMixedWalkaround ? "w" : "",
+        kfTags,
+      ].join("~"),
+    );
+  }
+  return parts.join("|");
+}
+
+export interface AnalyzedClipsZoneSummary {
+  hasClips: boolean;
+  hasExterior: boolean;
+  hasInterior: boolean;
+  hasEngineSound: boolean;
+  visualClipsCount: number;
+  exteriorClipCount: number;
+  interiorClipCount: number;
+  totalVisualDurationSec: number;
+  allTags: Set<PhotoShotTag>;
+  orderedExteriorTags: PhotoShotTag[];
+  orderedInteriorTags: PhotoShotTag[];
+}
+
+/** Summarizes which zones, tags, engine cues, and durations are present in the analyzed clips. */
+export function getAnalyzedClipsZoneSummary(
+  analyzedClips: ReadonlyArray<AnalyzedClipForScript>,
+): AnalyzedClipsZoneSummary {
+  const allTags = new Set<PhotoShotTag>();
+  const orderedExteriorTags: PhotoShotTag[] = [];
+  const orderedInteriorTags: PhotoShotTag[] = [];
+  let hasExterior = false;
+  let hasInterior = false;
+  let hasEngineSound = false;
+  let exteriorClipCount = 0;
+  let interiorClipCount = 0;
+  let totalVisualDurationSec = 0;
+
+  const pushTag = (tag: PhotoShotTag, zone: PhotoZone) => {
+    allTags.add(tag);
+    if (zone === "interior") {
+      hasInterior = true;
+      if (!orderedInteriorTags.includes(tag)) orderedInteriorTags.push(tag);
+    } else {
+      hasExterior = true;
+      if (!orderedExteriorTags.includes(tag)) orderedExteriorTags.push(tag);
+    }
+  };
+
+  for (const c of analyzedClips) {
+    if (c.audioRole === "car_sound" || (c.engineEventRole && c.engineEventRole !== "none")) {
+      hasEngineSound = true;
+    }
+    if (c.audioRole !== "car_sound") {
+      totalVisualDurationSec += Math.max(0.5, c.durationSec || 3);
+    }
+    if (c.zone === "interior") interiorClipCount++;
+    else exteriorClipCount++;
+
+    pushTag(c.shotTag, c.zone);
+    if (c.isWalkaround) {
+      hasExterior = true;
+      hasInterior = true;
+    }
+    for (const kf of c.keyframes || []) {
+      pushTag(kf.shotTag, kf.zone);
+    }
+  }
+
+  return {
+    hasClips: analyzedClips.length > 0,
+    hasExterior,
+    hasInterior,
+    hasEngineSound,
+    visualClipsCount: analyzedClips.length,
+    exteriorClipCount,
+    interiorClipCount,
+    totalVisualDurationSec: Math.round(totalVisualDurationSec * 10) / 10,
+    allTags,
+    orderedExteriorTags,
+    orderedInteriorTags,
+  };
+}
+
+/** Natural Bulgarian spoken feature phrase for an analyzed clip shot tag (enriched by its exactBadgeBg when present). */
+export function getNaturalClipPhraseBg(
+  tag: PhotoShotTag,
+  exactBadgeBg?: string,
+): string | null {
+  const badge = formatReadableBadgeDetail(exactBadgeBg || "");
+  switch (tag) {
+    case "ext_wheel":
+      return "алуминиеви джанти";
+    case "ext_brakes":
+      return /керамич/iu.test(badge) ? "керамични спирачки" : "спортни спирачки и апарати";
+    case "ext_headlight":
+      return /matrix|матрич|multibeam|лазер/iu.test(badge)
+        ? "матрични LED фарове"
+        : "модерни предни фарове";
+    case "ext_taillight":
+      return "задни LED стопове";
+    case "ext_grille":
+      return "изразителна предна решетка";
+    case "ext_exhaust":
+      return "спортни ауспуси и дифузьор";
+    case "ext_roof":
+      return "панорамен стъклен покрив";
+    case "ext_mirror":
+      return "елегантни външни огледала";
+    case "ext_engine":
+      return "подредено двигателно отделение";
+    case "int_cockpit":
+      return "мултифункционален волан и модерно табло";
+    case "int_gauges":
+      return "дигитално табло";
+    case "int_hud":
+      return "Head-Up дисплей на предното стъкло";
+    case "int_screen_console":
+      return "голяма мултимедия с навигация";
+    case "int_camera_screen":
+      return "360-градусови камери";
+    case "int_gear_climate":
+      return "удобна централна конзола и скоростен лост";
+    case "int_climate":
+      return "многозонов климатроник";
+    case "int_front_seats":
+      return "кожен салон и комфортни предни седалки";
+    case "int_rear_seats":
+      return "просторни задни седалки";
+    case "int_door_panel":
+      return "памет и електрическо управление на седалките";
+    case "int_audio": {
+      for (const [rx, brand] of KNOWN_AUDIO_BRANDS) {
+        if (rx.test(badge)) return `премиум озвучаване ${brand}`;
+      }
+      return "премиум озвучителна система";
+    }
+    case "int_ambient":
+      return "амбиентно интериорно осветление";
+    case "int_sunroof":
+      return "панорамен покрив отвътре";
+    case "int_trunk":
+      return "просторен и практичен багажник";
+    case "int_key_fob":
+      return "два ключа и пълна документация";
+    default:
+      return null;
+  }
+}
+
+/** Formats the analyzed clip sequence as a crisp shot-by-shot manifest for the Gemini AI copywriter prompt. */
+export function formatAnalyzedClipsManifestForPromptBg(
+  analyzedClips: ReadonlyArray<AnalyzedClipForScript>,
+): string {
+  if (!analyzedClips.length) return "";
+  return analyzedClips
+    .map((c, idx) => {
+      const parts: string[] = [`${idx + 1}. [${c.shotLabelBg} | ${c.durationSec.toFixed(1)}с]`];
+      if (c.visualDescriptionBg) {
+        parts.push(`Вижда се: ${c.visualDescriptionBg}`);
+      }
+      if (c.detectedFeaturesBg && c.detectedFeaturesBg.length > 0) {
+        parts.push(`Екстри в кадъра: ${c.detectedFeaturesBg.join(", ")}`);
+      }
+      if (c.keyframes && c.keyframes.length > 1) {
+        const kfFlow = c.keyframes
+          .map(
+            (kf) =>
+              `${kf.tSec.toFixed(1)}s ${stripZonePrefixFromBadge(kf.labelBg)}${kf.visualDescriptionBg ? ` (${kf.visualDescriptionBg})` : ""}`,
+          )
+          .join(" → ");
+        parts.push(`Движение в клипа: ${kfFlow}`);
+      }
+      if (c.audioRole === "car_sound" || (c.engineEventRole && c.engineEventRole !== "none")) {
+        parts.push("🔊 реален звук от двигателя/ауспуха в интрото преди говора");
+      }
+      return parts.join(" — ");
+    })
+    .join("\n");
 }
 
 /** Cleaned description for LLM prompts (no phones/links/emojis), capped. */

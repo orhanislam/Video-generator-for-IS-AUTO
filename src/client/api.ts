@@ -252,6 +252,8 @@ export const studioApi = {
       randomize?: boolean;
       geminiTextModel?: string;
       clipShotTags?: import("../shared/types").PhotoShotTag[];
+      analyzedClips?: import("../shared/listing-facts").AnalyzedClipForScript[];
+      recognizedInteriorFeaturesBg?: string[];
     },
   ) =>
     (await detectMode()) === "static_cloud"

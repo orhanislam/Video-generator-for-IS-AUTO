@@ -7,12 +7,18 @@ import {
   PHOTO_SHOT_LABELS_BG,
 } from "./photo-shot-tags";
 import {
+  buildAnalyzedClipsForScript,
+  getAnalyzedClipsZoneSummary,
+} from "./listing-facts";
+import {
   buildBulgarianScriptWithMeta,
   categorizeExtras,
   cleanShortExtra,
   detectVisualFeatureFromText,
   detectZoneFromBulgarianText,
   FORBIDDEN_SPOKEN_PAINT_JARGON_RX,
+  resolveClipGroundedFeaturesForScript,
+  type ScriptStylePreset,
 } from "./script-sync";
 import type {
   CarListing,
@@ -6025,9 +6031,26 @@ export function buildListingAutoScript(
       | "isMixedWalkaround"
       | "detectedInteriorFeaturesBg"
       | "keyframeVisions"
-    >
+    > &
+      Partial<
+        Pick<
+          ClipOpticalSummary,
+          | "clipIndex"
+          | "clipId"
+          | "shotLabelBg"
+          | "exactBadgeBg"
+          | "visionDescriptionBg"
+          | "visionSource"
+          | "duration"
+          | "trimStartSec"
+          | "trimEndSec"
+          | "audioRole"
+          | "engineEventRole"
+        >
+      >
   >,
   prebundledTtsKeys?: ReadonlyArray<string>,
+  preset: ScriptStylePreset = "dynamic_reel",
 ): {
   onScreenTitle: string;
   onScreenSubtitle: string;
@@ -6052,9 +6075,28 @@ export function buildListingAutoScript(
   if (car?.specs.transmission) specBits.push(car.specs.transmission.toLowerCase());
 
   const activeClips = (recognizedClips || []).filter((c) => c.included !== false);
-  const hasInteriorVideo = activeClips.some(
-    (c) => c.zone === "interior" || c.isMixedWalkaround,
-  );
+  const analyzedClips = activeClips.length > 0 ? buildAnalyzedClipsForScript(activeClips) : [];
+  const analyzedSummary =
+    analyzedClips.length > 0 ? getAnalyzedClipsZoneSummary(analyzedClips) : null;
+  const hasInteriorVideo = analyzedSummary
+    ? analyzedSummary.hasInterior
+    : activeClips.some((c) => c.zone === "interior" || c.isMixedWalkaround);
+
+  const GENERIC_PLACEHOLDER_TAGS = new Set<PhotoShotTag>(["ext_front_34", "int_cockpit"]);
+  const hasSpecificClipAnalysis =
+    analyzedClips.length > 0 &&
+    (activeClips.some(
+      (c) =>
+        Boolean(c.visionSource) ||
+        Boolean(c.visionDescriptionBg) ||
+        Boolean(c.exactBadgeBg) ||
+        Boolean(c.isMixedWalkaround) ||
+        (c.detectedInteriorFeaturesBg && c.detectedInteriorFeaturesBg.length > 0) ||
+        (c.shotTag && !GENERIC_PLACEHOLDER_TAGS.has(c.shotTag)) ||
+        (c.keyframeVisions && c.keyframeVisions.length > 0),
+    ) ||
+      !analyzedSummary!.hasExterior ||
+      !analyzedSummary!.hasInterior);
 
   const tagToFeatureHintBg = (tag?: PhotoShotTag): string | null => {
     switch (tag) {
@@ -6076,6 +6118,8 @@ export function buildListingAutoScript(
         return "премиум озвучаване";
       case "int_ambient":
         return "амбиентно осветление";
+      case "int_trunk":
+        return "просторен багажник";
       default:
         return null;
     }
@@ -6119,8 +6163,8 @@ export function buildListingAutoScript(
 
   let vo = "";
   if (car) {
-    // 1:1 Photo Studio parity when no clip-specific recognized tags are injected, while prioritizing
-    // recognized clip features (e.g. 360° camera, Head-Up Display) when video clips are present!
+    // 1:1 Photo Studio parity when no analyzed clips are present, and strict clip-grounded narration
+    // following ONLY the analyzed clips' zones, order & visual features once clips are uploaded!
     const hasSplitExtras =
       (Array.isArray(car.exteriorExtras) && car.exteriorExtras.length > 0) ||
       (Array.isArray(car.interiorExtras) && car.interiorExtras.length > 0);
@@ -6151,8 +6195,9 @@ export function buildListingAutoScript(
       ...car,
       exteriorExtras: baseExtExtras,
       interiorExtras: mergedIntExtras,
-      photos:
-        syntheticClipPhotos.length > 0
+      photos: hasSpecificClipAnalysis
+        ? syntheticClipPhotos
+        : syntheticClipPhotos.length > 0
           ? [...syntheticClipPhotos, ...(car.photos || [])]
           : car.photos || [],
     };
@@ -6164,13 +6209,18 @@ export function buildListingAutoScript(
         if (kf.confidence >= 0.55) orderedClipTags.push(kf.shotTag);
       }
     }
-    const { segments } = buildBulgarianScriptWithMeta(scriptCar, "dynamic_reel", {
+    const { segments } = buildBulgarianScriptWithMeta(scriptCar, preset, {
       clipShotTags: orderedClipTags,
+      ...(hasSpecificClipAnalysis ? { analyzedClips } : {}),
     });
-    // Reject any legacy cached prebundled TTS keys containing forbidden "металическа боя" / "металик боя"
-    const validPrebundled = (prebundledTtsKeys || [])
-      .map((k) => String(k || "").trim().replace(/\s+/g, " "))
-      .filter((k) => k.length >= 16 && !FORBIDDEN_SPOKEN_PAINT_JARGON_RX.test(k));
+
+    // When real analyzed clips are present, NEVER overwrite the clip-tailored narration with stale
+    // Photo Studio prebundled TTS keys baked from listing photos before clips were uploaded!
+    const validPrebundled = hasSpecificClipAnalysis
+      ? []
+      : (prebundledTtsKeys || [])
+          .map((k) => String(k || "").trim().replace(/\s+/g, " "))
+          .filter((k) => k.length >= 16 && !FORBIDDEN_SPOKEN_PAINT_JARGON_RX.test(k));
     const prebundledSet = new Set(validPrebundled);
 
     // Recognizes ALL 8 interior opening templates ("А вътре в салона...", "Отваряме вратата към салона...", "Салонът е...", etc.)
@@ -6229,18 +6279,47 @@ export function buildListingAutoScript(
 
     vo = alignedTexts.join("\n\n");
   } else {
+    const customGrounded =
+      analyzedClips.length > 0
+        ? resolveClipGroundedFeaturesForScript(
+            analyzedClips,
+            extExtras,
+            [],
+            visualInteriorFeatures,
+          )
+        : null;
+    const hasExtForCustom = customGrounded ? customGrounded.summary.hasExterior : true;
+    const customExtHighlights = customGrounded
+      ? customGrounded.exteriorHighlights
+      : extExtras;
+    const customIntHighlights =
+      visualInteriorFeatures.length > 0
+        ? Array.from(
+            new Set([
+              ...visualInteriorFeatures,
+              ...(customGrounded?.interiorHighlights || []),
+            ]),
+          ).slice(0, 5)
+        : customGrounded
+          ? customGrounded.interiorHighlights
+          : intExtras;
+
     const p1Parts = [`Погледнете отблизо този ${cleanTitle} в Автокъща ИС АУТО Варна!`];
-    if (extExtras.length > 0) {
-      p1Parts.push(`Отвън впечатлява с ${extExtras.join(" и ")}.`);
-    } else {
-      p1Parts.push("Външната визия съчетава спортен силует и безупречно присъствие на пътя.");
+    if (hasExtForCustom) {
+      if (customExtHighlights.length > 0) {
+        p1Parts.push(`Отвън впечатлява с ${customExtHighlights.join(", ")}.`);
+      } else {
+        p1Parts.push("Външната визия съчетава спортен силует и безупречно присъствие на пътя.");
+      }
     }
 
     let p2 = "";
-    if (intExtras.length > 0) {
-      p2 = `В интериора ви очакват ${intExtras.join(", ")}.`;
-    } else if (hasInteriorVideo) {
-      p2 = "Влизаме вътре в салона — запазен и комфортен интериор с внимание към всеки детайл.";
+    if (hasInteriorVideo) {
+      if (customIntHighlights.length > 0) {
+        p2 = `В интериора ви очакват ${customIntHighlights.join(", ")}.`;
+      } else {
+        p2 = "Влизаме вътре в салона — запазен и комфортен интериор с внимание към всеки детайл.";
+      }
     }
 
     const p3Parts: string[] = [];
