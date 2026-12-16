@@ -20,6 +20,7 @@ import {
   findLiveSegmentForShotRow,
   formatShotPlanAsText,
   formatSpeedLabelBg,
+  isEngineIntroRow,
   isShotPlanInSync,
   joinShotPlanText,
   moveShotPlanRow,
@@ -31,6 +32,7 @@ import {
   setShotPlanRowSpeedAndResizeTrim,
   setShotPlanRowTrim,
   SHOT_TEMPLATE_SENTENCES_BG,
+  syncShotPlanEngineIntroRow,
   toEngineShotPlan,
   type ShotPlanRow,
 } from "../../shared/shot-plan";
@@ -2072,6 +2074,192 @@ function testEngineIntroCoverLockShortShotPacingAndHyphenSafeSubtitles() {
   console.log("   ✔ Engine Intro cover, short-shot micro-pacing, hyphen/symbol word alignment & pre-TTS preview sync verified!");
 }
 
+function testEngineIntroEditableRowInShotPlanAndSync() {
+  console.log("24. Regression: editable 🔥 Engine Intro Row #1 in shotPlan (clip/trim/speed lock + sync + zero-drift presentation)...");
+
+  const testClips = [
+    makeClip(0, { duration: 10.0, zone: "exterior", shotTag: "ext_front_hero", trimStartSec: 0, trimEndSec: 10.0 }),
+    makeClip(1, { duration: 10.0, zone: "exterior", shotTag: "ext_wheel", trimStartSec: 0, trimEndSec: 10.0 }),
+    makeClip(2, { duration: 10.0, zone: "exterior", shotTag: "ext_exhaust", audioRole: "car_sound", trimStartSec: 0, trimEndSec: 10.0 }),
+    makeClip(3, { duration: 10.0, zone: "interior", shotTag: "int_cockpit", trimStartSec: 0, trimEndSec: 10.0 }),
+  ];
+
+  const engineCfg = {
+    ...DEFAULT_CAR_SOUND_CONFIG,
+    enabled: true,
+    placement: "intro_hook" as const,
+    durationSec: 5.5,
+    trimStartSec: 0.5,
+    trimEndSec: 4.7, // 4.2s effective engine sound
+    detectedStartupSec: 0.5,
+    detectedFirstGasSec: 2.2,
+  };
+
+  // 24A: buildAutoShotPlan with intro_hook engine sound emits Row #0 as kind:"engine_intro"
+  const autoRows = buildAutoShotPlan({
+    clips: testClips,
+    voiceConfig: DEFAULT_VOICE_MIX_CONFIG,
+    carSoundConfig: engineCfg,
+    ttsDurationSec: 14,
+    outroEnabled: false,
+    voiceoverText: VOICEOVER,
+  });
+  assert.ok(autoRows.length >= 2, "Expected engine_intro row + spoken rows");
+  assert.equal(isEngineIntroRow(autoRows[0]), true, "Row #0 MUST be engine_intro when intro_hook is ON");
+  assert.equal(autoRows[0].text, "", "Engine intro row text must be empty");
+  assert.ok(
+    Math.abs((autoRows[0].engineSoundDurationSec ?? 0) - 4.2) < 0.05,
+    `Expected engineSoundDurationSec=4.2, got ${autoRows[0].engineSoundDurationSec}`,
+  );
+  assert.equal(
+    isShotPlanInSync(autoRows, VOICEOVER),
+    true,
+    "joinShotPlanText must exclude engine_intro so isShotPlanInSync stays true!",
+  );
+  assert.equal(
+    resolveShotRowNarrationWindow(autoRows, 0, 14),
+    null,
+    "Engine intro row must have no spoken narrator slice",
+  );
+  assert.equal(evaluateShotRowMatch(autoRows[0], testClips).status, "generic");
+  // Row #0 stays pinned at index 0 & cannot be duplicated/deleted
+  assert.equal(isEngineIntroRow(moveShotPlanRow(autoRows, 0, 1)[0]), true);
+  assert.equal(isEngineIntroRow(moveShotPlanRow(autoRows, 1, -1)[0]), true);
+  assert.equal(duplicateShotPlanRow(autoRows, 0).length, autoRows.length);
+  assert.equal(removeShotPlanRow(autoRows, 0).length, autoRows.length);
+
+  // 24B: syncShotPlanEngineIntroRow auto-heals legacy saved plans, stays referentially stable, and drops when OFF
+  const legacyRows = autoRows.slice(1);
+  assert.equal(isEngineIntroRow(legacyRows[0]), false);
+  const healed = syncShotPlanEngineIntroRow(legacyRows, testClips, engineCfg);
+  assert.equal(isEngineIntroRow(healed[0]), true, "Legacy plan must automatically gain Row #0 engine_intro");
+  assert.equal(healed.length, legacyRows.length + 1);
+  const sameRef = syncShotPlanEngineIntroRow(healed, testClips, engineCfg);
+  assert.strictEqual(sameRef, healed, "In-sync plan must return the exact same array reference");
+  const dropped = syncShotPlanEngineIntroRow(healed, testClips, { ...engineCfg, enabled: false });
+  assert.equal(dropped.length, legacyRows.length, "Disabling engine sound must remove Row #0");
+  assert.equal(dropped.some((r) => isEngineIntroRow(r)), false);
+
+  // 24C: User chooses a SPECIFIC clip (clip_2), exact trim [3.0..4.5s] and Slow-Mo 0.35x (~4.29s) on Row #0
+  let edited = assignClipToShotRow(autoRows, 0, "clip_2");
+  edited = setShotPlanRowTrim(edited, 0, 3.0, 4.5);
+  edited = setShotPlanRowSpeed(edited, 0, 0.35);
+
+  // Verify preserveShotPlanUserEdits preserves Row #0 user clip/trim/speed across rebuilds
+  const preserved = preserveShotPlanUserEdits(edited, autoRows);
+  assert.equal(preserved[0].clipIds[0], "clip_2");
+  assert.equal(preserved[0].trimStartSec, 3.0);
+  assert.equal(preserved[0].trimEndSec, 4.5);
+  assert.equal(preserved[0].speed, 0.35);
+
+  // Build real TTS word timings for the spoken presentation rows (indices 1..N)
+  const spokenRows = edited.slice(1);
+  const wordTimings: WordTiming[] = [];
+  let wt = 0.05;
+  for (let ri = 0; ri < spokenRows.length; ri++) {
+    const ws = spokenRows[ri].text.split(/\s+/).filter(Boolean);
+    const step = 2.4 / Math.max(1, ws.length);
+    for (const w of ws) {
+      wordTimings.push({
+        word: w,
+        start: Number(wt.toFixed(3)),
+        end: Number((wt + step * 0.88).toFixed(3)),
+        zone: ri < 2 ? "exterior" : "interior",
+        segmentId: `s_${ri}`,
+      });
+      wt += step;
+    }
+    wt += 0.18;
+  }
+  const realTtsDur = Number((wt + 0.1).toFixed(2));
+
+  const tl = buildAllClipsTimeline({
+    clips: testClips,
+    voiceConfig: DEFAULT_VOICE_MIX_CONFIG,
+    carSoundConfig: engineCfg,
+    ttsDurationSec: realTtsDur,
+    outroEnabled: false,
+    voiceoverText: joinShotPlanText(edited),
+    shotPlan: toEngineShotPlan(edited, testClips),
+    wordTimings,
+  });
+
+  assert.equal(
+    tl.segments.length,
+    edited.length,
+    `Timeline must have exact 1:1 segment count (${edited.length}), got ${tl.segments.length}`,
+  );
+  const seg0 = tl.segments[0];
+  assert.equal(seg0.isEngineIntroCover, true, "segments[0] must be Engine Intro cover");
+  assert.equal(seg0.clipId, "clip_2", "segments[0] MUST honor user-chosen clip_2");
+  assert.equal(seg0.startSec, 3.0, "segments[0] MUST honor user startSec=3.0");
+  assert.equal(seg0.endSec, 4.5, "segments[0] MUST honor user endSec=4.5");
+  assert.equal(seg0.speed, 0.35, "segments[0] MUST honor user 0.35x Slow-Mo");
+  assert.equal(seg0.keepOriginalAudio, false, "Engine intro cover must mute original B-roll audio");
+  assert.ok(
+    Math.abs(seg0.outEnd - 4.29) <= 0.04,
+    `Expected 1.5s / 0.35x = 4.29s output on segments[0], got ${seg0.outEnd}s`,
+  );
+  assert.ok(tl.carSoundSchedule?.enabled, "carSoundSchedule must be active");
+  assert.equal(tl.carSoundSchedule!.outStart, 0);
+  assert.ok(
+    tl.carSoundSchedule!.outEnd <= seg0.outEnd + 0.01,
+    `carSoundSchedule.outEnd (${tl.carSoundSchedule!.outEnd}s) must fit inside segments[0].outEnd (${seg0.outEnd}s)`,
+  );
+  assert.ok(
+    tl.narratorStartSec !== null && Math.abs(tl.narratorStartSec - (seg0.outEnd + 0.04)) <= 0.05,
+    `narratorStartSec (${tl.narratorStartSec}s) must start right at segments[0].outEnd + 0.04 (${seg0.outEnd + 0.04}s)`,
+  );
+
+  // findLiveSegmentForShotRow maps Row #0 -> segments[0] and Row #1 -> segments[1]
+  assert.strictEqual(findLiveSegmentForShotRow(tl.segments, edited, 0), tl.segments[0]);
+  assert.strictEqual(findLiveSegmentForShotRow(tl.segments, edited, 1), tl.segments[1]);
+
+  // Subtitles for Presentation Shot #1 (Кадър #2) start RIGHT on segments[1].outStart!
+  const sched = buildShotLockedNarratorSchedule({
+    segments: tl.segments,
+    narratorStartSec: tl.narratorStartSec,
+    totalAudioDurSec: realTtsDur,
+    wordTimings,
+    shotPlanRows: edited,
+  });
+  assert.equal(sched.alignedToShots, true);
+  const firstPresCues = sched.wordCues.filter((c) => c.slotIndex === 0);
+  assert.ok(firstPresCues.length > 0);
+  assert.ok(
+    firstPresCues[0].startSec >= tl.segments[1].outStart - 0.02 &&
+      firstPresCues[0].startSec <= tl.segments[1].outStart + 0.2,
+    `Presentation Shot #1 (Кадър #2) subtitle start (${firstPresCues[0].startSec}s) must lock to cut (${tl.segments[1].outStart}s)`,
+  );
+
+  // 24D: Short user trim on Row #0 (2.5s @ 1.0x when engine sound is 4.2s) caps carSoundSchedule.outEnd cleanly!
+  let shortIntro = setShotPlanRowTrim(edited, 0, 1.0, 3.5);
+  shortIntro = setShotPlanRowSpeed(shortIntro, 0, 1.0);
+  const tlShort = buildAllClipsTimeline({
+    clips: testClips,
+    voiceConfig: DEFAULT_VOICE_MIX_CONFIG,
+    carSoundConfig: engineCfg,
+    ttsDurationSec: realTtsDur,
+    outroEnabled: false,
+    voiceoverText: joinShotPlanText(shortIntro),
+    shotPlan: toEngineShotPlan(shortIntro, testClips),
+    wordTimings,
+  });
+  assert.equal(tlShort.segments[0].outEnd, 2.5, "Short user trim on Row #0 must produce exact 2.5s cover");
+  assert.equal(
+    tlShort.carSoundSchedule!.outEnd,
+    2.5,
+    "carSoundSchedule.outEnd must cap cleanly at user's 2.5s Engine Intro cut!",
+  );
+  assert.equal(
+    tlShort.narratorStartSec,
+    2.54,
+    "Narrator must start right at 2.54s (exact cut to Кадър #2)!",
+  );
+
+  console.log("   ✔ Editable Engine Intro Row #1 (clip/trim/speed lock, sync, short-cap & zero-drift presentation) verified!");
+}
+
 testAutoPlanCoversWholeScript();
 testUserForcedPlanWins();
 testReorderAndEditText();
@@ -2095,4 +2283,5 @@ testShotLockedNarratorSchedulePreventsOneShotAheadSubtitleDrift();
 testNoUnmarkedOrSilentShotsInConfirmedShotPlan();
 testNoHiddenSecondaryClipsAndEngineIntroPreservesRow1Subtitles();
 testEngineIntroCoverLockShortShotPacingAndHyphenSafeSubtitles();
+testEngineIntroEditableRowInShotPlanAndSync();
 console.log("\nAll shot-plan tests passed.");

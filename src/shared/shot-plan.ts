@@ -8,7 +8,9 @@
  */
 import {
   buildAllClipsTimeline,
+  calcEffectiveEngineIntroDurationSec,
   rankClipCloseness,
+  type CarSoundConfig,
   type ClipOpticalSummary,
   type DirectorCutSegment,
   type DirectorShotPlanRow,
@@ -21,10 +23,14 @@ export interface ShotPlanRow {
   id: string;
   /** Clip ids (first = main clip, others play during the same text block). */
   clipIds: string[];
-  /** Narration text spoken while these clips are on screen (editable). */
+  /** Narration text spoken while these clips are on screen (editable; empty for `"engine_intro"` rows). */
   text: string;
   /** Text originally assigned by the auto-director (for "Върни авто"). */
   autoText: string;
+  /** Role of this row: `"engine_intro"` is the user-markable car engine sound intro shot before narration starts. */
+  kind?: "spoken" | "engine_intro";
+  /** Effective duration (seconds) of the car engine sound for `"engine_intro"` rows. */
+  engineSoundDurationSec?: number;
   zone?: PhotoZone;
   /** Human-readable shot label, e.g. "Интериор • Head-Up Дисплей". */
   label?: string;
@@ -40,6 +46,10 @@ export interface ShotPlanRow {
   speed?: number;
   /** Auto-director's computed playback speed for this row (shown as preview hint in the UI). */
   autoSpeed?: number;
+}
+
+export function isEngineIntroRow(row: Pick<ShotPlanRow, "kind"> | null | undefined): boolean {
+  return row?.kind === "engine_intro";
 }
 
 export const MIN_SHOT_SPEED = 0.25;
@@ -125,14 +135,48 @@ export function computeSpeechMatchedTrimWindow(params: {
 
 type TimelineParams = Parameters<typeof buildAllClipsTimeline>[0];
 
-/** Builds the automatic plan: which clip the director currently shows for each spoken block. */
+/** Builds the automatic plan: which clip the director currently shows for each spoken block (plus Engine Intro when active). */
 export function buildAutoShotPlan(params: Omit<TimelineParams, "shotPlan">): ShotPlanRow[] {
   const timeline = buildAllClipsTimeline({ ...params, shotPlan: undefined });
   const clipById = new Map(params.clips.map((c) => [c.clipId, c] as const));
   const rows: ShotPlanRow[] = [];
+
+  // Include a user-editable Engine Intro row at position #1 whenever intro_hook car engine sound is enabled!
+  const engineIntroDur = calcEffectiveEngineIntroDurationSec(params.carSoundConfig);
+  const introSeg =
+    timeline.segments.find((s) => s.isEngineIntroCover) ??
+    timeline.segments.find((s) => s.audioRole === "car_sound" && s.narrationSlot === undefined);
+  const introFallbackClip =
+    !introSeg && engineIntroDur > 0.2
+      ? (params.clips.find((c) => c.included !== false) ?? params.clips[0])
+      : undefined;
+  if (engineIntroDur > 0.2 && (introSeg || introFallbackClip)) {
+    const introClipId = introSeg ? introSeg.clipId : introFallbackClip!.clipId;
+    const introClip = clipById.get(introClipId) ?? introFallbackClip;
+    const introWin = computeSpeechMatchedTrimWindow({
+      clipDurationSec: introClip?.duration ?? Math.max(introSeg?.endSec ?? 0.4, 0.4),
+      speechDurationSec: engineIntroDur,
+      speed: 1.0,
+      anchorCenterSec: introSeg ? (introSeg.startSec + introSeg.endSec) / 2 : undefined,
+    });
+    rows.push({
+      id: "shot-engine-intro",
+      kind: "engine_intro",
+      clipIds: [introClipId],
+      text: "",
+      autoText: "",
+      engineSoundDurationSec: engineIntroDur,
+      zone: introSeg?.zone ?? introClip?.zone ?? "exterior",
+      label: "🔥 Звук на двигателя (Интро)",
+      autoTrimStartSec: introWin.startSec,
+      autoTrimEndSec: introWin.endSec,
+      autoSpeed: introSeg?.speed ?? 1.0,
+    });
+  }
+
   const bySlot = new Map<number, ShotPlanRow>();
   for (const seg of timeline.segments) {
-    if (seg.narrationSlot === undefined || !seg.narrationText) continue;
+    if (seg.isEngineIntroCover || seg.narrationSlot === undefined || !seg.narrationText) continue;
     let row = bySlot.get(seg.narrationSlot);
     if (!row) {
       const tag = seg.shotTag as PhotoShotTag | undefined;
@@ -276,7 +320,8 @@ function sceneBucketForRow(
  * - keeps `\n\n` breaks between Exterior, Interior, and Closing sections so the 3-scene editor stays intact.
  */
 export function joinShotPlanText(rows: ReadonlyArray<ShotPlanRow>): string {
-  const cleaned = rows
+  const spokenRows = rows.filter((r) => !isEngineIntroRow(r));
+  const cleaned = spokenRows
     .map((r, i) => ({
       text: r.text.replace(/\s+/g, " ").trim(),
       bucket: sceneBucketForRow(r, i),
@@ -309,6 +354,7 @@ export function findDuplicateShotPlanRowIndices(rows: ReadonlyArray<ShotPlanRow>
   const seen = new Set<string>();
   const dups: number[] = [];
   for (let i = 0; i < rows.length; i++) {
+    if (isEngineIntroRow(rows[i])) continue;
     const key = normalizeSentenceKey(rows[i].text);
     if (key.length < 4) continue;
     if (seen.has(key)) {
@@ -343,6 +389,110 @@ export function normalizeShotPlanSingleClipPerRow(rows: ReadonlyArray<ShotPlanRo
   return changed ? normalized : [...rows];
 }
 
+/**
+ * Keeps the opening `"engine_intro"` row at index 0 synchronized with `carSoundConfig`:
+ * - When Engine Intro (`enabled && placement === "intro_hook"`) is ON: ensures Row #0 is an
+ *   `"engine_intro"` row with up-to-date `engineSoundDurationSec`, preserving the user's chosen
+ *   clip, trim, and speed (and auto-adding Row #0 for existing saved sessions!).
+ * - When Engine Intro is OFF: removes any `"engine_intro"` row cleanly.
+ * Returns the SAME array reference when already in sync (safe inside React effects).
+ */
+export function syncShotPlanEngineIntroRow(
+  rows: ShotPlanRow[],
+  clips: ReadonlyArray<Pick<ClipOpticalSummary, "clipId" | "duration" | "zone" | "shotTag" | "included" | "optimalStartSec" | "optimalEndSec">>,
+  carSoundConfig: CarSoundConfig,
+): ShotPlanRow[] {
+  const engineDur = calcEffectiveEngineIntroDurationSec(carSoundConfig);
+  const existingIdx = rows.findIndex((r) => isEngineIntroRow(r));
+
+  if (engineDur <= 0.2) {
+    if (existingIdx < 0) return rows;
+    return rows.filter((r) => !isEngineIntroRow(r));
+  }
+
+  const includedClips = clips.filter((c) => c.included !== false);
+  const pool = includedClips.length > 0 ? includedClips : clips;
+  if (pool.length === 0) return rows;
+
+  const pickBestIntroClip = () => {
+    const preferredTags: PhotoShotTag[] = [
+      "ext_exhaust",
+      "ext_rear",
+      "ext_front_hero",
+      "ext_front_34",
+      "ext_rear_34",
+      "ext_engine",
+    ];
+    for (const tag of preferredTags) {
+      const hit = pool.find((c) => c.shotTag === tag);
+      if (hit) return hit;
+    }
+    return pool.find((c) => (c.zone || "exterior") === "exterior") ?? pool[0];
+  };
+
+  if (existingIdx >= 0) {
+    const cur = rows[existingIdx];
+    const hasValidClip = cur.clipIds[0] && pool.some((c) => c.clipId === cur.clipIds[0]);
+    const durChanged = Math.abs((cur.engineSoundDurationSec ?? 0) - engineDur) > 0.05;
+    if (existingIdx === 0 && hasValidClip && !durChanged) {
+      return rows;
+    }
+    const chosenClip = hasValidClip
+      ? pool.find((c) => c.clipId === cur.clipIds[0])!
+      : pickBestIntroClip();
+    const fallbackWin = computeSpeechMatchedTrimWindow({
+      clipDurationSec: chosenClip.duration,
+      speechDurationSec: engineDur,
+      speed: cur.speed ?? 1.0,
+      anchorCenterSec:
+        chosenClip.optimalStartSec != null && chosenClip.optimalEndSec != null
+          ? (chosenClip.optimalStartSec + chosenClip.optimalEndSec) / 2
+          : undefined,
+    });
+    const updated: ShotPlanRow = {
+      ...cur,
+      kind: "engine_intro",
+      clipIds: [chosenClip.clipId],
+      text: "",
+      autoText: "",
+      engineSoundDurationSec: engineDur,
+      label: "🔥 Звук на двигателя (Интро)",
+      ...(!hasValidClip ? { trimStartSec: undefined, trimEndSec: undefined } : {}),
+      autoTrimStartSec:
+        durChanged || !hasValidClip ? fallbackWin.startSec : (cur.autoTrimStartSec ?? fallbackWin.startSec),
+      autoTrimEndSec:
+        durChanged || !hasValidClip ? fallbackWin.endSec : (cur.autoTrimEndSec ?? fallbackWin.endSec),
+    };
+    const rest = rows.filter((_, i) => i !== existingIdx);
+    return [updated, ...rest];
+  }
+
+  const bestClip = pickBestIntroClip();
+  const win = computeSpeechMatchedTrimWindow({
+    clipDurationSec: bestClip.duration,
+    speechDurationSec: engineDur,
+    speed: 1.0,
+    anchorCenterSec:
+      bestClip.optimalStartSec != null && bestClip.optimalEndSec != null
+        ? (bestClip.optimalStartSec + bestClip.optimalEndSec) / 2
+        : undefined,
+  });
+  const introRow: ShotPlanRow = {
+    id: "shot-engine-intro",
+    kind: "engine_intro",
+    clipIds: [bestClip.clipId],
+    text: "",
+    autoText: "",
+    engineSoundDurationSec: engineDur,
+    zone: bestClip.zone ?? "exterior",
+    label: "🔥 Звук на двигателя (Интро)",
+    autoTrimStartSec: win.startSec,
+    autoTrimEndSec: win.endSec,
+    autoSpeed: 1.0,
+  };
+  return [introRow, ...rows];
+}
+
 /** Converts the UI plan into the engine format (clip ids → current clip indices). */
 export function toEngineShotPlan(
   rows: ReadonlyArray<ShotPlanRow>,
@@ -357,7 +507,8 @@ export function toEngineShotPlan(
     // Strictly pass only the single visible primary clip per row so hidden secondary clips
     // from older saved sessions can never spawn unexpected extra shots in Full Player / Render.
     const clipIndices = resolvedIndices.length > 0 ? [resolvedIndices[0]] : [];
-    if (r.text.trim()) {
+    const isIntro = isEngineIntroRow(r);
+    if (isIntro || r.text.trim()) {
       const hasRowTrim =
         typeof r.trimStartSec === "number" &&
         typeof r.trimEndSec === "number" &&
@@ -371,7 +522,8 @@ export function toEngineShotPlan(
         r.speed <= MAX_SHOT_SPEED;
       out.push({
         clipIndices,
-        text: r.text.replace(/\s+/g, " ").trim(),
+        text: isIntro ? "" : r.text.replace(/\s+/g, " ").trim(),
+        ...(isIntro ? { kind: "engine_intro" as const } : {}),
         ...(hasRowTrim ? { trimStartSec: r.trimStartSec, trimEndSec: r.trimEndSec } : {}),
         ...(hasRowSpeed ? { speed: clampShotSpeed(r.speed!) } : {}),
       });
@@ -387,6 +539,8 @@ export function moveShotPlanRow(
 ): ShotPlanRow[] {
   const target = index + dir;
   if (index < 0 || index >= rows.length || target < 0 || target >= rows.length) return [...rows];
+  // Keep Engine Intro row pinned at position #1 (index 0) before all spoken presentation rows
+  if (isEngineIntroRow(rows[index]) || isEngineIntroRow(rows[target])) return [...rows];
   const next = [...rows];
   [next[index], next[target]] = [next[target], next[index]];
   return next;
@@ -474,8 +628,8 @@ export function clearShotPlanRowSpeed(
 /**
  * Sets (or clears) a row's Slow-Mo / Fast-Mo speed AND immediately resizes the row's red trim
  * window (`trimStartSec..trimEndSec`) so its output playback duration matches the shot's spoken
- * seconds (`(trimEndSec - trimStartSec) / speed === speechDurationSec`), keeping the user's current
- * start position anchored.
+ * (or engine intro) seconds (`(trimEndSec - trimStartSec) / speed === targetDurationSec`), keeping
+ * the user's current start position anchored.
  */
 export function setShotPlanRowSpeedAndResizeTrim(
   rows: ReadonlyArray<ShotPlanRow>,
@@ -493,7 +647,9 @@ export function setShotPlanRowSpeedAndResizeTrim(
     const speechDur =
       typeof speechDurationSec === "number" && Number.isFinite(speechDurationSec) && speechDurationSec > 0.1
         ? speechDurationSec
-        : estimateRowSpeechDurationSec(r.text);
+        : isEngineIntroRow(r)
+          ? (r.engineSoundDurationSec ?? 4.5)
+          : estimateRowSpeechDurationSec(r.text);
     const hasValidClip = Number.isFinite(clipDurationSec) && clipDurationSec > 0.35;
     if (!hasValidClip || speechDur <= 0.1) {
       return { ...r, clipIds: primaryClipIds, speed: nextSpeed };
@@ -712,7 +868,7 @@ function speechWeightForText(text: string): number {
  * to punctuation-weighted character pacing so every shot row can play its own voiceover in the player.
  */
 export function resolveShotRowNarrationWindow(
-  rows: ReadonlyArray<Pick<ShotPlanRow, "text">>,
+  rows: ReadonlyArray<Pick<ShotPlanRow, "text" | "kind">>,
   rowIndex: number,
   totalAudioDurSec: number,
   wordTimings?: ReadonlyArray<WordTiming>,
@@ -725,6 +881,7 @@ export function resolveShotRowNarrationWindow(
   ) {
     return null;
   }
+  if (isEngineIntroRow(rows[rowIndex])) return null;
   const targetText = (rows[rowIndex].text || "").replace(/\s+/g, " ").trim();
   if (!targetText) return null;
 
@@ -742,7 +899,7 @@ export function resolveShotRowNarrationWindow(
   );
   if (validTimings.length > 0) {
     const ranges = partitionWordTimingsAcrossTexts(
-      rows.map((r) => r.text || ""),
+      rows.map((r) => (isEngineIntroRow(r) ? "" : r.text || "")),
       validTimings,
     );
     const mine = ranges ? ranges[rowIndex] : null;
@@ -759,7 +916,7 @@ export function resolveShotRowNarrationWindow(
   }
 
   // Fallback: punctuation-weighted character pacing across all rows
-  const weights = rows.map((r) => speechWeightForText(r.text || ""));
+  const weights = rows.map((r) => (isEngineIntroRow(r) ? 0 : speechWeightForText(r.text || "")));
   const totalWeight = weights.reduce((a, b) => a + b, 0);
   if (totalWeight <= 0) return null;
   let before = 0;
@@ -779,6 +936,7 @@ export function duplicateShotPlanRow(
 ): ShotPlanRow[] {
   if (rowIndex < 0 || rowIndex >= rows.length) return [...rows];
   const src = rows[rowIndex];
+  if (isEngineIntroRow(src)) return [...rows];
   const usedIds = new Set(rows.map((r) => r.id));
   let suffix = 2;
   let newId = `${src.id}-dup-${suffix}`;
@@ -800,12 +958,15 @@ export function duplicateShotPlanRow(
   return next;
 }
 
-/** Removes a shot row when at least one other row remains. */
+/** Removes a shot row when at least one other spoken row remains (Engine Intro row is controlled by the Engine Sound toggle). */
 export function removeShotPlanRow(
   rows: ReadonlyArray<ShotPlanRow>,
   rowIndex: number,
 ): ShotPlanRow[] {
-  if (rows.length <= 1 || rowIndex < 0 || rowIndex >= rows.length) return [...rows];
+  if (rowIndex < 0 || rowIndex >= rows.length) return [...rows];
+  if (isEngineIntroRow(rows[rowIndex])) return [...rows];
+  const spokenCount = rows.filter((r) => !isEngineIntroRow(r)).length;
+  if (spokenCount <= 1) return [...rows];
   return rows.filter((_, i) => i !== rowIndex);
 }
 
@@ -906,12 +1067,13 @@ function clipMatchesSpokenFeature(
  * "конски сили" ↔ the closest-up clip of all).
  */
 export function evaluateShotRowMatch(
-  row: Pick<ShotPlanRow, "text" | "clipIds" | "zone">,
+  row: Pick<ShotPlanRow, "text" | "clipIds" | "zone" | "kind">,
   allClips: ReadonlyArray<MatchClip>,
 ): ShotRowMatch {
   const main = allClips.find((c) => c.clipId === row.clipIds[0]);
   const clipBg =
     main?.exactBadgeBg || (main?.shotTag ? PHOTO_SHOT_LABELS_BG[main.shotTag] : undefined);
+  if (isEngineIntroRow(row)) return { status: "generic", clipBg };
   const feat = detectVisualFeatureFromText(row.text, row.zone ?? "exterior");
   if (!feat.featureKey) return { status: "generic", clipBg };
   const spokenBg = SPOKEN_FEATURE_LABELS_BG[feat.featureKey] ?? feat.featureKey;
@@ -934,6 +1096,9 @@ export function formatShotPlanAsText(
       const label = main
         ? `Клип ${main.clipIndex + 1}${main.shotTag ? ` • ${PHOTO_SHOT_LABELS_BG[main.shotTag]}` : ""}`
         : "без клип";
+      if (isEngineIntroRow(r)) {
+        return `[Кадър ${i + 1} — 🔥 Звук на двигателя (${label})]\n(Интро звук от двигателя)`;
+      }
       return `[Кадър ${i + 1} — ${label}]\n${r.text.replace(/\s+/g, " ").trim()}`;
     })
     .join("\n\n");
@@ -1696,8 +1861,10 @@ export function preserveShotPlanUserEdits(
   if (!prevRows || prevRows.length === 0 || nextRows.length === 0) return nextRows;
 
   type SavedEdit = { trimStartSec?: number; trimEndSec?: number; speed?: number };
+  const prevEngineIntro = prevRows.find((r) => isEngineIntroRow(r));
   const editsByClip = new Map<string, SavedEdit[]>();
   for (const r of prevRows) {
+    if (isEngineIntroRow(r)) continue;
     const cid = r.clipIds[0];
     if (!cid) continue;
     const hasTrim =
@@ -1717,6 +1884,34 @@ export function preserveShotPlanUserEdits(
 
   const seenCountByClip = new Map<string, number>();
   return nextRows.map((row) => {
+    if (isEngineIntroRow(row)) {
+      if (!prevEngineIntro) return row;
+      const prevHasTrim =
+        typeof prevEngineIntro.trimStartSec === "number" &&
+        typeof prevEngineIntro.trimEndSec === "number" &&
+        prevEngineIntro.trimEndSec > prevEngineIntro.trimStartSec + 0.25;
+      const prevHasSpeed =
+        typeof prevEngineIntro.speed === "number" &&
+        Number.isFinite(prevEngineIntro.speed) &&
+        prevEngineIntro.speed >= 0.25 &&
+        prevEngineIntro.speed <= 3.0;
+      const nextHasTrim =
+        typeof row.trimStartSec === "number" &&
+        typeof row.trimEndSec === "number" &&
+        row.trimEndSec > row.trimStartSec + 0.25;
+      const nextHasSpeed = typeof row.speed === "number" && Number.isFinite(row.speed);
+      const preservedClipIds =
+        prevEngineIntro.clipIds.length > 0 ? prevEngineIntro.clipIds.slice(0, 1) : row.clipIds;
+      return {
+        ...row,
+        clipIds: preservedClipIds,
+        ...(!nextHasTrim && prevHasTrim
+          ? { trimStartSec: prevEngineIntro.trimStartSec, trimEndSec: prevEngineIntro.trimEndSec }
+          : {}),
+        ...(!nextHasSpeed && prevHasSpeed ? { speed: prevEngineIntro.speed } : {}),
+      };
+    }
+
     const cid = row.clipIds[0];
     if (!cid) return row;
     const occ = seenCountByClip.get(cid) || 0;
@@ -1761,11 +1956,15 @@ export function findLiveSegmentForShotRow(
   const row = rows[rowIndex];
   const primaryClipId = row.clipIds[0];
 
-  // Primary match: align k-th non-empty shot plan row to k-th distinct spoken `narrationSlot` in timeline
+  if (isEngineIntroRow(row)) {
+    return segments.find((s) => s.isEngineIntroCover) ?? segments[0] ?? null;
+  }
+
+  // Primary match: align k-th non-empty spoken shot plan row to k-th distinct spoken `narrationSlot` in timeline
   if (row.text.trim().length > 0) {
     let spokenOrdinal = 0;
     for (let i = 0; i < rowIndex; i++) {
-      if (rows[i].text.trim().length > 0) spokenOrdinal++;
+      if (!isEngineIntroRow(rows[i]) && rows[i].text.trim().length > 0) spokenOrdinal++;
     }
     const distinctSlots: number[] = [];
     for (const seg of segments) {
@@ -1787,13 +1986,13 @@ export function findLiveSegmentForShotRow(
     }
   }
 
-  // Fallback: match by `(primaryClipId, occurrenceIndex)`
+  // Fallback: match by `(primaryClipId, occurrenceIndex)` across spoken segments only
   if (primaryClipId) {
     let occ = 0;
     for (let i = 0; i < rowIndex; i++) {
-      if (rows[i].clipIds[0] === primaryClipId) occ++;
+      if (!isEngineIntroRow(rows[i]) && rows[i].clipIds[0] === primaryClipId) occ++;
     }
-    const matches = segments.filter((s) => s.clipId === primaryClipId);
+    const matches = segments.filter((s) => !s.isEngineIntroCover && s.clipId === primaryClipId);
     if (matches.length > 0) {
       return matches[Math.min(occ, matches.length - 1)] ?? null;
     }
@@ -1842,7 +2041,7 @@ export function buildShotLockedNarratorSchedule(params: {
   narratorStartSec: number | null;
   totalAudioDurSec: number;
   wordTimings: ReadonlyArray<WordTiming>;
-  shotPlanRows?: ReadonlyArray<Pick<ShotPlanRow, "text">> | null;
+  shotPlanRows?: ReadonlyArray<Pick<ShotPlanRow, "text" | "kind">> | null;
   blockedWindows?: ReadonlyArray<{ outStart: number; outEnd: number }>;
 }): ShotLockedNarratorSchedule {
   const { segments, narratorStartSec, totalAudioDurSec, wordTimings, shotPlanRows, blockedWindows } =
@@ -1904,8 +2103,9 @@ export function buildShotLockedNarratorSchedule(params: {
     }
   }
 
-  // Prefer canonical non-empty shotPlan row texts when counts match 1:1
+  // Prefer canonical non-empty spoken shotPlan row texts when counts match 1:1
   const nonEmptyPlanRows = (shotPlanRows || [])
+    .filter((r) => !isEngineIntroRow(r))
     .map((r) => (r.text || "").replace(/\s+/g, " ").trim())
     .filter(Boolean);
   if (nonEmptyPlanRows.length > 0 && nonEmptyPlanRows.length === spokenSpans.length) {

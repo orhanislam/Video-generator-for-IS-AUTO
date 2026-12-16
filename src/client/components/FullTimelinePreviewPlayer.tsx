@@ -36,6 +36,7 @@ import { formatShortZoneBadge, PHOTO_SHOT_LABELS_BG } from "../../shared/photo-s
 import {
   buildShotLockedNarratorSchedule,
   formatSpeedLabelBg,
+  isEngineIntroRow,
   type ShotLockedWordCue,
   type ShotPlanRow,
 } from "../../shared/shot-plan";
@@ -815,7 +816,9 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
           srcStartSec: number,
           srcEndSec: number,
         ) => {
-          const pieceDur = Math.max(0.1, srcEndSec - srcStartSec);
+          const maxAllowed = sched.outEnd - outStartSec;
+          if (maxAllowed <= 0.04) return;
+          const pieceDur = Math.max(0.05, Math.min(srcEndSec - srcStartSec, maxAllowed));
           const pieceOutEnd = outStartSec + pieceDur;
           if (startTimelineSec >= pieceOutEnd - 0.04) return;
           try {
@@ -1172,9 +1175,18 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
   const playheadPct = clamp((currentTime / totalDuration) * 100, 0, 100);
   const totalShotCount = segments.length + (outroEnabled && timeline.outroDurationSec > 0 ? 1 : 0);
 
-  // Map current segment back to ShotPlan row index (accounting for any opening engine/cover slots!)
+  const planIncludesEngineIntro = useMemo(
+    () => Boolean(shotPlan?.some((r) => isEngineIntroRow(r))),
+    [shotPlan],
+  );
+
+  // Map current segment back to ShotPlan row index (including Row #0 engine_intro when present!)
   const activeShotPlanRowIdx = useMemo(() => {
-    if (!activeSeg || activeSeg.isEngineIntroCover || !shotPlan || shotPlan.length === 0) return -1;
+    if (!activeSeg || !shotPlan || shotPlan.length === 0) return -1;
+    if (activeSeg.isEngineIntroCover) {
+      const introIdx = shotPlan.findIndex((r) => isEngineIntroRow(r));
+      return introIdx >= 0 ? introIdx : -1;
+    }
     if (typeof activeSeg.narrationSlot === "number") {
       const distinctSlots: number[] = [];
       for (const s of segments) {
@@ -1186,17 +1198,18 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
       if (spokenOrdinal >= 0) {
         let nonEmptyCount = 0;
         for (let i = 0; i < shotPlan.length; i++) {
-          if (shotPlan[i].text.trim().length > 0) {
+          if (!isEngineIntroRow(shotPlan[i]) && shotPlan[i].text.trim().length > 0) {
             if (nonEmptyCount === spokenOrdinal) return i;
             nonEmptyCount++;
           }
         }
       }
     }
-    return shotPlan.findIndex((r) => r.clipIds.includes(activeSeg.clipId));
+    return shotPlan.findIndex((r) => !isEngineIntroRow(r) && r.clipIds.includes(activeSeg.clipId));
   }, [activeSeg, segments, shotPlan]);
 
-  // Keep shot numbering 1..N aligned 1:1 with Shot Plan / Modal Trimmer when an Engine Intro cover precedes Row #1
+  // Keep shot numbering 1..N aligned 1:1 with Shot Plan / Modal Trimmer!
+  // When Shot Plan includes Row #1 ("🔥 Звук на двигателя"), Engine Intro IS #1 and presentation starts at #2.
   const engineIntroCount = useMemo(
     () => segments.filter((s) => s.isEngineIntroCover).length,
     [segments],
@@ -1204,8 +1217,11 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
   const regularShotCount = Math.max(0, segments.length - engineIntroCount);
   const segDisplayNumbers = useMemo(() => {
     let n = 0;
-    return segments.map((s) => (s.isEngineIntroCover ? null : ++n));
-  }, [segments]);
+    return segments.map((s) => {
+      if (planIncludesEngineIntro) return ++n;
+      return s.isEngineIntroCover ? null : ++n;
+    });
+  }, [planIncludesEngineIntro, segments]);
   const activeDisplayNum =
     activeSegIdx >= 0 && activeSegIdx < segDisplayNumbers.length
       ? segDisplayNumbers[activeSegIdx]
@@ -1241,9 +1257,11 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
               <Tv size={16} style={{ color: "var(--brand-crimson)", flexShrink: 0 }} />
               <strong>Цял видео плеър — Пълен преглед</strong>
               <span className="full-player-meta-pill">
-                {engineIntroCount > 0
-                  ? `${regularShotCount} кадъра + интро двигател • ${totalDuration.toFixed(1)}s`
-                  : `${segments.length} кадъра • ${totalDuration.toFixed(1)}s`}
+                {planIncludesEngineIntro
+                  ? `${segments.length} кадъра (вкл. 🔥 Двигател) • ${totalDuration.toFixed(1)}s`
+                  : engineIntroCount > 0
+                    ? `${regularShotCount} кадъра + интро двигател • ${totalDuration.toFixed(1)}s`
+                    : `${segments.length} кадъра • ${totalDuration.toFixed(1)}s`}
               </span>
             </div>
             <span className="full-player-subtitle">
@@ -1270,7 +1288,9 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
               >
                 <Scissors size={13} />{" "}
                 {activeSeg.isEngineIntroCover
-                  ? "Редактирай интро клипа"
+                  ? planIncludesEngineIntro
+                    ? "Редактирай кадър #1 (🔥 Двигател)"
+                    : "Редактирай интро клипа"
                   : `Редактирай кадър #${activeDisplayNum ?? activeSeg.idx + 1}`}
               </button>
             )}
@@ -1367,8 +1387,16 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
                   <div className="full-player-hud-right">
                     <span className="full-player-shot-pill">
                       {activeSeg.isEngineIntroCover
-                        ? "🔥 Интро"
-                        : `${activeDisplayNum ?? activeSegIdx + 1}/${engineIntroCount > 0 ? regularShotCount : segments.length}`}
+                        ? planIncludesEngineIntro
+                          ? `🔥 1/${segments.length}`
+                          : "🔥 Интро"
+                        : `${activeDisplayNum ?? activeSegIdx + 1}/${
+                            planIncludesEngineIntro
+                              ? segments.length
+                              : engineIntroCount > 0
+                                ? regularShotCount
+                                : segments.length
+                          }`}
                     </span>
                     {activeRamp && Math.abs(activeRamp.instantaneousVelocity - 1.0) >= 0.08 && (
                       <span
@@ -1434,7 +1462,9 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
                     ? "🏁 Финална визитка IS AUTO"
                     : activeSeg
                       ? activeSeg.isEngineIntroCover
-                        ? `${activeSeg.shotLabelBg} (${activeSeg.startSec.toFixed(1)}–${activeSeg.endSec.toFixed(1)}s)`
+                        ? planIncludesEngineIntro
+                          ? `🔥 Кадър #1 • Звук двигател (${activeSeg.startSec.toFixed(1)}–${activeSeg.endSec.toFixed(1)}s)`
+                          : `${activeSeg.shotLabelBg} (${activeSeg.startSec.toFixed(1)}–${activeSeg.endSec.toFixed(1)}s)`
                         : `🎬 Кадър #${activeDisplayNum ?? activeSeg.idx + 1} • ${activeSeg.shotLabelBg} (${activeSeg.startSec.toFixed(1)}–${activeSeg.endSec.toFixed(1)}s)`
                       : "Готов за преглед"}
                 </span>
@@ -1446,7 +1476,9 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
                 <p className="full-player-now-narration">„{activeSeg.narrationText}“</p>
               ) : activeSeg?.isEngineIntroCover ? (
                 <p className="full-player-now-narration">
-                  Звук от двигателя (интро) — дикторът и Кадър #1 започват веднага след него.
+                  {planIncludesEngineIntro
+                    ? "Звук от двигателя (Кадър #1) — дикторът и представянето започват веднага от Кадър #2."
+                    : "Звук от двигателя (интро) — дикторът и Кадър #1 започват веднага след него."}
                 </p>
               ) : null}
               {narrationError && <p className="full-player-err">{narrationError}</p>}
@@ -1486,11 +1518,19 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
                       style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
                       title={
                         seg.isEngineIntroCover
-                          ? `${seg.shotLabelBg} (${seg.outStart.toFixed(1)}–${seg.outEnd.toFixed(1)}s • ${seg.speed}×)`
+                          ? planIncludesEngineIntro
+                            ? `#1 🔥 Звук двигател (${seg.outStart.toFixed(1)}–${seg.outEnd.toFixed(1)}s • ${seg.speed}×)`
+                            : `${seg.shotLabelBg} (${seg.outStart.toFixed(1)}–${seg.outEnd.toFixed(1)}s • ${seg.speed}×)`
                           : `#${dispNum ?? seg.idx + 1} ${seg.shotLabelBg} (${seg.outStart.toFixed(1)}–${seg.outEnd.toFixed(1)}s • ${seg.speed}×)`
                       }
                     >
-                      <span>{seg.isEngineIntroCover ? "🔥" : (dispNum ?? seg.idx + 1)}</span>
+                      <span>
+                        {seg.isEngineIntroCover
+                          ? planIncludesEngineIntro
+                            ? "🔥1"
+                            : "🔥"
+                          : (dispNum ?? seg.idx + 1)}
+                      </span>
                     </div>
                   );
                 })}
@@ -1676,7 +1716,9 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
                       onClick={() => jumpToSegment(i)}
                       title={
                         seg.isEngineIntroCover
-                          ? `Интро двигател (${tagText}) • Във видеото: ${seg.outStart.toFixed(1)}–${seg.outEnd.toFixed(1)}s • От клипа: ${seg.startSec.toFixed(1)}–${seg.endSec.toFixed(1)}s`
+                          ? planIncludesEngineIntro
+                            ? `Кадър #1 (${tagText}) • Във видеото: ${seg.outStart.toFixed(1)}–${seg.outEnd.toFixed(1)}s • От клипа: ${seg.startSec.toFixed(1)}–${seg.endSec.toFixed(1)}s`
+                            : `Интро двигател (${tagText}) • Във видеото: ${seg.outStart.toFixed(1)}–${seg.outEnd.toFixed(1)}s • От клипа: ${seg.startSec.toFixed(1)}–${seg.endSec.toFixed(1)}s`
                           : `Кадър #${dispNum ?? i + 1} (${tagText}) • Във видеото: ${seg.outStart.toFixed(1)}–${seg.outEnd.toFixed(1)}s • От клипа: ${seg.startSec.toFixed(1)}–${seg.endSec.toFixed(1)}s`
                       }
                     >
@@ -1685,7 +1727,11 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
                           <img src={cl.thumbDataUrl} alt="" className="full-player-shot-thumb" />
                         )}
                         <span className="full-player-shot-num">
-                          {seg.isEngineIntroCover ? "🔥 Интро" : `#${dispNum ?? i + 1}`}
+                          {seg.isEngineIntroCover
+                            ? planIncludesEngineIntro
+                              ? "🔥 #1"
+                              : "🔥 Интро"
+                            : `#${dispNum ?? i + 1}`}
                         </span>
                         {speedText && (
                           <span

@@ -5,6 +5,7 @@ import {
   Clapperboard,
   Copy,
   CopyPlus,
+  Flame,
   Gauge,
   Lock,
   Play,
@@ -26,6 +27,7 @@ import {
   findLiveSegmentForShotRow,
   formatShotPlanAsText,
   formatSpeedLabelBg,
+  isEngineIntroRow,
   type ShotPlanRow,
 } from "../../shared/shot-plan";
 import type { LoadedDirectorClip } from "../clip-analyzer";
@@ -81,6 +83,8 @@ export function ShotPlanEditor(props: ShotPlanEditorProps) {
     if (mainId) clipUseCounts.set(mainId, (clipUseCounts.get(mainId) || 0) + 1);
   }
   const duplicateRowIndices = new Set(findDuplicateShotPlanRowIndices(rows));
+  const spokenCount = rows.filter((r) => !isEngineIntroRow(r)).length;
+  const firstRowIsEngineIntro = rows.length > 0 && isEngineIntroRow(rows[0]);
   let cumulative = 0;
   const [copied, setCopied] = useState(false);
   const handleCopy = async () => {
@@ -228,15 +232,13 @@ export function ShotPlanEditor(props: ShotPlanEditorProps) {
 
       <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
         {rows.map((row, i) => {
-          const start = cumulative;
-          const dur = estSeconds(row.text);
-          cumulative += dur;
+          const isEngineIntro = isEngineIntroRow(row);
           const rowClips = row.clipIds
             .map((id) => clipById.get(id))
             .filter((c): c is LoadedDirectorClip => Boolean(c));
           const main = rowClips[0];
           const mainUseCount = main ? clipUseCounts.get(main.clipId) || 1 : 0;
-          const edited = row.text.trim() !== row.autoText.trim();
+          const edited = !isEngineIntro && row.text.trim() !== row.autoText.trim();
           const match = evaluateShotRowMatch(row, clips);
           const hasRowCustomTrim =
             typeof row.trimStartSec === "number" &&
@@ -245,12 +247,19 @@ export function ShotPlanEditor(props: ShotPlanEditorProps) {
           const rowSpeedForPreview =
             typeof row.speed === "number" && Number.isFinite(row.speed)
               ? row.speed
-              : typeof main?.customSpeed === "number" && Number.isFinite(main.customSpeed)
+              : !isEngineIntro && typeof main?.customSpeed === "number" && Number.isFinite(main.customSpeed)
                 ? main.customSpeed
                 : 1.0;
-          const liveSeg = !hasRowCustomTrim
-            ? findLiveSegmentForShotRow(props.timelineSegments, rows, i)
-            : null;
+          const liveSeg = findLiveSegmentForShotRow(props.timelineSegments, rows, i);
+          const start = cumulative;
+          const dur = isEngineIntro
+            ? hasRowCustomTrim
+              ? Math.max(0.4, (row.trimEndSec! - row.trimStartSec!) / Math.max(0.25, rowSpeedForPreview))
+              : liveSeg
+                ? Math.max(0.4, liveSeg.outEnd - liveSeg.outStart)
+                : (row.engineSoundDurationSec ?? 4.5)
+            : estSeconds(row.text);
+          cumulative += dur;
           const speechDefaultWin =
             !hasRowCustomTrim && !liveSeg && main && dur > 0
               ? computeSpeechMatchedTrimWindow({
@@ -267,12 +276,12 @@ export function ShotPlanEditor(props: ShotPlanEditorProps) {
               : null;
           const displaySrcStart = hasRowCustomTrim
             ? row.trimStartSec!
-            : main?.manualTrimLocked
+            : !isEngineIntro && main?.manualTrimLocked
               ? main.trimStartSec
               : (liveSeg?.startSec ?? speechDefaultWin?.startSec ?? row.autoTrimStartSec ?? main?.trimStartSec ?? 0);
           const displaySrcEnd = hasRowCustomTrim
             ? row.trimEndSec!
-            : main?.manualTrimLocked
+            : !isEngineIntro && main?.manualTrimLocked
               ? main.trimEndSec
               : (liveSeg?.endSec ?? speechDefaultWin?.endSec ?? row.autoTrimEndSec ?? main?.trimEndSec ?? main?.duration ?? 0);
           return (
@@ -286,8 +295,12 @@ export function ShotPlanEditor(props: ShotPlanEditorProps) {
                 alignItems: "start",
                 padding: 8,
                 borderRadius: 8,
-                background: "var(--bg-surface)",
-                border: "1px solid var(--border-subtle, rgba(255,255,255,0.08))",
+                background: isEngineIntro
+                  ? "linear-gradient(135deg, hsla(32, 95%, 52%, 0.12), var(--bg-surface))"
+                  : "var(--bg-surface)",
+                border: isEngineIntro
+                  ? "1px solid hsla(35, 95%, 55%, 0.45)"
+                  : "1px solid var(--border-subtle, rgba(255,255,255,0.08))",
               }}
             >
               <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
@@ -298,10 +311,16 @@ export function ShotPlanEditor(props: ShotPlanEditorProps) {
                   onClick={() => props.onOpenTrimPlayer?.(i)}
                   title={
                     main
-                      ? `Гледай ${clipLabel(main)} в плеъра и избери от коя до коя секунда`
+                      ? isEngineIntro
+                        ? `Гледай ${clipLabel(main)} със звука на двигателя и избери секунди`
+                        : `Гледай ${clipLabel(main)} в плеъра и избери от коя до коя секунда`
                       : "Избери клип"
                   }
-                  aria-label={`Отвори плеър за кадър ${i + 1}`}
+                  aria-label={
+                    isEngineIntro
+                      ? `Отвори плеър за кадър ${i + 1} (Звук на двигателя)`
+                      : `Отвори плеър за кадър ${i + 1}`
+                  }
                 >
                   {main?.thumbDataUrl ? (
                     <img
@@ -326,11 +345,11 @@ export function ShotPlanEditor(props: ShotPlanEditorProps) {
                       fontWeight: 800,
                       padding: "1px 5px",
                       borderRadius: 5,
-                      background: "rgba(0,0,0,0.72)",
-                      color: "#fff",
+                      background: isEngineIntro ? "rgba(245, 158, 11, 0.92)" : "rgba(0,0,0,0.72)",
+                      color: isEngineIntro ? "#111" : "#fff",
                     }}
                   >
-                    {i + 1}
+                    {isEngineIntro ? `🔥 ${i + 1}` : i + 1}
                   </span>
                   {mainUseCount > 1 && (
                     <span
@@ -376,7 +395,11 @@ export function ShotPlanEditor(props: ShotPlanEditorProps) {
                 <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                   <select
                     className="form-select"
-                    aria-label={`Клип за кадър ${i + 1}`}
+                    aria-label={
+                      isEngineIntro
+                        ? `Клип за кадър ${i + 1} (Звук на двигателя)`
+                        : `Клип за кадър ${i + 1}`
+                    }
                     disabled={disabled}
                     value={main?.clipId || ""}
                     onChange={(e) => props.onClipChange(i, e.target.value)}
@@ -398,7 +421,11 @@ export function ShotPlanEditor(props: ShotPlanEditorProps) {
                       style={{ padding: "3px 8px", fontSize: 11.5, whiteSpace: "nowrap" }}
                       disabled={disabled}
                       onClick={() => props.onOpenTrimPlayer?.(i)}
-                      title="Отвори видео плеъра за този кадър, чуй диктора, избери Slow/Fast-Mo и секунди"
+                      title={
+                        isEngineIntro
+                          ? "Отвори видео плеъра за звука на двигателя, чуй рева, избери Slow/Fast-Mo и секунди"
+                          : "Отвори видео плеъра за този кадър, чуй диктора, избери Slow/Fast-Mo и секунди"
+                      }
                     >
                       {hasRowCustomTrim ? <Lock size={11} /> : <Scissors size={11} />}
                       {hasRowCustomTrim
@@ -407,73 +434,102 @@ export function ShotPlanEditor(props: ShotPlanEditorProps) {
                     </button>
                   )}
 
-                  {main && props.onSpeedChange && main.audioRole !== "car_sound" && !main.hasHumanSpeech && (
-                    <label
-                      style={{
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: 4,
-                        fontSize: 11,
-                        padding: "2px 6px",
-                        borderRadius: 6,
-                        background:
-                          typeof row.speed === "number"
-                            ? row.speed < 0.95
-                              ? "rgba(56, 189, 248, 0.16)"
-                              : row.speed > 1.15
-                                ? "rgba(245, 158, 11, 0.16)"
-                                : "rgba(255,255,255,0.08)"
-                            : "rgba(255,255,255,0.04)",
-                        border: `1px solid ${
-                          typeof row.speed === "number"
-                            ? row.speed < 0.95
-                              ? "rgba(56, 189, 248, 0.45)"
-                              : row.speed > 1.15
-                                ? "rgba(245, 158, 11, 0.45)"
-                                : "rgba(255,255,255,0.16)"
-                            : "rgba(255,255,255,0.1)"
-                        }`,
-                      }}
-                      title="Butter-Smooth скорост на този кадър (Slow-Mo или Fast-Mo)"
-                    >
-                      <Gauge size={11} style={{ color: typeof row.speed === "number" && row.speed < 0.95 ? "#38bdf8" : typeof row.speed === "number" && row.speed > 1.15 ? "#f59e0b" : "var(--text-secondary)" }} />
-                      <select
-                        aria-label={`Скорост за кадър ${i + 1}`}
-                        disabled={disabled}
-                        value={typeof row.speed === "number" ? String(row.speed) : "auto"}
-                        onChange={(e) => {
-                          const v = e.target.value;
-                          props.onSpeedChange?.(i, v === "auto" ? undefined : Number(v));
-                        }}
+                  {main &&
+                    props.onSpeedChange &&
+                    (isEngineIntro || (main.audioRole !== "car_sound" && !main.hasHumanSpeech)) && (
+                      <label
                         style={{
-                          background: "transparent",
-                          border: "none",
-                          color: "inherit",
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 4,
                           fontSize: 11,
-                          fontWeight: typeof row.speed === "number" ? 700 : 500,
-                          outline: "none",
-                          cursor: "pointer",
+                          padding: "2px 6px",
+                          borderRadius: 6,
+                          background:
+                            typeof row.speed === "number"
+                              ? row.speed < 0.95
+                                ? "rgba(56, 189, 248, 0.16)"
+                                : row.speed > 1.15
+                                  ? "rgba(245, 158, 11, 0.16)"
+                                  : "rgba(255,255,255,0.08)"
+                              : "rgba(255,255,255,0.04)",
+                          border: `1px solid ${
+                            typeof row.speed === "number"
+                              ? row.speed < 0.95
+                                ? "rgba(56, 189, 248, 0.45)"
+                                : row.speed > 1.15
+                                  ? "rgba(245, 158, 11, 0.45)"
+                                  : "rgba(255,255,255,0.16)"
+                              : "rgba(255,255,255,0.1)"
+                          }`,
                         }}
+                        title="Butter-Smooth скорост на този кадър (Slow-Mo или Fast-Mo)"
                       >
-                        <option value="auto" style={{ color: "#111" }}>
-                          Авто{typeof row.autoSpeed === "number" && Math.abs(row.autoSpeed - 1) >= 0.08 ? ` (${row.autoSpeed.toFixed(2).replace(/0$/, "")}×)` : ""}
-                        </option>
-                        <option value="0.35" style={{ color: "#111" }}>0.35× Slow-Mo</option>
-                        <option value="0.5" style={{ color: "#111" }}>0.5× Slow-Mo</option>
-                        <option value="0.75" style={{ color: "#111" }}>0.75× Slow-Mo</option>
-                        <option value="1" style={{ color: "#111" }}>1.0× Нормална</option>
-                        <option value="1.5" style={{ color: "#111" }}>1.5× Fast-Mo</option>
-                        <option value="2" style={{ color: "#111" }}>2.0× Fast-Mo</option>
-                        <option value="2.5" style={{ color: "#111" }}>2.5× Fast-Mo</option>
-                        {typeof row.speed === "number" &&
-                          ![0.35, 0.5, 0.75, 1, 1.5, 2, 2.5].includes(row.speed) && (
-                            <option value={String(row.speed)} style={{ color: "#111" }}>
-                              {formatSpeedLabelBg(row.speed)}
-                            </option>
-                          )}
-                      </select>
-                    </label>
-                  )}
+                        <Gauge
+                          size={11}
+                          style={{
+                            color:
+                              typeof row.speed === "number" && row.speed < 0.95
+                                ? "#38bdf8"
+                                : typeof row.speed === "number" && row.speed > 1.15
+                                  ? "#f59e0b"
+                                  : "var(--text-secondary)",
+                          }}
+                        />
+                        <select
+                          aria-label={`Скорост за кадър ${i + 1}`}
+                          disabled={disabled}
+                          value={typeof row.speed === "number" ? String(row.speed) : "auto"}
+                          onChange={(e) => {
+                            const v = e.target.value;
+                            props.onSpeedChange?.(i, v === "auto" ? undefined : Number(v));
+                          }}
+                          style={{
+                            background: "transparent",
+                            border: "none",
+                            color: "inherit",
+                            fontSize: 11,
+                            fontWeight: typeof row.speed === "number" ? 700 : 500,
+                            outline: "none",
+                            cursor: "pointer",
+                          }}
+                        >
+                          <option value="auto" style={{ color: "#111" }}>
+                            Авто
+                            {typeof row.autoSpeed === "number" && Math.abs(row.autoSpeed - 1) >= 0.08
+                              ? ` (${row.autoSpeed.toFixed(2).replace(/0$/, "")}×)`
+                              : ""}
+                          </option>
+                          <option value="0.35" style={{ color: "#111" }}>
+                            0.35× Slow-Mo
+                          </option>
+                          <option value="0.5" style={{ color: "#111" }}>
+                            0.5× Slow-Mo
+                          </option>
+                          <option value="0.75" style={{ color: "#111" }}>
+                            0.75× Slow-Mo
+                          </option>
+                          <option value="1" style={{ color: "#111" }}>
+                            1.0× Нормална
+                          </option>
+                          <option value="1.5" style={{ color: "#111" }}>
+                            1.5× Fast-Mo
+                          </option>
+                          <option value="2" style={{ color: "#111" }}>
+                            2.0× Fast-Mo
+                          </option>
+                          <option value="2.5" style={{ color: "#111" }}>
+                            2.5× Fast-Mo
+                          </option>
+                          {typeof row.speed === "number" &&
+                            ![0.35, 0.5, 0.75, 1, 1.5, 2, 2.5].includes(row.speed) && (
+                              <option value={String(row.speed)} style={{ color: "#111" }}>
+                                {formatSpeedLabelBg(row.speed)}
+                              </option>
+                            )}
+                        </select>
+                      </label>
+                    )}
 
                   {hasRowCustomTrim && props.onClearRowTrim && (
                     <button
@@ -488,103 +544,169 @@ export function ShotPlanEditor(props: ShotPlanEditorProps) {
                     </button>
                   )}
                 </div>
-                {match.status !== "generic" && (
-                  <span
+
+                {isEngineIntro ? (
+                  <div
                     style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 4,
-                      fontSize: 11,
-                      color: match.status === "match" ? "hsl(150, 65%, 55%)" : "hsl(35, 95%, 62%)",
+                      display: "flex",
+                      alignItems: "flex-start",
+                      gap: 7,
+                      padding: "7px 9px",
+                      borderRadius: 7,
+                      background: "hsla(35, 95%, 52%, 0.1)",
+                      border: "1px solid hsla(35, 95%, 55%, 0.3)",
+                      fontSize: 12,
+                      lineHeight: 1.4,
+                      color: "var(--text-primary)",
                     }}
                   >
-                    {match.status === "match" ? <CircleCheck size={12} /> : <TriangleAlert size={12} />}
-                    {match.status === "match"
-                      ? `Съвпада: ${match.spokenBg}${mainUseCount > 1 ? " (дублиран клип)" : ""}`
-                      : `Текстът е за „${match.spokenBg}“, а клипът е ${match.clipBg ?? "неразпознат"} — смени клипа`}
-                  </span>
-                )}
-                {duplicateRowIndices.has(i) && (
-                  <span
-                    style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 4,
-                      fontSize: 11,
-                      color: "hsl(35, 95%, 62%)",
-                    }}
-                  >
-                    <TriangleAlert size={12} /> Дублиран текст — редактирай, изтрий или натисни „Подравни текста към клиповете“
-                  </span>
-                )}
-                <textarea
-                  className="form-textarea"
-                  rows={2}
-                  disabled={disabled}
-                  value={row.text}
-                  onChange={(e) => props.onTextChange(i, e.target.value)}
-                  placeholder="Какво казва дикторът върху този кадър..."
-                  style={{ fontSize: 12.5, lineHeight: 1.4 }}
-                />
-                {edited && (
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-sm"
-                    style={{ alignSelf: "flex-start", padding: "1px 6px", fontSize: 11 }}
-                    disabled={disabled}
-                    onClick={() => props.onResetRowText(i)}
-                  >
-                    <RotateCcw size={11} /> Върни авто текста
-                  </button>
+                    <Flame
+                      size={15}
+                      style={{ color: "hsl(35, 95%, 58%)", flexShrink: 0, marginTop: 1 }}
+                    />
+                    <div>
+                      <strong style={{ color: "hsl(35, 95%, 64%)" }}>
+                        Звук на двигателя (~{dur.toFixed(1)}s)
+                      </strong>{" "}
+                      <span style={{ color: "var(--text-secondary)" }}>
+                        — избери клипа, секундите и Slow-Mo скоростта за рева на мотора.
+                        Представянето и субтитрите започват веднага след това от Кадър #2.
+                      </span>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    {match.status !== "generic" && (
+                      <span
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 4,
+                          fontSize: 11,
+                          color:
+                            match.status === "match" ? "hsl(150, 65%, 55%)" : "hsl(35, 95%, 62%)",
+                        }}
+                      >
+                        {match.status === "match" ? (
+                          <CircleCheck size={12} />
+                        ) : (
+                          <TriangleAlert size={12} />
+                        )}
+                        {match.status === "match"
+                          ? `Съвпада: ${match.spokenBg}${mainUseCount > 1 ? " (дублиран клип)" : ""}`
+                          : `Текстът е за „${match.spokenBg}“, а клипът е ${match.clipBg ?? "неразпознат"} — смени клипа`}
+                      </span>
+                    )}
+                    {duplicateRowIndices.has(i) && (
+                      <span
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 4,
+                          fontSize: 11,
+                          color: "hsl(35, 95%, 62%)",
+                        }}
+                      >
+                        <TriangleAlert size={12} /> Дублиран текст — редактирай, изтрий или натисни
+                        „Подравни текста към клиповете“
+                      </span>
+                    )}
+                    <textarea
+                      className="form-textarea"
+                      rows={2}
+                      disabled={disabled}
+                      value={row.text}
+                      onChange={(e) => props.onTextChange(i, e.target.value)}
+                      placeholder="Какво казва дикторът върху този кадър..."
+                      style={{ fontSize: 12.5, lineHeight: 1.4 }}
+                    />
+                    {edited && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        style={{ alignSelf: "flex-start", padding: "1px 6px", fontSize: 11 }}
+                        disabled={disabled}
+                        onClick={() => props.onResetRowText(i)}
+                      >
+                        <RotateCcw size={11} /> Върни авто текста
+                      </button>
+                    )}
+                  </>
                 )}
               </div>
 
               <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  aria-label={`Премести кадър ${i + 1} нагоре`}
-                  style={{ padding: "4px 6px" }}
-                  disabled={disabled || i === 0}
-                  onClick={() => props.onMove(i, -1)}
-                >
-                  <ArrowUp size={13} />
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  aria-label={`Премести кадър ${i + 1} надолу`}
-                  style={{ padding: "4px 6px" }}
-                  disabled={disabled || i === rows.length - 1}
-                  onClick={() => props.onMove(i, 1)}
-                >
-                  <ArrowDown size={13} />
-                </button>
-                {props.onDuplicateRow && (
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-sm"
-                    aria-label={`Дублирай кадър ${i + 1}`}
-                    title="Дублирай този кадър, за да разделиш детайлите или да покажеш същия клип пак"
-                    style={{ padding: "4px 6px" }}
-                    disabled={disabled}
-                    onClick={() => props.onDuplicateRow?.(i)}
+                {isEngineIntro ? (
+                  <span
+                    title="Звукът на двигателя винаги е Кадър #1 (преди представянето). Може да се изключи от секция „Звук на двигателя“."
+                    style={{
+                      display: "inline-flex",
+                      flexDirection: "column",
+                      alignItems: "center",
+                      gap: 2,
+                      padding: "6px 5px",
+                      borderRadius: 6,
+                      background: "hsla(35, 95%, 52%, 0.14)",
+                      border: "1px solid hsla(35, 95%, 55%, 0.35)",
+                      color: "hsl(35, 95%, 64%)",
+                      fontSize: 9.5,
+                      fontWeight: 700,
+                      lineHeight: 1.15,
+                      textAlign: "center",
+                    }}
                   >
-                    <CopyPlus size={13} />
-                  </button>
-                )}
-                {props.onRemoveRow && rows.length > 1 && (
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-sm"
-                    aria-label={`Премахни кадър ${i + 1}`}
-                    title="Премахни този кадър от плана"
-                    style={{ padding: "4px 6px", color: "var(--text-secondary)" }}
-                    disabled={disabled}
-                    onClick={() => props.onRemoveRow?.(i)}
-                  >
-                    <Trash2 size={13} />
-                  </button>
+                    <Flame size={13} />
+                    Интро
+                  </span>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      aria-label={`Премести кадър ${i + 1} нагоре`}
+                      style={{ padding: "4px 6px" }}
+                      disabled={disabled || i === 0 || (firstRowIsEngineIntro && i === 1)}
+                      onClick={() => props.onMove(i, -1)}
+                    >
+                      <ArrowUp size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      aria-label={`Премести кадър ${i + 1} надолу`}
+                      style={{ padding: "4px 6px" }}
+                      disabled={disabled || i === rows.length - 1}
+                      onClick={() => props.onMove(i, 1)}
+                    >
+                      <ArrowDown size={13} />
+                    </button>
+                    {props.onDuplicateRow && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        aria-label={`Дублирай кадър ${i + 1}`}
+                        title="Дублирай този кадър, за да разделиш детайлите или да покажеш същия клип пак"
+                        style={{ padding: "4px 6px" }}
+                        disabled={disabled}
+                        onClick={() => props.onDuplicateRow?.(i)}
+                      >
+                        <CopyPlus size={13} />
+                      </button>
+                    )}
+                    {props.onRemoveRow && spokenCount > 1 && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        aria-label={`Премахни кадър ${i + 1}`}
+                        title="Премахни този кадър от плана"
+                        style={{ padding: "4px 6px", color: "var(--text-secondary)" }}
+                        disabled={disabled}
+                        onClick={() => props.onRemoveRow?.(i)}
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    )}
+                  </>
                 )}
               </div>
             </div>

@@ -7,6 +7,7 @@ import {
   ChevronRight,
   ChevronUp,
   Film,
+  Flame,
   Gauge,
   Loader2,
   Lock,
@@ -181,6 +182,7 @@ export interface ClipTrimPlayerShotContext {
   rowNumber: number;
   narrationText: string;
   estimatedDurationSec: number;
+  isEngineIntro?: boolean;
 }
 
 export interface ClipTrimPlayerShotNavigation {
@@ -286,12 +288,20 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
   const [filmstripThumbs, setFilmstripThumbs] = useState<string[]>([]);
   const [activeDrag, setActiveDrag] = useState<DragTarget>(null);
 
-  // Synchronized AI narrator voiceover audition state inside the player
+  // Synchronized AI narrator / engine-intro audio audition state inside the player
+  const isEngineIntro = Boolean(shotContext?.isEngineIntro);
   const [narratorEnabled, setNarratorEnabled] = useState<boolean>(Boolean(onLoadShotNarration));
+  const userToggledNarratorRef = useRef<boolean>(false);
   const [narratorLoading, setNarratorLoading] = useState<boolean>(false);
   const [narratorPlaying, setNarratorPlaying] = useState<boolean>(false);
   const [narratorError, setNarratorError] = useState<string>("");
   const [narratorSliceDur, setNarratorSliceDur] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (onLoadShotNarration && !userToggledNarratorRef.current) {
+      setNarratorEnabled(true);
+    }
+  }, [onLoadShotNarration]);
 
   // Refs to keep rAF loop, rapid step clicks, and pointer drag handlers reading fresh values synchronously
   const trimStartRef = useRef(trimStartSec);
@@ -319,7 +329,10 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
   );
   const selectedSpan = Math.max(0.1, clampedEnd - clampedStart);
 
-  const isSpeedProtectedClip = clip.audioRole === "car_sound" || clip.hasHumanSpeech;
+  // On the Engine Intro row, B-roll audio is muted and replaced by the uploaded car engine sound,
+  // so Slow-Mo / Fast-Mo is ALWAYS allowed regardless of the clip's original audio role!
+  const isSpeedProtectedClip =
+    !isEngineIntro && (clip.audioRole === "car_sound" || clip.hasHumanSpeech);
   const hasManualSpeed =
     !isSpeedProtectedClip &&
     typeof speed === "number" &&
@@ -355,7 +368,9 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
     speechWindowInfo && Math.abs(selectedSpan - speechWindowInfo.targetSpanSec) <= 0.16,
   );
 
-  const shotNarrationKey = `${shotContext?.rowNumber ?? -1}:${shotContext?.narrationText ?? ""}`;
+  const shotNarrationKey = `${shotContext?.rowNumber ?? -1}:${
+    isEngineIntro ? `engine:${shotContext?.estimatedDurationSec ?? 0}` : "spoken"
+  }:${shotContext?.narrationText ?? ""}`;
 
   trimStartRef.current = clampedStart;
   trimEndRef.current = clampedEnd;
@@ -402,7 +417,9 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
     try {
       const slice = await onLoadShotNarration();
       if (!slice) {
-        setNarratorError("Няма текст за диктор за този кадър.");
+        setNarratorError(
+          isEngineIntro ? "Няма зареден звук на двигателя." : "Няма текст за диктор за този кадър.",
+        );
         return null;
       }
       narrationSliceCacheRef.current = { key: shotNarrationKey, slice };
@@ -432,13 +449,18 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
       }
       return slice;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "Грешка при зареждане на диктора.";
+      const msg =
+        err instanceof Error
+          ? err.message
+          : isEngineIntro
+            ? "Грешка при зареждане на звука на двигателя."
+            : "Грешка при зареждане на диктора.";
       setNarratorError(msg);
       return null;
     } finally {
       setNarratorLoading(false);
     }
-  }, [onLoadShotNarration, onTrimChange, shotNarrationKey]);
+  }, [isEngineIntro, onLoadShotNarration, onTrimChange, shotNarrationKey]);
 
   const startNarrationAudioAt = useCallback(
     async (offsetWithinShotSec = 0) => {
@@ -620,12 +642,12 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
     if (!v) return;
     v.muted = muted;
     try {
-      v.volume = narratorEnabled && onLoadShotNarration ? 0.2 : 1.0;
+      v.volume = narratorEnabled && onLoadShotNarration ? (isEngineIntro ? 0 : 0.2) : 1.0;
       v.playbackRate = effectiveSpeed;
       (v as unknown as { preservesPitch?: boolean; webkitPreservesPitch?: boolean }).preservesPitch = true;
       (v as unknown as { preservesPitch?: boolean; webkitPreservesPitch?: boolean }).webkitPreservesPitch = true;
     } catch {}
-  }, [muted, effectiveSpeed, narratorEnabled, onLoadShotNarration]);
+  }, [muted, effectiveSpeed, isEngineIntro, narratorEnabled, onLoadShotNarration]);
 
   // When switching between two shot rows that reuse the SAME clip, jump playhead smoothly to the new row's trimStartSec
   useEffect(() => {
@@ -800,7 +822,7 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
       setPlayMode(targetMode);
       try {
         v.muted = muted;
-        v.volume = narratorEnabledRef.current ? 0.2 : 1.0;
+        v.volume = narratorEnabledRef.current ? (isEngineIntro ? 0 : 0.2) : 1.0;
         v.playbackRate = effectiveSpeedRef.current;
         await v.play();
         if (narratorEnabledRef.current) {
@@ -828,6 +850,7 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
     },
     [
       ensureAudioContextUnlocked,
+      isEngineIntro,
       muted,
       pausePlayback,
       seekTo,
@@ -1199,10 +1222,16 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
       <div className="clip-trim-player-header">
         <div className="clip-trim-player-title-group">
           <div className="clip-trim-player-title">
-            <Film size={16} style={{ color: "var(--brand-crimson)", flexShrink: 0 }} />
+            {isEngineIntro ? (
+              <Flame size={16} style={{ color: "hsl(35, 95%, 58%)", flexShrink: 0 }} />
+            ) : (
+              <Film size={16} style={{ color: "var(--brand-crimson)", flexShrink: 0 }} />
+            )}
             <strong>
               {shotContext
-                ? `Кадър #${shotContext.rowNumber} — Плеър, Скорост & Секунди`
+                ? isEngineIntro
+                  ? `🔥 Кадър #${shotContext.rowNumber} — Звук на двигателя`
+                  : `Кадър #${shotContext.rowNumber} — Плеър, Скорост & Секунди`
                 : "Плеър, Скорост & Избор на кадри"}
             </strong>
             <span className={`clip-trim-lock-badge ${isManualLocked ? "manual" : "auto"}`}>
@@ -1227,7 +1256,9 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
             )}
           </div>
           <span className="clip-trim-player-subtitle">
-            Гледай кадъра със звука на диктора, нагласи Butter-Smooth Slow-Mo / Fast-Mo и премини към следващия кадър
+            {isEngineIntro
+              ? "Гледай интро кадъра със звука на двигателя, нагласи Butter-Smooth Slow-Mo / Fast-Mo и секунди — представянето започва от Кадър #2"
+              : "Гледай кадъра със звука на диктора, нагласи Butter-Smooth Slow-Mo / Fast-Mo и премини към следващия кадър"}
           </span>
         </div>
 
@@ -1348,15 +1379,32 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
         </div>
       </div>
 
-      {/* Shot Narration Context Banner + Live AI Narrator Audio Controls */}
+      {/* Shot Narration / Engine-Intro Context Banner + Live Audio Audition Controls */}
       {shotContext && (
-        <div className="clip-trim-shot-context">
+        <div
+          className="clip-trim-shot-context"
+          style={
+            isEngineIntro
+              ? {
+                  borderColor: "hsla(35, 95%, 55%, 0.45)",
+                  background: "hsla(35, 95%, 52%, 0.1)",
+                }
+              : undefined
+          }
+        >
           <div className="clip-trim-shot-context-copy">
-            <span className="clip-trim-shot-context-tag">
-              Дикторът казва (~
+            <span
+              className="clip-trim-shot-context-tag"
+              style={isEngineIntro ? { color: "hsl(35, 95%, 64%)" } : undefined}
+            >
+              {isEngineIntro ? "🔥 Звук на двигателя (~" : "Дикторът казва (~"}
               {(narratorSliceDur ?? shotContext.estimatedDurationSec).toFixed(1)}s):
             </span>
-            <span className="clip-trim-shot-context-text">„{shotContext.narrationText}“</span>
+            <span className="clip-trim-shot-context-text">
+              {isEngineIntro
+                ? "Избери точните секунди и Slow-Mo скорост за звука на двигателя. Представянето и субтитрите започват от Кадър #2."
+                : `„${shotContext.narrationText}“`}
+            </span>
             {narratorError && (
               <span className="clip-trim-shot-context-err">{narratorError}</span>
             )}
@@ -1369,15 +1417,24 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
                 className={`btn btn-sm ${narratorPlaying ? "btn-primary" : "btn-secondary"}`}
                 disabled={narratorLoading}
                 onClick={handleToggleAuditionNarrationOnly}
-                title="Чуй точно какво казва дикторът върху този кадър"
+                title={
+                  isEngineIntro
+                    ? "Чуй точно звука на двигателя върху този кадър"
+                    : "Чуй точно какво казва дикторът върху този кадър"
+                }
               >
                 {narratorLoading ? (
                   <>
-                    <Loader2 size={13} className="spin" /> Зареждам гласа...
+                    <Loader2 size={13} className="spin" />{" "}
+                    {isEngineIntro ? "Зареждам двигателя..." : "Зареждам гласа..."}
                   </>
                 ) : narratorPlaying ? (
                   <>
-                    <Square size={12} /> Спри диктора
+                    <Square size={12} /> {isEngineIntro ? "Спри двигателя" : "Спри диктора"}
+                  </>
+                ) : isEngineIntro ? (
+                  <>
+                    <Flame size={13} /> Чуй двигателя
                   </>
                 ) : (
                   <>
@@ -1390,16 +1447,37 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
                 id="btn-toggle-shot-narration-sync"
                 className={`btn btn-sm ${narratorEnabled ? "btn-secondary" : "btn-ghost"}`}
                 onClick={() => {
+                  userToggledNarratorRef.current = true;
                   setNarratorEnabled((prev) => {
                     const next = !prev;
                     if (!next) stopNarrationAudio();
                     return next;
                   });
                 }}
-                title="Включи или изключи гласа на диктора докато гледаш видеото в плеъра"
+                title={
+                  isEngineIntro
+                    ? "Включи или изключи звука на двигателя докато гледаш видеото в плеъра"
+                    : "Включи или изключи гласа на диктора докато гледаш видеото в плеъра"
+                }
               >
-                {narratorEnabled ? <Mic size={12} /> : <MicOff size={12} />}
-                {narratorEnabled ? "Диктор: ВКЛ" : "Диктор: ИЗКЛ"}
+                {isEngineIntro ? (
+                  narratorEnabled ? (
+                    <Flame size={12} />
+                  ) : (
+                    <VolumeX size={12} />
+                  )
+                ) : narratorEnabled ? (
+                  <Mic size={12} />
+                ) : (
+                  <MicOff size={12} />
+                )}
+                {isEngineIntro
+                  ? narratorEnabled
+                    ? "Двигател: ВКЛ"
+                    : "Двигател: ИЗКЛ"
+                  : narratorEnabled
+                    ? "Диктор: ВКЛ"
+                    : "Диктор: ИЗКЛ"}
               </button>
             </div>
           )}
@@ -1476,7 +1554,13 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
                 className="clip-trim-center-play"
                 onClick={() => void startPlayback(shotContext ? "range" : "full")}
                 aria-label="Пусни видеото"
-                title={shotContext ? "Пусни кадъра с диктора (Space)" : "Пусни / Пауза (Space)"}
+                title={
+                  shotContext
+                    ? isEngineIntro
+                      ? "Пусни кадъра със звука на двигателя (Space)"
+                      : "Пусни кадъра с диктора (Space)"
+                    : "Пусни / Пауза (Space)"
+                }
               >
                 <Play size={26} fill="currentColor" />
               </button>
@@ -1583,7 +1667,11 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
                 >
                   <span>
                     ⇄ {selectedSpan.toFixed(1)}s
-                    {isMatchedToSpeech && effectiveSpeechDur ? " • по говора" : ""}
+                    {isMatchedToSpeech && effectiveSpeechDur
+                      ? isEngineIntro
+                        ? " • по двигателя"
+                        : " • по говора"
+                      : ""}
                   </span>
                 </div>
 
@@ -1639,13 +1727,15 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
                 <span>
                   {speechWindowInfo.clampedToClip ? (
                     <>
-                      🎙️ Говоренето е <strong>{effectiveSpeechDur.toFixed(1)}s</strong> (клипът е{" "}
+                      {isEngineIntro ? "🔥 Звукът на двигателя е " : "🎙️ Говоренето е "}
+                      <strong>{effectiveSpeechDur.toFixed(1)}s</strong> (клипът е{" "}
                       <strong>{safeDur.toFixed(1)}s</strong> — избран е целият; при Slow-Mo се разтяга).
                     </>
                   ) : (
                     <>
-                      ⇄ Хвани <strong>червения прозорец</strong> и го плъзни — дължината е точно колкото
-                      говоренето (<strong>{speechWindowInfo.targetSpanSec.toFixed(1)}s</strong>
+                      ⇄ Хвани <strong>червения прозорец</strong> и го плъзни — дължината е точно колкото{" "}
+                      {isEngineIntro ? "звука на двигателя" : "говоренето"} (
+                      <strong>{speechWindowInfo.targetSpanSec.toFixed(1)}s</strong>
                       {Math.abs(effectiveSpeed - 1.0) >= 0.04
                         ? ` @ ${effectiveSpeed.toFixed(2).replace(/\.?0+$/, "")}× = ${effectiveSpeechDur.toFixed(1)}s`
                         : ""}
@@ -1926,9 +2016,21 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
                   id="btn-trim-match-speech"
                   className={`btn btn-sm ${isMatchedToSpeech ? "btn-secondary" : "btn-primary"}`}
                   onClick={handleSnapToSpeechLength}
-                  title="Нагласи червения прозорец точно колкото е дължината на говоренето за този кадър"
+                  title={
+                    isEngineIntro
+                      ? "Нагласи червения прозорец точно колкото е дължината на звука на двигателя"
+                      : "Нагласи червения прозорец точно колкото е дължината на говоренето за този кадър"
+                  }
                 >
-                  <Mic size={12} /> По говора ({speechWindowInfo.targetSpanSec.toFixed(1)}s)
+                  {isEngineIntro ? (
+                    <>
+                      <Flame size={12} /> По двигателя ({speechWindowInfo.targetSpanSec.toFixed(1)}s)
+                    </>
+                  ) : (
+                    <>
+                      <Mic size={12} /> По говора ({speechWindowInfo.targetSpanSec.toFixed(1)}s)
+                    </>
+                  )}
                 </button>
               )}
               <button

@@ -51,6 +51,7 @@ import {
   buildAllClipsTimeline,
   buildExpandedAudioShotsFromClipTimeline,
   buildListingAutoScript,
+  calcEffectiveEngineIntroDurationSec,
   COLOR_GRADE_PRESETS,
   DEFAULT_CAR_SOUND_CONFIG,
   DEFAULT_CLIP_BACKGROUND_AUDIO_CONFIG,
@@ -84,6 +85,7 @@ import {
   duplicateShotPlanRow,
   estimateRowSpeechDurationSec,
   findLiveSegmentForShotRow,
+  isEngineIntroRow,
   joinShotPlanText,
   moveShotPlanRow,
   normalizeShotPlanSingleClipPerRow,
@@ -94,6 +96,7 @@ import {
   setShotPlanRowSpeed,
   setShotPlanRowSpeedAndResizeTrim,
   setShotPlanRowTrim,
+  syncShotPlanEngineIntroRow,
   toEngineShotPlan,
   type ShotPlanRow,
 } from "../../shared/shot-plan";
@@ -2242,6 +2245,8 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     if (!plan || plan.length === 0 || !clipId) return null;
     let foundIdx: number | null = null;
     for (let i = 0; i < plan.length; i++) {
+      // Keep Engine Intro row trims/speeds completely independent of the underlying clip's global defaults
+      if (isEngineIntroRow(plan[i])) continue;
       if (plan[i].clipIds[0] === clipId) {
         if (foundIdx !== null) return null; // clip reused across multiple rows — keep per-row trims independent
         foundIdx = i;
@@ -2264,8 +2269,8 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         ? setShotPlanRowTrim(prev, rowIndex, nextStartSec, nextEndSec)
         : clearShotPlanRowTrim(prev, rowIndex);
     });
-    // Mirror single-use primary row trim back onto the clip so Docked Player matches and markings survive voiceover edits
-    if (row && getSinglePrimaryShotPlanRowIndex(curPlan, row.clipIds[0]) === rowIndex) {
+    // Mirror single-use spoken row trim back onto the clip so Docked Player matches and markings survive voiceover edits
+    if (row && !isEngineIntroRow(row) && getSinglePrimaryShotPlanRowIndex(curPlan, row.clipIds[0]) === rowIndex) {
       const targetClip = clipsRef.current.find((c) => c.clipId === row.clipIds[0]);
       if (targetClip) {
         updateClip(targetClip.clipIndex, {
@@ -2282,7 +2287,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     const curPlan = shotPlanRef.current;
     const row = curPlan?.[rowIndex];
     setShotPlan((prev) => (prev ? clearShotPlanRowTrim(prev, rowIndex) : prev));
-    if (row && getSinglePrimaryShotPlanRowIndex(curPlan, row.clipIds[0]) === rowIndex) {
+    if (row && !isEngineIntroRow(row) && getSinglePrimaryShotPlanRowIndex(curPlan, row.clipIds[0]) === rowIndex) {
       const targetClip = clipsRef.current.find((c) => c.clipId === row.clipIds[0]);
       if (targetClip) {
         const dur = Math.max(0.4, targetClip.duration || 0.4);
@@ -2345,6 +2350,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     const curPlan = shotPlanRef.current;
     if (!curPlan || !curPlan[rowIndex]) return;
     const row = curPlan[rowIndex];
+    const isIntro = isEngineIntroRow(row);
     const mainClip = clipsRef.current.find((c) => c.clipId === row.clipIds[0]);
     let nextPlan: ShotPlanRow[];
     if (!mainClip) {
@@ -2353,13 +2359,15 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
           ? setShotPlanRowSpeed(curPlan, rowIndex, speed)
           : clearShotPlanRowSpeed(curPlan, rowIndex);
     } else {
-      const cachedNar = playerNarrationCacheRef.current?.bundle;
+      const cachedNar = isIntro ? null : playerNarrationCacheRef.current?.bundle;
       const cachedWin = cachedNar
         ? resolveShotRowNarrationWindow(curPlan, rowIndex, cachedNar.durationSec, cachedNar.wordTimings)
         : null;
-      const speechDur = cachedWin
-        ? Math.max(0.3, Math.round((cachedWin.endSec - cachedWin.startSec) * 100) / 100)
-        : estimateRowSpeechDurationSec(row.text);
+      const speechDur = isIntro
+        ? (calcEffectiveEngineIntroDurationSec(carSoundConfig) || row.engineSoundDurationSec || 4.5)
+        : cachedWin
+          ? Math.max(0.3, Math.round((cachedWin.endSec - cachedWin.startSec) * 100) / 100)
+          : estimateRowSpeechDurationSec(row.text);
       nextPlan = setShotPlanRowSpeedAndResizeTrim(
         curPlan,
         rowIndex,
@@ -2369,7 +2377,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
       );
     }
     setShotPlan(nextPlan);
-    if (mainClip && getSinglePrimaryShotPlanRowIndex(curPlan, mainClip.clipId) === rowIndex) {
+    if (!isIntro && mainClip && getSinglePrimaryShotPlanRowIndex(curPlan, mainClip.clipId) === rowIndex) {
       const nextRow = nextPlan[rowIndex];
       const patch: Partial<LoadedDirectorClip> = { customSpeed: speed };
       if (
@@ -2402,7 +2410,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
       const rIdx =
         singleRowIdx !== null
           ? singleRowIdx
-          : curPlan.findIndex((r) => r.clipIds.includes(targetClip.clipId));
+          : curPlan.findIndex((r) => !isEngineIntroRow(r) && r.clipIds.includes(targetClip.clipId));
       if (rIdx >= 0) {
         const cachedNar = playerNarrationCacheRef.current?.bundle;
         const cachedWin = cachedNar
@@ -2543,7 +2551,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   };
 
   const loadShotNarrationSlice = async (
-    rowsForSlice: ReadonlyArray<{ text: string }>,
+    rowsForSlice: ReadonlyArray<Pick<ShotPlanRow, "text" | "kind">>,
     rowIdx: number,
   ): Promise<ShotNarrationAudioSlice | null> => {
     const bundle = await loadFullNarrationForPlayer();
@@ -2563,6 +2571,19 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     };
   };
 
+  const loadEngineIntroAudioSlice = async (): Promise<ShotNarrationAudioSlice | null> => {
+    if (!carSoundRawBuffer || !carSoundConfig.enabled) return null;
+    const spliced = await extractRawSplicedCarSoundBuffer(carSoundRawBuffer, carSoundConfig);
+    const buf = spliced || carSoundRawBuffer;
+    if (!buf || buf.duration <= 0.05) return null;
+    return {
+      audioBuffer: buf,
+      startSec: 0,
+      endSec: Math.round(buf.duration * 100) / 100,
+      label: "Звук на двигателя",
+    };
+  };
+
   // Keep the plan consistent when clips are removed after it was built
   useEffect(() => {
     setShotPlan((prev) => {
@@ -2572,6 +2593,28 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
       return needsPrune ? pruneShotPlan(prev, ids) : prev;
     });
   }, [clips]);
+
+  // Keep Row #0 ("🔥 Звук на двигателя (Интро)") synchronized with carSoundConfig
+  // (also automatically adds Row #0 when reloading an existing saved session with intro engine sound ON!)
+  useEffect(() => {
+    setShotPlan((prev) => {
+      if (!prev || prev.length === 0) return prev;
+      return syncShotPlanEngineIntroRow(prev, clips, carSoundConfig);
+    });
+  }, [
+    clips,
+    carSoundConfig.enabled,
+    carSoundConfig.placement,
+    carSoundConfig.durationSec,
+    carSoundConfig.trimStartSec,
+    carSoundConfig.trimEndSec,
+    carSoundConfig.useStartupPart,
+    carSoundConfig.useRevPart,
+    carSoundConfig.spliceStartupWindow?.startSec,
+    carSoundConfig.spliceStartupWindow?.endSec,
+    carSoundConfig.spliceRevWindow?.startSec,
+    carSoundConfig.spliceRevWindow?.endSec,
+  ]);
 
   // Close shot-trim modal automatically if its row no longer exists
   useEffect(() => {
@@ -7260,13 +7303,16 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                       shotPlan[shotTrimModalRowIdx] &&
                       (() => {
                         const modalRow = shotPlan[shotTrimModalRowIdx];
+                        const isModalEngineIntro = isEngineIntroRow(modalRow);
                         const modalClip = clips.find((c) => c.clipId === modalRow.clipIds[0]);
                         if (!modalClip) return null;
                         const hasRowTrim =
                           typeof modalRow.trimStartSec === "number" &&
                           typeof modalRow.trimEndSec === "number" &&
                           modalRow.trimEndSec > modalRow.trimStartSec + 0.25;
-                        const cachedModalNar = playerNarrationCacheRef.current?.bundle;
+                        const cachedModalNar = isModalEngineIntro
+                          ? null
+                          : playerNarrationCacheRef.current?.bundle;
                         const cachedModalWin = cachedModalNar
                           ? resolveShotRowNarrationWindow(
                               shotPlan,
@@ -7275,16 +7321,24 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                               cachedModalNar.wordTimings,
                             )
                           : null;
-                        const estDur = cachedModalWin
+                        const estDur = isModalEngineIntro
                           ? Math.max(
-                              0.3,
-                              Math.round((cachedModalWin.endSec - cachedModalWin.startSec) * 100) / 100,
+                              0.5,
+                              calcEffectiveEngineIntroDurationSec(carSoundConfig) ||
+                                modalRow.engineSoundDurationSec ||
+                                4.5,
                             )
-                          : Math.max(0.5, estimateRowSpeechDurationSec(modalRow.text));
+                          : cachedModalWin
+                            ? Math.max(
+                                0.3,
+                                Math.round((cachedModalWin.endSec - cachedModalWin.startSec) * 100) / 100,
+                              )
+                            : Math.max(0.5, estimateRowSpeechDurationSec(modalRow.text));
                         const modalEffectiveSpeed =
                           typeof modalRow.speed === "number" && Number.isFinite(modalRow.speed)
                             ? modalRow.speed
-                            : typeof modalClip.customSpeed === "number" &&
+                            : !isModalEngineIntro &&
+                                typeof modalClip.customSpeed === "number" &&
                                 Number.isFinite(modalClip.customSpeed)
                               ? modalClip.customSpeed
                               : 1.0;
@@ -7308,7 +7362,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                             : null;
                         const initialStart = hasRowTrim
                           ? modalRow.trimStartSec!
-                          : modalClip.manualTrimLocked
+                          : !isModalEngineIntro && modalClip.manualTrimLocked
                             ? modalClip.trimStartSec
                             : (liveModalSeg?.startSec ??
                                 modalSpeechDefault?.startSec ??
@@ -7316,7 +7370,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                                 modalClip.trimStartSec);
                         const initialEnd = hasRowTrim
                           ? modalRow.trimEndSec!
-                          : modalClip.manualTrimLocked
+                          : !isModalEngineIntro && modalClip.manualTrimLocked
                             ? modalClip.trimEndSec
                             : (liveModalSeg?.endSec ??
                                 modalSpeechDefault?.endSec ??
@@ -7330,7 +7384,9 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                             clip={modalClip}
                             trimStartSec={initialStart}
                             trimEndSec={initialEnd}
-                            isManualLocked={hasRowTrim || Boolean(modalClip.manualTrimLocked)}
+                            isManualLocked={
+                              hasRowTrim || (!isModalEngineIntro && Boolean(modalClip.manualTrimLocked))
+                            }
                             onTrimChange={(nextStart, nextEnd, opts) =>
                               handleShotPlanRowTrimChange(
                                 shotTrimModalRowIdx,
@@ -7344,14 +7400,19 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                             }
                             onResetAuto={() => handleShotPlanClearRowTrim(shotTrimModalRowIdx)}
                             speed={modalRow.speed}
-                            autoSpeed={modalRow.autoSpeed ?? modalClip.customSpeed}
+                            autoSpeed={
+                              isModalEngineIntro
+                                ? modalRow.autoSpeed
+                                : (modalRow.autoSpeed ?? modalClip.customSpeed)
+                            }
                             onSpeedChange={(nextSpeed) =>
                               handleShotPlanRowSpeedChange(shotTrimModalRowIdx, nextSpeed)
                             }
                             shotContext={{
                               rowNumber: shotTrimModalRowIdx + 1,
-                              narrationText: modalRow.text,
+                              narrationText: isModalEngineIntro ? "" : modalRow.text,
                               estimatedDurationSec: estDur,
+                              isEngineIntro: isModalEngineIntro,
                             }}
                             shotNavigation={{
                               currentIndex: shotTrimModalRowIdx,
@@ -7365,8 +7426,12 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                                 if (nextRowIdx !== null) setShotTrimModalRowIdx(nextRowIdx);
                               },
                             }}
-                            onLoadShotNarration={() =>
-                              loadShotNarrationSlice(shotPlan, shotTrimModalRowIdx)
+                            onLoadShotNarration={
+                              isModalEngineIntro
+                                ? carSoundRawBuffer
+                                  ? loadEngineIntroAudioSlice
+                                  : undefined
+                                : () => loadShotNarrationSlice(shotPlan, shotTrimModalRowIdx)
                             }
                             onOpenFullPlayer={() => {
                               setShotTrimModalRowIdx(null);

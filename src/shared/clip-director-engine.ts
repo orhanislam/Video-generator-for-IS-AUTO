@@ -574,12 +574,52 @@ export interface DirectorCutSegment {
 export interface DirectorShotPlanRow {
   clipIndices: number[];
   text: string;
+  /** Optional role: `"engine_intro"` binds the opening car engine sound intro shot before narration starts. */
+  kind?: "spoken" | "engine_intro";
   /** Optional user-picked source clip start second ("От") locked for this specific shot row. */
   trimStartSec?: number;
   /** Optional user-picked source clip end second ("До") locked for this specific shot row. */
   trimEndSec?: number;
   /** Optional user-picked playback speed (0.25x..3.0x) for butter-smooth slow-mo or fast-mo on this shot row. */
   speed?: number;
+}
+
+/**
+ * Returns the exact playable duration (seconds, capped at 6.8s) of the opening Car Engine Intro
+ * sound when `carSoundConfig.enabled && placement === "intro_hook"`, or `0` otherwise.
+ * Shared single source of truth across ShotPlanEditor, Modal ClipTrimPlayer, and timeline builder.
+ */
+export function calcEffectiveEngineIntroDurationSec(carSoundConfig: CarSoundConfig): number {
+  if (
+    !carSoundConfig.enabled ||
+    carSoundConfig.placement !== "intro_hook" ||
+    carSoundConfig.durationSec <= 0.2
+  ) {
+    return 0;
+  }
+  const eff = resolveEffectiveCarSoundWindows(carSoundConfig);
+  let rawDur = 0;
+  if (eff.kind === "splice" && eff.startup && eff.rev) {
+    rawDur = Math.max(
+      0.6,
+      eff.startup.endSec - eff.startup.startSec + (eff.rev.endSec - eff.rev.startSec) - 0.14,
+    );
+  } else {
+    const single = eff.kind === "startup_only" ? eff.startup : eff.kind === "rev_only" ? eff.rev : null;
+    if (single) {
+      const end = Math.min(carSoundConfig.durationSec, single.endSec);
+      rawDur = Math.max(0.3, end - single.startSec);
+    } else {
+      const s0 = clamp(carSoundConfig.trimStartSec, 0, Math.max(0, carSoundConfig.durationSec - 0.3));
+      const s1 = clamp(
+        carSoundConfig.trimEndSec > s0 + 0.3 ? carSoundConfig.trimEndSec : carSoundConfig.durationSec,
+        s0 + 0.3,
+        carSoundConfig.durationSec,
+      );
+      rawDur = Math.max(0.5, s1 - s0);
+    }
+  }
+  return round2(Math.min(6.8, rawDur));
 }
 
 export interface CarSoundSchedule {
@@ -3441,17 +3481,19 @@ export function buildAllClipsTimeline(params: {
       isContinuationCut?: boolean;
       ignoreManualTrim?: boolean;
       ignoreClipCustomSpeed?: boolean;
+      forceMutedCover?: boolean;
       altCropOffset?: number;
       avoidRanges?: ReadonlyArray<{ startSec: number; endSec: number }>;
     },
   ): RawCutSeg[] => {
     const ai = aiByClip.get(clip.clipIndex);
-    const clipIsSpeech = !opts?.isContinuationCut && isClipSpeech(clip);
+    const clipIsSpeech = !opts?.isContinuationCut && !opts?.forceMutedCover && isClipSpeech(clip);
     const clipHasEngineEvent =
       !opts?.isContinuationCut &&
+      !opts?.forceMutedCover &&
       Boolean(clip.engineEventRole && clip.engineEventRole !== "none") &&
       !clipIsSpeech;
-    const clipIsCarSound = !opts?.isContinuationCut && isClipCarSound(clip);
+    const clipIsCarSound = !opts?.isContinuationCut && !opts?.forceMutedCover && isClipCarSound(clip);
 
     const resolveManualSpeed = (): number | undefined => {
       if (clipIsSpeech || clipIsCarSound) return undefined;
@@ -3727,9 +3769,10 @@ export function buildAllClipsTimeline(params: {
   // Partition enabled clips into Opening Engine clips, Human Speech clips, and B-roll clips.
   // If the user explicitly placed a clip inside `params.shotPlan`, keep it out of auto `openingEngineClips`
   // so it renders ONCE at the exact slot and [От, До] trim the user marked instead of prepending an auto-trimmed opening!
+  const hasUserEngineIntroPlan = (params.shotPlan || []).some((r) => r.kind === "engine_intro");
   const shotPlanExplicitClipIndices = new Set(
     (params.shotPlan || [])
-      .filter((r) => r.text.trim().length > 0)
+      .filter((r) => r.kind === "engine_intro" || r.text.trim().length > 0)
       .flatMap((r) => r.clipIndices || []),
   );
   const openingEngineClips: ClipOpticalSummary[] = [];
@@ -3739,7 +3782,11 @@ export function buildAllClipsTimeline(params: {
   for (const clip of enabledClips) {
     if (isClipSpeech(clip)) {
       speechClips.push(clip);
-    } else if (isClipCarSound(clip) && !shotPlanExplicitClipIndices.has(clip.clipIndex)) {
+    } else if (
+      isClipCarSound(clip) &&
+      !hasUserEngineIntroPlan &&
+      !shotPlanExplicitClipIndices.has(clip.clipIndex)
+    ) {
       openingEngineClips.push(clip);
     } else {
       brollClips.push(clip);
@@ -3813,7 +3860,10 @@ export function buildAllClipsTimeline(params: {
     // (or punctuation-weighted pacing when previewing before TTS synthesis). This guarantees that
     // TTS number/price expansions (e.g. "59 880 €" -> 8 Bulgarian words) or merged TTS clauses can
     // NEVER shift or skip a user's marked shot row or its locked [От, До] / Slow-Mo trim window!
-    const planRows = (params.shotPlan || []).filter((r) => r.text.trim().length > 0);
+    const engineIntroPlanRow = (params.shotPlan || []).find((r) => r.kind === "engine_intro") ?? null;
+    const planRows = (params.shotPlan || []).filter(
+      (r) => r.kind !== "engine_intro" && r.text.trim().length > 0,
+    );
     let slotRow: number[] = allSlots.map(() => -1);
     if (planRows.length > 0 && spokenSlots.length > 0) {
       const coverSlots = allSlots.filter((sl) => sl.isEngineCoverSlot);
@@ -4067,9 +4117,56 @@ export function buildAllClipsTimeline(params: {
         usedAnchorsByClip.set(clipIdx, arr);
       };
 
-      // Pass A0: USER-CONFIRMED shot plan — the clip(s) the user chose for a text block ALWAYS play while
-      // exactly that text is spoken (overrides every automatic feature guess below).
+      // Pass A0: USER-CONFIRMED shot plan — the clip(s) the user chose for a text block (or Engine Intro!)
+      // ALWAYS play at that exact slot with the user's chosen [От, До] trim & Slow-Mo / Fast-Mo speed.
       for (let si = 0; si < allSlots.length; si++) {
+        if (allSlots[si].isEngineCoverSlot && engineIntroPlanRow && engineIntroPlanRow.clipIndices.length > 0) {
+          const wantedIdx = engineIntroPlanRow.clipIndices[0];
+          const cl =
+            brollClips.find((c) => c.clipIndex === wantedIdx) ||
+            enabledClips.find((c) => c.clipIndex === wantedIdx);
+          if (cl) {
+            const hasRowTrim =
+              typeof engineIntroPlanRow.trimStartSec === "number" &&
+              typeof engineIntroPlanRow.trimEndSec === "number" &&
+              Number.isFinite(engineIntroPlanRow.trimStartSec) &&
+              Number.isFinite(engineIntroPlanRow.trimEndSec) &&
+              engineIntroPlanRow.trimEndSec > engineIntroPlanRow.trimStartSec + 0.25;
+            const hasRowSpeed =
+              typeof engineIntroPlanRow.speed === "number" &&
+              Number.isFinite(engineIntroPlanRow.speed) &&
+              engineIntroPlanRow.speed >= 0.25 &&
+              engineIntroPlanRow.speed <= 3.0;
+            const rowOverrideTrim = hasRowTrim
+              ? {
+                  startSec: clamp(engineIntroPlanRow.trimStartSec!, 0, Math.max(0, cl.duration - 0.3)),
+                  endSec: clamp(
+                    engineIntroPlanRow.trimEndSec!,
+                    clamp(engineIntroPlanRow.trimStartSec!, 0, Math.max(0, cl.duration - 0.3)) + 0.3,
+                    cl.duration,
+                  ),
+                }
+              : undefined;
+            const rowOverrideSpeed = hasRowSpeed
+              ? round2(clamp(engineIntroPlanRow.speed!, 0.25, 3.0))
+              : undefined;
+            const ev = scoreClipAgainstSpokenSlot(cl, allSlots[si], []);
+            recordAnchorUse(
+              cl.clipIndex,
+              rowOverrideTrim ? (rowOverrideTrim.startSec + rowOverrideTrim.endSec) / 2 : ev.anchorSec,
+            );
+            slotAssignments[si].push({
+              clip: cl,
+              anchorSec: ev.anchorSec,
+              zone: cl.zone || inferZoneFromShotTag(cl.shotTag) || "exterior",
+              shotTag: ev.matchedShotTag ?? cl.shotTag,
+              overrideTrimRange: rowOverrideTrim,
+              overrideSpeed: rowOverrideSpeed,
+              isContinuation: false,
+            });
+          }
+          continue;
+        }
         const ri = slotRow[si];
         if (ri < 0) continue;
         const planRow = planRows[ri];
@@ -4573,11 +4670,14 @@ export function buildAllClipsTimeline(params: {
           const targetEntryOutDur = Math.max(rawPerEntryDur, minPrimaryOutDur);
 
           // Request enough source span up front so a single smooth pass covers `targetEntryOutDur` without duplicate jump cuts.
-          // For `cSlot.isCover` (Engine Intro Cover), NEVER inherit the user's per-row `clip.customSpeed` or
-          // `clip.manualTrimLocked`, otherwise the intro ends too early/late relative to `narratorStartSec` and
-          // shifts Row #1's subtitles!
+          // For `cSlot.isCover` (Engine Intro Cover):
+          // - If the user explicitly set `overrideTrimRange` / `overrideSpeed` on the `engine_intro` shot-plan row,
+          //   HONOR THEIR EXACT TRIM & SPEED VERBATIM!
+          // - Otherwise ignore unrelated `clip.customSpeed` / `clip.manualTrimLocked` (from another row reusing the clip)
+          //   so the auto cover ends right at `narratorStartSec`.
+          const userTrimmedCover = cSlot.isCover && Boolean(entry.overrideTrimRange);
           const entryManualSpeed = cSlot.isCover
-            ? undefined
+            ? entry.overrideSpeed
             : (entry.overrideSpeed ??
               (typeof entry.clip.customSpeed === "number" &&
               Number.isFinite(entry.clip.customSpeed) &&
@@ -4605,11 +4705,12 @@ export function buildAllClipsTimeline(params: {
             anchorKeyframeSec: entry.anchorSec,
             overrideZone: entry.zone,
             overrideShotTag: entry.shotTag,
-            overrideTrimRange: cSlot.isCover ? undefined : entry.overrideTrimRange,
+            overrideTrimRange: entry.overrideTrimRange,
             overrideSpeed: entryManualSpeed,
             isContinuationCut: entry.isContinuation,
             ignoreManualTrim: cSlot.isCover,
             ignoreClipCustomSpeed: cSlot.isCover,
+            forceMutedCover: cSlot.isCover,
             altCropOffset: entry.isContinuation
               ? continuationCounter++ % 2 === 0
                 ? 0.06
@@ -4622,6 +4723,8 @@ export function buildAllClipsTimeline(params: {
           for (const seg of built) {
             if (cSlot.isCover) {
               seg.isEngineIntroCover = true;
+              // Mute original B-roll audio on engine intro cover so the clean Car Engine audio track shines
+              seg.keepOriginalAudio = false;
               const cleanBase = seg.shotLabelBg.replace(/\s*•\s*Детайл$/, "");
               if (!cleanBase.startsWith("🔥")) {
                 seg.shotLabelBg = `🔥 Интро двигател • ${cleanBase}`;
@@ -4631,9 +4734,9 @@ export function buildAllClipsTimeline(params: {
               seg.narrationSlot = ci;
             }
             let rawSpan = Math.max(0.4, seg.endSec - seg.startSec);
-            // If `cSlot.isCover` selected a longer source span than `targetEntryOutDur`, trim cleanly
-            // to `targetEntryOutDur` so the Engine Intro ends at the EXACT millisecond Row #1 starts!
-            if (cSlot.isCover && rawSpan > targetEntryOutDur + 0.05) {
+            // If `cSlot.isCover` selected an auto source span longer than `targetEntryOutDur` (and user did NOT
+            // explicitly lock a custom trim on the engine intro row), trim cleanly to `targetEntryOutDur`!
+            if (cSlot.isCover && !userTrimmedCover && !seg.manualSpeedLocked && rawSpan > targetEntryOutDur + 0.05) {
               seg.endSec = round2(Math.min(entry.clip.duration, seg.startSec + targetEntryOutDur));
               rawSpan = Math.max(0.4, seg.endSec - seg.startSec);
             }
@@ -4682,8 +4785,8 @@ export function buildAllClipsTimeline(params: {
           // (or same-clip fresh slices when locked to a specific detail!) — EXCEPT NEVER duplicate a shot
           // whose [От, До] trim the user explicitly marked manually!
           const hasExplicitEntryTrim =
-            !cSlot.isCover &&
-            (Boolean(entry.overrideTrimRange) || getManualClipTrimBounds(entry.clip) !== null);
+            Boolean(entry.overrideTrimRange) ||
+            (!cSlot.isCover && getManualClipTrimBounds(entry.clip) !== null);
           let rem = hasExplicitEntryTrim ? 0 : targetEntryOutDur - entryAllocatedOut;
           let padGuard = 0;
           const sameZonePool = brollClips.filter(
@@ -5058,7 +5161,16 @@ export function buildAllClipsTimeline(params: {
       }
     }
 
-    const outEnd = round2(Math.min(bodyDurationSec, outStart + soundDur));
+    const hasUserEngineIntroRow = (params.shotPlan || []).some((r) => r.kind === "engine_intro");
+    const introCoverSeg =
+      params.carSoundConfig.placement === "intro_hook" && segments[0]?.isEngineIntroCover
+        ? segments[0]
+        : null;
+    const maxIntroEnd =
+      hasUserEngineIntroRow && introCoverSeg
+        ? Math.max(0.4, introCoverSeg.outEnd)
+        : bodyDurationSec;
+    const outEnd = round2(Math.min(bodyDurationSec, maxIntroEnd, outStart + soundDur));
     // Only pass splice windows downstream when BOTH parts are audible (single-part cuts use srcTrim).
     const spStart = effWindows.kind === "splice" ? effWindows.startup : null;
     const spRev = effWindows.kind === "splice" ? effWindows.rev : null;
@@ -5114,16 +5226,28 @@ export function buildAllClipsTimeline(params: {
     segments[0].narrationSlot === undefined ||
     segments[0].isEngineIntroCover === true ||
     segments[0].audioRole === "car_sound";
-  const hasConfirmedPlan = (params.shotPlan || []).some((r) => r.text.trim().length > 0);
+  const hasConfirmedPlan = (params.shotPlan || []).some(
+    (r) => r.kind !== "engine_intro" && r.text.trim().length > 0,
+  );
+  const hasUserEngineIntroRow = (params.shotPlan || []).some((r) => r.kind === "engine_intro");
+  const userEngineIntroSeg =
+    hasUserEngineIntroRow &&
+    params.carSoundConfig.placement === "intro_hook" &&
+    segments[0]?.isEngineIntroCover
+      ? segments[0]
+      : null;
 
   if (
     carSoundSchedule &&
     params.carSoundConfig.duckCompetingAudio &&
     (hasEngineIntroHead || carSoundSchedule.outStart >= 1.0 || !hasConfirmedPlan)
   ) {
+    const duckEnd = userEngineIntroSeg
+      ? Math.min(round2(carSoundSchedule.outEnd + 0.04), userEngineIntroSeg.outEnd)
+      : round2(carSoundSchedule.outEnd + 0.18);
     narratorDuckWindows.push({
       startSec: Math.max(0, round2(carSoundSchedule.outStart - 0.08)),
-      endSec: round2(carSoundSchedule.outEnd + 0.18),
+      endSec: duckEnd,
       gainLinear: 0.04,
     });
   } else if (!carSoundSchedule && params.carSoundConfig.duckCompetingAudio) {
@@ -5147,7 +5271,9 @@ export function buildAllClipsTimeline(params: {
   let narratorStartSec: number | null = null;
   if (params.voiceConfig.mode !== "human_only" && params.voiceConfig.aiVoiceChoice !== "none") {
     if (carSoundSchedule && carSoundSchedule.outStart < 1.0 && hasEngineIntroHead) {
-      let afterEngine = carSoundSchedule.outEnd + 0.22;
+      let afterEngine = userEngineIntroSeg
+        ? Math.max(carSoundSchedule.outEnd + 0.04, userEngineIntroSeg.outEnd + 0.04)
+        : carSoundSchedule.outEnd + 0.22;
       if (
         params.voiceConfig.mode === "smart_human_first" &&
         speechWindows.length > 0 &&
