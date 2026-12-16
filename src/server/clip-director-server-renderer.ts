@@ -3542,7 +3542,7 @@ async function executeServerClipRenderPipeline(
 
       const activeVision = clipMeta
         ? resolveClipActiveVisionAtTime(clipMeta, seg.startSec)
-        : { zone: "exterior" as PhotoZone, exactBadgeBg: "ЕКСТЕРИОР" };
+        : { zone: "exterior" as PhotoZone, shotTag: undefined, exactBadgeBg: "ЕКСТЕРИОР" };
       const gradeUniforms = resolveEffectiveColorGrade(
         manifest.colorGrade,
         clipMeta || ({
@@ -3558,6 +3558,7 @@ async function executeServerClipRenderPipeline(
           autoHighlightsRecover: 0,
         } as any),
         activeVision.zone,
+        activeVision.shotTag,
       );
 
       // 4a. Optional GPU RIFE 2x AI Optical-Flow Slow-Motion (Google Colab NVIDIA T4 GPU)
@@ -3654,13 +3655,14 @@ async function executeServerClipRenderPipeline(
 
       // 4c. Real 17x17x17 Adobe `.cube` 3D LUT + AMD FidelityFX `cas` Contrast Adaptive Sharpen
       let lutFilePath: string | null = null;
+      const segPresetId = gradeUniforms.presetId || manifest.colorGrade.preset;
       if (gradeUniforms.enabled && proEdit.cinemaLutEnabled && fxCap.hasLut3d) {
         lutFilePath = path.join(stagingDir, `cinema_lut_${String(i).padStart(3, "0")}.cube`);
         const cubeText = generateCinemaCubeLutText(gradeUniforms, {
           size: 17,
-          presetId: manifest.colorGrade.preset,
+          presetId: segPresetId,
           cinemaLutEnabled: true,
-          title: `IS_AUTO_${manifest.colorGrade.preset}_seg_${i}`,
+          title: `IS_AUTO_${segPresetId}_seg_${i}`,
         });
         await fs.writeFile(lutFilePath, cubeText, "utf-8");
       }

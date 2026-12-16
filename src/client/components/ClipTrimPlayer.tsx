@@ -26,7 +26,11 @@ import {
   VolumeX,
   X,
 } from "lucide-react";
-import { resolveClipActiveVisionAtTime } from "../../shared/clip-director-engine";
+import {
+  buildPreviewCssGradeFilter,
+  resolveClipActiveVisionAtTime,
+  type ColorGradeConfig,
+} from "../../shared/clip-director-engine";
 import { formatShortZoneBadge, PHOTO_SHOT_LABELS_BG } from "../../shared/photo-shot-tags";
 import {
   clampShotSpeed,
@@ -230,6 +234,8 @@ export interface ClipTrimPlayerProps {
   onOpenFullPlayer?: () => void;
   /** Called if the live `<video>` element reports a more accurate duration than initial upload analysis. */
   onDurationResolved?: (realDurationSec: number) => void;
+  /** Optional active studio Color Grade config so individual clips preview their unique natural filter live. */
+  colorGrade?: ColorGradeConfig;
   onClose?: () => void;
   collapsed?: boolean;
   onToggleCollapse?: () => void;
@@ -261,11 +267,13 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
   onLoadShotNarration,
   onOpenFullPlayer,
   onDurationResolved,
+  colorGrade,
   onClose,
   collapsed = false,
   onToggleCollapse,
   containerRef,
 }) => {
+  const [previewGradeEnabled, setPreviewGradeEnabled] = useState(true);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const slowMoCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const slowMoSmootherRef = useRef<LiveSlowMoCanvasSmoother | null>(null);
@@ -1265,6 +1273,14 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
     [clip, currentTime],
   );
 
+  // Live unique per-clip natural filter preview (mirrors WebGL/FFmpeg grading on this specific shot)
+  const liveCssGrade = useMemo(() => {
+    if (!colorGrade || !previewGradeEnabled) {
+      return { filter: "none", vignetteOpacity: 0, profileBg: undefined };
+    }
+    return buildPreviewCssGradeFilter(colorGrade, clip, liveVision.zone, liveVision.shotTag);
+  }, [colorGrade, previewGradeEnabled, clip, liveVision.zone, liveVision.shotTag]);
+
   // Distinct AI-recognized keyframe jump moments inside this clip (shown when the clip actually transitions across ≥2 different shots/zones)
   const keyframeJumpPoints = useMemo(() => {
     const kfs = clip.keyframeVisions || [];
@@ -1617,6 +1633,7 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
               playsInline
               preload="metadata"
               poster={clip.thumbDataUrl || undefined}
+              style={liveCssGrade.filter !== "none" ? { filter: liveCssGrade.filter } : undefined}
               onClick={() =>
                 void startPlayback(
                   playMode === "range" ? "range" : shotContext ? "range" : "full",
@@ -1636,6 +1653,7 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
                 pointerEvents: "none",
                 opacity: 0,
                 visibility: "hidden",
+                filter: liveCssGrade.filter !== "none" ? liveCssGrade.filter : undefined,
               }}
             />
 
@@ -1644,11 +1662,42 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
               <span className={`clip-trim-hud-vision ${isInterior ? "interior" : "exterior"}`}>
                 {isInterior ? "🛋️" : "☀"} #{clip.clipIndex + 1} • {liveVision.exactBadgeBg || clipBadgeTitle}
               </span>
-              <span className={`clip-trim-hud-time ${playheadInsideSelection ? "inside" : "outside"}`}>
-                <span className="clip-trim-hud-dot" />
-                {formatSecClock(currentTime)} / {formatSecClock(safeDur)}
-                {Math.abs(effectiveSpeed - 1.0) >= 0.04 ? ` • ${effectiveSpeed.toFixed(2).replace(/\.?0+$/, "")}×` : ""}
-              </span>
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                {colorGrade && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setPreviewGradeEnabled((v) => !v);
+                    }}
+                    title={
+                      previewGradeEnabled
+                        ? `Уникален филтър активен (${liveCssGrade.profileBg || "Естествен Жив & Ясен"}) — кликни за оригинал`
+                        : "Показва оригинала без филтър — кликни за уникалния филтър"
+                    }
+                    style={{
+                      background: previewGradeEnabled
+                        ? "rgba(16, 185, 129, 0.24)"
+                        : "rgba(15, 23, 42, 0.72)",
+                      border: `1px solid ${previewGradeEnabled ? "rgba(52, 211, 153, 0.65)" : "rgba(148, 163, 184, 0.4)"}`,
+                      color: "#f8fafc",
+                      borderRadius: 999,
+                      padding: "2px 8px",
+                      fontSize: 11,
+                      fontWeight: 600,
+                      cursor: "pointer",
+                      backdropFilter: "blur(6px)",
+                    }}
+                  >
+                    🎨 {previewGradeEnabled ? "Филтър" : "Оригинал"}
+                  </button>
+                )}
+                <span className={`clip-trim-hud-time ${playheadInsideSelection ? "inside" : "outside"}`}>
+                  <span className="clip-trim-hud-dot" />
+                  {formatSecClock(currentTime)} / {formatSecClock(safeDur)}
+                  {Math.abs(effectiveSpeed - 1.0) >= 0.04 ? ` • ${effectiveSpeed.toFixed(2).replace(/\.?0+$/, "")}×` : ""}
+                </span>
+              </div>
             </div>
 
             {/* Click-to-Play center cue when paused */}

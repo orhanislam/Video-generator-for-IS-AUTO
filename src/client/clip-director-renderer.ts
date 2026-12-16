@@ -4399,7 +4399,12 @@ export async function tryRenderWebCodecsMp4(
         const stabTransform = segStabTraj ? sampleStabilizedFrameTransform(segStabTraj, stabSampleT) : null;
 
         const activeVision = resolveClipActiveVisionAtTime(clip, srcT);
-        const gradeUniforms = resolveEffectiveColorGrade(input.colorGrade, clip, activeVision.zone);
+        const gradeUniforms = resolveEffectiveColorGrade(
+          input.colorGrade,
+          clip,
+          activeVision.zone,
+          activeVision.shotTag,
+        );
         const frameBlur = computeClientFrameMotionBlur({
           proEdit,
           seg,
@@ -4421,7 +4426,7 @@ export async function tryRenderWebCodecsMp4(
           gradeUniforms,
           cinemaLutOptions: {
             enabled: proEdit.cinemaLutEnabled,
-            presetId: input.colorGrade.preset,
+            presetId: gradeUniforms.presetId || input.colorGrade.preset,
             motionBlurVecUv: frameBlur.motionBlurVecUv,
           },
           temporalShutterAlpha: frameBlur.temporalShutterAlpha,
@@ -5079,7 +5084,12 @@ export async function renderFallbackMediaRecorder(
     const stabTransform = segStabTraj ? sampleStabilizedFrameTransform(segStabTraj, stabSampleT) : null;
 
     const activeVision = resolveClipActiveVisionAtTime(clip, srcT);
-    const gradeUniforms = resolveEffectiveColorGrade(input.colorGrade, clip, activeVision.zone);
+    const gradeUniforms = resolveEffectiveColorGrade(
+      input.colorGrade,
+      clip,
+      activeVision.zone,
+      activeVision.shotTag,
+    );
     const frameBlur = computeClientFrameMotionBlur({
       proEdit,
       seg,
@@ -5101,7 +5111,7 @@ export async function renderFallbackMediaRecorder(
       gradeUniforms,
       cinemaLutOptions: {
         enabled: proEdit.cinemaLutEnabled,
-        presetId: input.colorGrade.preset,
+        presetId: gradeUniforms.presetId || input.colorGrade.preset,
         motionBlurVecUv: frameBlur.motionBlurVecUv,
       },
       temporalShutterAlpha: frameBlur.temporalShutterAlpha,

@@ -21,12 +21,13 @@ import {
   X,
 } from "lucide-react";
 import {
+  buildPreviewCssGradeFilter,
   evaluateCinemaSpeedRamp,
   IS_AUTO_DEALER,
   resolveClipActiveVisionAtTime,
-  resolveEffectiveColorGrade,
   resolveEffectiveCarSoundWindows,
   type CarSoundConfig,
+  type ClipOpticalSummary,
   type ColorGradeConfig,
   type DirectorCutSegment,
   type UnifiedRenderTimeline,
@@ -125,22 +126,9 @@ function buildCssGradeFilter(
   grade: ColorGradeConfig,
   clip: LoadedDirectorClip | undefined,
   zone: "exterior" | "interior",
+  shotTag?: ClipOpticalSummary["shotTag"] | null,
 ): { filter: string; vignetteOpacity: number } {
-  const u = resolveEffectiveColorGrade(grade, clip ?? null, zone);
-  if (!u.enabled) return { filter: "none", vignetteOpacity: 0 };
-  const brightness = clamp(1 + u.exposure * 0.52 + u.shadows * 0.14 + u.highlights * 0.06, 0.72, 1.38);
-  const contrast = clamp(u.contrast + u.clarity * 0.14 + u.filmicScurve * 0.06, 0.78, 1.45);
-  const saturate = clamp(u.saturation + u.vibrance * 0.35, 0.65, 1.55);
-  const sepia = u.temperature > 0.04 ? clamp(u.temperature * 0.22, 0, 0.22) : 0;
-  const hueRot = u.temperature < -0.04 ? clamp(u.temperature * 14, -12, 0) : 0;
-  const parts = [
-    `brightness(${brightness.toFixed(3)})`,
-    `contrast(${contrast.toFixed(3)})`,
-    `saturate(${saturate.toFixed(3)})`,
-  ];
-  if (sepia > 0.005) parts.push(`sepia(${sepia.toFixed(3)})`);
-  if (Math.abs(hueRot) > 0.2) parts.push(`hue-rotate(${hueRot.toFixed(1)}deg)`);
-  return { filter: parts.join(" "), vignetteOpacity: clamp(u.vignette * 0.9, 0, 0.55) };
+  return buildPreviewCssGradeFilter(grade, clip ?? null, zone, shotTag);
 }
 
 function findActiveSubtitleChunk(
@@ -1372,9 +1360,10 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
   const activeZone: "exterior" | "interior" =
     activeVision?.zone === "interior" || activeSeg?.zone === "interior" ? "interior" : "exterior";
 
+  const activeShotTag = activeVision?.shotTag || activeSeg?.shotTag || null;
   const cssGrade = useMemo(
-    () => buildCssGradeFilter(colorGrade, activeClip, activeZone),
-    [activeClip, activeZone, colorGrade],
+    () => buildCssGradeFilter(colorGrade, activeClip, activeZone, activeShotTag),
+    [activeClip, activeZone, activeShotTag, colorGrade],
   );
 
   // Compute the 0-based spoken slot ordinal matching `buildShotLockedNarratorSchedule`'s `slotIndex`

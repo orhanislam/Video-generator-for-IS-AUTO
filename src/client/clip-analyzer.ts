@@ -415,6 +415,8 @@ function measureFramePixelsAndSpatialZones(img: ImageData): {
   p95: number;
   saturation: number;
   warmth: number;
+  tint: number;
+  chromaticRatio: number;
   sharpness: number;
   centerX: number;
   centerY: number;
@@ -429,6 +431,9 @@ function measureFramePixelsAndSpatialZones(img: ImageData): {
   let sumL = 0;
   let sumSat = 0;
   let sumWarm = 0;
+  let sumTint = 0;
+  let midToneCnt = 0;
+  let chromaticMidCnt = 0;
 
   const topEndRow = Math.max(1, Math.floor(height * 0.24));
   const midEndRow = Math.max(topEndRow + 1, Math.floor(height * 0.7));
@@ -493,6 +498,11 @@ function measureFramePixelsAndSpatialZones(img: ImageData): {
       const sat = mx > 0 ? ((mx - mn) / mx) * 255 : 0;
       sumSat += sat;
       sumWarm += r - b;
+      sumTint += g - 0.5 * (r + b);
+      if (lum >= 26 && lum <= 236) {
+        midToneCnt++;
+        if (sat >= 42) chromaticMidCnt++;
+      }
 
       if (lum < 46) darkCabinCnt++;
 
@@ -667,6 +677,8 @@ function measureFramePixelsAndSpatialZones(img: ImageData): {
     p95: percentile(sortedL, 95),
     saturation: meanSat,
     warmth: sumWarm / total,
+    tint: sumTint / total,
+    chromaticRatio: chromaticMidCnt / Math.max(1, midToneCnt),
     sharpness: sharpSum / Math.max(1, (width * height) / 4),
     centerX,
     centerY,
@@ -872,6 +884,8 @@ export async function analyzeUploadedClip(
   const p95s: number[] = [];
   const sats: number[] = [];
   const warms: number[] = [];
+  const tints: number[] = [];
+  const chroms: number[] = [];
   const sharps: number[] = [];
   const cxs: number[] = [];
   const cys: number[] = [];
@@ -926,6 +940,8 @@ export async function analyzeUploadedClip(
       p95s.push(fm.p95);
       sats.push(fm.saturation);
       warms.push(fm.warmth);
+      tints.push(fm.tint);
+      chroms.push(fm.chromaticRatio);
       sharps.push(fm.sharpness);
       cxs.push(fm.centerX);
       cys.push(fm.centerY);
@@ -1013,23 +1029,35 @@ export async function analyzeUploadedClip(
 
   const qualityTimeline = buildNormalizedQualityTimeline(rawQualitySamples);
   const meanLuma = Math.round(avg(lumas) * 10) / 10;
+  const stdLuma = Math.round(avg(stds) * 10) / 10;
   const p5Luma = Math.round(avg(p5s) * 10) / 10;
   const p95Luma = Math.round(avg(p95s) * 10) / 10;
+  const meanSaturation = Math.round(avg(sats) * 10) / 10;
   const warmthBias = Math.round(avg(warms) * 10) / 10;
+  const tintBias = Math.round(avg(tints) * 10) / 10;
+  const chromaticRatio = Math.round(avg(chroms) * 1000) / 1000;
+  const sharpnessScore = Math.round(med(sharps) * 10) / 10;
   const rawCenterX = Math.round(med(cxs) * 1000) / 1000;
   const rawCenterY = Math.round(med(cys) * 1000) / 1000;
   const subjectWidthRatio = Math.round(med(wrs) * 1000) / 1000;
   const needsVisualFrameRefresh =
     sampledWhileHidden && maxFrameLuma <= 2.5 && maxFrameStd <= 1.5;
 
+  const visionSummary = summarizeClipKeyframesVision(heuristicKeyframes);
+
   const autoMatch = computePerClipAutoMatch({
     meanLuma,
+    stdLuma,
     p5Luma,
     p95Luma,
+    meanSaturation,
     warmthBias,
+    tintBias,
+    chromaticRatio,
+    sharpnessScore,
+    zone: visionSummary.zone,
+    shotTag: visionSummary.shotTag,
   });
-
-  const visionSummary = summarizeClipKeyframesVision(heuristicKeyframes);
 
   const vad = decodedAudio
     ? detectSpeechIntervalsFromSamples(decodedAudio.monoSamples, decodedAudio.sampleRate)
@@ -1113,12 +1141,14 @@ export async function analyzeUploadedClip(
     height: h,
     orientation,
     meanLuma,
-    stdLuma: Math.round(avg(stds) * 10) / 10,
+    stdLuma,
     p5Luma,
     p95Luma,
-    meanSaturation: Math.round(avg(sats) * 10) / 10,
+    meanSaturation,
     warmthBias,
-    sharpnessScore: Math.round(med(sharps) * 10) / 10,
+    tintBias,
+    chromaticRatio,
+    sharpnessScore,
     subjectCenterX: bestSub.cropXRatio,
     subjectCenterY: bestSub.cropYRatio,
     subjectWidthRatio,
@@ -1322,6 +1352,15 @@ export async function reanalyzeRestoredClipMetadata(
     }> = [];
     const heuristicKeyframes: ClipKeyframeVision[] = [];
     const keyframeAssets: SampledKeyframeAsset[] = [];
+    const rLumas: number[] = [];
+    const rStds: number[] = [];
+    const rP5s: number[] = [];
+    const rP95s: number[] = [];
+    const rSats: number[] = [];
+    const rWarms: number[] = [];
+    const rTints: number[] = [];
+    const rChroms: number[] = [];
+    const rSharps: number[] = [];
     const cxs: number[] = [];
     const cys: number[] = [];
     let bestHeroScore = -1e9;
@@ -1338,6 +1377,15 @@ export async function reanalyzeRestoredClipMetadata(
         const fm = measureFramePixelsAndSpatialZones(wctx.getImageData(0, 0, sw, sh));
         const motionScore = computeBlockMotionScore(prevGrid, fm.gridLuma);
         prevGrid = fm.gridLuma;
+        rLumas.push(fm.luma);
+        rStds.push(fm.std);
+        rP5s.push(fm.p5);
+        rP95s.push(fm.p95);
+        rSats.push(fm.saturation);
+        rWarms.push(fm.warmth);
+        rTints.push(fm.tint);
+        rChroms.push(fm.chromaticRatio);
+        rSharps.push(fm.sharpness);
         cxs.push(fm.centerX);
         cys.push(fm.centerY);
         rawSamples.push({
@@ -1378,6 +1426,48 @@ export async function reanalyzeRestoredClipMetadata(
       }
     } finally {
       releaseVideoElementDecoder(video, url);
+    }
+
+    if (rLumas.length > 0) {
+      const avgArr = (a: number[]) => a.reduce((x, y) => x + y, 0) / Math.max(1, a.length);
+      const medArr = (a: number[]) => {
+        const s = [...a].sort((x, y) => x - y);
+        return s[Math.floor(s.length / 2)] ?? 0;
+      };
+      const meanLuma = Math.round(avgArr(rLumas) * 10) / 10;
+      const stdLuma = Math.round(avgArr(rStds) * 10) / 10;
+      const p5Luma = Math.round(avgArr(rP5s) * 10) / 10;
+      const p95Luma = Math.round(avgArr(rP95s) * 10) / 10;
+      const meanSaturation = Math.round(avgArr(rSats) * 10) / 10;
+      const warmthBias = Math.round(avgArr(rWarms) * 10) / 10;
+      const tintBias = Math.round(avgArr(rTints) * 10) / 10;
+      const chromaticRatio = Math.round(avgArr(rChroms) * 1000) / 1000;
+      const sharpnessScore = Math.round(medArr(rSharps) * 10) / 10;
+      patch.meanLuma = meanLuma;
+      patch.stdLuma = stdLuma;
+      patch.p5Luma = p5Luma;
+      patch.p95Luma = p95Luma;
+      patch.meanSaturation = meanSaturation;
+      patch.warmthBias = warmthBias;
+      patch.tintBias = tintBias;
+      patch.chromaticRatio = chromaticRatio;
+      patch.sharpnessScore = sharpnessScore;
+      Object.assign(
+        patch,
+        computePerClipAutoMatch({
+          meanLuma,
+          stdLuma,
+          p5Luma,
+          p95Luma,
+          meanSaturation,
+          warmthBias,
+          tintBias,
+          chromaticRatio,
+          sharpnessScore,
+          zone: clip.zone,
+          shotTag: clip.shotTag,
+        }),
+      );
     }
 
     if (keyframeAssets.length > 0) {

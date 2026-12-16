@@ -46,7 +46,8 @@ const FRAGMENT_SHADER_SRC = `
   uniform float u_skinProtect;
   uniform float u_splitX; // -1 = full graded, 0..1 = left original / right graded
   uniform float u_cinemaLutAmt; // 0 = off, 0..1 = automotive selective color sculpting strength
-  uniform float u_tealShift; // sky hue shift (-0.048 teal-orange, -0.018 luxury)
+  uniform float u_tealShift; // sky hue shift (0 in natural mode, -0.048 teal-orange, -0.018 luxury)
+  uniform float u_naturalMode; // 1.0 for natural_vivid_clear / natural_auto_fix, 0.0 for cinema looks
   uniform vec2 u_motionBlurVec; // directional 180°/270° shutter half-vector in UV space (0,0 = off)
 
   float getLuma(vec3 c) {
@@ -218,23 +219,34 @@ const FRAGMENT_SHADER_SRC = `
     float l3 = getLuma(col);
     col = clamp(mix(vec3(l3), col, totalSat), 0.0, 1.0);
 
-    // 7.5 Automotive Cinema 3D-LUT Selective Hue Sculpting (matches server .cube 3D LUT 1:1!)
+    // 7.5 Automotive Natural Vivid & Cinema 3D-LUT Selective Hue Sculpting (matches server .cube 3D LUT 1:1!)
     if (u_cinemaLutAmt > 0.01) {
       vec3 hsv = rgbToHsv(col);
       float chromaGate = smoothstep(0.14, 0.36, hsv.y) * smoothstep(0.08, 0.22, hsv.z) * (1.0 - skinMask * 0.85);
       if (chromaGate > 0.005) {
+        float greenSatCut = mix(0.22, 0.14, u_naturalMode);
+        float greenValCut = mix(0.06, 0.03, u_naturalMode);
+        float greenHueNudge = mix(0.015, 0.008, u_naturalMode);
         float greenMask = max(0.0, 1.0 - hueDist(hsv.x, 0.31) / 0.13) * chromaGate;
-        hsv.y *= 1.0 - 0.22 * u_cinemaLutAmt * greenMask;
-        hsv.z *= 1.0 - 0.06 * u_cinemaLutAmt * greenMask;
-        hsv.x += 0.015 * u_cinemaLutAmt * greenMask;
+        hsv.y *= 1.0 - greenSatCut * u_cinemaLutAmt * greenMask;
+        hsv.z *= 1.0 - greenValCut * u_cinemaLutAmt * greenMask;
+        hsv.x += greenHueNudge * u_cinemaLutAmt * greenMask;
 
+        float blueSatBoost = mix(0.08, 0.12, u_naturalMode);
+        float blueValDepth = mix(0.05, 0.03, u_naturalMode);
         float blueMask = max(0.0, 1.0 - hueDist(hsv.x, 0.61) / 0.11) * chromaGate;
         hsv.x += u_tealShift * u_cinemaLutAmt * blueMask;
-        hsv.y = clamp(hsv.y * (1.0 + 0.08 * u_cinemaLutAmt * blueMask), 0.0, 1.0);
-        hsv.z *= 1.0 - 0.05 * u_cinemaLutAmt * blueMask;
+        hsv.y = clamp(hsv.y * (1.0 + blueSatBoost * u_cinemaLutAmt * blueMask), 0.0, 1.0);
+        hsv.z *= 1.0 - blueValDepth * u_cinemaLutAmt * blueMask;
 
+        float redBoost = mix(0.12, 0.15, u_naturalMode);
         float redMask = max(0.0, 1.0 - hueDist(hsv.x, 0.0) / 0.075) * chromaGate;
-        hsv.y = clamp(hsv.y * (1.0 + 0.12 * u_cinemaLutAmt * redMask), 0.0, 1.0);
+        hsv.y = clamp(hsv.y * (1.0 + redBoost * u_cinemaLutAmt * redMask), 0.0, 1.0);
+
+        if (u_naturalMode > 0.5) {
+          float warmMask = max(0.0, 1.0 - hueDist(hsv.x, 0.11) / 0.065) * chromaGate * (1.0 - skinMask * 0.92);
+          hsv.y = clamp(hsv.y * (1.0 + 0.10 * u_cinemaLutAmt * warmMask), 0.0, 1.0);
+        }
 
         col = clamp(hsvToRgb(vec3(fract(hsv.x + 1.0), clamp(hsv.y, 0.0, 1.0), clamp(hsv.z, 0.0, 1.0))), 0.0, 1.0);
       }
@@ -354,6 +366,7 @@ export class WebGlColorGrader {
         "u_splitX",
         "u_cinemaLutAmt",
         "u_tealShift",
+        "u_naturalMode",
         "u_motionBlurVec",
       ];
       for (const n of names) {
@@ -488,19 +501,28 @@ export class WebGlColorGrader {
     gl.uniform1f(this.uniforms.u_skinProtect, grade.skinProtection ? 1 : 0);
     gl.uniform1f(this.uniforms.u_splitX, splitX);
 
-    const lutEnabled = cinemaLutOptions?.enabled !== false && cinemaLutOptions?.presetId !== "none";
-    const pid = cinemaLutOptions?.presetId || "luxury_auto_cinema";
+    const pid = grade.presetId || cinemaLutOptions?.presetId || "natural_vivid_clear";
+    const lutEnabled = cinemaLutOptions?.enabled !== false && pid !== "none";
+    const isNatural = pid === "natural_vivid_clear" || pid === "natural_auto_fix";
     const lutAmt = !lutEnabled
       ? 0
-      : pid === "natural_auto_fix"
-        ? 0.35
-        : pid === "clean_showroom_daylight"
-          ? 0.55
-          : 0.85;
-    const tealShift =
-      pid === "teal_orange_commercial" ? -0.048 : pid === "dark_matte_stealth" ? -0.022 : -0.018;
+      : pid === "natural_vivid_clear"
+        ? 0.72
+        : pid === "natural_auto_fix"
+          ? 0.42
+          : pid === "clean_showroom_daylight"
+            ? 0.55
+            : 0.85;
+    const tealShift = isNatural
+      ? 0
+      : pid === "teal_orange_commercial"
+        ? -0.048
+        : pid === "dark_matte_stealth"
+          ? -0.022
+          : -0.018;
     gl.uniform1f(this.uniforms.u_cinemaLutAmt, lutAmt);
     gl.uniform1f(this.uniforms.u_tealShift, tealShift);
+    gl.uniform1f(this.uniforms.u_naturalMode, isNatural ? 1 : 0);
 
     const mbRaw = cinemaLutOptions?.motionBlurVecUv;
     const mbX = mbRaw && Number.isFinite(mbRaw[0]) ? Math.max(-0.022, Math.min(0.022, mbRaw[0])) : 0;
@@ -782,11 +804,14 @@ export function applyFastNativeCanvas2dVideoGrade(
   );
   const contrastPct = Math.max(
     82,
-    Math.min(126, Math.round(grade.contrast * (1 + 0.045 * grade.filmicScurve) * 100)),
+    Math.min(
+      130,
+      Math.round(grade.contrast * (1 + 0.045 * grade.filmicScurve + grade.clarity * 0.1) * 100),
+    ),
   );
   const satPct = Math.max(
     70,
-    Math.min(138, Math.round((grade.saturation + grade.vibrance * 0.42) * 100)),
+    Math.min(142, Math.round((grade.saturation + grade.vibrance * 0.45) * 100)),
   );
 
   dstCtx.save();

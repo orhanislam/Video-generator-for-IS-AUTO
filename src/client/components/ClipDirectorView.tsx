@@ -66,6 +66,7 @@ import {
   DEFAULT_COLOR_GRADE_CONFIG,
   DEFAULT_VOICE_MIX_CONFIG,
   enforceStartupBeforeRevClipOrder,
+  hasCustomClipGradeOverride,
   matchCarListingsFromHints,
   resolveEffectiveColorGrade,
   selectBestClipSubwindow,
@@ -80,6 +81,7 @@ import {
   type ClipBackgroundAudioConfig,
   type ColorGradeConfig,
   type ColorGradePresetId,
+  type PerClipGradeOverride,
   type VoiceMixConfig,
   type VoiceMixMode,
 } from "../../shared/clip-director-engine";
@@ -266,6 +268,7 @@ interface ClipDirectorViewProps {
 }
 
 const PRESET_ORDER: ColorGradePresetId[] = [
+  "natural_vivid_clear",
   "luxury_auto_cinema",
   "teal_orange_commercial",
   "dark_matte_stealth",
@@ -528,6 +531,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   const [colorGrade, setColorGrade] = useState<ColorGradeConfig>(DEFAULT_COLOR_GRADE_CONFIG);
   const [splitRatio, setSplitRatio] = useState(0.48);
   const [showFineGradeSliders, setShowFineGradeSliders] = useState(false);
+  const [gradeEditScope, setGradeEditScope] = useState<"all" | "clip">("all");
   const gradePreviewCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const sharedGraderRef = useRef<WebGlColorGrader | null>(null);
 
@@ -1493,26 +1497,34 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   const activePreviewClip =
     clips.find((c) => c.clipIndex === previewClipIdx) || clips[0] || null;
 
-  useEffect(() => {
-    const target = gradePreviewCanvasRef.current;
-    if (!target || !activePreviewClip) return;
-    if (!sharedGraderRef.current) {
-      sharedGraderRef.current = new WebGlColorGrader(target.width, target.height);
-    }
-    const resolved = resolveEffectiveColorGrade(
+  const activePreviewResolvedGrade = useMemo(() => {
+    if (!activePreviewClip) return null;
+    return resolveEffectiveColorGrade(
       colorGrade,
       activePreviewClip,
       activePreviewClip.zone,
+      activePreviewClip.shotTag,
     );
+  }, [activePreviewClip, colorGrade]);
+
+  useEffect(() => {
+    const target = gradePreviewCanvasRef.current;
+    if (!target || !activePreviewClip || !activePreviewResolvedGrade) return;
+    if (!sharedGraderRef.current) {
+      sharedGraderRef.current = new WebGlColorGrader(target.width, target.height);
+    }
     renderGradeSplitPreview(
       activePreviewClip.heroCanvas,
       target,
-      resolved,
+      activePreviewResolvedGrade,
       splitRatio,
       sharedGraderRef.current,
-      { enabled: proEdit.cinemaLutEnabled, presetId: colorGrade.preset },
+      {
+        enabled: proEdit.cinemaLutEnabled,
+        presetId: activePreviewResolvedGrade.presetId || colorGrade.preset,
+      },
     );
-  }, [activePreviewClip, colorGrade, splitRatio, proEdit.cinemaLutEnabled]);
+  }, [activePreviewClip, activePreviewResolvedGrade, colorGrade.preset, splitRatio, proEdit.cinemaLutEnabled]);
 
   // Redraw car engine waveform + Startup & Gas markers whenever buffer or config changes
   useEffect(() => {
@@ -5064,6 +5076,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                           clips={clips}
                           activeClipIndex={activePreviewClip.clipIndex}
                           onSelectClipIndex={(idx) => setPreviewClipIdx(idx)}
+                          colorGrade={colorGrade}
                           trimStartSec={
                             isDockedManualTrim
                               ? activePreviewClip.trimStartSec
@@ -5431,22 +5444,31 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
             </div>
           </section>
 
-          {/* 3. PROFESSIONAL COLOR GRADING STUDIO (WebGL2 Cinema + Interior Cabin Lift) */}
+          {/* 3. PROFESSIONAL COLOR GRADING STUDIO (Per-Clip Unique Natural Vivid & Clear Calibration) */}
           <section className="panel">
             <div className="panel-header">
               <div>
                 <h2 style={{ display: "flex", alignItems: "center", gap: 8 }}>
                   <Palette size={17} style={{ color: "var(--brand-crimson)" }} />
-                  3. Професионален Color Grading (WebGL2 Cinema + Интериор Баланс)
+                  3. Професионален Color Grading (Уникален естествен филтър за всеки кадър)
                 </h2>
                 <p>
-                  ACES Filmic S-Curve, 3-Way Split Toning, защита на кожата и автоматично просветляване на тъмните сенки в интериора
+                  Всеки отделен клип се калибрира уникално по светлина, мъгла, цвят и острота — естествена картина с изпъкващ чист цвят и висока яснота
                 </p>
               </div>
               <button
                 type="button"
                 className="btn btn-ghost btn-sm"
-                onClick={() => setColorGrade(DEFAULT_COLOR_GRADE_CONFIG)}
+                onClick={() => {
+                  setColorGrade(DEFAULT_COLOR_GRADE_CONFIG);
+                  if (clipsRef.current.some((c) => hasCustomClipGradeOverride(c.customGradeOverride))) {
+                    const cleared = clipsRef.current.map((c) =>
+                      c.customGradeOverride ? { ...c, customGradeOverride: undefined } : c,
+                    );
+                    clipsRef.current = cleared;
+                    setClips(cleared);
+                  }
+                }}
               >
                 <RotateCcw size={13} /> Нулирай
               </button>
@@ -5485,17 +5507,26 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                       ({activePreviewClip.zone === "interior" ? "🛋️ ИНТЕРИОР" : "☀ ЕКСТЕРИОР"} — плъзни за ПРЕДИ / СЛЕД)
                     </span>
                     {clips.length > 1 && (
-                      <div style={{ display: "flex", gap: 4 }}>
-                        {clips.map((c, idx) => (
-                          <button
-                            key={c.clipId}
-                            type="button"
-                            className={`btn btn-sm ${previewClipIdx === idx ? "btn-primary" : "btn-ghost"}`}
-                            onClick={() => setPreviewClipIdx(idx)}
-                          >
-                            К{idx + 1} {c.zone === "interior" ? "🛋️" : "☀"}
-                          </button>
-                        ))}
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+                        {clips.map((c, idx) => {
+                          const hasCustom = hasCustomClipGradeOverride(c.customGradeOverride);
+                          return (
+                            <button
+                              key={c.clipId}
+                              type="button"
+                              className={`btn btn-sm ${previewClipIdx === idx ? "btn-primary" : "btn-ghost"}`}
+                              onClick={() => setPreviewClipIdx(idx)}
+                              title={
+                                hasCustom
+                                  ? `Клип #${idx + 1} има персонална филтър настройка`
+                                  : c.autoGradeProfileBg || `Клип #${idx + 1}`
+                              }
+                            >
+                              К{idx + 1} {c.zone === "interior" ? "🛋️" : "☀"}
+                              {hasCustom ? " ★" : ""}
+                            </button>
+                          );
+                        })}
                       </div>
                     )}
                   </div>
@@ -5509,7 +5540,12 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                     />
                     <span className="split-badge left">ПРЕДИ (ОРИГИНАЛ)</span>
                     <span className="split-badge right">
-                      СЛЕД ({COLOR_GRADE_PRESETS[colorGrade.preset].nameBg})
+                      СЛЕД (
+                      {
+                        COLOR_GRADE_PRESETS[activePreviewResolvedGrade?.presetId || colorGrade.preset]
+                          .nameBg
+                      }
+                      )
                     </span>
                     <div
                       className="split-divider-line"
@@ -5525,10 +5561,60 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                       className="split-range-overlay"
                     />
                   </div>
+
+                  {activePreviewResolvedGrade && activePreviewResolvedGrade.enabled && (
+                    <div
+                      style={{
+                        display: "flex",
+                        flexWrap: "wrap",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        padding: "8px 10px",
+                        borderRadius: 8,
+                        background: "rgba(16, 185, 129, 0.08)",
+                        border: "1px solid rgba(16, 185, 129, 0.28)",
+                        fontSize: 11.5,
+                      }}
+                    >
+                      <span style={{ color: "var(--text-primary)", fontWeight: 600 }}>
+                        🎯 Клип #{activePreviewClip.clipIndex + 1}:{" "}
+                        <span style={{ color: "var(--status-emerald)" }}>
+                          {activePreviewResolvedGrade.autoGradeProfileBg ||
+                            "Уникална естествена калибрация"}
+                        </span>
+                        {hasCustomClipGradeOverride(activePreviewClip.customGradeOverride)
+                          ? " • ★ Персонална настройка"
+                          : ""}
+                      </span>
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 6, color: "var(--text-secondary)" }}>
+                        <span>
+                          Експ:{" "}
+                          <strong>
+                            {activePreviewResolvedGrade.exposure >= 0 ? "+" : ""}
+                            {activePreviewResolvedGrade.exposure.toFixed(2)}
+                          </strong>
+                        </span>
+                        <span>
+                          Контраст: <strong>{Math.round(activePreviewResolvedGrade.contrast * 100)}%</strong>
+                        </span>
+                        <span>
+                          Жив цвят:{" "}
+                          <strong>
+                            {activePreviewResolvedGrade.vibrance >= 0 ? "+" : ""}
+                            {Math.round(activePreviewResolvedGrade.vibrance * 100)}%
+                          </strong>
+                        </span>
+                        <span>
+                          Яснота: <strong>{Math.round(activePreviewResolvedGrade.clarity * 100)}%</strong>
+                        </span>
+                      </div>
+                    </div>
+                  )}
                 </div>
               ) : (
                 <div className="alert-banner info" style={{ fontSize: 12.5 }}>
-                  Качете клипове в Стъпка 2, за да видите в реално време интерактивното ПРЕДИ / СЛЕД сравнение на Color Grading-а.
+                  Качете клипове в Стъпка 2, за да видите в реално време интерактивното ПРЕДИ / СЛЕД сравнение и уникалната калибрация за всеки кадър.
                 </div>
               )}
 
@@ -5557,7 +5643,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                       setColorGrade((prev) => ({ ...prev, autoMatchClips: e.target.checked }))
                     }
                   />
-                  <span>Авто-изравняване + Интериор сенки</span>
+                  <span>🎯 Уникална авто-настройка за всеки кадър</span>
                 </label>
               </div>
 
@@ -5570,42 +5656,142 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                 <Sliders size={14} />{" "}
                 {showFineGradeSliders
                   ? "Скрий фините настройки"
-                  : "Фини Pro настройки (Сенки Салон, Светлини, Clarity, Винетка)"}
+                  : "Фини Pro настройки (Общи или Уникални за конкретен кадър)"}
               </button>
 
               {showFineGradeSliders && (
-                <div className="fine-sliders-grid">
-                  {(
-                    [
-                      { key: "exposureOffset", label: "Експозиция", min: -40, max: 40, scale: 100 },
-                      { key: "contrastOffset", label: "Контраст", min: -25, max: 25, scale: 100 },
-                      { key: "shadowsOffset", label: "Сенки (Салон/Джанти)", min: -45, max: 45, scale: 100 },
-                      { key: "highlightsOffset", label: "Светлини (Небе/Боя)", min: -45, max: 45, scale: 100 },
-                      { key: "temperatureOffset", label: "Топлина (WB)", min: -45, max: 45, scale: 100 },
-                      { key: "vibranceOffset", label: "Живост (Vibrance)", min: -35, max: 40, scale: 100 },
-                      { key: "clarityOffset", label: "Острота (Clarity)", min: -30, max: 40, scale: 100 },
-                      { key: "vignetteOffset", label: "Кино Винетка", min: -20, max: 30, scale: 100 },
-                    ] as const
-                  ).map((sl) => (
-                    <label key={sl.key} className="slider-control">
-                      <div className="slider-head">
-                        <span>{sl.label}</span>
-                        <strong>{Math.round((colorGrade[sl.key] as number) * sl.scale)}</strong>
+                <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  {activePreviewClip && (
+                    <div
+                      style={{
+                        display: "flex",
+                        flexWrap: "wrap",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        padding: "8px 10px",
+                        borderRadius: 8,
+                        background: "var(--bg-input)",
+                        border: "1px solid var(--border-subtle)",
+                      }}
+                    >
+                      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+                        <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>Обхват:</span>
+                        <button
+                          type="button"
+                          className={`role-chip ${gradeEditScope === "all" ? "active" : ""}`}
+                          onClick={() => setGradeEditScope("all")}
+                        >
+                          🌐 Всички клипове
+                        </button>
+                        <button
+                          type="button"
+                          className={`role-chip ${gradeEditScope === "clip" ? "active" : ""}`}
+                          onClick={() => setGradeEditScope("clip")}
+                        >
+                          🎯 Само Клип #{activePreviewClip.clipIndex + 1} (уникално)
+                        </button>
                       </div>
-                      <input
-                        type="range"
-                        min={sl.min}
-                        max={sl.max}
-                        value={Math.round((colorGrade[sl.key] as number) * sl.scale)}
-                        onChange={(e) =>
-                          setColorGrade((prev) => ({
-                            ...prev,
-                            [sl.key]: Number(e.target.value) / sl.scale,
-                          }))
-                        }
-                      />
-                    </label>
-                  ))}
+
+                      {gradeEditScope === "clip" && (
+                        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+                          <select
+                            className="form-select"
+                            style={{ width: "auto", padding: "4px 8px", fontSize: 12 }}
+                            value={activePreviewClip.customGradeOverride?.preset || ""}
+                            onChange={(e) => {
+                              const nextPreset = (e.target.value || undefined) as
+                                | ColorGradePresetId
+                                | undefined;
+                              const nextOv: PerClipGradeOverride = {
+                                ...(activePreviewClip.customGradeOverride || {}),
+                                preset: nextPreset,
+                              };
+                              updateClip(activePreviewClip.clipIndex, {
+                                customGradeOverride: hasCustomClipGradeOverride(nextOv)
+                                  ? nextOv
+                                  : undefined,
+                              });
+                            }}
+                            title="Стил само за този клип"
+                          >
+                            <option value="">Общ стил ({COLOR_GRADE_PRESETS[colorGrade.preset].nameBg})</option>
+                            {PRESET_ORDER.map((pid) => (
+                              <option key={pid} value={pid}>
+                                Само за К{activePreviewClip.clipIndex + 1}: {COLOR_GRADE_PRESETS[pid].nameBg}
+                              </option>
+                            ))}
+                          </select>
+                          {hasCustomClipGradeOverride(activePreviewClip.customGradeOverride) && (
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              onClick={() =>
+                                updateClip(activePreviewClip.clipIndex, {
+                                  customGradeOverride: undefined,
+                                })
+                              }
+                            >
+                              <RotateCcw size={12} /> Нулирай К{activePreviewClip.clipIndex + 1}
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="fine-sliders-grid">
+                    {(
+                      [
+                        { key: "exposureOffset", label: "Експозиция", min: -40, max: 40, scale: 100 },
+                        { key: "contrastOffset", label: "Контраст", min: -25, max: 25, scale: 100 },
+                        { key: "shadowsOffset", label: "Сенки (Салон/Джанти)", min: -45, max: 45, scale: 100 },
+                        { key: "highlightsOffset", label: "Светлини (Небе/Боя)", min: -45, max: 45, scale: 100 },
+                        { key: "temperatureOffset", label: "Топлина (WB)", min: -45, max: 45, scale: 100 },
+                        { key: "vibranceOffset", label: "Жив цвят (Vibrance)", min: -35, max: 40, scale: 100 },
+                        { key: "clarityOffset", label: "Яснота (Clarity)", min: -30, max: 40, scale: 100 },
+                        { key: "vignetteOffset", label: "Кино Винетка", min: -20, max: 30, scale: 100 },
+                      ] as const
+                    ).map((sl) => {
+                      const isPerClip = gradeEditScope === "clip" && Boolean(activePreviewClip);
+                      const curVal = isPerClip
+                        ? (activePreviewClip!.customGradeOverride?.[sl.key] ?? 0)
+                        : (colorGrade[sl.key] as number);
+                      return (
+                        <label key={sl.key} className="slider-control">
+                          <div className="slider-head">
+                            <span>{sl.label}</span>
+                            <strong>{Math.round(curVal * sl.scale)}</strong>
+                          </div>
+                          <input
+                            type="range"
+                            min={sl.min}
+                            max={sl.max}
+                            value={Math.round(curVal * sl.scale)}
+                            onChange={(e) => {
+                              const nextNum = Number(e.target.value) / sl.scale;
+                              if (isPerClip && activePreviewClip) {
+                                const nextOv: PerClipGradeOverride = {
+                                  ...(activePreviewClip.customGradeOverride || {}),
+                                  [sl.key]: nextNum,
+                                };
+                                updateClip(activePreviewClip.clipIndex, {
+                                  customGradeOverride: hasCustomClipGradeOverride(nextOv)
+                                    ? nextOv
+                                    : undefined,
+                                });
+                              } else {
+                                setColorGrade((prev) => ({
+                                  ...prev,
+                                  [sl.key]: nextNum,
+                                }));
+                              }
+                            }}
+                          />
+                        </label>
+                      );
+                    })}
+                  </div>
                 </div>
               )}
             </div>
@@ -7878,6 +8064,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                           <ClipTrimPlayer
                             mode="modal"
                             clip={modalClip}
+                            colorGrade={colorGrade}
                             trimStartSec={initialStart}
                             trimEndSec={initialEnd}
                             isManualLocked={

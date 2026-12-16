@@ -39,6 +39,7 @@ export const IS_AUTO_DEALER = {
 } as const;
 
 export type ColorGradePresetId =
+  | "natural_vivid_clear"
   | "luxury_auto_cinema"
   | "teal_orange_commercial"
   | "dark_matte_stealth"
@@ -69,6 +70,26 @@ export interface ColorGradePresetSpec {
 }
 
 export const COLOR_GRADE_PRESETS: Record<ColorGradePresetId, ColorGradePresetSpec> = {
+  natural_vivid_clear: {
+    id: "natural_vivid_clear",
+    nameBg: "🌿 Естествен Жив & Ясен",
+    taglineBg: "100% естествен реален цвят, който изпъква чисто и ясно + уникална AI настройка за всеки кадър",
+    swatchColors: ["#0f172a", "#10b981", "#f8fafc"],
+    exposure: 0.02,
+    contrast: 1.09,
+    highlights: -0.18,
+    shadows: 0.16,
+    temperature: 0.0,
+    tint: 0.0,
+    vibrance: 0.28,
+    saturation: 1.06,
+    clarity: 0.42,
+    vignette: 0.05,
+    filmicScurve: 0.58,
+    shadowTintRgb: [0, 0, 0],
+    highlightTintRgb: [0, 0, 0],
+    skinProtection: true,
+  },
   luxury_auto_cinema: {
     id: "luxury_auto_cinema",
     nameBg: "IS AUTO Cinema",
@@ -175,16 +196,16 @@ export const COLOR_GRADE_PRESETS: Record<ColorGradePresetId, ColorGradePresetSpe
     taglineBg: "Коригира само експозиция и баланс на бялото без стилизация",
     swatchColors: ["#334155", "#22c55e", "#e2e8f0"],
     exposure: 0.0,
-    contrast: 1.03,
-    highlights: -0.08,
-    shadows: 0.1,
+    contrast: 1.04,
+    highlights: -0.1,
+    shadows: 0.12,
     temperature: 0.0,
     tint: 0.0,
-    vibrance: 0.08,
-    saturation: 1.0,
-    clarity: 0.16,
+    vibrance: 0.14,
+    saturation: 1.02,
+    clarity: 0.24,
     vignette: 0.0,
-    filmicScurve: 0.25,
+    filmicScurve: 0.3,
     shadowTintRgb: [0, 0, 0],
     highlightTintRgb: [0, 0, 0],
     skinProtection: true,
@@ -225,9 +246,21 @@ export interface ColorGradeConfig {
   vignetteOffset: number; // user tweak -0.2..+0.3
 }
 
+export interface PerClipGradeOverride {
+  preset?: ColorGradePresetId;
+  exposureOffset?: number;
+  contrastOffset?: number;
+  shadowsOffset?: number;
+  highlightsOffset?: number;
+  temperatureOffset?: number;
+  vibranceOffset?: number;
+  clarityOffset?: number;
+  vignetteOffset?: number;
+}
+
 export const DEFAULT_COLOR_GRADE_CONFIG: ColorGradeConfig = {
-  preset: "luxury_auto_cinema",
-  intensity: 0.88,
+  preset: "natural_vivid_clear",
+  intensity: 0.92,
   autoMatchClips: true,
   exposureOffset: 0,
   contrastOffset: 0,
@@ -241,6 +274,7 @@ export const DEFAULT_COLOR_GRADE_CONFIG: ColorGradeConfig = {
 
 export interface ResolvedColorGradeUniforms {
   enabled: boolean;
+  presetId?: ColorGradePresetId;
   exposure: number;
   contrast: number;
   highlights: number;
@@ -255,6 +289,7 @@ export interface ResolvedColorGradeUniforms {
   shadowTintRgb: [number, number, number];
   highlightTintRgb: [number, number, number];
   skinProtection: boolean;
+  autoGradeProfileBg?: string;
 }
 
 export interface SpeechInterval {
@@ -300,6 +335,8 @@ export interface ClipOpticalSummary {
   p95Luma: number;
   meanSaturation: number;
   warmthBias: number; // > 0 warm/yellow cast, < 0 cool/blue cast
+  tintBias?: number; // > 0 fluorescent green cast, < 0 magenta cast
+  chromaticRatio?: number; // 0..1 fraction of genuinely chromatic midtone pixels
   sharpnessScore: number;
   subjectCenterX: number;
   subjectCenterY?: number;
@@ -309,6 +346,14 @@ export interface ClipOpticalSummary {
   autoTempOffset: number;
   autoShadowsLift: number;
   autoHighlightsRecover: number;
+  autoTintOffset?: number;
+  autoContrastOffset?: number;
+  autoVibranceOffset?: number;
+  autoSaturationOffset?: number;
+  autoClarityOffset?: number;
+  autoGradeProfileBg?: string;
+  /** Optional per-clip custom color grade adjustments applied on top of this clip's unique auto-calibration. */
+  customGradeOverride?: PerClipGradeOverride;
   hasAudioTrack: boolean;
   hasHumanSpeech: boolean;
   speechRatio: number;
@@ -675,23 +720,108 @@ function round2(v: number): number {
   return Math.round(v * 100) / 100;
 }
 
-/**
- * Computes per-clip objective optical normalization offsets so mixed outdoor/interior
- * clips match evenly BEFORE the cinema grade preset is applied — with dual-percentile
- * dynamic-range protection so glossy black cars are never washed out to grey and
- * Alpine-white cars are never darkened.
- */
-export function computePerClipAutoMatch(optical: {
+export interface PerClipAutoMatchInput {
   meanLuma: number;
   p5Luma: number;
   p95Luma: number;
   warmthBias: number;
-}): {
+  stdLuma?: number;
+  meanSaturation?: number;
+  sharpnessScore?: number;
+  tintBias?: number;
+  chromaticRatio?: number;
+  zone?: PhotoZone;
+  shotTag?: PhotoShotTag;
+}
+
+export interface PerClipAutoMatchResult {
   autoExposureOffset: number;
   autoTempOffset: number;
   autoShadowsLift: number;
   autoHighlightsRecover: number;
-} {
+  autoTintOffset: number;
+  autoContrastOffset: number;
+  autoVibranceOffset: number;
+  autoSaturationOffset: number;
+  autoClarityOffset: number;
+  autoGradeProfileBg: string;
+}
+
+const EXTERIOR_SHADOW_DETAIL_TAGS = new Set<PhotoShotTag>([
+  "ext_wheel",
+  "ext_brakes",
+  "ext_grille",
+  "ext_engine",
+]);
+
+const SPECULAR_GLOW_GUARD_TAGS = new Set<PhotoShotTag>([
+  "ext_headlight",
+  "ext_taillight",
+  "ext_exhaust",
+  "int_hud",
+  "int_gauges",
+  "int_screen_console",
+  "int_camera_screen",
+  "int_ambient",
+]);
+
+const CRISP_DETAIL_TAGS = new Set<PhotoShotTag>([
+  "ext_wheel",
+  "ext_brakes",
+  "ext_headlight",
+  "ext_taillight",
+  "ext_grille",
+  "ext_exhaust",
+  "int_gauges",
+  "int_hud",
+  "int_cockpit",
+  "int_audio",
+]);
+
+const CHROMA_ACCENT_TAGS = new Set<PhotoShotTag>([
+  "int_ambient",
+  "int_gauges",
+  "int_hud",
+  "int_screen_console",
+  "ext_taillight",
+  "ext_brakes",
+]);
+
+/**
+ * Computes a unique per-clip optical calibration profile tailored to each individual shot's
+ * luminance distribution, haze/black floor, dynamic range, white balance & tint cast,
+ * color saturation/chromaticity, edge acutance, zone (exterior vs interior), and shot type
+ * (close-up rims/brakes/LEDs/ambient vs hero exterior) — keeping colors 100% natural while
+ * making true car paint POP cleanly and keeping every detail razor-clear.
+ */
+export function computePerClipAutoMatch(optical: PerClipAutoMatchInput): PerClipAutoMatchResult {
+  const isInterior = optical.zone === "interior";
+  const tag = optical.shotTag;
+  const std =
+    typeof optical.stdLuma === "number" && Number.isFinite(optical.stdLuma)
+      ? optical.stdLuma
+      : undefined;
+  const sat01 =
+    typeof optical.meanSaturation === "number" && Number.isFinite(optical.meanSaturation)
+      ? clamp(optical.meanSaturation > 1.5 ? optical.meanSaturation / 255 : optical.meanSaturation, 0, 1)
+      : undefined;
+  const sharpNorm =
+    typeof optical.sharpnessScore === "number" && Number.isFinite(optical.sharpnessScore)
+      ? clamp(optical.sharpnessScore > 1.5 ? optical.sharpnessScore / 38 : optical.sharpnessScore, 0, 1)
+      : undefined;
+
+  const isDarkLowLight = optical.meanLuma < 86 && optical.p95Luma < 200;
+  const isGlossyDarkCar = !isInterior && optical.meanLuma < 96 && optical.p95Luma >= 218 && optical.p5Luma <= 18;
+  const isBrightWhiteCar = !isInterior && optical.meanLuma >= 164 && optical.p95Luma >= 232 && optical.p5Luma <= 26;
+  const isHarshSun = !isInterior && optical.p95Luma >= 235 && std !== undefined && std >= 58;
+  const hazeFactor =
+    std !== undefined
+      ? clamp(clamp((42 - std) / 22, 0, 1) * 0.65 + clamp((optical.p5Luma - 24) / 28, 0, 1) * 0.55, 0, 1)
+      : optical.p5Luma > 30
+        ? clamp((optical.p5Luma - 26) / 30, 0, 0.7)
+        : 0;
+
+  // 1. Physical Exposure with dual-percentile black-car & white-car protection
   let autoExposureOffset = 0;
   if (optical.meanLuma < 102) {
     // Full lift when p95Luma <= 185 (truly dark interior); tapers to 0 when p95Luma >= 225 (glossy black car in sun!)
@@ -704,44 +834,228 @@ export function computePerClipAutoMatch(optical: {
     const rawPull = clamp((optical.meanLuma - 170) / 210, 0, 0.22) * shadowFloatFactor;
     autoExposureOffset = rawPull >= 0.02 ? -rawPull : 0;
   }
+  // Protect glowing interior screens / HUD / ambient LEDs from over-brightening
+  if (tag && (tag === "int_hud" || tag === "int_ambient" || tag === "int_screen_console")) {
+    autoExposureOffset = Math.min(autoExposureOffset, 0.08);
+  }
 
+  // 2. Shadow Recovery OR Milky Haze Black-Point Anchor
   let autoShadowsLift = 0;
   if (optical.p5Luma < 22) {
     autoShadowsLift = clamp((24 - optical.p5Luma) / 92, 0.03, 0.24);
+  } else if (optical.p5Luma > 28 && !isDarkLowLight && !isInterior && hazeFactor > 0.25) {
+    // Gently pull milky lifted haze floor back toward crisp deep black
+    autoShadowsLift = -clamp((optical.p5Luma - 26) / 170, 0.03, 0.1);
+  }
+  if (tag && EXTERIOR_SHADOW_DETAIL_TAGS.has(tag)) {
+    autoShadowsLift = clamp(autoShadowsLift + 0.06, -0.1, 0.28);
   }
 
+  // 3. Highlight Glare & LED/Chrome Protection
   let autoHighlightsRecover = 0;
-  if (optical.p95Luma > 234) {
-    autoHighlightsRecover = -clamp((optical.p95Luma - 228) / 82, 0.04, 0.28);
+  if (optical.p95Luma > 230) {
+    autoHighlightsRecover = -clamp((optical.p95Luma - 226) / 82, 0.04, 0.28);
+  }
+  if (tag && SPECULAR_GLOW_GUARD_TAGS.has(tag)) {
+    autoHighlightsRecover = clamp(autoHighlightsRecover - 0.06, -0.34, 0);
   }
 
-  // Neutralize strong color casts gently (warmthBias > 0 means yellow/orange cast -> cool slightly)
+  // 4. Natural White Balance (Temperature + Green/Magenta Tint neutralization)
   let autoTempOffset = 0;
-  if (Math.abs(optical.warmthBias) > 11) {
-    autoTempOffset = clamp(-optical.warmthBias / 110, -0.22, 0.22);
+  if (Math.abs(optical.warmthBias) > 9) {
+    autoTempOffset = clamp(-optical.warmthBias / 108, -0.22, 0.22);
   }
+  let autoTintOffset = 0;
+  if (typeof optical.tintBias === "number" && Number.isFinite(optical.tintBias) && Math.abs(optical.tintBias) > 6) {
+    // Positive tintBias = fluorescent green cast -> positive tint neutralizes green cleanly to daylight white
+    autoTintOffset = clamp(optical.tintBias / 65, -0.16, 0.16);
+  }
+
+  // 5. Unique Per-Clip Adaptive Contrast & Atmospheric Dehaze
+  let autoContrastOffset = 0;
+  if (hazeFactor > 0.15) {
+    autoContrastOffset += clamp(hazeFactor * 0.13, 0.02, 0.13);
+  } else if (isHarshSun && std !== undefined) {
+    autoContrastOffset -= clamp((std - 58) / 360, 0.02, 0.07);
+  } else if (isGlossyDarkCar) {
+    autoContrastOffset += 0.04;
+  } else if (isBrightWhiteCar) {
+    autoContrastOffset += 0.02;
+  } else if (isInterior && std !== undefined && std < 42) {
+    autoContrastOffset += 0.03;
+  }
+  if (tag && CRISP_DETAIL_TAGS.has(tag)) {
+    autoContrastOffset += 0.03;
+  }
+  autoContrastOffset = clamp(autoContrastOffset, -0.1, 0.16);
+
+  // 6. Unique Per-Clip Natural Color Pop (Chroma-Safe Vibrance + Clean Saturation)
+  let autoVibranceOffset = 0;
+  let autoSaturationOffset = 0;
+  if (sat01 !== undefined) {
+    const isAchromaticPaint =
+      (typeof optical.chromaticRatio === "number" ? optical.chromaticRatio < 0.13 : false) && sat01 < 0.15;
+    if (sat01 > 0.42) {
+      // Already ultra-vivid red/yellow/electric-blue paint: keep deep & crisp without neon clipping
+      autoVibranceOffset = -clamp((sat01 - 0.4) * 0.42, 0.04, 0.13);
+      autoSaturationOffset = -clamp((sat01 - 0.44) * 0.16, 0, 0.04);
+    } else if (isAchromaticPaint) {
+      // Pure white/silver/black paint on neutral asphalt: stay crisp neutral OEM paint while calipers/badges pop
+      autoVibranceOffset = 0.02;
+      autoSaturationOffset = 0;
+    } else if (sat01 < 0.25) {
+      // Flat/washed-out/overcast color clip: strong natural color pop so car paint stands out cleanly!
+      autoVibranceOffset = clamp((0.28 - sat01) * 0.72 + hazeFactor * 0.06, 0.06, 0.2);
+      autoSaturationOffset = clamp((0.26 - sat01) * 0.24, 0.01, 0.06);
+    } else {
+      // Healthy daylight chromaticity: clean natural vibrancy boost
+      autoVibranceOffset = clamp((0.4 - sat01) * 0.35 + hazeFactor * 0.04, 0.02, 0.1);
+      autoSaturationOffset = clamp((0.36 - sat01) * 0.14, 0, 0.03);
+    }
+  }
+  if (tag && CHROMA_ACCENT_TAGS.has(tag)) {
+    autoVibranceOffset += 0.06;
+    autoSaturationOffset += 0.02;
+  } else if (isInterior && sat01 !== undefined && sat01 > 0.28) {
+    autoVibranceOffset -= 0.03;
+  }
+  autoVibranceOffset = clamp(autoVibranceOffset, -0.15, 0.24);
+  autoSaturationOffset = clamp(autoSaturationOffset, -0.05, 0.08);
+
+  // 7. Unique Per-Clip Optical Clarity / Acutance (crisp detail with low-light noise guard)
+  let autoClarityOffset = 0;
+  if (isDarkLowLight) {
+    // Keep dark cabin shadows silky clean without sharpening high-ISO sensor grain
+    autoClarityOffset = -0.06;
+  } else if (sharpNorm !== undefined) {
+    if (sharpNorm < 0.56) {
+      autoClarityOffset += clamp((0.58 - sharpNorm) * 0.3, 0.03, 0.14);
+    } else if (sharpNorm > 0.86) {
+      autoClarityOffset -= 0.04;
+    }
+  }
+  if (hazeFactor > 0.22 && !isDarkLowLight) {
+    autoClarityOffset += clamp(hazeFactor * 0.08, 0.02, 0.08);
+  }
+  if (tag && CRISP_DETAIL_TAGS.has(tag) && !isDarkLowLight) {
+    autoClarityOffset += 0.07;
+  }
+  autoClarityOffset = clamp(autoClarityOffset, -0.1, 0.22);
+
+  // 8. Clear Bulgarian diagnostic label explaining THIS specific clip's unique filter calibration
+  const profileParts: string[] = [];
+  if (tag === "ext_wheel" || tag === "ext_brakes") {
+    profileParts.push("Детайл джанти/спирачки");
+  } else if (tag === "ext_headlight" || tag === "ext_taillight") {
+    profileParts.push("Светлини LED");
+  } else if (tag === "ext_grille" || tag === "ext_exhaust") {
+    profileParts.push("Метал/Решетка детайл");
+  } else if (tag === "int_ambient" || tag === "int_gauges" || tag === "int_hud" || tag === "int_screen_console") {
+    profileParts.push("Табло/Амбиент LED");
+  } else if (isInterior && isDarkLowLight) {
+    profileParts.push("Тъмен салон");
+  } else if (isInterior) {
+    profileParts.push("Интериор салон");
+  } else if (hazeFactor > 0.32) {
+    profileParts.push("Мъглив/плосък кадър");
+  } else if (isHarshSun) {
+    profileParts.push("Силно слънце");
+  } else if (isGlossyDarkCar) {
+    profileParts.push("Тъмен гланц лак");
+  } else if (isBrightWhiteCar) {
+    profileParts.push("Светла/бяла боя");
+  } else if (sat01 !== undefined && sat01 > 0.42) {
+    profileParts.push("Наситен цвят");
+  } else {
+    profileParts.push("Дневен естествен кадър");
+  }
+
+  const actions: string[] = [];
+  if (hazeFactor > 0.32) actions.push("Dehaze контраст");
+  if (autoExposureOffset >= 0.06 || autoShadowsLift >= 0.1) actions.push("отворени сенки");
+  if (autoHighlightsRecover <= -0.1) actions.push("защита светлини");
+  if (autoVibranceOffset >= 0.07) actions.push("изпъкващ цвят");
+  else if (autoVibranceOffset <= -0.04) actions.push("чист баланс без пренасищане");
+  if (autoClarityOffset >= 0.06) actions.push("усилена яснота");
+  if (Math.abs(autoTempOffset) >= 0.08 || Math.abs(autoTintOffset) >= 0.06) {
+    actions.push("неутрално бяло");
+  }
+  if (actions.length === 0) actions.push("естествен жив цвят + яснота");
+
+  const autoGradeProfileBg = `${profileParts[0]} • ${actions.slice(0, 3).join(" + ")}`;
 
   return {
     autoExposureOffset: round2(autoExposureOffset),
     autoTempOffset: round2(autoTempOffset),
     autoShadowsLift: round2(autoShadowsLift),
     autoHighlightsRecover: round2(autoHighlightsRecover),
+    autoTintOffset: round2(autoTintOffset),
+    autoContrastOffset: round2(autoContrastOffset),
+    autoVibranceOffset: round2(autoVibranceOffset),
+    autoSaturationOffset: round2(autoSaturationOffset),
+    autoClarityOffset: round2(autoClarityOffset),
+    autoGradeProfileBg,
   };
 }
 
+export function hasCustomClipGradeOverride(
+  ov?: PerClipGradeOverride | null,
+): boolean {
+  if (!ov) return false;
+  return Boolean(
+    ov.preset ||
+      Math.abs(ov.exposureOffset || 0) > 0.005 ||
+      Math.abs(ov.contrastOffset || 0) > 0.005 ||
+      Math.abs(ov.shadowsOffset || 0) > 0.005 ||
+      Math.abs(ov.highlightsOffset || 0) > 0.005 ||
+      Math.abs(ov.temperatureOffset || 0) > 0.005 ||
+      Math.abs(ov.vibranceOffset || 0) > 0.005 ||
+      Math.abs(ov.clarityOffset || 0) > 0.005 ||
+      Math.abs(ov.vignetteOffset || 0) > 0.005,
+  );
+}
+
 /**
- * Resolves exact shader uniforms combining the chosen cinema preset, intensity,
- * per-clip auto-matching, and manual fine-tune sliders.
+ * Resolves exact shader & 3D-LUT uniforms combining the chosen preset, intensity,
+ * unique per-clip optical calibration (luma, haze, saturation, sharpness, WB/tint, zone, shotTag),
+ * global fine-tune sliders, and optional per-clip manual overrides.
  */
 export function resolveEffectiveColorGrade(
   config: ColorGradeConfig,
-  clipOptical?: Pick<
-    ClipOpticalSummary,
-    "autoExposureOffset" | "autoTempOffset" | "autoShadowsLift" | "autoHighlightsRecover" | "zone"
+  clipOptical?: Partial<
+    Pick<
+      ClipOpticalSummary,
+      | "meanLuma"
+      | "stdLuma"
+      | "p5Luma"
+      | "p95Luma"
+      | "meanSaturation"
+      | "warmthBias"
+      | "tintBias"
+      | "chromaticRatio"
+      | "sharpnessScore"
+      | "autoExposureOffset"
+      | "autoTempOffset"
+      | "autoShadowsLift"
+      | "autoHighlightsRecover"
+      | "autoTintOffset"
+      | "autoContrastOffset"
+      | "autoVibranceOffset"
+      | "autoSaturationOffset"
+      | "autoClarityOffset"
+      | "autoGradeProfileBg"
+      | "customGradeOverride"
+      | "zone"
+      | "shotTag"
+    >
   > | null,
   activeFrameZone?: PhotoZone | null,
+  activeFrameShotTag?: PhotoShotTag | null,
 ): ResolvedColorGradeUniforms {
-  const preset = COLOR_GRADE_PRESETS[config.preset] || COLOR_GRADE_PRESETS.luxury_auto_cinema;
+  const clipOv = clipOptical?.customGradeOverride;
+  const effectivePresetId: ColorGradePresetId = clipOv?.preset || config.preset;
+  const preset =
+    COLOR_GRADE_PRESETS[effectivePresetId] || COLOR_GRADE_PRESETS.natural_vivid_clear;
   const k = clamp(config.intensity, 0, 1);
 
   const hasUserOffset =
@@ -752,11 +1066,13 @@ export function resolveEffectiveColorGrade(
     Math.abs(config.temperatureOffset) > 0.005 ||
     Math.abs(config.vibranceOffset) > 0.005 ||
     Math.abs(config.clarityOffset) > 0.005 ||
-    Math.abs(config.vignetteOffset) > 0.005;
+    Math.abs(config.vignetteOffset) > 0.005 ||
+    hasCustomClipGradeOverride(clipOv);
 
-  if (config.preset === "none" && !hasUserOffset && !config.autoMatchClips) {
+  if (effectivePresetId === "none" && !hasUserOffset && !config.autoMatchClips) {
     return {
       enabled: false,
+      presetId: "none",
       exposure: 0,
       contrast: 1,
       highlights: 0,
@@ -775,32 +1091,136 @@ export function resolveEffectiveColorGrade(
   }
 
   const effectiveZone = activeFrameZone || clipOptical?.zone || null;
+  // Avoid leaking an interior clip's summary shotTag onto an exterior walkaround frame (and vice versa)
+  const effectiveShotTag =
+    activeFrameShotTag ||
+    (!activeFrameZone || !clipOptical?.zone || activeFrameZone === clipOptical.zone
+      ? clipOptical?.shotTag
+      : undefined) ||
+    null;
   const isInteriorFrame = config.autoMatchClips && effectiveZone === "interior";
 
-  const autoExp =
-    (config.autoMatchClips && clipOptical ? clipOptical.autoExposureOffset : 0) +
-    (isInteriorFrame ? 0.04 : 0);
-  const autoTemp = config.autoMatchClips && clipOptical ? clipOptical.autoTempOffset : 0;
+  // Dynamically calibrate THIS specific shot's optics & shotTag when raw optical stats are available
+  // (also keeps walkaround mid-clip transitions and legacy restored clips uniquely tuned!)
+  const hasRawOptics =
+    config.autoMatchClips &&
+    clipOptical &&
+    typeof clipOptical.meanLuma === "number" &&
+    typeof clipOptical.p5Luma === "number" &&
+    typeof clipOptical.p95Luma === "number";
+
+  const dynamicAuto = hasRawOptics
+    ? computePerClipAutoMatch({
+        meanLuma: clipOptical!.meanLuma!,
+        p5Luma: clipOptical!.p5Luma!,
+        p95Luma: clipOptical!.p95Luma!,
+        warmthBias: clipOptical!.warmthBias ?? 0,
+        stdLuma: clipOptical!.stdLuma,
+        meanSaturation: clipOptical!.meanSaturation,
+        sharpnessScore: clipOptical!.sharpnessScore,
+        tintBias: clipOptical!.tintBias,
+        chromaticRatio: clipOptical!.chromaticRatio,
+        zone: effectiveZone || undefined,
+        shotTag: effectiveShotTag || undefined,
+      })
+    : null;
+
+  const autoScale = effectivePresetId === "none" ? 1 : 0.45 + 0.55 * k;
+
+  const autoExp = config.autoMatchClips && clipOptical
+    ? (dynamicAuto ? dynamicAuto.autoExposureOffset : clipOptical.autoExposureOffset ?? 0) +
+      (isInteriorFrame ? 0.04 : 0)
+    : 0;
+  const autoTemp = config.autoMatchClips && clipOptical
+    ? dynamicAuto
+      ? dynamicAuto.autoTempOffset
+      : clipOptical.autoTempOffset ?? 0
+    : 0;
+  const autoTint = config.autoMatchClips && clipOptical
+    ? dynamicAuto
+      ? dynamicAuto.autoTintOffset
+      : clipOptical.autoTintOffset ?? 0
+    : 0;
   // Lift dark cabin shadows (black leather, steering wheel buttons, console) & protect bright windows
-  const autoShad =
-    (config.autoMatchClips && clipOptical ? clipOptical.autoShadowsLift : 0) +
-    (isInteriorFrame ? 0.14 : 0);
-  const autoHigh =
-    (config.autoMatchClips && clipOptical ? clipOptical.autoHighlightsRecover : 0) +
-    (isInteriorFrame ? -0.09 : 0);
+  const autoShad = config.autoMatchClips && clipOptical
+    ? (dynamicAuto ? dynamicAuto.autoShadowsLift : clipOptical.autoShadowsLift ?? 0) +
+      (isInteriorFrame ? 0.14 : 0)
+    : 0;
+  const autoHigh = config.autoMatchClips && clipOptical
+    ? (dynamicAuto ? dynamicAuto.autoHighlightsRecover : clipOptical.autoHighlightsRecover ?? 0) +
+      (isInteriorFrame ? -0.09 : 0)
+    : 0;
+  const autoContrast =
+    config.autoMatchClips && clipOptical
+      ? (dynamicAuto ? dynamicAuto.autoContrastOffset : clipOptical.autoContrastOffset ?? 0) * autoScale
+      : 0;
+  const autoVibrance =
+    config.autoMatchClips && clipOptical
+      ? (dynamicAuto ? dynamicAuto.autoVibranceOffset : clipOptical.autoVibranceOffset ?? 0) * autoScale
+      : 0;
+  const autoSaturation =
+    config.autoMatchClips && clipOptical
+      ? (dynamicAuto ? dynamicAuto.autoSaturationOffset : clipOptical.autoSaturationOffset ?? 0) * autoScale
+      : 0;
+  const autoClarity =
+    config.autoMatchClips && clipOptical
+      ? (dynamicAuto ? dynamicAuto.autoClarityOffset : clipOptical.autoClarityOffset ?? 0) * autoScale
+      : 0;
+
+  const profileBg =
+    dynamicAuto?.autoGradeProfileBg ||
+    clipOptical?.autoGradeProfileBg ||
+    (isInteriorFrame ? "Интериор салон • Отворени сенки + Яснота" : undefined);
 
   return {
     enabled: true,
-    exposure: clamp(preset.exposure * k + autoExp + config.exposureOffset, -0.55, 0.55),
-    contrast: clamp(1 + (preset.contrast - 1) * k + config.contrastOffset, 0.72, 1.5),
-    highlights: clamp(preset.highlights * k + autoHigh + config.highlightsOffset, -1, 1),
-    shadows: clamp(preset.shadows * k + autoShad + config.shadowsOffset, -1, 1),
-    temperature: clamp(preset.temperature * k + autoTemp + config.temperatureOffset, -0.8, 0.8),
-    tint: clamp(preset.tint * k, -0.5, 0.5),
-    vibrance: clamp(preset.vibrance * k + config.vibranceOffset, -0.5, 0.9),
-    saturation: clamp(1 + (preset.saturation - 1) * k, 0.55, 1.5),
-    clarity: clamp(preset.clarity * k + config.clarityOffset, 0, 1),
-    vignette: clamp(preset.vignette * k + config.vignetteOffset, 0, 0.65),
+    presetId: effectivePresetId,
+    exposure: clamp(
+      preset.exposure * k + autoExp + config.exposureOffset + (clipOv?.exposureOffset || 0),
+      -0.55,
+      0.55,
+    ),
+    contrast: clamp(
+      1 + (preset.contrast - 1) * k + autoContrast + config.contrastOffset + (clipOv?.contrastOffset || 0),
+      0.72,
+      1.5,
+    ),
+    highlights: clamp(
+      preset.highlights * k + autoHigh + config.highlightsOffset + (clipOv?.highlightsOffset || 0),
+      -1,
+      1,
+    ),
+    shadows: clamp(
+      preset.shadows * k + autoShad + config.shadowsOffset + (clipOv?.shadowsOffset || 0),
+      -1,
+      1,
+    ),
+    temperature: clamp(
+      preset.temperature * k + autoTemp + config.temperatureOffset + (clipOv?.temperatureOffset || 0),
+      -0.8,
+      0.8,
+    ),
+    tint: clamp(preset.tint * k + autoTint, -0.5, 0.5),
+    vibrance: clamp(
+      preset.vibrance * k + autoVibrance + config.vibranceOffset + (clipOv?.vibranceOffset || 0),
+      -0.5,
+      0.9,
+    ),
+    saturation: clamp(
+      1 + (preset.saturation - 1) * k + autoSaturation,
+      0.55,
+      1.5,
+    ),
+    clarity: clamp(
+      preset.clarity * k + autoClarity + config.clarityOffset + (clipOv?.clarityOffset || 0),
+      0,
+      1,
+    ),
+    vignette: clamp(
+      preset.vignette * k + config.vignetteOffset + (clipOv?.vignetteOffset || 0),
+      0,
+      0.65,
+    ),
     filmicScurve: clamp(preset.filmicScurve * k, 0, 1),
     shadowTintRgb: [
       preset.shadowTintRgb[0] * k,
@@ -813,6 +1233,39 @@ export function resolveEffectiveColorGrade(
       preset.highlightTintRgb[2] * k,
     ],
     skinProtection: preset.skinProtection,
+    autoGradeProfileBg: profileBg,
+  };
+}
+
+/**
+ * Lightweight CSS filter approximation of `resolveEffectiveColorGrade` for 60 FPS HTML `<video>`
+ * live preview players (`FullTimelinePreviewPlayer` & `ClipTrimPlayer`), reflecting each shot's
+ * unique exposure, dehaze contrast, crisp clarity, and natural vivid color pop.
+ */
+export function buildPreviewCssGradeFilter(
+  grade: ColorGradeConfig,
+  clip?: Parameters<typeof resolveEffectiveColorGrade>[1],
+  zone?: PhotoZone | null,
+  shotTag?: PhotoShotTag | null,
+): { filter: string; vignetteOpacity: number; profileBg?: string } {
+  const u = resolveEffectiveColorGrade(grade, clip ?? null, zone, shotTag);
+  if (!u.enabled) return { filter: "none", vignetteOpacity: 0 };
+  const brightness = clamp(1 + u.exposure * 0.5 + u.shadows * 0.13 + u.highlights * 0.05, 0.74, 1.38);
+  const contrast = clamp(u.contrast + u.clarity * 0.14 + u.filmicScurve * 0.05, 0.78, 1.46);
+  const saturate = clamp(u.saturation + u.vibrance * 0.44, 0.65, 1.62);
+  const sepia = u.temperature > 0.05 ? clamp(u.temperature * 0.18, 0, 0.2) : 0;
+  const hueRot = u.temperature < -0.05 ? clamp(u.temperature * 12, -10, 0) : 0;
+  const parts = [
+    `brightness(${brightness.toFixed(3)})`,
+    `contrast(${contrast.toFixed(3)})`,
+    `saturate(${saturate.toFixed(3)})`,
+  ];
+  if (sepia > 0.005) parts.push(`sepia(${sepia.toFixed(3)})`);
+  if (Math.abs(hueRot) > 0.2) parts.push(`hue-rotate(${hueRot.toFixed(1)}deg)`);
+  return {
+    filter: parts.join(" "),
+    vignetteOpacity: clamp(u.vignette * 0.9, 0, 0.55),
+    profileBg: u.autoGradeProfileBg,
   };
 }
 

@@ -938,13 +938,22 @@ export function evaluateCinemaColorScienceRgb(
   g = clamp01(l3 + (g - l3) * totalSat);
   b = clamp01(l3 + (b - l3) * totalSat);
 
-  // 7. Automotive Cinema Selective 3D-LUT Hue Sculpting (impossible with 1D FFmpeg curves!)
-  const useCinemaSculpt = options?.cinemaLutEnabled !== false && options?.presetId !== "none";
+  // 7. Automotive Cinema & Natural Vivid 3D-LUT Selective Hue Sculpting (impossible with 1D FFmpeg curves!)
+  const resolvedPresetId: ColorGradePresetId =
+    options?.presetId || grade.presetId || "natural_vivid_clear";
+  const useCinemaSculpt = options?.cinemaLutEnabled !== false && resolvedPresetId !== "none";
   if (useCinemaSculpt) {
-    const presetId = options?.presetId || "luxury_auto_cinema";
+    const isNaturalPreset =
+      resolvedPresetId === "natural_vivid_clear" || resolvedPresetId === "natural_auto_fix";
     const lutAmt = clamp01(
       options?.lutStrength ??
-        (presetId === "natural_auto_fix" ? 0.35 : presetId === "clean_showroom_daylight" ? 0.55 : 0.85),
+        (resolvedPresetId === "natural_vivid_clear"
+          ? 0.72
+          : resolvedPresetId === "natural_auto_fix"
+            ? 0.42
+            : resolvedPresetId === "clean_showroom_daylight"
+              ? 0.55
+              : 0.85),
     );
     const [h, s, v] = rgbToHsv(r, g, b);
     // Only sculpt genuinely chromatic pixels so white/silver/grey/black car paint stays 100% true!
@@ -954,36 +963,55 @@ export function evaluateCinemaColorScienceRgb(
       let ns = s;
       let nv = v;
 
-      // (a) Dealership parking-lot foliage/grass rolloff (greens around hue 0.22..0.42 -> subtly deeper & less neon)
+      // (a) Dealership parking-lot foliage/grass rolloff (gentler in natural mode so greens stay fresh, never neon)
       const greenMask = Math.max(0, 1 - circularHueDistance(h, 0.31) / 0.13) * chromaGate;
       if (greenMask > 0.005) {
-        ns *= 1 - 0.22 * lutAmt * greenMask;
-        nv *= 1 - 0.06 * lutAmt * greenMask;
-        nh += 0.015 * lutAmt * greenMask; // nudge yellow-green toward rich olive/emerald
+        const greenSatCut = isNaturalPreset ? 0.14 : 0.22;
+        const greenValCut = isNaturalPreset ? 0.03 : 0.06;
+        const greenHueNudge = isNaturalPreset ? 0.008 : 0.015;
+        ns *= 1 - greenSatCut * lutAmt * greenMask;
+        nv *= 1 - greenValCut * lutAmt * greenMask;
+        nh += greenHueNudge * lutAmt * greenMask;
       }
 
-      // (b) Sky & cool blue cinema refinement (blues around hue 0.56..0.67 -> richer deeper sky / teal bias)
+      // (b) Sky & metallic blue clarity (ZERO fake teal hue shift in natural mode so factory blue stays true blue!)
       const blueMask = Math.max(0, 1 - circularHueDistance(h, 0.61) / 0.11) * chromaGate;
       if (blueMask > 0.005) {
-        const tealShift =
-          presetId === "teal_orange_commercial"
+        const tealShift = isNaturalPreset
+          ? 0
+          : resolvedPresetId === "teal_orange_commercial"
             ? -0.048
-            : presetId === "dark_matte_stealth"
+            : resolvedPresetId === "dark_matte_stealth"
               ? -0.022
               : -0.018;
+        const blueSatBoost =
+          resolvedPresetId === "dark_matte_stealth" ? -0.1 : isNaturalPreset ? 0.12 : 0.08;
+        const blueValDepth = isNaturalPreset ? 0.03 : 0.05;
         nh += tealShift * lutAmt * blueMask;
-        ns = clamp01(ns * (1 + (presetId === "dark_matte_stealth" ? -0.1 : 0.08) * lutAmt * blueMask));
-        nv *= 1 - 0.05 * lutAmt * blueMask;
+        ns = clamp01(ns * (1 + blueSatBoost * lutAmt * blueMask));
+        nv *= 1 - blueValDepth * lutAmt * blueMask;
       }
 
       // (c) Crimson LED taillight / brake-caliper / metallic red richness (hue ~0.97..0.04)
       const redMask = Math.max(0, 1 - circularHueDistance(h, 0.0) / 0.075) * chromaGate;
       if (redMask > 0.005) {
-        ns = clamp01(ns * (1 + 0.12 * lutAmt * redMask));
+        const redBoost = isNaturalPreset ? 0.15 : 0.12;
+        ns = clamp01(ns * (1 + redBoost * lutAmt * redMask));
       }
 
-      // (d) Metallic specular punch in dark stealth / cinema look (subtle deep shadow rolloff)
-      if (presetId === "dark_matte_stealth" && v < 0.28) {
+      // (d) Natural warm metallic / gold / bronze / yellow paint luster (strictly outside human skin!)
+      if (isNaturalPreset) {
+        const warmMask =
+          Math.max(0, 1 - circularHueDistance(h, 0.11) / 0.065) *
+          chromaGate *
+          (1 - skinMask * 0.92);
+        if (warmMask > 0.005) {
+          ns = clamp01(ns * (1 + 0.1 * lutAmt * warmMask));
+        }
+      }
+
+      // (e) Metallic specular punch in dark stealth look (subtle deep shadow rolloff)
+      if (resolvedPresetId === "dark_matte_stealth" && v < 0.28) {
         const lowGate = smoothstep(0.03, 0.14, v) * (1 - smoothstep(0.18, 0.28, v));
         ns *= 1 - 0.18 * lutAmt * lowGate;
       }
