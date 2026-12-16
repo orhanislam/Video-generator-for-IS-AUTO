@@ -45,6 +45,13 @@ import {
   synthesizeHalalStudioAtmosphereStereo,
 } from "../shared/halal-natural-audio.js";
 import { calculateCarLeasingQuote } from "../shared/leasing-calculator.js";
+import {
+  buildServerDeshakeFallbackFilter,
+  buildServerVidstabDetectOptions,
+  buildServerVidstabTransformFilter,
+  sanitizeAndAnalyzeVidstabTrf,
+  type VidstabTrfAnalysis,
+} from "../shared/pro-stabilizer.js";
 import { buildShotLockedNarratorSchedule } from "../shared/shot-plan.js";
 import type {
   CarListing,
@@ -99,6 +106,7 @@ export interface ServerProFxCapabilities {
   hasLut3d: boolean;
   hasCas: boolean;
   hasVidstab: boolean;
+  hasDeshake: boolean;
   hasXfade: boolean;
   hasTmix: boolean;
   hasFramerate: boolean;
@@ -178,6 +186,7 @@ export function detectServerFfmpegFilters(): Promise<ServerProFxCapabilities> {
       hasLut3d: /\blut3d\b/.test(filterText),
       hasCas: /\bcas\b/.test(filterText),
       hasVidstab: /\bvidstabdetect\b/.test(filterText) && /\bvidstabtransform\b/.test(filterText),
+      hasDeshake: /\bdeshake\b/.test(filterText),
       hasXfade: /\bxfade\b/.test(filterText),
       hasTmix: /\btmix\b/.test(filterText),
       hasFramerate: /\bframerate\b/.test(filterText),
@@ -201,6 +210,7 @@ export function detectServerFfmpegGpuSupport(): Promise<ServerVideoEncoderCapabi
       hasLut3d: false,
       hasCas: false,
       hasVidstab: false,
+      hasDeshake: false,
       hasXfade: false,
       hasTmix: false,
       hasFramerate: false,
@@ -212,7 +222,7 @@ export function detectServerFfmpegGpuSupport(): Promise<ServerVideoEncoderCapabi
     const proFxSummary = {
       lut3d: fx.hasLut3d,
       cas: fx.hasCas,
-      vidstab: fx.hasVidstab,
+      vidstab: fx.hasVidstab || fx.hasDeshake,
       xfade: fx.hasXfade,
       rifeGpu: fx.hasRifeGpu,
     };
@@ -2205,22 +2215,79 @@ export function buildServerSpeedRampTimingFilter(
   };
 }
 
+interface ProbedClipStreamInfo {
+  fps: number;
+  width: number;
+  height: number;
+}
+
 /**
- * Pass-1 FFmpeg `vidstabdetect` on a short trimmed clip slice. Returns `.trf` vector file path
- * or `null` if stabilization is disabled or unavailable so renders never fail.
+ * Probes exact source frame rate and resolution via `ffprobe` so Pass-2 stabilization smoothing
+ * scales accurately between 24/30/50/60/120 FPS iPhone & camera clips.
+ */
+async function probeClipVideoStreamInfo(
+  clipPath: string,
+  fallbackWidth = 1080,
+  fallbackHeight = 1920,
+): Promise<ProbedClipStreamInfo> {
+  try {
+    const out = await execFileAsync(
+      "ffprobe",
+      [
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=width,height,avg_frame_rate,r_frame_rate",
+        "-of",
+        "json",
+        clipPath,
+      ],
+      { timeout: 6000 },
+    );
+    const parsed = JSON.parse(out.stdout || "{}");
+    const st = Array.isArray(parsed.streams) ? parsed.streams[0] : null;
+    const parseFrac = (raw: unknown): number => {
+      if (typeof raw !== "string" || !raw.includes("/")) return Number(raw) || 0;
+      const [numS, denS] = raw.split("/");
+      const num = Number(numS);
+      const den = Number(denS);
+      return Number.isFinite(num) && Number.isFinite(den) && den > 0 ? num / den : 0;
+    };
+    const avgFps = parseFrac(st?.avg_frame_rate);
+    const rFps = parseFrac(st?.r_frame_rate);
+    const fps =
+      avgFps >= 12 && avgFps <= 240
+        ? avgFps
+        : rFps >= 12 && rFps <= 240
+          ? rFps
+          : 30;
+    const width = Number(st?.width) > 16 ? Number(st.width) : fallbackWidth;
+    const height = Number(st?.height) > 16 ? Number(st.height) : fallbackHeight;
+    return { fps, width, height };
+  } catch {
+    return { fps: 30, width: fallbackWidth, height: fallbackHeight };
+  }
+}
+
+/**
+ * Pass-1 FFmpeg Super Pro `vidstabdetect` on a trimmed clip slice, followed by robust MAD/match-quality
+ * `.trf` local-motion outlier sanitization (strips passing cars, waving trees, and moving paint reflections)
+ * and shake/drift telemetry extraction for adaptive Pass-2 tuning.
  */
 async function runVidstabDetectForSegment(params: {
   clipPath: string;
   startSec: number;
   readDurSec: number;
-  mode: "smooth" | "gimbal";
+  proEdit: ProEditConfig;
   trfPath: string;
-}): Promise<string | null> {
+  frameWidth: number;
+  frameHeight: number;
+}): Promise<{ trfPath: string; analysis: VidstabTrfAnalysis | null } | null> {
   const escTrf = escapeFfmpegFilterPath(params.trfPath);
-  const detectOpts =
-    params.mode === "gimbal"
-      ? `shakiness=6:accuracy=10:stepsize=8:result='${escTrf}'`
-      : `shakiness=5:accuracy=8:stepsize=12:result='${escTrf}'`;
+  const detectOpts = buildServerVidstabDetectOptions(params.proEdit, escTrf);
+  if (!detectOpts) return null;
   try {
     await execFileAsync(
       "ffmpeg",
@@ -2241,10 +2308,20 @@ async function runVidstabDetectForSegment(params: {
         "null",
         "-",
       ],
-      { timeout: 45_000 },
+      { timeout: 65_000 },
     );
     if (await pathExists(params.trfPath)) {
-      return params.trfPath;
+      let analysis: VidstabTrfAnalysis | null = null;
+      try {
+        const rawTrf = await fs.readFile(params.trfPath, "utf-8");
+        analysis = sanitizeAndAnalyzeVidstabTrf(rawTrf, params.frameWidth, params.frameHeight);
+        if (analysis.outliersRemoved > 0 && analysis.sanitizedTrf.startsWith("VID.STAB")) {
+          await fs.writeFile(params.trfPath, analysis.sanitizedTrf, "utf-8");
+        }
+      } catch {
+        // Keep original .trf untouched if analysis fails
+      }
+      return { trfPath: params.trfPath, analysis };
     }
   } catch {}
   return null;
@@ -3135,6 +3212,7 @@ async function executeServerClipRenderPipeline(
     const useNvenc = gpuCap.gpuAccelerated;
     const gpuLabel = useNvenc ? `${gpuCap.gpuName || "NVIDIA GPU"} NVENC` : "Облачен FFmpeg";
     const clipsByIdx = new Map(manifest.clipsMeta.map((c) => [c.clipIndex, c]));
+    const clipStreamCache = new Map<string, ProbedClipStreamInfo>();
     const concatSegmentPaths: string[] = [];
     const stitchEntries: StitchSegmentEntry[] = [];
     const totalSegs = timeline.segments.length;
@@ -3158,6 +3236,15 @@ async function executeServerClipRenderPipeline(
         throw new Error(`Липсва качен видео файл за клип №${seg.clipIndex + 1}.`);
       }
       const clipMeta = clipsByIdx.get(seg.clipIndex);
+      let clipStream = clipStreamCache.get(clipPath);
+      if (!clipStream) {
+        clipStream = await probeClipVideoStreamInfo(
+          clipPath,
+          clipMeta?.width || 1080,
+          clipMeta?.height || 1920,
+        );
+        clipStreamCache.set(clipPath, clipStream);
+      }
       const outDur = Math.max(0.15, seg.outEnd - seg.outStart);
       const srcDur = Math.max(0.15, seg.endSec - seg.startSec);
       const segOutFrames = Math.max(1, Math.round(outDur * targetFps));
@@ -3227,23 +3314,52 @@ async function executeServerClipRenderPipeline(
         }
       }
 
-      // 4b. Optional 2-Pass Handheld Gimbal Stabilization (`vidstab`)
+      // 4b. Super Pro 2-Pass Handheld Stabilization (FPS-Aware VidStab + .trf Outlier Sanitizer + Deshake Fallback)
       let stabPrefix = "";
-      if (proEdit.stabilizationMode !== "off" && fxCap.hasVidstab && renderSrcDur >= 0.45) {
-        const trfPath = path.join(stagingDir, `stab_seg_${String(i).padStart(3, "0")}.trf`);
-        const detectedTrf = await runVidstabDetectForSegment({
-          clipPath: effectiveInputPath,
-          startSec: effectiveStartSec,
-          readDurSec: readSrcDur,
-          mode: proEdit.stabilizationMode,
-          trfPath,
-        });
-        if (detectedTrf) {
-          const escTrf = escapeFfmpegFilterPath(detectedTrf);
-          stabPrefix =
-            proEdit.stabilizationMode === "gimbal"
-              ? `vidstabtransform=input='${escTrf}':smoothing=22:zoom=3:optzoom=1:interpol=bicubic,`
-              : `vidstabtransform=input='${escTrf}':smoothing=12:zoom=2:optzoom=1:interpol=bilinear,`;
+      let stabTagLabel = "";
+      if (proEdit.stabilizationMode !== "off" && renderSrcDur >= 0.35) {
+        const effectiveSrcFps = effectiveInputPath !== clipPath ? clipStream.fps * 2 : clipStream.fps;
+        if (fxCap.hasVidstab) {
+          const trfPath = path.join(stagingDir, `stab_seg_${String(i).padStart(3, "0")}.trf`);
+          updateState({
+            progress: 32 + Math.round(((i + 0.35) / Math.max(1, totalSegs)) * 30),
+            stageMessage: `${gpuLabel}: Super Pro анализ на треперенето за клип ${i + 1}/${totalSegs}...`,
+          });
+          const detected = await runVidstabDetectForSegment({
+            clipPath: effectiveInputPath,
+            startSec: effectiveStartSec,
+            readDurSec: readSrcDur,
+            proEdit,
+            trfPath,
+            frameWidth: clipStream.width,
+            frameHeight: clipStream.height,
+          });
+          if (detected) {
+            const escTrf = escapeFfmpegFilterPath(detected.trfPath);
+            const built = buildServerVidstabTransformFilter({
+              proEdit,
+              escapedTrfPath: escTrf,
+              sourceFps: effectiveSrcFps,
+              frameWidth: clipStream.width,
+              frameHeight: clipStream.height,
+              trfAnalysis: detected.analysis,
+              hasHumanSpeech: seg.hasHumanSpeech,
+              hasCas: fxCap.hasCas && !gradeUniforms.enabled,
+            });
+            stabPrefix = built.filterPrefix;
+            const redSuffix =
+              detected.analysis && detected.analysis.estimatedReductionPct >= 30
+                ? ` -${detected.analysis.estimatedReductionPct}%`
+                : "";
+            stabTagLabel = `${built.labelBg}${redSuffix}`;
+          }
+        } else if (fxCap.hasDeshake) {
+          stabPrefix = buildServerDeshakeFallbackFilter(
+            proEdit,
+            clipStream.width,
+            clipStream.height,
+          );
+          stabTagLabel = "Deshake Pro";
         }
       }
 
@@ -3321,7 +3437,7 @@ async function executeServerClipRenderPipeline(
 
       const fxTags: string[] = [];
       if (lutFilePath) fxTags.push("3D LUT");
-      if (stabPrefix) fxTags.push("Stabilizer");
+      if (stabPrefix) fxTags.push(stabTagLabel || "Super Pro Stab");
       if (effectiveInputPath !== clipPath) fxTags.push("RIFE 2×");
       if (interpolationMode === "mci_slowmo") fxTags.push("Slow-Mo MCI");
       else if (interpolationMode === "blur_fastmo") fxTags.push("Fast-Mo Blur");

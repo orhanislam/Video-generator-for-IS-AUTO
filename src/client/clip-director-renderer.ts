@@ -54,6 +54,12 @@ import {
   hasMp4ValidVideoAndAudioConfigs,
   type SanitizedVideoChunk,
 } from "../shared/webcodecs-audio-mux-guard";
+import {
+  prepareTimelineStabilizationMapInBrowser,
+  sampleStabilizedFrameTransform,
+  type ClipStabilizationTrajectory,
+  type StabilizedKeyframeTransform,
+} from "./video-stabilizer-client";
 import type { ClientCarListing } from "./api";
 import {
   MASTER_SAMPLE_RATE,
@@ -2549,12 +2555,21 @@ function drawSourceInto1080x1920Stage(
   cropX: number,
   cropY: number,
   zoomFactor: number,
+  stabilization?: StabilizedKeyframeTransform | null,
 ): void {
   targetCtx.save();
   targetCtx.fillStyle = "#07090e";
   targetCtx.fillRect(0, 0, W, H);
   targetCtx.imageSmoothingEnabled = true;
   targetCtx.imageSmoothingQuality = "high";
+
+  const hasStab = Boolean(
+    stabilization &&
+      (Math.abs(stabilization.txNorm) > 1e-5 ||
+        Math.abs(stabilization.tyNorm) > 1e-5 ||
+        Math.abs(stabilization.angleRad) > 1e-5 ||
+        stabilization.zoom > 1.0005),
+  );
 
   if (framing === "blur_bg" && vw > vh) {
     // High-definition 270x480 glass backdrop (only when user explicitly chose blur_bg framing)
@@ -2580,8 +2595,86 @@ function drawSourceInto1080x1920Stage(
     targetCtx.save();
     targetCtx.shadowColor = "rgba(0, 0, 0, 0.65)";
     targetCtx.shadowBlur = 32;
-    targetCtx.drawImage(source, 0, 0, vw, vh, fx, fy, fw, fh);
+    if (hasStab && stabilization) {
+      // Clip to foreground frame rect and apply border-safe 4-DOF stabilization inside it
+      targetCtx.beginPath();
+      targetCtx.rect(fx, fy, fw, fh);
+      targetCtx.clip();
+      const sTx = stabilization.txNorm * fw;
+      const sTy = stabilization.tyNorm * fh;
+      const cosA = Math.cos(stabilization.angleRad);
+      const sinA = Math.sin(stabilization.angleRad);
+      const halfFw = fw * 0.5;
+      const halfFh = fh * 0.5;
+      let reqZoom = Math.max(1.0, stabilization.zoom);
+      for (let sxSign = -1; sxSign <= 1; sxSign += 2) {
+        for (let sySign = -1; sySign <= 1; sySign += 2) {
+          const rx = sxSign * halfFw - sTx;
+          const ry = sySign * halfFh - sTy;
+          const u = Math.abs(rx * cosA + ry * sinA) / halfFw;
+          const v = Math.abs(-rx * sinA + ry * cosA) / halfFh;
+          if (u > reqZoom) reqZoom = u;
+          if (v > reqZoom) reqZoom = v;
+        }
+      }
+      const effZ = reqZoom * 1.003;
+      targetCtx.translate(fx + halfFw + sTx, fy + halfFh + sTy);
+      if (Math.abs(stabilization.angleRad) > 1e-5) {
+        targetCtx.rotate(stabilization.angleRad);
+      }
+      targetCtx.scale(effZ, effZ);
+      targetCtx.drawImage(source, 0, 0, vw, vh, -halfFw, -halfFh, fw, fh);
+    } else {
+      targetCtx.drawImage(source, 0, 0, vw, vh, fx, fy, fw, fh);
+    }
     targetCtx.restore();
+  } else if (hasStab && stabilization) {
+    // Direct 1:1 native 4K/1080p 9:16 optical crop + 4-DOF Super Pro Stabilizer warp!
+    // Uses exact 4-corner inverse-transform headroom validation against actual source pixels (vw, vh),
+    // leveraging free 16:9 horizontal margins automatically and guaranteeing 0% black borders!
+    const baseCrop = computeNative9x16SourceCropRect(vw, vh, cropX, cropY, zoomFactor);
+    const baseCx = baseCrop.sx + baseCrop.sw * 0.5;
+    const baseCy = baseCrop.sy + baseCrop.sh * 0.5;
+    const baseScale = W / Math.max(1, baseCrop.sw);
+
+    const shiftPxX = stabilization.txNorm * W;
+    const shiftPxY = stabilization.tyNorm * H;
+    const angle = stabilization.angleRad;
+    const cosA = Math.cos(angle);
+    const sinA = Math.sin(angle);
+
+    let effScale = baseScale * Math.max(1.0, stabilization.zoom);
+    const leftRoom = Math.max(1, baseCx);
+    const rightRoom = Math.max(1, vw - baseCx);
+    const topRoom = Math.max(1, baseCy);
+    const bottomRoom = Math.max(1, vh - baseCy);
+
+    // Exact 4-corner inverse check guarantees ZERO uncovered pixels at any cropX/cropY/rotation!
+    let neededMul = 1.0;
+    const halfW = W * 0.5;
+    const halfH = H * 0.5;
+    for (let cxSign = -1; cxSign <= 1; cxSign += 2) {
+      for (let cySign = -1; cySign <= 1; cySign += 2) {
+        const rx = cxSign * halfW - shiftPxX;
+        const ry = cySign * halfH - shiftPxY;
+        const u = (rx * cosA + ry * sinA) / effScale;
+        const v = (-rx * sinA + ry * cosA) / effScale;
+        const xMul = u >= 0 ? u / rightRoom : -u / leftRoom;
+        const yMul = v >= 0 ? v / bottomRoom : -v / topRoom;
+        if (xMul > neededMul) neededMul = xMul;
+        if (yMul > neededMul) neededMul = yMul;
+      }
+    }
+    if (neededMul > 1.0) {
+      effScale *= neededMul * 1.003;
+    }
+
+    targetCtx.translate(halfW + shiftPxX, halfH + shiftPxY);
+    if (Math.abs(angle) > 1e-5) {
+      targetCtx.rotate(angle);
+    }
+    targetCtx.scale(effScale, effScale);
+    targetCtx.drawImage(source, -baseCx, -baseCy, vw, vh);
   } else {
     // Direct 1:1 native 4K/1080p 9:16 optical crop onto 1080x1920 — zero intermediate downscale-then-upscale!
     const crop = computeNative9x16SourceCropRect(vw, vh, cropX, cropY, zoomFactor);
@@ -2727,6 +2820,8 @@ async function captureAndDrawGradedVideoFrame(params: {
   cropX: number;
   cropY?: number;
   zoomFactor: number;
+  stabilization?: StabilizedKeyframeTransform | null;
+  postWarpClarityBoost?: number;
   gradeUniforms: ReturnType<typeof resolveEffectiveColorGrade>;
   cinemaLutOptions?: { enabled?: boolean; presetId?: string };
   gpuGrader: WebGlColorGrader | null;
@@ -2747,6 +2842,8 @@ async function captureAndDrawGradedVideoFrame(params: {
     cropX,
     cropY = 0.5,
     zoomFactor,
+    stabilization = null,
+    postWarpClarityBoost = 0,
     gradeUniforms,
     cinemaLutOptions,
     gpuGrader,
@@ -2824,6 +2921,7 @@ async function captureAndDrawGradedVideoFrame(params: {
         cropX,
         cropY,
         zoomFactor,
+        stabilization,
       );
       hasPixels =
         (usedTier1WebCodecs || !shouldProbePixelsThisFrame) && !verifyGpuOutput
@@ -2857,15 +2955,21 @@ async function captureAndDrawGradedVideoFrame(params: {
         cropX,
         cropY,
         zoomFactor,
+        stabilization,
       );
     }
   }
 
   // Step 2: Run 9-Tap GPU Optical Unsharp Mask & Cinema 3D-LUT Color Grading at exact 1:1 1080x1920 pixel pitch!
+  const effectiveGrade =
+    postWarpClarityBoost > 0.005 && gradeUniforms.enabled
+      ? { ...gradeUniforms, clarity: Math.min(0.68, gradeUniforms.clarity + postWarpClarityBoost) }
+      : gradeUniforms;
+
   let usedGpu = false;
-  if (gradeUniforms.enabled && gpuGrader && gpuGrader.ready && !safetyState.gpuBlackoutDetected) {
+  if (effectiveGrade.enabled && gpuGrader && gpuGrader.ready && !safetyState.gpuBlackoutDetected) {
     gpuGrader.resize(W, H);
-    const graded = gpuGrader.grade(rawClipCanvas, W, H, gradeUniforms, -1, cinemaLutOptions);
+    const graded = gpuGrader.grade(rawClipCanvas, W, H, effectiveGrade, -1, cinemaLutOptions);
     if (graded) {
       if (
         verifyGpuOutput &&
@@ -2880,8 +2984,8 @@ async function captureAndDrawGradedVideoFrame(params: {
   }
 
   if (!usedGpu) {
-    if (gradeUniforms.enabled) {
-      applyFastNativeCanvas2dVideoGrade(rawClipCanvas, ctx, W, H, gradeUniforms);
+    if (effectiveGrade.enabled) {
+      applyFastNativeCanvas2dVideoGrade(rawClipCanvas, ctx, W, H, effectiveGrade);
     } else {
       ctx.drawImage(rawClipCanvas, 0, 0, W, H);
     }
@@ -3660,6 +3764,19 @@ export async function tryRenderWebCodecsMp4(
     pack: proEdit.transitionPack,
     speedRampsEnabled: input.speedRampsEnabled !== false,
   });
+  let stabilizationBySegIdx = new Map<number, ClipStabilizationTrajectory>();
+  if (proEdit.stabilizationMode !== "off" && !input.abortSignal?.aborted) {
+    stabilizationBySegIdx = await prepareTimelineStabilizationMapInBrowser({
+      segments: timeline.segments,
+      clips,
+      proEdit,
+      abortSignal: input.abortSignal,
+      onProgress: (idx, total, stageText) => {
+        const pct = 18 + Math.round(((idx + 0.5) / Math.max(1, total)) * 8);
+        input.onProgress?.(pct, stageText);
+      },
+    });
+  }
   const phone = input.dealerPhone || IS_AUTO_DEALER.phone;
   const address = input.dealerAddress || IS_AUTO_DEALER.address;
   const safetyState = createClipFrameSafetyState(clips);
@@ -3925,7 +4042,18 @@ export async function tryRenderWebCodecsMp4(
         const vh = decodedFrameCanvas
           ? decodedFrameCanvas.height
           : clip.videoEl.videoHeight || clip.height || H;
-        const pose = computeGimbalCameraPose(seg, ramp.normalizedProgress, ramp.whipIntensity, vw > vh);
+        const disableSyntheticDrift =
+          !proEdit.dynamicCameraMotion || proEdit.stabilizationMode === "tripod_lock";
+        const pose = disableSyntheticDrift
+          ? {
+              cropX: Math.max(0, Math.min(1, seg.cropXRatio)),
+              cropY: Math.max(0.22, Math.min(0.78, seg.cropYRatio ?? 0.52)),
+              zoomFactor: 1.0,
+            }
+          : computeGimbalCameraPose(seg, ramp.normalizedProgress, ramp.whipIntensity, vw > vh);
+
+        const segStabTraj = stabilizationBySegIdx.get(seg.idx) ?? null;
+        const stabTransform = segStabTraj ? sampleStabilizedFrameTransform(segStabTraj, srcT) : null;
 
         const activeVision = resolveClipActiveVisionAtTime(clip, srcT);
         const gradeUniforms = resolveEffectiveColorGrade(input.colorGrade, clip, activeVision.zone);
@@ -3937,6 +4065,8 @@ export async function tryRenderWebCodecsMp4(
           cropX: pose.cropX,
           cropY: pose.cropY,
           zoomFactor: pose.zoomFactor,
+          stabilization: stabTransform,
+          postWarpClarityBoost: segStabTraj?.postWarpClarityBoost ?? 0,
           gradeUniforms,
           cinemaLutOptions: {
             enabled: proEdit.cinemaLutEnabled,
@@ -4374,6 +4504,19 @@ export async function renderFallbackMediaRecorder(
     pack: proEdit.transitionPack,
     speedRampsEnabled: input.speedRampsEnabled !== false,
   });
+  let stabilizationBySegIdx = new Map<number, ClipStabilizationTrajectory>();
+  if (proEdit.stabilizationMode !== "off" && !input.abortSignal?.aborted) {
+    stabilizationBySegIdx = await prepareTimelineStabilizationMapInBrowser({
+      segments: timeline.segments,
+      clips,
+      proEdit,
+      abortSignal: input.abortSignal,
+      onProgress: (idx, total, stageText) => {
+        const pct = 18 + Math.round(((idx + 0.5) / Math.max(1, total)) * 8);
+        input.onProgress?.(pct, stageText);
+      },
+    });
+  }
   const address = input.dealerAddress || IS_AUTO_DEALER.address;
   const safetyState = createClipFrameSafetyState(clips);
   let prevSegIdx = -1;
@@ -4555,12 +4698,23 @@ export async function renderFallbackMediaRecorder(
     const vh = decodedFrameCanvas
       ? decodedFrameCanvas.height
       : clip.videoEl.videoHeight || clip.height || H;
-    const pose = computeGimbalCameraPose(
-      seg,
-      ramp.normalizedProgress,
-      ramp.whipIntensity,
-      vw > vh,
-    );
+    const disableSyntheticDrift =
+      !proEdit.dynamicCameraMotion || proEdit.stabilizationMode === "tripod_lock";
+    const pose = disableSyntheticDrift
+      ? {
+          cropX: Math.max(0, Math.min(1, seg.cropXRatio)),
+          cropY: Math.max(0.22, Math.min(0.78, seg.cropYRatio ?? 0.52)),
+          zoomFactor: 1.0,
+        }
+      : computeGimbalCameraPose(
+          seg,
+          ramp.normalizedProgress,
+          ramp.whipIntensity,
+          vw > vh,
+        );
+
+    const segStabTraj = stabilizationBySegIdx.get(seg.idx) ?? null;
+    const stabTransform = segStabTraj ? sampleStabilizedFrameTransform(segStabTraj, srcT) : null;
 
     const activeVision = resolveClipActiveVisionAtTime(clip, srcT);
     const gradeUniforms = resolveEffectiveColorGrade(input.colorGrade, clip, activeVision.zone);
@@ -4572,6 +4726,8 @@ export async function renderFallbackMediaRecorder(
       cropX: pose.cropX,
       cropY: pose.cropY,
       zoomFactor: pose.zoomFactor,
+      stabilization: stabTransform,
+      postWarpClarityBoost: segStabTraj?.postWarpClarityBoost ?? 0,
       gradeUniforms,
       cinemaLutOptions: {
         enabled: proEdit.cinemaLutEnabled,

@@ -1,0 +1,594 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import {
+  DEFAULT_PRO_EDIT_CONFIG,
+  normalizeProEditConfig,
+  VIDEO_STABILIZATION_SPECS,
+} from "../../shared/cinema-pro-fx.js";
+import {
+  DEFAULT_CAR_SOUND_CONFIG,
+  DEFAULT_COLOR_GRADE_CONFIG,
+  DEFAULT_VOICE_MIX_CONFIG,
+  type ClipOpticalSummary,
+} from "../../shared/clip-director-engine.js";
+import {
+  buildServerDeshakeFallbackFilter,
+  buildServerVidstabDetectOptions,
+  buildServerVidstabTransformFilter,
+  buildStabilizationTrajectoryFromMotions,
+  computeBorderSafeInscribedZoom,
+  estimateFramePairSimilarityMotion,
+  sampleStabilizedFrameTransform,
+  sanitizeAndAnalyzeVidstabTrf,
+  solveMinimumJerkCameraPath,
+  type FramePairMotion,
+} from "../../shared/pro-stabilizer.js";
+import {
+  renderStandaloneServerClipJob,
+  type ServerClipRenderManifest,
+} from "../clip-director-server-renderer.js";
+
+const execFileAsync = promisify(execFile);
+
+/**
+ * Generates a rich high-contrast multi-frequency synthetic dealership texture at `(x, y)`
+ * transformed by `(shiftX, shiftY, angleRad, scale)` around frame center so ground-truth
+ * sub-pixel camera motion can be verified mathematically.
+ */
+function renderTransformedSceneLuma(
+  width: number,
+  height: number,
+  shiftX: number,
+  shiftY: number,
+  angleRad: number,
+  scale = 1.0,
+  movingOutlierBox?: { x: number; y: number; w: number; h: number },
+): Uint8Array {
+  const out = new Uint8Array(width * height);
+  const cx = width * 0.5;
+  const cy = height * 0.5;
+  const cosA = Math.cos(angleRad);
+  const sinA = Math.sin(angleRad);
+  const invScale = 1 / Math.max(0.5, scale);
+
+  const sampleScene = (sx: number, sy: number): number => {
+    // Rich multi-scale automotive showroom pattern (non-periodic sharp edges + soft gradients)
+    const u = sx * 0.14;
+    const v = sy * 0.14;
+    const wave =
+      Math.sin(u * 1.1 + 0.3) * 44 +
+      Math.cos(v * 1.35 - 0.5) * 44 +
+      Math.sin((u + v) * 0.72) * 32 +
+      Math.cos((u * 1.7 - v * 1.25) + 0.8) * 28;
+    // Add crisp asymmetric corner landmarks (headlights/pillars/building lines)
+    const gx = Math.floor(sx / 19);
+    const gy = Math.floor(sy / 17);
+    const hash = Math.sin(gx * 12.9898 + gy * 78.233) * 43758.5453;
+    const cell = (hash - Math.floor(hash) - 0.5) * 70;
+    const val = 128 + wave + cell;
+    return Math.max(0, Math.min(255, Math.round(val)));
+  };
+
+  for (let y = 0; y < height; y++) {
+    const dy = y - cy - shiftY;
+    for (let x = 0; x < width; x++) {
+      if (
+        movingOutlierBox &&
+        x >= movingOutlierBox.x &&
+        x < movingOutlierBox.x + movingOutlierBox.w &&
+        y >= movingOutlierBox.y &&
+        y < movingOutlierBox.y + movingOutlierBox.h
+      ) {
+        out[y * width + x] = ((x + y) & 4) ? 245 : 25;
+        continue;
+      }
+      const dx = x - cx - shiftX;
+      // Inverse map of forward transform `x' = cx + shiftX + scale*(cosA*(x-cx) - sinA*(y-cy))`
+      const sx = cx + (dx * cosA + dy * sinA) * invScale;
+      const sy = cy + (-dx * sinA + dy * cosA) * invScale;
+      out[y * width + x] = sampleScene(sx, sy);
+    }
+  }
+  return out;
+}
+
+function makeSyntheticClipMeta(idx: number, duration: number): ClipOpticalSummary {
+  return {
+    clipIndex: idx,
+    clipId: `stab_clip_${idx}`,
+    filename: `shaky_${idx}.mp4`,
+    duration,
+    width: 1080,
+    height: 1920,
+    orientation: "vertical",
+    meanLuma: 128,
+    stdLuma: 48,
+    p5Luma: 15,
+    p95Luma: 240,
+    meanSaturation: 44,
+    warmthBias: 0,
+    sharpnessScore: 0.82,
+    subjectCenterX: 0.5,
+    subjectCenterY: 0.52,
+    subjectWidthRatio: 0.85,
+    recommendedFraming: "smart_crop",
+    autoExposureOffset: 0,
+    autoTempOffset: 0,
+    autoShadowsLift: 0,
+    autoHighlightsRecover: 0,
+    hasAudioTrack: false,
+    hasHumanSpeech: false,
+    speechRatio: 0,
+    speechIntervals: [],
+    peakAudioDb: -60,
+    audioRole: "broll",
+    included: true,
+    trimStartSec: 0,
+    trimEndSec: duration,
+    zone: "exterior",
+    zoneConfidence: 0.96,
+    shotTag: "ext_front_34",
+    shotLabelBg: "Екстериор",
+    exactBadgeBg: "ЕКСТЕРИОР • КУПЕ",
+  };
+}
+
+async function main() {
+  console.log("1️⃣  Testing 5-mode ProEditConfig normalization & defaults...");
+  assert.equal(DEFAULT_PRO_EDIT_CONFIG.stabilizationMode, "cinema_pro");
+  assert.deepEqual(normalizeProEditConfig(null), DEFAULT_PRO_EDIT_CONFIG);
+  assert.equal(normalizeProEditConfig({ stabilizationMode: "tripod_lock" }).stabilizationMode, "tripod_lock");
+  assert.equal(normalizeProEditConfig({ stabilizationStrength: 5 }).stabilizationStrength, 1.0);
+  assert.equal(normalizeProEditConfig({ stabilizationStrength: 0.01 }).stabilizationStrength, 0.25);
+  assert.equal(normalizeProEditConfig({ stabilizationMaxCropPct: 99 }).stabilizationMaxCropPct, 18);
+  assert.equal(normalizeProEditConfig({ stabilizationMaxCropPct: 1 }).stabilizationMaxCropPct, 4);
+  for (const mode of ["off", "smooth", "gimbal", "cinema_pro", "tripod_lock"] as const) {
+    assert.ok(VIDEO_STABILIZATION_SPECS[mode].nameBg.length > 0);
+  }
+  console.log("   ✔ All 5 stabilizer modes and clamped Pro parameters normalized cleanly.");
+
+  console.log("2️⃣  Testing 24-Patch Sub-Pixel 4-DOF Similarity IRLS Motion Estimator...");
+  const anaW = 160;
+  const anaH = 120;
+  const baseImg = renderTransformedSceneLuma(anaW, anaH, 0, 0, 0, 1.0);
+
+  // Test 2a: Pure sub-pixel translation
+  const transImg = renderTransformedSceneLuma(anaW, anaH, 4.35, -2.65, 0, 1.0);
+  const mTrans = estimateFramePairSimilarityMotion(baseImg, transImg, anaW, anaH);
+  assert.ok(
+    Math.abs(mTrans.dx - 4.35) < 0.35 && Math.abs(mTrans.dy - -2.65) < 0.35,
+    `Expected sub-pixel (4.35, -2.65), got (${mTrans.dx.toFixed(2)}, ${mTrans.dy.toFixed(2)})`,
+  );
+  assert.ok(mTrans.inlierCount >= 12, `Expected >= 12 inliers, got ${mTrans.inlierCount}`);
+
+  // Test 2b: Combined translation + Horizon Roll (+3.2 deg) + Zoom (+1.8%)
+  const trueAngle = (3.2 * Math.PI) / 180;
+  const comboImg = renderTransformedSceneLuma(anaW, anaH, -3.2, 2.4, trueAngle, 1.018);
+  const mCombo = estimateFramePairSimilarityMotion(baseImg, comboImg, anaW, anaH);
+  const estDeg = (mCombo.dThetaRad * 180) / Math.PI;
+  assert.ok(
+    Math.abs(mCombo.dx - -3.2) < 0.45 && Math.abs(mCombo.dy - 2.4) < 0.45,
+    `Expected combo shift (-3.2, 2.4), got (${mCombo.dx.toFixed(2)}, ${mCombo.dy.toFixed(2)})`,
+  );
+  assert.ok(
+    Math.abs(estDeg - 3.2) < 0.65,
+    `Expected roll ~3.2°, got ${estDeg.toFixed(2)}°`,
+  );
+  assert.ok(
+    Math.abs(Math.exp(mCombo.dLogScale) - 1.018) < 0.012,
+    `Expected scale ~1.018, got ${Math.exp(mCombo.dLogScale).toFixed(4)}`,
+  );
+
+  // Test 2c: Passing car / bright moving foreground outlier immunity (IRLS Tukey Biweight)
+  const outlierPrev = renderTransformedSceneLuma(anaW, anaH, 0, 0, 0, 1.0, {
+    x: 20,
+    y: 25,
+    w: 44,
+    h: 44,
+  });
+  const outlierCurr = renderTransformedSceneLuma(anaW, anaH, 3.0, -1.5, 0, 1.0, {
+    x: 34,
+    y: 42,
+    w: 44,
+    h: 44,
+  });
+  const mOutlier = estimateFramePairSimilarityMotion(outlierPrev, outlierCurr, anaW, anaH);
+  assert.ok(
+    Math.abs(mOutlier.dx - 3.0) < 0.6 && Math.abs(mOutlier.dy - -1.5) < 0.6,
+    `IRLS must ignore moving outlier box! Expected ~(3.0, -1.5), got (${mOutlier.dx.toFixed(2)}, ${mOutlier.dy.toFixed(2)})`,
+  );
+  console.log(
+    `   ✔ 4-DOF Estimator verified: sub-px (${mTrans.dx.toFixed(2)}, ${mTrans.dy.toFixed(2)}), roll ${estDeg.toFixed(2)}° vs 3.20°, outlier-immune (${mOutlier.dx.toFixed(2)}, ${mOutlier.dy.toFixed(2)}).`,
+  );
+
+  console.log("3️⃣  Testing Global Zero-Phase Minimum-Jerk Cholesky Path Solver...");
+  // Exact zero-lag preservation of constant-velocity cinematic pan when lambda1 = 0
+  const linearPan = Array.from({ length: 60 }, (_, i) => i * 0.012);
+  const solvedPan = solveMinimumJerkCameraPath(linearPan, {
+    lambda1: 0,
+    lambda2: 500,
+    lambda3: 900,
+  });
+  const maxPanLag = Math.max(...linearPan.map((v, i) => Math.abs(solvedPan[i] - v)));
+  assert.ok(maxPanLag < 1e-8, `Expected 0.00ms pan lag on constant-velocity pan, got ${maxPanLag}`);
+
+  // Walking bounce (2Hz) + hand tremor (5.5Hz) on top of intentional horizontal pan
+  const fps = 15;
+  const n = 75; // 5 seconds
+  const times = Array.from({ length: n }, (_, i) => i / fps);
+  const trueCamX: number[] = [];
+  const trueCamY: number[] = [];
+  const trueCamRoll: number[] = [];
+  for (let i = 0; i < n; i++) {
+    const t = times[i];
+    // Intentional smooth walkaround pan + tremor
+    trueCamX.push(0.06 * t + 0.018 * Math.sin(2 * Math.PI * 3.8 * t) + 0.011 * Math.sin(2 * Math.PI * 5.7 * t));
+    // Strong 2.0 Hz walking bounce + hand jitter
+    trueCamY.push(0.022 * Math.sin(2 * Math.PI * 2.0 * t) + 0.012 * Math.cos(2 * Math.PI * 4.9 * t));
+    // ±2.8° horizon wobble
+    trueCamRoll.push(((2.8 * Math.PI) / 180) * Math.sin(2 * Math.PI * 1.9 * t));
+  }
+
+  const anaWPort = 90;
+  const anaHPort = 160;
+  const motions: FramePairMotion[] = [];
+  for (let i = 1; i < n; i++) {
+    motions.push({
+      // Scene delta = -camera delta
+      dx: -(trueCamX[i] - trueCamX[i - 1]) * anaWPort,
+      dy: -(trueCamY[i] - trueCamY[i - 1]) * anaHPort,
+      dThetaRad: -(trueCamRoll[i] - trueCamRoll[i - 1]),
+      dLogScale: 0,
+      rollingShutterSkewPx: 0.45,
+      inlierCount: 20,
+      totalPatches: 24,
+      confidence: 0.95,
+    });
+  }
+
+  const trajPro = buildStabilizationTrajectoryFromMotions({
+    timesSec: times,
+    pairMotions: motions,
+    analysisWidth: anaWPort,
+    analysisHeight: anaHPort,
+    srcWidth: 1080,
+    srcHeight: 1920,
+    options: {
+      mode: "cinema_pro",
+      strength: 0.95,
+      horizonLock: true,
+      maxCropPct: 14,
+      adaptiveZoom: true,
+      rollingShutterFix: true,
+    },
+  });
+
+  assert.ok(
+    trajPro.telemetry.shakeReductionPct >= 80,
+    `Expected >= 80% shake reduction in cinema_pro, got ${trajPro.telemetry.shakeReductionPct}%`,
+  );
+  assert.ok(
+    trajPro.telemetry.maxRollCorrectionDeg >= 1.5,
+    `Expected active Horizon Lock correction >= 1.5°, got ${trajPro.telemetry.maxRollCorrectionDeg}°`,
+  );
+  assert.ok(
+    trajPro.telemetry.maxCropUsedPct <= 14.8,
+    `Expected crop bounded by maxCropPct (~14%), got ${trajPro.telemetry.maxCropUsedPct}%`,
+  );
+  assert.equal(trajPro.telemetry.walkingBounceSuppressed, true, "Should detect & suppress 2Hz walking bounce");
+
+  // Verify ZERO black corners across every keyframe AND every 60fps Catmull-Rom interpolated sub-frame!
+  for (let s = 0; s < 240; s++) {
+    const t = (s / 239) * times[n - 1];
+    const sample = sampleStabilizedFrameTransform(trajPro, t);
+    const req = computeBorderSafeInscribedZoom(
+      sample.txNorm,
+      sample.tyNorm,
+      sample.angleRad,
+      9 / 16,
+    );
+    assert.ok(
+      sample.zoom >= req - 1e-4,
+      `Black border risk at t=${t.toFixed(3)}s: zoom=${sample.zoom.toFixed(5)} < req=${req.toFixed(5)}`,
+    );
+  }
+
+  // Verify Horizon Lock OFF yields exact 0.0° rotation
+  const trajNoRoll = buildStabilizationTrajectoryFromMotions({
+    timesSec: times,
+    pairMotions: motions,
+    analysisWidth: anaWPort,
+    analysisHeight: anaHPort,
+    srcWidth: 1080,
+    srcHeight: 1920,
+    options: { mode: "cinema_pro", horizonLock: false },
+  });
+  assert.equal(trajNoRoll.telemetry.maxRollCorrectionDeg, 0, "Horizon Lock OFF must produce 0° rotation");
+
+  // Verify 16:9 horizontal clip uses LESS zoom than 9:16 vertical clip under horizontal shake!
+  const horizOnlyMotions: FramePairMotion[] = motions.map((m) => ({
+    ...m,
+    dy: 0,
+    dThetaRad: 0,
+  }));
+  const trajVert = buildStabilizationTrajectoryFromMotions({
+    timesSec: times,
+    pairMotions: horizOnlyMotions,
+    analysisWidth: 90,
+    analysisHeight: 160,
+    srcWidth: 1080,
+    srcHeight: 1920,
+    options: { mode: "cinema_pro", horizonLock: false, maxCropPct: 12 },
+  });
+  const trajHoriz = buildStabilizationTrajectoryFromMotions({
+    timesSec: times,
+    pairMotions: horizOnlyMotions,
+    analysisWidth: 160,
+    analysisHeight: 90,
+    srcWidth: 1920,
+    srcHeight: 1080,
+    options: { mode: "cinema_pro", horizonLock: false, maxCropPct: 12 },
+  });
+  assert.ok(
+    trajHoriz.telemetry.avgCropPct < trajVert.telemetry.avgCropPct,
+    `16:9 horizontal clip should leverage free horizontal margins (${trajHoriz.telemetry.avgCropPct}% < ${trajVert.telemetry.avgCropPct}%)`,
+  );
+  console.log(
+    `   ✔ Minimum-Jerk solver verified: -${trajPro.telemetry.shakeReductionPct}% shake, ±${trajPro.telemetry.maxRollCorrectionDeg}° Horizon Lock, 0% black corners across 240 sub-frames, 16:9 free-margin crop=${trajHoriz.telemetry.avgCropPct}% vs 9:16=${trajVert.telemetry.avgCropPct}%.`,
+  );
+
+  console.log("4️⃣  Testing Server .trf Outlier Sanitizer & FPS-Aware Filter Builder...");
+  const dirtyTrf = [
+    "VID.STAB 1",
+    "# accuracy = 15",
+    "Frame 1 (List 0 [])",
+    "Frame 2 (List 10 [(LM 2 -1 100 100 32 0.5 0.2),(LM 2 -1 150 100 32 0.5 0.3),(LM 3 -1 200 100 32 0.5 0.25),(LM 2 -2 100 200 32 0.5 0.2),(LM 2 -1 150 200 32 0.5 0.3),(LM 2 -1 200 200 32 0.5 0.2),(LM 3 -1 250 150 32 0.5 0.22),(LM 2 -1 300 150 32 0.5 0.28),(LM -38 22 120 120 32 0.6 9.5),(LM 44 -29 220 120 32 0.6 11.2)])",
+    "Frame 3 (List 10 [(LM -2 1 100 100 32 0.5 0.2),(LM -2 1 150 100 32 0.5 0.3),(LM -3 1 200 100 32 0.5 0.25),(LM -2 2 100 200 32 0.5 0.2),(LM -2 1 150 200 32 0.5 0.3),(LM -2 1 200 200 32 0.5 0.2),(LM -3 1 250 150 32 0.5 0.22),(LM -2 1 300 150 32 0.5 0.28),(LM 52 19 120 120 32 0.6 14.0),(LM -49 -31 220 120 32 0.6 10.8)])",
+  ].join("\n");
+  const trfAnalysis = sanitizeAndAnalyzeVidstabTrf(dirtyTrf, 1080, 1920);
+  assert.equal(trfAnalysis.outliersRemoved, 4, `Expected 4 passing-car outliers pruned, got ${trfAnalysis.outliersRemoved}`);
+  assert.ok(trfAnalysis.sanitizedTrf.startsWith("VID.STAB 1"));
+  assert.ok(!trfAnalysis.sanitizedTrf.includes("-38 22"), "Outlier LM must be removed from sanitized .trf");
+
+  const detPro = buildServerVidstabDetectOptions({ stabilizationMode: "cinema_pro" }, "/tmp/x.trf");
+  assert.ok(detPro?.includes("shakiness=10:accuracy=15:stepsize=4"));
+
+  const f30 = buildServerVidstabTransformFilter({
+    proEdit: { stabilizationMode: "cinema_pro", stabilizationStrength: 0.9, stabilizationHorizonLock: true, stabilizationAdaptiveZoom: true },
+    escapedTrfPath: "/tmp/x.trf",
+    sourceFps: 30,
+    frameWidth: 1080,
+    frameHeight: 1920,
+    hasCas: true,
+  });
+  const f60 = buildServerVidstabTransformFilter({
+    proEdit: { stabilizationMode: "cinema_pro", stabilizationStrength: 0.9, stabilizationHorizonLock: true, stabilizationAdaptiveZoom: true },
+    escapedTrfPath: "/tmp/x.trf",
+    sourceFps: 60,
+    frameWidth: 1080,
+    frameHeight: 1920,
+    hasCas: true,
+  });
+  assert.ok(f60.smoothingFrames >= f30.smoothingFrames * 1.8, `60fps smoothing (${f60.smoothingFrames}) must scale ~2x vs 30fps (${f30.smoothingFrames})`);
+  assert.ok(f60.filterPrefix.includes("optzoom=2"), "Adaptive dynamic zoom must enable optzoom=2");
+  assert.ok(f60.filterPrefix.includes("interpol=bicubic"), "Must use bicubic sharpness");
+  assert.ok(f60.filterPrefix.includes("cas=strength=0.18"), "Must include CAS sharpness recovery");
+
+  const fNoHorizon = buildServerVidstabTransformFilter({
+    proEdit: { stabilizationMode: "gimbal", stabilizationHorizonLock: false, stabilizationAdaptiveZoom: false },
+    escapedTrfPath: "/tmp/x.trf",
+    sourceFps: 30,
+    frameWidth: 1080,
+    frameHeight: 1920,
+  });
+  assert.ok(fNoHorizon.filterPrefix.includes("maxangle=0"), "Horizon Lock OFF must set maxangle=0");
+  assert.ok(fNoHorizon.filterPrefix.includes("optzoom=1"), "Adaptive Zoom OFF must set optzoom=1");
+
+  const deshakeFb = buildServerDeshakeFallbackFilter({ stabilizationMode: "cinema_pro" }, 1080, 1920);
+  assert.ok(deshakeFb.startsWith("deshake="), "Deshake fallback must emit valid FFmpeg deshake filter");
+  console.log(
+    `   ✔ .trf sanitizer pruned 4/4 outliers; FPS smoothing scaled ${f30.smoothingFrames}f (30fps) -> ${f60.smoothingFrames}f (60fps); deshake fallback ready.`,
+  );
+
+  console.log("5️⃣  Running REAL FFmpeg shaky-video benchmark (Measuring actual jitter reduction on MP4)...");
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "isauto-super-stab-"));
+  try {
+    const bgPng = path.join(tmpDir, "static_scene.png");
+    const shakyMp4 = path.join(tmpDir, "shaky_handheld.mp4");
+    const stabMp4 = path.join(tmpDir, "stabilized_pro.mp4");
+    const trfBefore = path.join(tmpDir, "before.trf");
+    const trfAfter = path.join(tmpDir, "after.trf");
+
+    // Create a crisp static textured scene (simulating a parked car in a showroom), then shake the camera with
+    // realistic walking bob + high-frequency hand tremor + horizon roll wobble!
+    await execFileAsync("ffmpeg", [
+      "-y",
+      "-v",
+      "error",
+      "-f",
+      "lavfi",
+      "-i",
+      "mandelbrot=s=960x1600:maxiter=40",
+      "-frames:v",
+      "1",
+      bgPng,
+    ]);
+    await execFileAsync("ffmpeg", [
+      "-y",
+      "-v",
+      "error",
+      "-loop",
+      "1",
+      "-framerate",
+      "30",
+      "-t",
+      "2.5",
+      "-i",
+      bgPng,
+      "-vf",
+      "rotate=0.04*sin(10*t):fillcolor=black,crop=720:1280:120+24*sin(12*t)+10*cos(25*t):160+28*sin(11*t)+12*sin(21*t)",
+      "-c:v",
+      "libx264",
+      "-preset",
+      "ultrafast",
+      "-crf",
+      "16",
+      "-pix_fmt",
+      "yuv420p",
+      shakyMp4,
+    ]);
+
+    // Pass 1 on shaky video
+    const detOpts = buildServerVidstabDetectOptions(
+      { stabilizationMode: "cinema_pro" },
+      trfBefore.replace(/'/g, "\\'"),
+    )!;
+    await execFileAsync("ffmpeg", [
+      "-y",
+      "-v",
+      "error",
+      "-i",
+      shakyMp4,
+      "-an",
+      "-vf",
+      `vidstabdetect=${detOpts}`,
+      "-f",
+      "null",
+      "-",
+    ]);
+    const beforeAnalysis = sanitizeAndAnalyzeVidstabTrf(await fs.readFile(trfBefore, "utf-8"), 720, 1280);
+    await fs.writeFile(trfBefore, beforeAnalysis.sanitizedTrf, "utf-8");
+
+    // Pass 2 Super Pro Stabilize!
+    const pass2 = buildServerVidstabTransformFilter({
+      proEdit: {
+        stabilizationMode: "cinema_pro",
+        stabilizationStrength: 0.95,
+        stabilizationHorizonLock: true,
+        stabilizationMaxCropPct: 14,
+        stabilizationAdaptiveZoom: true,
+        stabilizationRollingShutter: true,
+      },
+      escapedTrfPath: trfBefore.replace(/'/g, "\\'"),
+      sourceFps: 30,
+      frameWidth: 720,
+      frameHeight: 1280,
+      trfAnalysis: beforeAnalysis,
+      hasCas: true,
+    });
+    const cleanFilter = pass2.filterPrefix.replace(/,+$/, "");
+    await execFileAsync("ffmpeg", [
+      "-y",
+      "-v",
+      "error",
+      "-i",
+      shakyMp4,
+      "-an",
+      "-vf",
+      cleanFilter,
+      "-c:v",
+      "libx264",
+      "-preset",
+      "ultrafast",
+      "-crf",
+      "18",
+      "-pix_fmt",
+      "yuv420p",
+      stabMp4,
+    ]);
+
+    // Measure residual shake on stabilized MP4!
+    await execFileAsync("ffmpeg", [
+      "-y",
+      "-v",
+      "error",
+      "-i",
+      stabMp4,
+      "-an",
+      "-vf",
+      `vidstabdetect=shakiness=10:accuracy=15:stepsize=4:mincontrast=0.20:result='${trfAfter.replace(/'/g, "\\'")}'`,
+      "-f",
+      "null",
+      "-",
+    ]);
+    const afterAnalysis = sanitizeAndAnalyzeVidstabTrf(await fs.readFile(trfAfter, "utf-8"), 720, 1280);
+    const measuredReduction =
+      beforeAnalysis.rawShakeRmsPx > 0.1
+        ? ((1 - afterAnalysis.rawShakeRmsPx / beforeAnalysis.rawShakeRmsPx) * 100)
+        : 0;
+    assert.ok(
+      beforeAnalysis.rawShakeRmsPx > 3.0,
+      `Expected strong synthetic shake before (>3px RMS), got ${beforeAnalysis.rawShakeRmsPx}px`,
+    );
+    assert.ok(
+      measuredReduction >= 65,
+      `Expected real FFmpeg MP4 shake reduction >= 65%, got ${measuredReduction.toFixed(1)}% (${beforeAnalysis.rawShakeRmsPx}px -> ${afterAnalysis.rawShakeRmsPx}px)`,
+    );
+    console.log(
+      `   ✔ REAL MP4 Shake Benchmark PASSED: RMS jitter dropped ${beforeAnalysis.rawShakeRmsPx}px -> ${afterAnalysis.rawShakeRmsPx}px (-${measuredReduction.toFixed(1)}% real optical reduction)!`,
+    );
+
+    console.log("6️⃣  Running full 1080x1920 @ 60 FPS server render with Super Pro Lock & Tripod Lock...");
+    const stagingDir = path.join(tmpDir, "staging");
+    await fs.mkdir(stagingDir, { recursive: true });
+
+    for (const mode of ["cinema_pro", "tripod_lock"] as const) {
+      const jobId = `test_super_stab_${mode}_${Date.now()}`;
+      const manifest: ServerClipRenderManifest = {
+        clipsMeta: [makeSyntheticClipMeta(0, 2.2)],
+        selectedCarId: null,
+        customTitle: "Audi RS6 Avant Performance",
+        customPriceEur: 129900,
+        colorGrade: { ...DEFAULT_COLOR_GRADE_CONFIG, preset: "luxury_auto_cinema" },
+        voiceConfig: { ...DEFAULT_VOICE_MIX_CONFIG, aiVoiceChoice: "none" },
+        voiceoverText: "",
+        socialCaption: "Audi RS6 — Super Pro Stabilizer",
+        hashtags: ["#ISAUTO", "#RS6"],
+        carSoundConfig: { ...DEFAULT_CAR_SOUND_CONFIG, enabled: false },
+        brandingEnabled: true,
+        zoneIndicatorEnabled: true,
+        subtitlesEnabled: false,
+        outroEnabled: false,
+        speedRampsEnabled: true,
+        proEdit: {
+          ...DEFAULT_PRO_EDIT_CONFIG,
+          stabilizationMode: mode,
+          stabilizationStrength: 0.92,
+          stabilizationHorizonLock: true,
+          stabilizationMaxCropPct: 12,
+        },
+        targetFps: 60,
+      };
+      const uploadedSlots = new Map<string, string>([["clip_0", shakyMp4]]);
+      const job = await renderStandaloneServerClipJob({
+        jobId,
+        manifest,
+        uploadedSlots,
+        stagingDir,
+      });
+      assert.equal(job.status, "completed", `Render failed for ${mode}: ${job.error || ""}`);
+      assert.ok(job.videoFilePath);
+      const stat = await fs.stat(job.videoFilePath);
+      assert.ok(stat.size > 40_000, `Rendered MP4 for ${mode} too small: ${stat.size} bytes`);
+      console.log(`   ✔ End-to-end 1080×1920 @ 60 FPS render PASSED for mode="${mode}" (${(stat.size / 1024).toFixed(0)} KB).`);
+
+      await fs.rm(job.videoFilePath, { force: true }).catch(() => {});
+      if (job.coverFilePath) await fs.rm(job.coverFilePath, { force: true }).catch(() => {});
+      const { deleteJob } = await import("../storage.js");
+      await deleteJob(jobId).catch(() => {});
+    }
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+
+  console.log("\n✅ ALL SUPER PRO 4-DOF STABILIZER TESTS PASSED!");
+}
+
+main().catch((err) => {
+  console.error("❌ Super Pro Stabilizer test failed:", err);
+  process.exit(1);
+});

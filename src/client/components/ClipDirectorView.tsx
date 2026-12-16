@@ -106,6 +106,7 @@ import {
   type FullNarrationBundle,
 } from "./FullTimelinePreviewPlayer";
 import { ShotPlanEditor } from "./ShotPlanEditor";
+import { SuperProStabilizerPanel } from "./SuperProStabilizerPanel";
 import {
   analyzeVideoAtmosphereForAudio,
   buildHalalAudioPreviewWav,
@@ -6825,14 +6826,14 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                   >
                     <div style={{ fontSize: 12.5, lineHeight: 1.35 }}>
                       <strong style={{ color: "#fda4af" }}>
-                        🎬 Pro TikTok Енджин (FFmpeg + GPU)
+                        🎬 Pro TikTok Енджин (FFmpeg + GPU + Super Pro Stabilizer)
                       </strong>
                       <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 2 }}>
                         {PRO_TRANSITION_PACK_SPECS[proEdit.transitionPack].nameBg} •{" "}
                         {TIKTOK_CAPTION_STYLE_SPECS[proEdit.captionStyle].nameBg} •{" "}
                         {proEdit.cinemaLutEnabled ? "3D LUT" : "Standard"}
                         {proEdit.stabilizationMode !== "off"
-                          ? ` • ${VIDEO_STABILIZATION_SPECS[proEdit.stabilizationMode].nameBg}`
+                          ? ` • ${VIDEO_STABILIZATION_SPECS[proEdit.stabilizationMode].nameBg} (${Math.round(proEdit.stabilizationStrength * 100)}%${proEdit.stabilizationHorizonLock ? " + Horizon" : ""})`
                           : ""}
                       </div>
                     </div>
@@ -6844,9 +6845,58 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                       onClick={() => setShowProFxPanel((v) => !v)}
                     >
                       <Sliders size={13} />{" "}
-                      {showProFxPanel ? "Скрий Pro FX" : "Настрой преходи / LUT / Субтитри"}
+                      {showProFxPanel ? "Скрий Pro FX" : "Настрой Стабилизатор / Преходи / LUT"}
                     </button>
                   </div>
+
+                  {/* Quick 1-click Super Pro Stabilizer Mode Strip (always visible!) */}
+                  {!showProFxPanel && (
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 5,
+                        flexWrap: "wrap",
+                        paddingTop: 6,
+                        borderTop: "1px solid rgba(255, 255, 255, 0.08)",
+                      }}
+                    >
+                      <span style={{ fontSize: 11, fontWeight: 700, color: "#6ee7b7", marginRight: 2 }}>
+                        Стабилизатор:
+                      </span>
+                      {(
+                        ["off", "smooth", "gimbal", "cinema_pro", "tripod_lock"] as VideoStabilizationMode[]
+                      ).map((modeId) => {
+                        const spec = VIDEO_STABILIZATION_SPECS[modeId];
+                        const active = proEdit.stabilizationMode === modeId;
+                        return (
+                          <button
+                            key={modeId}
+                            type="button"
+                            disabled={rendering}
+                            title={spec.descBg}
+                            className={`btn btn-sm ${active ? "btn-primary" : "btn-ghost"}`}
+                            style={{ fontSize: 11, padding: "3px 8px" }}
+                            onClick={() =>
+                              setProEdit((prev) => ({
+                                ...prev,
+                                stabilizationMode: modeId,
+                                ...(modeId !== "off"
+                                  ? {
+                                      stabilizationStrength: spec.recommendedStrength,
+                                      stabilizationMaxCropPct: spec.recommendedMaxCropPct,
+                                      stabilizationHorizonLock: spec.defaultHorizonLock,
+                                    }
+                                  : {}),
+                              }))
+                            }
+                          >
+                            {spec.nameBg}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
 
                   {showProFxPanel && (
                     <div
@@ -6858,6 +6908,14 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                         borderTop: "1px solid rgba(255, 255, 255, 0.1)",
                       }}
                     >
+                      <SuperProStabilizerPanel
+                        proEdit={proEdit}
+                        onChangeProEdit={setProEdit}
+                        activeClip={activePreviewClip}
+                        disabled={rendering}
+                        serverHasVidstab={liveCloudInfo?.proFx?.vidstab !== false}
+                      />
+
                       <div>
                         <div style={{ fontSize: 11.5, fontWeight: 700, color: "#e2e8f0", marginBottom: 5 }}>
                           Преходи между клиповете (Zero-Drift Xfade)
@@ -6910,33 +6968,6 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                                 style={{ fontSize: 11.5, padding: "5px 9px" }}
                                 onClick={() =>
                                   setProEdit((prev) => ({ ...prev, captionStyle: styleId }))
-                                }
-                              >
-                                {spec.nameBg}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-
-                      <div>
-                        <div style={{ fontSize: 11.5, fontWeight: 700, color: "#e2e8f0", marginBottom: 5 }}>
-                          Стабилизация на снимане от ръка (FFmpeg VidStab)
-                        </div>
-                        <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
-                          {(["off", "smooth", "gimbal"] as VideoStabilizationMode[]).map((modeId) => {
-                            const spec = VIDEO_STABILIZATION_SPECS[modeId];
-                            const active = proEdit.stabilizationMode === modeId;
-                            return (
-                              <button
-                                key={modeId}
-                                type="button"
-                                disabled={rendering}
-                                title={spec.descBg}
-                                className={`btn btn-sm ${active ? "btn-primary" : "btn-ghost"}`}
-                                style={{ fontSize: 11.5, padding: "5px 9px" }}
-                                onClick={() =>
-                                  setProEdit((prev) => ({ ...prev, stabilizationMode: modeId }))
                                 }
                               >
                                 {spec.nameBg}
@@ -7547,6 +7578,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                   zoneIndicatorEnabled={zoneIndicatorEnabled}
                   subtitlesEnabled={subtitlesEnabled}
                   brandingEnabled={brandingEnabled}
+                  proEdit={proEdit}
                   initialNarrationBundle={activeSyncedNarrationBundle}
                   onLoadFullNarration={loadFullNarrationForPlayer}
                   onEditShotRow={(rowIdx) => {

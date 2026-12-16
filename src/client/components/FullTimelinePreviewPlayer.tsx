@@ -32,6 +32,10 @@ import {
   type UnifiedRenderTimeline,
   type VoiceMixConfig,
 } from "../../shared/clip-director-engine";
+import {
+  normalizeProEditConfig,
+  type ProEditConfig,
+} from "../../shared/cinema-pro-fx";
 import { formatShortZoneBadge, PHOTO_SHOT_LABELS_BG } from "../../shared/photo-shot-tags";
 import {
   buildShotLockedNarratorSchedule,
@@ -42,6 +46,13 @@ import {
 } from "../../shared/shot-plan";
 import type { CarListing, WordTiming } from "../../shared/types";
 import { releaseVideoElementDecoder, type LoadedDirectorClip } from "../clip-analyzer";
+import {
+  findBestCachedRawMotionForClip,
+  prepareTimelineStabilizationMapInBrowser,
+  sampleStabilizedFrameTransform,
+  solveSegmentStabilizationFromRaw,
+  type ClipStabilizationTrajectory,
+} from "../video-stabilizer-client";
 
 export interface FullNarrationBundle {
   audioBuffer: AudioBuffer;
@@ -66,6 +77,7 @@ export interface FullTimelinePreviewPlayerProps {
   zoneIndicatorEnabled: boolean;
   subtitlesEnabled: boolean;
   brandingEnabled: boolean;
+  proEdit?: Partial<ProEditConfig> | null;
   /** Pre-synthesized narration bundle if already cached (avoids 0ms wait and keeps timeline 1:1 with TTS). */
   initialNarrationBundle?: FullNarrationBundle | null;
   onLoadFullNarration: () => Promise<FullNarrationBundle | null>;
@@ -242,12 +254,23 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
   zoneIndicatorEnabled,
   subtitlesEnabled,
   brandingEnabled,
+  proEdit,
   initialNarrationBundle = null,
   onLoadFullNarration,
   onEditShotRow,
   onEditClip,
   onClose,
 }) => {
+  const effProEdit = useMemo(() => normalizeProEditConfig(proEdit), [proEdit]);
+  const [liveStabEnabled, setLiveStabEnabled] = useState(
+    () => normalizeProEditConfig(proEdit).stabilizationMode !== "off",
+  );
+  const [stabAnalyzing, setStabAnalyzing] = useState(false);
+  const [stabAnalyzeText, setStabAnalyzeText] = useState("");
+  const [liveStabMap, setLiveStabMap] = useState<Map<number, ClipStabilizationTrajectory>>(
+    () => new Map(),
+  );
+  const stabAbortRef = useRef<AbortController | null>(null);
   const videoARef = useRef<HTMLVideoElement | null>(null);
   const videoBRef = useRef<HTMLVideoElement | null>(null);
   const slotMetaRef = useRef<[VideoSlotMeta, VideoSlotMeta]>([
@@ -1161,13 +1184,91 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
     showSubtitles,
   ]);
 
-  // Subtle entrance transition & cinema zoom motion per segment
+  // Hydrate any already-analyzed clips from the shared raw-motion cache instantly (< 1ms)
+  useEffect(() => {
+    if (effProEdit.stabilizationMode === "off") {
+      setLiveStabMap(new Map());
+      return;
+    }
+    const hydrated = new Map<number, ClipStabilizationTrajectory>();
+    for (const seg of segments) {
+      const clip = clips[seg.clipIndex];
+      if (!clip) continue;
+      const raw = findBestCachedRawMotionForClip(clip, seg.startSec, seg.endSec);
+      if (raw) {
+        hydrated.set(
+          seg.idx,
+          solveSegmentStabilizationFromRaw(raw, effProEdit, {
+            hasHumanSpeech: seg.hasHumanSpeech,
+          }),
+        );
+      }
+    }
+    setLiveStabMap(hydrated);
+  }, [clips, effProEdit, segments]);
+
+  useEffect(() => {
+    return () => {
+      try {
+        stabAbortRef.current?.abort();
+      } catch {}
+    };
+  }, []);
+
+  const handleAnalyzeLiveStabilizer = useCallback(async () => {
+    if (stabAnalyzing || effProEdit.stabilizationMode === "off") return;
+    setStabAnalyzing(true);
+    setStabAnalyzeText("Анализирам треперенето...");
+    const ctrl = new AbortController();
+    stabAbortRef.current = ctrl;
+    try {
+      const map = await prepareTimelineStabilizationMapInBrowser({
+        segments,
+        clips,
+        proEdit: effProEdit,
+        abortSignal: ctrl.signal,
+        onProgress: (idx, total) => {
+          setStabAnalyzeText(`Стабилизатор ${idx + 1}/${total}...`);
+        },
+      });
+      if (!ctrl.signal.aborted) {
+        setLiveStabMap(map);
+        setLiveStabEnabled(true);
+      }
+    } catch {
+      // ignore abort
+    } finally {
+      setStabAnalyzing(false);
+      setStabAnalyzeText("");
+    }
+  }, [clips, effProEdit, segments, stabAnalyzing]);
+
+  // Subtle entrance transition, cinema zoom motion & live Super Pro 4-DOF stabilization per segment
   const segLocalT = activeSeg ? Math.max(0, currentTime - activeSeg.outStart) : 0;
   const enterProgress = activeSeg && activeSeg.transitionIn !== "none" ? clamp(segLocalT / 0.22, 0, 1) : 1;
-  const kenBurnsScale = activeRamp
-    ? 1.0 + activeRamp.normalizedProgress * 0.045 + (1 - enterProgress) * (activeSeg?.transitionIn === "whip_zoom" ? 0.06 : 0)
-    : 1;
-  const videoTransform = `scale(${kenBurnsScale.toFixed(4)})`;
+  const disableSyntheticDrift =
+    !effProEdit.dynamicCameraMotion || effProEdit.stabilizationMode === "tripod_lock";
+  const kenBurnsScale =
+    activeRamp && !disableSyntheticDrift
+      ? 1.0 +
+        activeRamp.normalizedProgress * 0.045 +
+        (1 - enterProgress) * (activeSeg?.transitionIn === "whip_zoom" ? 0.06 : 0)
+      : 1;
+  const activeStabTraj =
+    liveStabEnabled && effProEdit.stabilizationMode !== "off" && activeSeg
+      ? liveStabMap.get(activeSeg.idx) ?? null
+      : null;
+  const activeSrcTime = activeSeg
+    ? activeRamp
+      ? activeRamp.srcT
+      : clamp(activeSeg.startSec + segLocalT * Math.max(0.25, activeSeg.speed || 1), activeSeg.startSec, activeSeg.endSec)
+    : 0;
+  const activeStabSample = activeStabTraj
+    ? sampleStabilizedFrameTransform(activeStabTraj, activeSrcTime)
+    : null;
+  const videoTransform = activeStabSample
+    ? `translate3d(${(activeStabSample.txNorm * 100).toFixed(3)}%, ${(activeStabSample.tyNorm * 100).toFixed(3)}%, 0) rotate(${((activeStabSample.angleRad * 180) / Math.PI).toFixed(3)}deg) scale(${(kenBurnsScale * activeStabSample.zoom).toFixed(4)})`
+    : `scale(${kenBurnsScale.toFixed(4)})`;
   const videoObjectPos = activeSeg
     ? `${Math.round(clamp(activeSeg.cropXRatio ?? 0.5, 0.1, 0.9) * 100)}% ${Math.round(clamp(activeSeg.cropYRatio ?? 0.52, 0.2, 0.8) * 100)}%`
     : "50% 50%";
@@ -1270,6 +1371,40 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
           </div>
 
           <div className="full-player-header-actions">
+            {effProEdit.stabilizationMode !== "off" && segments.length > 0 && (
+              <button
+                type="button"
+                id="btn-full-player-stabilizer-preview"
+                className={`btn btn-sm ${
+                  liveStabMap.size > 0 && liveStabEnabled ? "btn-primary" : "btn-secondary"
+                }`}
+                disabled={stabAnalyzing}
+                onClick={() => {
+                  if (liveStabMap.size === 0) {
+                    void handleAnalyzeLiveStabilizer();
+                  } else {
+                    setLiveStabEnabled((v) => !v);
+                  }
+                }}
+                title={
+                  liveStabMap.size === 0
+                    ? "Анализирай кадрите и пусни Super Pro Стабилизатора в реално време"
+                    : "Превключи Преди / След Super Pro Стабилизатор"
+                }
+              >
+                {stabAnalyzing ? (
+                  <>
+                    <Loader2 size={13} className="spin" /> {stabAnalyzeText || "Анализирам..."}
+                  </>
+                ) : liveStabMap.size === 0 ? (
+                  "🏆 Тест Стабилизатор"
+                ) : liveStabEnabled ? (
+                  `🏆 Стабилизатор ВКЛ${activeStabTraj ? ` (-${activeStabTraj.telemetry.shakeReductionPct}%)` : ""}`
+                ) : (
+                  "Оригинал (Преди)"
+                )}
+              </button>
+            )}
             {activeSeg && (onEditShotRow || onEditClip) && (
               <button
                 type="button"

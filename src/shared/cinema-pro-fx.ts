@@ -24,7 +24,12 @@ export type ProTransitionPackId =
   | "luxury_blur"
   | "hard_cut";
 
-export type VideoStabilizationMode = "off" | "smooth" | "gimbal";
+export type VideoStabilizationMode =
+  | "off"
+  | "smooth"
+  | "gimbal"
+  | "cinema_pro"
+  | "tripod_lock";
 
 export type TikTokCaptionStyleId = "capcut_pro" | "luxury_glass" | "minimal_editorial";
 
@@ -32,6 +37,16 @@ export interface ProEditConfig {
   transitionPack: ProTransitionPackId;
   cinemaLutEnabled: boolean;
   stabilizationMode: VideoStabilizationMode;
+  /** Fine stabilization intensity 0.25..1.0 (default 0.88 for Super Pro smoothness). */
+  stabilizationStrength: number;
+  /** Lock camera horizon roll (tilt rotation) during handheld walkarounds. */
+  stabilizationHorizonLock: boolean;
+  /** Maximum dynamic zoom/crop headroom in percent (4..18, default 10) to keep 0% black borders. */
+  stabilizationMaxCropPct: number;
+  /** Adaptive dynamic zoom breathes smoothly in/out instead of constant heavy crop. */
+  stabilizationAdaptiveZoom: boolean;
+  /** High-frequency anti-jello / rolling-shutter damping + post-warp micro-sharpness recovery. */
+  stabilizationRollingShutter: boolean;
   motionBlurOnRamps: boolean;
   rifeSlowMoEnabled: boolean;
   captionStyle: TikTokCaptionStyleId;
@@ -41,7 +56,12 @@ export interface ProEditConfig {
 export const DEFAULT_PRO_EDIT_CONFIG: ProEditConfig = {
   transitionPack: "pro_auto",
   cinemaLutEnabled: true,
-  stabilizationMode: "smooth",
+  stabilizationMode: "cinema_pro",
+  stabilizationStrength: 0.88,
+  stabilizationHorizonLock: true,
+  stabilizationMaxCropPct: 10,
+  stabilizationAdaptiveZoom: true,
+  stabilizationRollingShutter: true,
   motionBlurOnRamps: true,
   rifeSlowMoEnabled: true,
   captionStyle: "capcut_pro",
@@ -58,12 +78,28 @@ export function normalizeProEditConfig(
     "luxury_blur",
     "hard_cut",
   ];
-  const validStab: VideoStabilizationMode[] = ["off", "smooth", "gimbal"];
+  const validStab: VideoStabilizationMode[] = [
+    "off",
+    "smooth",
+    "gimbal",
+    "cinema_pro",
+    "tripod_lock",
+  ];
   const validCaptions: TikTokCaptionStyleId[] = [
     "capcut_pro",
     "luxury_glass",
     "minimal_editorial",
   ];
+
+  const rawStrength = Number(raw?.stabilizationStrength);
+  const stabilizationStrength = Number.isFinite(rawStrength)
+    ? Math.round(Math.max(0.25, Math.min(1.0, rawStrength)) * 100) / 100
+    : DEFAULT_PRO_EDIT_CONFIG.stabilizationStrength;
+
+  const rawMaxCrop = Number(raw?.stabilizationMaxCropPct);
+  const stabilizationMaxCropPct = Number.isFinite(rawMaxCrop)
+    ? Math.round(Math.max(4, Math.min(18, rawMaxCrop)))
+    : DEFAULT_PRO_EDIT_CONFIG.stabilizationMaxCropPct;
 
   return {
     transitionPack:
@@ -78,6 +114,20 @@ export function normalizeProEditConfig(
       raw?.stabilizationMode && validStab.includes(raw.stabilizationMode)
         ? raw.stabilizationMode
         : DEFAULT_PRO_EDIT_CONFIG.stabilizationMode,
+    stabilizationStrength,
+    stabilizationHorizonLock:
+      typeof raw?.stabilizationHorizonLock === "boolean"
+        ? raw.stabilizationHorizonLock
+        : DEFAULT_PRO_EDIT_CONFIG.stabilizationHorizonLock,
+    stabilizationMaxCropPct,
+    stabilizationAdaptiveZoom:
+      typeof raw?.stabilizationAdaptiveZoom === "boolean"
+        ? raw.stabilizationAdaptiveZoom
+        : DEFAULT_PRO_EDIT_CONFIG.stabilizationAdaptiveZoom,
+    stabilizationRollingShutter:
+      typeof raw?.stabilizationRollingShutter === "boolean"
+        ? raw.stabilizationRollingShutter
+        : DEFAULT_PRO_EDIT_CONFIG.stabilizationRollingShutter,
     motionBlurOnRamps:
       typeof raw?.motionBlurOnRamps === "boolean"
         ? raw.motionBlurOnRamps
@@ -131,24 +181,64 @@ export const PRO_TRANSITION_PACK_SPECS: Record<ProTransitionPackId, ProTransitio
   },
 };
 
+export interface VideoStabilizationSpec {
+  id: VideoStabilizationMode;
+  nameBg: string;
+  shortBg: string;
+  descBg: string;
+  recommendedStrength: number;
+  recommendedMaxCropPct: number;
+  defaultHorizonLock: boolean;
+}
+
 export const VIDEO_STABILIZATION_SPECS: Record<
   VideoStabilizationMode,
-  { id: VideoStabilizationMode; nameBg: string; descBg: string }
+  VideoStabilizationSpec
 > = {
   off: {
     id: "off",
     nameBg: "Изкл.",
-    descBg: "Оригинална камера (най-бърз рендер)",
+    shortBg: "Изкл.",
+    descBg: "Оригинална камера без корекция (най-бърз рендер)",
+    recommendedStrength: 0,
+    recommendedMaxCropPct: 0,
+    defaultHorizonLock: false,
   },
   smooth: {
     id: "smooth",
-    nameBg: "🎥 Плавен Stabilizer",
-    descBg: "FFmpeg vidstab обира треперенето от ръка без силно кропване",
+    nameBg: "🎥 Плавен",
+    shortBg: "Плавен",
+    descBg: "Фино обиране на микро-треперенето от ръка с минимален кроп — запазва естественото движение",
+    recommendedStrength: 0.65,
+    recommendedMaxCropPct: 6,
+    defaultHorizonLock: true,
   },
   gimbal: {
     id: "gimbal",
-    nameBg: "🦾 DJI Gimbal Lock",
-    descBg: "Максимално изглаждане за динамично обикаляне около колата",
+    nameBg: "🦾 DJI Gimbal",
+    shortBg: "DJI Gimbal",
+    descBg: "Плавно обикаляне около колата като с кардан — гаси крачките и подравнява хоризонта",
+    recommendedStrength: 0.82,
+    recommendedMaxCropPct: 10,
+    defaultHorizonLock: true,
+  },
+  cinema_pro: {
+    id: "cinema_pro",
+    nameBg: "🏆 Super Pro Lock",
+    shortBg: "Super Pro",
+    descBg: "Флагмански 4-осен стабилизатор (X/Y/Roll/Zoom + Minimum-Jerk траектория + Anti-Jello + 0% черни ръбове) — работи на Сървър, Облак и iPhone/Браузър!",
+    recommendedStrength: 0.9,
+    recommendedMaxCropPct: 11,
+    defaultHorizonLock: true,
+  },
+  tripod_lock: {
+    id: "tripod_lock",
+    nameBg: "📐 Статив (Tripod)",
+    shortBg: "Статив",
+    descBg: "Заключва камерата неподвижно като на карбонов статив — перфектно за детайли, джанти, табло и двигател",
+    recommendedStrength: 1.0,
+    recommendedMaxCropPct: 14,
+    defaultHorizonLock: true,
   },
 };
 

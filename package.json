@@ -12,6 +12,7 @@
     "typecheck": "tsc --noEmit",
     "test": "tsx src/server/__tests__/studio-pipeline.test.ts",
     "test:pro-fx": "tsx src/server/__tests__/cinema-pro-fx.test.ts",
+    "test:stabilizer": "tsx src/server/__tests__/super-pro-stabilizer.test.ts",
     "watch:sync": "tsx scripts/watch-and-sync-catalog.ts",
     "watch:sync:github": "tsx scripts/watch-and-sync-catalog.ts --hydrate-from-cloud --deploy-github",
     "watch:full": "tsx scripts/watch-and-sync-catalog.ts --full",
