@@ -93,16 +93,18 @@ jobs:
               write_output(True)
               raise SystemExit(0)
 
-          # Read public CLOUD_QUEUE_NTFY_TOPIC from main
+          # Read public CLOUD_QUEUE_NTFY_TOPIC & CLOUD_QUEUE_TEXTDB_KEY from main
           cfg_url = f"https://raw.githubusercontent.com/{repo}/main/src/shared/cloud-queue-config.ts"
           with urllib.request.urlopen(urllib.request.Request(cfg_url, headers={"User-Agent": "is-auto-precheck"}), timeout=10) as r:
               cfg_src = r.read().decode("utf-8")
-          m = re.search(r'CLOUD_QUEUE_NTFY_TOPIC\s*=\s*"([^"]+)"', cfg_src)
-          if not m:
-              print("No CLOUD_QUEUE_NTFY_TOPIC configured.")
+          m_ntfy = re.search(r'CLOUD_QUEUE_NTFY_TOPIC\s*=\s*"([^"]+)"', cfg_src)
+          m_textdb = re.search(r'CLOUD_QUEUE_TEXTDB_KEY\s*=\s*"([^"]+)"', cfg_src)
+          topic = m_ntfy.group(1) if m_ntfy else ""
+          textdb_key = m_textdb.group(1) if m_textdb else ""
+          if not topic and not textdb_key:
+              print("No cloud queue topic/key configured.")
               write_output(False)
               raise SystemExit(0)
-          topic = m.group(1)
 
           processed = set()
           for rel in ("processed-queue.json", "index.json"):
@@ -120,44 +122,67 @@ jobs:
 
           import time
           now_ts = int(time.time())
-          ntfy_url = f"https://ntfy.sh/{topic}/json?poll=1&since=6h"
           pending_ids = []
-          with urllib.request.urlopen(urllib.request.Request(ntfy_url, headers={"User-Agent": "is-auto-precheck"}), timeout=12) as r:
-              raw_lines = r.read().decode("utf-8", errors="replace").splitlines()
-          for line in reversed(raw_lines):
-              line = line.strip()
-              if not line:
-                  continue
+
+          # Channel 1 (Primary CORS-safe browser queue): textdb.dev
+          if textdb_key:
               try:
-                  outer = json.loads(line)
-                  if outer.get("event") and outer.get("event") != "message":
-                      continue
-                  env = None
-                  msg_str = outer.get("message")
-                  if isinstance(msg_str, str) and msg_str.lstrip().startswith("{"):
-                      env = json.loads(msg_str)
-                  elif not outer.get("event") and outer.get("k") == "p256":
-                      env = outer
-                  else:
-                      att = outer.get("attachment")
-                      att_url = att.get("url") if isinstance(att, dict) else ""
-                      att_exp = int(att.get("expires") or 0) if isinstance(att, dict) else 0
-                      if (
-                          isinstance(att_url, str)
-                          and att_url.startswith("https://ntfy.sh/file/")
-                          and (att_exp <= 0 or att_exp >= now_ts - 5)
-                      ):
-                          with urllib.request.urlopen(
-                              urllib.request.Request(att_url, headers={"User-Agent": "is-auto-precheck"}),
-                              timeout=10,
-                          ) as ar:
-                              env = json.loads(ar.read().decode("utf-8", errors="replace"))
-                  if isinstance(env, dict) and env.get("k") == "p256" and env.get("id"):
-                      jid = str(env["id"])
-                      if jid not in processed and jid not in pending_ids:
-                          pending_ids.append(jid)
-              except Exception:
-                  pass
+                  tdb_url = f"https://textdb.dev/api/data/{textdb_key}?t={now_ts}"
+                  with urllib.request.urlopen(urllib.request.Request(tdb_url, headers={"User-Agent": "is-auto-precheck"}), timeout=10) as r:
+                      tdb_txt = r.read().decode("utf-8", errors="replace").strip()
+                  if tdb_txt.startswith("{") or tdb_txt.startswith("["):
+                      tdb_obj = json.loads(tdb_txt)
+                      items = tdb_obj if isinstance(tdb_obj, list) else (tdb_obj.get("items") or [])
+                      for item in items:
+                          if isinstance(item, dict) and item.get("k") in ("p256", "p256ref") and item.get("id"):
+                              jid = str(item["id"])
+                              if jid not in processed and jid not in pending_ids:
+                                  pending_ids.append(jid)
+              except Exception as ex:
+                  print(f"textdb precheck warning: {ex}")
+
+          # Channel 2 (Backup queue): ntfy.sh
+          if topic:
+              try:
+                  ntfy_url = f"https://ntfy.sh/{topic}/json?poll=1&since=6h"
+                  with urllib.request.urlopen(urllib.request.Request(ntfy_url, headers={"User-Agent": "is-auto-precheck"}), timeout=12) as r:
+                      raw_lines = r.read().decode("utf-8", errors="replace").splitlines()
+                  for line in reversed(raw_lines):
+                      line = line.strip()
+                      if not line:
+                          continue
+                      try:
+                          outer = json.loads(line)
+                          if outer.get("event") and outer.get("event") != "message":
+                              continue
+                          env = None
+                          msg_str = outer.get("message")
+                          if isinstance(msg_str, str) and msg_str.lstrip().startswith("{"):
+                              env = json.loads(msg_str)
+                          elif not outer.get("event") and outer.get("k") in ("p256", "p256ref"):
+                              env = outer
+                          else:
+                              att = outer.get("attachment")
+                              att_url = att.get("url") if isinstance(att, dict) else ""
+                              att_exp = int(att.get("expires") or 0) if isinstance(att, dict) else 0
+                              if (
+                                  isinstance(att_url, str)
+                                  and att_url.startswith("https://ntfy.sh/file/")
+                                  and (att_exp <= 0 or att_exp >= now_ts - 5)
+                              ):
+                                  with urllib.request.urlopen(
+                                      urllib.request.Request(att_url, headers={"User-Agent": "is-auto-precheck"}),
+                                      timeout=10,
+                                  ) as ar:
+                                      env = json.loads(ar.read().decode("utf-8", errors="replace"))
+                          if isinstance(env, dict) and env.get("k") in ("p256", "p256ref") and env.get("id"):
+                              jid = str(env["id"])
+                              if jid not in processed and jid not in pending_ids:
+                                  pending_ids.append(jid)
+                      except Exception:
+                          pass
+              except Exception as ex:
+                  print(f"ntfy precheck warning: {ex}")
 
           if pending_ids:
               print(f"Found {len(pending_ids)} pending Zero-Token E2EE cloud render job(s): {pending_ids}")

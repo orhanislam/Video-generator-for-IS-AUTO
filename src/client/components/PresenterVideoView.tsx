@@ -1030,7 +1030,7 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
           </div>
         </div>
 
-        {errorMsg && (
+        {errorMsg && !sourceUrl && (
           <div className="presenter-error-banner" role="alert">
             ⚠️ {errorMsg}
           </div>
@@ -1781,12 +1781,6 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
                       {savingKey ? "Записвам..." : "Запази и Генерирай Субтитри"}
                     </button>
                   </div>
-                </div>
-              )}
-
-              {errorMsg && (
-                <div className="presenter-error-banner" role="alert" style={{ marginBottom: 10 }}>
-                  ⚠️ {errorMsg}
                 </div>
               )}
 

@@ -25,8 +25,15 @@ import {
   type CloudVaultJobRecord,
   type GitHubCloudJobEnvelope,
 } from "../../client/github-cloud-render-client";
-import { CLOUD_QUEUE_RELAY_CHUNK_PLAIN_BYTES } from "../../shared/cloud-queue-config";
-import { fetchEncryptedRelayPartBytes } from "../../../scripts/run-cloud-render-job";
+import {
+  CLOUD_QUEUE_RELAY_CHUNK_PLAIN_BYTES,
+  CLOUD_QUEUE_TEXTDB_KEY,
+} from "../../shared/cloud-queue-config";
+import {
+  fetchEncryptedRelayPartBytes,
+  parseNtfyQueueLinesForEncryptedEnvelopes,
+  parseTextdbQueueJsonForEncryptedEnvelopes,
+} from "../../../scripts/run-cloud-render-job";
 import {
   decryptBinaryChunkAesGcm,
   decryptEnvelopeFromCloudQueue,
@@ -453,6 +460,66 @@ async function runTests() {
       "PresenterVideoView must never prompt the user for a GitHub token",
     );
     console.log("  ✓ 500 MB Zero-Token E2EE relay invariants, SSRF guard & zero token prompts verified");
+
+    // ── 8. CORS-Safe Dual-Channel Queue (textdb.dev + origin-free ntfy /send + p256ref) ──
+    assert.ok(CLOUD_QUEUE_TEXTDB_KEY.length >= 24, "CLOUD_QUEUE_TEXTDB_KEY must be configured");
+    assert.ok(
+      wfYaml.includes("CLOUD_QUEUE_TEXTDB_KEY") && wfYaml.includes("p256ref"),
+      "cloud-render-24-7.yml precheck must probe CLOUD_QUEUE_TEXTDB_KEY and recognize p256ref pointers",
+    );
+    const cloudClientSrc = fs.readFileSync(
+      path.join(repoRoot, "src/client/github-cloud-render-client.ts"),
+      "utf8",
+    );
+    assert.ok(
+      !cloudClientSrc.includes("`https://ntfy.sh/${CLOUD_QUEUE_NTFY_TOPIC}`,\n      {\n        method: \"POST\""),
+      "Client must NEVER send cross-origin POST directly to ntfy.sh (blocked with 40399 / Safari Load failed)",
+    );
+
+    const refEnvPayload = JSON.stringify({
+      k: "p256",
+      id: "pres_gh_ref_001",
+      epk: "TEST_EPK",
+      iv: "TEST_IV",
+      ct: "TEST_CT",
+    });
+    const textdbRaw = JSON.stringify({
+      v: 1,
+      items: [
+        { k: "p256ref", id: "pres_gh_ref_001", u: "https://tmpfiles.org/abc123/p000.bin", ts: Date.now() },
+        { k: "p256", id: "pres_gh_already_done", epk: "X", iv: "Y", ct: "Z" },
+      ],
+    });
+    const parsedTextdb = await parseTextdbQueueJsonForEncryptedEnvelopes({
+      rawText: textdbRaw,
+      processedIds: new Set(["pres_gh_already_done"]),
+      fetchRefText: async (u) => {
+        assert.equal(u, "https://tmpfiles.org/abc123/p000.bin");
+        return refEnvPayload;
+      },
+    });
+    assert.equal(parsedTextdb.length, 1);
+    assert.equal(parsedTextdb[0].id, "pres_gh_ref_001");
+    assert.equal(parsedTextdb[0].k, "p256");
+
+    const parsedNtfyRef = await parseNtfyQueueLinesForEncryptedEnvelopes({
+      rawLines: [
+        JSON.stringify({
+          event: "message",
+          message: JSON.stringify({
+            k: "p256ref",
+            id: "pres_gh_ref_001",
+            u: "https://tmpfiles.org/abc123/p000.bin",
+            ts: Date.now(),
+          }),
+        }),
+      ],
+      processedIds: new Set(),
+      fetchAttachmentText: async () => refEnvPayload,
+    });
+    assert.equal(parsedNtfyRef.length, 1);
+    assert.equal(parsedNtfyRef[0].id, "pres_gh_ref_001");
+    console.log("  ✓ CORS-safe textdb.dev + p256ref encrypted pointer queue parsing & Safari Load-failed guard verified");
 
     console.log("ALL 60 FPS, HDR DEMUX & 24/7 CLOUD RENDER TESTS PASSED!");
   } finally {

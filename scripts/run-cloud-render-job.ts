@@ -22,7 +22,10 @@ import type {
 import { renderStandaloneServerClipJob } from "../src/server/clip-director-server-renderer.js";
 import { renderStandaloneServerPresenterJob } from "../src/server/presenter-video-processor.js";
 import { renderCarCommercialVideo } from "../src/server/video-renderer.js";
-import { CLOUD_QUEUE_NTFY_TOPIC } from "../src/shared/cloud-queue-config.js";
+import {
+  CLOUD_QUEUE_NTFY_TOPIC,
+  CLOUD_QUEUE_TEXTDB_KEY,
+} from "../src/shared/cloud-queue-config.js";
 import {
   decryptBinaryChunkAesGcm,
   decryptEnvelopeFromCloudQueue,
@@ -535,6 +538,74 @@ export async function executeCloudJobEnvelope(params: {
   }
 }
 
+async function resolveWireEntryToEncryptedEnvelope(
+  candidate: any,
+  fetchRefText?: (url: string) => Promise<string | null>,
+): Promise<EncryptedCloudQueueMessage | null> {
+  if (!candidate || typeof candidate !== "object") return null;
+  if (candidate.k === "p256" && typeof candidate.id === "string" && candidate.id) {
+    return candidate as EncryptedCloudQueueMessage;
+  }
+  if (
+    candidate.k === "p256ref" &&
+    typeof candidate.id === "string" &&
+    candidate.id &&
+    typeof candidate.u === "string" &&
+    candidate.u
+  ) {
+    const rawText = fetchRefText
+      ? await fetchRefText(candidate.u)
+      : new TextDecoder().decode(await fetchEncryptedRelayPartBytes(candidate.u));
+    if (rawText && rawText.trim().startsWith("{")) {
+      const parsed = JSON.parse(rawText.trim()) as EncryptedCloudQueueMessage;
+      if (parsed && parsed.k === "p256" && typeof parsed.id === "string" && parsed.id) {
+        return parsed;
+      }
+    }
+  }
+  return null;
+}
+
+export async function parseTextdbQueueJsonForEncryptedEnvelopes(params: {
+  rawText: string;
+  processedIds: ReadonlySet<string>;
+  fetchRefText?: (url: string) => Promise<string | null>;
+}): Promise<EncryptedCloudQueueMessage[]> {
+  const trimmed = String(params.rawText || "").trim();
+  if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return [];
+  let parsed: any;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return [];
+  }
+  const items: any[] = Array.isArray(parsed)
+    ? parsed
+    : Array.isArray(parsed?.items)
+      ? parsed.items
+      : [];
+
+  const pending: EncryptedCloudQueueMessage[] = [];
+  const seen = new Set<string>();
+  for (const item of items) {
+    const itemId = typeof item?.id === "string" ? item.id : "";
+    if (!itemId || params.processedIds.has(itemId) || seen.has(itemId)) continue;
+    try {
+      const env = await resolveWireEntryToEncryptedEnvelope(item, params.fetchRefText);
+      if (env && !params.processedIds.has(env.id) && !seen.has(env.id)) {
+        seen.add(env.id);
+        pending.push(env);
+      }
+    } catch (err: any) {
+      console.warn(
+        `[24/7-cloud-render] Не успях да изтегля p256ref обвивка за ${itemId}:`,
+        err?.message || err,
+      );
+    }
+  }
+  return pending;
+}
+
 export async function parseNtfyQueueLinesForEncryptedEnvelopes(params: {
   rawLines: string[];
   processedIds: ReadonlySet<string>;
@@ -546,12 +617,8 @@ export async function parseNtfyQueueLinesForEncryptedEnvelopes(params: {
     params.fetchAttachmentText ??
     (async (url: string): Promise<string | null> => {
       try {
-        const res = await fetch(url, {
-          headers: { "User-Agent": "is-auto-24-7-cloud-renderer" },
-          signal: AbortSignal.timeout(10_000),
-        });
-        if (!res.ok) return null;
-        return await res.text();
+        const bytes = await fetchEncryptedRelayPartBytes(url);
+        return new TextDecoder().decode(bytes);
       } catch {
         return null;
       }
@@ -568,11 +635,11 @@ export async function parseNtfyQueueLinesForEncryptedEnvelopes(params: {
       const outer = JSON.parse(line);
       if (outer?.event && outer.event !== "message") continue;
 
-      let env: EncryptedCloudQueueMessage | null = null;
+      let candidate: any = null;
       if (typeof outer?.message === "string" && outer.message.trim().startsWith("{")) {
-        env = JSON.parse(outer.message.trim()) as EncryptedCloudQueueMessage;
-      } else if (!outer?.event && outer?.k === "p256" && typeof outer?.id === "string") {
-        env = outer as EncryptedCloudQueueMessage;
+        candidate = JSON.parse(outer.message.trim());
+      } else if (!outer?.event && (outer?.k === "p256" || outer?.k === "p256ref") && typeof outer?.id === "string") {
+        candidate = outer;
       } else if (
         outer?.attachment &&
         typeof outer.attachment === "object" &&
@@ -587,10 +654,19 @@ export async function parseNtfyQueueLinesForEncryptedEnvelopes(params: {
         }
         const attText = await fetchAttachment(outer.attachment.url);
         if (attText && attText.trim().startsWith("{")) {
-          env = JSON.parse(attText.trim()) as EncryptedCloudQueueMessage;
+          candidate = JSON.parse(attText.trim());
         }
       }
 
+      const candId = typeof candidate?.id === "string" ? candidate.id : "";
+      if (!candId || params.processedIds.has(candId) || seenInBatch.has(candId)) {
+        continue;
+      }
+
+      const env = await resolveWireEntryToEncryptedEnvelope(
+        candidate,
+        params.fetchAttachmentText,
+      );
       if (
         env &&
         env.k === "p256" &&
@@ -622,18 +698,57 @@ async function pollAndRenderE2eeQueue(vaultDir: string): Promise<number> {
     if (j.jobId) processedIds.add(j.jobId);
   }
 
-  const res = await fetch(`https://ntfy.sh/${CLOUD_QUEUE_NTFY_TOPIC}/json?poll=1&since=6h`, {
-    headers: { "User-Agent": "is-auto-24-7-cloud-renderer" },
-    signal: AbortSignal.timeout(15_000),
-  });
-  if (!res.ok) {
-    throw new Error(`Неуспешно четене на E2EE облачната опашка (HTTP ${res.status}).`);
+  const pendingMessages: EncryptedCloudQueueMessage[] = [];
+  const seenIds = new Set<string>();
+
+  // Channel 1 (Primary CORS-safe browser queue): textdb.dev
+  try {
+    const textdbRes = await fetch(
+      `https://textdb.dev/api/data/${CLOUD_QUEUE_TEXTDB_KEY}?t=${Date.now()}`,
+      {
+        headers: { "User-Agent": "is-auto-24-7-cloud-renderer" },
+        signal: AbortSignal.timeout(15_000),
+      },
+    );
+    if (textdbRes.ok) {
+      const rawText = await textdbRes.text();
+      const fromTextdb = await parseTextdbQueueJsonForEncryptedEnvelopes({
+        rawText,
+        processedIds,
+      });
+      for (const m of fromTextdb) {
+        if (!seenIds.has(m.id)) {
+          seenIds.add(m.id);
+          pendingMessages.push(m);
+        }
+      }
+    }
+  } catch (err: any) {
+    console.warn("[24/7-cloud-render] Предупреждение при четене на textdb опашката:", err?.message || err);
   }
-  const rawLines = (await res.text()).split(/\r?\n/).filter(Boolean);
-  const pendingMessages = await parseNtfyQueueLinesForEncryptedEnvelopes({
-    rawLines,
-    processedIds,
-  });
+
+  // Channel 2 (Backup queue): ntfy.sh
+  try {
+    const res = await fetch(`https://ntfy.sh/${CLOUD_QUEUE_NTFY_TOPIC}/json?poll=1&since=6h`, {
+      headers: { "User-Agent": "is-auto-24-7-cloud-renderer" },
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (res.ok) {
+      const rawLines = (await res.text()).split(/\r?\n/).filter(Boolean);
+      const fromNtfy = await parseNtfyQueueLinesForEncryptedEnvelopes({
+        rawLines,
+        processedIds,
+      });
+      for (const m of fromNtfy) {
+        if (!seenIds.has(m.id)) {
+          seenIds.add(m.id);
+          pendingMessages.push(m);
+        }
+      }
+    }
+  } catch (err: any) {
+    console.warn("[24/7-cloud-render] Предупреждение при четене на ntfy опашката:", err?.message || err);
+  }
 
   if (pendingMessages.length === 0) {
     console.log("[24/7-cloud-render] Няма нови чакащи задачи в E2EE облачната опашка.");

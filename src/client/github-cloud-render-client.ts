@@ -53,11 +53,13 @@ import {
   CLOUD_QUEUE_NTFY_TOPIC,
   CLOUD_QUEUE_PUBLIC_KEY_B64,
   CLOUD_QUEUE_RELAY_CHUNK_PLAIN_BYTES,
+  CLOUD_QUEUE_TEXTDB_KEY,
 } from "../shared/cloud-queue-config";
 import {
   encryptBinaryChunkAesGcm,
   encryptEnvelopeForCloudQueue,
   generateRandomMediaKeyB64,
+  type EncryptedCloudQueueMessage,
 } from "../shared/cloud-queue-crypto";
 
 export const DEFAULT_GITHUB_CLOUD_REPO = "orhanislam/Video-generator-for-IS-AUTO";
@@ -1102,19 +1104,10 @@ export async function submitAndPollGitHubCloudClipRender(params: {
     params.onProgress?.(19, "☁️ Стартирам задачата в 24/7 облачния 60 FPS сървър...");
     const encryptedMsg = await encryptEnvelopeForCloudQueue(envelope, CLOUD_QUEUE_PUBLIC_KEY_B64);
 
-    const postRes = await fetchWithTimeout(
-      `https://ntfy.sh/${CLOUD_QUEUE_NTFY_TOPIC}`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "text/plain;charset=utf-8" },
-        body: JSON.stringify(encryptedMsg),
-      },
-      12_000,
-      params.abortSignal,
-    );
-    if (!postRes.ok) {
-      throw new Error(`Грешка при свързване с 24/7 облачната опашка (HTTP ${postRes.status}).`);
-    }
+    await publishEncryptedEnvelopeTo24x7CloudQueue({
+      encryptedMsg,
+      abortSignal: params.abortSignal,
+    });
 
     trackPendingGitHubCloudJob({
       jobId,
@@ -1216,22 +1209,12 @@ export async function dispatchDetachedGitHubCloudPhotoJob(params: {
     });
   } else {
     const encryptedMsg = await encryptEnvelopeForCloudQueue(envelope, CLOUD_QUEUE_PUBLIC_KEY_B64);
-    const bodyStr = JSON.stringify(encryptedMsg);
 
-    const postRes = await fetchWithTimeout(
-      `https://ntfy.sh/${CLOUD_QUEUE_NTFY_TOPIC}`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "text/plain;charset=utf-8" },
-        body: bodyStr,
-        ...(params.keepalive && bodyStr.length < 60_000 ? { keepalive: true } : {}),
-      },
-      12_000,
-      params.abortSignal,
-    );
-    if (!postRes.ok) {
-      throw new Error(`Грешка при свързване с 24/7 облачната опашка (HTTP ${postRes.status}).`);
-    }
+    await publishEncryptedEnvelopeTo24x7CloudQueue({
+      encryptedMsg,
+      keepalive: params.keepalive,
+      abortSignal: params.abortSignal,
+    });
   }
 
   trackPendingGitHubCloudJob({
@@ -1412,19 +1395,20 @@ export async function uploadEncryptedZeroTokenChunkWithFallback(params: {
 
   let lastErr = "Грешка при качване към 24/7 облачния буфер.";
 
-  // Tier 1 (Primary): tmpfiles.org — Simple CORS multipart/form-data, up to 100 MB/chunk, 1h auto-expire
+  // Tier 1 (Primary): tmpfiles.org — Simple CORS multipart/form-data, up to 100 MB/chunk, 3h auto-expire
   for (let attempt = 0; attempt < 3; attempt++) {
     if (params.abortSignal?.aborted) throw new Error("RENDER_ABORTED");
     try {
       const fd = new FormData();
       fd.append("file", new Blob([bodyBuf], { type: "application/octet-stream" }), partName);
+      fd.append("expire", "10800");
       const res = await fetchWithTimeout(
         "https://tmpfiles.org/api/v1/upload",
         {
           method: "POST",
           body: fd,
         },
-        45_000,
+        60_000,
         params.abortSignal,
       );
       const data: any = await res.json().catch(() => null);
@@ -1503,6 +1487,176 @@ export async function uploadEncryptedZeroTokenChunkWithFallback(params: {
   throw new Error(
     `Временна грешка при качване към 24/7 облачния буфер (${lastErr}). Опитай отново след момент.`,
   );
+}
+
+export interface EncryptedCloudQueueRefEntry {
+  k: "p256ref";
+  id: string;
+  u: string;
+  ts: number;
+}
+
+export type CloudQueueWireEntry = EncryptedCloudQueueMessage | EncryptedCloudQueueRefEntry;
+
+/**
+ * Publishes an ECDH P-256 + AES-256-GCM encrypted job envelope to the 24/7 Zero-Token Cloud Queue
+ * using CORS-safe channels that work reliably on iOS Safari from `https://orhanislam.github.io`:
+ *
+ * 1. If the encrypted JSON exceeds ~1.8 KB (e.g. Presenter 60+ subtitle cues), uploads the
+ *    already-encrypted JSON blob to `tmpfiles.org` (`Access-Control-Allow-Origin: *`) and replaces
+ *    it with a compact ~140-byte `{ k: "p256ref", id, u, ts }` pointer.
+ * 2. Primary Channel: `https://textdb.dev/api/data/${CLOUD_QUEUE_TEXTDB_KEY}` (full CORS `*` on
+ *    both GET & POST with `Origin: https://orhanislam.github.io`, zero preflight via `text/plain`).
+ * 3. Redundant Channel: origin-free `GET https://ntfy.sh/${CLOUD_QUEUE_NTFY_TOPIC}/send?message=...`
+ *    with `mode: "no-cors"` + `referrerPolicy: "no-referrer"` (bypasses ntfy.sh's cross-origin
+ *    POST `40399` block because browsers never send an `Origin` header on `no-cors` GET!).
+ */
+export async function publishEncryptedEnvelopeTo24x7CloudQueue(params: {
+  encryptedMsg: EncryptedCloudQueueMessage;
+  keepalive?: boolean;
+  abortSignal?: AbortSignal;
+}): Promise<void> {
+  const { encryptedMsg, abortSignal } = params;
+  const rawSerialized = JSON.stringify(encryptedMsg);
+
+  let wireEntry: CloudQueueWireEntry = encryptedMsg;
+  if (rawSerialized.length > 1800) {
+    try {
+      const encBytes = new TextEncoder().encode(rawSerialized);
+      const randTag = Math.random().toString(36).slice(2, 10);
+      const relayUrl = await uploadEncryptedZeroTokenChunkWithFallback({
+        slotTopic: `${CLOUD_QUEUE_MEDIA_TOPIC_PREFIX}env_${randTag}`,
+        filebinId: `isauto_${randTag}_env`,
+        partIdx: 0,
+        encryptedBytes: encBytes,
+        abortSignal,
+      });
+      wireEntry = {
+        k: "p256ref",
+        id: encryptedMsg.id,
+        u: relayUrl,
+        ts: Date.now(),
+      };
+    } catch (err: any) {
+      if (err?.message === "RENDER_ABORTED" || rawSerialized.length > 45_000) {
+        throw err;
+      }
+      // textdb.dev handles up to ~50 KB directly even without p256ref compaction
+      wireEntry = encryptedMsg;
+    }
+  }
+
+  const wireJson = JSON.stringify(wireEntry);
+  const textdbUrl = `https://textdb.dev/api/data/${CLOUD_QUEUE_TEXTDB_KEY}`;
+  let textdbOk = false;
+  let textdbErr = "";
+
+  // Channel 1 (Primary): CORS-enabled textdb.dev rolling queue (keeps latest 16 jobs within 12h)
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (abortSignal?.aborted) throw new Error("RENDER_ABORTED");
+    try {
+      let existingItems: CloudQueueWireEntry[] = [];
+      try {
+        const getRes = await fetchWithTimeout(
+          `${textdbUrl}?t=${Date.now()}`,
+          { method: "GET", cache: "no-store" },
+          10_000,
+          abortSignal,
+        );
+        if (getRes.ok) {
+          const txt = (await getRes.text()).trim();
+          if (txt.startsWith("{")) {
+            const parsed = JSON.parse(txt);
+            if (Array.isArray(parsed?.items)) {
+              existingItems = parsed.items;
+            }
+          }
+        }
+      } catch {}
+
+      const cutoff = Date.now() - 12 * 3600 * 1000;
+      const mergedItems: CloudQueueWireEntry[] = [wireEntry];
+      const seen = new Set<string>([wireEntry.id]);
+      for (const item of existingItems) {
+        if (!item || typeof item.id !== "string" || seen.has(item.id)) continue;
+        const itemTs = Number((item as any).ts || 0);
+        if (itemTs > 0 && itemTs < cutoff) continue;
+        seen.add(item.id);
+        mergedItems.push(item);
+        if (mergedItems.length >= 16) break;
+      }
+
+      const payloadStr = JSON.stringify({
+        v: 1,
+        updatedAt: Date.now(),
+        items: mergedItems,
+      });
+
+      const postRes = await fetchWithTimeout(
+        textdbUrl,
+        {
+          method: "POST",
+          headers: { "Content-Type": "text/plain" },
+          body: payloadStr,
+          ...(params.keepalive && payloadStr.length < 60_000 ? { keepalive: true } : {}),
+        },
+        15_000,
+        abortSignal,
+      );
+      if (postRes.ok) {
+        textdbOk = true;
+        break;
+      }
+      textdbErr = `textdb HTTP ${postRes.status}`;
+    } catch (err: any) {
+      if (err?.message === "RENDER_ABORTED") throw err;
+      textdbErr = err?.message || String(err);
+    }
+    await new Promise((r) => globalThis.setTimeout(r, 600 * (attempt + 1)));
+  }
+
+  // Channel 2 (Redundant backup): Origin-free GET /send on ntfy.sh (never sends Origin header -> zero 40399 CORS block!)
+  let ntfyVerified = false;
+  if (wireJson.length <= 2400) {
+    try {
+      const sendUrl = `https://ntfy.sh/${CLOUD_QUEUE_NTFY_TOPIC}/send?message=${encodeURIComponent(wireJson)}`;
+      await fetchWithTimeout(
+        sendUrl,
+        {
+          method: "GET",
+          mode: "no-cors",
+          referrerPolicy: "no-referrer",
+          cache: "no-store",
+          ...(params.keepalive ? { keepalive: true } : {}),
+        },
+        12_000,
+        abortSignal,
+      );
+
+      // If primary channel failed, verify delivery via CORS-enabled ntfy GET poll
+      if (!textdbOk) {
+        await new Promise((r) => globalThis.setTimeout(r, 700));
+        const pollRes = await fetchWithTimeout(
+          `https://ntfy.sh/${CLOUD_QUEUE_NTFY_TOPIC}/json?poll=1&since=all`,
+          { method: "GET", cache: "no-store" },
+          10_000,
+          abortSignal,
+        );
+        if (pollRes.ok) {
+          const pollTxt = await pollRes.text();
+          if (pollTxt.includes(wireEntry.id)) {
+            ntfyVerified = true;
+          }
+        }
+      }
+    } catch {}
+  }
+
+  if (!textdbOk && !ntfyVerified) {
+    throw new Error(
+      `Временна грешка при изпращане към 24/7 облачната опашка (${textdbErr || "мрежова грешка"}). Провери интернет връзката и опитай отново.`,
+    );
+  }
 }
 
 export async function pollGitHubCloudPresenterJobToCompletion(params: {
@@ -1965,19 +2119,10 @@ export async function submitAndPollGitHubCloudPresenterRender(params: {
     params.onProgress?.(19, "☁️ Изпращам криптираната задача към 24/7 Облачния сървър...");
     const encryptedMsg = await encryptEnvelopeForCloudQueue(envelope, CLOUD_QUEUE_PUBLIC_KEY_B64);
 
-    const postRes = await fetchWithTimeout(
-      `https://ntfy.sh/${CLOUD_QUEUE_NTFY_TOPIC}`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "text/plain;charset=utf-8" },
-        body: JSON.stringify(encryptedMsg),
-      },
-      15_000,
-      params.abortSignal,
-    );
-    if (!postRes.ok) {
-      throw new Error(`Грешка при свързване с 24/7 облачната опашка (HTTP ${postRes.status}).`);
-    }
+    await publishEncryptedEnvelopeTo24x7CloudQueue({
+      encryptedMsg,
+      abortSignal: params.abortSignal,
+    });
   }
 
   trackPendingGitHubCloudJob({
