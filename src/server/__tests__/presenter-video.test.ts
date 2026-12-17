@@ -14,26 +14,32 @@ import {
   alignPresenterWordsToAudioPcm,
   applyIsAutoBulgarianGlossary,
   buildPresenterSubtitleCues,
+  buildSubtitleTimelineRulerTicks,
   computeSmartKeepIntervals,
+  computeSubtitleTimelineLanes,
   DEFAULT_PRESENTER_EDIT_OPTIONS,
   drawPresenterOverlayFrame,
   evaluatePresenterDiagnostics,
   formatPresenterCuesToSrt,
   mergeProtectedRangesWithCues,
+  movePresenterCueOnTimeline,
   parseFlexibleTimestampSec,
   parseGeminiPresenterTranscriptJson,
   parseSrtToPresenterCues,
   planAcousticSpeechChunks,
   realignPresenterCuesWithAlignedWords,
   remapCuesAfterJumpCuts,
+  resizePresenterCueOnTimeline,
   resolveEffectivePresenterEdits,
   resolvePresenterOutputSpec,
   resolvePresenterPreviewTimeSec,
   retimeEditedCueWords,
   sanitizeGeminiApiKey,
+  scalePresenterCueWordsToRange,
   selectActivePresenterCueAndWord,
   shiftPresenterCuesByOffset,
   shouldAcceptPresenterVideoTimeUpdate,
+  splitPresenterCueAtTime,
   type PresenterSubtitleCue,
   type PresenterWordTiming,
 } from "../../shared/presenter-video-engine.js";
@@ -1209,6 +1215,191 @@ async function runTests(): Promise<void> {
     assert.ok(
       diffPx > 500,
       `Scrubbing overlay canvas from 0.5s to 45.0s must repaint different subtitle pixels, got diffPx=${diffPx}`,
+    );
+  }
+
+  console.log(
+    "13) Testing Interactive Subtitle Timeline (Drag, Magnetic Snap, Ripple, Edge Resize, Split, Lanes & Ruler)...",
+  );
+  {
+    const baseCues: PresenterSubtitleCue[] = [
+      {
+        id: "t1",
+        startSec: 1.0,
+        endSec: 2.5,
+        text: "Здравейте от IS AUTO",
+        words: [
+          { text: "Здравейте", startSec: 1.0, endSec: 1.5 },
+          { text: "от", startSec: 1.52, endSec: 1.75 },
+          { text: "IS AUTO", startSec: 1.78, endSec: 2.5, isHighlight: true },
+        ],
+      },
+      {
+        id: "t2",
+        startSec: 3.0,
+        endSec: 4.5,
+        text: "Mercedes AMG 340 к.с.",
+        words: [
+          { text: "Mercedes", startSec: 3.0, endSec: 3.55 },
+          { text: "AMG", startSec: 3.58, endSec: 3.95, isHighlight: true },
+          { text: "340 к.с.", startSec: 4.0, endSec: 4.5, isHighlight: true },
+        ],
+      },
+      {
+        id: "t3",
+        startSec: 5.5,
+        endSec: 7.0,
+        text: "Цена 29 900 €",
+        words: [
+          { text: "Цена", startSec: 5.5, endSec: 6.0 },
+          { text: "29 900 €", startSec: 6.05, endSec: 7.0, isHighlight: true },
+        ],
+      },
+    ];
+
+    // 13a. Dragging a single tab freely moves it past later tabs, preserves exact duration & shifts word timings 1:1
+    const movedPast = movePresenterCueOnTimeline({
+      cues: baseCues,
+      cueId: "t1",
+      targetStartSec: 8.2,
+      durationSec: 12.0,
+      snapThresholdSec: 0,
+    });
+    assert.ok(movedPast.movedCue);
+    assert.equal(movedPast.movedCue!.startSec, 8.2);
+    assert.equal(movedPast.movedCue!.endSec, 9.7);
+    assert.equal(movedPast.movedCue!.words[0].startSec, 8.2);
+    assert.equal(movedPast.movedCue!.words[2].startSec, 8.98);
+    assert.equal(movedPast.movedCue!.words[2].isHighlight, true);
+    assert.deepEqual(
+      movedPast.cues.map((c) => c.id),
+      ["t2", "t3", "t1"],
+      "Moving t1 past t3 must keep cues sorted chronologically",
+    );
+
+    // 13b. Clamping within [0, durationSec]
+    const clampedEnd = movePresenterCueOnTimeline({
+      cues: baseCues,
+      cueId: "t3",
+      targetStartSec: 25.0,
+      durationSec: 10.0,
+      snapThresholdSec: 0,
+    });
+    assert.equal(clampedEnd.movedCue?.startSec, 8.5);
+    assert.equal(clampedEnd.movedCue?.endSec, 10.0);
+
+    // 13c. Magnetic snap to playhead & neighboring cue edge (leading and trailing)
+    const snapPlayhead = movePresenterCueOnTimeline({
+      cues: baseCues,
+      cueId: "t2",
+      targetStartSec: 4.94,
+      durationSec: 12.0,
+      playheadSec: 5.0,
+      snapThresholdSec: 0.12,
+    });
+    assert.equal(snapPlayhead.movedCue?.startSec, 5.0, "Must snap leading edge to playhead 5.0s");
+    assert.equal(snapPlayhead.snappedKind, "playhead");
+
+    const snapNeighborEnd = movePresenterCueOnTimeline({
+      cues: baseCues,
+      cueId: "t2",
+      targetStartSec: 2.57,
+      durationSec: 12.0,
+      playheadSec: 9.0,
+      snapThresholdSec: 0.12,
+    });
+    assert.equal(
+      snapNeighborEnd.movedCue?.startSec,
+      2.5,
+      "Must snap t2 start cleanly to t1 endSec 2.5s",
+    );
+    assert.equal(snapNeighborEnd.snappedKind, "cue_end");
+
+    // 13d. Ripple mode moves grabbed tab AND all following tabs together while leaving earlier tabs fixed
+    const rippled = movePresenterCueOnTimeline({
+      cues: baseCues,
+      cueId: "t2",
+      targetStartSec: 4.0,
+      durationSec: 15.0,
+      snapThresholdSec: 0,
+      rippleFollowing: true,
+    });
+    assert.equal(rippled.cues.find((c) => c.id === "t1")?.startSec, 1.0, "Earlier tab t1 stays fixed");
+    assert.equal(rippled.cues.find((c) => c.id === "t2")?.startSec, 4.0, "Dragged tab t2 moves +1.0s");
+    assert.equal(rippled.cues.find((c) => c.id === "t3")?.startSec, 6.5, "Following tab t3 ripples +1.0s");
+
+    // 13e. Edge resize (trim/stretch) proportionally scales word timings & enforces minDurationSec
+    const stretched = resizePresenterCueOnTimeline({
+      cues: baseCues,
+      cueId: "t2",
+      edge: "end",
+      targetTimeSec: 6.0,
+      durationSec: 12.0,
+      snapThresholdSec: 0,
+    });
+    assert.equal(stretched.resizedCue?.startSec, 3.0);
+    assert.equal(stretched.resizedCue?.endSec, 6.0);
+    assert.equal(stretched.resizedCue?.words[0].startSec, 3.0);
+    assert.equal(stretched.resizedCue?.words[2].endSec, 6.0);
+    assert.ok(
+      stretched.resizedCue!.words[1].startSec > 4.0 && stretched.resizedCue!.words[1].startSec < 4.5,
+      `Middle word should scale proportionally when cue doubles in length, got ${stretched.resizedCue!.words[1].startSec}`,
+    );
+
+    const tooShort = resizePresenterCueOnTimeline({
+      cues: baseCues,
+      cueId: "t2",
+      edge: "start",
+      targetTimeSec: 4.49,
+      durationSec: 12.0,
+      minDurationSec: 0.2,
+    });
+    assert.ok(
+      tooShort.resizedCue!.endSec - tooShort.resizedCue!.startSec >= 0.2 - 1e-3,
+      "Resize must enforce minimum duration",
+    );
+
+    // Direct word-range scaler sanity check
+    const scaledDirect = scalePresenterCueWordsToRange(baseCues[0], 0.5, 2.0);
+    assert.equal(scaledDirect.words[0].startSec, 0.5);
+    assert.equal(scaledDirect.words[scaledDirect.words.length - 1].endSec, 2.0);
+
+    // 13f. Split cue at playhead produces two valid consecutive draggable tabs
+    const splitRes = splitPresenterCueAtTime(baseCues, "t2", 3.6);
+    assert.ok(splitRes, "Splitting inside cue bounds should succeed");
+    assert.equal(splitRes!.cues.length, 4);
+    assert.equal(splitRes!.leftCue.startSec, 3.0);
+    assert.equal(splitRes!.leftCue.endSec, 3.6);
+    assert.equal(splitRes!.rightCue.startSec, 3.6);
+    assert.equal(splitRes!.rightCue.endSec, 4.5);
+    assert.equal(splitRes!.leftCue.text, "Mercedes");
+    assert.equal(splitRes!.rightCue.text, "AMG 340 к.с.");
+    assert.equal(splitPresenterCueAtTime(baseCues, "t2", 3.05), null, "Split too close to edge must be rejected");
+
+    // 13g. Lane packing keeps non-overlapping tabs on 1 lane and stacks overlapping tabs on 2 lanes
+    const cleanLanes = computeSubtitleTimelineLanes(baseCues);
+    assert.equal(cleanLanes.laneCount, 1);
+    assert.equal(cleanLanes.overlappingCueIds.size, 0);
+
+    const overlapped = movePresenterCueOnTimeline({
+      cues: baseCues,
+      cueId: "t2",
+      targetStartSec: 1.6,
+      durationSec: 12.0,
+      snapThresholdSec: 0,
+    }).cues;
+    const overlapLanes = computeSubtitleTimelineLanes(overlapped);
+    assert.equal(overlapLanes.laneCount, 2, "Overlapping tabs must expand cleanly into 2 lanes");
+    assert.ok(overlapLanes.overlappingCueIds.has("t1") && overlapLanes.overlappingCueIds.has("t2"));
+    assert.notEqual(overlapLanes.laneByCueId["t1"], overlapLanes.laneByCueId["t2"]);
+
+    // 13h. Ruler ticks adapt smoothly across zoomed-out and zoomed-in scales
+    const zoomedOutTicks = buildSubtitleTimelineRulerTicks(60, 14);
+    const zoomedInTicks = buildSubtitleTimelineRulerTicks(20, 160);
+    assert.ok(zoomedOutTicks.filter((t) => t.isMajor).length >= 5);
+    assert.ok(
+      zoomedInTicks.some((t) => t.isMajor && t.label.includes(".")),
+      "High zoom ruler ticks should show sub-second labels (e.g. 0:00.5)",
     );
   }
 

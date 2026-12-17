@@ -79,6 +79,7 @@ export interface PresenterUploadResult {
   filename: string;
   sourceUrl: string;
   diagnostics: PresenterVideoDiagnostics;
+  waveformPeaks?: number[];
 }
 
 export interface PresenterRenderProgress {
@@ -299,10 +300,67 @@ function analyzeAudioBufferDiagnostics(audio: AudioBuffer): {
   return { integratedLufs, truePeakDbtp, noiseFloorDb, silenceRanges };
 }
 
+function computeAudioBufferWaveformPeaks(audio: AudioBuffer, buckets = 480): number[] {
+  const ch0 = audio.getChannelData(0);
+  const ch1 = audio.numberOfChannels > 1 ? audio.getChannelData(1) : null;
+  const len = ch0.length;
+  if (len === 0) return [];
+  const count = Math.max(60, Math.min(960, Math.round(buckets)));
+  const raw = new Float32Array(count);
+  let maxVal = 1e-5;
+
+  for (let b = 0; b < count; b++) {
+    const start = Math.floor((b * len) / count);
+    const end = Math.max(start + 1, Math.floor(((b + 1) * len) / count));
+    // Stride inside long buckets so waveform computation stays <4ms even on 10-minute clips
+    const step = Math.max(1, Math.floor((end - start) / 180));
+    let sumSq = 0;
+    let peak = 0;
+    let samples = 0;
+    for (let i = start; i < end; i += step) {
+      const v = Math.abs(ch1 ? 0.5 * (ch0[i] + ch1[i]) : ch0[i]);
+      if (v > peak) peak = v;
+      sumSq += v * v;
+      samples++;
+    }
+    const rms = Math.sqrt(sumSq / Math.max(1, samples));
+    // Blend RMS + peak for crisp speech syllabic envelope visibility
+    const val = rms * 0.65 + peak * 0.35;
+    raw[b] = val;
+    if (val > maxVal) maxVal = val;
+  }
+
+  // Soft percentile ceiling so one loud door slam doesn't flatten the speaker's voice
+  const sorted = Array.from(raw).sort((a, b) => a - b);
+  const p96 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.96))] || maxVal;
+  const norm = Math.max(1e-4, Math.min(maxVal, p96 * 1.12));
+
+  const out: number[] = new Array(count);
+  for (let b = 0; b < count; b++) {
+    const normalized = Math.min(1, Math.max(0, raw[b] / norm));
+    // Slight gamma lift makes quiet consonant onsets clearly visible on the timeline
+    out[b] = Number(Math.pow(normalized, 0.78).toFixed(3));
+  }
+  return out;
+}
+
+export async function extractPresenterAudioWaveform(
+  file: File,
+  buckets = 480,
+): Promise<number[]> {
+  try {
+    const audioBuf = await decodeVideoAudioBuffer(file);
+    if (!audioBuf) return [];
+    return computeAudioBufferWaveformPeaks(audioBuf, buckets);
+  } catch {
+    return [];
+  }
+}
+
 export async function diagnosePresenterFileInBrowser(
   file: File,
   aspectRatio: VideoAspectRatio = "9:16",
-): Promise<{ sourceUrl: string; diagnostics: PresenterVideoDiagnostics }> {
+): Promise<{ sourceUrl: string; diagnostics: PresenterVideoDiagnostics; waveformPeaks: number[] }> {
   const sourceUrl = URL.createObjectURL(file);
   const video = document.createElement("video");
   video.muted = true;
@@ -388,6 +446,7 @@ export async function diagnosePresenterFileInBrowser(
 
   const audioBuf = await decodeVideoAudioBuffer(file);
   const audioStats = audioBuf ? analyzeAudioBufferDiagnostics(audioBuf) : null;
+  const waveformPeaks = audioBuf ? computeAudioBufferWaveformPeaks(audioBuf, 480) : [];
   const hasAudio = Boolean(audioBuf) || browserHintHasAudio || !browserDefinitivelyNoAudio;
 
   const demuxInfo = await demuxMp4VideoTrackFromBlob(file).catch(() => null);
@@ -424,7 +483,7 @@ export async function diagnosePresenterFileInBrowser(
     aspectRatio,
   );
 
-  return { sourceUrl, diagnostics };
+  return { sourceUrl, diagnostics, waveformPeaks };
 }
 
 // ---------------------------------------------------------------------------
@@ -466,6 +525,7 @@ export async function uploadAndDiagnosePresenterVideo(
     filename: file.name,
     sourceUrl: local.sourceUrl,
     diagnostics: local.diagnostics,
+    waveformPeaks: local.waveformPeaks,
   };
 }
 

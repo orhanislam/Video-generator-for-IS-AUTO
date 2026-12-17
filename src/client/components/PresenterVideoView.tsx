@@ -28,6 +28,7 @@ import {
   evaluatePresenterDiagnostics,
   formatPresenterCuesToSrt,
   parseSrtToPresenterCues,
+  resizePresenterCueOnTimeline,
   resolveEffectivePresenterEdits,
   resolvePresenterOutputSpec,
   resolvePresenterPreviewTimeSec,
@@ -61,12 +62,14 @@ import {
 } from "../ios-background-keepalive";
 import {
   alignPresenterCuesWithNeuralCtc,
+  extractPresenterAudioWaveform,
   renderPresenterVideo,
   transcribePresenterVideo,
   uploadAndDiagnosePresenterVideo,
   type PresenterRenderResult,
 } from "../presenter-video-client";
 import { downloadMediaSafely } from "../video-download";
+import { SubtitleTimelineEditor } from "./SubtitleTimelineEditor";
 
 interface PresenterVideoViewProps {
   selectedCar: ClientCarListing | null;
@@ -120,6 +123,10 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
   }));
 
   const [cues, setCues] = useState<PresenterSubtitleCue[]>([]);
+  const [selectedCueId, setSelectedCueId] = useState<string | null>(null);
+  const [waveformPeaks, setWaveformPeaks] = useState<number[]>([]);
+  const [cueUndoStack, setCueUndoStack] = useState<PresenterSubtitleCue[][]>([]);
+  const [cueRedoStack, setCueRedoStack] = useState<PresenterSubtitleCue[][]>([]);
   const [callouts, setCallouts] = useState<PresenterCallout[]>([]);
   const [syncOffsetSec, setSyncOffsetSec] = useState<number>(0);
   const [cuesNeuralAligned, setCuesNeuralAligned] = useState<boolean>(false);
@@ -127,6 +134,12 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
   const [aligningNeural, setAligningNeural] = useState<boolean>(false);
   const [alignStatus, setAlignStatus] = useState<string>("");
   const [showSafeZoneGuide, setShowSafeZoneGuide] = useState(false);
+  const activeSessionIdRef = useRef<string | null>(null);
+  const cuesMutationSeqRef = useRef<number>(0);
+  const cueUndoStackRef = useRef<PresenterSubtitleCue[][]>([]);
+  const cueRedoStackRef = useRef<PresenterSubtitleCue[][]>([]);
+  cueUndoStackRef.current = cueUndoStack;
+  cueRedoStackRef.current = cueRedoStack;
   const isLowRamMobile = useMemo(() => isLowMemoryMobileBrowser(), []);
 
   const [uploading, setUploading] = useState(false);
@@ -570,6 +583,26 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
     }
   }, [drawOverlayAtTime, flushVideoSeek]);
 
+  const handleTimelineSeek = useCallback(
+    (sec: number, opts?: { fromScrub?: boolean }) => {
+      if (opts?.fromScrub && !isScrubbingRef.current) {
+        const vid = videoRef.current;
+        isScrubbingRef.current = true;
+        wasPlayingBeforeScrubRef.current = Boolean(vid && !vid.paused);
+        if (vid && !vid.paused) {
+          try {
+            vid.pause();
+          } catch {}
+        }
+        if (vid && vid.readyState < 2) {
+          primeVideoForIosSeeking(vid);
+        }
+      }
+      seekTo(sec, opts);
+    },
+    [primeVideoForIosSeeking, seekTo],
+  );
+
   const handleScrubStart = useCallback(
     (clientX?: number, inputEl?: HTMLInputElement | null) => {
       const vid = videoRef.current;
@@ -853,6 +886,7 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
     carTitle?: string;
     carPriceText?: string;
     maxWordsPerCue?: number;
+    guardMutationSeq?: number;
   }): Promise<{
     cues: PresenterSubtitleCue[];
     callouts: PresenterCallout[];
@@ -875,7 +909,18 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
         maxWordsPerCue: args.maxWordsPerCue ?? options.maxWordsPerCue,
         onStatus: (msg) => setTranscribeStatus(msg),
       });
+      // Never overwrite manually imported .srt or user timeline edits if background auto-transcribe finished late
+      if (
+        (activeSessionIdRef.current && activeSessionIdRef.current !== args.sid) ||
+        (typeof args.guardMutationSeq === "number" &&
+          cuesMutationSeqRef.current !== args.guardMutationSeq)
+      ) {
+        return res;
+      }
       setCues(res.cues);
+      setSelectedCueId(res.cues[0]?.id ?? null);
+      setCueUndoStack([]);
+      setCueRedoStack([]);
       setSyncOffsetSec(0);
       setCuesNeuralAligned(Boolean(res.neuralAligned));
       setHasManualTimingEdits(false);
@@ -939,6 +984,9 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
       rvfcTimeRef.current = null;
       rvfcWallMsRef.current = 0;
       lastDrawnKeyRef.current = "";
+      activeSessionIdRef.current = res.sessionId;
+      cuesMutationSeqRef.current += 1;
+      const autoTranscribeSeq = cuesMutationSeqRef.current;
 
       setRuntimeMode(res.mode);
       setSessionId(res.sessionId);
@@ -948,6 +996,10 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
       setDiagnostics(res.diagnostics);
       setVideoDurationSec(res.diagnostics.durationSec);
       setCues([]);
+      setSelectedCueId(null);
+      setCueUndoStack([]);
+      setCueRedoStack([]);
+      setWaveformPeaks(res.waveformPeaks ?? []);
       setSyncOffsetSec(0);
       setCuesNeuralAligned(false);
       setHasManualTimingEdits(false);
@@ -961,6 +1013,17 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
         aspectRatio: res.diagnostics.isPortrait ? "9:16" : prev.aspectRatio,
         protectedEngineRanges: [],
       }));
+
+      // Extract lightweight audio waveform in the background when server-mode skipped browser audio decode
+      if ((!res.waveformPeaks || res.waveformPeaks.length === 0) && res.diagnostics.hasAudio) {
+        const targetSid = res.sessionId;
+        void extractPresenterAudioWaveform(file, 480).then((peaks) => {
+          if (activeSessionIdRef.current === targetSid && peaks.length > 0) {
+            setWaveformPeaks(peaks);
+          }
+        });
+      }
+
       onNotify?.(
         `✅ Видеото е диагностицирано (${res.diagnostics.displayWidth}×${res.diagnostics.displayHeight}, ${res.diagnostics.durationSec.toFixed(1)} сек.).`,
       );
@@ -976,6 +1039,7 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
           sid: res.sessionId,
           file,
           durationSec: res.diagnostics.durationSec,
+          guardMutationSeq: autoTranscribeSeq,
         }).catch(() => {});
       }
     } catch (err: any) {
@@ -1006,11 +1070,63 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
     }
   };
 
+  const pushCueUndo = useCallback((snapshot: PresenterSubtitleCue[]) => {
+    const nextUndo = [...cueUndoStackRef.current.slice(-34), snapshot];
+    cueUndoStackRef.current = nextUndo;
+    cueRedoStackRef.current = [];
+    setCueUndoStack(nextUndo);
+    setCueRedoStack([]);
+  }, []);
+
+  const handleUndoCues = useCallback(() => {
+    const prevUndo = cueUndoStackRef.current;
+    if (prevUndo.length === 0) return;
+    const restored = prevUndo[prevUndo.length - 1];
+    const nextUndo = prevUndo.slice(0, -1);
+    const nextRedo = [...cueRedoStackRef.current.slice(-34), cuesRef.current];
+    cueUndoStackRef.current = nextUndo;
+    cueRedoStackRef.current = nextRedo;
+    cuesMutationSeqRef.current += 1;
+    setCueUndoStack(nextUndo);
+    setCueRedoStack(nextRedo);
+    setCues(restored);
+    setHasManualTimingEdits(true);
+  }, []);
+
+  const handleRedoCues = useCallback(() => {
+    const prevRedo = cueRedoStackRef.current;
+    if (prevRedo.length === 0) return;
+    const restored = prevRedo[prevRedo.length - 1];
+    const nextRedo = prevRedo.slice(0, -1);
+    const nextUndo = [...cueUndoStackRef.current.slice(-34), cuesRef.current];
+    cueUndoStackRef.current = nextUndo;
+    cueRedoStackRef.current = nextRedo;
+    cuesMutationSeqRef.current += 1;
+    setCueUndoStack(nextUndo);
+    setCueRedoStack(nextRedo);
+    setCues(restored);
+    setHasManualTimingEdits(true);
+  }, []);
+
+  const handleTimelineCuesChange = useCallback(
+    (nextCues: PresenterSubtitleCue[], opts?: { recordUndoFrom?: PresenterSubtitleCue[] }) => {
+      cuesMutationSeqRef.current += 1;
+      if (opts?.recordUndoFrom) {
+        pushCueUndo(opts.recordUndoFrom);
+      }
+      setCues(nextCues);
+      setHasManualTimingEdits(true);
+      setCuesNeuralAligned(false);
+    },
+    [pushCueUndo],
+  );
+
   const handleNeuralAlignCues = async () => {
     if (!sessionId || !activeDiagnostics || cues.length === 0) return;
     setErrorMsg("");
     setAligningNeural(true);
     setAlignStatus("🎯 Зареждам OmniASR Neural CTC за ms синхронизация...");
+    const prevSnapshot = cuesRef.current;
     try {
       const res = await alignPresenterCuesWithNeuralCtc({
         mode: runtimeMode,
@@ -1020,6 +1136,8 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
         durationSec: activeDiagnostics.durationSec,
         onStatus: (msg) => setAlignStatus(msg),
       });
+      cuesMutationSeqRef.current += 1;
+      pushCueUndo(prevSnapshot);
       setCues(res.cues);
       setSyncOffsetSec(0);
       setCuesNeuralAligned(res.neuralAligned);
@@ -1076,6 +1194,8 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
 
   const handleShiftSubtitlesSync = (deltaSec: number) => {
     if (cues.length === 0) return;
+    cuesMutationSeqRef.current += 1;
+    pushCueUndo(cuesRef.current);
     setCues((prev) =>
       shiftPresenterCuesByOffset(prev, deltaSec, activeDiagnostics?.durationSec),
     );
@@ -1085,6 +1205,8 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
 
   const handleResetSubtitlesSync = () => {
     if (cues.length === 0 || syncOffsetSec === 0) return;
+    cuesMutationSeqRef.current += 1;
+    pushCueUndo(cuesRef.current);
     setCues((prev) =>
       shiftPresenterCuesByOffset(prev, -syncOffsetSec, activeDiagnostics?.durationSec),
     );
@@ -1100,7 +1222,10 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
       if (parsed.length === 0) {
         throw new Error("Не са намерени валидни субтитри в този .srt файл.");
       }
+      cuesMutationSeqRef.current += 1;
+      if (cuesRef.current.length > 0) pushCueUndo(cuesRef.current);
       setCues(parsed);
+      setSelectedCueId(parsed[0]?.id ?? null);
       setSyncOffsetSec(0);
       setCuesNeuralAligned(false);
       setHasManualTimingEdits(false);
@@ -1128,6 +1253,8 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
   };
 
   const handleApplyGlossaryAll = () => {
+    cuesMutationSeqRef.current += 1;
+    pushCueUndo(cuesRef.current);
     setCues((prev) =>
       prev.map((c) => retimeEditedCueWords(c, applyIsAutoBulgarianGlossary(c.text))),
     );
@@ -1135,6 +1262,7 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
   };
 
   const handleCueTextChange = (cueId: string, newText: string) => {
+    cuesMutationSeqRef.current += 1;
     setCues((prev) =>
       prev.map((c) => (c.id === cueId ? retimeEditedCueWords(c, newText) : c)),
     );
@@ -1143,25 +1271,31 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
 
   const handleCueTimeChange = (cueId: string, field: "startSec" | "endSec", val: number) => {
     if (!Number.isFinite(val) || val < 0) return;
+    cuesMutationSeqRef.current += 1;
+    pushCueUndo(cuesRef.current);
     setCues((prev) =>
-      prev.map((c) => {
-        if (c.id !== cueId) return c;
-        const startSec = field === "startSec" ? val : c.startSec;
-        const endSec = field === "endSec" ? Math.max(startSec + 0.15, val) : Math.max(startSec + 0.15, c.endSec);
-        return retimeEditedCueWords({ ...c, startSec, endSec }, c.text);
-      }),
+      resizePresenterCueOnTimeline({
+        cues: prev,
+        cueId,
+        edge: field === "startSec" ? "start" : "end",
+        targetTimeSec: val,
+        durationSec: getEffectiveDurationSec(),
+        snapThresholdSec: 0,
+        sortByTime: true,
+      }).cues,
     );
     setHasManualTimingEdits(true);
+    setCuesNeuralAligned(false);
   };
 
-  const handleAddManualCue = () => {
-    const startSec = Number(currentTime.toFixed(2));
-    const endSec = Number(
-      Math.min(activeDiagnostics?.durationSec || startSec + 3, startSec + 2.5).toFixed(2),
-    );
+  const handleAddManualCue = (customStartSec?: number) => {
+    const dur = getEffectiveDurationSec();
+    const rawStart = typeof customStartSec === "number" ? customStartSec : currentTime;
+    const startSec = Number(Math.max(0, Math.min(Math.max(0, dur - 0.5), rawStart)).toFixed(2));
+    const endSec = Number(Math.min(dur, startSec + 2.0).toFixed(2));
     const newCue = retimeEditedCueWords(
       {
-        id: `cue_${Date.now()}`,
+        id: `cue_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         startSec,
         endSec: Math.max(startSec + 0.5, endSec),
         text: "Нов субтитър тук",
@@ -1169,12 +1303,20 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
       },
       "Нов субтитър тук",
     );
+    cuesMutationSeqRef.current += 1;
+    pushCueUndo(cuesRef.current);
     setCues((prev) => [...prev, newCue].sort((a, b) => a.startSec - b.startSec));
+    setSelectedCueId(newCue.id);
     setHasManualTimingEdits(true);
+    setCuesNeuralAligned(false);
   };
 
   const handleDeleteCue = (cueId: string) => {
+    cuesMutationSeqRef.current += 1;
+    pushCueUndo(cuesRef.current);
     setCues((prev) => prev.filter((c) => c.id !== cueId));
+    setSelectedCueId((prevSel) => (prevSel === cueId ? null : prevSel));
+    setHasManualTimingEdits(true);
   };
 
   const handleAddCallout = () => {
@@ -1686,178 +1828,185 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
       {/* Main 2-Column Workspace (shown once a video is loaded) */}
       {sourceUrl && activeDiagnostics && (
         <div className="presenter-workspace-grid">
-          {/* LEFT: Live Video + Kinetic Subtitle Canvas Preview */}
-          <div className="panel presenter-preview-col">
-            <div className="presenter-section-head">
-              <strong>
-                <Film size={15} /> Жив Преглед на Субтитрите
-              </strong>
-              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                <button
-                  type="button"
-                  className={`btn btn-sm ${options.aspectRatio === "9:16" ? "btn-primary" : "btn-ghost"}`}
-                  onClick={() => setOptions((p) => ({ ...p, aspectRatio: "9:16" }))}
-                >
-                  9:16 Reels
+          {/* LEFT RAIL: Sticky Live Preview + Export/Render Box on Desktop (unwraps cleanly on Mobile) */}
+          <div className="presenter-left-rail">
+            {/* Live Video + Kinetic Subtitle Canvas Preview */}
+            <div className="panel presenter-preview-col presenter-mobile-order-preview">
+              <div className="presenter-section-head">
+                <strong>
+                  <Film size={15} /> Жив Преглед на Субтитрите
+                </strong>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${options.aspectRatio === "9:16" ? "btn-primary" : "btn-ghost"}`}
+                    onClick={() => setOptions((p) => ({ ...p, aspectRatio: "9:16" }))}
+                  >
+                    9:16 Reels
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${options.aspectRatio === "16:9" ? "btn-primary" : "btn-ghost"}`}
+                    onClick={() => setOptions((p) => ({ ...p, aspectRatio: "16:9" }))}
+                  >
+                    16:9 YouTube
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${showSafeZoneGuide ? "btn-primary" : "btn-secondary"}`}
+                    onClick={() => setShowSafeZoneGuide((v) => !v)}
+                    title="Покажи червените TikTok / Reels UI забранени зони"
+                  >
+                    📐 Safe-Zone
+                  </button>
+                </div>
+              </div>
+
+              <div
+                className={`presenter-stage ${options.aspectRatio === "16:9" ? "ratio-16-9" : "ratio-9-16"}`}
+                onClick={togglePlay}
+              >
+                <video
+                  ref={videoRef}
+                  src={sourceUrl}
+                  playsInline
+                  preload="auto"
+                  className="presenter-stage-video"
+                />
+                <canvas ref={overlayCanvasRef} className="presenter-stage-overlay" />
+              </div>
+
+              {/* Playback Controls */}
+              <div className="presenter-player-controls">
+                <button type="button" className="btn btn-secondary btn-sm" onClick={togglePlay}>
+                  {isPlaying ? <Pause size={14} /> : <Play size={14} />}
+                  {isPlaying ? "Пауза" : "Пусни"}
                 </button>
-                <button
-                  type="button"
-                  className={`btn btn-sm ${options.aspectRatio === "16:9" ? "btn-primary" : "btn-ghost"}`}
-                  onClick={() => setOptions((p) => ({ ...p, aspectRatio: "16:9" }))}
-                >
-                  16:9 YouTube
-                </button>
-                <button
-                  type="button"
-                  className={`btn btn-sm ${showSafeZoneGuide ? "btn-primary" : "btn-secondary"}`}
-                  onClick={() => setShowSafeZoneGuide((v) => !v)}
-                  title="Покажи червените TikTok / Reels UI забранени зони"
-                >
-                  📐 Safe-Zone
-                </button>
+                <input
+                  type="range"
+                  className="presenter-seek-slider"
+                  aria-label="Превърти видеото"
+                  min={0}
+                  max={effectiveDurationSec}
+                  step={0.05}
+                  value={Math.min(effectiveDurationSec, Math.max(0, currentTime))}
+                  onPointerDown={(e) => handleScrubStart(e.clientX, e.currentTarget)}
+                  onTouchStart={(e) => {
+                    if (!isScrubbingRef.current) {
+                      handleScrubStart(e.touches?.[0]?.clientX, e.currentTarget);
+                    }
+                  }}
+                  onPointerMove={(e) => {
+                    if (isScrubbingRef.current && (e.buttons > 0 || e.pointerType !== "mouse")) {
+                      handleScrubTrackMove(e.clientX, e.currentTarget);
+                    }
+                  }}
+                  onTouchMove={(e) => {
+                    const touch = e.touches?.[0];
+                    if (touch && isScrubbingRef.current) {
+                      handleScrubTrackMove(touch.clientX, e.currentTarget);
+                    }
+                  }}
+                  onInput={(e) => {
+                    lastNativeRangeInputMsRef.current = performance.now();
+                    seekTo(Number(e.currentTarget.value), { fromScrub: isScrubbingRef.current });
+                  }}
+                  onChange={(e) => {
+                    lastNativeRangeInputMsRef.current = performance.now();
+                    const val = Number(e.currentTarget.value);
+                    if (Math.abs(val - displayTimeRef.current) > 0.005 || isScrubbingRef.current) {
+                      seekTo(val, { fromScrub: isScrubbingRef.current });
+                    }
+                  }}
+                  onPointerUp={finishScrub}
+                  onPointerCancel={finishScrub}
+                  onTouchEnd={finishScrub}
+                  onTouchCancel={finishScrub}
+                  onBlur={finishScrub}
+                  style={{ flex: 1 }}
+                />
+                <span className="presenter-time-readout">
+                  {fmtSec(currentTime)} / {fmtSec(effectiveDurationSec)}
+                </span>
+              </div>
+
+              {/* Live Subtitle Status Strip right below preview */}
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  flexWrap: "wrap",
+                  padding: "7px 10px",
+                  borderRadius: 8,
+                  background:
+                    cues.length > 0 && options.subtitlesEnabled
+                      ? "rgba(16, 185, 129, 0.12)"
+                      : "rgba(245, 158, 11, 0.12)",
+                  border:
+                    cues.length > 0 && options.subtitlesEnabled
+                      ? "1px solid rgba(16, 185, 129, 0.35)"
+                      : "1px solid rgba(245, 158, 11, 0.35)",
+                  fontSize: 12,
+                }}
+              >
+                <span>
+                  {transcribing
+                    ? transcribeStatus || "⏳ AI транскрибира говора и заключва субтитрите (Neural CTC ms)..."
+                    : aligningNeural
+                      ? alignStatus || "🎯 Neural CTC синхронизира всяка дума с гласа (ms)..."
+                      : !options.subtitlesEnabled
+                        ? "ℹ️ Субтитрите са изключени (отметка вдясно)"
+                        : cues.length > 0
+                          ? `✅ Субтитри готови: ${cues.length} реплики${
+                              hasManualTimingEdits
+                                ? syncOffsetSec !== 0
+                                  ? ` (✋ ръчен таймлайн • ${syncOffsetSec > 0 ? "+" : ""}${syncOffsetSec.toFixed(2)}s)`
+                                  : " (✋ ръчен таймлайн)"
+                                : cuesNeuralAligned
+                                  ? " (🎯 Neural CTC ms синхрон)"
+                                  : isLowRamMobile && runtimeMode === "static_cloud"
+                                    ? " (5ms преглед • ☁️ 24/7 Облакът ще заключи с Neural CTC)"
+                                    : " (5ms авто-синхрон)"
+                            }`
+                          : "⚠️ Все още няма генерирани субтитри"}
+                </span>
+                {options.subtitlesEnabled && cues.length === 0 && !transcribing && (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={!activeDiagnostics.hasAudio}
+                    onClick={() => void handleAutoTranscribe()}
+                  >
+                    <Sparkles size={13} /> Генерирай субтитри
+                  </button>
+                )}
               </div>
             </div>
 
-            <div
-              className={`presenter-stage ${options.aspectRatio === "16:9" ? "ratio-16-9" : "ratio-9-16"}`}
-              onClick={togglePlay}
-            >
-              <video
-                ref={videoRef}
-                src={sourceUrl}
-                playsInline
-                preload="auto"
-                className="presenter-stage-video"
-              />
-              <canvas ref={overlayCanvasRef} className="presenter-stage-overlay" />
-            </div>
+            {/* Export, Telemetry & 24/7 Cloud Render Panel */}
+            <div className="panel presenter-render-panel presenter-mobile-order-render">
+              {/* Quick Telemetry Chips */}
+              <div className="presenter-telemetry-chips">
+                <span>📐 {activeDiagnostics.displayWidth}×{activeDiagnostics.displayHeight}</span>
+                <span>🎞️ {activeDiagnostics.fps} FPS</span>
+                <span>{activeDiagnostics.isHdr ? "🌈 HDR (ще се тонмапне)" : "🎨 SDR BT.709"}</span>
+                {typeof activeDiagnostics.integratedLufs === "number" && (
+                  <span>🔊 {activeDiagnostics.integratedLufs.toFixed(1)} LUFS</span>
+                )}
+                {activeDiagnostics.totalTrimmableSilenceSec > 0 && (
+                  <span>✂️ -{activeDiagnostics.totalTrimmableSilenceSec.toFixed(1)}s паузи</span>
+                )}
+              </div>
 
-            {/* Playback Controls */}
-            <div className="presenter-player-controls">
-              <button type="button" className="btn btn-secondary btn-sm" onClick={togglePlay}>
-                {isPlaying ? <Pause size={14} /> : <Play size={14} />}
-                {isPlaying ? "Пауза" : "Пусни"}
-              </button>
-              <input
-                type="range"
-                className="presenter-seek-slider"
-                aria-label="Превърти видеото"
-                min={0}
-                max={effectiveDurationSec}
-                step={0.05}
-                value={Math.min(effectiveDurationSec, Math.max(0, currentTime))}
-                onPointerDown={(e) => handleScrubStart(e.clientX, e.currentTarget)}
-                onTouchStart={(e) => {
-                  if (!isScrubbingRef.current) {
-                    handleScrubStart(e.touches?.[0]?.clientX, e.currentTarget);
-                  }
-                }}
-                onPointerMove={(e) => {
-                  if (isScrubbingRef.current && (e.buttons > 0 || e.pointerType !== "mouse")) {
-                    handleScrubTrackMove(e.clientX, e.currentTarget);
-                  }
-                }}
-                onTouchMove={(e) => {
-                  const touch = e.touches?.[0];
-                  if (touch && isScrubbingRef.current) {
-                    handleScrubTrackMove(touch.clientX, e.currentTarget);
-                  }
-                }}
-                onInput={(e) => {
-                  lastNativeRangeInputMsRef.current = performance.now();
-                  seekTo(Number(e.currentTarget.value), { fromScrub: isScrubbingRef.current });
-                }}
-                onChange={(e) => {
-                  lastNativeRangeInputMsRef.current = performance.now();
-                  const val = Number(e.currentTarget.value);
-                  if (Math.abs(val - displayTimeRef.current) > 0.005 || isScrubbingRef.current) {
-                    seekTo(val, { fromScrub: isScrubbingRef.current });
-                  }
-                }}
-                onPointerUp={finishScrub}
-                onPointerCancel={finishScrub}
-                onTouchEnd={finishScrub}
-                onTouchCancel={finishScrub}
-                onBlur={finishScrub}
-                style={{ flex: 1 }}
-              />
-              <span className="presenter-time-readout">
-                {fmtSec(currentTime)} / {fmtSec(effectiveDurationSec)}
-              </span>
-            </div>
-
-            {/* Live Subtitle Status Strip right below preview */}
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: 8,
-                flexWrap: "wrap",
-                padding: "7px 10px",
-                borderRadius: 8,
-                background:
-                  cues.length > 0 && options.subtitlesEnabled
-                    ? "rgba(16, 185, 129, 0.12)"
-                    : "rgba(245, 158, 11, 0.12)",
-                border:
-                  cues.length > 0 && options.subtitlesEnabled
-                    ? "1px solid rgba(16, 185, 129, 0.35)"
-                    : "1px solid rgba(245, 158, 11, 0.35)",
-                fontSize: 12,
-              }}
-            >
-              <span>
-                {transcribing
-                  ? transcribeStatus || "⏳ AI транскрибира говора и заключва субтитрите (Neural CTC ms)..."
-                  : aligningNeural
-                    ? alignStatus || "🎯 Neural CTC синхронизира всяка дума с гласа (ms)..."
-                    : !options.subtitlesEnabled
-                      ? "ℹ️ Субтитрите са изключени (отметка вдясно)"
-                      : cues.length > 0
-                        ? `✅ Субтитри готови: ${cues.length} реплики${
-                            syncOffsetSec !== 0
-                              ? ` (синхрон ${syncOffsetSec > 0 ? "+" : ""}${syncOffsetSec.toFixed(2)}s)`
-                              : cuesNeuralAligned
-                                ? " (🎯 Neural CTC ms синхрон)"
-                                : isLowRamMobile && runtimeMode === "static_cloud"
-                                  ? " (5ms преглед • ☁️ 24/7 Облакът ще заключи с Neural CTC)"
-                                  : " (5ms авто-синхрон)"
-                          }`
-                        : "⚠️ Все още няма генерирани субтитри"}
-              </span>
-              {options.subtitlesEnabled && cues.length === 0 && !transcribing && (
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
-                  disabled={!activeDiagnostics.hasAudio}
-                  onClick={() => void handleAutoTranscribe()}
-                >
-                  <Sparkles size={13} /> Генерирай субтитри
-                </button>
-              )}
-            </div>
-
-            {/* Quick Telemetry Chips */}
-            <div className="presenter-telemetry-chips">
-              <span>📐 {activeDiagnostics.displayWidth}×{activeDiagnostics.displayHeight}</span>
-              <span>🎞️ {activeDiagnostics.fps} FPS</span>
-              <span>{activeDiagnostics.isHdr ? "🌈 HDR (ще се тонмапне)" : "🎨 SDR BT.709"}</span>
-              {typeof activeDiagnostics.integratedLufs === "number" && (
-                <span>🔊 {activeDiagnostics.integratedLufs.toFixed(1)} LUFS</span>
-              )}
-              {activeDiagnostics.totalTrimmableSilenceSec > 0 && (
-                <span>✂️ -{activeDiagnostics.totalTrimmableSilenceSec.toFixed(1)}s паузи</span>
-              )}
-            </div>
-
-            {/* Render Trigger & Progress */}
-            <div className="presenter-render-box">
-              {errorMsg && (
-                <div className="presenter-error-banner" role="alert" style={{ marginBottom: 10 }}>
-                  ⚠️ {errorMsg}
-                </div>
-              )}
+              {/* Render Trigger & Progress */}
+              <div className="presenter-render-box">
+                {errorMsg && (
+                  <div className="presenter-error-banner" role="alert" style={{ marginBottom: 10 }}>
+                    ⚠️ {errorMsg}
+                  </div>
+                )}
 
               {/* 24/7 Phone-Independent Cloud vs On-Device Render Mode (static_cloud mode) */}
               {runtimeMode === "static_cloud" && (
@@ -2208,13 +2357,44 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
                   />
                 </div>
               )}
+              </div>
             </div>
           </div>
 
-          {/* RIGHT: Diagnostics + Subtitle Style + Interactive Cue Editor */}
+          {/* RIGHT: Interactive Subtitle Timeline + Subtitle Style + Cue Editor + Diagnostics */}
           <div className="presenter-controls-col">
+            {/* 0. Visual Interactive Drag-and-Drop Subtitle Timeline */}
+            <div className="presenter-mobile-order-timeline">
+              <SubtitleTimelineEditor
+                cues={cues}
+                callouts={callouts}
+                durationSec={effectiveDurationSec}
+                currentTime={currentTime}
+                isPlaying={isPlaying}
+                selectedCueId={selectedCueId}
+                onSelectCue={setSelectedCueId}
+                onCuesChange={handleTimelineCuesChange}
+                onCalloutsChange={setCallouts}
+                onSeek={handleTimelineSeek}
+                onScrubEnd={finishScrub}
+                onTogglePlay={togglePlay}
+                onAddCueAtTime={(t) => handleAddManualCue(t)}
+                onDeleteCue={handleDeleteCue}
+                onEditCueText={handleCueTextChange}
+                onUndo={handleUndoCues}
+                onRedo={handleRedoCues}
+                canUndo={cueUndoStack.length > 0}
+                canRedo={cueRedoStack.length > 0}
+                waveformPeaks={waveformPeaks}
+                silenceRanges={activeDiagnostics.silenceRanges}
+                hasManualTimingEdits={hasManualTimingEdits}
+                timelineKey={sessionId || sourceUrl}
+                disabled={rendering}
+              />
+            </div>
+
             {/* 1. AI Subtitles & Style Card */}
-            <div className="panel" style={{ padding: 16 }}>
+            <div className="panel presenter-mobile-order-subtitles" style={{ padding: 16 }}>
               <div className="presenter-section-head">
                 <strong>
                   <Wand2 size={15} /> Професионални БГ Субтитри
@@ -2440,8 +2620,12 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
 
               {/* Interactive Subtitle Cue List */}
               <div className="presenter-cue-header">
-                <span>Редактор на субтитрите ({cues.length} реплики)</span>
-                <button type="button" className="btn btn-ghost btn-sm" onClick={handleAddManualCue}>
+                <span>Списък на репликите ({cues.length} реплики)</span>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => handleAddManualCue()}
+                >
                   <Plus size={13} /> Добави реплика
                 </button>
               </div>
@@ -2464,14 +2648,25 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
                 >
                   <span style={{ color: "var(--text-secondary)", fontWeight: 600 }}>
                     ⏱️ Синхрон с гласа:{" "}
-                    <strong style={{ color: syncOffsetSec === 0 ? "var(--status-emerald)" : "#38bdf8" }}>
-                      {syncOffsetSec === 0
-                        ? cuesNeuralAligned
-                          ? "🎯 Neural CTC (ms)"
-                          : isLowRamMobile && runtimeMode === "static_cloud"
-                            ? "5ms • ☁️ Облак Neural CTC"
-                            : "5ms авто"
-                        : `${syncOffsetSec > 0 ? "+" : ""}${syncOffsetSec.toFixed(2)}s`}
+                    <strong
+                      style={{
+                        color:
+                          hasManualTimingEdits || syncOffsetSec !== 0
+                            ? "#38bdf8"
+                            : "var(--status-emerald)",
+                      }}
+                    >
+                      {hasManualTimingEdits
+                        ? syncOffsetSec !== 0
+                          ? `✋ Ръчен (${syncOffsetSec > 0 ? "+" : ""}${syncOffsetSec.toFixed(2)}s)`
+                          : "✋ Ръчен таймлайн"
+                        : syncOffsetSec === 0
+                          ? cuesNeuralAligned
+                            ? "🎯 Neural CTC (ms)"
+                            : isLowRamMobile && runtimeMode === "static_cloud"
+                              ? "5ms • ☁️ Облак Neural CTC"
+                              : "5ms авто"
+                          : `${syncOffsetSec > 0 ? "+" : ""}${syncOffsetSec.toFixed(2)}s`}
                     </strong>
                   </span>
                   <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
@@ -2530,25 +2725,31 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
                 <div className="presenter-cue-list">
                   {cues.map((cue, idx) => {
                     const isActive = cue.id === activeCueId;
+                    const isSelected = cue.id === selectedCueId;
                     return (
                       <div
                         key={cue.id}
-                        className={`presenter-cue-item ${isActive ? "active" : ""}`}
+                        className={`presenter-cue-item ${isActive ? "active" : ""} ${isSelected ? "selected" : ""}`}
+                        onClick={() => setSelectedCueId(cue.id)}
                       >
                         <button
                           type="button"
                           className="presenter-cue-index"
-                          onClick={() => seekTo(cue.startSec)}
-                          title="Прескочи към този момент във видеото"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSelectedCueId(cue.id);
+                            seekTo(cue.startSec + 0.03);
+                          }}
+                          title="Прескочи към този таб във видеото и таймлайна"
                         >
                           #{idx + 1}
                         </button>
                         <input
                           type="number"
-                          step="0.1"
+                          step="0.05"
                           min="0"
                           className="presenter-cue-time"
-                          value={cue.startSec}
+                          value={Number(cue.startSec.toFixed(2))}
                           onChange={(e) =>
                             handleCueTimeChange(cue.id, "startSec", Number(e.target.value))
                           }
@@ -2556,10 +2757,10 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
                         <span style={{ opacity: 0.45 }}>→</span>
                         <input
                           type="number"
-                          step="0.1"
+                          step="0.05"
                           min="0"
                           className="presenter-cue-time"
-                          value={cue.endSec}
+                          value={Number(cue.endSec.toFixed(2))}
                           onChange={(e) =>
                             handleCueTimeChange(cue.id, "endSec", Number(e.target.value))
                           }
@@ -2568,13 +2769,19 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
                           type="text"
                           className="presenter-cue-text"
                           value={cue.text}
-                          onFocus={() => seekTo(cue.startSec + 0.05)}
+                          onFocus={() => {
+                            setSelectedCueId(cue.id);
+                            seekTo(cue.startSec + 0.05);
+                          }}
                           onChange={(e) => handleCueTextChange(cue.id, e.target.value)}
                         />
                         <button
                           type="button"
                           className="btn btn-ghost btn-sm"
-                          onClick={() => handleDeleteCue(cue.id)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleDeleteCue(cue.id);
+                          }}
                           title="Изтрий репликата"
                         >
                           <Trash2 size={13} />
@@ -2651,7 +2858,7 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
             </div>
 
             {/* 2. Diagnostic-First Video & Audio Processing Card */}
-            <div className="panel" style={{ padding: 16 }}>
+            <div className="panel presenter-mobile-order-diagnostics" style={{ padding: 16 }}>
               <div className="presenter-section-head">
                 <strong>
                   <Sliders size={15} /> Интелигентна Обработка („Само ако е нужно“)

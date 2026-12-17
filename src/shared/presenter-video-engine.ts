@@ -2229,6 +2229,571 @@ export function shiftPresenterCuesByOffset(
 }
 
 // ---------------------------------------------------------------------------
+// 6b. Interactive Subtitle Timeline Engine (Drag, Resize, Snap, Split, Lanes)
+// ---------------------------------------------------------------------------
+
+export type SubtitleTimelineSnapKind = "playhead" | "cue_start" | "cue_end" | "bound";
+
+export interface SubtitleTimelineSnapResult {
+  startSec: number;
+  endSec: number;
+  snappedAtSec: number | null;
+  snappedKind: SubtitleTimelineSnapKind | null;
+}
+
+export interface SubtitleTimelineLaneLayout {
+  laneByCueId: Record<string, number>;
+  laneCount: number;
+  overlappingCueIds: Set<string>;
+}
+
+export interface SubtitleTimelineRulerTick {
+  timeSec: number;
+  isMajor: boolean;
+  label: string;
+}
+
+function roundTimelineSec(sec: number): number {
+  return Number((Number.isFinite(sec) ? Math.max(0, sec) : 0).toFixed(3));
+}
+
+function sortPresenterCuesChronologically(
+  cues: ReadonlyArray<PresenterSubtitleCue>,
+): PresenterSubtitleCue[] {
+  return cues
+    .map((cue, idx) => ({ cue, idx }))
+    .sort((a, b) => {
+      const ds = a.cue.startSec - b.cue.startSec;
+      if (Math.abs(ds) > 1e-4) return ds;
+      const de = a.cue.endSec - b.cue.endSec;
+      if (Math.abs(de) > 1e-4) return de;
+      return a.idx - b.idx;
+    })
+    .map((x) => x.cue);
+}
+
+/**
+ * Translates or proportionally rescales a cue's word-level timestamps to fit `[newStartSec, newEndSec]`
+ * without losing word-level karaoke rhythm, highlights, or spoken pronunciation hints.
+ */
+export function scalePresenterCueWordsToRange(
+  rawCue: PresenterSubtitleCue,
+  rawStartSec: number,
+  rawEndSec: number,
+  minDurationSec = 0.15,
+): PresenterSubtitleCue {
+  const minDur = Math.max(0.08, minDurationSec);
+  const startSec = roundTimelineSec(rawStartSec);
+  const endSec = roundTimelineSec(Math.max(startSec + minDur, rawEndSec));
+  const newDur = Math.max(minDur, endSec - startSec);
+  const cue = ensurePresenterCueWords(rawCue);
+
+  if (cue.words.length === 0) {
+    return retimeEditedCueWords({ ...cue, startSec, endSec }, cue.text);
+  }
+
+  const oldStart = Number.isFinite(cue.startSec) ? cue.startSec : cue.words[0].startSec;
+  const oldEnd = Math.max(
+    oldStart + 0.05,
+    Number.isFinite(cue.endSec) ? cue.endSec : cue.words[cue.words.length - 1].endSec,
+  );
+  const oldDur = Math.max(0.05, oldEnd - oldStart);
+  const isPureShift = Math.abs(newDur - oldDur) < 0.002;
+
+  const words: PresenterWordTiming[] = [];
+  const n = cue.words.length;
+  const minWordSpan = Math.min(0.04, newDur / Math.max(1, n * 1.5));
+
+  for (let i = 0; i < n; i++) {
+    const w = cue.words[i];
+    let wStart: number;
+    let wEnd: number;
+    if (isPureShift) {
+      const delta = startSec - oldStart;
+      wStart = w.startSec + delta;
+      wEnd = w.endSec + delta;
+    } else {
+      const rStart = Math.max(0, Math.min(1, (w.startSec - oldStart) / oldDur));
+      const rEnd = Math.max(rStart, Math.min(1, (w.endSec - oldStart) / oldDur));
+      wStart = startSec + rStart * newDur;
+      wEnd = startSec + rEnd * newDur;
+    }
+
+    if (i === 0) {
+      wStart = startSec;
+    } else {
+      const prevStart = words[i - 1].startSec;
+      wStart = Math.max(prevStart, Math.min(endSec - minWordSpan, wStart));
+    }
+
+    if (i === n - 1) {
+      wEnd = endSec;
+    } else {
+      wEnd = Math.max(wStart + minWordSpan, Math.min(endSec, wEnd));
+    }
+
+    words.push({
+      ...w,
+      startSec: roundTimelineSec(wStart),
+      endSec: roundTimelineSec(Math.max(wStart + 0.015, wEnd)),
+    });
+  }
+
+  return {
+    ...cue,
+    startSec,
+    endSec,
+    words,
+  };
+}
+
+/**
+ * Magnetic snap helper for dragging or trimming subtitle tabs against the playhead,
+ * neighboring subtitle edges, and timeline bounds.
+ */
+export function snapSubtitleTimelineRange(params: {
+  startSec: number;
+  endSec: number;
+  mode: "move" | "resize-start" | "resize-end";
+  durationSec: number;
+  cues: ReadonlyArray<PresenterSubtitleCue>;
+  excludeCueIds?: ReadonlySet<string>;
+  playheadSec?: number | null;
+  snapThresholdSec?: number;
+  minDurationSec?: number;
+}): SubtitleTimelineSnapResult {
+  const durLimit = Math.max(0.2, Number.isFinite(params.durationSec) ? params.durationSec : 1);
+  const minDur = Math.max(0.08, params.minDurationSec ?? 0.15);
+  const threshold = Math.max(0, params.snapThresholdSec ?? 0);
+  const rawStart = roundTimelineSec(params.startSec);
+  const rawEnd = roundTimelineSec(Math.max(rawStart + minDur, params.endSec));
+
+  if (threshold <= 0) {
+    return { startSec: rawStart, endSec: rawEnd, snappedAtSec: null, snappedKind: null };
+  }
+
+  const targets: Array<{ timeSec: number; kind: SubtitleTimelineSnapKind; priority: number }> = [
+    { timeSec: 0, kind: "bound", priority: 2 },
+    { timeSec: durLimit, kind: "bound", priority: 2 },
+  ];
+  if (typeof params.playheadSec === "number" && Number.isFinite(params.playheadSec)) {
+    targets.push({
+      timeSec: Math.max(0, Math.min(durLimit, params.playheadSec)),
+      kind: "playhead",
+      priority: 0,
+    });
+  }
+  const excluded = params.excludeCueIds;
+  for (const c of params.cues) {
+    if (!c || excluded?.has(c.id)) continue;
+    targets.push({ timeSec: roundTimelineSec(c.startSec), kind: "cue_start", priority: 1 });
+    targets.push({ timeSec: roundTimelineSec(c.endSec), kind: "cue_end", priority: 1 });
+  }
+
+  const findBest = (edgeTime: number) => {
+    let best: { timeSec: number; kind: SubtitleTimelineSnapKind; dist: number; priority: number } | null =
+      null;
+    for (const t of targets) {
+      const dist = Math.abs(t.timeSec - edgeTime);
+      if (dist > threshold) continue;
+      if (
+        !best ||
+        dist < best.dist - 0.004 ||
+        (Math.abs(dist - best.dist) <= 0.004 && t.priority < best.priority)
+      ) {
+        best = { timeSec: t.timeSec, kind: t.kind, dist, priority: t.priority };
+      }
+    }
+    return best;
+  };
+
+  if (params.mode === "move") {
+    const span = rawEnd - rawStart;
+    const bestStart = findBest(rawStart);
+    const bestEnd = findBest(rawEnd);
+    let chosen: { delta: number; snappedAtSec: number; kind: SubtitleTimelineSnapKind } | null = null;
+    if (bestStart && (!bestEnd || bestStart.dist <= bestEnd.dist)) {
+      chosen = { delta: bestStart.timeSec - rawStart, snappedAtSec: bestStart.timeSec, kind: bestStart.kind };
+    } else if (bestEnd) {
+      chosen = { delta: bestEnd.timeSec - rawEnd, snappedAtSec: bestEnd.timeSec, kind: bestEnd.kind };
+    }
+    if (!chosen) {
+      return { startSec: rawStart, endSec: rawEnd, snappedAtSec: null, snappedKind: null };
+    }
+    const maxStart = Math.max(0, durLimit - span);
+    const snappedStart = roundTimelineSec(Math.max(0, Math.min(maxStart, rawStart + chosen.delta)));
+    const snappedEnd = roundTimelineSec(Math.min(Math.max(durLimit, snappedStart + minDur), snappedStart + span));
+    return {
+      startSec: snappedStart,
+      endSec: snappedEnd,
+      snappedAtSec: roundTimelineSec(chosen.snappedAtSec),
+      snappedKind: chosen.kind,
+    };
+  }
+
+  if (params.mode === "resize-start") {
+    const best = findBest(rawStart);
+    if (!best) {
+      return { startSec: rawStart, endSec: rawEnd, snappedAtSec: null, snappedKind: null };
+    }
+    const snappedStart = roundTimelineSec(Math.max(0, Math.min(rawEnd - minDur, best.timeSec)));
+    return {
+      startSec: snappedStart,
+      endSec: rawEnd,
+      snappedAtSec: snappedStart,
+      snappedKind: best.kind,
+    };
+  }
+
+  const best = findBest(rawEnd);
+  if (!best) {
+    return { startSec: rawStart, endSec: rawEnd, snappedAtSec: null, snappedKind: null };
+  }
+  const snappedEnd = roundTimelineSec(
+    Math.max(rawStart + minDur, Math.min(Math.max(durLimit, rawStart + minDur), best.timeSec)),
+  );
+  return {
+    startSec: rawStart,
+    endSec: snappedEnd,
+    snappedAtSec: snappedEnd,
+    snappedKind: best.kind,
+  };
+}
+
+/**
+ * Moves a single subtitle tab (or ripples it together with all following tabs) to an exact
+ * timestamp on the timeline, preserving word-level timings and optional magnetic snap.
+ */
+export function movePresenterCueOnTimeline(params: {
+  cues: ReadonlyArray<PresenterSubtitleCue>;
+  cueId: string;
+  targetStartSec: number;
+  durationSec: number;
+  playheadSec?: number | null;
+  snapThresholdSec?: number;
+  rippleFollowing?: boolean;
+  sortByTime?: boolean;
+}): {
+  cues: PresenterSubtitleCue[];
+  movedCue: PresenterSubtitleCue | null;
+  snappedAtSec: number | null;
+  snappedKind: SubtitleTimelineSnapKind | null;
+} {
+  const idx = params.cues.findIndex((c) => c.id === params.cueId);
+  if (idx === -1) {
+    return {
+      cues: params.cues.map(ensurePresenterCueWords),
+      movedCue: null,
+      snappedAtSec: null,
+      snappedKind: null,
+    };
+  }
+
+  const target = ensurePresenterCueWords(params.cues[idx]);
+  const durLimit = Math.max(0.2, Number.isFinite(params.durationSec) ? params.durationSec : target.endSec);
+  const span = Math.max(0.15, target.endSec - target.startSec);
+  const maxStart = Math.max(0, durLimit - span);
+  const clampedStart = roundTimelineSec(
+    Math.max(0, Math.min(maxStart, Number.isFinite(params.targetStartSec) ? params.targetStartSec : target.startSec)),
+  );
+  const clampedEnd = roundTimelineSec(Math.min(Math.max(durLimit, clampedStart + 0.15), clampedStart + span));
+
+  const rippledIds = new Set<string>([target.id]);
+  if (params.rippleFollowing) {
+    for (const c of params.cues) {
+      if (c.id !== target.id && c.startSec >= target.startSec - 0.001) {
+        rippledIds.add(c.id);
+      }
+    }
+  }
+
+  const snapped = snapSubtitleTimelineRange({
+    startSec: clampedStart,
+    endSec: clampedEnd,
+    mode: "move",
+    durationSec: durLimit,
+    cues: params.cues,
+    excludeCueIds: rippledIds,
+    playheadSec: params.playheadSec,
+    snapThresholdSec: params.snapThresholdSec ?? 0,
+  });
+
+  const appliedDelta = snapped.startSec - target.startSec;
+  let movedCue: PresenterSubtitleCue | null = null;
+
+  const updated = params.cues.map((raw) => {
+    if (raw.id === target.id) {
+      movedCue = scalePresenterCueWordsToRange(raw, snapped.startSec, snapped.endSec);
+      return movedCue;
+    }
+    if (params.rippleFollowing && rippledIds.has(raw.id)) {
+      const cSpan = Math.max(0.15, raw.endSec - raw.startSec);
+      const nextStart = roundTimelineSec(
+        Math.max(0, Math.min(Math.max(0, durLimit - cSpan), raw.startSec + appliedDelta)),
+      );
+      const nextEnd = roundTimelineSec(Math.min(Math.max(durLimit, nextStart + 0.15), nextStart + cSpan));
+      return scalePresenterCueWordsToRange(raw, nextStart, nextEnd);
+    }
+    return ensurePresenterCueWords(raw);
+  });
+
+  return {
+    cues: params.sortByTime === false ? updated : sortPresenterCuesChronologically(updated),
+    movedCue,
+    snappedAtSec: snapped.snappedAtSec,
+    snappedKind: snapped.snappedKind,
+  };
+}
+
+/**
+ * Trims/stretches a subtitle tab's left (`start`) or right (`end`) edge on the timeline,
+ * proportionally rescaling its internal word timings and supporting magnetic snap.
+ */
+export function resizePresenterCueOnTimeline(params: {
+  cues: ReadonlyArray<PresenterSubtitleCue>;
+  cueId: string;
+  edge: "start" | "end";
+  targetTimeSec: number;
+  durationSec: number;
+  minDurationSec?: number;
+  playheadSec?: number | null;
+  snapThresholdSec?: number;
+  sortByTime?: boolean;
+}): {
+  cues: PresenterSubtitleCue[];
+  resizedCue: PresenterSubtitleCue | null;
+  snappedAtSec: number | null;
+  snappedKind: SubtitleTimelineSnapKind | null;
+} {
+  const idx = params.cues.findIndex((c) => c.id === params.cueId);
+  if (idx === -1) {
+    return {
+      cues: params.cues.map(ensurePresenterCueWords),
+      resizedCue: null,
+      snappedAtSec: null,
+      snappedKind: null,
+    };
+  }
+
+  const target = ensurePresenterCueWords(params.cues[idx]);
+  const minDur = Math.max(0.1, params.minDurationSec ?? 0.15);
+  const durLimit = Math.max(minDur, Number.isFinite(params.durationSec) ? params.durationSec : target.endSec);
+  const safeVal = Number.isFinite(params.targetTimeSec) ? params.targetTimeSec : target.startSec;
+
+  let rawStart = target.startSec;
+  let rawEnd = target.endSec;
+  if (params.edge === "start") {
+    rawStart = Math.max(0, Math.min(target.endSec - minDur, safeVal));
+  } else {
+    rawEnd = Math.max(target.startSec + minDur, Math.min(Math.max(durLimit, target.startSec + minDur), safeVal));
+  }
+
+  const snapped = snapSubtitleTimelineRange({
+    startSec: rawStart,
+    endSec: rawEnd,
+    mode: params.edge === "start" ? "resize-start" : "resize-end",
+    durationSec: durLimit,
+    cues: params.cues,
+    excludeCueIds: new Set([target.id]),
+    playheadSec: params.playheadSec,
+    snapThresholdSec: params.snapThresholdSec ?? 0,
+    minDurationSec: minDur,
+  });
+
+  let resizedCue: PresenterSubtitleCue | null = null;
+  const updated = params.cues.map((raw) => {
+    if (raw.id !== target.id) return ensurePresenterCueWords(raw);
+    resizedCue = scalePresenterCueWordsToRange(raw, snapped.startSec, snapped.endSec, minDur);
+    return resizedCue;
+  });
+
+  return {
+    cues: params.sortByTime === false ? updated : sortPresenterCuesChronologically(updated),
+    resizedCue,
+    snappedAtSec: snapped.snappedAtSec,
+    snappedKind: snapped.snappedKind,
+  };
+}
+
+/**
+ * Splits a subtitle tab into two independent draggable tabs at `splitTimeSec`.
+ */
+export function splitPresenterCueAtTime(
+  cues: ReadonlyArray<PresenterSubtitleCue>,
+  cueId: string,
+  splitTimeSec: number,
+  minPartDurationSec = 0.15,
+): { cues: PresenterSubtitleCue[]; leftCue: PresenterSubtitleCue; rightCue: PresenterSubtitleCue } | null {
+  const idx = cues.findIndex((c) => c.id === cueId);
+  if (idx === -1) return null;
+  const cue = ensurePresenterCueWords(cues[idx]);
+  const split = roundTimelineSec(splitTimeSec);
+  if (split <= cue.startSec + minPartDurationSec || split >= cue.endSec - minPartDurationSec) {
+    return null;
+  }
+
+  const words = cue.words;
+  let splitWordIdx = words.findIndex((w) => (w.startSec + w.endSec) * 0.5 >= split);
+  if (words.length >= 2) {
+    if (splitWordIdx <= 0) {
+      const ratio = (split - cue.startSec) / Math.max(0.05, cue.endSec - cue.startSec);
+      splitWordIdx = Math.max(1, Math.min(words.length - 1, Math.round(ratio * words.length)));
+    }
+    const leftText = words
+      .slice(0, splitWordIdx)
+      .map((w) => w.text)
+      .join(" ");
+    const rightText = words
+      .slice(splitWordIdx)
+      .map((w) => w.text)
+      .join(" ");
+
+    const leftCue = scalePresenterCueWordsToRange(
+      {
+        id: cue.id,
+        startSec: cue.startSec,
+        endSec: split,
+        text: leftText,
+        words: words.slice(0, splitWordIdx),
+      },
+      cue.startSec,
+      split,
+      minPartDurationSec,
+    );
+    const rightCue = scalePresenterCueWordsToRange(
+      {
+        id: `${cue.id}_b_${Date.now().toString(36)}`,
+        startSec: split,
+        endSec: cue.endSec,
+        text: rightText,
+        words: words.slice(splitWordIdx),
+      },
+      split,
+      cue.endSec,
+      minPartDurationSec,
+    );
+
+    const next = [...cues.slice(0, idx), leftCue, rightCue, ...cues.slice(idx + 1)];
+    return { cues: sortPresenterCuesChronologically(next), leftCue, rightCue };
+  }
+
+  // Single-word cue: create two halves so the user can edit the second tab text freely
+  const leftCue = retimeEditedCueWords(
+    { ...cue, startSec: cue.startSec, endSec: split, words: [] },
+    cue.text,
+  );
+  const rightCue = retimeEditedCueWords(
+    {
+      id: `${cue.id}_b_${Date.now().toString(36)}`,
+      startSec: split,
+      endSec: cue.endSec,
+      text: cue.text,
+      words: [],
+    },
+    cue.text,
+  );
+  const next = [...cues.slice(0, idx), leftCue, rightCue, ...cues.slice(idx + 1)];
+  return { cues: sortPresenterCuesChronologically(next), leftCue, rightCue };
+}
+
+/**
+ * Packs subtitle tabs into minimal non-overlapping horizontal lanes so no dragged or overlapping
+ * tab is ever obscured behind another tab.
+ */
+export function computeSubtitleTimelineLanes(
+  cues: ReadonlyArray<PresenterSubtitleCue>,
+): SubtitleTimelineLaneLayout {
+  const laneByCueId: Record<string, number> = {};
+  const overlappingCueIds = new Set<string>();
+  if (!cues || cues.length === 0) {
+    return { laneByCueId, laneCount: 1, overlappingCueIds };
+  }
+
+  const ordered = sortPresenterCuesChronologically(cues);
+  const laneEnds: number[] = [];
+
+  for (let i = 0; i < ordered.length; i++) {
+    const c = ordered[i];
+    let assigned = -1;
+    for (let l = 0; l < laneEnds.length; l++) {
+      // Allow tiny 20ms boundary tolerance so cleanly touching cues stay on lane 0
+      if (laneEnds[l] <= c.startSec + 0.02) {
+        assigned = l;
+        break;
+      }
+    }
+    if (assigned === -1) {
+      assigned = laneEnds.length;
+      laneEnds.push(c.endSec);
+    } else {
+      laneEnds[assigned] = c.endSec;
+    }
+    laneByCueId[c.id] = assigned;
+
+    for (let j = i + 1; j < ordered.length; j++) {
+      const other = ordered[j];
+      if (other.startSec >= c.endSec - 0.04) break;
+      overlappingCueIds.add(c.id);
+      overlappingCueIds.add(other.id);
+    }
+  }
+
+  return {
+    laneByCueId,
+    laneCount: Math.max(1, laneEnds.length),
+    overlappingCueIds,
+  };
+}
+
+/**
+ * Builds major/minor ruler ticks scaled cleanly to the current timeline zoom (`pxPerSec`).
+ */
+export function buildSubtitleTimelineRulerTicks(
+  durationSec: number,
+  pxPerSec: number,
+): SubtitleTimelineRulerTick[] {
+  const dur = Math.max(0.5, Number.isFinite(durationSec) ? durationSec : 1);
+  const pps = Math.max(8, Number.isFinite(pxPerSec) ? pxPerSec : 40);
+
+  // Target ~75-110px between major labels for crisp readability on both mobile & desktop
+  const candidates = [0.5, 1, 2, 5, 10, 15, 30, 60];
+  let majorStep = 5;
+  for (const step of candidates) {
+    if (step * pps >= 72) {
+      majorStep = step;
+      break;
+    }
+    majorStep = step;
+  }
+  const minorSubdivisions = majorStep === 0.5 ? 5 : majorStep === 1 ? 4 : majorStep === 2 ? 4 : 5;
+  const minorStep = majorStep / minorSubdivisions;
+
+  const formatTickLabel = (sec: number): string => {
+    const m = Math.floor(sec / 60);
+    const rem = sec - m * 60;
+    if (majorStep < 1) {
+      return `${m}:${rem.toFixed(1).padStart(4, "0")}`;
+    }
+    const whole = Math.round(rem);
+    return `${m}:${String(whole).padStart(2, "0")}`;
+  };
+
+  const ticks: SubtitleTimelineRulerTick[] = [];
+  const totalSteps = Math.ceil(dur / minorStep);
+  for (let i = 0; i <= totalSteps; i++) {
+    const t = Number((i * minorStep).toFixed(3));
+    if (t > dur + 0.001) break;
+    const isMajor = i % minorSubdivisions === 0;
+    ticks.push({
+      timeSec: t,
+      isMajor,
+      label: isMajor ? formatTickLabel(t) : "",
+    });
+  }
+  return ticks;
+}
+
+// ---------------------------------------------------------------------------
 // 7. Shared Canvas2D Overlay Renderer (Server @napi-rs/canvas + Browser Live Preview)
 // ---------------------------------------------------------------------------
 
