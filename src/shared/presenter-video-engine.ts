@@ -2077,12 +2077,20 @@ export function selectActivePresenterCueAndWord(
   }
 
   let isPausedPreviewFallback = false;
+  let fallbackAtCueTail = false;
   if (cueIndex === -1 && previewFirstWhenPaused) {
     cueIndex = cues.findIndex(
       (c) => c.endSec >= timeSec && String(c.text || "").trim().length > 0,
     );
     if (cueIndex === -1) {
-      cueIndex = cues.findIndex((c) => String(c.text || "").trim().length > 0);
+      // Past the last cue: keep the LAST non-empty cue instead of wrapping all the way back to cue #1!
+      for (let i = cues.length - 1; i >= 0; i--) {
+        if (cues[i] && String(cues[i].text || "").trim().length > 0) {
+          cueIndex = i;
+          fallbackAtCueTail = true;
+          break;
+        }
+      }
     }
     isPausedPreviewFallback = cueIndex !== -1;
   }
@@ -2091,7 +2099,11 @@ export function selectActivePresenterCueAndWord(
   const cue = ensurePresenterCueWords(cues[cueIndex]);
   if (cue.words.length === 0) return null;
 
-  const effectiveT = isPausedPreviewFallback ? cue.words[0].startSec + 0.06 : timeSec;
+  const effectiveT = isPausedPreviewFallback
+    ? fallbackAtCueTail
+      ? cue.words[cue.words.length - 1].startSec + 0.06
+      : cue.words[0].startSec + 0.06
+    : timeSec;
   let activeWordIndex = 0;
   for (let i = cue.words.length - 1; i >= 0; i--) {
     if (effectiveT >= cue.words[i].startSec - leadSec) {
@@ -2106,6 +2118,73 @@ export function selectActivePresenterCueAndWord(
     activeWordIndex,
     isPausedPreviewFallback,
   };
+}
+
+export interface PresenterPreviewClockInput {
+  videoCurrentTime: number;
+  videoPaused: boolean;
+  videoSeeking: boolean;
+  videoReadyState: number;
+  isScrubbing: boolean;
+  displayTimeSec: number;
+  pendingSeekSec: number | null;
+  rvfcMediaTimeSec?: number | null;
+  rvfcAgeMs?: number;
+}
+
+/**
+ * Resolves the authoritative preview timestamp for the live subtitle canvas and cue highlighter.
+ * Prevents iOS Safari async/deferred `<video>` seeks (where `video.currentTime` lags or stays 0
+ * while `seeking` or `readyState === 0`) from freezing subtitles on cue #1 during scrubbing.
+ */
+export function resolvePresenterPreviewTimeSec(input: PresenterPreviewClockInput): number {
+  const safeDisplay = Number.isFinite(input.displayTimeSec) ? Math.max(0, input.displayTimeSec) : 0;
+  if (input.isScrubbing) {
+    return safeDisplay;
+  }
+  if (input.pendingSeekSec !== null && Number.isFinite(input.pendingSeekSec)) {
+    return Math.max(0, input.pendingSeekSec);
+  }
+  if (input.videoSeeking || input.videoReadyState < 1) {
+    return safeDisplay;
+  }
+  if (
+    !input.videoPaused &&
+    typeof input.rvfcMediaTimeSec === "number" &&
+    Number.isFinite(input.rvfcMediaTimeSec) &&
+    input.rvfcMediaTimeSec >= 0 &&
+    (input.rvfcAgeMs ?? Number.POSITIVE_INFINITY) < 350
+  ) {
+    return input.rvfcMediaTimeSec;
+  }
+  const safeVideoT = Number.isFinite(input.videoCurrentTime) ? Math.max(0, input.videoCurrentTime) : 0;
+  if (input.videoPaused && safeDisplay > 0.35 && safeVideoT < 0.08) {
+    return safeDisplay;
+  }
+  return safeVideoT;
+}
+
+/**
+ * Guards `<video onTimeUpdate>` against clobbering the scrubber playhead with stale pre-seek
+ * timestamps (e.g. 0.0s) while the user is dragging or an iOS Safari seek is still in flight.
+ */
+export function shouldAcceptPresenterVideoTimeUpdate(input: {
+  videoCurrentTime: number;
+  videoPaused: boolean;
+  videoSeeking: boolean;
+  isScrubbing: boolean;
+  isPriming: boolean;
+  pendingSeekSec: number | null;
+  displayTimeSec: number;
+}): boolean {
+  if (input.isPriming || input.isScrubbing || input.videoSeeking || input.pendingSeekSec !== null) {
+    return false;
+  }
+  const t = Number.isFinite(input.videoCurrentTime) ? Math.max(0, input.videoCurrentTime) : 0;
+  if (input.videoPaused && input.displayTimeSec > 0.35 && t < 0.08) {
+    return false;
+  }
+  return true;
 }
 
 /**

@@ -310,61 +310,84 @@ export async function diagnosePresenterFileInBrowser(
   video.preload = "auto";
   video.src = sourceUrl;
 
-  await waitForVideoEvent(video, "loadedmetadata");
-  const width = video.videoWidth || 1080;
-  const height = video.videoHeight || 1920;
-  const durationSec = Math.max(0.1, Number(video.duration) || 0);
-
-  // Sample 3 frames for luminance & contrast
+  let width = 1080;
+  let height = 1920;
+  let durationSec = 0.1;
   let meanLuma: number | null = null;
   let contrastStd: number | null = null;
+  let browserHintHasAudio = false;
+  let browserDefinitivelyNoAudio = false;
+  let probeSucceeded = false;
+
   try {
-    const sampleCanvas = document.createElement("canvas");
-    sampleCanvas.width = 128;
-    sampleCanvas.height = Math.max(72, Math.round((128 * height) / Math.max(1, width)));
-    const sctx = sampleCanvas.getContext("2d", { willReadFrequently: true });
-    if (sctx) {
-      const probePoints = [0.15, 0.5, 0.82].map((p) =>
-        Math.min(Math.max(0.05, durationSec * p), Math.max(0.05, durationSec - 0.1)),
-      );
-      let lSum = 0;
-      let lSq = 0;
-      let count = 0;
-      for (const pt of probePoints) {
-        video.currentTime = pt;
-        await waitForVideoEvent(video, "seeked", 4000).catch(() => {});
-        sctx.drawImage(video, 0, 0, sampleCanvas.width, sampleCanvas.height);
-        const data = sctx.getImageData(0, 0, sampleCanvas.width, sampleCanvas.height).data;
-        for (let i = 0; i < data.length; i += 4) {
-          const y = 0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2];
-          lSum += y;
-          lSq += y * y;
-          count++;
+    await waitForVideoEvent(video, "loadedmetadata");
+    probeSucceeded = true;
+    width = video.videoWidth || 1080;
+    height = video.videoHeight || 1920;
+    durationSec = Math.max(0.1, Number(video.duration) || 0);
+
+    // Sample 3 frames for luminance & contrast
+    try {
+      const sampleCanvas = document.createElement("canvas");
+      sampleCanvas.width = 128;
+      sampleCanvas.height = Math.max(72, Math.round((128 * height) / Math.max(1, width)));
+      const sctx = sampleCanvas.getContext("2d", { willReadFrequently: true });
+      if (sctx) {
+        const probePoints = [0.15, 0.5, 0.82].map((p) =>
+          Math.min(Math.max(0.05, durationSec * p), Math.max(0.05, durationSec - 0.1)),
+        );
+        let lSum = 0;
+        let lSq = 0;
+        let count = 0;
+        for (const pt of probePoints) {
+          video.currentTime = pt;
+          await waitForVideoEvent(video, "seeked", 4000).catch(() => {});
+          sctx.drawImage(video, 0, 0, sampleCanvas.width, sampleCanvas.height);
+          const data = sctx.getImageData(0, 0, sampleCanvas.width, sampleCanvas.height).data;
+          for (let i = 0; i < data.length; i += 4) {
+            const y = 0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2];
+            lSum += y;
+            lSq += y * y;
+            count++;
+          }
+        }
+        if (count > 0) {
+          const mean = lSum / count;
+          meanLuma = Number(mean.toFixed(1));
+          contrastStd = Number(Math.sqrt(Math.max(0, lSq / count - mean * mean)).toFixed(1));
         }
       }
-      if (count > 0) {
-        const mean = lSum / count;
-        meanLuma = Number(mean.toFixed(1));
-        contrastStd = Number(Math.sqrt(Math.max(0, lSq / count - mean * mean)).toFixed(1));
-      }
+    } catch {}
+
+    // Never falsely report hasAudio=false if browser AudioContext failed on an exotic codec or huge video:
+    // check browser audio track hints before releasing the temporary diagnostic <video> decoder.
+    const videoAny = video as any;
+    browserHintHasAudio =
+      videoAny.mozHasAudio === true ||
+      (Array.isArray(videoAny.audioTracks) && videoAny.audioTracks.length > 0) ||
+      (typeof videoAny.audioTracks?.length === "number" && videoAny.audioTracks.length > 0) ||
+      (typeof videoAny.webkitAudioDecodedByteCount === "number" &&
+        videoAny.webkitAudioDecodedByteCount > 0);
+    browserDefinitivelyNoAudio =
+      videoAny.mozHasAudio === false ||
+      (typeof videoAny.audioTracks?.length === "number" && videoAny.audioTracks.length === 0);
+  } finally {
+    // CRITICAL FOR iOS SAFARI: Always release the detached probe <video> hardware decoder slot
+    // so the live preview <video> can seek and decode 1080p 60 FPS HEVC without contention!
+    try {
+      video.pause();
+      video.removeAttribute("src");
+      video.load();
+    } catch {}
+    if (!probeSucceeded) {
+      try {
+        URL.revokeObjectURL(sourceUrl);
+      } catch {}
     }
-  } catch {}
+  }
 
   const audioBuf = await decodeVideoAudioBuffer(file);
   const audioStats = audioBuf ? analyzeAudioBufferDiagnostics(audioBuf) : null;
-
-  // Never falsely report hasAudio=false if browser AudioContext failed on an exotic codec or huge video:
-  // check browser audio track hints and default to true unless definitively silent.
-  const videoAny = video as any;
-  const browserHintHasAudio =
-    videoAny.mozHasAudio === true ||
-    (Array.isArray(videoAny.audioTracks) && videoAny.audioTracks.length > 0) ||
-    (typeof videoAny.audioTracks?.length === "number" && videoAny.audioTracks.length > 0) ||
-    (typeof videoAny.webkitAudioDecodedByteCount === "number" &&
-      videoAny.webkitAudioDecodedByteCount > 0);
-  const browserDefinitivelyNoAudio =
-    videoAny.mozHasAudio === false ||
-    (typeof videoAny.audioTracks?.length === "number" && videoAny.audioTracks.length === 0);
   const hasAudio = Boolean(audioBuf) || browserHintHasAudio || !browserDefinitivelyNoAudio;
 
   const demuxInfo = await demuxMp4VideoTrackFromBlob(file).catch(() => null);

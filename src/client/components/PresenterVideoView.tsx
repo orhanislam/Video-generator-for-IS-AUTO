@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckCircle2,
   Cloud,
@@ -30,10 +30,12 @@ import {
   parseSrtToPresenterCues,
   resolveEffectivePresenterEdits,
   resolvePresenterOutputSpec,
+  resolvePresenterPreviewTimeSec,
   retimeEditedCueWords,
   sanitizeGeminiApiKey,
   selectActivePresenterCueAndWord,
   shiftPresenterCuesByOffset,
+  shouldAcceptPresenterVideoTimeUpdate,
   type PresenterAutoToggle,
   type PresenterCallout,
   type PresenterEditOptions,
@@ -158,9 +160,51 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
   const renderAbortRef = useRef<AbortController | null>(null);
   const cloudReconnectAbortRef = useRef<AbortController | null>(null);
   const activeCloudJobIdRef = useRef<string | null>(null);
+
+  // Authoritative scrub/seek playhead & iOS Safari AVPlayer sync refs
+  const displayTimeRef = useRef<number>(0);
+  const pendingSeekSecRef = useRef<number | null>(null);
+  const lastIssuedSeekTargetRef = useRef<number>(-1);
+  const lastSeekIssuedMsRef = useRef<number>(0);
+  const isScrubbingRef = useRef<boolean>(false);
+  const wasPlayingBeforeScrubRef = useRef<boolean>(false);
+  const isPlayingRef = useRef<boolean>(false);
+  const isPrimingVideoRef = useRef<boolean>(false);
+  const hasPrimedVideoRef = useRef<boolean>(false);
+  const hasStaleZeroRetriedRef = useRef<boolean>(false);
+  const videoDurationRef = useRef<number>(0);
+  const rvfcTimeRef = useRef<number | null>(null);
+  const rvfcWallMsRef = useRef<number>(0);
+  const lastUiTimeSyncMsRef = useRef<number>(0);
+  const lastNativeRangeInputMsRef = useRef<number>(0);
+  const lastDrawnKeyRef = useRef<string>("");
+  const overlayConfigVersionRef = useRef<number>(0);
+  const prevBlobSourceUrlRef = useRef<string>("");
+
+  // Live snapshot refs so synchronous scrub/seek redraws never read stale React closures
+  const cuesRef = useRef<PresenterSubtitleCue[]>(cues);
+  const calloutsRef = useRef<PresenterCallout[]>(callouts);
+  const optionsRef = useRef<PresenterEditOptions>(options);
+  const showSafeZoneGuideRef = useRef<boolean>(showSafeZoneGuide);
+  cuesRef.current = cues;
+  calloutsRef.current = callouts;
+  optionsRef.current = options;
+  showSafeZoneGuideRef.current = showSafeZoneGuide;
+
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
+  const [videoDurationSec, setVideoDurationSec] = useState<number>(0);
   const [dragOver, setDragOver] = useState(false);
+
+  useEffect(() => {
+    const prev = prevBlobSourceUrlRef.current;
+    if (prev && prev !== sourceUrl && prev.startsWith("blob:")) {
+      try {
+        URL.revokeObjectURL(prev);
+      } catch {}
+    }
+    prevBlobSourceUrlRef.current = sourceUrl.startsWith("blob:") ? sourceUrl : "";
+  }, [sourceUrl]);
 
   useEffect(() => {
     return () => {
@@ -168,6 +212,12 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
       cloudReconnectAbortRef.current?.abort();
       keepAliveRef.current?.release();
       keepAliveRef.current = null;
+      if (prevBlobSourceUrlRef.current.startsWith("blob:")) {
+        try {
+          URL.revokeObjectURL(prevBlobSourceUrlRef.current);
+        } catch {}
+        prevBlobSourceUrlRef.current = "";
+      }
     };
   }, []);
 
@@ -288,45 +338,511 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
     [options, activeDiagnostics?.durationSec],
   );
 
-  // Real-time 60fps overlay canvas rendering synced to <video> currentTime
-  useEffect(() => {
-    let rafId = 0;
-    const renderLoop = () => {
-      const vid = videoRef.current;
+  const effectiveDurationSec = Math.max(
+    0.1,
+    videoDurationSec > 0.1 ? videoDurationSec : (activeDiagnostics?.durationSec ?? 0.1),
+  );
+
+  const getEffectiveDurationSec = useCallback((): number => {
+    const vid = videoRef.current;
+    const vidDur = vid && Number.isFinite(vid.duration) && vid.duration > 0.1 ? vid.duration : 0;
+    if (vidDur > 0) return vidDur;
+    if (videoDurationRef.current > 0.1) return videoDurationRef.current;
+    return Math.max(0.1, activeDiagnostics?.durationSec ?? 0.1);
+  }, [activeDiagnostics?.durationSec]);
+
+  const getAuthoritativePreviewTimeSec = useCallback((): number => {
+    const vid = videoRef.current;
+    if (!vid) return displayTimeRef.current;
+    return resolvePresenterPreviewTimeSec({
+      videoCurrentTime: vid.currentTime,
+      videoPaused: vid.paused,
+      videoSeeking: vid.seeking,
+      videoReadyState: vid.readyState,
+      isScrubbing: isScrubbingRef.current,
+      displayTimeSec: displayTimeRef.current,
+      pendingSeekSec: pendingSeekSecRef.current,
+      rvfcMediaTimeSec: rvfcTimeRef.current,
+      rvfcAgeMs: rvfcWallMsRef.current > 0 ? performance.now() - rvfcWallMsRef.current : Infinity,
+    });
+  }, []);
+
+  const drawOverlayAtTime = useCallback(
+    (timeSec: number, opts?: { force?: boolean; previewWhenPaused?: boolean }) => {
       const canvas = overlayCanvasRef.current;
-      if (vid && canvas) {
-        const t = vid.currentTime || 0;
-        const targetW = options.aspectRatio === "16:9" ? 960 : 540;
-        const targetH = options.aspectRatio === "16:9" ? 540 : 960;
-        if (canvas.width !== targetW || canvas.height !== targetH) {
-          canvas.width = targetW;
-          canvas.height = targetH;
+      if (!canvas) return;
+      const vid = videoRef.current;
+      const optionsNow = optionsRef.current;
+      const cuesNow = cuesRef.current;
+      const calloutsNow = calloutsRef.current;
+      const showGuideNow = showSafeZoneGuideRef.current;
+
+      const targetW = optionsNow.aspectRatio === "16:9" ? 960 : 540;
+      const targetH = optionsNow.aspectRatio === "16:9" ? 540 : 960;
+      let resized = false;
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+        resized = true;
+      }
+
+      const safeT = Number.isFinite(timeSec) ? Math.max(0, timeSec) : 0;
+      const previewFallback =
+        opts?.previewWhenPaused ?? (!isScrubbingRef.current && (vid ? vid.paused : true));
+
+      const sel =
+        optionsNow.subtitlesEnabled && cuesNow.length > 0
+          ? selectActivePresenterCueAndWord(cuesNow, safeT, {
+              previewFirstWhenPaused: previewFallback,
+            })
+          : null;
+      let cuePopStep = 99;
+      let wordPopStep = 99;
+      if (sel && !sel.isPausedPreviewFallback) {
+        const cueAge = Math.max(0, safeT - sel.cue.startSec);
+        cuePopStep = cueAge < 0.095 ? Math.round(cueAge * 60) : 99;
+        const activeWord = sel.cue.words[sel.activeWordIndex];
+        if (activeWord) {
+          const wAge = Math.max(0, safeT - activeWord.startSec);
+          wordPopStep = wAge < 0.12 ? Math.round(wAge * 60) : 99;
         }
-        const ctx = canvas.getContext("2d");
-        if (ctx) {
-          ctx.clearRect(0, 0, targetW, targetH);
-          drawPresenterOverlayFrame({
-            ctx: ctx as any,
-            width: targetW,
-            height: targetH,
-            timeSec: t,
-            cues,
-            callouts,
-            options,
-            showSafeZoneGuide,
-            previewFirstWhenPaused: vid.paused,
-          });
+      }
+      const calloutIdx = calloutsNow.findIndex(
+        (c) => safeT >= c.startSec && safeT <= c.endSec && c.text.trim().length > 0,
+      );
+      let calloutStep = 99;
+      if (calloutIdx !== -1) {
+        const coAge = Math.max(0, safeT - calloutsNow[calloutIdx].startSec);
+        calloutStep = coAge < 0.17 ? Math.round(coAge * 60) : 99;
+      }
+
+      const drawKey = `${overlayConfigVersionRef.current}|${targetW}x${targetH}|${sel ? sel.cueIndex : -1}:${sel ? sel.activeWordIndex : -1}:${sel?.isPausedPreviewFallback ? 1 : 0}:${cuePopStep}:${wordPopStep}|${calloutIdx}:${calloutStep}|${showGuideNow ? 1 : 0}`;
+      if (!opts?.force && !resized && drawKey === lastDrawnKeyRef.current) {
+        return;
+      }
+
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+      try {
+        ctx.clearRect(0, 0, targetW, targetH);
+        drawPresenterOverlayFrame({
+          ctx: ctx as any,
+          width: targetW,
+          height: targetH,
+          timeSec: safeT,
+          cues: cuesNow,
+          callouts: calloutsNow,
+          options: optionsNow,
+          showSafeZoneGuide: showGuideNow,
+          previewFirstWhenPaused: previewFallback,
+        });
+        lastDrawnKeyRef.current = drawKey;
+      } catch {
+        // Keep preview loop alive even if a transient canvas error occurs
+      }
+    },
+    [],
+  );
+
+  const flushVideoSeek = useCallback(
+    (targetSec: number, opts?: { fast?: boolean; force?: boolean }) => {
+      const vid = videoRef.current;
+      if (!vid) return;
+      const dur = getEffectiveDurationSec();
+      const maxSeekable = Math.max(0, dur - 0.02);
+      const clamped = Math.max(0, Math.min(maxSeekable, Number.isFinite(targetSec) ? targetSec : 0));
+      pendingSeekSecRef.current = clamped;
+
+      if (vid.readyState < 1) {
+        if (vid.networkState === HTMLMediaElement.NETWORK_EMPTY) {
+          try {
+            vid.load();
+          } catch {}
         }
+        return;
+      }
+
+      const now = performance.now();
+      // While iOS Safari AVPlayer has an active hardware seek in flight, coalesce instead of cancelling it!
+      if (!opts?.force && vid.seeking && now - lastSeekIssuedMsRef.current < 450) {
+        return;
+      }
+
+      lastSeekIssuedMsRef.current = now;
+      lastIssuedSeekTargetRef.current = clamped;
+      try {
+        const anyVid = vid as HTMLVideoElement & { fastSeek?: (time: number) => void };
+        if (opts?.fast && typeof anyVid.fastSeek === "function" && Math.abs(vid.currentTime - clamped) > 0.25) {
+          anyVid.fastSeek(clamped);
+        } else {
+          vid.currentTime = clamped;
+        }
+      } catch {
+        try {
+          vid.currentTime = clamped;
+        } catch {}
+      }
+    },
+    [getEffectiveDurationSec],
+  );
+
+  const primeVideoForIosSeeking = useCallback(
+    (vid: HTMLVideoElement) => {
+      if (hasPrimedVideoRef.current || isPrimingVideoRef.current || vid.readyState >= 2 || !vid.paused) {
+        return;
+      }
+      hasPrimedVideoRef.current = true;
+      isPrimingVideoRef.current = true;
+      const prevMuted = vid.muted;
+      try {
+        vid.muted = true;
+        const p = vid.play();
+        if (p && typeof p.then === "function") {
+          void p
+            .then(() => {
+              if (!isPlayingRef.current) {
+                try {
+                  vid.pause();
+                } catch {}
+              }
+              vid.muted = prevMuted;
+              isPrimingVideoRef.current = false;
+              if (pendingSeekSecRef.current !== null) {
+                flushVideoSeek(pendingSeekSecRef.current, {
+                  fast: isScrubbingRef.current,
+                  force: true,
+                });
+              }
+            })
+            .catch(() => {
+              vid.muted = prevMuted;
+              isPrimingVideoRef.current = false;
+            });
+        } else {
+          vid.muted = prevMuted;
+          isPrimingVideoRef.current = false;
+        }
+      } catch {
+        vid.muted = prevMuted;
+        isPrimingVideoRef.current = false;
+      }
+    },
+    [flushVideoSeek],
+  );
+
+  const seekTo = useCallback(
+    (sec: number, opts?: { fromScrub?: boolean }) => {
+      const dur = getEffectiveDurationSec();
+      const target = Math.max(0, Math.min(dur, Number.isFinite(sec) ? sec : 0));
+      displayTimeRef.current = target;
+      pendingSeekSecRef.current = target;
+      hasStaleZeroRetriedRef.current = false;
+      rvfcTimeRef.current = null;
+      lastUiTimeSyncMsRef.current = performance.now();
+      setCurrentTime(target);
+      // Immediately repaint subtitle canvas at the exact target second (0ms lag on iOS Safari!)
+      drawOverlayAtTime(target, {
+        force: true,
+        previewWhenPaused: !opts?.fromScrub && (videoRef.current ? videoRef.current.paused : true),
+      });
+      flushVideoSeek(target, { fast: Boolean(opts?.fromScrub) });
+    },
+    [drawOverlayAtTime, flushVideoSeek, getEffectiveDurationSec],
+  );
+
+  const finishScrub = useCallback(() => {
+    if (!isScrubbingRef.current) return;
+    isScrubbingRef.current = false;
+    const target = displayTimeRef.current;
+    const vid = videoRef.current;
+    const shouldResume = wasPlayingBeforeScrubRef.current;
+    wasPlayingBeforeScrubRef.current = false;
+
+    if (vid && (Math.abs(vid.currentTime - target) > 0.04 || vid.seeking || pendingSeekSecRef.current !== null)) {
+      flushVideoSeek(target, { fast: false, force: true });
+    }
+    drawOverlayAtTime(target, {
+      force: true,
+      previewWhenPaused: !shouldResume && (vid ? vid.paused : true),
+    });
+    if (shouldResume && vid && vid.paused) {
+      void vid.play().catch(() => {});
+    }
+  }, [drawOverlayAtTime, flushVideoSeek]);
+
+  const handleScrubStart = useCallback(
+    (clientX?: number, inputEl?: HTMLInputElement | null) => {
+      const vid = videoRef.current;
+      if (!isScrubbingRef.current) {
+        isScrubbingRef.current = true;
+        wasPlayingBeforeScrubRef.current = Boolean(vid && !vid.paused);
+        if (vid && !vid.paused) {
+          try {
+            vid.pause();
+          } catch {}
+        }
+        // Always release scrub even if finger/pointer lifts outside the range slider on iPhone
+        const onWindowRelease = () => {
+          window.removeEventListener("pointerup", onWindowRelease);
+          window.removeEventListener("pointercancel", onWindowRelease);
+          window.removeEventListener("touchend", onWindowRelease);
+          window.removeEventListener("touchcancel", onWindowRelease);
+          finishScrub();
+        };
+        window.addEventListener("pointerup", onWindowRelease, { once: true });
+        window.addEventListener("pointercancel", onWindowRelease, { once: true });
+        window.addEventListener("touchend", onWindowRelease, { once: true });
+        window.addEventListener("touchcancel", onWindowRelease, { once: true });
+      }
+      if (vid && vid.readyState < 2) {
+        primeVideoForIosSeeking(vid);
+      }
+      // On iOS Safari, tapping directly on the range track away from the thumb can be ignored natively;
+      // detect far track taps and jump immediately while preserving smooth native drag when grabbing the thumb!
+      if (typeof clientX === "number" && inputEl) {
+        const rect = inputEl.getBoundingClientRect();
+        if (rect.width > 12) {
+          const dur = getEffectiveDurationSec();
+          const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+          const tappedSec = ratio * dur;
+          if (Math.abs(tappedSec - displayTimeRef.current) > dur * 0.04) {
+            seekTo(tappedSec, { fromScrub: true });
+          }
+        }
+      }
+    },
+    [finishScrub, getEffectiveDurationSec, primeVideoForIosSeeking, seekTo],
+  );
+
+  const handleScrubTrackMove = useCallback(
+    (clientX: number, inputEl: HTMLInputElement | null) => {
+      if (!isScrubbingRef.current || !inputEl) return;
+      // When native `<input type="range">` input events are firing cleanly, let them drive exact value
+      if (performance.now() - lastNativeRangeInputMsRef.current < 45) return;
+      const rect = inputEl.getBoundingClientRect();
+      if (rect.width <= 12) return;
+      const dur = getEffectiveDurationSec();
+      const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+      seekTo(ratio * dur, { fromScrub: true });
+    },
+    [getEffectiveDurationSec, seekTo],
+  );
+
+  const togglePlay = useCallback(() => {
+    const vid = videoRef.current;
+    if (!vid) return;
+    isScrubbingRef.current = false;
+    wasPlayingBeforeScrubRef.current = false;
+    if (vid.paused) {
+      const desired = displayTimeRef.current;
+      if (desired > 0.05 && Math.abs(vid.currentTime - desired) > 0.12 && vid.readyState >= 1) {
+        try {
+          vid.currentTime = Math.min(Math.max(0, getEffectiveDurationSec() - 0.02), desired);
+        } catch {}
+      }
+      pendingSeekSecRef.current = null;
+      void vid.play().catch(() => {});
+    } else {
+      vid.pause();
+    }
+  }, [getEffectiveDurationSec]);
+
+  // Repaint overlay immediately whenever subtitles, styles, callouts, aspect ratio, or safe-zone toggle changes
+  useEffect(() => {
+    overlayConfigVersionRef.current += 1;
+    lastDrawnKeyRef.current = "";
+    if (sourceUrl && !rendering) {
+      drawOverlayAtTime(getAuthoritativePreviewTimeSec(), { force: true });
+    }
+  }, [sourceUrl, cues, callouts, options, showSafeZoneGuide, rendering, drawOverlayAtTime, getAuthoritativePreviewTimeSec]);
+
+  // Video element lifecycle (iOS Safari load/seek recovery, rVFC frame-lock, and 60fps overlay loop)
+  useEffect(() => {
+    if (!sourceUrl || rendering) return;
+    const vid = videoRef.current;
+    if (!vid) return;
+
+    let rafId = 0;
+    let rvfcCancelled = false;
+    let rvfcHandleId = 0;
+    const anyVid = vid as HTMLVideoElement & {
+      requestVideoFrameCallback?: (cb: (now: number, meta: { mediaTime: number }) => void) => number;
+      cancelVideoFrameCallback?: (id: number) => void;
+    };
+
+    const syncMetadataAndPendingSeek = () => {
+      if (Number.isFinite(vid.duration) && vid.duration > 0.1) {
+        videoDurationRef.current = vid.duration;
+        setVideoDurationSec(vid.duration);
+      }
+      if (pendingSeekSecRef.current !== null && vid.readyState >= 1) {
+        flushVideoSeek(pendingSeekSecRef.current, { fast: isScrubbingRef.current, force: true });
+      }
+      drawOverlayAtTime(getAuthoritativePreviewTimeSec(), { force: true });
+    };
+
+    const onSeeked = () => {
+      const pending = pendingSeekSecRef.current;
+      if (pending !== null) {
+        // Retry once if iOS Safari fired a stale `seeked` at 0.0s when targeting > 0.5s
+        if (!hasStaleZeroRetriedRef.current && pending > 0.5 && vid.currentTime < 0.15) {
+          hasStaleZeroRetriedRef.current = true;
+          flushVideoSeek(pending, { fast: false, force: true });
+          drawOverlayAtTime(pending, { force: true });
+          return;
+        }
+        // If user dragged further while previous seek was in flight, flush the newer target now!
+        if (Math.abs(pending - lastIssuedSeekTargetRef.current) > 0.06) {
+          flushVideoSeek(pending, { fast: isScrubbingRef.current, force: true });
+          drawOverlayAtTime(pending, { force: true });
+          return;
+        }
+        pendingSeekSecRef.current = null;
+        if (!isScrubbingRef.current) {
+          const landed = Number.isFinite(vid.currentTime) ? vid.currentTime : pending;
+          // Accept landed frame if close to target; otherwise preserve target if Safari silently stayed at 0
+          if (Math.abs(landed - pending) <= 0.6 || pending <= 0.35) {
+            displayTimeRef.current = landed;
+            setCurrentTime(landed);
+          }
+        }
+      } else if (!isScrubbingRef.current && !isPrimingVideoRef.current) {
+        const landed = Number.isFinite(vid.currentTime) ? vid.currentTime : 0;
+        if (!(vid.paused && displayTimeRef.current > 0.35 && landed < 0.08)) {
+          displayTimeRef.current = landed;
+          setCurrentTime(landed);
+        }
+      }
+      drawOverlayAtTime(getAuthoritativePreviewTimeSec(), { force: true });
+    };
+
+    const onTimeUpdate = () => {
+      if (
+        !shouldAcceptPresenterVideoTimeUpdate({
+          videoCurrentTime: vid.currentTime,
+          videoPaused: vid.paused,
+          videoSeeking: vid.seeking,
+          isScrubbing: isScrubbingRef.current,
+          isPriming: isPrimingVideoRef.current,
+          pendingSeekSec: pendingSeekSecRef.current,
+          displayTimeSec: displayTimeRef.current,
+        })
+      ) {
+        return;
+      }
+      const t = Number.isFinite(vid.currentTime) ? Math.max(0, vid.currentTime) : 0;
+      displayTimeRef.current = t;
+      lastUiTimeSyncMsRef.current = performance.now();
+      setCurrentTime(t);
+      drawOverlayAtTime(t);
+    };
+
+    const onPlay = () => {
+      if (isPrimingVideoRef.current) return;
+      isPlayingRef.current = true;
+      setIsPlaying(true);
+    };
+
+    const onPause = () => {
+      if (isPrimingVideoRef.current) return;
+      isPlayingRef.current = false;
+      setIsPlaying(false);
+      if (!isScrubbingRef.current && pendingSeekSecRef.current === null) {
+        const t = getAuthoritativePreviewTimeSec();
+        displayTimeRef.current = t;
+        setCurrentTime(t);
+        drawOverlayAtTime(t, { force: true });
+      }
+    };
+
+    const onEnded = () => {
+      if (isPrimingVideoRef.current) return;
+      isPlayingRef.current = false;
+      setIsPlaying(false);
+      const t = getEffectiveDurationSec();
+      displayTimeRef.current = t;
+      setCurrentTime(t);
+      drawOverlayAtTime(t, { force: true });
+    };
+
+    vid.addEventListener("loadedmetadata", syncMetadataAndPendingSeek);
+    vid.addEventListener("loadeddata", syncMetadataAndPendingSeek);
+    vid.addEventListener("canplay", syncMetadataAndPendingSeek);
+    vid.addEventListener("seeked", onSeeked);
+    vid.addEventListener("timeupdate", onTimeUpdate);
+    vid.addEventListener("play", onPlay);
+    vid.addEventListener("pause", onPause);
+    vid.addEventListener("ended", onEnded);
+
+    if (vid.readyState === 0) {
+      try {
+        vid.load();
+      } catch {}
+    } else {
+      syncMetadataAndPendingSeek();
+    }
+
+    if (typeof anyVid.requestVideoFrameCallback === "function") {
+      const onRvfcFrame = (nowMs: number, meta: { mediaTime: number }) => {
+        if (rvfcCancelled) return;
+        rvfcTimeRef.current = meta.mediaTime;
+        rvfcWallMsRef.current = nowMs;
+        if (!isScrubbingRef.current && pendingSeekSecRef.current === null && !vid.paused) {
+          displayTimeRef.current = meta.mediaTime;
+          drawOverlayAtTime(meta.mediaTime);
+        }
+        try {
+          rvfcHandleId = anyVid.requestVideoFrameCallback!(onRvfcFrame);
+        } catch {}
+      };
+      try {
+        rvfcHandleId = anyVid.requestVideoFrameCallback(onRvfcFrame);
+      } catch {}
+    }
+
+    const renderLoop = (nowMs: number) => {
+      try {
+        const t = getAuthoritativePreviewTimeSec();
+        if (!isScrubbingRef.current && pendingSeekSecRef.current === null && !vid.paused) {
+          displayTimeRef.current = t;
+          if (nowMs - lastUiTimeSyncMsRef.current >= 65) {
+            lastUiTimeSyncMsRef.current = nowMs;
+            setCurrentTime(t);
+          }
+        }
+        drawOverlayAtTime(t);
+      } catch {
+        // Never allow an exception to terminate the preview rAF loop
       }
       rafId = requestAnimationFrame(renderLoop);
     };
-    if (sourceUrl && !rendering) {
-      rafId = requestAnimationFrame(renderLoop);
-    }
+    rafId = requestAnimationFrame(renderLoop);
+
     return () => {
+      rvfcCancelled = true;
       if (rafId) cancelAnimationFrame(rafId);
+      if (rvfcHandleId) {
+        try {
+          anyVid.cancelVideoFrameCallback?.(rvfcHandleId);
+        } catch {}
+      }
+      vid.removeEventListener("loadedmetadata", syncMetadataAndPendingSeek);
+      vid.removeEventListener("loadeddata", syncMetadataAndPendingSeek);
+      vid.removeEventListener("canplay", syncMetadataAndPendingSeek);
+      vid.removeEventListener("seeked", onSeeked);
+      vid.removeEventListener("timeupdate", onTimeUpdate);
+      vid.removeEventListener("play", onPlay);
+      vid.removeEventListener("pause", onPause);
+      vid.removeEventListener("ended", onEnded);
     };
-  }, [sourceUrl, cues, callouts, options, showSafeZoneGuide, rendering]);
+  }, [
+    sourceUrl,
+    rendering,
+    drawOverlayAtTime,
+    flushVideoSeek,
+    getAuthoritativePreviewTimeSec,
+    getEffectiveDurationSec,
+  ]);
 
   const runTranscriptionForSession = async (args: {
     mode: "node_server" | "static_cloud";
@@ -377,13 +893,12 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
       if (res.cues.length > 0) {
         window.setTimeout(() => {
           const vid = videoRef.current;
-          if (vid && vid.paused && vid.currentTime < 0.25) {
+          if (vid && vid.paused && !isScrubbingRef.current && displayTimeRef.current < 0.25) {
             const targetT = Math.min(
-              Math.max(0, vid.duration || res.cues[0].endSec),
+              Math.max(0, getEffectiveDurationSec()),
               res.cues[0].startSec + 0.06,
             );
-            vid.currentTime = targetT;
-            setCurrentTime(targetT);
+            seekTo(targetT);
           }
         }, 60);
       }
@@ -411,12 +926,27 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
     setUploading(true);
     try {
       const res = await uploadAndDiagnosePresenterVideo(file, options.aspectRatio);
+      displayTimeRef.current = 0;
+      pendingSeekSecRef.current = null;
+      lastIssuedSeekTargetRef.current = -1;
+      isScrubbingRef.current = false;
+      wasPlayingBeforeScrubRef.current = false;
+      isPlayingRef.current = false;
+      hasPrimedVideoRef.current = false;
+      isPrimingVideoRef.current = false;
+      hasStaleZeroRetriedRef.current = false;
+      videoDurationRef.current = res.diagnostics.durationSec;
+      rvfcTimeRef.current = null;
+      rvfcWallMsRef.current = 0;
+      lastDrawnKeyRef.current = "";
+
       setRuntimeMode(res.mode);
       setSessionId(res.sessionId);
       setSourceFile(file);
       setFilename(res.filename);
       setSourceUrl(res.sourceUrl);
       setDiagnostics(res.diagnostics);
+      setVideoDurationSec(res.diagnostics.durationSec);
       setCues([]);
       setSyncOffsetSec(0);
       setCuesNeuralAligned(false);
@@ -661,23 +1191,6 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
         text: options.carPriceText ? `ЦЕНА: ${options.carPriceText}` : "РЕАЛНИ КМ • БЕЗ УДАР",
       },
     ]);
-  };
-
-  const seekTo = (sec: number) => {
-    const vid = videoRef.current;
-    if (!vid) return;
-    vid.currentTime = Math.max(0, Math.min(vid.duration || sec, sec));
-    setCurrentTime(vid.currentTime);
-  };
-
-  const togglePlay = () => {
-    const vid = videoRef.current;
-    if (!vid) return;
-    if (vid.paused) {
-      void vid.play();
-    } else {
-      vid.pause();
-    }
   };
 
   const handleCancelRender = () => {
@@ -1215,10 +1728,6 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
                 playsInline
                 preload="auto"
                 className="presenter-stage-video"
-                onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
-                onPlay={() => setIsPlaying(true)}
-                onPause={() => setIsPlaying(false)}
-                onEnded={() => setIsPlaying(false)}
               />
               <canvas ref={overlayCanvasRef} className="presenter-stage-overlay" />
             </div>
@@ -1231,15 +1740,49 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
               </button>
               <input
                 type="range"
+                className="presenter-seek-slider"
+                aria-label="Превърти видеото"
                 min={0}
-                max={Math.max(0.1, activeDiagnostics.durationSec)}
+                max={effectiveDurationSec}
                 step={0.05}
-                value={currentTime}
-                onChange={(e) => seekTo(Number(e.target.value))}
+                value={Math.min(effectiveDurationSec, Math.max(0, currentTime))}
+                onPointerDown={(e) => handleScrubStart(e.clientX, e.currentTarget)}
+                onTouchStart={(e) => {
+                  if (!isScrubbingRef.current) {
+                    handleScrubStart(e.touches?.[0]?.clientX, e.currentTarget);
+                  }
+                }}
+                onPointerMove={(e) => {
+                  if (isScrubbingRef.current && (e.buttons > 0 || e.pointerType !== "mouse")) {
+                    handleScrubTrackMove(e.clientX, e.currentTarget);
+                  }
+                }}
+                onTouchMove={(e) => {
+                  const touch = e.touches?.[0];
+                  if (touch && isScrubbingRef.current) {
+                    handleScrubTrackMove(touch.clientX, e.currentTarget);
+                  }
+                }}
+                onInput={(e) => {
+                  lastNativeRangeInputMsRef.current = performance.now();
+                  seekTo(Number(e.currentTarget.value), { fromScrub: isScrubbingRef.current });
+                }}
+                onChange={(e) => {
+                  lastNativeRangeInputMsRef.current = performance.now();
+                  const val = Number(e.currentTarget.value);
+                  if (Math.abs(val - displayTimeRef.current) > 0.005 || isScrubbingRef.current) {
+                    seekTo(val, { fromScrub: isScrubbingRef.current });
+                  }
+                }}
+                onPointerUp={finishScrub}
+                onPointerCancel={finishScrub}
+                onTouchEnd={finishScrub}
+                onTouchCancel={finishScrub}
+                onBlur={finishScrub}
                 style={{ flex: 1 }}
               />
               <span className="presenter-time-readout">
-                {fmtSec(currentTime)} / {fmtSec(activeDiagnostics.durationSec)}
+                {fmtSec(currentTime)} / {fmtSec(effectiveDurationSec)}
               </span>
             </div>
 

@@ -28,10 +28,12 @@ import {
   remapCuesAfterJumpCuts,
   resolveEffectivePresenterEdits,
   resolvePresenterOutputSpec,
+  resolvePresenterPreviewTimeSec,
   retimeEditedCueWords,
   sanitizeGeminiApiKey,
   selectActivePresenterCueAndWord,
   shiftPresenterCuesByOffset,
+  shouldAcceptPresenterVideoTimeUpdate,
   type PresenterSubtitleCue,
   type PresenterWordTiming,
 } from "../../shared/presenter-video-engine.js";
@@ -1012,6 +1014,202 @@ async function runTests(): Promise<void> {
     } finally {
       await fs.rm(tmpBenchDir, { recursive: true, force: true }).catch(() => {});
     }
+  }
+
+  console.log("12) Testing Live Player Scrubbing, iOS Safari Deferred Seek & Subtitle Canvas Movement...");
+  {
+    // 12a. Active scrubbing must follow live displayTimeSec even when iOS Safari keeps video.currentTime at 0
+    assert.equal(
+      resolvePresenterPreviewTimeSec({
+        videoCurrentTime: 0,
+        videoPaused: true,
+        videoSeeking: true,
+        videoReadyState: 0,
+        isScrubbing: true,
+        displayTimeSec: 34.5,
+        pendingSeekSec: 34.5,
+      }),
+      34.5,
+      "Active scrub must advance subtitles to 34.5s even while video.currentTime is 0 and readyState=0",
+    );
+
+    // 12b. Pending seek after releasing thumb must NOT snap back to 0.0s before AVPlayer finishes decoding
+    assert.equal(
+      resolvePresenterPreviewTimeSec({
+        videoCurrentTime: 0,
+        videoPaused: true,
+        videoSeeking: true,
+        videoReadyState: 1,
+        isScrubbing: false,
+        displayTimeSec: 52.0,
+        pendingSeekSec: 52.0,
+      }),
+      52.0,
+      "In-flight seek must hold 52.0s instead of reverting to stale 0.0s",
+    );
+
+    // 12c. Paused stale-zero Safari guard preserves user seek target if video.currentTime silently stayed 0
+    assert.equal(
+      resolvePresenterPreviewTimeSec({
+        videoCurrentTime: 0,
+        videoPaused: true,
+        videoSeeking: false,
+        videoReadyState: 2,
+        isScrubbing: false,
+        displayTimeSec: 41.2,
+        pendingSeekSec: null,
+      }),
+      41.2,
+      "Paused stale-zero video.currentTime must preserve scrubbed timestamp 41.2s",
+    );
+
+    // 12d. Active playback prefers fresh requestVideoFrameCallback mediaTime, falling back to video.currentTime
+    assert.equal(
+      resolvePresenterPreviewTimeSec({
+        videoCurrentTime: 12.1,
+        videoPaused: false,
+        videoSeeking: false,
+        videoReadyState: 4,
+        isScrubbing: false,
+        displayTimeSec: 12.0,
+        pendingSeekSec: null,
+        rvfcMediaTimeSec: 12.15,
+        rvfcAgeMs: 16,
+      }),
+      12.15,
+    );
+    assert.equal(
+      resolvePresenterPreviewTimeSec({
+        videoCurrentTime: 18.4,
+        videoPaused: false,
+        videoSeeking: false,
+        videoReadyState: 4,
+        isScrubbing: false,
+        displayTimeSec: 18.0,
+        pendingSeekSec: null,
+        rvfcMediaTimeSec: 12.15,
+        rvfcAgeMs: 900,
+      }),
+      18.4,
+    );
+
+    // 12e. onTimeUpdate guard blocks stale pre-seek events during scrubbing/seeking/priming
+    assert.equal(
+      shouldAcceptPresenterVideoTimeUpdate({
+        videoCurrentTime: 0,
+        videoPaused: true,
+        videoSeeking: false,
+        isScrubbing: true,
+        isPriming: false,
+        pendingSeekSec: 25.0,
+        displayTimeSec: 25.0,
+      }),
+      false,
+    );
+    assert.equal(
+      shouldAcceptPresenterVideoTimeUpdate({
+        videoCurrentTime: 0,
+        videoPaused: true,
+        videoSeeking: true,
+        isScrubbing: false,
+        isPriming: false,
+        pendingSeekSec: null,
+        displayTimeSec: 25.0,
+      }),
+      false,
+    );
+    assert.equal(
+      shouldAcceptPresenterVideoTimeUpdate({
+        videoCurrentTime: 0.02,
+        videoPaused: true,
+        videoSeeking: false,
+        isScrubbing: false,
+        isPriming: false,
+        pendingSeekSec: null,
+        displayTimeSec: 25.0,
+      }),
+      false,
+    );
+    assert.equal(
+      shouldAcceptPresenterVideoTimeUpdate({
+        videoCurrentTime: 25.4,
+        videoPaused: false,
+        videoSeeking: false,
+        isScrubbing: false,
+        isPriming: false,
+        pendingSeekSec: null,
+        displayTimeSec: 25.2,
+      }),
+      true,
+    );
+
+    // 12f. Scrubbing across an 88s multi-cue timeline advances cues cleanly & never wraps back to cue #1 at the end!
+    const multiCues: PresenterSubtitleCue[] = Array.from({ length: 65 }, (_, i) => {
+      const startSec = Number((0.2 + i * 1.3).toFixed(2));
+      const endSec = Number((startSec + 1.1).toFixed(2));
+      const text =
+        i === 0
+          ? "Здравейте, от IS AUTO"
+          : i === 64
+            ? "Очакваме ви във Варна"
+            : `Реплика номер ${i + 1}`;
+      return retimeEditedCueWords({ id: `cue_${i + 1}`, startSec, endSec, text, words: [] }, text);
+    });
+    assert.equal(selectActivePresenterCueAndWord(multiCues, 0.5)?.cue.id, "cue_1");
+    assert.equal(selectActivePresenterCueAndWord(multiCues, 20.0)?.cue.id, "cue_16");
+    assert.equal(selectActivePresenterCueAndWord(multiCues, 45.0)?.cue.id, "cue_35");
+    assert.equal(selectActivePresenterCueAndWord(multiCues, 72.0)?.cue.id, "cue_56");
+    const pastEndPaused = selectActivePresenterCueAndWord(multiCues, 87.5, {
+      previewFirstWhenPaused: true,
+    });
+    assert.equal(
+      pastEndPaused?.cue.id,
+      "cue_65",
+      `Scrubbing/pausing past the last cue must stay on cue_65 instead of wrapping back to cue_1, got ${pastEndPaused?.cue.id}`,
+    );
+
+    // 12g. Pixel-level verification that overlay canvas visibly changes when scrubbed from 0.5s to 45.0s
+    const cEarly = createCanvas(540, 960);
+    const ctxEarly = cEarly.getContext("2d");
+    drawPresenterOverlayFrame({
+      ctx: ctxEarly as any,
+      width: 540,
+      height: 960,
+      timeSec: 0.5,
+      cues: multiCues,
+      callouts: [],
+      options: DEFAULT_PRESENTER_EDIT_OPTIONS,
+      previewFirstWhenPaused: false,
+    });
+    const cMid = createCanvas(540, 960);
+    const ctxMid = cMid.getContext("2d");
+    drawPresenterOverlayFrame({
+      ctx: ctxMid as any,
+      width: 540,
+      height: 960,
+      timeSec: 45.0,
+      cues: multiCues,
+      callouts: [],
+      options: DEFAULT_PRESENTER_EDIT_OPTIONS,
+      previewFirstWhenPaused: false,
+    });
+    const dEarly = ctxEarly.getImageData(0, 500, 540, 200).data;
+    const dMid = ctxMid.getImageData(0, 500, 540, 200).data;
+    let diffPx = 0;
+    for (let i = 0; i < dEarly.length; i += 4) {
+      if (
+        Math.abs(dEarly[i] - dMid[i]) > 20 ||
+        Math.abs(dEarly[i + 1] - dMid[i + 1]) > 20 ||
+        Math.abs(dEarly[i + 2] - dMid[i + 2]) > 20 ||
+        Math.abs(dEarly[i + 3] - dMid[i + 3]) > 20
+      ) {
+        diffPx++;
+      }
+    }
+    assert.ok(
+      diffPx > 500,
+      `Scrubbing overlay canvas from 0.5s to 45.0s must repaint different subtitle pixels, got diffPx=${diffPx}`,
+    );
   }
 
   console.log("✅ All Presenter Video Studio tests passed!");
