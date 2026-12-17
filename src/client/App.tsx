@@ -314,11 +314,12 @@ export const App: React.FC = () => {
           Date.now() - Number(cp.startedAt || cp.updatedAt || Date.now()),
         );
         try {
+          const isPotentiallyStillRunningInCloud = checkpointAgeMs <= 12 * 60 * 1000;
           const completed = await pollGitHubCloudRenderJobToCompletion({
             repo: ghRepo,
             token: settings?.githubCloudRenderToken,
             jobId: cp.cloudJobId,
-            maxWaitMs: checkpointAgeMs > 180_000 ? 15_000 : 90_000,
+            maxWaitMs: isPotentiallyStillRunningInCloud ? 360_000 : 20_000,
             abortSignal: abortCtrl.signal,
             onProgress: (pct, stage) => {
               setPhotoResumeProgress({
@@ -340,7 +341,18 @@ export const App: React.FC = () => {
           ) {
             throw cloudResumeErr;
           }
-          // Cloud queue job timed out or expired — untrack stale cloudJobId and finish immediately at 60 FPS locally!
+          // If the 24/7 cloud job is still within its 12-minute render window and only polling timed out,
+          // DO NOT untrack it or launch a duplicate local render — background vault sync will auto-deliver it!
+          if (
+            cloudResumeErr?.message === "CLOUD_RENDER_POLL_TIMEOUT" &&
+            checkpointAgeMs <= 12 * 60 * 1000
+          ) {
+            showTemporaryNotice(
+              "☁️ 24/7 Облачният рендер все още работи на сървъра — видеото ще се изтегли автоматично веднага щом приключи.",
+            );
+            return;
+          }
+          // Genuinely expired (>12 min) or explicitly failed cloud job -> untrack stale cloudJobId and finish locally
           untrackPendingGitHubCloudJob(cp.cloudJobId);
         }
       }
@@ -404,11 +416,23 @@ export const App: React.FC = () => {
       try {
         const synced = await syncCompletedGitHubCloudRendersToVault(settings);
         if (synced.length > 0) {
+          const syncedIds = new Set(synced.map((s) => s.id));
           for (const job of synced) {
             await studioApi.recordClientJob(job).catch(() => {});
           }
+          // Clear matching photo_studio / clip_director cloud checkpoints once the rendered MP4 arrives in IndexedDB
+          const [pendingPhotoCp, pendingClipCp] = await Promise.all([
+            loadPendingRenderCheckpoint("photo_studio").catch(() => null),
+            loadPendingRenderCheckpoint("clip_director").catch(() => null),
+          ]);
+          if (pendingPhotoCp?.cloudJobId && syncedIds.has(pendingPhotoCp.cloudJobId)) {
+            await clearPendingRenderCheckpoint("photo_studio").catch(() => {});
+            setManualPhotoCheckpoint(null);
+          }
+          if (pendingClipCp?.cloudJobId && syncedIds.has(pendingClipCp.cloudJobId)) {
+            await clearPendingRenderCheckpoint("clip_director").catch(() => {});
+          }
           setJobs((prev) => {
-            const syncedIds = new Set(synced.map((s) => s.id));
             return [...synced, ...prev.filter((j) => !syncedIds.has(j.id))];
           });
           setDismissedReadyJobId(null);

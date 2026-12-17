@@ -7,6 +7,7 @@ import {
   ExternalLink,
   Film,
   Image as ImageIcon,
+  Play,
   RotateCcw,
   Save,
   Send,
@@ -25,6 +26,7 @@ import {
   DEFAULT_GITHUB_CLOUD_REPO,
   verifyGitHubCloudRenderAccess,
 } from "../github-cloud-render-client";
+import { getPersistedRenderedVideoById } from "../rendered-videos-store";
 import { downloadMediaSafely } from "../video-download";
 
 const COLAB_GPU_NOTEBOOK_URL =
@@ -62,10 +64,29 @@ export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
   );
   const [publishingId, setPublishingId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [hydratingId, setHydratingId] = useState<string | null>(null);
+  const [hydratedVideoUrls, setHydratedVideoUrls] = useState<Record<string, string>>({});
   const [clearingAll, setClearingAll] = useState(false);
   const [resettingStudio, setResettingStudio] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [msg, setMsg] = useState<{ type: "success" | "error"; text: string } | null>(null);
+
+  const handleHydrateArchivedVideo = async (jobId: string) => {
+    setHydratingId(jobId);
+    try {
+      const hydrated = await getPersistedRenderedVideoById(jobId);
+      if (hydrated?.videoUrl) {
+        setHydratedVideoUrls((prev) => ({ ...prev, [jobId]: hydrated.videoUrl }));
+      } else {
+        setMsg({
+          type: "error",
+          text: "Видеото не беше намерено в локалната памет на браузъра.",
+        });
+      }
+    } finally {
+      setHydratingId(null);
+    }
+  };
 
   const handleTestCloudConnection = async () => {
     setTestingCloud(true);
@@ -268,6 +289,7 @@ export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
                   .replace(/[^a-zA-Z0-9а-яА-Я]+/g, "_")
                   .slice(0, 34)}`;
                 const ext = job.videoMimeType?.includes("webm") ? "webm" : "mp4";
+                const effectiveVideoUrl = job.videoUrl || hydratedVideoUrls[job.id];
                 return (
                   <article key={job.id} className="car-card">
                     <div
@@ -278,13 +300,15 @@ export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
                         display: "flex",
                         alignItems: "center",
                         justifyContent: "center",
-                        padding: job.videoUrl ? 0 : 16,
+                        padding: effectiveVideoUrl ? 0 : 16,
                         textAlign: "center",
+                        position: "relative",
+                        overflow: "hidden",
                       }}
                     >
-                      {job.videoUrl ? (
+                      {effectiveVideoUrl ? (
                         <video
-                          src={job.videoUrl}
+                          src={effectiveVideoUrl}
                           poster={job.coverUrl}
                           controls
                           playsInline
@@ -295,6 +319,55 @@ export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
                           }}
                           style={{ width: "100%", height: "100%", objectFit: "contain" }}
                         />
+                      ) : job.status === "completed" ? (
+                        <div
+                          style={{
+                            width: "100%",
+                            height: "100%",
+                            display: "flex",
+                            flexDirection: "column",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            gap: 10,
+                            position: "relative",
+                          }}
+                        >
+                          {job.coverUrl && (
+                            <img
+                              src={job.coverUrl}
+                              alt={job.carTitle}
+                              style={{
+                                position: "absolute",
+                                inset: 0,
+                                width: "100%",
+                                height: "100%",
+                                objectFit: "cover",
+                                opacity: 0.35,
+                                pointerEvents: "none",
+                              }}
+                            />
+                          )}
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            style={{ position: "relative", zIndex: 2 }}
+                            disabled={hydratingId === job.id}
+                            onClick={() => void handleHydrateArchivedVideo(job.id)}
+                          >
+                            <Play size={14} />{" "}
+                            {hydratingId === job.id ? "Зареждане..." : "Зареди видеото"}
+                          </button>
+                          <div
+                            style={{
+                              position: "relative",
+                              zIndex: 2,
+                              color: "var(--text-secondary)",
+                              fontSize: 11.5,
+                            }}
+                          >
+                            Запазено локално (икономичен RAM режим за телефон)
+                          </div>
+                        </div>
                       ) : (
                         <div style={{ width: "100%" }}>
                           <div style={{ color: "var(--text-secondary)", fontSize: 13, marginBottom: 8 }}>
@@ -346,7 +419,7 @@ export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
                       </div>
 
                       <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                        {job.videoUrl && (
+                        {(effectiveVideoUrl || job.status === "completed") && (
                           <button
                             type="button"
                             onClick={(e) =>
@@ -354,7 +427,7 @@ export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
                                 {
                                   kind: "video",
                                   jobId: job.id,
-                                  url: job.videoUrl,
+                                  url: effectiveVideoUrl,
                                   ext: ext === "webm" ? "webm" : "mp4",
                                   mimeType: job.videoMimeType,
                                   fileName: cleanFileBase,
@@ -408,7 +481,7 @@ export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
                         )}
                       </div>
 
-                      {job.status === "completed" && job.videoUrl && (
+                      {job.status === "completed" && (
                         <button
                           type="button"
                           className={`btn ${job.uploadPostPublished ? "btn-ghost" : "btn-emerald"} btn-sm`}

@@ -299,11 +299,6 @@ function resolveRecordBlobsAndUrls(raw: PersistedRenderedVideoRecord): {
     };
   }
 
-  if (existing) {
-    scheduleSafeUrlRevoke(existing.videoUrl, false);
-    scheduleSafeUrlRevoke(existing.coverUrl, false);
-  }
-
   // Prefer live RAM-backed Blob from fallbackVideosStore or materialize a pure RAM Blob from ArrayBuffer
   const inRam = fallbackVideosStore.get(raw.id);
   let videoBlob: Blob;
@@ -315,7 +310,7 @@ function resolveRecordBlobsAndUrls(raw: PersistedRenderedVideoRecord): {
     videoBlob = inRam.videoBlob;
   } else if (raw.videoBytes && raw.videoBytes.byteLength > 0) {
     videoBlob = new Blob([raw.videoBytes], { type: cleanVideoMime });
-  } else if (raw.videoBlob) {
+  } else if (raw.videoBlob && raw.videoBlob.size > 0) {
     videoBlob = raw.videoBlob;
   } else {
     videoBlob = new Blob([], { type: cleanVideoMime });
@@ -334,13 +329,6 @@ function resolveRecordBlobsAndUrls(raw: PersistedRenderedVideoRecord): {
     coverBlob = raw.coverBlob;
   }
 
-  let videoUrl = "";
-  if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
-    videoUrl = URL.createObjectURL(videoBlob);
-  } else {
-    videoUrl = `memory://video/${raw.id}.${ext}`;
-  }
-
   let coverUrl: string | undefined = raw.posterDataUrl || undefined;
   if (coverBlob && coverBlob.size > 0) {
     if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
@@ -348,6 +336,38 @@ function resolveRecordBlobsAndUrls(raw: PersistedRenderedVideoRecord): {
     } else if (!coverUrl) {
       coverUrl = `memory://cover/${raw.id}.jpg`;
     }
+  }
+
+  // On mobile Safari, older records (>2 newest) are intentionally RAM-trimmed during list scans
+  // while remaining safely on disk in IndexedDB (`expectedVideoSize > 0`, `videoBlob.size === 0`).
+  // Never replace a live cached blob or cache a broken 0-byte blob URL — hydrate on demand via getPersistedRenderedVideoById!
+  if (videoBlob.size === 0 && expectedVideoSize > 0) {
+    if (existing && existing.videoBlob.size > 0 && existing.videoUrl) {
+      return {
+        videoBlob: existing.videoBlob,
+        coverBlob: existing.coverBlob || coverBlob,
+        videoUrl: existing.videoUrl,
+        coverUrl: existing.coverUrl || coverUrl,
+      };
+    }
+    return {
+      videoBlob,
+      coverBlob,
+      videoUrl: "",
+      coverUrl,
+    };
+  }
+
+  if (existing) {
+    scheduleSafeUrlRevoke(existing.videoUrl, false);
+    scheduleSafeUrlRevoke(existing.coverUrl, false);
+  }
+
+  let videoUrl = "";
+  if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+    videoUrl = URL.createObjectURL(videoBlob);
+  } else {
+    videoUrl = `memory://video/${raw.id}.${ext}`;
   }
 
   objectUrlCache.set(raw.id, {
@@ -646,7 +666,7 @@ function hydrateVideoRecord(rec: PersistedRenderedVideoRecord): HydratedRendered
     status: "completed",
     progress: 100,
     stageMessage: "Готово!",
-    videoUrl,
+    videoUrl: videoUrl || undefined,
     videoMimeType: cleanVideoMime,
     coverUrl: coverUrl || rec.job.coverUrl,
   };
@@ -811,7 +831,8 @@ export async function loadPersistedRenderedVideos(): Promise<HydratedRenderedVid
     for (const r of records) {
       const hasPayload = Boolean(
         (r?.videoBytes && r.videoBytes.byteLength > 0) ||
-        (r?.videoBlob && r.videoBlob.size > 0),
+        (r?.videoBlob && r.videoBlob.size > 0) ||
+        (typeof r?.videoByteLength === "number" && r.videoByteLength > 0),
       );
       if (r?.id && hasPayload) {
         byId.set(r.id, r);

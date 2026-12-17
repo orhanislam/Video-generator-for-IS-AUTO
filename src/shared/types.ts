@@ -46,6 +46,9 @@ export interface ClassifiedPhoto {
   shotTag?: PhotoShotTag;
   shotLabelBg?: string;
   exactBadgeBg?: string; // High-precision top HUD label describing exactly what is shown
+  visualDescriptionBg?: string; // Literal Bulgarian visual description of what is visible in the frame
+  secondaryShotTags?: PhotoShotTag[]; // Additional clearly visible detail shot tags in this photo
+  visibleFeaturesBg?: string[]; // Additional clearly visible automotive details/features in Bulgarian
   visionVerified?: boolean; // True when verified by Gemini Vision or explicit manual edit
   featureScores?: Partial<Record<PhotoShotTag, number>>;
   environment: OutdoorEnvironment;
@@ -132,6 +135,16 @@ export interface ScriptSegment {
   zoneAutoDetected?: boolean;
   text: string;
   assignedPhotoIds: string[];
+  /** Optional user-pinned photo IDs keyed by normalized spoken clause text (honored 1:1 in preview & render). */
+  clausePhotoOverrides?: Record<string, string>;
+  /** Optional user cut-boundary shift in seconds after a clause inside this segment (honored in preview & render). */
+  clauseEndShiftSec?: Record<string, number>;
+  /** Optional user-forced word split index inside a clause so one phrase becomes two independently editable shots. */
+  clauseForcedSplits?: Record<string, number>;
+  /** Optional normalized clause keys merged with the following clause in this segment so one photo spans both. */
+  clauseMergedWithNext?: string[];
+  /** Optional per-slot custom top-right HUD badge text keyed by normalized spoken clause text. */
+  clauseBadgeOverrides?: Record<string, string>;
   durationSec?: number;
   startSec?: number;
   endSec?: number;
@@ -180,6 +193,8 @@ export interface RenderRequest {
   ttsEngine: TtsEngineType;
   voiceName?: string;
   targetFps?: 30 | 60;
+  /** Choose 24/7 detached cloud server (survives closing Safari/phone lock) vs fast on-device browser render. */
+  renderLocation?: "cloud_24_7" | "local_device";
   branding: BrandingConfig;
   isAutopilot?: boolean;
   scheduleSlotKey?: string;

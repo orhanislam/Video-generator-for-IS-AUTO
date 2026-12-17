@@ -14,9 +14,11 @@ import type {
 } from "../shared/types.js";
 import {
   formatShortZoneBadge,
+  inferZoneFromShotTag,
   PHOTO_SHOT_LABELS_BG,
   VALID_PHOTO_SHOT_TAGS,
 } from "../shared/photo-shot-tags.js";
+import { inferShotTagFromBulgarianLabel } from "../shared/script-sync.js";
 import { resolveLatestGeminiModels } from "../shared/gemini-model-resolver.js";
 import {
   analyzeClipBatchesWithGeminiVision,
@@ -437,21 +439,46 @@ app.patch("/api/cars/:carId/photos/:photoId", async (req, res) => {
       ...car,
       photos: car.photos.map((p) => {
         if (p.id !== photoId) return p;
-        const nextZone = zone === "exterior" || zone === "interior" ? zone : p.zone;
-        const nextShotTag =
-          shotTag && VALID_PHOTO_SHOT_TAGS.has(shotTag) ? shotTag : p.shotTag;
+        const explicitTag =
+          shotTag && VALID_PHOTO_SHOT_TAGS.has(shotTag) ? shotTag : undefined;
+        const inferredFromBadge =
+          !explicitTag && typeof exactBadgeBg === "string" && exactBadgeBg.trim()
+            ? inferShotTagFromBulgarianLabel(
+                exactBadgeBg.trim(),
+                zone === "exterior" || zone === "interior" ? zone : p.zone,
+              )
+            : null;
+        const nextZone: PhotoZone =
+          zone === "exterior" || zone === "interior"
+            ? zone
+            : explicitTag
+              ? inferZoneFromShotTag(explicitTag) || p.zone
+              : inferredFromBadge
+                ? inferredFromBadge.zone
+                : p.zone;
+        let nextShotTag: PhotoShotTag | undefined =
+          explicitTag || inferredFromBadge?.shotTag || p.shotTag;
+        // Keep shotTag strictly coherent with zone if user swapped Exterior <-> Interior
+        if (nextShotTag && inferZoneFromShotTag(nextShotTag) !== nextZone) {
+          nextShotTag = nextZone === "interior" ? "int_cockpit" : "ext_front_34";
+        }
         const nextExact =
           typeof exactBadgeBg === "string"
             ? exactBadgeBg.trim()
               ? formatShortZoneBadge(nextZone, nextShotTag, exactBadgeBg.trim())
               : formatShortZoneBadge(nextZone, nextShotTag)
-            : zone === "exterior" || zone === "interior"
+            : explicitTag || zone === "exterior" || zone === "interior"
               ? formatShortZoneBadge(nextZone, nextShotTag)
               : p.exactBadgeBg;
         return {
           ...p,
-          ...(zone === "exterior" || zone === "interior"
-            ? { zone: nextZone, manualOverride: true, zoneConfidence: 1, zoneReason: "Ръчен избор" }
+          ...(zone === "exterior" || zone === "interior" || explicitTag || inferredFromBadge
+            ? {
+                zone: nextZone,
+                manualOverride: true,
+                zoneConfidence: 1,
+                zoneReason: "Ръчен избор",
+              }
             : {}),
           ...(nextShotTag
             ? { shotTag: nextShotTag, shotLabelBg: PHOTO_SHOT_LABELS_BG[nextShotTag] }
@@ -775,7 +802,7 @@ app.post("/api/tts/preview", async (req, res) => {
     const text = String(
       req.body?.text ||
         "Автокъща ИС АУТО Варна представя проверени автомобили с гаранция за качество и гъвкав лизинг.",
-    ).slice(0, 500);
+    ).slice(0, 2500);
     const engine = req.body?.engine || settings.ttsEngine || "google_free";
 
     const result = await synthesizeSingleBulgarianClip({

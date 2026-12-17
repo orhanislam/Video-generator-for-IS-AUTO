@@ -1,16 +1,24 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeftRight,
   CalendarClock,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   ChevronUp,
+  Cloud,
+  Cpu,
   Download,
   Eye,
   EyeOff,
   Film,
   Image as ImageIcon,
+  Pause,
   Pencil,
+  Pin,
+  Play,
   Plus,
+  RefreshCw,
   RotateCcw,
   Send,
   Shuffle,
@@ -26,6 +34,7 @@ import type {
   GeminiTextModelChoice,
   HalalAmbienceMode,
   HalalAudioLevel,
+  PhotoShotTag,
   PhotoZone,
   RenderedVideoJob,
   ScriptSegment,
@@ -33,30 +42,67 @@ import type {
   TtsEngineType,
   VideoAspectRatio,
   VideoFramingMode,
+  WordTiming,
 } from "../../shared/types";
 import { TEXT_SCRIPT_MODEL_OPTIONS_BG } from "../../shared/gemini-model-resolver";
 import {
   assignSynchronizedPhotosToSegments,
   buildBulgarianScriptWithMeta,
+  buildEstimatedTimelineWordTimings,
+  buildPreviewPhotoSyncPlan,
   categorizeExtras,
+  clearManualTimelineOverrides,
   detectZoneFromBulgarianText,
+  inferShotTagFromBulgarianLabel,
+  mergeClauseWithNextInSegment,
+  removeClauseFromSegment,
+  setClauseBadgeOverrideInSegment,
+  shiftClauseBoundaryInSegment,
+  splitClauseInSegment,
+  updateClauseTextInSegment,
   type ScriptHookMeta,
   type ScriptStylePreset,
+  type SyncedTimelineSlot,
 } from "../../shared/script-sync";
+import { groupWordsIntoSubtitlePhrases } from "../../shared/acoustic-subtitle-aligner";
 import { calculateCarLeasingQuote, formatBgDec2 } from "../../shared/leasing-calculator";
 import {
   buildHalalAudioPreviewWav,
   resolveHalalAudioConfig,
 } from "../../shared/halal-natural-audio";
-import { formatShortZoneBadge } from "../../shared/photo-shot-tags";
+import {
+  formatShortZoneBadge,
+  inferZoneFromShotTag,
+  PHOTO_SHOT_LABELS_BG,
+} from "../../shared/photo-shot-tags";
 import {
   evaluateCarPriceFreshness,
   formatPriceDeltaEurBg,
   formatPriceEurBg,
 } from "../../shared/price-tracker";
 import { studioApi, type ClientCarListing, type ClientCarPhoto } from "../api";
+import {
+  hasDirectGitHubCloudToken,
+  isGitHub24x7CloudRenderConfigured,
+  readPendingGitHubCloudJobs,
+  syncCompletedGitHubCloudRendersToVault,
+  type PendingLocalGitHubCloudJob,
+} from "../github-cloud-render-client";
 import { clearPendingRenderCheckpoint } from "../rendered-videos-store";
 import { downloadMediaSafely } from "../video-download";
+import { PhotoStudioTimeline } from "./PhotoStudioTimeline";
+
+const EXTERIOR_SHOT_TAG_OPTIONS: Array<{ tag: PhotoShotTag; shortBg: string }> = (
+  Object.entries(PHOTO_SHOT_LABELS_BG) as Array<[PhotoShotTag, string]>
+)
+  .filter(([tag]) => tag.startsWith("ext_"))
+  .map(([tag, full]) => ({ tag, shortBg: full.replace(/^Екстериор\s*•\s*/i, "") }));
+
+const INTERIOR_SHOT_TAG_OPTIONS: Array<{ tag: PhotoShotTag; shortBg: string }> = (
+  Object.entries(PHOTO_SHOT_LABELS_BG) as Array<[PhotoShotTag, string]>
+)
+  .filter(([tag]) => tag.startsWith("int_"))
+  .map(([tag, full]) => ({ tag, shortBg: full.replace(/^Интериор\s*•\s*/i, "") }));
 
 const LS_STUDIO_RECENT_HOOKS = "isauto_studio_recent_hooks_v1";
 
@@ -160,8 +206,28 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
   const halalPreviewAudioRef = useRef<HTMLAudioElement | null>(null);
   const halalPreviewUrlRef = useRef<string | null>(null);
 
+  const cloud24x7Ready = isGitHub24x7CloudRenderConfigured(settings);
+  const [renderLocation, setRenderLocation] = useState<"cloud_24_7" | "local_device">(() =>
+    settings.preferCloudRender24x7 !== false && isGitHub24x7CloudRenderConfigured(settings)
+      ? "cloud_24_7"
+      : "local_device",
+  );
+  useEffect(() => {
+    if (settings.preferCloudRender24x7 === false || !cloud24x7Ready) {
+      setRenderLocation("local_device");
+    } else {
+      setRenderLocation("cloud_24_7");
+    }
+  }, [settings.preferCloudRender24x7, cloud24x7Ready]);
   const [rendering, setRendering] = useState(false);
+  const [renderPct, setRenderPct] = useState(0);
   const [renderStatusMsg, setRenderStatusMsg] = useState("");
+  const [cloudDetachedSafely, setCloudDetachedSafely] = useState(false);
+  const cloudDetachedSafelyRef = useRef(false);
+  const [checkingCloudNow, setCheckingCloudNow] = useState(false);
+  const [pendingCloudPhotoJobs, setPendingCloudPhotoJobs] = useState<PendingLocalGitHubCloudJob[]>(
+    () => readPendingGitHubCloudJobs().filter((j) => j.kind === "photo_studio"),
+  );
   const [activeJob, setActiveJob] = useState<RenderedVideoJob | null>(latestJobForCar);
   const [publishing, setPublishing] = useState(false);
   const [feedback, setFeedback] = useState<{ type: "info" | "success" | "error"; text: string } | null>(
@@ -173,7 +239,20 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
 
   useEffect(() => {
     setActiveJob(latestJobForCar);
+    setPendingCloudPhotoJobs(
+      readPendingGitHubCloudJobs().filter((j) => j.kind === "photo_studio"),
+    );
   }, [latestJobForCar]);
+
+  useEffect(() => {
+    const refreshPending = () => {
+      setPendingCloudPhotoJobs(
+        readPendingGitHubCloudJobs().filter((j) => j.kind === "photo_studio"),
+      );
+    };
+    const tid = window.setInterval(refreshPending, 5000);
+    return () => window.clearInterval(tid);
+  }, []);
 
   useEffect(() => {
     if (!resetStudioSignal) return;
@@ -181,6 +260,9 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     renderAbortRef.current = null;
     void clearPendingRenderCheckpoint("photo_studio");
     setRendering(false);
+    setRenderPct(0);
+    cloudDetachedSafelyRef.current = false;
+    setCloudDetachedSafely(false);
     setRenderStatusMsg("");
     setAudioPreviewUrl(null);
     if (car) {
@@ -197,15 +279,17 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
   }, [resetStudioSignal]);
 
   useEffect(() => {
-    if (!rendering || typeof window === "undefined") return;
+    if (!rendering || cloudDetachedSafely || typeof window === "undefined") return;
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
       e.preventDefault();
       e.returnValue =
-        "Видеото се рендира в момента. Ако затворите браузъра, рендирането ще продължи при следващо отваряне.";
+        renderLocation === "cloud_24_7"
+          ? "Задачата се качва към 24/7 Облака — изчакайте 2–3 сек. докато стигне 20%."
+          : "Локалното видео рендиране е в ход. За да не прекъсне, изчакайте да приключи или използвайте 24/7 Облак.";
     };
     window.addEventListener("beforeunload", onBeforeUnload);
     return () => window.removeEventListener("beforeunload", onBeforeUnload);
-  }, [rendering]);
+  }, [rendering, cloudDetachedSafely, renderLocation]);
 
   useEffect(() => {
     setBranding(settings.branding);
@@ -223,10 +307,171 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     if (settings.elevenLabsVoiceId) setElevenLabsVoiceId(settings.elevenLabsVoiceId);
   }, [settings.ttsEngine, settings.geminiVoiceName, settings.elevenLabsVoiceId]);
 
+  const [editingClausePicker, setEditingClausePicker] = useState<{
+    segmentId: string;
+    pinKey: string;
+    spokenClause: string;
+  } | null>(null);
+
+  const [undoStack, setUndoStack] = useState<ScriptSegment[][]>([]);
+  const [redoStack, setRedoStack] = useState<ScriptSegment[][]>([]);
+  const [timelineTimeSec, setTimelineTimeSec] = useState<number>(0);
+  const [timelinePlaying, setTimelinePlaying] = useState<boolean>(false);
+  const [selectedTimelineSlotIdx, setSelectedTimelineSlotIdx] = useState<number>(0);
+  const [monitorMode, setMonitorMode] = useState<"timeline" | "rendered">("timeline");
+  const [syncedAudioScriptKey, setSyncedAudioScriptKey] = useState<string>("");
+  const [syncedAudioDurationSec, setSyncedAudioDurationSec] = useState<number | null>(null);
+  const timelineTimeRef = useRef<number>(0);
+
+  const fullScriptTextKey = useMemo(
+    () =>
+      segments
+        .map((s) => s.text.trim())
+        .filter(Boolean)
+        .join(" "),
+    [segments],
+  );
+
+  const hasSyncedVoiceAudio = Boolean(
+    audioPreviewUrl &&
+      syncedAudioDurationSec &&
+      syncedAudioDurationSec > 0.5 &&
+      syncedAudioScriptKey === fullScriptTextKey,
+  );
+
+  const effectiveTimelineDurationOverride = hasSyncedVoiceAudio
+    ? syncedAudioDurationSec || undefined
+    : undefined;
+
+  const previewSyncSlots = useMemo<SyncedTimelineSlot[]>(
+    () =>
+      car ? buildPreviewPhotoSyncPlan(car, segments, effectiveTimelineDurationOverride) : [],
+    [car, segments, effectiveTimelineDurationOverride],
+  );
+
+  const previewWordTimings = useMemo<WordTiming[]>(
+    () => buildEstimatedTimelineWordTimings(segments, effectiveTimelineDurationOverride),
+    [segments, effectiveTimelineDurationOverride],
+  );
+
+  const previewSubtitlePhrases = useMemo(
+    () => groupWordsIntoSubtitlePhrases(previewWordTimings, aspectRatio === "9:16" ? 3 : 5),
+    [previewWordTimings, aspectRatio],
+  );
+
+  const timelineTotalDurSec = useMemo(
+    () =>
+      previewSyncSlots.length > 0
+        ? Math.max(1, previewSyncSlots[previewSyncSlots.length - 1].endSec)
+        : 1,
+    [previewSyncSlots],
+  );
+
+  const hasAnyManualOverrides = useMemo(
+    () =>
+      segments.some(
+        (s) =>
+          (s.clausePhotoOverrides && Object.keys(s.clausePhotoOverrides).length > 0) ||
+          (s.clauseEndShiftSec && Object.keys(s.clauseEndShiftSec).length > 0) ||
+          (s.clauseForcedSplits && Object.keys(s.clauseForcedSplits).length > 0) ||
+          (s.clauseMergedWithNext && s.clauseMergedWithNext.length > 0) ||
+          (s.clauseBadgeOverrides && Object.keys(s.clauseBadgeOverrides).length > 0),
+      ),
+    [segments],
+  );
+
+  const previewSyncBySegment = useMemo(() => {
+    const map = new Map<string, SyncedTimelineSlot[]>();
+    for (const slot of previewSyncSlots) {
+      const list = map.get(slot.segmentId) || [];
+      list.push(slot);
+      map.set(slot.segmentId, list);
+    }
+    return map;
+  }, [previewSyncSlots]);
+
+  useEffect(() => {
+    timelineTimeRef.current = timelineTimeSec;
+  }, [timelineTimeSec]);
+
+  // Clamp selected slot index and playhead whenever slots change (e.g. after split/merge/edit)
+  useEffect(() => {
+    if (previewSyncSlots.length === 0) return;
+    if (selectedTimelineSlotIdx >= previewSyncSlots.length) {
+      setSelectedTimelineSlotIdx(previewSyncSlots.length - 1);
+    }
+    if (timelineTimeRef.current > timelineTotalDurSec) {
+      setTimelineTimeSec(0);
+    }
+  }, [previewSyncSlots.length, timelineTotalDurSec]);
+
+  // Smooth 60fps preview playback loop (locked to real TTS audio when loaded, else estimated clock)
+  useEffect(() => {
+    if (!timelinePlaying) return;
+    let rafId = 0;
+    let lastTs = performance.now();
+
+    const findSlotIndexAtTime = (t: number): number => {
+      for (let i = 0; i < previewSyncSlots.length; i++) {
+        const s = previewSyncSlots[i];
+        if (t >= s.startSec && (t < s.endSec || i === previewSyncSlots.length - 1)) {
+          return i;
+        }
+      }
+      return Math.max(0, previewSyncSlots.length - 1);
+    };
+
+    const tick = (now: number) => {
+      const audioEl = audioRef.current;
+      let nextTime = timelineTimeRef.current;
+      let finished = false;
+
+      if (hasSyncedVoiceAudio && audioEl && !audioEl.paused) {
+        nextTime = Math.min(timelineTotalDurSec, audioEl.currentTime);
+        if (audioEl.ended || nextTime >= timelineTotalDurSec - 0.02) {
+          finished = true;
+        }
+      } else {
+        const dtSec = Math.min(0.12, Math.max(0, (now - lastTs) / 1000));
+        lastTs = now;
+        nextTime = timelineTimeRef.current + dtSec;
+        if (nextTime >= timelineTotalDurSec) {
+          nextTime = timelineTotalDurSec;
+          finished = true;
+        }
+      }
+
+      timelineTimeRef.current = nextTime;
+      setTimelineTimeSec(nextTime);
+      const slotIdx = findSlotIndexAtTime(nextTime);
+      setSelectedTimelineSlotIdx((prev) => (prev === slotIdx ? prev : slotIdx));
+
+      if (finished) {
+        setTimelinePlaying(false);
+        return;
+      }
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    rafId = window.requestAnimationFrame(tick);
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+    };
+  }, [timelinePlaying, hasSyncedVoiceAudio, previewSyncSlots, timelineTotalDurSec]);
+
   useEffect(() => {
     if (!car) return;
     setFeedback(null);
     setAudioPreviewUrl(null);
+    setSyncedAudioScriptKey("");
+    setSyncedAudioDurationSec(null);
+    setEditingClausePicker(null);
+    setUndoStack([]);
+    setRedoStack([]);
+    setTimelinePlaying(false);
+    setTimelineTimeSec(0);
+    setSelectedTimelineSlotIdx(0);
+    setMonitorMode("timeline");
     // 1. Instant 0ms car-unique Bulgarian script & photo sync (each car gets its own distinct hook!)
     const built = buildBulgarianScriptWithMeta(car, "dynamic_reel");
     setActivePreset("dynamic_reel");
@@ -271,18 +516,63 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     thumbAtlas[p.id] || (thumbsReady ? p.localPreviewUrl || p.url : "");
   const exteriorPhotos = car.photos.filter((p) => p.zone === "exterior");
   const interiorPhotos = car.photos.filter((p) => p.zone === "interior");
+  const activeCarPhotos = car.photos.filter((p) => !p.excluded);
   const photoById = new Map<string, ClientCarPhoto>(car.photos.map((p) => [p.id, p]));
 
   const handlePhotoZoneSwap = async (photo: ClientCarPhoto) => {
     const nextZone: PhotoZone = photo.zone === "exterior" ? "interior" : "exterior";
+    const nextTag: PhotoShotTag = nextZone === "interior" ? "int_cockpit" : "ext_front_34";
     const optimisticCar: ClientCarListing = {
       ...car,
-      photos: car.photos.map((p) => (p.id === photo.id ? { ...p, zone: nextZone } : p)),
+      photos: car.photos.map((p) =>
+        p.id === photo.id
+          ? {
+              ...p,
+              zone: nextZone,
+              shotTag: nextTag,
+              shotLabelBg: PHOTO_SHOT_LABELS_BG[nextTag],
+              exactBadgeBg: formatShortZoneBadge(nextZone, nextTag),
+              manualOverride: true,
+              visionVerified: true,
+            }
+          : p,
+      ),
     };
     onCarUpdated(optimisticCar);
     setSegments((prev) => assignSynchronizedPhotosToSegments(optimisticCar, prev));
     try {
-      const res = await studioApi.updatePhoto(car.id, photo.id, { zone: nextZone });
+      const res = await studioApi.updatePhoto(car.id, photo.id, { zone: nextZone, shotTag: nextTag });
+      onCarUpdated(res.car);
+      setSegments((prev) => assignSynchronizedPhotosToSegments(res.car, prev));
+    } catch {}
+  };
+
+  const handlePhotoShotTagChange = async (photo: ClientCarPhoto, nextTag: PhotoShotTag) => {
+    const nextZone: PhotoZone = inferZoneFromShotTag(nextTag) || photo.zone;
+    const nextBadge = formatShortZoneBadge(nextZone, nextTag);
+    const optimisticCar: ClientCarListing = {
+      ...car,
+      photos: car.photos.map((p) =>
+        p.id === photo.id
+          ? {
+              ...p,
+              zone: nextZone,
+              shotTag: nextTag,
+              shotLabelBg: PHOTO_SHOT_LABELS_BG[nextTag],
+              exactBadgeBg: nextBadge,
+              manualOverride: true,
+              visionVerified: true,
+            }
+          : p,
+      ),
+    };
+    onCarUpdated(optimisticCar);
+    setSegments((prev) => assignSynchronizedPhotosToSegments(optimisticCar, prev));
+    try {
+      const res = await studioApi.updatePhoto(car.id, photo.id, {
+        zone: nextZone,
+        shotTag: nextTag,
+      });
       onCarUpdated(res.car);
       setSegments((prev) => assignSynchronizedPhotosToSegments(res.car, prev));
     } catch {}
@@ -307,22 +597,281 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     const current = formatShortZoneBadge(photo.zone, photo.shotTag, photo.exactBadgeBg);
     const shortCurrent = current.replace(/^(?:ЕКСТЕРИОР|ИНТЕРИОР)\s*•\s*/i, "");
     const edited = window.prompt(
-      `Какво точно се вижда на тази снимка? (показва се горе вдясно до ${photo.zone === "interior" ? "ИНТЕРИОР" : "ЕКСТЕРИОР"}):`,
+      `Какво точно се вижда на тази снимка? (показва се горе вдясно и се използва за 1:1 синхрон по детайли):`,
       shortCurrent,
     );
     if (edited === null) return;
-    const formatted = formatShortZoneBadge(photo.zone, photo.shotTag, edited.trim());
+    const trimmed = edited.trim();
+    const inferred = trimmed ? inferShotTagFromBulgarianLabel(trimmed, photo.zone) : null;
+    const nextZone = inferred?.zone || photo.zone;
+    const nextTag = inferred?.shotTag || photo.shotTag;
+    const formatted = formatShortZoneBadge(nextZone, nextTag, trimmed);
     const optimisticCar: ClientCarListing = {
       ...car,
       photos: car.photos.map((p) =>
-        p.id === photo.id ? { ...p, exactBadgeBg: formatted, visionVerified: true } : p,
+        p.id === photo.id
+          ? {
+              ...p,
+              zone: nextZone,
+              ...(nextTag
+                ? { shotTag: nextTag, shotLabelBg: PHOTO_SHOT_LABELS_BG[nextTag] }
+                : {}),
+              exactBadgeBg: formatted,
+              manualOverride: true,
+              visionVerified: true,
+            }
+          : p,
       ),
     };
     onCarUpdated(optimisticCar);
+    setSegments((prev) => assignSynchronizedPhotosToSegments(optimisticCar, prev));
     try {
-      const res = await studioApi.updatePhoto(car.id, photo.id, { exactBadgeBg: edited.trim() });
+      const res = await studioApi.updatePhoto(car.id, photo.id, {
+        zone: nextZone,
+        ...(nextTag ? { shotTag: nextTag } : {}),
+        exactBadgeBg: trimmed,
+      });
       onCarUpdated(res.car);
+      setSegments((prev) => assignSynchronizedPhotosToSegments(res.car, prev));
     } catch {}
+  };
+
+  const commitSegmentsUpdate = (
+    updater: (prev: ScriptSegment[]) => ScriptSegment[],
+    options?: { recordUndo?: boolean },
+  ) => {
+    const shouldRecord = options?.recordUndo !== false;
+    setSegments((prev) => {
+      if (shouldRecord) {
+        setUndoStack((hist) => [...hist.slice(-29), prev]);
+        setRedoStack([]);
+      }
+      const nextRaw = updater(prev);
+      return assignSynchronizedPhotosToSegments(car, nextRaw);
+    });
+  };
+
+  const handleUndo = () => {
+    if (undoStack.length === 0) return;
+    const previous = undoStack[undoStack.length - 1];
+    setUndoStack((hist) => hist.slice(0, -1));
+    setRedoStack((hist) => [...hist.slice(-29), segments]);
+    setSegments(assignSynchronizedPhotosToSegments(car, previous));
+  };
+
+  const handleRedo = () => {
+    if (redoStack.length === 0) return;
+    const next = redoStack[redoStack.length - 1];
+    setRedoStack((hist) => hist.slice(0, -1));
+    setUndoStack((hist) => [...hist.slice(-29), segments]);
+    setSegments(assignSynchronizedPhotosToSegments(car, next));
+  };
+
+  const handlePinClausePhoto = (segmentId: string, pinKey: string, photoId: string | null) => {
+    if (!pinKey) return;
+    commitSegmentsUpdate((prev) =>
+      prev.map((s) => {
+        if (s.id !== segmentId) return s;
+        const nextOverrides = { ...(s.clausePhotoOverrides || {}) };
+        if (photoId) {
+          nextOverrides[pinKey] = photoId;
+        } else {
+          delete nextOverrides[pinKey];
+        }
+        return {
+          ...s,
+          clausePhotoOverrides: Object.keys(nextOverrides).length > 0 ? nextOverrides : undefined,
+        };
+      }),
+    );
+    setEditingClausePicker(null);
+    setMonitorMode("timeline");
+  };
+
+  const handleShiftSlotBoundary = (
+    segmentId: string,
+    pinKey: string,
+    nextShiftSec: number,
+    options?: { recordUndo?: boolean },
+  ) => {
+    commitSegmentsUpdate(
+      (prev) =>
+        prev.map((s) =>
+          s.id === segmentId ? shiftClauseBoundaryInSegment(s, pinKey, nextShiftSec) : s,
+        ),
+      { recordUndo: options?.recordUndo !== false },
+    );
+    setMonitorMode("timeline");
+  };
+
+  const handleSplitSlot = (segmentId: string, pinKey: string, wordCount: number) => {
+    commitSegmentsUpdate((prev) =>
+      prev.map((s) => (s.id === segmentId ? splitClauseInSegment(s, pinKey, wordCount) : s)),
+    );
+    setMonitorMode("timeline");
+  };
+
+  const handleMergeSlotWithNext = (
+    segmentId: string,
+    pinKey: string,
+    forcedSplitParentKey?: string,
+    nextForcedSplitParentKey?: string,
+  ) => {
+    commitSegmentsUpdate((prev) =>
+      prev.map((s) =>
+        s.id === segmentId
+          ? mergeClauseWithNextInSegment(
+              s,
+              pinKey,
+              forcedSplitParentKey,
+              nextForcedSplitParentKey,
+            )
+          : s,
+      ),
+    );
+    setMonitorMode("timeline");
+  };
+
+  const handleEditSlotClauseText = (
+    segmentId: string,
+    oldClauseText: string,
+    newClauseText: string,
+    forcedSplitParentKey?: string,
+  ) => {
+    commitSegmentsUpdate((prev) =>
+      prev.map((s) =>
+        s.id === segmentId
+          ? updateClauseTextInSegment(
+              s,
+              oldClauseText,
+              newClauseText,
+              autoDetectZones,
+              forcedSplitParentKey,
+            )
+          : s,
+      ),
+    );
+    setMonitorMode("timeline");
+  };
+
+  const handleRemoveSlotClause = (segmentId: string, clauseText: string) => {
+    commitSegmentsUpdate((prev) => {
+      const updated = prev
+        .map((s) => (s.id === segmentId ? removeClauseFromSegment(s, clauseText) : s))
+        .filter((s) => s.text.trim().length > 0);
+      return updated.length > 0 ? updated : prev;
+    });
+    setMonitorMode("timeline");
+  };
+
+  const handleSetSlotBadgeOverride = (
+    segmentId: string,
+    pinKey: string,
+    customBadgeBg: string | null,
+  ) => {
+    commitSegmentsUpdate((prev) =>
+      prev.map((s) =>
+        s.id === segmentId ? setClauseBadgeOverrideInSegment(s, pinKey, customBadgeBg) : s,
+      ),
+    );
+    setMonitorMode("timeline");
+  };
+
+  const handleResetAllManualOverrides = () => {
+    commitSegmentsUpdate((prev) => clearManualTimelineOverrides(prev));
+    setFeedback({
+      type: "info",
+      text: "Всички ръчни промени на таймлайна бяха върнати към автоматичен AI синхрон (можете да отмените с Ctrl+Z).",
+    });
+  };
+
+  const handleSeekTimeline = (timeSec: number) => {
+    const clamped = Math.max(0, Math.min(timelineTotalDurSec, timeSec));
+    timelineTimeRef.current = clamped;
+    setTimelineTimeSec(clamped);
+    setMonitorMode("timeline");
+    if (hasSyncedVoiceAudio && audioRef.current) {
+      try {
+        audioRef.current.currentTime = Math.min(
+          audioRef.current.duration || clamped,
+          clamped,
+        );
+      } catch {}
+    }
+    const idx = previewSyncSlots.findIndex(
+      (s, i) => clamped >= s.startSec && (clamped < s.endSec || i === previewSyncSlots.length - 1),
+    );
+    if (idx >= 0) setSelectedTimelineSlotIdx(idx);
+  };
+
+  const handleSelectTimelineSlot = (slotIndex: number, seekToStart = true) => {
+    if (previewSyncSlots.length === 0) return;
+    const safeIdx = Math.min(previewSyncSlots.length - 1, Math.max(0, slotIndex));
+    setSelectedTimelineSlotIdx(safeIdx);
+    setMonitorMode("timeline");
+    if (seekToStart) {
+      const targetSlot = previewSyncSlots[safeIdx];
+      const targetSec = Math.min(
+        timelineTotalDurSec,
+        targetSlot.startSec + Math.min(0.08, Math.max(0, (targetSlot.endSec - targetSlot.startSec) * 0.15)),
+      );
+      timelineTimeRef.current = targetSec;
+      setTimelineTimeSec(targetSec);
+      if (hasSyncedVoiceAudio && audioRef.current) {
+        try {
+          audioRef.current.currentTime = Math.min(
+            audioRef.current.duration || targetSec,
+            targetSec,
+          );
+        } catch {}
+      }
+    }
+  };
+
+  const handleToggleTimelinePlay = () => {
+    setMonitorMode("timeline");
+    if (timelinePlaying) {
+      setTimelinePlaying(false);
+      if (audioRef.current && !audioRef.current.paused) {
+        audioRef.current.pause();
+      }
+      return;
+    }
+    let startAt = timelineTimeRef.current;
+    if (startAt >= timelineTotalDurSec - 0.12) {
+      startAt = 0;
+      timelineTimeRef.current = 0;
+      setTimelineTimeSec(0);
+      setSelectedTimelineSlotIdx(0);
+    }
+    if (hasSyncedVoiceAudio && audioRef.current) {
+      try {
+        audioRef.current.currentTime = startAt;
+        void audioRef.current.play().catch(() => {});
+      } catch {}
+    }
+    setTimelinePlaying(true);
+  };
+
+  const handlePlayTimelineWithVoice = async () => {
+    setMonitorMode("timeline");
+    if (hasSyncedVoiceAudio && audioRef.current) {
+      let startAt = timelineTimeRef.current;
+      if (startAt >= timelineTotalDurSec - 0.15) {
+        startAt = 0;
+        timelineTimeRef.current = 0;
+        setTimelineTimeSec(0);
+        setSelectedTimelineSlotIdx(0);
+      }
+      try {
+        audioRef.current.currentTime = startAt;
+        await audioRef.current.play();
+        setTimelinePlaying(true);
+        return;
+      } catch {}
+    }
+    if (!fullScriptTextKey) return;
+    await handlePreviewVoice(fullScriptTextKey, "full_script", true);
   };
 
   const handleReanalyzePhotosExact = async () => {
@@ -393,9 +942,16 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
       avoidHookIds,
     });
     setActivePreset(preset);
+    setUndoStack((hist) => [...hist.slice(-29), segments]);
+    setRedoStack([]);
     setSegments(freshBuilt.segments);
     setActiveHookMeta(freshBuilt.hookMeta);
     setAudioPreviewUrl(null);
+    setSyncedAudioScriptKey("");
+    setSyncedAudioDurationSec(null);
+    setTimelinePlaying(false);
+    setTimelineTimeSec(0);
+    setSelectedTimelineSlotIdx(0);
     setLastAiTextModelUsed(chosenModel === "template_bg" ? "template_bg" : "");
     saveRecentHookId(freshBuilt.hookMeta.hookId);
 
@@ -439,27 +995,28 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
   };
 
   const handleSegmentZoneFlip = (segId: string) => {
-    const updated: ScriptSegment[] = segments.map((s) =>
-      s.id === segId
-        ? {
-            ...s,
-            zone: s.zone === "exterior" ? "interior" : "exterior",
-            label:
-              s.zone === "exterior"
-                ? "Интериор и екстри вътре"
-                : "Външна част и визия",
-          }
-        : s,
+    commitSegmentsUpdate((prev) =>
+      prev.map((s) =>
+        s.id === segId
+          ? {
+              ...s,
+              zone: s.zone === "exterior" ? "interior" : "exterior",
+              label:
+                s.zone === "exterior"
+                  ? "Интериор и екстри вътре"
+                  : "Външна част и визия",
+            }
+          : s,
+      ),
     );
-    setSegments(assignSynchronizedPhotosToSegments(car, updated));
   };
 
   const handleAddSegment = (zone: PhotoZone) => {
-    const next: ScriptSegment[] = [
-      ...segments,
+    commitSegmentsUpdate((prev) => [
+      ...prev,
       {
         id: `seg_custom_${Date.now()}`,
-        order: segments.length,
+        order: prev.length,
         label: zone === "interior" ? "Допълнителен интериорен акцент" : "Допълнителен външен акцент",
         zone,
         text:
@@ -468,14 +1025,12 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
             : "Отвън автомобилът привлича погледа с оригинални джанти и динамичен профил.",
         assignedPhotoIds: [],
       },
-    ];
-    setSegments(assignSynchronizedPhotosToSegments(car, next));
+    ]);
   };
 
   const handleRemoveSegment = (segId: string) => {
     if (segments.length <= 1) return;
-    const next = segments.filter((s) => s.id !== segId);
-    setSegments(assignSynchronizedPhotosToSegments(car, next));
+    commitSegmentsUpdate((prev) => prev.filter((s) => s.id !== segId));
   };
 
   const resolveSelectedVoiceParam = () =>
@@ -518,7 +1073,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     setEditingApiKey(false);
   };
 
-  const handlePreviewVoice = async (text: string, idKey: string) => {
+  const handlePreviewVoice = async (text: string, idKey: string, syncTimeline = false) => {
     setPreviewingAudioId(idKey);
     setFeedback(null);
     try {
@@ -531,10 +1086,29 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
       });
       setAudioPreviewUrl(res.audioDataUrl);
       setAudioEngineLabel(`${res.engineLabel} (${res.durationSec.toFixed(1)} сек.)`);
+      if (idKey === "full_script") {
+        setSyncedAudioScriptKey(fullScriptTextKey);
+        setSyncedAudioDurationSec(res.durationSec);
+        setMonitorMode("timeline");
+        timelineTimeRef.current = 0;
+        setTimelineTimeSec(0);
+        setSelectedTimelineSlotIdx(0);
+      } else {
+        setTimelinePlaying(false);
+        setSyncedAudioScriptKey("");
+        setSyncedAudioDurationSec(null);
+      }
       setTimeout(() => {
         if (audioRef.current) {
           audioRef.current.load();
-          audioRef.current.play().catch(() => {});
+          audioRef.current
+            .play()
+            .then(() => {
+              if (idKey === "full_script" || syncTimeline) {
+                setTimelinePlaying(true);
+              }
+            })
+            .catch(() => {});
         }
       }, 60);
     } catch (err: any) {
@@ -563,41 +1137,101 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
   };
 
   const handleCancelPhotoRender = async () => {
+    const wasDetached = cloudDetachedSafelyRef.current || cloudDetachedSafely;
     renderAbortRef.current?.abort();
     renderAbortRef.current = null;
-    await clearPendingRenderCheckpoint("photo_studio");
+    if (!wasDetached) {
+      await clearPendingRenderCheckpoint("photo_studio");
+    }
     setRendering(false);
+    setRenderPct(0);
+    cloudDetachedSafelyRef.current = false;
+    setCloudDetachedSafely(false);
     setRenderStatusMsg("");
-    setFeedback({ type: "info", text: "Рендирането беше анулирано." });
+    setPendingCloudPhotoJobs(
+      readPendingGitHubCloudJobs().filter((j) => j.kind === "photo_studio"),
+    );
+    setFeedback({
+      type: "info",
+      text: wasDetached
+        ? "ℹ️ Изчакването е затворено — видеото продължава да се рендира на 24/7 сървъра и ще се зареди автоматично щом приключи!"
+        : "Рендирането беше анулирано.",
+    });
+  };
+
+  const handleCheckCloudNow = async () => {
+    setCheckingCloudNow(true);
+    try {
+      const synced = await syncCompletedGitHubCloudRendersToVault(settings);
+      setPendingCloudPhotoJobs(
+        readPendingGitHubCloudJobs().filter((j) => j.kind === "photo_studio"),
+      );
+      if (synced.length > 0) {
+        for (const j of synced) {
+          await studioApi.recordClientJob(j).catch(() => {});
+          onJobCompleted(j);
+        }
+        const forThisCar = synced.find((j) => j.carId === car.id) || synced[0];
+        if (forThisCar) {
+          setActiveJob(forThisCar);
+          setMonitorMode("rendered");
+        }
+        setFeedback({
+          type: "success",
+          text: `✅ Готово 60 FPS видео от 24/7 Облака е изтеглено и запазено на устройството!`,
+        });
+      } else {
+        setFeedback({
+          type: "info",
+          text: "☁️ 24/7 сървърът все още обработва видеото — може да затворите Safari, ще се изтегли автоматично щом приключи.",
+        });
+      }
+    } catch (err: any) {
+      setFeedback({ type: "error", text: err?.message || "Грешка при проверка на 24/7 Облака." });
+    } finally {
+      setCheckingCloudNow(false);
+    }
   };
 
   const handleRenderVideo = async () => {
+    setTimelinePlaying(false);
     const abortCtrl = new AbortController();
     renderAbortRef.current = abortCtrl;
+    const useCloud24x7 = renderLocation === "cloud_24_7" && cloud24x7Ready;
+    let detachedInThisRun = false;
     setRendering(true);
+    setRenderPct(4);
+    cloudDetachedSafelyRef.current = false;
+    setCloudDetachedSafely(false);
     setFeedback(null);
     setRenderStatusMsg(
-      ttsEngine === "gemini_studio"
-        ? "Синтезиране на студиен глас Charon + Shure SM7B (Google AI Studio)..."
-        : ttsEngine === "elevenlabs"
-          ? "Синтезиране на студиен глас Adam + Shure SM7B (ElevenLabs Multilingual v2)..."
-          : "Синтезиране на българско озвучаване и рендиране на 1080p HD видео...",
+      useCloud24x7
+        ? "☁️ Изпращам снимките и таймлайна към 24/7 Облака (изчакайте 2–3 сек. до 20%)..."
+        : ttsEngine === "gemini_studio"
+          ? "Синтезиране на студиен глас Charon + Shure SM7B (Google AI Studio)..."
+          : ttsEngine === "elevenlabs"
+            ? "Синтезиране на студиен глас Adam + Shure SM7B (ElevenLabs Multilingual v2)..."
+            : "Синтезиране на българско озвучаване и рендиране на 1080p HD видео...",
     );
 
-    // Poll job progress every 1.4s while rendering (Node server mode)
-    const poll = window.setInterval(async () => {
-      try {
-        const res = await studioApi.getJobs();
-        const running = res.jobs.find(
-          (j) =>
-            j.carId === car.id &&
-            (j.status === "synthesizing_tts" || j.status === "rendering_video"),
-        );
-        if (running) {
-          setRenderStatusMsg(`${running.stageMessage} (${running.progress}%)`);
-        }
-      } catch {}
-    }, 1400);
+    // Poll job progress every 1.4s ONLY in Node server mode (never hammer IndexedDB every 1.4s on mobile Safari!)
+    const poll =
+      studioApi.getRuntimeMode() === "node_server"
+        ? window.setInterval(async () => {
+            try {
+              const res = await studioApi.getJobs();
+              const running = res.jobs.find(
+                (j) =>
+                  j.carId === car.id &&
+                  (j.status === "synthesizing_tts" || j.status === "rendering_video"),
+              );
+              if (running) {
+                setRenderPct(running.progress || 0);
+                setRenderStatusMsg(`${running.stageMessage} (${running.progress}%)`);
+              }
+            } catch {}
+          }, 1400)
+        : null;
 
     try {
       await persistPendingInlineApiKeyIfPresent();
@@ -608,34 +1242,70 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
           aspectRatio,
           framingMode,
           targetFps,
+          renderLocation: useCloud24x7 ? "cloud_24_7" : "local_device",
           ttsEngine,
           voiceName: resolveSelectedVoiceParam(),
           branding,
         },
         (pct, stage) => {
+          setRenderPct(pct);
           setRenderStatusMsg(`${stage} (${pct}%)`);
+          if (
+            useCloud24x7 &&
+            (pct >= 20 ||
+              stage.includes("В 24/7 ОБЛАКА Е") ||
+              stage.includes("В ОБЛАКА Е"))
+          ) {
+            detachedInThisRun = true;
+            cloudDetachedSafelyRef.current = true;
+            setCloudDetachedSafely(true);
+            setPendingCloudPhotoJobs(
+              readPendingGitHubCloudJobs().filter((j) => j.kind === "photo_studio"),
+            );
+          }
         },
         abortCtrl.signal,
       );
       setActiveJob(res.job);
-      setSegments(res.job.segments);
+      setMonitorMode("rendered");
+      if (Array.isArray(res.job.segments) && res.job.segments.length > 0) {
+        setSegments(res.job.segments);
+      }
       onJobCompleted(res.job);
+      setPendingCloudPhotoJobs(
+        readPendingGitHubCloudJobs().filter((j) => j.kind === "photo_studio"),
+      );
       setFeedback({
         type: "success",
         text: `Готово! Рендирано ${res.job.aspectRatio} HD видео (${res.job.durationSec.toFixed(1)} сек.) с ${res.job.ttsEngineUsed}.`,
       });
     } catch (err: any) {
       if (err?.message === "RENDER_ABORTED" || err?.name === "AbortError" || abortCtrl.signal.aborted) {
-        setFeedback({ type: "info", text: "Рендирането беше анулирано." });
+        if (!detachedInThisRun) {
+          setFeedback({ type: "info", text: "Рендирането беше анулирано." });
+        }
+      } else if (err?.message === "CLOUD_RENDER_POLL_TIMEOUT") {
+        setPendingCloudPhotoJobs(
+          readPendingGitHubCloudJobs().filter((j) => j.kind === "photo_studio"),
+        );
+        setFeedback({
+          type: "info",
+          text: "☁️ Видеото все още се рендира на 24/7 Облачния сървър! Можете да затворите Safari — ще се изтегли автоматично веднага щом приключи.",
+        });
       } else {
         setFeedback({ type: "error", text: err.message });
       }
     } finally {
-      window.clearInterval(poll);
+      if (poll !== null) {
+        window.clearInterval(poll);
+      }
       if (renderAbortRef.current === abortCtrl) {
         renderAbortRef.current = null;
       }
       setRendering(false);
+      setRenderPct(0);
+      cloudDetachedSafelyRef.current = false;
+      setCloudDetachedSafely(false);
       setRenderStatusMsg("");
     }
   };
@@ -656,6 +1326,55 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
       setPublishing(false);
     }
   };
+
+  const safeActiveSlotIdx =
+    previewSyncSlots.length > 0
+      ? Math.min(previewSyncSlots.length - 1, Math.max(0, selectedTimelineSlotIdx))
+      : -1;
+  const activeMonitorSlot =
+    previewSyncSlots.find(
+      (s, idx) =>
+        timelineTimeSec >= s.startSec &&
+        (timelineTimeSec < s.endSec || idx === previewSyncSlots.length - 1),
+    ) ||
+    (safeActiveSlotIdx >= 0 ? previewSyncSlots[safeActiveSlotIdx] : null);
+  const activeMonitorPhoto = activeMonitorSlot
+    ? photoById.get(activeMonitorSlot.photoId) || null
+    : null;
+  const activeMonitorPhotoSrc = activeMonitorPhoto
+    ? activeMonitorPhoto.localPreviewUrl || getThumbSrc(activeMonitorPhoto) || activeMonitorPhoto.url
+    : "";
+  const activeMonitorBadgeText =
+    activeMonitorSlot && activeMonitorPhoto
+      ? formatShortZoneBadge(
+          activeMonitorSlot.zone,
+          activeMonitorPhoto.shotTag,
+          activeMonitorSlot.customBadgeBg || activeMonitorPhoto.exactBadgeBg,
+        )
+      : "";
+  const activeSlotProgress = activeMonitorSlot
+    ? Math.max(
+        0,
+        Math.min(
+          1,
+          (timelineTimeSec - activeMonitorSlot.startSec) /
+            Math.max(0.2, activeMonitorSlot.endSec - activeMonitorSlot.startSec),
+        ),
+      )
+    : 0;
+  const monitorKenBurnsScale = 1 + activeSlotProgress * 0.065;
+  const activeSubtitlePhrase =
+    previewSubtitlePhrases.find(
+      (ph) => timelineTimeSec >= ph.startSec - 0.05 && timelineTimeSec <= ph.endSec + 0.12,
+    ) ||
+    previewSubtitlePhrases.find((ph) => ph.startSec >= timelineTimeSec) ||
+    previewSubtitlePhrases[previewSubtitlePhrases.length - 1] ||
+    null;
+  const monitorLeasingQuote = calculateCarLeasingQuote(car);
+  const hasCompletedRenderedVideo = Boolean(
+    !rendering && activeJob && activeJob.status === "completed" && activeJob.videoUrl,
+  );
+  const showRenderedVideoInMonitor = hasCompletedRenderedVideo && monitorMode === "rendered";
 
   return (
     <div className="studio-workspace">
@@ -879,8 +1598,9 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
             <div>
               <h2>2. Класификация на снимки: Външни (Екстериор) ↔ Вътрешни (Интериор)</h2>
               <p>
-                Точен етикет за горния индикатор на всеки кадър (Преден 3/4, Профил, Задна част, Волан,
-                Километраж, Мултимедия, Предни/Задни седалки, Багажник). Натиснете моливчето за ръчна корекция.
+                Точен детайл за всяка снимка (Джанта, Керамични спирачки, Фар, Стоп, Панорама, Волан,
+                Километраж, Head-Up, 360° Камера, Седалки, Багажник и др.) — при говор за даден детайл се
+                показва точно съответната снимка.
               </p>
             </div>
             <button
@@ -889,7 +1609,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
               className="btn btn-secondary btn-sm"
               disabled={reanalyzingPhotos}
               onClick={handleReanalyzePhotosExact}
-              title="Използва Gemini Vision за максимално точно разпознаване какво се показва на всяка снимка"
+              title="Използва Gemini HD Vision (или локален CLIP Vision) за точно разпознаване на всички детайли по снимките"
             >
               <Sparkles size={14} />
               {reanalyzingPhotos ? "AI анализ на снимките..." : "AI Точен анализ на снимките"}
@@ -904,49 +1624,83 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                     ВЪНШНИ • ЕКСТЕРИОР ({exteriorPhotos.filter((p) => !p.excluded).length})
                   </span>
                   <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                    Показват се при говор за визия и двигател
+                    Показват се при говор за външни детайли и двигател
                   </span>
                 </div>
                 <div className="thumbs-grid">
                   {exteriorPhotos.map((p) => {
                     const src = getThumbSrc(p);
                     const badgeDisplay = formatShortZoneBadge(p.zone, p.shotTag, p.exactBadgeBg);
+                    const extraInfo = [
+                      p.visualDescriptionBg || p.zoneReason || "",
+                      p.visibleFeaturesBg?.length
+                        ? `Видими детайли: ${p.visibleFeaturesBg.join(", ")}`
+                        : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" • ");
                     return (
-                      <div
-                        key={p.id}
-                        className={`photo-thumb-card ${p.excluded ? "excluded" : ""}`}
-                        title={`${badgeDisplay}${p.zoneReason ? ` — ${p.zoneReason}` : ""}`}
-                      >
-                        <span className="photo-zone-tag exterior">
-                          {badgeDisplay}
-                        </span>
-                        {src && <img src={src} alt={badgeDisplay} />}
-                        <div className="photo-thumb-overlay">
-                          <button
-                            type="button"
-                            className="thumb-mini-btn"
-                            onClick={() => handlePhotoZoneSwap(p)}
-                            title="Премести тази снимка във Вътрешни (Интериор)"
-                          >
-                            <ArrowLeftRight size={11} /> Интериор
-                          </button>
-                          <button
-                            type="button"
-                            className="thumb-mini-btn"
-                            onClick={() => handleEditPhotoBadge(p)}
-                            title="Редактирай точния надпис за горния индикатор"
-                          >
-                            <Pencil size={11} />
-                          </button>
-                          <button
-                            type="button"
-                            className="thumb-mini-btn"
-                            onClick={() => handlePhotoExcludeToggle(p)}
-                            title={p.excluded ? "Включи снимката" : "Изключи снимката"}
-                          >
-                            {p.excluded ? <EyeOff size={11} /> : <Eye size={11} />}
-                          </button>
+                      <div key={p.id} className="photo-thumb-wrap">
+                        <div
+                          className={`photo-thumb-card ${p.excluded ? "excluded" : ""}`}
+                          title={`${badgeDisplay}${extraInfo ? ` — ${extraInfo}` : ""}`}
+                        >
+                          <span className="photo-zone-tag exterior">
+                            {p.visionVerified ? "✓ " : ""}
+                            {badgeDisplay}
+                          </span>
+                          {src && <img src={src} alt={badgeDisplay} />}
+                          <div className="photo-thumb-overlay">
+                            <button
+                              type="button"
+                              className="thumb-mini-btn"
+                              onClick={() => handlePhotoZoneSwap(p)}
+                              title="Премести тази снимка във Вътрешни (Интериор)"
+                            >
+                              <ArrowLeftRight size={11} /> Интериор
+                            </button>
+                            <button
+                              type="button"
+                              className="thumb-mini-btn"
+                              onClick={() => handleEditPhotoBadge(p)}
+                              title="Редактирай точния надпис (автоматично обновява детайла)"
+                            >
+                              <Pencil size={11} />
+                            </button>
+                            <button
+                              type="button"
+                              className="thumb-mini-btn"
+                              onClick={() => handlePhotoExcludeToggle(p)}
+                              title={p.excluded ? "Включи снимката" : "Изключи снимката"}
+                            >
+                              {p.excluded ? <EyeOff size={11} /> : <Eye size={11} />}
+                            </button>
+                          </div>
                         </div>
+                        <select
+                          className="photo-tag-select"
+                          aria-label={`Детайл за снимка ${badgeDisplay}`}
+                          value={p.shotTag || "ext_front_34"}
+                          onChange={(e) =>
+                            void handlePhotoShotTagChange(p, e.target.value as PhotoShotTag)
+                          }
+                          title="Изберете точния детайл на снимката за 1:1 синхрон с диктора"
+                        >
+                          <optgroup label="Екстериор детайли">
+                            {EXTERIOR_SHOT_TAG_OPTIONS.map((opt) => (
+                              <option key={opt.tag} value={opt.tag}>
+                                {opt.shortBg}
+                              </option>
+                            ))}
+                          </optgroup>
+                          <optgroup label="Премести в Интериор">
+                            {INTERIOR_SHOT_TAG_OPTIONS.map((opt) => (
+                              <option key={opt.tag} value={opt.tag}>
+                                Интериор: {opt.shortBg}
+                              </option>
+                            ))}
+                          </optgroup>
+                        </select>
                       </div>
                     );
                   })}
@@ -960,49 +1714,83 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                     ВЪТРЕШНИ • ИНТЕРИОР ({interiorPhotos.filter((p) => !p.excluded).length})
                   </span>
                   <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                    Показват се при говор за салон и екстри вътре
+                    Показват се при говор за салон и вътрешни екстри
                   </span>
                 </div>
                 <div className="thumbs-grid">
                   {interiorPhotos.map((p) => {
                     const src = getThumbSrc(p);
                     const badgeDisplay = formatShortZoneBadge(p.zone, p.shotTag, p.exactBadgeBg);
+                    const extraInfo = [
+                      p.visualDescriptionBg || p.zoneReason || "",
+                      p.visibleFeaturesBg?.length
+                        ? `Видими детайли: ${p.visibleFeaturesBg.join(", ")}`
+                        : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" • ");
                     return (
-                      <div
-                        key={p.id}
-                        className={`photo-thumb-card ${p.excluded ? "excluded" : ""}`}
-                        title={`${badgeDisplay}${p.zoneReason ? ` — ${p.zoneReason}` : ""}`}
-                      >
-                        <span className="photo-zone-tag interior">
-                          {badgeDisplay}
-                        </span>
-                        {src && <img src={src} alt={badgeDisplay} />}
-                        <div className="photo-thumb-overlay">
-                          <button
-                            type="button"
-                            className="thumb-mini-btn"
-                            onClick={() => handlePhotoZoneSwap(p)}
-                            title="Премести тази снимка във Външни (Екстериор)"
-                          >
-                            <ArrowLeftRight size={11} /> Екстериор
-                          </button>
-                          <button
-                            type="button"
-                            className="thumb-mini-btn"
-                            onClick={() => handleEditPhotoBadge(p)}
-                            title="Редактирай точния надпис за горния индикатор"
-                          >
-                            <Pencil size={11} />
-                          </button>
-                          <button
-                            type="button"
-                            className="thumb-mini-btn"
-                            onClick={() => handlePhotoExcludeToggle(p)}
-                            title={p.excluded ? "Включи снимката" : "Изключи снимката"}
-                          >
-                            {p.excluded ? <EyeOff size={11} /> : <Eye size={11} />}
-                          </button>
+                      <div key={p.id} className="photo-thumb-wrap">
+                        <div
+                          className={`photo-thumb-card ${p.excluded ? "excluded" : ""}`}
+                          title={`${badgeDisplay}${extraInfo ? ` — ${extraInfo}` : ""}`}
+                        >
+                          <span className="photo-zone-tag interior">
+                            {p.visionVerified ? "✓ " : ""}
+                            {badgeDisplay}
+                          </span>
+                          {src && <img src={src} alt={badgeDisplay} />}
+                          <div className="photo-thumb-overlay">
+                            <button
+                              type="button"
+                              className="thumb-mini-btn"
+                              onClick={() => handlePhotoZoneSwap(p)}
+                              title="Премести тази снимка във Външни (Екстериор)"
+                            >
+                              <ArrowLeftRight size={11} /> Екстериор
+                            </button>
+                            <button
+                              type="button"
+                              className="thumb-mini-btn"
+                              onClick={() => handleEditPhotoBadge(p)}
+                              title="Редактирай точния надпис (автоматично обновява детайла)"
+                            >
+                              <Pencil size={11} />
+                            </button>
+                            <button
+                              type="button"
+                              className="thumb-mini-btn"
+                              onClick={() => handlePhotoExcludeToggle(p)}
+                              title={p.excluded ? "Включи снимката" : "Изключи снимката"}
+                            >
+                              {p.excluded ? <EyeOff size={11} /> : <Eye size={11} />}
+                            </button>
+                          </div>
                         </div>
+                        <select
+                          className="photo-tag-select"
+                          aria-label={`Детайл за снимка ${badgeDisplay}`}
+                          value={p.shotTag || "int_cockpit"}
+                          onChange={(e) =>
+                            void handlePhotoShotTagChange(p, e.target.value as PhotoShotTag)
+                          }
+                          title="Изберете точния детайл на снимката за 1:1 синхрон с диктора"
+                        >
+                          <optgroup label="Интериор детайли">
+                            {INTERIOR_SHOT_TAG_OPTIONS.map((opt) => (
+                              <option key={opt.tag} value={opt.tag}>
+                                {opt.shortBg}
+                              </option>
+                            ))}
+                          </optgroup>
+                          <optgroup label="Премести в Екстериор">
+                            {EXTERIOR_SHOT_TAG_OPTIONS.map((opt) => (
+                              <option key={opt.tag} value={opt.tag}>
+                                Екстериор: {opt.shortBg}
+                              </option>
+                            ))}
+                          </optgroup>
+                        </select>
                       </div>
                     );
                   })}
@@ -1016,10 +1804,11 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
         <div className="panel">
           <div className="panel-header" style={{ flexWrap: "wrap" }}>
             <div>
-              <h2>3. Рекламен сценарий и синхронизация Глас ↔ Снимки</h2>
+              <h2>3. Рекламен сценарий и 1:1 синхронизация Детайл ↔ Снимка</h2>
               <p>
-                При говор за външната част се показват само външните снимки; при говор за интериора —
-                само вътрешните (и обратното).
+                При споменаване на всеки детайл (джанти, спирачки, фарове, стопове, панорама, волан,
+                километраж, 360° камера, Head-Up, озвучаване, седалки, багажник и др.) автоматично се
+                показва най-подходящата снимка. Натиснете върху който и да е кадър долу, за да го смените ръчно.
               </p>
             </div>
             <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
@@ -1165,7 +1954,15 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                   <strong>{activeHookMeta.hookLabelBg}</strong>
                 </span>
                 <span style={{ color: "var(--text-secondary)", fontSize: 12 }}>
-                  Всяко натискане на „Нов Hook / Сценарий“ създава различен вариант без повторение
+                  🎯 Синхрон по детайли:{" "}
+                  <strong style={{ color: "var(--status-emerald)" }}>
+                    {
+                      previewSyncSlots.filter(
+                        (s) => s.matchQuality === "exact" || s.matchQuality === "manual",
+                      ).length
+                    }
+                  </strong>{" "}
+                  точни / <strong>{previewSyncSlots.length}</strong> общо кадри
                 </span>
               </div>
             )}
@@ -1216,87 +2013,273 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                   src={audioPreviewUrl}
                   controls
                   style={{ height: 32, flex: 1 }}
+                  onPlay={() => {
+                    if (hasSyncedVoiceAudio) setTimelinePlaying(true);
+                  }}
+                  onPause={() => {
+                    if (hasSyncedVoiceAudio) setTimelinePlaying(false);
+                  }}
+                  onEnded={() => {
+                    if (hasSyncedVoiceAudio) setTimelinePlaying(false);
+                  }}
+                  onSeeked={(e) => {
+                    if (hasSyncedVoiceAudio) {
+                      const t = e.currentTarget.currentTime;
+                      timelineTimeRef.current = t;
+                      setTimelineTimeSec(t);
+                    }
+                  }}
                 />
               </div>
             )}
 
-            <div className="segments-list">
-              {segments.map((seg, idx) => (
-                <div key={seg.id} className="segment-card">
-                  <div className="segment-card-top">
-                    <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                      <button
-                        type="button"
-                        className={`zone-pill ${seg.zone}`}
-                        style={{ cursor: "pointer" }}
-                        onClick={() => handleSegmentZoneFlip(seg.id)}
-                        title="Натиснете за превключване Екстериор ↔ Интериор"
-                      >
-                        <ArrowLeftRight size={12} />
-                        {seg.zone === "exterior"
-                          ? "ЕКСТЕРИОР (Само външни снимки)"
-                          : "ИНТЕРИОР (Само вътрешни снимки)"}
-                      </button>
-                      <strong style={{ fontSize: 13.5 }}>
-                        Сцена {idx + 1}: {seg.label}
-                      </strong>
-                    </div>
+            {/* Interactive Multi-Track Timeline Workbench — Check & Fix Anything Before Render */}
+            <PhotoStudioTimeline
+              photos={car.photos}
+              segments={segments}
+              slots={previewSyncSlots}
+              totalDurationSec={timelineTotalDurSec}
+              currentTimeSec={timelineTimeSec}
+              isPlaying={timelinePlaying}
+              hasSyncedVoiceAudio={hasSyncedVoiceAudio}
+              loadingVoicePreview={previewingAudioId === "full_script"}
+              selectedSlotIndex={safeActiveSlotIdx}
+              hasAnyManualOverrides={hasAnyManualOverrides}
+              canUndo={undoStack.length > 0}
+              canRedo={redoStack.length > 0}
+              getThumbSrc={getThumbSrc}
+              onSeek={handleSeekTimeline}
+              onTogglePlay={handleToggleTimelinePlay}
+              onPlayWithVoice={() => void handlePlayTimelineWithVoice()}
+              onSelectSlot={handleSelectTimelineSlot}
+              onPinSlotPhoto={handlePinClausePhoto}
+              onShiftSlotBoundary={handleShiftSlotBoundary}
+              onSplitSlot={handleSplitSlot}
+              onMergeSlotWithNext={handleMergeSlotWithNext}
+              onEditSlotClauseText={handleEditSlotClauseText}
+              onRemoveSlotClause={handleRemoveSlotClause}
+              onSetSlotBadgeOverride={handleSetSlotBadgeOverride}
+              onUpdatePhotoShotTag={(ph, nextTag) => void handlePhotoShotTagChange(ph, nextTag)}
+              onSwapPhotoZone={(ph) => void handlePhotoZoneSwap(ph)}
+              onUndo={handleUndo}
+              onRedo={handleRedo}
+              onResetAllManualOverrides={handleResetAllManualOverrides}
+            />
 
-                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                      {seg.startSec !== undefined && seg.endSec !== undefined && (
-                        <span className="timecode-tag">
-                          {seg.startSec.toFixed(2)}s – {seg.endSec.toFixed(2)}s
-                        </span>
-                      )}
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-sm"
-                        disabled={previewingAudioId === seg.id}
-                        onClick={() => handlePreviewVoice(seg.text, seg.id)}
-                      >
-                        <Volume2 size={14} />
-                        {previewingAudioId === seg.id ? "Синтез..." : "Чуй"}
-                      </button>
-                      {segments.length > 1 && (
+            <div className="segments-list">
+              {segments.map((seg, idx) => {
+                const segSlots = previewSyncBySegment.get(seg.id) || [];
+                const isPickerOpenForSeg = editingClausePicker?.segmentId === seg.id;
+                const activePinKey = isPickerOpenForSeg ? editingClausePicker?.pinKey || "" : "";
+                const currentPinnedPhotoId =
+                  activePinKey && seg.clausePhotoOverrides
+                    ? seg.clausePhotoOverrides[activePinKey]
+                    : undefined;
+
+                return (
+                  <div key={seg.id} className="segment-card">
+                    <div className="segment-card-top">
+                      <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                        <button
+                          type="button"
+                          className={`zone-pill ${seg.zone}`}
+                          style={{ cursor: "pointer" }}
+                          onClick={() => handleSegmentZoneFlip(seg.id)}
+                          title="Натиснете за превключване Екстериор ↔ Интериор"
+                        >
+                          <ArrowLeftRight size={12} />
+                          {seg.zone === "exterior"
+                            ? "ЕКСТЕРИОР (Външна сцена)"
+                            : "ИНТЕРИОР (Вътрешна сцена)"}
+                        </button>
+                        <strong style={{ fontSize: 13.5 }}>
+                          Сцена {idx + 1}: {seg.label}
+                        </strong>
+                      </div>
+
+                      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                        {seg.startSec !== undefined && seg.endSec !== undefined && (
+                          <span className="timecode-tag">
+                            {seg.startSec.toFixed(2)}s – {seg.endSec.toFixed(2)}s
+                          </span>
+                        )}
                         <button
                           type="button"
                           className="btn btn-ghost btn-sm"
-                          onClick={() => handleRemoveSegment(seg.id)}
-                          title="Премахни сцена"
+                          disabled={previewingAudioId === seg.id}
+                          onClick={() => handlePreviewVoice(seg.text, seg.id)}
                         >
-                          <Trash2 size={14} />
+                          <Volume2 size={14} />
+                          {previewingAudioId === seg.id ? "Синтез..." : "Чуй"}
                         </button>
-                      )}
+                        {segments.length > 1 && (
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            onClick={() => handleRemoveSegment(seg.id)}
+                            title="Премахни сцена"
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        )}
+                      </div>
                     </div>
-                  </div>
 
-                  <textarea
-                    className="segment-textarea"
-                    value={seg.text}
-                    onChange={(e) => handleSegmentTextChange(seg.id, e.target.value)}
-                  />
+                    <textarea
+                      className="segment-textarea"
+                      value={seg.text}
+                      onChange={(e) => handleSegmentTextChange(seg.id, e.target.value)}
+                    />
 
-                  <div className="segment-filmstrip">
-                    <span style={{ fontSize: 11.5, color: "var(--text-muted)", marginRight: 4, whiteSpace: "nowrap" }}>
-                      Кадри по време на гласа:
-                    </span>
-                    {seg.assignedPhotoIds.map((pid) => {
-                      const ph = photoById.get(pid);
-                      if (!ph) return null;
-                      const src = getThumbSrc(ph);
-                      if (!src) return null;
-                      return (
-                        <img
-                          key={pid}
-                          src={src}
-                          alt={seg.zone}
-                          title={`${ph.zone === "exterior" ? "Външна" : "Вътрешна"} снимка`}
-                        />
-                      );
-                    })}
+                    <div>
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                          marginBottom: 4,
+                        }}
+                      >
+                        <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                          🎯 Снимка за всеки споменат детайл ({segSlots.length} кадъра — натиснете кадър за смяна):
+                        </span>
+                      </div>
+                      <div className="detail-sync-strip">
+                        {segSlots.map((slot, sIdx) => {
+                          const ph = photoById.get(slot.photoId);
+                          if (!ph) return null;
+                          const src = getThumbSrc(ph);
+                          const pinKey = slot.clausePinKey || String(sIdx);
+                          const isSelected =
+                            editingClausePicker?.segmentId === seg.id &&
+                            editingClausePicker?.pinKey === pinKey;
+                          const quality = slot.matchQuality || "related";
+                          const qualityLabel =
+                            quality === "manual"
+                              ? "Заключен"
+                              : quality === "exact"
+                                ? "Точен"
+                                : quality === "related"
+                                  ? "Близък"
+                                  : "Общ";
+                          const photoBadge = formatShortZoneBadge(
+                            ph.zone,
+                            ph.shotTag,
+                            slot.customBadgeBg || ph.exactBadgeBg,
+                          ).replace(/^(?:ЕКСТЕРИОР|ИНТЕРИОР)\s*•\s*/i, "");
+                          const globalSlotIdx = previewSyncSlots.indexOf(slot);
+
+                          return (
+                            <button
+                              key={`${seg.id}_${sIdx}_${slot.photoId}`}
+                              type="button"
+                              className={`detail-sync-card match-${quality} ${
+                                isSelected || globalSlotIdx === safeActiveSlotIdx ? "active" : ""
+                              }`}
+                              onClick={() => {
+                                if (globalSlotIdx >= 0) {
+                                  handleSelectTimelineSlot(globalSlotIdx, true);
+                                }
+                                setEditingClausePicker(
+                                  isSelected
+                                    ? null
+                                    : {
+                                        segmentId: seg.id,
+                                        pinKey,
+                                        spokenClause: slot.spokenClause,
+                                      },
+                                );
+                              }}
+                              title={`„${slot.spokenClause}“ → ${photoBadge}${slot.featureLabelBg ? ` (${slot.featureLabelBg})` : ""}. Натиснете за преглед на таймлайна или избор на друга снимка.`}
+                            >
+                              <div className="detail-sync-thumb-box">
+                                {src && <img src={src} alt={photoBadge} />}
+                                <span className={`detail-sync-badge ${quality}`}>
+                                  {quality === "manual" ? "📌 " : ""}
+                                  {qualityLabel}
+                                </span>
+                              </div>
+                              <div className="detail-sync-clause">„{slot.spokenClause}“</div>
+                              <div className="detail-sync-meta">
+                                {slot.featureKey ? `${slot.featureLabelBg} → ` : ""}
+                                {photoBadge}
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {isPickerOpenForSeg && editingClausePicker && (
+                      <div className="detail-photo-picker">
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 8,
+                            flexWrap: "wrap",
+                          }}
+                        >
+                          <span style={{ fontSize: 12, fontWeight: 700, display: "inline-flex", alignItems: "center", gap: 5 }}>
+                            <Pin size={13} /> Избери точна снимка за: „{editingClausePicker.spokenClause}“
+                          </span>
+                          <div style={{ display: "flex", gap: 6 }}>
+                            {currentPinnedPhotoId && (
+                              <button
+                                type="button"
+                                className="btn btn-secondary btn-sm"
+                                style={{ padding: "3px 8px", fontSize: 11 }}
+                                onClick={() =>
+                                  handlePinClausePhoto(seg.id, editingClausePicker.pinKey, null)
+                                }
+                              >
+                                <RotateCcw size={11} /> Авто (AI)
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              style={{ padding: "3px 8px", fontSize: 11 }}
+                              onClick={() => setEditingClausePicker(null)}
+                            >
+                              ✕ Затвори
+                            </button>
+                          </div>
+                        </div>
+                        <div className="detail-photo-picker-grid">
+                          {activeCarPhotos.map((ph) => {
+                            const src = getThumbSrc(ph);
+                            const shortLbl = formatShortZoneBadge(
+                              ph.zone,
+                              ph.shotTag,
+                              ph.exactBadgeBg,
+                            ).replace(/^(?:ЕКСТЕРИОР|ИНТЕРИОР)\s*•\s*/i, "");
+                            return (
+                              <button
+                                key={ph.id}
+                                type="button"
+                                className={`detail-picker-item ${currentPinnedPhotoId === ph.id ? "selected" : ""}`}
+                                onClick={() =>
+                                  handlePinClausePhoto(seg.id, editingClausePicker.pinKey, ph.id)
+                                }
+                                title={`${ph.zone === "interior" ? "Интериор" : "Екстериор"} • ${shortLbl}`}
+                              >
+                                {src && <img src={src} alt={shortLbl} />}
+                                <span>
+                                  {ph.zone === "interior" ? "🔵 " : "🔴 "}
+                                  {shortLbl}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         </div>
@@ -1313,8 +2296,37 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
           </div>
 
           <div className="panel-body" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            {hasCompletedRenderedVideo && (
+              <div className="monitor-mode-tabs">
+                <button
+                  type="button"
+                  className={`monitor-mode-tab ${monitorMode === "timeline" ? "active" : ""}`}
+                  onClick={() => setMonitorMode("timeline")}
+                >
+                  🎬 Преглед на таймлайна
+                </button>
+                <button
+                  type="button"
+                  className={`monitor-mode-tab ${monitorMode === "rendered" ? "active" : ""}`}
+                  onClick={() => setMonitorMode("rendered")}
+                >
+                  ✅ Готово HD видео
+                </button>
+              </div>
+            )}
+
             <div className={`video-monitor-box ${aspectRatio === "9:16" ? "vertical" : "horizontal"}`}>
-              {!rendering && activeJob && activeJob.status === "completed" && activeJob.videoUrl ? (
+              {rendering ? (
+                <div style={{ padding: 24, textAlign: "center", color: "var(--text-muted)" }}>
+                  <Film size={36} style={{ marginBottom: 8, opacity: 0.65 }} />
+                  <div style={{ fontWeight: 700, color: "var(--text-secondary)", marginBottom: 4 }}>
+                    {renderStatusMsg || "Рендиране на видео..."}
+                  </div>
+                  <div style={{ fontSize: 12 }}>
+                    Плавни Ken Burns движения, субтитри и IS AUTO Варна брандинг
+                  </div>
+                </div>
+              ) : showRenderedVideoInMonitor && activeJob?.videoUrl ? (
                 <video
                   key={activeJob.id}
                   src={activeJob.videoUrl}
@@ -1327,13 +2339,84 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                     if (e.currentTarget.volume === 0) e.currentTarget.volume = 1;
                   }}
                 />
+              ) : activeMonitorSlot && activeMonitorPhotoSrc ? (
+                <div
+                  className={`live-stage-monitor ${
+                    aspectRatio === "9:16" && framingMode === "cinema_stage"
+                      ? "cinema-stage"
+                      : "full-bleed"
+                  }`}
+                >
+                  {aspectRatio === "9:16" && framingMode === "cinema_stage" && (
+                    <img
+                      src={activeMonitorPhotoSrc}
+                      alt=""
+                      className="live-stage-blur-bg"
+                      aria-hidden="true"
+                    />
+                  )}
+                  <img
+                    src={activeMonitorPhotoSrc}
+                    alt={activeMonitorBadgeText}
+                    className="live-stage-photo"
+                    style={{
+                      transform: `scale(${monitorKenBurnsScale.toFixed(4)})`,
+                    }}
+                  />
+                  <div className="live-stage-vignette" />
+
+                  {/* Top HUD Row: Brand/Price (left) & Exact Zone/Detail Badge (right) */}
+                  <div className="live-stage-top-hud">
+                    <div className="live-stage-brand-col">
+                      <span className="live-stage-brand-pill">IS AUTO ВАРНА</span>
+                      {branding.showPriceBadge && monitorLeasingQuote.priceBadgeText && (
+                        <span className="live-stage-price-pill">
+                          {monitorLeasingQuote.priceBadgeText}
+                        </span>
+                      )}
+                    </div>
+                    {branding.showZoneIndicator && activeMonitorBadgeText && (
+                      <span
+                        className={`live-stage-zone-pill ${activeMonitorSlot.zone}`}
+                        title="Точен индикатор горе вдясно (променете от таймлайна)"
+                      >
+                        {activeMonitorBadgeText}
+                      </span>
+                    )}
+                  </div>
+
+                  {/* Bottom HUD: Dynamic Karaoke Subtitles + Leasing Strip */}
+                  <div className="live-stage-bottom-hud">
+                    {branding.showSubtitles && activeSubtitlePhrase && (
+                      <div className="live-stage-subtitles">
+                        {activeSubtitlePhrase.words.map((w, wi) => {
+                          const isSpokenNow =
+                            timelineTimeSec >= w.start - 0.04 && timelineTimeSec <= w.end + 0.08;
+                          return (
+                            <span
+                              key={`${w.start}_${wi}`}
+                              className={isSpokenNow ? "live-sub-word active" : "live-sub-word"}
+                            >
+                              {w.word}
+                            </span>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {branding.showLeasingBar !== false && monitorLeasingQuote.hasPrice && (
+                      <div className="live-stage-leasing-bar">
+                        <span>20%: {monitorLeasingQuote.downPaymentValueText}</span>
+                        <strong>• {monitorLeasingQuote.monthlyValueText}</strong>
+                      </div>
+                    )}
+                  </div>
+                </div>
               ) : (
                 <div style={{ padding: 24, textAlign: "center", color: "var(--text-muted)" }}>
                   <Film size={36} style={{ marginBottom: 8, opacity: 0.65 }} />
                   <div style={{ fontWeight: 700, color: "var(--text-secondary)", marginBottom: 4 }}>
-                    {rendering
-                      ? renderStatusMsg || "Рендиране на видео..."
-                      : `Готов за рендиране (${aspectRatio === "9:16" ? "1080×1920" : "1920×1080"})`}
+                    {`Готов за рендиране (${aspectRatio === "9:16" ? "1080×1920" : "1920×1080"})`}
                   </div>
                   <div style={{ fontSize: 12 }}>
                     Плавни Ken Burns движения, субтитри и IS AUTO Варна брандинг
@@ -1341,6 +2424,59 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                 </div>
               )}
             </div>
+
+            {!rendering && !showRenderedVideoInMonitor && previewSyncSlots.length > 0 && (
+              <div className="live-stage-transport">
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={handleToggleTimelinePlay}
+                >
+                  {timelinePlaying ? <Pause size={13} /> : <Play size={13} />}
+                  {timelinePlaying ? "Пауза" : "Пусни"}
+                </button>
+                <div style={{ display: "inline-flex", gap: 4, alignItems: "center" }}>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    disabled={safeActiveSlotIdx <= 0}
+                    onClick={() =>
+                      handleSelectTimelineSlot(Math.max(0, safeActiveSlotIdx - 1), true)
+                    }
+                    title="Предишен кадър"
+                  >
+                    <ChevronLeft size={14} />
+                  </button>
+                  <span style={{ fontSize: 11.5, fontFamily: "var(--font-mono)", fontWeight: 700 }}>
+                    #{safeActiveSlotIdx + 1}/{previewSyncSlots.length}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    disabled={safeActiveSlotIdx >= previewSyncSlots.length - 1}
+                    onClick={() =>
+                      handleSelectTimelineSlot(
+                        Math.min(previewSyncSlots.length - 1, safeActiveSlotIdx + 1),
+                        true,
+                      )
+                    }
+                    title="Следващ кадър"
+                  >
+                    <ChevronRight size={14} />
+                  </button>
+                </div>
+                <span
+                  style={{
+                    fontSize: 11.5,
+                    fontFamily: "var(--font-mono)",
+                    color: "var(--text-muted)",
+                    marginLeft: "auto",
+                  }}
+                >
+                  {timelineTimeSec.toFixed(1)}s / {timelineTotalDurSec.toFixed(1)}s
+                </span>
+              </div>
+            )}
 
             {activeJob && activeJob.status === "completed" && activeJob.videoUrl && (
               <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
@@ -1893,6 +3029,106 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
               </div>
             )}
 
+            {/* 24/7 Phone-Independent Cloud vs Fast Local Render Mode */}
+            {cloud24x7Ready && (
+              <div
+                style={{
+                  padding: 10,
+                  borderRadius: 10,
+                  background: "var(--bg-input)",
+                  border:
+                    renderLocation === "cloud_24_7"
+                      ? "1px solid hsla(154, 64%, 44%, 0.45)"
+                      : "1px solid var(--border-strong)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 8,
+                }}
+              >
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${renderLocation === "cloud_24_7" ? "btn-emerald" : "btn-ghost"}`}
+                    disabled={rendering}
+                    onClick={() => setRenderLocation("cloud_24_7")}
+                    style={{ justifyContent: "center", fontSize: 11.5 }}
+                  >
+                    <Cloud size={13} /> 24/7 Облак
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${renderLocation === "local_device" ? "btn-secondary" : "btn-ghost"}`}
+                    disabled={rendering}
+                    onClick={() => setRenderLocation("local_device")}
+                    style={{ justifyContent: "center", fontSize: 11.5 }}
+                  >
+                    <Cpu size={13} /> Локално (~15s)
+                  </button>
+                </div>
+                <div style={{ fontSize: 11.5, lineHeight: 1.4, color: "var(--text-secondary)" }}>
+                  {renderLocation === "cloud_24_7" ? (
+                    <>
+                      <strong style={{ color: "var(--status-emerald)" }}>
+                        {hasDirectGitHubCloudToken(settings)
+                          ? "⚡ Директен 24/7 GitHub сървър"
+                          : "☁️ 24/7 Облак активен БЕЗ токен"}
+                      </strong>{" "}
+                      — изпраща се за ~2 сек., след което можете да затворите Safari или да
+                      заключите телефона. Сървърът рендира 1080p • {targetFps} FPS сам и видеото Ви
+                      чака готово!
+                    </>
+                  ) : (
+                    <>
+                      Бърз рендер директно на това устройство (~15 сек.). Дръжте екрана отворен до
+                      приключване.
+                    </>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Active 24/7 Cloud Job Recovery Monitor (when user returns after closing Safari/iPhone) */}
+            {!rendering && pendingCloudPhotoJobs.length > 0 && (
+              <div
+                style={{
+                  padding: 10,
+                  borderRadius: 10,
+                  background: "hsla(204, 82%, 57%, 0.12)",
+                  border: "1px solid hsla(204, 82%, 57%, 0.42)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 6,
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <strong style={{ fontSize: 12, color: "var(--status-sky)", display: "inline-flex", alignItems: "center", gap: 5 }}>
+                    <Cloud size={13} /> Активен 24/7 Облачен Рендер ({pendingCloudPhotoJobs.length})
+                  </strong>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    style={{ padding: "3px 8px", fontSize: 11 }}
+                    disabled={checkingCloudNow}
+                    onClick={() => void handleCheckCloudNow()}
+                  >
+                    <RefreshCw size={11} /> {checkingCloudNow ? "Проверява..." : "Провери сега"}
+                  </button>
+                </div>
+                <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                  {pendingCloudPhotoJobs[0].title} — рендира се на 24/7 сървъра и ще се изтегли
+                  автоматично щом приключи.
+                </div>
+              </div>
+            )}
+
             <button
               id="btn-render-video"
               type="button"
@@ -1901,9 +3137,52 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
               disabled={rendering || segments.length === 0}
               onClick={handleRenderVideo}
             >
-              <Film size={17} />
-              {rendering ? "Рендиране в ход..." : "Рендирай 1080p HD Видео + Корица"}
+              {renderLocation === "cloud_24_7" && cloud24x7Ready ? (
+                <Cloud size={17} />
+              ) : (
+                <Film size={17} />
+              )}
+              {rendering
+                ? renderLocation === "cloud_24_7" && cloud24x7Ready
+                  ? `☁️ 24/7 Облак (${renderPct}%)...`
+                  : `Рендиране (${renderPct}%)...`
+                : renderLocation === "cloud_24_7" && cloud24x7Ready
+                  ? `☁️ Рендирай в 24/7 Облака (${targetFps} FPS HD)`
+                  : "Рендирай 1080p HD Видео + Корица"}
             </button>
+
+            {rendering && (
+              <div
+                style={{
+                  padding: "9px 11px",
+                  borderRadius: 9,
+                  background: cloudDetachedSafely
+                    ? "hsla(154, 64%, 20%, 0.22)"
+                    : "var(--bg-input)",
+                  border: cloudDetachedSafely
+                    ? "1px solid hsla(154, 64%, 44%, 0.55)"
+                    : "1px solid var(--border-strong)",
+                  fontSize: 11.8,
+                  lineHeight: 1.45,
+                  color: cloudDetachedSafely ? "#bbf7d0" : "var(--text-secondary)",
+                }}
+              >
+                {cloudDetachedSafely ? (
+                  <>
+                    ✅ <strong>В 24/7 ОБЛАКА Е!</strong> Вече можете спокойно да затворите Safari
+                    или да заключите телефона — сървърът рендира 1080p • {targetFps} FPS сам и
+                    видеото ще се зареди автоматично!
+                  </>
+                ) : renderLocation === "cloud_24_7" && cloud24x7Ready ? (
+                  <>
+                    ⬆️ <strong>Изчакайте 2–3 сек. до 20%</strong>, докато снимките и таймлайнът се
+                    изпратят към 24/7 Облака...
+                  </>
+                ) : (
+                  renderStatusMsg || "Рендиране в ход..."
+                )}
+              </div>
+            )}
 
             {rendering && (
               <button
@@ -1920,7 +3199,10 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                 }}
                 onClick={() => void handleCancelPhotoRender()}
               >
-                <Square size={14} /> ✕ АНУЛИРАЙ РЕНДИРАНЕТО
+                <Square size={14} />{" "}
+                {cloudDetachedSafely
+                  ? "✕ Затвори изчакването (продължава в 24/7 облака)"
+                  : "✕ АНУЛИРАЙ РЕНДИРАНЕТО"}
               </button>
             )}
 

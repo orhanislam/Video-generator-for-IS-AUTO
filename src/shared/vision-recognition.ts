@@ -688,6 +688,14 @@ export const GEMINI_PHOTO_VISION_RESPONSE_SCHEMA = {
       zone: { type: "STRING", enum: ["exterior", "interior"] },
       shotTag: { type: "STRING", enum: ALLOWED_SHOT_TAGS_ARRAY },
       exactBadgeBg: { type: "STRING" },
+      secondaryShotTags: {
+        type: "ARRAY",
+        items: { type: "STRING", enum: ALLOWED_SHOT_TAGS_ARRAY },
+      },
+      visibleFeaturesBg: {
+        type: "ARRAY",
+        items: { type: "STRING" },
+      },
     },
     required: ["index", "visual_description_bg", "zone", "shotTag", "exactBadgeBg"],
   },

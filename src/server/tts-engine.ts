@@ -1096,11 +1096,11 @@ export async function synthesizeSegmentedNarration(params: {
   let effectiveEngine: TtsEngineType = params.engine;
   if (allowFallback) {
     if (effectiveEngine === "gemini_studio" && !cleanGeminiKey) {
-      effectiveEngine = "google_free";
+      effectiveEngine = cleanElKey ? "elevenlabs" : "google_free";
     } else if (effectiveEngine === "elevenlabs" && !cleanElKey) {
-      effectiveEngine = "google_free";
+      effectiveEngine = cleanGeminiKey ? "gemini_studio" : "google_free";
     } else if (effectiveEngine === "google_cloud" && !cleanCloudKey) {
-      effectiveEngine = "google_free";
+      effectiveEngine = cleanGeminiKey ? "gemini_studio" : "google_free";
     }
   }
 

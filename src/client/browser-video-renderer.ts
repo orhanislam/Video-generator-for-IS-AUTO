@@ -81,6 +81,7 @@ interface BrowserShot {
   startSec: number;
   endSec: number;
   motionPreset: number;
+  customBadgeBg?: string;
 }
 
 function loadSingleImageWithTimeout(
@@ -632,7 +633,7 @@ function renderBrowserFrame(params: {
   const zoneTagText = formatShortZoneBadge(
     shot.zone,
     shot.slide.photo.shotTag,
-    shot.slide.photo.exactBadgeBg,
+    shot.customBadgeBg || shot.slide.photo.exactBadgeBg,
   );
   const shortTitle = car.title.split("/").slice(0, 2).join(" • ").trim();
 
@@ -1999,9 +2000,35 @@ export async function renderCarVideoInBrowser(params: {
       };
     }
 
-    params.onProgress?.(28, "Зареждане на HD външни и вътрешни снимки...");
+    params.onProgress?.(26, "Зареждане на HD външни и вътрешни снимки...");
 
-    const activePhotos = car.photos.filter((p) => !p.excluded);
+    let workingPhotos = car.photos.map((p) => ({ ...p }));
+    const activeUnverified = workingPhotos.filter((p) => !p.excluded && !p.visionVerified);
+    const cleanRenderGemKey = String(params.geminiKey || "").trim();
+    if (
+      activeUnverified.length > 0 &&
+      cleanRenderGemKey.length >= 12 &&
+      !cleanRenderGemKey.includes("••••")
+    ) {
+      params.onProgress?.(
+        28,
+        `AI разпознаване на детайлите по ${activeUnverified.length} снимки за точен 1:1 синхрон...`,
+      );
+      try {
+        const reclassified = await awaitWithTimeout(
+          reclassifyCarPhotosWithGeminiInBrowser(activeUnverified, cleanRenderGemKey),
+          35_000,
+          activeUnverified,
+        );
+        const byId = new Map(reclassified.map((p) => [p.id, p]));
+        workingPhotos = workingPhotos.map((p) => byId.get(p.id) || p);
+      } catch {
+        // Keep existing CLIP/metadata photo tags on network/quota error
+      }
+      if (abortSignal?.aborted) throw new Error("RENDER_ABORTED");
+    }
+
+    const activePhotos = workingPhotos.filter((p) => !p.excluded);
     const slideMap = new Map<string, LoadedBrowserSlide>();
     for (const p of activePhotos) {
       if (abortSignal?.aborted) throw new Error("RENDER_ABORTED");
@@ -2012,23 +2039,44 @@ export async function renderCarVideoInBrowser(params: {
     }
 
     // Build clause-level & feature-matched Exterior <-> Interior shot timeline locked to wordTimings
-    const syncedSlots = buildClauseSyncedShotTimeline(car, timedSegments, wordTimings);
+    const syncedSlots = buildClauseSyncedShotTimeline(
+      { photos: workingPhotos },
+      timedSegments,
+      wordTimings,
+    );
+    const loadedSlides = Array.from(slideMap.values());
+    const pickLoadedFallbackSlide = (preferredZone: PhotoZone): LoadedBrowserSlide | undefined =>
+      loadedSlides.find((s) => s.photo.zone === preferredZone) || loadedSlides[0];
+
     const shots: BrowserShot[] = [];
     let presetIdx = 0;
     for (const slot of syncedSlots) {
-      const sl = slideMap.get(slot.photoId);
+      const sl = slideMap.get(slot.photoId) || pickLoadedFallbackSlide(slot.zone);
       if (!sl) continue;
       shots.push({
         slide: sl,
-        zone: slot.zone,
+        zone: sl.photo.zone || slot.zone,
         startSec: slot.startSec,
         endSec: slot.endSec,
         motionPreset: presetIdx++,
+        ...(slot.customBadgeBg ? { customBadgeBg: slot.customBadgeBg } : {}),
       });
     }
-    if (shots.length > 0) {
-      shots[shots.length - 1].endSec = exactDurationSec;
+    if (shots.length === 0) {
+      throw new Error(
+        "Няма заредени снимки за рендиране на видеото. Проверете интернет връзката и опитайте отново.",
+      );
     }
+    shots[0].startSec = 0;
+    for (let i = 1; i < shots.length; i++) {
+      if (Math.abs(shots[i].startSec - shots[i - 1].endSec) > 0.001) {
+        shots[i].startSec = shots[i - 1].endSec;
+      }
+      if (shots[i].endSec < shots[i].startSec + 0.1) {
+        shots[i].endSec = shots[i].startSec + 0.1;
+      }
+    }
+    shots[shots.length - 1].endSec = exactDurationSec;
 
     // Mix 100% Salafi Halal natural SFX + natural background ambience synced to exact shot transitions (zero music/instruments)
     const halalCfg = resolveHalalAudioConfig(req.branding);
@@ -2045,7 +2093,7 @@ export async function renderCarVideoInBrowser(params: {
           environment: s.slide.photo.environment,
         })),
         config: halalCfg,
-        photos: car.photos,
+        photos: workingPhotos,
         contextText: `${car.title || ""} ${car.description || ""}`,
       });
       voiceChannel.set(mixedPcm);
@@ -2685,9 +2733,69 @@ export async function reclassifyCarPhotosWithGeminiInBrowser(
   photos: ClientCarPhoto[],
   geminiApiKey: string,
 ): Promise<ClientCarPhoto[]> {
+  if (photos.length === 0) return [];
   const cleanKey = String(geminiApiKey || "").trim();
-  if (!cleanKey || cleanKey.includes("••••") || photos.length === 0) {
-    throw new Error("Необходим е валиден GEMINI_API_KEY в Настройки за AI анализ на снимките.");
+
+  // Local zero-key fallback: run browser CLIP Vision across all 31 exterior/interior detail tags
+  if (!cleanKey || cleanKey.includes("••••")) {
+    const clip = await getBrowserClipClassifier();
+    if (!clip) {
+      throw new Error(
+        "Поставете GEMINI_API_KEY в Настройки за максимално точен AI анализ на детайлите (или използвайте модерен браузър за локален CLIP анализ).",
+      );
+    }
+    const binExt = "a photo of a car seen from the outside";
+    const binInt = "a photo taken inside a car cabin interior";
+    const updatedLocal = photos.map((p) => ({ ...p }));
+    for (let idx = 0; idx < updatedLocal.length; idx++) {
+      const target = updatedLocal[idx];
+      const src = target.localPreviewUrl || target.url;
+      if (!src) continue;
+      try {
+        if (!target.manualOverride) {
+          const binPreds: Array<{ label: string; score: number }> = await clip(src, [binExt, binInt]);
+          const bExt = binPreds.find((p) => p.label === binExt)?.score ?? 0.5;
+          target.zone = bExt >= 0.5 ? "exterior" : "interior";
+          target.zoneConfidence = Number(Math.max(bExt, 1 - bExt).toFixed(2));
+        }
+        const featureDefs =
+          target.zone === "exterior" ? CLIP_EXT_FEATURE_DEFS : CLIP_INT_FEATURE_DEFS;
+        const featPreds: Array<{ label: string; score: number }> = await clip(
+          src,
+          featureDefs.map((d) => d.label),
+        );
+        const featByLabel = new Map(featureDefs.map((d) => [d.label, d]));
+        const featureScores: Partial<Record<PhotoShotTag, number>> = {};
+        for (const fp of featPreds) {
+          const def = featByLabel.get(fp.label);
+          if (!def) continue;
+          const prev = featureScores[def.shotTag] ?? 0;
+          featureScores[def.shotTag] = Math.max(prev, Number(fp.score.toFixed(3)));
+        }
+        const bestPred = featPreds[0];
+        const bestDef = bestPred ? featByLabel.get(bestPred.label) : undefined;
+        if (bestDef) {
+          let chosenTag = bestDef.shotTag;
+          if (
+            target.zone === "exterior" &&
+            DETAIL_CLOSEUP_SHOT_TAGS.has(chosenTag) &&
+            (idx === 0 || (chosenTag === "ext_mirror" && (bestPred?.score ?? 0) < 0.68))
+          ) {
+            const fullMatch = featPreds
+              .map((fp) => featByLabel.get(fp.label))
+              .find((d) => d && FULL_EXTERIOR_SHOT_TAGS.has(d.shotTag));
+            chosenTag = fullMatch?.shotTag || "ext_front_34";
+          }
+          target.shotTag = chosenTag;
+          target.shotLabelBg = PHOTO_SHOT_LABELS_BG[chosenTag];
+          target.exactBadgeBg = formatShortZoneBadge(target.zone, chosenTag);
+          target.featureScores = featureScores;
+          target.zoneReason = `CLIP Vision: ${target.shotLabelBg}`;
+          target.visionVerified = true;
+        }
+      } catch {}
+    }
+    return updatedLocal;
   }
 
   let models: string[];
@@ -2789,6 +2897,15 @@ export async function reclassifyCarPhotosWithGeminiInBrowser(
               item.shotTag,
               item.exactBadgeBg,
             );
+            if (item.visualDescriptionBg) {
+              target.visualDescriptionBg = item.visualDescriptionBg;
+            }
+            if (item.secondaryShotTags?.length) {
+              target.secondaryShotTags = item.secondaryShotTags;
+            }
+            if (item.visibleFeaturesBg?.length) {
+              target.visibleFeaturesBg = item.visibleFeaturesBg;
+            }
             target.zoneReason = item.visualDescriptionBg
               ? `Gemini HD Vision: ${item.visualDescriptionBg}`
               : `Gemini HD Vision: ${target.exactBadgeBg}`;

@@ -570,6 +570,7 @@ export async function parseTextdbQueueJsonForEncryptedEnvelopes(params: {
   rawText: string;
   processedIds: ReadonlySet<string>;
   fetchRefText?: (url: string) => Promise<string | null>;
+  onExpiredRefId?: (expiredJobId: string) => void;
 }): Promise<EncryptedCloudQueueMessage[]> {
   const trimmed = String(params.rawText || "").trim();
   if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return [];
@@ -587,6 +588,7 @@ export async function parseTextdbQueueJsonForEncryptedEnvelopes(params: {
 
   const pending: EncryptedCloudQueueMessage[] = [];
   const seen = new Set<string>();
+  const nowMs = Date.now();
   for (const item of items) {
     const itemId = typeof item?.id === "string" ? item.id : "";
     if (!itemId || params.processedIds.has(itemId) || seen.has(itemId)) continue;
@@ -597,9 +599,16 @@ export async function parseTextdbQueueJsonForEncryptedEnvelopes(params: {
         pending.push(env);
       }
     } catch (err: any) {
+      const msg = String(err?.message || err || "");
+      const itemTs = Number(item?.ts || 0);
+      const isTooOld = itemTs > 0 && nowMs - itemTs > 3.5 * 3600 * 1000;
+      const isGone = /\bHTTP\s+(?:404|410)\b/i.test(msg) || /не съдържа валиден линк/i.test(msg);
+      if (item?.k === "p256ref" && (isGone || isTooOld)) {
+        params.onExpiredRefId?.(itemId);
+      }
       console.warn(
         `[24/7-cloud-render] Не успях да изтегля p256ref обвивка за ${itemId}:`,
-        err?.message || err,
+        msg,
       );
     }
   }
@@ -700,6 +709,7 @@ async function pollAndRenderE2eeQueue(vaultDir: string): Promise<number> {
 
   const pendingMessages: EncryptedCloudQueueMessage[] = [];
   const seenIds = new Set<string>();
+  const expiredRefIds: string[] = [];
 
   // Channel 1 (Primary CORS-safe browser queue): textdb.dev
   try {
@@ -715,6 +725,9 @@ async function pollAndRenderE2eeQueue(vaultDir: string): Promise<number> {
       const fromTextdb = await parseTextdbQueueJsonForEncryptedEnvelopes({
         rawText,
         processedIds,
+        onExpiredRefId: (deadId) => {
+          expiredRefIds.push(deadId);
+        },
       });
       for (const m of fromTextdb) {
         if (!seenIds.has(m.id)) {
@@ -725,6 +738,17 @@ async function pollAndRenderE2eeQueue(vaultDir: string): Promise<number> {
     }
   } catch (err: any) {
     console.warn("[24/7-cloud-render] Предупреждение при четене на textdb опашката:", err?.message || err);
+  }
+
+  // Persist permanently expired p256ref entries immediately so precheck stops booting runners every minute
+  for (const deadId of expiredRefIds) {
+    if (!seenIds.has(deadId)) {
+      console.log(
+        `[24/7-cloud-render] Маркирам изтекла p256ref задача ${deadId} като обработена (изтекъл временен буфер).`,
+      );
+      await recordProcessedQueueId(vaultDir, deadId);
+      processedIds.add(deadId);
+    }
   }
 
   // Channel 2 (Backup queue): ntfy.sh
@@ -769,20 +793,20 @@ async function pollAndRenderE2eeQueue(vaultDir: string): Promise<number> {
         encMsg,
         privKeyJwk,
       );
+      let photoPayloadFp: string | null = null;
       if (envelope.kind === "photo_studio" && envelope.photoStudioPayload) {
-        const fp = JSON.stringify({
+        photoPayloadFp = JSON.stringify({
           carId: envelope.photoStudioPayload.carSnapshot?.id,
           fps: envelope.targetFps || 60,
           req: envelope.photoStudioPayload.renderRequest,
         });
-        if (renderedPhotoPayloadFingerprints.has(fp)) {
+        if (renderedPhotoPayloadFingerprints.has(photoPayloadFp)) {
           console.log(
             `[24/7-cloud-render] Маркирам по-стар дублиран опит ${encMsg.id} като обработен (най-новият вече е рендиран).`,
           );
           await recordProcessedQueueId(vaultDir, encMsg.id);
           continue;
         }
-        renderedPhotoPayloadFingerprints.add(fp);
       }
 
       await executeCloudJobEnvelope({
@@ -790,6 +814,9 @@ async function pollAndRenderE2eeQueue(vaultDir: string): Promise<number> {
         vaultDir,
         jobIdOverride: encMsg.id,
       });
+      if (photoPayloadFp) {
+        renderedPhotoPayloadFingerprints.add(photoPayloadFp);
+      }
       renderedCount++;
     } catch (jobErr: any) {
       console.error(

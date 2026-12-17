@@ -162,7 +162,12 @@ async function runGeminiExactPass(inventory: CarListing[]): Promise<void> {
               shotTag: nextTag,
               shotLabelBg: PHOTO_SHOT_LABELS_BG[nextTag],
               exactBadgeBg: nextExact,
-              zoneReason: `Gemini Vision: ${nextExact}`,
+              ...(hit.visualDescriptionBg ? { visualDescriptionBg: hit.visualDescriptionBg } : {}),
+              ...(hit.secondaryShotTags?.length ? { secondaryShotTags: hit.secondaryShotTags } : {}),
+              ...(hit.visibleFeaturesBg?.length ? { visibleFeaturesBg: hit.visibleFeaturesBg } : {}),
+              zoneReason: hit.visualDescriptionBg
+                ? `Gemini Vision: ${hit.visualDescriptionBg}`
+                : `Gemini Vision: ${nextExact}`,
               visionVerified: true,
             };
           });

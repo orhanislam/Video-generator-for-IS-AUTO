@@ -425,26 +425,30 @@ export interface GeminiExactPhotoTagItem {
   shotTag: PhotoShotTag;
   exactBadgeBg: string;
   visualDescriptionBg?: string;
+  secondaryShotTags?: PhotoShotTag[];
+  visibleFeaturesBg?: string[];
 }
 
 /**
  * Shared prompt instructing Gemini Vision to inspect a batch of car dealership photos
  * using 2-step grounded visual observation (`visual_description_bg` -> `zone` / `shotTag` / `exactBadgeBg`)
- * for surgical, human-level accurate Bulgarian HUD labels.
+ * plus `secondaryShotTags` & `visibleFeaturesBg` for surgical detail-to-photo synchronization.
  */
 export function buildGeminiExactPhotoBatchPrompt(batchCount: number): string {
   return [
     `You are an expert automotive photo editor for IS AUTO Varna (Bulgaria).`,
     `Inspect all ${batchCount} car listing photos attached in exact order (index 0 to ${batchCount - 1}).`,
-    `For EACH photo, follow a strict 2-step observation process for MAXIMUM ACCURACY:`,
-    `1. "visual_description_bg": First describe literally in 4–10 Bulgarian words what occupies the main focus of THIS photo (only what is genuinely visible).`,
+    `For EACH photo, follow a strict grounded observation process for MAXIMUM ACCURACY:`,
+    `1. "visual_description_bg": First describe literally in 4–12 Bulgarian words what occupies the main focus of THIS photo (only what is genuinely visible).`,
     `2. "zone": strictly "exterior" (outside body, wheels, brakes, lights, engine bay, open hood, exterior badges/mirrors) OR "interior" (inside cabin, dashboard, seats, steering wheel, screens, Head-Up display, 360 camera screen, ambient LED strips, door panels, open trunk interior, sunroof from inside, keys/documents).`,
-    `3. "shotTag": choose the SINGLE MOST ACCURATE tag from this exact list:`,
+    `3. "shotTag": choose the SINGLE MOST ACCURATE primary tag from this exact list:`,
     `   Exterior: ext_front_hero, ext_front_34, ext_side_profile, ext_rear, ext_rear_34, ext_wheel, ext_brakes, ext_headlight, ext_taillight, ext_grille, ext_mirror, ext_roof, ext_engine, ext_exhaust, ext_detail`,
     `   Interior: int_cockpit, int_gauges, int_hud, int_screen_console, int_camera_screen, int_gear_climate, int_climate, int_front_seats, int_rear_seats, int_door_panel, int_audio, int_ambient, int_sunroof, int_trunk, int_key_fob, int_detail`,
     `4. "exactBadgeBg": a crisp, ultra-accurate 2-4 word Bulgarian label describing EXACTLY what the viewer sees in THIS specific photo right now (without repeating "Екстериор"/"Интериор").`,
+    `5. "secondaryShotTags": array of 0-4 ADDITIONAL tags from the exact list above for other automotive details that are CLEARLY and PROMINENTLY visible in this same photo (e.g. a cockpit shot showing digital cluster + screen + ambient LEDs -> ["int_gauges", "int_screen_console", "int_ambient"]; a wheel close-up clearly showing ceramic brake caliper -> ["ext_brakes"]; a door panel clearly showing Burmester speaker -> ["int_audio"]). Leave empty [] if only the primary subject is shown.`,
+    `6. "visibleFeaturesBg": array of 0-6 short Bulgarian phrases for SPECIFIC visible extras/details in THIS photo (only what you truly see, e.g. ["озвучаване Burmester", "амбиентно осветление", "памет на седалките", "матрични LED фарове", "керамични спирачки", "360° камера", "Head-Up дисплей", "панорамен покрив", "кожени седалки"]).`,
     `CRITICAL ACCURACY RULES:`,
-    `- NEVER label a whole-car exterior shot as "ext_mirror", "ext_wheel", "ext_brakes", "ext_headlight", or "ext_grille" just because that part is visible on the car! Only use detail tags when the detail fills most of the frame as a close-up.`,
+    `- NEVER label a whole-car exterior shot as "ext_mirror", "ext_wheel", "ext_brakes", "ext_headlight", or "ext_grille" just because that part is visible on the car! Only use detail tags as primary "shotTag" when the detail fills most of the frame as a close-up (you may still list prominent parts like headlights/grille/roof in "secondaryShotTags" ONLY if clearly prominent).`,
     `- Distinguish front vs rear accurately: "Преден 3/4 изглед", "Предна част", "Страничен профил", "Заден 3/4 изглед", "Задна част и стопове".`,
     `- Distinguish exterior details with surgical precision:`,
     `  * Close-up focusing on brake caliper / carbon-ceramic perforated brake disc (PCCB / AMG / BMW M / Audi RS ceramic or sport caliper) -> ext_brakes ("Керамични спирачки" if carbon-ceramic/gold/yellow/drilled ceramic rotor, else "Спирачки и апарати")`,
@@ -470,7 +474,7 @@ export function buildGeminiExactPhotoBatchPrompt(batchCount: number): string {
     `  * Open trunk / cargo boot -> int_trunk ("Багажник")`,
     `  * Car keys / documents -> int_key_fob ("Ключове и документи")`,
     `  * Engine bay with hood open -> ext_engine ("Двигателен отсек")`,
-    `Return STRICT JSON array of ${batchCount} objects: [{"index":0,"visual_description_bg":"Външен преден три-четвърти кадър на целия автомобил","zone":"exterior","shotTag":"ext_front_34","exactBadgeBg":"Преден 3/4 изглед"}, ...]`,
+    `Return STRICT JSON array of ${batchCount} objects: [{"index":0,"visual_description_bg":"Външен преден три-четвърти кадър на целия автомобил","zone":"exterior","shotTag":"ext_front_34","exactBadgeBg":"Преден 3/4 изглед","secondaryShotTags":["ext_headlight","ext_grille"],"visibleFeaturesBg":["LED фарове","алуминиеви джанти"]}, ...]`,
   ].join("\n");
 }
 
@@ -549,12 +553,47 @@ export function parseGeminiExactPhotoBatchResponse(
       .replace(/\s+/g, " ")
       .trim()
       .slice(0, 140);
+
+    const rawSecTags = Array.isArray(item.secondaryShotTags ?? item.secondary_shot_tags)
+      ? (item.secondaryShotTags ?? item.secondary_shot_tags)
+      : [];
+    const secondaryShotTags: PhotoShotTag[] = [];
+    for (const st of rawSecTags) {
+      const candidate = String(st || "").trim() as PhotoShotTag;
+      if (
+        VALID_PHOTO_SHOT_TAGS.has(candidate) &&
+        candidate !== shotTag &&
+        !secondaryShotTags.includes(candidate)
+      ) {
+        secondaryShotTags.push(candidate);
+        if (secondaryShotTags.length >= 4) break;
+      }
+    }
+
+    const rawFeatures = Array.isArray(item.visibleFeaturesBg ?? item.visible_features_bg)
+      ? (item.visibleFeaturesBg ?? item.visible_features_bg)
+      : [];
+    const visibleFeaturesBg: string[] = [];
+    for (const vf of rawFeatures) {
+      const cleanVf = String(vf || "")
+        .replace(/[\r\n]+/g, " ")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 56);
+      if (cleanVf.length >= 3 && !visibleFeaturesBg.includes(cleanVf)) {
+        visibleFeaturesBg.push(cleanVf);
+        if (visibleFeaturesBg.length >= 6) break;
+      }
+    }
+
     results.push({
       index: idx,
       zone,
       shotTag,
       exactBadgeBg,
       ...(rawDesc ? { visualDescriptionBg: rawDesc } : {}),
+      ...(secondaryShotTags.length > 0 ? { secondaryShotTags } : {}),
+      ...(visibleFeaturesBg.length > 0 ? { visibleFeaturesBg } : {}),
     });
   }
 

@@ -397,10 +397,29 @@ async function askGeminiNoTentTieBreaker(
 export async function classifyCarPhotosExactWithGeminiVision(
   entries: ReadonlyArray<{ id: string; buffer: Buffer }>,
   geminiApiKey?: string,
-): Promise<Map<string, { zone: PhotoZone; shotTag: PhotoShotTag; exactBadgeBg: string }>> {
+): Promise<
+  Map<
+    string,
+    {
+      zone: PhotoZone;
+      shotTag: PhotoShotTag;
+      exactBadgeBg: string;
+      visualDescriptionBg?: string;
+      secondaryShotTags?: PhotoShotTag[];
+      visibleFeaturesBg?: string[];
+    }
+  >
+> {
   const resultMap = new Map<
     string,
-    { zone: PhotoZone; shotTag: PhotoShotTag; exactBadgeBg: string }
+    {
+      zone: PhotoZone;
+      shotTag: PhotoShotTag;
+      exactBadgeBg: string;
+      visualDescriptionBg?: string;
+      secondaryShotTags?: PhotoShotTag[];
+      visibleFeaturesBg?: string[];
+    }
   >();
   const cleanKey = String(geminiApiKey || "").trim();
   if (!cleanKey || cleanKey.includes("••••") || entries.length === 0) {
@@ -504,6 +523,9 @@ export async function classifyCarPhotosExactWithGeminiVision(
               zone: item.zone,
               shotTag: item.shotTag,
               exactBadgeBg: item.exactBadgeBg,
+              ...(item.visualDescriptionBg ? { visualDescriptionBg: item.visualDescriptionBg } : {}),
+              ...(item.secondaryShotTags?.length ? { secondaryShotTags: item.secondaryShotTags } : {}),
+              ...(item.visibleFeaturesBg?.length ? { visibleFeaturesBg: item.visibleFeaturesBg } : {}),
             });
           }
           batchSucceeded = true;
@@ -1151,7 +1173,18 @@ async function analyzePreparedEntries(
             hit.shotTag,
             hit.exactBadgeBg,
           );
-          item.photo.zoneReason = `Gemini Vision: ${item.photo.exactBadgeBg}`;
+          if (hit.visualDescriptionBg) {
+            item.photo.visualDescriptionBg = hit.visualDescriptionBg;
+          }
+          if (hit.secondaryShotTags?.length) {
+            item.photo.secondaryShotTags = hit.secondaryShotTags;
+          }
+          if (hit.visibleFeaturesBg?.length) {
+            item.photo.visibleFeaturesBg = hit.visibleFeaturesBg;
+          }
+          item.photo.zoneReason = hit.visualDescriptionBg
+            ? `Gemini Vision: ${hit.visualDescriptionBg}`
+            : `Gemini Vision: ${item.photo.exactBadgeBg}`;
           item.photo.visionVerified = true;
           item.isFullExterior =
             effectiveZone === "exterior" && FULL_EXTERIOR_SHOT_TAGS.has(hit.shotTag);

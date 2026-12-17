@@ -54,6 +54,7 @@ import {
   deletePersistedRenderedVideo,
   mergeJobsWithPersistedVault,
 } from "./rendered-videos-store";
+import { markCloudVaultJobDismissedLocally } from "./github-cloud-render-client";
 import { serverlessStudioApi } from "./serverless-engine";
 import {
   detectLicensePlateBoxWithGeminiVision,
@@ -107,6 +108,8 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const studioApi = {
+  getRuntimeMode: () => runtimeMode,
+
   bootstrap: async () => {
     const mode = await detectMode();
     if (mode === "static_cloud") {
@@ -322,6 +325,7 @@ export const studioApi = {
     if ((await detectMode()) === "static_cloud") {
       return serverlessStudioApi.deleteJob(jobId);
     }
+    markCloudVaultJobDismissedLocally(jobId);
     await deletePersistedRenderedVideo(jobId);
     const res = await requestJson<{ ok: boolean; jobs: RenderedVideoJob[] }>(
       `/api/jobs/${encodeURIComponent(jobId)}`,

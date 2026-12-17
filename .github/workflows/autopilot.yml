@@ -84,7 +84,69 @@ jobs:
               "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
               "$TMP_PUSH_DIR/live" 2>/dev/null; then
               rm -rf "$TMP_PUSH_DIR/live/.git"
-              cp -rn "$TMP_PUSH_DIR/live/." .cloud-renders-vault/ 2>/dev/null || true
+              # Preserve any concurrently published 24/7 cloud jobs and merge index.json + processed-queue.json cleanly
+              cp -rn "$TMP_PUSH_DIR/live/jobs/." .cloud-renders-vault/jobs/ 2>/dev/null || true
+              LIVE_DIR="$TMP_PUSH_DIR/live" LOCAL_DIR=".cloud-renders-vault" python3 - << 'PYMERGE'
+          import json, os, shutil
+
+          live_dir = os.environ["LIVE_DIR"]
+          local_dir = os.environ["LOCAL_DIR"]
+
+          def read_json(p):
+              try:
+                  with open(p, "r", encoding="utf-8") as fh:
+                      return json.load(fh)
+              except Exception:
+                  return {}
+
+          # 1. Merge index.json (dedup by jobId, newest first, retain up to 10 jobs)
+          live_idx = read_json(os.path.join(live_dir, "index.json"))
+          local_idx = read_json(os.path.join(local_dir, "index.json"))
+          by_id = {}
+          for src in (live_idx.get("jobs") or [], local_idx.get("jobs") or []):
+              for item in src:
+                  if isinstance(item, dict) and item.get("jobId"):
+                      by_id[str(item["jobId"])] = item
+          merged_jobs = sorted(
+              by_id.values(),
+              key=lambda j: int(j.get("completedAt") or 0),
+              reverse=True,
+          )
+          kept_jobs = merged_jobs[:10]
+          for old in merged_jobs[10:]:
+              jid = str(old.get("jobId") or "")
+              if jid:
+                  shutil.rmtree(os.path.join(local_dir, "jobs", jid), ignore_errors=True)
+          merged_idx = {
+              "updatedAt": max(int(live_idx.get("updatedAt") or 0), int(local_idx.get("updatedAt") or 0)),
+              "jobs": kept_jobs,
+          }
+          with open(os.path.join(local_dir, "index.json"), "w", encoding="utf-8") as fh:
+              json.dump(merged_idx, fh, indent=2, ensure_ascii=False)
+
+          # 2. Merge processed-queue.json (union, preserve newest first, up to 200 IDs)
+          live_pq = read_json(os.path.join(live_dir, "processed-queue.json"))
+          local_pq = read_json(os.path.join(local_dir, "processed-queue.json"))
+          seen = set()
+          merged_ids = []
+          for src in (local_pq.get("processedJobIds") or [], live_pq.get("processedJobIds") or []):
+              for jid in src:
+                  s = str(jid)
+                  if s and s not in seen:
+                      seen.add(s)
+                      merged_ids.append(s)
+          if merged_ids:
+              with open(os.path.join(local_dir, "processed-queue.json"), "w", encoding="utf-8") as fh:
+                  json.dump(
+                      {
+                          "updatedAt": max(int(live_pq.get("updatedAt") or 0), int(local_pq.get("updatedAt") or 0)),
+                          "processedJobIds": merged_ids[:200],
+                      },
+                      fh,
+                      indent=2,
+                      ensure_ascii=False,
+                  )
+          PYMERGE
             fi
             rm -rf "$TMP_PUSH_DIR"
 

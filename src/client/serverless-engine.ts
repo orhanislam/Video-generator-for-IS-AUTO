@@ -22,6 +22,7 @@ import { evaluateCarPriceFreshness } from "../shared/price-tracker";
 import {
   formatBulgarianVideoAddress,
   formatShortZoneBadge,
+  inferZoneFromShotTag,
   PHOTO_SHOT_LABELS_BG,
   VALID_PHOTO_SHOT_TAGS,
 } from "../shared/photo-shot-tags";
@@ -31,6 +32,7 @@ import {
   buildDeterministicBulgarianScript,
   detectZoneFromBulgarianText,
   generateBulgarianScriptWithGeminiChoice,
+  inferShotTagFromBulgarianLabel,
   type ScriptHookMeta,
   type ScriptStylePreset,
 } from "../shared/script-sync";
@@ -55,6 +57,8 @@ import { resolveReachableCloudRenderServerInfo } from "./cloud-clip-render-clien
 import {
   dispatchDetachedGitHubCloudPhotoJob,
   isGitHub24x7CloudRenderConfigured,
+  markAllCloudVaultJobsDismissedLocally,
+  markCloudVaultJobDismissedLocally,
   pollGitHubCloudRenderJobToCompletion,
   submitDetachedGitHubCloudPhotoRender,
   untrackPendingGitHubCloudJob,
@@ -216,6 +220,10 @@ function mergeCloudInventoryWithLocalOverrides(
                       ...(ov.shotTag ? { shotTag: ov.shotTag } : {}),
                       ...(ov.shotLabelBg ? { shotLabelBg: ov.shotLabelBg } : {}),
                       ...(ov.exactBadgeBg ? { exactBadgeBg: ov.exactBadgeBg } : {}),
+                      ...(ov.visualDescriptionBg ? { visualDescriptionBg: ov.visualDescriptionBg } : {}),
+                      ...(ov.secondaryShotTags?.length ? { secondaryShotTags: ov.secondaryShotTags } : {}),
+                      ...(ov.visibleFeaturesBg?.length ? { visibleFeaturesBg: ov.visibleFeaturesBg } : {}),
+                      ...(ov.visionVerified ? { visionVerified: true } : {}),
                     }
                   : {}),
                 ...(ov.excluded ? { excluded: true } : {}),
@@ -515,20 +523,35 @@ export const serverlessStudioApi = {
         ...c,
         photos: c.photos.map((p) => {
           if (p.id !== photoId) return p;
-          const nextZone = patch.zone || p.zone;
-          const nextShotTag =
-            patch.shotTag && VALID_PHOTO_SHOT_TAGS.has(patch.shotTag) ? patch.shotTag : p.shotTag;
+          const explicitTag =
+            patch.shotTag && VALID_PHOTO_SHOT_TAGS.has(patch.shotTag) ? patch.shotTag : undefined;
+          const inferredFromBadge =
+            !explicitTag && typeof patch.exactBadgeBg === "string" && patch.exactBadgeBg.trim()
+              ? inferShotTagFromBulgarianLabel(patch.exactBadgeBg.trim(), patch.zone || p.zone)
+              : null;
+          const nextZone: PhotoZone =
+            patch.zone ||
+            (explicitTag ? inferZoneFromShotTag(explicitTag) || p.zone : undefined) ||
+            inferredFromBadge?.zone ||
+            p.zone;
+          let nextShotTag: PhotoShotTag | undefined =
+            explicitTag || inferredFromBadge?.shotTag || p.shotTag;
+          if (nextShotTag && inferZoneFromShotTag(nextShotTag) !== nextZone) {
+            nextShotTag = nextZone === "interior" ? "int_cockpit" : "ext_front_34";
+          }
           const nextExact =
             typeof patch.exactBadgeBg === "string"
               ? patch.exactBadgeBg.trim()
                 ? formatShortZoneBadge(nextZone, nextShotTag, patch.exactBadgeBg.trim())
                 : formatShortZoneBadge(nextZone, nextShotTag)
-              : patch.zone
+              : explicitTag || patch.zone
                 ? formatShortZoneBadge(nextZone, nextShotTag)
                 : p.exactBadgeBg;
           return {
             ...p,
-            ...(patch.zone ? { zone: nextZone, manualOverride: true } : {}),
+            ...(patch.zone || explicitTag || inferredFromBadge
+              ? { zone: nextZone, manualOverride: true }
+              : {}),
             ...(nextShotTag
               ? { shotTag: nextShotTag, shotLabelBg: PHOTO_SHOT_LABELS_BG[nextShotTag] }
               : {}),
@@ -797,8 +820,10 @@ export const serverlessStudioApi = {
       }
     };
 
+    const preferLocalDevice = payload.renderLocation === "local_device";
+
     // ── Tier 1: Live Google Colab NVIDIA T4 GPU (`h264_nvenc`) or Custom Cloud Render Server ──
-    if (boot.settings.preferCloudRender24x7 !== false) {
+    if (!preferLocalDevice && boot.settings.preferCloudRender24x7 !== false) {
       const liveServer = await resolveReachableCloudRenderServerInfo(boot.settings).catch(
         () => null,
       );
@@ -869,7 +894,7 @@ export const serverlessStudioApi = {
             await clearPendingRenderCheckpoint("photo_studio");
             throw new Error("RENDER_ABORTED");
           }
-          // Fall through seamlessly to local 60 FPS WebCodecs / 24/7 GitHub Cloud
+          // Fall through seamlessly to 24/7 GitHub Cloud / local 60 FPS WebCodecs
         }
       }
     }
@@ -883,7 +908,61 @@ export const serverlessStudioApi = {
       typeof document !== "undefined" &&
       (typeof VideoEncoder !== "undefined" || typeof MediaRecorder !== "undefined");
 
-    // ── Tier 2: Instant On-Device 60 FPS WebCodecs Engine (~12s) + On-Close 24/7 Cloud Handover ──
+    // ── Tier 2: IMMEDIATE Detached 24/7 GitHub Actions Cloud Render (survives closing Safari / locking iPhone!) ──
+    if (!preferLocalDevice && cloud24x7Available) {
+      let detachedCloudId = "";
+      try {
+        const cloudJob = await submitDetachedGitHubCloudPhotoRender({
+          car,
+          req: reqWithFps,
+          settings: boot.settings,
+          abortSignal,
+          onCloudJobDetached: async (cloudJobId, repoRef) => {
+            detachedCloudId = cloudJobId;
+            await updatePendingRenderCheckpointProgress(
+              "photo_studio",
+              20,
+              `✅ В 24/7 ОБЛАКА Е (${effFps} FPS)! Вече можете да затворите Safari или да заключите телефона — сървърът рендира сам!`,
+              {
+                resetAttempts: true,
+                cloudJobId,
+                cloudServerUrl: repoRef,
+              },
+            );
+          },
+          onProgress,
+        });
+        const vaulted = await getPersistedRenderedVideoById(cloudJob.id).catch(() => null);
+        if (vaulted?.videoBlob) {
+          inMemoryBlobs.set(cloudJob.id, {
+            video: vaulted.videoBlob,
+            cover: vaulted.coverBlob || undefined,
+          });
+        }
+        await clearPendingRenderCheckpoint("photo_studio");
+        persistJobToLocalList(cloudJob);
+        return { ok: true, job: cloudJob };
+      } catch (ghErr: any) {
+        if (abortSignal?.aborted || ghErr?.message === "RENDER_ABORTED") {
+          if (!detachedCloudId) {
+            await clearPendingRenderCheckpoint("photo_studio");
+          }
+          throw new Error("RENDER_ABORTED");
+        }
+        if (detachedCloudId) {
+          // Job is ALREADY running safely on the 24/7 GitHub server!
+          // Keep the checkpoint & tracked cloud job intact so returning to Safari auto-downloads it.
+          throw ghErr;
+        }
+        // Cloud queue unreachable before dispatch -> seamlessly fall back to on-device 60 FPS WebCodecs
+        console.warn(
+          "[photo-studio] 24/7 GitHub Cloud unavailable before dispatch, falling back to local WebCodecs:",
+          ghErr,
+        );
+      }
+    }
+
+    // ── Tier 3: Instant On-Device 60 FPS WebCodecs Engine (~15s) + Best-Effort On-Close Cloud Handover ──
     if (canRenderLocallyInBrowser) {
       let lastCheckpointWriteAt = 0;
       const bgCloudState: {
@@ -1021,7 +1100,7 @@ export const serverlessStudioApi = {
               repo: dispatched.repo,
               token: dispatched.token,
               jobId: dispatched.jobId,
-              maxWaitMs: 240_000,
+              maxWaitMs: 420_000,
               abortSignal,
               onProgress,
             });
@@ -1043,57 +1122,12 @@ export const serverlessStudioApi = {
             throw bgCloudErr;
           }
         }
+        throw localErr;
       } finally {
         if (cloud24x7Available) {
           document.removeEventListener("visibilitychange", onVisChange);
           window.removeEventListener("pagehide", onPageHide);
         }
-      }
-    }
-
-    // ── Tier 3: Detached 24/7 GitHub Actions Cloud Render Fallback ───────────
-    if (cloud24x7Available) {
-      let detachedCloudId = "";
-      try {
-        const cloudJob = await submitDetachedGitHubCloudPhotoRender({
-          car,
-          req: reqWithFps,
-          settings: boot.settings,
-          abortSignal,
-          onCloudJobDetached: async (cloudJobId, repoRef) => {
-            detachedCloudId = cloudJobId;
-            await updatePendingRenderCheckpointProgress(
-              "photo_studio",
-              20,
-              `☁️ 24/7 Облачен ${effFps} FPS рендер (продължава и при затворен Safari / iPhone)...`,
-              {
-                resetAttempts: true,
-                cloudJobId,
-                cloudServerUrl: repoRef,
-              },
-            );
-          },
-          onProgress,
-        });
-        const vaulted = await getPersistedRenderedVideoById(cloudJob.id).catch(() => null);
-        if (vaulted?.videoBlob) {
-          inMemoryBlobs.set(cloudJob.id, {
-            video: vaulted.videoBlob,
-            cover: vaulted.coverBlob || undefined,
-          });
-        }
-        await clearPendingRenderCheckpoint("photo_studio");
-        persistJobToLocalList(cloudJob);
-        return { ok: true, job: cloudJob };
-      } catch (ghErr: any) {
-        if (abortSignal?.aborted || ghErr?.message === "RENDER_ABORTED") {
-          await clearPendingRenderCheckpoint("photo_studio");
-          throw new Error("RENDER_ABORTED");
-        }
-        if (!detachedCloudId) {
-          await clearPendingRenderCheckpoint("photo_studio");
-        }
-        throw ghErr;
       }
     }
 
@@ -1116,6 +1150,7 @@ export const serverlessStudioApi = {
 
   async deleteJob(jobId: string) {
     inMemoryBlobs.delete(jobId);
+    markCloudVaultJobDismissedLocally(jobId);
     await deletePersistedRenderedVideo(jobId);
     const rawJobs = readLs<RenderedVideoJob[]>(LS_JOBS, []);
     const nextRaw = rawJobs.filter((j) => j.id !== jobId);
@@ -1125,6 +1160,11 @@ export const serverlessStudioApi = {
   },
 
   async clearAllJobs() {
+    const rawJobs = readLs<RenderedVideoJob[]>(LS_JOBS, []);
+    markAllCloudVaultJobsDismissedLocally([
+      ...rawJobs.map((j) => j.id),
+      ...Array.from(inMemoryBlobs.keys()),
+    ]);
     inMemoryBlobs.clear();
     await clearAllPersistedRenderedVideosAndCheckpoints();
     writeLs(LS_JOBS, []);

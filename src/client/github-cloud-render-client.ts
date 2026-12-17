@@ -197,6 +197,83 @@ export function untrackPendingGitHubCloudJob(jobId: string): void {
   writePendingGitHubCloudJobs(remaining);
 }
 
+const LS_DISMISSED_GH_CLOUD_JOBS = "isauto_dismissed_gh_cloud_jobs_v1";
+const DISMISSED_CLOUD_JOB_TTL_MS = 7 * 24 * 3600 * 1000; // 7 days (> 72h vault sync window)
+
+interface DismissedCloudVaultState {
+  ids: Record<string, number>;
+  dismissedAllBeforeTs: number;
+}
+
+function readDismissedCloudVaultState(): DismissedCloudVaultState {
+  if (typeof localStorage === "undefined") {
+    return { ids: {}, dismissedAllBeforeTs: 0 };
+  }
+  try {
+    const raw = localStorage.getItem(LS_DISMISSED_GH_CLOUD_JOBS);
+    if (!raw) return { ids: {}, dismissedAllBeforeTs: 0 };
+    const parsed = JSON.parse(raw);
+    const cutoff = Date.now() - DISMISSED_CLOUD_JOB_TTL_MS;
+    const cleanIds: Record<string, number> = {};
+    if (parsed?.ids && typeof parsed.ids === "object") {
+      for (const [k, v] of Object.entries(parsed.ids)) {
+        const ts = Number(v || 0);
+        if (k && ts > cutoff) cleanIds[k] = ts;
+      }
+    }
+    const rawBefore = Number(parsed?.dismissedAllBeforeTs || 0);
+    return {
+      ids: cleanIds,
+      dismissedAllBeforeTs: rawBefore > cutoff ? rawBefore : 0,
+    };
+  } catch {
+    return { ids: {}, dismissedAllBeforeTs: 0 };
+  }
+}
+
+function writeDismissedCloudVaultState(state: DismissedCloudVaultState): void {
+  if (typeof localStorage === "undefined") return;
+  try {
+    localStorage.setItem(LS_DISMISSED_GH_CLOUD_JOBS, JSON.stringify(state));
+  } catch {}
+}
+
+export function markCloudVaultJobDismissedLocally(jobId: string): void {
+  if (!jobId) return;
+  untrackPendingGitHubCloudJob(jobId);
+  const state = readDismissedCloudVaultState();
+  state.ids[jobId] = Date.now();
+  writeDismissedCloudVaultState(state);
+}
+
+export function markAllCloudVaultJobsDismissedLocally(jobIds?: string[]): void {
+  writePendingGitHubCloudJobs([]);
+  const state = readDismissedCloudVaultState();
+  const now = Date.now();
+  state.dismissedAllBeforeTs = Math.max(state.dismissedAllBeforeTs, now);
+  if (Array.isArray(jobIds)) {
+    for (const id of jobIds) {
+      if (id) state.ids[id] = now;
+    }
+  }
+  writeDismissedCloudVaultState(state);
+}
+
+export function isCloudVaultJobDismissedLocally(jobId: string, completedAt?: number): boolean {
+  if (!jobId) return false;
+  const state = readDismissedCloudVaultState();
+  if (state.ids[jobId]) return true;
+  if (
+    state.dismissedAllBeforeTs > 0 &&
+    typeof completedAt === "number" &&
+    completedAt > 0 &&
+    completedAt <= state.dismissedAllBeforeTs
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function ghHeaders(token: string): Record<string, string> {
   return {
     Accept: "application/vnd.github+json",
@@ -579,15 +656,51 @@ async function downloadVaultBinaryPartsAsBlob(params: {
   for (let i = 0; i < params.partPaths.length; i++) {
     if (params.abortSignal?.aborted) throw new Error("RENDER_ABORTED");
     const rel = params.partPaths[i].replace(/^\/+/, "");
-    const url = `https://raw.githubusercontent.com/${params.repo}/${CLOUD_RENDER_VAULT_BRANCH}/${rel}?t=${Date.now()}`;
-    const res = await fetch(url, {
-      cache: "no-store",
-      signal: params.abortSignal,
-    });
-    if (!res.ok) {
-      throw new Error(`Грешка при изтегляне на облачния видео сегмент ${i + 1} (HTTP ${res.status}).`);
+    let partBuf: ArrayBuffer | null = null;
+    let lastErr = `Грешка при изтегляне на облачния видео сегмент ${i + 1}.`;
+
+    // Retry up to 4 times with backoff so transient raw.githubusercontent.com CDN 404 lag
+    // immediately after api.github.com announces job.json (or mobile network drops) never fails at 96%!
+    for (let attempt = 0; attempt < 4; attempt++) {
+      if (params.abortSignal?.aborted) throw new Error("RENDER_ABORTED");
+      const url = `https://raw.githubusercontent.com/${params.repo}/${CLOUD_RENDER_VAULT_BRANCH}/${rel}?t=${Date.now()}&a=${attempt}`;
+      try {
+        const res = await fetchWithTimeout(
+          url,
+          { cache: "no-store" },
+          60_000,
+          params.abortSignal,
+        );
+        if (res.ok) {
+          partBuf = await res.arrayBuffer();
+          break;
+        }
+        lastErr = `Грешка при изтегляне на облачния видео сегмент ${i + 1} (HTTP ${res.status}).`;
+      } catch (err: any) {
+        if (err?.message === "RENDER_ABORTED" || params.abortSignal?.aborted) {
+          throw new Error("RENDER_ABORTED");
+        }
+        lastErr = err?.message || lastErr;
+      }
+      if (attempt < 3) {
+        await new Promise<void>((resolve) => {
+          const tid = globalThis.setTimeout(resolve, 900 * (attempt + 1));
+          params.abortSignal?.addEventListener(
+            "abort",
+            () => {
+              globalThis.clearTimeout(tid);
+              resolve();
+            },
+            { once: true },
+          );
+        });
+      }
     }
-    buffers.push(await res.arrayBuffer());
+
+    if (!partBuf) {
+      throw new Error(lastErr);
+    }
+    buffers.push(partBuf);
     params.onPartProgress?.(i + 1, params.partPaths.length);
   }
   return new Blob(buffers, { type: params.mimeType });
@@ -637,9 +750,46 @@ export async function pollGitHubCloudRenderJobToCompletion(params: {
       }
     }
 
+    // Also check if App.tsx background vault sync already pulled this finished job into IndexedDB!
+    const cachedVault = await getPersistedRenderedVideoById(jobId).catch(() => null);
+    if (cachedVault?.videoBlob && cachedVault.videoBlob.size > 0 && cachedVault.job?.status === "completed") {
+      untrackPendingGitHubCloudJob(jobId);
+      const videoUrl = cachedVault.videoUrl || URL.createObjectURL(cachedVault.videoBlob);
+      const coverUrl =
+        cachedVault.coverUrl ||
+        (cachedVault.coverBlob ? URL.createObjectURL(cachedVault.coverBlob) : undefined);
+      const hydratedJob: RenderedVideoJob = {
+        ...cachedVault.job,
+        status: "completed",
+        progress: 100,
+        videoUrl,
+        coverUrl,
+        cloudProvider: "github_actions",
+      };
+      const sizeMb = Math.round((cachedVault.videoBlob.size / (1024 * 1024)) * 100) / 100;
+      return {
+        job: hydratedJob,
+        result: {
+          jobId: hydratedJob.id,
+          blob: cachedVault.videoBlob,
+          url: videoUrl,
+          coverBlob: cachedVault.coverBlob || undefined,
+          coverUrl,
+          ext: "mp4",
+          fps: hydratedJob.fps || 60,
+          durationSec: hydratedJob.durationSec || 12,
+          sizeMb,
+          clipsRenderedCount: params.clipsCountHint || 1,
+          hadHumanSpeech: Boolean(params.hadHumanSpeechHint),
+          hadCarSound: Boolean(params.hadCarSoundHint),
+          ttsLabel: hydratedJob.ttsEngineUsed || "24/7 Облачен 60 FPS Рендер",
+        },
+      };
+    }
+
     const elapsedMs = Date.now() - startedPollAt;
     const effectiveMaxWaitMs = sawActiveCloudRunner
-      ? Math.max(baseMaxWaitMs, 10 * 60 * 1000)
+      ? Math.max(baseMaxWaitMs, 12 * 60 * 1000)
       : baseMaxWaitMs;
     if (elapsedMs >= effectiveMaxWaitMs) {
       throw new Error("CLOUD_RENDER_POLL_TIMEOUT");
@@ -738,23 +888,30 @@ export async function pollGitHubCloudRenderJobToCompletion(params: {
   }
 
   params.onProgress?.(96, "Изтеглям готовото 60 FPS MP4 видео от 24/7 облака и го запазвам на устройството...");
-  const videoBlob = await downloadVaultBinaryPartsAsBlob({
-    repo,
-    partPaths: completedRecord.videoPartPaths,
-    mimeType: "video/mp4",
-    abortSignal: params.abortSignal,
-    onPartProgress: (done, total) => {
-      if (total > 1) {
-        params.onProgress?.(
-          96 + Math.min(3, Math.round((done / total) * 3)),
-          `Изтеглям облачен видео сегмент ${done}/${total}...`,
-        );
-      }
-    },
-  });
+  const existingLocal = await getPersistedRenderedVideoById(jobId).catch(() => null);
+  const videoBlob =
+    existingLocal?.videoBlob && existingLocal.videoBlob.size > 0
+      ? existingLocal.videoBlob
+      : await downloadVaultBinaryPartsAsBlob({
+          repo,
+          partPaths: completedRecord.videoPartPaths,
+          mimeType: "video/mp4",
+          abortSignal: params.abortSignal,
+          onPartProgress: (done, total) => {
+            if (total > 1) {
+              params.onProgress?.(
+                96 + Math.min(3, Math.round((done / total) * 3)),
+                `Изтеглям облачен видео сегмент ${done}/${total}...`,
+              );
+            }
+          },
+        });
 
-  let coverBlob: Blob | undefined;
-  if (completedRecord.coverPath) {
+  let coverBlob: Blob | undefined =
+    existingLocal?.coverBlob && existingLocal.coverBlob.size > 0
+      ? existingLocal.coverBlob
+      : undefined;
+  if (!coverBlob && completedRecord.coverPath) {
     try {
       coverBlob = await downloadVaultBinaryPartsAsBlob({
         repo,
@@ -765,37 +922,41 @@ export async function pollGitHubCloudRenderJobToCompletion(params: {
     } catch {}
   }
 
-  const videoUrl = URL.createObjectURL(videoBlob);
-  const coverUrl = coverBlob ? URL.createObjectURL(coverBlob) : undefined;
-  const finishedJob: RenderedVideoJob = {
+  const baseFinishedJob: RenderedVideoJob = {
     ...completedRecord.job,
     status: "completed",
     progress: 100,
-    videoUrl,
-    coverUrl,
     cloudProvider: "github_actions",
   };
 
-  await saveRenderedVideoToVault({
-    source:
-      finishedJob.id.startsWith("clip_job_") || finishedJob.id.startsWith("pres_gh_")
-        ? "clip_director"
-        : "photo_studio",
-    job: finishedJob,
-    videoBlob,
-    coverBlob,
-  });
+  const saved =
+    existingLocal?.videoBlob && existingLocal.videoBlob.size > 0
+      ? existingLocal
+      : await saveRenderedVideoToVault({
+          source:
+            baseFinishedJob.id.startsWith("clip_job_") || baseFinishedJob.id.startsWith("pres_gh_")
+              ? "clip_director"
+              : "photo_studio",
+          job: baseFinishedJob,
+          videoBlob,
+          coverBlob,
+        });
+  const finishedJob: RenderedVideoJob = {
+    ...baseFinishedJob,
+    videoUrl: saved.videoUrl,
+    coverUrl: saved.coverUrl,
+  };
   untrackPendingGitHubCloudJob(jobId);
 
-  const sizeMb = Math.round((videoBlob.size / (1024 * 1024)) * 100) / 100;
+  const sizeMb = Math.round((saved.videoBlob.size / (1024 * 1024)) * 100) / 100;
   return {
     job: finishedJob,
     result: {
       jobId: finishedJob.id,
-      blob: videoBlob,
-      url: videoUrl,
-      coverBlob,
-      coverUrl,
+      blob: saved.videoBlob,
+      url: saved.videoUrl,
+      coverBlob: saved.coverBlob || undefined,
+      coverUrl: saved.coverUrl,
       ext: "mp4",
       fps: finishedJob.fps || 60,
       durationSec: finishedJob.durationSec || 12,
@@ -1256,7 +1417,7 @@ export async function submitDetachedGitHubCloudPhotoRender(params: {
     repo,
     token,
     jobId,
-    maxWaitMs: params.maxWaitMs ?? (token ? 180_000 : 210_000),
+    maxWaitMs: params.maxWaitMs ?? (token ? 360_000 : 480_000),
     abortSignal: params.abortSignal,
     onProgress: params.onProgress,
   });
@@ -1294,13 +1455,18 @@ export async function syncCompletedGitHubCloudRendersToVault(
     if (!summary?.jobId || !Array.isArray(summary.videoPartPaths) || summary.videoPartPaths.length === 0) {
       continue;
     }
+    const isPending = pendingIds.has(summary.jobId);
     const isOursOrRecent =
-      pendingIds.has(summary.jobId) || Number(summary.completedAt || 0) >= recentCutoff;
+      isPending || Number(summary.completedAt || 0) >= recentCutoff;
     if (!isOursOrRecent) continue;
 
+    if (!isPending && isCloudVaultJobDismissedLocally(summary.jobId, Number(summary.completedAt || 0))) {
+      continue;
+    }
+
     const alreadyInVault = await getPersistedRenderedVideoById(summary.jobId).catch(() => null);
-    if (alreadyInVault?.videoBlob) {
-      if (pendingIds.has(summary.jobId)) {
+    if (alreadyInVault?.videoBlob && alreadyInVault.videoBlob.size > 0) {
+      if (isPending) {
         untrackPendingGitHubCloudJob(summary.jobId);
       }
       continue;
@@ -1356,12 +1522,10 @@ export async function syncCompletedGitHubCloudRendersToVault(
         ...baseJob,
         status: "completed",
         progress: 100,
-        videoUrl: URL.createObjectURL(videoBlob),
-        coverUrl: coverBlob ? URL.createObjectURL(coverBlob) : undefined,
         cloudProvider: "github_actions",
       };
 
-      await saveRenderedVideoToVault({
+      const saved = await saveRenderedVideoToVault({
         source:
           hydratedJob.id.startsWith("clip_job_") || hydratedJob.id.startsWith("pres_gh_")
             ? "clip_director"
@@ -1371,7 +1535,7 @@ export async function syncCompletedGitHubCloudRendersToVault(
         coverBlob,
       });
       untrackPendingGitHubCloudJob(summary.jobId);
-      newlySynced.push(hydratedJob);
+      newlySynced.push(saved.job);
     } catch {
       // Leave in pending list for next retry if network interrupted mid-download
     }
@@ -1702,12 +1866,12 @@ export async function pollGitHubCloudPresenterJobToCompletion(params: {
 
     // Also check if background vault sync in App.tsx already pulled this job into IndexedDB!
     const cachedVault = await getPersistedRenderedVideoById(jobId).catch(() => null);
-    if (cachedVault?.videoBlob && cachedVault.job?.status === "completed") {
+    if (cachedVault?.videoBlob && cachedVault.videoBlob.size > 0 && cachedVault.job?.status === "completed") {
       untrackPendingGitHubCloudJob(jobId);
-      const videoUrl = URL.createObjectURL(cachedVault.videoBlob);
-      const coverUrl = cachedVault.coverBlob
-        ? URL.createObjectURL(cachedVault.coverBlob)
-        : undefined;
+      const videoUrl = cachedVault.videoUrl || URL.createObjectURL(cachedVault.videoBlob);
+      const coverUrl =
+        cachedVault.coverUrl ||
+        (cachedVault.coverBlob ? URL.createObjectURL(cachedVault.coverBlob) : undefined);
       const srtText = vaultRecord?.srtText || "";
       const srtUrl = srtText
         ? URL.createObjectURL(new Blob([srtText], { type: "text/plain;charset=utf-8" }))
@@ -1843,23 +2007,27 @@ export async function pollGitHubCloudPresenterJobToCompletion(params: {
   // Reuse cached IndexedDB blob if App.tsx background sync already finished downloading it
   const existingLocal = await getPersistedRenderedVideoById(jobId).catch(() => null);
   const videoBlob =
-    existingLocal?.videoBlob ??
-    (await downloadVaultBinaryPartsAsBlob({
-      repo,
-      partPaths: completedRecord.videoPartPaths,
-      mimeType: "video/mp4",
-      abortSignal: params.abortSignal,
-      onPartProgress: (done, total) => {
-        if (total > 1) {
-          params.onProgress?.(
-            96 + Math.min(3, Math.round((done / total) * 3)),
-            `Изтеглям облачен видео сегмент ${done}/${total}...`,
-          );
-        }
-      },
-    }));
+    existingLocal?.videoBlob && existingLocal.videoBlob.size > 0
+      ? existingLocal.videoBlob
+      : await downloadVaultBinaryPartsAsBlob({
+          repo,
+          partPaths: completedRecord.videoPartPaths,
+          mimeType: "video/mp4",
+          abortSignal: params.abortSignal,
+          onPartProgress: (done, total) => {
+            if (total > 1) {
+              params.onProgress?.(
+                96 + Math.min(3, Math.round((done / total) * 3)),
+                `Изтеглям облачен видео сегмент ${done}/${total}...`,
+              );
+            }
+          },
+        });
 
-  let coverBlob: Blob | undefined = existingLocal?.coverBlob ?? undefined;
+  let coverBlob: Blob | undefined =
+    existingLocal?.coverBlob && existingLocal.coverBlob.size > 0
+      ? existingLocal.coverBlob
+      : undefined;
   if (!coverBlob && completedRecord.coverPath) {
     try {
       coverBlob = await downloadVaultBinaryPartsAsBlob({
@@ -1871,40 +2039,42 @@ export async function pollGitHubCloudPresenterJobToCompletion(params: {
     } catch {}
   }
 
-  const videoUrl = URL.createObjectURL(videoBlob);
-  const coverUrl = coverBlob ? URL.createObjectURL(coverBlob) : undefined;
   const srtText = completedRecord.srtText || "";
   const srtUrl = srtText
     ? URL.createObjectURL(new Blob([srtText], { type: "text/plain;charset=utf-8" }))
     : undefined;
 
-  const finishedJob: RenderedVideoJob = {
+  const baseFinishedJob: RenderedVideoJob = {
     ...completedRecord.job,
     status: "completed",
     progress: 100,
-    videoUrl,
-    coverUrl,
     cloudProvider: "github_actions",
   };
 
-  if (!existingLocal?.videoBlob) {
-    await saveRenderedVideoToVault({
-      source: "clip_director",
-      job: finishedJob,
-      videoBlob,
-      coverBlob,
-    });
-  }
+  const saved =
+    existingLocal?.videoBlob && existingLocal.videoBlob.size > 0
+      ? existingLocal
+      : await saveRenderedVideoToVault({
+          source: "clip_director",
+          job: baseFinishedJob,
+          videoBlob,
+          coverBlob,
+        });
+  const finishedJob: RenderedVideoJob = {
+    ...baseFinishedJob,
+    videoUrl: saved.videoUrl,
+    coverUrl: saved.coverUrl,
+  };
   untrackPendingGitHubCloudJob(jobId);
 
   return {
     job: finishedJob,
     result: {
       jobId: finishedJob.id,
-      videoUrl,
-      videoBlob,
+      videoUrl: saved.videoUrl,
+      videoBlob: saved.videoBlob,
       videoMimeType: "video/mp4",
-      coverUrl,
+      coverUrl: saved.coverUrl,
       srtUrl,
       srtText,
       qaReport: completedRecord.qaReport,

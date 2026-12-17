@@ -20,8 +20,15 @@ import {
   selectActiveSubtitlePhraseAndWord,
   type SubtitlePhraseGroup,
 } from "../shared/acoustic-subtitle-aligner.js";
-import { fetchAndCachePhoto } from "./photo-classifier.js";
-import { formatBulgarianVideoAddress, formatShortZoneBadge } from "../shared/photo-shot-tags.js";
+import {
+  classifyCarPhotosExactWithGeminiVision,
+  fetchAndCachePhoto,
+} from "./photo-classifier.js";
+import {
+  formatBulgarianVideoAddress,
+  formatShortZoneBadge,
+  PHOTO_SHOT_LABELS_BG,
+} from "../shared/photo-shot-tags.js";
 import { calculateCarLeasingQuote } from "../shared/leasing-calculator.js";
 import {
   mixHalalNaturalAudioIntoNarration,
@@ -63,6 +70,7 @@ interface TimelineShot {
   endSec: number;
   motionPreset: number;
   segmentLabel: string;
+  customBadgeBg?: string;
 }
 
 function drawRoundedRect(
@@ -372,7 +380,7 @@ export function renderVideoFrame(params: {
   const zoneTagText = formatShortZoneBadge(
     shot.zone,
     shot.slide.photo.shotTag,
-    shot.slide.photo.exactBadgeBg,
+    shot.customBadgeBg || shot.slide.photo.exactBadgeBg,
   );
   const shortTitle = car.title.split("/").slice(0, 2).join(" • ").trim();
 
@@ -1076,8 +1084,8 @@ export async function renderCarCommercialVideo(
     onProgress?.(job);
 
     // Step 2: Load & pre-blur all referenced photos once in memory
-    const activePhotos = car.photos.filter((p) => !p.excluded);
-    const photoMap = new Map<string, ClassifiedPhoto>(activePhotos.map((p) => [p.id, p]));
+    let workingPhotos: ClassifiedPhoto[] = car.photos.map((p) => ({ ...p }));
+    const rawBufCache = new Map<string, Buffer>();
     const slideCache = new Map<string, PreparedSlide>();
 
     let ghPagesBundlePhotosPromise: Promise<Record<string, string>> | null = null;
@@ -1109,9 +1117,9 @@ export async function renderCarCommercialVideo(
       return m ? Buffer.from(m[1], "base64") : null;
     };
 
-    const preparePhoto = async (photo: ClassifiedPhoto): Promise<PreparedSlide> => {
-      const existing = slideCache.get(photo.id);
-      if (existing) return existing;
+    const resolvePhotoRawBuffer = async (photo: ClassifiedPhoto): Promise<Buffer> => {
+      const cached = rawBufCache.get(photo.id);
+      if (cached) return cached;
 
       let buf: Buffer;
       const inlineDataBuf = photo.url ? decodeDataImageUri(photo.url) : null;
@@ -1138,6 +1146,75 @@ export async function renderCarCommercialVideo(
           buf = await fetchFromOriginOrBundle();
         }
       }
+      rawBufCache.set(photo.id, buf);
+      return buf;
+    };
+
+    // Auto-verify unverified listing photos with Gemini HD Vision when API key is configured
+    // so every spoken detail matches its exact photographed counterpart even without manual pre-analysis!
+    const serverGeminiKey = String(settings.geminiApiKey || process.env.GEMINI_API_KEY || "").trim();
+    const unverifiedActive = workingPhotos.filter((p) => !p.excluded && !p.visionVerified);
+    if (
+      unverifiedActive.length > 0 &&
+      serverGeminiKey.length >= 12 &&
+      !serverGeminiKey.includes("••••")
+    ) {
+      try {
+        job.stageMessage = `AI разпознаване на детайлите по ${unverifiedActive.length} снимки за 1:1 синхрон...`;
+        onProgress?.(job);
+        const entries: Array<{ id: string; buffer: Buffer }> = [];
+        await Promise.all(
+          unverifiedActive.map(async (p) => {
+            try {
+              const buf = await resolvePhotoRawBuffer(p);
+              if (buf.length > 500) entries.push({ id: p.id, buffer: buf });
+            } catch {}
+          }),
+        );
+        if (entries.length > 0) {
+          const exactMap = await classifyCarPhotosExactWithGeminiVision(entries, serverGeminiKey);
+          if (exactMap.size > 0) {
+            workingPhotos = workingPhotos.map((p) => {
+              const hit = exactMap.get(p.id);
+              if (!hit) return p;
+              const effectiveZone = p.manualOverride ? p.zone : hit.zone;
+              const tagMatchesZone =
+                (effectiveZone === "exterior" && hit.shotTag.startsWith("ext_")) ||
+                (effectiveZone === "interior" && hit.shotTag.startsWith("int_"));
+              const nextTag = tagMatchesZone
+                ? hit.shotTag
+                : p.shotTag || (effectiveZone === "interior" ? "int_detail" : "ext_front_34");
+              return {
+                ...p,
+                zone: effectiveZone,
+                zoneConfidence: p.manualOverride ? p.zoneConfidence : 0.98,
+                shotTag: nextTag,
+                shotLabelBg: PHOTO_SHOT_LABELS_BG[nextTag],
+                exactBadgeBg: formatShortZoneBadge(effectiveZone, nextTag, hit.exactBadgeBg),
+                ...(hit.visualDescriptionBg ? { visualDescriptionBg: hit.visualDescriptionBg } : {}),
+                ...(hit.secondaryShotTags?.length ? { secondaryShotTags: hit.secondaryShotTags } : {}),
+                ...(hit.visibleFeaturesBg?.length ? { visibleFeaturesBg: hit.visibleFeaturesBg } : {}),
+                zoneReason: hit.visualDescriptionBg
+                  ? `Gemini Vision: ${hit.visualDescriptionBg}`
+                  : `Gemini Vision: ${hit.exactBadgeBg}`,
+                visionVerified: true,
+              };
+            });
+          }
+        }
+      } catch {
+        // Graceful fallback to existing CLIP/metadata photo tags
+      }
+    }
+
+    const activePhotos = workingPhotos.filter((p) => !p.excluded);
+    const photoMap = new Map<string, ClassifiedPhoto>(activePhotos.map((p) => [p.id, p]));
+
+    const preparePhoto = async (photo: ClassifiedPhoto): Promise<PreparedSlide> => {
+      const existing = slideCache.get(photo.id);
+      if (existing) return existing;
+
+      const buf = await resolvePhotoRawBuffer(photo);
 
       const sharpPng = await sharp(buf)
         .resize({ width: 1600, height: 1600, fit: "inside", withoutEnlargement: true })
@@ -1165,29 +1242,72 @@ export async function renderCarCommercialVideo(
 
     // Build clause-level & feature-matched Exterior <-> Interior shot timeline locked to wordTimings
     const syncedSlots = buildClauseSyncedShotTimeline(
-      car,
+      { photos: workingPhotos },
       narration.timedSegments,
       narration.wordTimings,
     );
     const shots: TimelineShot[] = [];
+    const failedPhotoIds = new Set<string>();
     let globalShotCounter = 0;
 
+    const preparePhotoSafe = async (photo: ClassifiedPhoto): Promise<PreparedSlide | null> => {
+      if (failedPhotoIds.has(photo.id)) return null;
+      try {
+        return await preparePhoto(photo);
+      } catch (photoErr: any) {
+        failedPhotoIds.add(photo.id);
+        console.warn(
+          `[video-renderer] Пропускам невалидна/недостъпна снимка ${photo.id}:`,
+          photoErr?.message || photoErr,
+        );
+        return null;
+      }
+    };
+
+    const resolveFallbackSlide = async (preferredZone: PhotoZone): Promise<PreparedSlide | null> => {
+      const sameZone = activePhotos.filter(
+        (cand) => cand.zone === preferredZone && !failedPhotoIds.has(cand.id),
+      );
+      const otherZone = activePhotos.filter(
+        (cand) => cand.zone !== preferredZone && !failedPhotoIds.has(cand.id),
+      );
+      for (const cand of [...sameZone, ...otherZone]) {
+        const prepared = await preparePhotoSafe(cand);
+        if (prepared) return prepared;
+      }
+      return null;
+    };
+
     for (const slot of syncedSlots) {
-      const p = photoMap.get(slot.photoId);
-      if (!p) continue;
-      const slide = await preparePhoto(p);
+      const primary = photoMap.get(slot.photoId);
+      let slide = primary ? await preparePhotoSafe(primary) : null;
+      if (!slide) {
+        slide = await resolveFallbackSlide(slot.zone);
+      }
+      if (!slide) continue;
       shots.push({
         slide,
-        zone: slot.zone,
+        zone: slide.photo.zone || slot.zone,
         startSec: slot.startSec,
         endSec: slot.endSec,
         motionPreset: globalShotCounter++,
         segmentLabel: slot.segmentLabel,
+        ...(slot.customBadgeBg ? { customBadgeBg: slot.customBadgeBg } : {}),
       });
     }
 
     if (shots.length === 0) {
       throw new Error("Няма налични снимки за рендиране на видеото.");
+    }
+    // Guarantee zero black-frame time gaps even if any slot failed to prepare
+    shots[0].startSec = 0;
+    for (let i = 1; i < shots.length; i++) {
+      if (Math.abs(shots[i].startSec - shots[i - 1].endSec) > 0.001) {
+        shots[i].startSec = shots[i - 1].endSec;
+      }
+      if (shots[i].endSec < shots[i].startSec + 0.1) {
+        shots[i].endSec = shots[i].startSec + 0.1;
+      }
     }
     shots[shots.length - 1].endSec = exactDurationSec;
 
@@ -1209,7 +1329,7 @@ export async function renderCarCommercialVideo(
           environment: s.slide.photo.environment,
         })),
         config: halalCfg,
-        photos: car.photos,
+        photos: workingPhotos,
         contextText: `${car.title || ""} ${car.description || ""}`,
       });
       await writeWavAndMp3Master({
@@ -1328,11 +1448,30 @@ export async function renderCarCommercialVideo(
       );
 
       let stderrTail = "";
+      let ffExited = false;
+      let wakeDrainWaiter: (() => void) | null = null;
+      const markFfExited = () => {
+        ffExited = true;
+        if (wakeDrainWaiter) {
+          const fn = wakeDrainWaiter;
+          wakeDrainWaiter = null;
+          fn();
+        }
+      };
+
       ff.stderr.on("data", (chunk) => {
         stderrTail = (stderrTail + chunk.toString()).slice(-1200);
       });
-      ff.on("error", reject);
+      ff.stdin.on("error", () => {
+        // Prevent uncaught EPIPE / ERR_STREAM_DESTROYED crashes if FFmpeg terminates early
+        markFfExited();
+      });
+      ff.on("error", (err) => {
+        markFfExited();
+        reject(err);
+      });
       ff.on("close", (code) => {
+        markFfExited();
         if (code === 0) resolve();
         else reject(new Error(`FFmpeg завърши с код ${code}: ${stderrTail}`));
       });
@@ -1340,6 +1479,7 @@ export async function renderCarCommercialVideo(
       const pumpFrames = async () => {
         try {
           for (let f = 0; f < totalFrames; f++) {
+            if (ffExited || ff.stdin.destroyed) break;
             const t = f / FPS;
             renderVideoFrame({
               ctx,
@@ -1355,9 +1495,24 @@ export async function renderCarCommercialVideo(
             });
 
             const rawRgba = canvas.data();
+            if (ffExited || ff.stdin.destroyed) break;
             const canContinue = ff.stdin.write(rawRgba);
-            if (!canContinue) {
-              await new Promise<void>((r) => ff.stdin.once("drain", r));
+            if (!canContinue && !ffExited) {
+              await new Promise<void>((r) => {
+                if (ffExited || ff.stdin.destroyed) {
+                  r();
+                  return;
+                }
+                const onDrain = () => {
+                  wakeDrainWaiter = null;
+                  r();
+                };
+                wakeDrainWaiter = () => {
+                  ff.stdin.removeListener("drain", onDrain);
+                  r();
+                };
+                ff.stdin.once("drain", onDrain);
+              });
             }
 
             if (f % FPS === 0 || f === totalFrames - 1) {
@@ -1366,10 +1521,16 @@ export async function renderCarCommercialVideo(
               onProgress?.(job);
             }
           }
-          ff.stdin.end();
+          if (!ffExited && !ff.stdin.destroyed) {
+            ff.stdin.end();
+          }
         } catch (err) {
-          ff.kill("SIGKILL");
-          reject(err);
+          if (!ffExited) {
+            try {
+              ff.kill("SIGKILL");
+            } catch {}
+            reject(err);
+          }
         }
       };
 

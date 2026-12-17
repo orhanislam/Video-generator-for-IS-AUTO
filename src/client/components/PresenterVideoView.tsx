@@ -311,6 +311,8 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
     document.addEventListener("visibilitychange", onVis);
     return () => {
       document.removeEventListener("visibilitychange", onVis);
+      cloudReconnectAbortRef.current?.abort();
+      activeCloudJobIdRef.current = null;
     };
   }, [effectiveGhToken, settings?.githubCloudRenderRepo]);
 
@@ -1535,6 +1537,10 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
           activeCloudJobIdRef.current
             ? "ℹ️ Изчакването е затворено, но задачата продължава на 24/7 сървъра."
             : "⏹️ Обработката беше спряна.",
+        );
+      } else if (err?.message === "CLOUD_RENDER_POLL_TIMEOUT") {
+        onNotify?.(
+          "☁️ 24/7 Облачният сървър все още обработва презентацията — можеш спокойно да затвориш Safari, видеото ще се изтегли автоматично веднага щом приключи!",
         );
       } else {
         setErrorMsg(err?.message || "Грешка при рендирането на видеото.");
