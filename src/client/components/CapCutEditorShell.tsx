@@ -661,9 +661,13 @@ export const CapCutEditorShell: React.FC<CapCutEditorShellProps> = ({
       {/* 2. Main Visual Workspace: Always-visible Video Stage + Desktop Side Inspector Drawer */}
       <div className="cc-workspace">
         <div className="cc-stage-area">
-          {stageFloatingLeft && <div className="cc-stage-float-left">{stageFloatingLeft}</div>}
-          {stageFloatingRight && <div className="cc-stage-float-right">{stageFloatingRight}</div>}
-          {stage}
+          {(stageFloatingLeft || stageFloatingRight) && (
+            <div className="cc-stage-meta-bar">
+              {stageFloatingLeft && <div className="cc-stage-float-left">{stageFloatingLeft}</div>}
+              {stageFloatingRight && <div className="cc-stage-float-right">{stageFloatingRight}</div>}
+            </div>
+          )}
+          <div className="cc-stage-frame-wrap">{stage}</div>
         </div>
 
         {/* Sleek CapCut Drawer: Side Panel on Desktop (>= 960px), Slide-up Bottom Sheet on Mobile */}

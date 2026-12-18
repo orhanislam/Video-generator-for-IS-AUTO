@@ -615,6 +615,7 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
       durationSec={totalDurationSec}
       currentTimeSec={currentTimeSec}
       isPlaying={isPlaying}
+      initialPxPerSec={78}
       onSeek={(t) => props.onSeek(t)}
       timelineKey={car.id}
       onEmptyTrackTap={() => setExplicitSelection(false)}
@@ -645,8 +646,10 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
               const ph = photoById.get(slot.photoId);
               const thumb = ph ? getThumbSrc(ph) : "";
               const left = halfW + slot.startSec * pxPerSec;
-              const dur = Math.max(0.25, slot.endSec - slot.startSec);
-              const width = Math.max(40, dur * pxPerSec - 2);
+              const dur = Math.max(0.05, slot.endSec - slot.startSec);
+              const nextStartSec = idx + 1 < slots.length ? slots[idx + 1].startSec : slot.endSec;
+              const maxNonOverlapPx = Math.max(8, (nextStartSec - slot.startSec) * pxPerSec - 2);
+              const width = Math.min(maxNonOverlapPx, Math.max(8, dur * pxPerSec - 2));
               const isSelected = explicitSelection && idx === safeIdx;
               const isActiveNow =
                 currentTimeSec >= slot.startSec &&
@@ -687,9 +690,9 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
                     <div className="cc-clip-scrim" />
                     <div className="cc-clip-top">
                       <span>#{idx + 1}</span>
-                      <span className="cc-clip-dur">{dur.toFixed(1)}s</span>
+                      {width >= 52 && <span className="cc-clip-dur">{dur.toFixed(1)}s</span>}
                     </div>
-                    <div className="cc-clip-bottom">{shortBadge}</div>
+                    {width >= 36 && <div className="cc-clip-bottom">{shortBadge}</div>}
                   </div>
 
                   {isSelected && canDragRight && (
@@ -717,8 +720,10 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
           <div className="cc-track-row sub-track">
             {slots.map((slot, idx) => {
               const left = halfW + slot.startSec * pxPerSec;
-              const dur = Math.max(0.25, slot.endSec - slot.startSec);
-              const width = Math.max(40, dur * pxPerSec - 2);
+              const dur = Math.max(0.05, slot.endSec - slot.startSec);
+              const nextStartSec = idx + 1 < slots.length ? slots[idx + 1].startSec : slot.endSec;
+              const maxNonOverlapPx = Math.max(8, (nextStartSec - slot.startSec) * pxPerSec - 2);
+              const width = Math.min(maxNonOverlapPx, Math.max(8, dur * pxPerSec - 2));
               const isSelected = explicitSelection && idx === safeIdx;
               const isActiveNow =
                 currentTimeSec >= slot.startSec &&
@@ -734,7 +739,7 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
                   ]
                     .filter(Boolean)
                     .join(" ")}
-                  style={{ left, width, top: 2, bottom: 2 }}
+                  style={{ left, width, top: 2, bottom: 2, padding: width < 38 ? "0 4px" : "0 8px" }}
                   onClick={(e) => {
                     e.stopPropagation();
                     setExplicitSelection(true);
@@ -742,7 +747,7 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
                   }}
                 >
                   <span className="cc-sub-idx">Т{idx + 1}</span>
-                  <span className="cc-sub-text">{slot.spokenClause}</span>
+                  {width >= 44 && <span className="cc-sub-text">{slot.spokenClause}</span>}
                 </div>
               );
             })}

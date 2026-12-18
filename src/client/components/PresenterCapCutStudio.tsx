@@ -704,8 +704,13 @@ export const PresenterCapCutStudio: React.FC<PresenterCapCutStudioProps> = (prop
           <div className="cc-track-row" style={{ height: subsTrackHeight }}>
             {cues.map((cue, idx) => {
               const left = halfW + cue.startSec * pxPerSec;
-              const width = Math.max(36, (cue.endSec - cue.startSec) * pxPerSec);
               const lane = laneLayout.laneByCueId[cue.id] ?? 0;
+              const rawW = Math.max(12, (cue.endSec - cue.startSec) * pxPerSec - 2);
+              const nextSameLane = cues.slice(idx + 1).find((c2) => (laneLayout.laneByCueId[c2.id] ?? 0) === lane);
+              const maxNonOverlapPx = nextSameLane
+                ? Math.max(12, (nextSameLane.startSec - cue.startSec) * pxPerSec - 2)
+                : rawW;
+              const width = Math.min(maxNonOverlapPx, rawW);
               const top = 3 + lane * (LANE_H + LANE_GAP);
               const isSelected = cue.id === selectedCueId;
               const isActiveNow = cue.id === activeCueId;

@@ -84,16 +84,23 @@ assert.ok(
 );
 console.log("  ✓ 5. ClipCapCutStudio live preview, filmstrip timeline, and modals verified");
 
-// 6. Verify CapCut CSS design system tokens & responsive mobile drawer rules exist
+// 6. Verify CapCut CSS design system tokens, unscoped live-stage-monitor preview & iPhone safe-area rules
 const cssSrc = readFile("src/client/index.css");
 assert.ok(
   cssSrc.includes(".cc-shell") &&
     cssSrc.includes(".cc-tl-center-needle") &&
     cssSrc.includes(".cc-bottom-bar") &&
     cssSrc.includes(".cc-sheet-panel") &&
-    cssSrc.includes(".studio-mode-switcher.compact-capcut"),
-  "index.css must define complete CapCut shell, center needle, bottom bar, sheet, and compact mode switcher styles",
+    cssSrc.includes(".studio-mode-switcher.compact-capcut") &&
+    cssSrc.includes(".live-stage-monitor .live-stage-blur-bg") &&
+    cssSrc.includes(".live-stage-monitor .live-stage-photo") &&
+    !cssSrc.includes(".video-monitor-box .live-stage-blur-bg") &&
+    cssSrc.includes("env(safe-area-inset-top") &&
+    photoCcSrc.includes("maxNonOverlapPx") &&
+    clipCcSrc.includes("maxNonOverlapPx") &&
+    presenterCcSrc.includes("maxNonOverlapPx"),
+  "CSS must style live-stage-monitor globally without .video-monitor-box lock, apply safe-area-inset-top, and prevent timeline block overlap",
 );
-console.log("  ✓ 6. CapCut CSS layout & mobile sheet rules verified");
+console.log("  ✓ 6. CapCut CSS layout, preview blur/photo scoping, non-overlap math & iPhone safe-area verified");
 
 console.log("\n✅ ALL CAPCUT UNIFIED STUDIO UI TESTS PASSED!");

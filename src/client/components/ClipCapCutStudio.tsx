@@ -773,8 +773,11 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
               {timeline.segments.map((seg, idx) => {
                 const clip = clips.find((c) => c.clipIndex === seg.clipIndex);
                 const left = halfW + seg.outStart * pxPerSec;
-                const dur = Math.max(0.25, seg.outEnd - seg.outStart);
-                const width = Math.max(44, dur * pxPerSec - 2);
+                const dur = Math.max(0.05, seg.outEnd - seg.outStart);
+                const nextStart =
+                  idx + 1 < timeline.segments.length ? timeline.segments[idx + 1].outStart : seg.outEnd;
+                const maxNonOverlapPx = Math.max(10, (nextStart - seg.outStart) * pxPerSec - 2);
+                const width = Math.min(maxNonOverlapPx, Math.max(10, dur * pxPerSec - 2));
                 const isSelected = selectedSegIdx === idx;
                 const isActiveNow = activeSegIndex === idx;
                 const shortLbl = clip
@@ -813,14 +816,16 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
                       <div className="cc-clip-top">
                         <span>
                           К{seg.clipIndex + 1}
-                          {Math.abs(speedVal - 1) > 0.05 ? ` • ${speedVal.toFixed(1)}×` : ""}
+                          {width >= 68 && Math.abs(speedVal - 1) > 0.05 ? ` • ${speedVal.toFixed(1)}×` : ""}
                         </span>
-                        <span className="cc-clip-dur">{dur.toFixed(1)}s</span>
+                        {width >= 52 && <span className="cc-clip-dur">{dur.toFixed(1)}s</span>}
                       </div>
-                      <div className="cc-clip-bottom">
-                        {clip?.zone === "interior" ? "🛋️ " : "☀ "}
-                        {shortLbl}
-                      </div>
+                      {width >= 38 && (
+                        <div className="cc-clip-bottom">
+                          {clip?.zone === "interior" ? "🛋️ " : "☀ "}
+                          {shortLbl}
+                        </div>
+                      )}
                     </div>
                   </div>
                 );
