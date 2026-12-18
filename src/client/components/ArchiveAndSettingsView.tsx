@@ -53,9 +53,16 @@ export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
   onClearAllJobs,
   onResetVideoStudio,
 }) => {
-  const [form, setForm] = useState<StudioSettings>(settings);
+  const [form, setFormState] = useState<StudioSettings>(settings);
+  const dirtyRef = React.useRef(false);
+  const setForm: React.Dispatch<React.SetStateAction<StudioSettings>> = (val) => {
+    dirtyRef.current = true;
+    setFormState(val);
+  };
   useEffect(() => {
-    setForm(settings);
+    if (!dirtyRef.current) {
+      setFormState(settings);
+    }
   }, [settings]);
   const [saving, setSaving] = useState(false);
   const [testingCloud, setTestingCloud] = useState(false);
@@ -69,7 +76,29 @@ export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
   const [clearingAll, setClearingAll] = useState(false);
   const [resettingStudio, setResettingStudio] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const copyTimerRef = React.useRef<number | null>(null);
   const [msg, setMsg] = useState<{ type: "success" | "error"; text: string } | null>(null);
+
+  useEffect(() => {
+    const validIds = new Set(jobs.map((j) => j.id));
+    setHydratedVideoUrls((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.every((k) => validIds.has(k))) return prev;
+      const next: Record<string, string> = {};
+      for (const k of keys) {
+        if (validIds.has(k)) next[k] = prev[k];
+      }
+      return next;
+    });
+  }, [jobs]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   const handleHydrateArchivedVideo = async (jobId: string) => {
     setHydratingId(jobId);
@@ -83,6 +112,11 @@ export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
           text: "Видеото не беше намерено в локалната памет на браузъра.",
         });
       }
+    } catch (err: any) {
+      setMsg({
+        type: "error",
+        text: err?.message || "Грешка при зареждане на архивираното видео от браузъра.",
+      });
     } finally {
       setHydratingId(null);
     }
@@ -93,6 +127,7 @@ export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
     setCloudTestStatus(null);
     try {
       const messages: string[] = [];
+      let allChecksOk = true;
       if (form.cloudRenderServerUrl?.trim()) {
         const gpuInfo = await probeCloudRenderServerHealth(form.cloudRenderServerUrl, 3500);
         if (gpuInfo) {
@@ -102,6 +137,7 @@ export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
               : `☁️ Външен сървър активен (${gpuInfo.videoEncoder} • ${gpuInfo.defaultFps} FPS)`,
           );
         } else {
+          allChecksOk = false;
           messages.push("⚠️ Външният GPU/Colab URL в момента не отговаря.");
         }
       }
@@ -110,6 +146,7 @@ export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
           form.githubCloudRenderToken,
           form.githubCloudRenderRepo || DEFAULT_GITHUB_CLOUD_REPO,
         );
+        if (!ghCheck.ok) allChecksOk = false;
         messages.push(ghCheck.messageBg);
       } else if (messages.length === 0) {
         const repoSlug = form.githubCloudRenderRepo || DEFAULT_GITHUB_CLOUD_REPO;
@@ -127,7 +164,7 @@ export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
           );
         }
       }
-      setCloudTestStatus({ ok: true, text: messages.join(" • ") });
+      setCloudTestStatus({ ok: allChecksOk, text: messages.join(" • ") });
     } catch (err: any) {
       setCloudTestStatus({
         ok: false,
@@ -144,9 +181,10 @@ export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
     setMsg(null);
     try {
       await onSaveSettings(form);
+      dirtyRef.current = false;
       setMsg({ type: "success", text: "Настройките на студиото и брандинга са запазени!" });
     } catch (err: any) {
-      setMsg({ type: "error", text: err.message });
+      setMsg({ type: "error", text: err?.message || "Грешка при запазване на настройките." });
     } finally {
       setSaving(false);
     }
@@ -159,7 +197,7 @@ export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
       await onPublishJob(jobId);
       setMsg({ type: "success", text: "Видеото е качено успешно чрез Upload-Post API!" });
     } catch (err: any) {
-      setMsg({ type: "error", text: err.message });
+      setMsg({ type: "error", text: err?.message || "Грешка при публикуване." });
     } finally {
       setPublishingId(null);
     }
@@ -171,9 +209,15 @@ export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
     setMsg(null);
     try {
       await onDeleteJob(jobId);
+      setHydratedVideoUrls((prev) => {
+        if (!(jobId in prev)) return prev;
+        const next = { ...prev };
+        delete next[jobId];
+        return next;
+      });
       setMsg({ type: "success", text: "Видеото беше изтрито от архива на устройството." });
     } catch (err: any) {
-      setMsg({ type: "error", text: err.message });
+      setMsg({ type: "error", text: err?.message || "Грешка при изтриване." });
     } finally {
       setDeletingId(null);
     }
@@ -185,6 +229,7 @@ export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
     setMsg(null);
     try {
       await onClearAllJobs();
+      setHydratedVideoUrls({});
       setMsg({
         type: "success",
         text: "Всички изтегляния и запазени готови видеа бяха анулирани и изтрити от устройството.",
@@ -216,7 +261,11 @@ export const ArchiveAndSettingsView: React.FC<ArchiveAndSettingsViewProps> = ({
   const copyCaption = (job: RenderedVideoJob) => {
     navigator.clipboard?.writeText(job.caption || job.carTitle);
     setCopiedId(job.id);
-    setTimeout(() => setCopiedId(null), 1800);
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = window.setTimeout(() => {
+      setCopiedId(null);
+      copyTimerRef.current = null;
+    }, 1800);
   };
 
   return (

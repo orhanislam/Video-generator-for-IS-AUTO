@@ -199,15 +199,15 @@ async function decodeVideoAudioBuffer(file: File): Promise<AudioBuffer | null> {
   try {
     // Uses gesture-free OfflineAudioContext + pure-TS ISO-BMFF -> ADTS AAC extraction
     // so iPhone HEVC .MOV / .MP4 clips decode cleanly without Safari EncodingError or OOM!
-    const [decoded, elstOffsetSec] = await Promise.all([
-      decodeMediaAudioFromFile(file, { allowRealtimeElementFallback: false }),
-      detectMp4AudioTrimOffsetFromFile(file),
-    ]);
+    const decoded = await decodeMediaAudioFromFile(file, { allowRealtimeElementFallback: false });
     if (decoded?.buffer) {
       // Only strip `elst` offset when decodeMediaAudioFromFile used raw ADTS extraction
-      // (WebKit's direct container decoder already applies `elst` when decoding the MP4 container directly)
-      if (decoded.usedRawAdtsExtraction && Math.abs(elstOffsetSec) >= 0.015) {
-        return applyAudioBufferStartOffset(decoded.buffer, elstOffsetSec);
+      // and did not already apply `elst` compensation internally.
+      if (decoded.usedRawAdtsExtraction && !decoded.elstTrimApplied) {
+        const elstOffsetSec = await detectMp4AudioTrimOffsetFromFile(file);
+        if (Math.abs(elstOffsetSec) >= 0.015) {
+          return applyAudioBufferStartOffset(decoded.buffer, elstOffsetSec);
+        }
       }
       return decoded.buffer;
     }
@@ -2022,7 +2022,7 @@ async function tryRenderPresenterWebCodecsMp4(params: {
 
     hiddenHost = document.createElement("div");
     hiddenHost.style.cssText =
-      "position:fixed;left:-9999px;top:0;width:2px;height:2px;opacity:0.001;pointer-events:none;overflow:hidden;";
+      "position:fixed;left:0;top:0;width:16px;height:16px;opacity:0.001;pointer-events:none;overflow:hidden;z-index:-1;";
     const v = document.createElement("video");
     v.muted = true;
     v.playsInline = true;
@@ -2395,10 +2395,11 @@ async function renderPresenterFallbackMediaRecorder(params: {
   const targetFps = outputSpec.fps;
   const targetVideoBps = Math.min(22_000_000, outputSpec.webCodecsBitrateBps);
 
-  // Mount the offscreen render video in the DOM so iOS/macOS Safari decodes frames cleanly onto <canvas>
+  // Mount the hidden render video inside the viewport (16x16 @ opacity 0.001) so iOS/macOS Safari
+  // keeps its compositor layer active and decodes frames cleanly onto <canvas>
   const hiddenHost = document.createElement("div");
   hiddenHost.style.cssText =
-    "position:fixed;left:-9999px;top:0;width:2px;height:2px;opacity:0.001;pointer-events:none;overflow:hidden;";
+    "position:fixed;left:0;top:0;width:16px;height:16px;opacity:0.001;pointer-events:none;overflow:hidden;z-index:-1;";
   const video = document.createElement("video");
   video.playsInline = true;
   video.preload = "auto";
@@ -2410,6 +2411,7 @@ async function renderPresenterFallbackMediaRecorder(params: {
   document.body.appendChild(hiddenHost);
 
   let audioCtx: AudioContext | null = null;
+  let ownsAudioCtx = false;
   let canvasStream: MediaStream | null = null;
   const overlayCache = createPresenterOverlayCache({
     outW,
@@ -2422,6 +2424,8 @@ async function renderPresenterFallbackMediaRecorder(params: {
 
   let combinedStream: MediaStream | null = null;
   let activeRecorder: MediaRecorder | null = null;
+  let cancelNextFrame: (() => void) | null = null;
+  let clearPendingSeek: (() => void) | null = null;
 
   try {
     if (video.readyState < 1) {
@@ -2436,46 +2440,69 @@ async function renderPresenterFallbackMediaRecorder(params: {
       canvas.getContext("2d");
     if (!ctx) throw new Error("Браузърът не поддържа 2D Canvas рендер.");
 
-    // Set up Web Audio IS AUTO Speech EQ chain (100% Halal — zero music)
+    // Set up Web Audio IS AUTO Speech EQ chain (100% Halal — zero music).
+    // Attempt a bounded AudioContext.resume() BEFORE attaching the audio track to MediaRecorder so a suspended
+    // iOS Safari AudioContext never deadlocks AVAssetWriter or audioCtx.resume().
     const audioTracks: MediaStreamTrack[] = [];
+    let audioGraphActive = false;
+    const unlockedCtx = params.keepAliveSession?.getUnlockedAudioContext?.() || null;
     const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
-    if (AudioCtx) {
+    if (unlockedCtx || AudioCtx) {
       try {
-        audioCtx = new AudioCtx();
-        const srcNode = audioCtx.createMediaElementSource(video);
-        const destNode = audioCtx.createMediaStreamDestination();
-
-        if (params.effective.audioMastering) {
-          const hp = audioCtx.createBiquadFilter();
-          hp.type = "highpass";
-          hp.frequency.value = 90;
-
-          const mud = audioCtx.createBiquadFilter();
-          mud.type = "peaking";
-          mud.frequency.value = 260;
-          mud.Q.value = 1.2;
-          mud.gain.value = -3.0;
-
-          const presence = audioCtx.createBiquadFilter();
-          presence.type = "peaking";
-          presence.frequency.value = 2800;
-          presence.Q.value = 1.1;
-          presence.gain.value = 3.5;
-
-          const comp = audioCtx.createDynamicsCompressor();
-          comp.threshold.value = -18;
-          comp.ratio.value = 2.6;
-          comp.attack.value = 0.01;
-          comp.release.value = 0.12;
-
-          srcNode.connect(hp).connect(mud).connect(presence).connect(comp).connect(destNode);
-        } else {
-          srcNode.connect(destNode);
+        if (unlockedCtx) {
+          audioCtx = unlockedCtx;
+          ownsAudioCtx = false;
+        } else if (AudioCtx) {
+          audioCtx = new AudioCtx();
+          ownsAudioCtx = true;
         }
-        audioTracks.push(...destNode.stream.getAudioTracks());
+        if (audioCtx && audioCtx.state === "suspended") {
+          await Promise.race([
+            audioCtx.resume().catch(() => {}),
+            new Promise<void>((r) => window.setTimeout(r, 800)),
+          ]);
+        }
+        if (audioCtx && audioCtx.state === "running") {
+          const srcNode = audioCtx.createMediaElementSource(video);
+          const destNode = audioCtx.createMediaStreamDestination();
+
+          if (params.effective.audioMastering) {
+            const hp = audioCtx.createBiquadFilter();
+            hp.type = "highpass";
+            hp.frequency.value = 90;
+
+            const mud = audioCtx.createBiquadFilter();
+            mud.type = "peaking";
+            mud.frequency.value = 260;
+            mud.Q.value = 1.2;
+            mud.gain.value = -3.0;
+
+            const presence = audioCtx.createBiquadFilter();
+            presence.type = "peaking";
+            presence.frequency.value = 2800;
+            presence.Q.value = 1.1;
+            presence.gain.value = 3.5;
+
+            const comp = audioCtx.createDynamicsCompressor();
+            comp.threshold.value = -18;
+            comp.ratio.value = 2.6;
+            comp.attack.value = 0.01;
+            comp.release.value = 0.12;
+
+            srcNode.connect(hp).connect(mud).connect(presence).connect(comp).connect(destNode);
+          } else {
+            srcNode.connect(destNode);
+          }
+          audioTracks.push(...destNode.stream.getAudioTracks());
+          audioGraphActive = audioTracks.length > 0;
+        }
       } catch {
+        audioGraphActive = false;
         // Fallback: keep rendering video + burned-in subtitles even if audio graph is restricted
       }
+    }
+    if (!audioGraphActive) {
+      video.muted = true;
     }
 
     canvasStream = canvas.captureStream(targetFps);
@@ -2497,7 +2524,7 @@ async function renderPresenterFallbackMediaRecorder(params: {
     const recorder = new MediaRecorder(combined, {
       mimeType: preferredMime,
       videoBitsPerSecond: targetVideoBps,
-      audioBitsPerSecond: 256_000,
+      ...(audioTracks.length > 0 ? { audioBitsPerSecond: 256_000 } : {}),
     });
     activeRecorder = recorder;
 
@@ -2510,6 +2537,19 @@ async function renderPresenterFallbackMediaRecorder(params: {
     let keepIdx = 0;
     let stopped = false;
     let isSeekingKeep = false;
+    const frameIntervalMs = Math.max(16, Math.round(1000 / Math.max(15, targetFps)));
+
+    const scheduleNextFrame = () => {
+      if (stopped) return;
+      cancelNextFrame?.();
+      cancelNextFrame = null;
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") {
+        cancelNextFrame = scheduleUnthrottledTimeout(drawFrame, frameIntervalMs);
+      } else {
+        const rafId = requestAnimationFrame(drawFrame);
+        cancelNextFrame = () => cancelAnimationFrame(rafId);
+      }
+    };
 
     const paintVideoAndOverlayAt = (outTime: number) => {
       paintPresenterSourceOntoCanvas({
@@ -2532,6 +2572,8 @@ async function renderPresenterFallbackMediaRecorder(params: {
       if (stopped) return;
       if (params.abortSignal?.aborted) {
         stopped = true;
+        cancelNextFrame?.();
+        clearPendingSeek?.();
         video.pause();
         void stopMediaRecorderSafely(recorder, {
           streamsToStop: [combined],
@@ -2544,7 +2586,7 @@ async function renderPresenterFallbackMediaRecorder(params: {
       if (!curKeep) return;
 
       if (isSeekingKeep || video.seeking) {
-        requestAnimationFrame(drawFrame);
+        scheduleNextFrame();
         return;
       }
 
@@ -2578,28 +2620,45 @@ async function renderPresenterFallbackMediaRecorder(params: {
             }
           } else {
             isSeekingKeep = true;
-            const onSeeked = () => {
+            clearPendingSeek?.();
+            let seekDone = false;
+            const finishSeek = () => {
+              if (seekDone) return;
+              seekDone = true;
+              window.clearTimeout(seekTid);
+              video.removeEventListener("seeked", finishSeek);
+              clearPendingSeek = null;
               isSeekingKeep = false;
               if (!stopped && (video.paused || video.ended)) {
                 void video.play().catch(() => {});
               }
             };
-            video.addEventListener("seeked", onSeeked, { once: true });
+            const seekTid = window.setTimeout(finishSeek, 3000);
+            clearPendingSeek = () => {
+              seekDone = true;
+              window.clearTimeout(seekTid);
+              video.removeEventListener("seeked", finishSeek);
+            };
+            video.addEventListener("seeked", finishSeek, { once: true });
             video.currentTime = nextStart;
           }
         } else {
           stopped = true;
+          cancelNextFrame?.();
+          clearPendingSeek?.();
           video.pause();
           if (recorder.state !== "inactive") recorder.stop();
           return;
         }
       }
-      requestAnimationFrame(drawFrame);
+      scheduleNextFrame();
     };
 
     const donePromise = new Promise<Blob>((resolve, reject) => {
       const onAbort = () => {
         stopped = true;
+        cancelNextFrame?.();
+        clearPendingSeek?.();
         video.pause();
         try {
           if (recorder.state !== "inactive") recorder.stop();
@@ -2621,14 +2680,14 @@ async function renderPresenterFallbackMediaRecorder(params: {
         }
       };
       recorder.onerror = () => {
+        stopped = true;
+        cancelNextFrame?.();
+        clearPendingSeek?.();
         params.abortSignal?.removeEventListener("abort", onAbort);
         reject(new Error("Грешка при локален запис на видеото."));
       };
     });
 
-    if (audioCtx) {
-      await audioCtx.resume().catch(() => {});
-    }
     if (Math.abs(video.currentTime - params.keeps[0].srcStart) > 0.03) {
       video.currentTime = params.keeps[0].srcStart;
       await waitForVideoEvent(video, "seeked", 5000).catch(() => {});
@@ -2640,10 +2699,18 @@ async function renderPresenterFallbackMediaRecorder(params: {
     // Paint frame 0 cleanly BEFORE starting MediaRecorder (prevents black frame #0)
     paintVideoAndOverlayAt(0);
     recorder.start(250);
-    await video.play();
-    requestAnimationFrame(drawFrame);
+    try {
+      await video.play();
+    } catch {
+      video.muted = true;
+      await video.play();
+    }
+    scheduleNextFrame();
 
     const finalBlob = await donePromise;
+    if (!finalBlob || finalBlob.size === 0) {
+      throw new Error("Локалният запис завърши празен (0 байта). Опитайте отново или използвайте облачен рендер.");
+    }
     const isMp4 = preferredMime.includes("mp4");
     const videoBitrateMbps = Number(
       Math.max(1, (finalBlob.size * 8) / Math.max(0.2, params.totalOutDur) / 1_000_000).toFixed(2),
@@ -2664,6 +2731,8 @@ async function renderPresenterFallbackMediaRecorder(params: {
       engineLabelBg: `Локален MediaRecorder (${targetFps} FPS • ${isMp4 ? "MP4" : "WebM"})`,
     };
   } finally {
+    (cancelNextFrame as (() => void) | null)?.();
+    (clearPendingSeek as (() => void) | null)?.();
     overlayCache.dispose();
     video.pause();
     try {
@@ -2688,7 +2757,7 @@ async function renderPresenterFallbackMediaRecorder(params: {
         } catch {}
       });
     }
-    if (audioCtx) {
+    if (audioCtx && ownsAudioCtx) {
       await audioCtx.close().catch(() => {});
     }
   }

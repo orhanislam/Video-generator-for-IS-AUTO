@@ -225,10 +225,17 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
   const activeCarIdRef = useRef<string | null>(car?.id ?? null);
   activeCarIdRef.current = car?.id ?? null;
   const unmountedRef = useRef(false);
+  const reanalyzeReqIdRef = useRef(0);
+  const scriptReqIdRef = useRef(0);
+  const previewReqIdRef = useRef(0);
+  const photoUpdateQueueRef = useRef<Promise<void>>(Promise.resolve());
   useEffect(() => {
     unmountedRef.current = false;
     return () => {
       unmountedRef.current = true;
+      reanalyzeReqIdRef.current += 1;
+      scriptReqIdRef.current += 1;
+      previewReqIdRef.current += 1;
       try {
         halalPreviewAudioRef.current?.pause();
         if (halalPreviewUrlRef.current) {
@@ -243,6 +250,15 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
       }
     };
   }, []);
+  useEffect(() => {
+    // Invalidate in-flight per-car async requests when user switches to a different car
+    reanalyzeReqIdRef.current += 1;
+    scriptReqIdRef.current += 1;
+    previewReqIdRef.current += 1;
+    setReanalyzingPhotos(false);
+    setLoadingScript(false);
+    setPreviewingAudioId(null);
+  }, [car?.id]);
   const [rendering, setRendering] = useState(false);
   const [renderPct, setRenderPct] = useState(0);
   const [renderStatusMsg, setRenderStatusMsg] = useState("");
@@ -546,6 +562,32 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
   const stripRenderedSegmentTimings = (segs: ScriptSegment[]): ScriptSegment[] =>
     segs.map(({ startSec: _s, endSec: _e, durationSec: _d, ...rest }) => rest);
 
+  const enqueuePhotoUpdate = (
+    reqCarId: string,
+    task: () => Promise<{ car: ClientCarListing }>,
+  ): Promise<void> => {
+    const next = photoUpdateQueueRef.current
+      .catch(() => {})
+      .then(async () => {
+        try {
+          const res = await task();
+          onCarUpdated(res.car);
+          if (!unmountedRef.current && activeCarIdRef.current === reqCarId) {
+            setSegments((prev) => assignSynchronizedPhotosToSegments(res.car, prev));
+          }
+        } catch (err: any) {
+          if (!unmountedRef.current && activeCarIdRef.current === reqCarId) {
+            setFeedback({
+              type: "error",
+              text: err?.message || "Грешка при запазване на промяната по снимката.",
+            });
+          }
+        }
+      });
+    photoUpdateQueueRef.current = next;
+    return next;
+  };
+
   const handlePhotoZoneSwap = async (photo: ClientCarPhoto) => {
     const reqCarId = car.id;
     const nextZone: PhotoZone = photo.zone === "exterior" ? "interior" : "exterior";
@@ -568,13 +610,9 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     };
     onCarUpdated(optimisticCar);
     setSegments((prev) => assignSynchronizedPhotosToSegments(optimisticCar, prev));
-    try {
-      const res = await studioApi.updatePhoto(reqCarId, photo.id, { zone: nextZone, shotTag: nextTag });
-      onCarUpdated(res.car);
-      if (!unmountedRef.current && activeCarIdRef.current === reqCarId) {
-        setSegments((prev) => assignSynchronizedPhotosToSegments(res.car, prev));
-      }
-    } catch {}
+    await enqueuePhotoUpdate(reqCarId, () =>
+      studioApi.updatePhoto(reqCarId, photo.id, { zone: nextZone, shotTag: nextTag }),
+    );
   };
 
   const handlePhotoShotTagChange = async (photo: ClientCarPhoto, nextTag: PhotoShotTag) => {
@@ -599,16 +637,12 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     };
     onCarUpdated(optimisticCar);
     setSegments((prev) => assignSynchronizedPhotosToSegments(optimisticCar, prev));
-    try {
-      const res = await studioApi.updatePhoto(reqCarId, photo.id, {
+    await enqueuePhotoUpdate(reqCarId, () =>
+      studioApi.updatePhoto(reqCarId, photo.id, {
         zone: nextZone,
         shotTag: nextTag,
-      });
-      onCarUpdated(res.car);
-      if (!unmountedRef.current && activeCarIdRef.current === reqCarId) {
-        setSegments((prev) => assignSynchronizedPhotosToSegments(res.car, prev));
-      }
-    } catch {}
+      }),
+    );
   };
 
   const handlePhotoExcludeToggle = async (photo: ClientCarPhoto) => {
@@ -620,13 +654,9 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     };
     onCarUpdated(optimisticCar);
     setSegments((prev) => assignSynchronizedPhotosToSegments(optimisticCar, prev));
-    try {
-      const res = await studioApi.updatePhoto(reqCarId, photo.id, { excluded: nextExcluded });
-      onCarUpdated(res.car);
-      if (!unmountedRef.current && activeCarIdRef.current === reqCarId) {
-        setSegments((prev) => assignSynchronizedPhotosToSegments(res.car, prev));
-      }
-    } catch {}
+    await enqueuePhotoUpdate(reqCarId, () =>
+      studioApi.updatePhoto(reqCarId, photo.id, { excluded: nextExcluded }),
+    );
   };
 
   const handleEditPhotoBadge = async (photo: ClientCarPhoto) => {
@@ -662,17 +692,13 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     };
     onCarUpdated(optimisticCar);
     setSegments((prev) => assignSynchronizedPhotosToSegments(optimisticCar, prev));
-    try {
-      const res = await studioApi.updatePhoto(reqCarId, photo.id, {
+    await enqueuePhotoUpdate(reqCarId, () =>
+      studioApi.updatePhoto(reqCarId, photo.id, {
         zone: nextZone,
         ...(nextTag ? { shotTag: nextTag } : {}),
         exactBadgeBg: trimmed,
-      });
-      onCarUpdated(res.car);
-      if (!unmountedRef.current && activeCarIdRef.current === reqCarId) {
-        setSegments((prev) => assignSynchronizedPhotosToSegments(res.car, prev));
-      }
-    } catch {}
+      }),
+    );
   };
 
   const commitSegmentsUpdate = (
@@ -916,12 +942,17 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
 
   const handleReanalyzePhotosExact = async () => {
     const reqCarId = car.id;
+    const myReqId = ++reanalyzeReqIdRef.current;
     setReanalyzingPhotos(true);
     setFeedback(null);
     try {
       const res = await studioApi.reanalyzeCarPhotos(reqCarId);
       onCarUpdated(res.car);
-      if (!unmountedRef.current && activeCarIdRef.current === reqCarId) {
+      if (
+        !unmountedRef.current &&
+        activeCarIdRef.current === reqCarId &&
+        reanalyzeReqIdRef.current === myReqId
+      ) {
         setSegments((prev) => assignSynchronizedPhotosToSegments(res.car, prev));
         setFeedback({
           type: "success",
@@ -929,11 +960,15 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
         });
       }
     } catch (err: any) {
-      if (!unmountedRef.current && activeCarIdRef.current === reqCarId) {
+      if (
+        !unmountedRef.current &&
+        activeCarIdRef.current === reqCarId &&
+        reanalyzeReqIdRef.current === myReqId
+      ) {
         setFeedback({ type: "error", text: err?.message || "Грешка при AI анализ на снимките." });
       }
     } finally {
-      if (!unmountedRef.current) {
+      if (!unmountedRef.current && reanalyzeReqIdRef.current === myReqId) {
         setReanalyzingPhotos(false);
       }
     }
@@ -977,6 +1012,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     overrideModelChoice?: GeminiTextModelChoice,
   ) => {
     const reqCarId = car.id;
+    const myScriptReqId = ++scriptReqIdRef.current;
     const chosenModel = overrideModelChoice || geminiTextModel;
     const previousHookText = segments[0]?.text || "";
     const recentIds = loadRecentHookIds();
@@ -1015,7 +1051,12 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
           previousHookText,
           geminiTextModel: chosenModel,
         });
-        if (!unmountedRef.current && activeCarIdRef.current === reqCarId && res.segments?.length > 0) {
+        if (
+          !unmountedRef.current &&
+          activeCarIdRef.current === reqCarId &&
+          scriptReqIdRef.current === myScriptReqId &&
+          res.segments?.length > 0
+        ) {
           setSegments(stripRenderedSegmentTimings(res.segments));
           if (res.hookMeta?.modelUsed) {
             setLastAiTextModelUsed(res.hookMeta.modelUsed);
@@ -1028,7 +1069,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
       } catch {
         // Keep the fresh 0ms randomized script
       } finally {
-        if (!unmountedRef.current) {
+        if (!unmountedRef.current && scriptReqIdRef.current === myScriptReqId) {
           setLoadingScript(false);
         }
       }
@@ -1125,6 +1166,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
 
   const handlePreviewVoice = async (text: string, idKey: string, syncTimeline = false) => {
     const reqCarId = car.id;
+    const myPreviewReqId = ++previewReqIdRef.current;
     setPreviewingAudioId(idKey);
     setFeedback(null);
     try {
@@ -1135,7 +1177,13 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
         voiceName: resolveSelectedVoiceParam(),
         carId: reqCarId,
       });
-      if (unmountedRef.current || activeCarIdRef.current !== reqCarId) return;
+      if (
+        unmountedRef.current ||
+        activeCarIdRef.current !== reqCarId ||
+        previewReqIdRef.current !== myPreviewReqId
+      ) {
+        return;
+      }
       setAudioPreviewUrl(res.audioDataUrl);
       setAudioEngineLabel(`${res.engineLabel} (${res.durationSec.toFixed(1)} сек.)`);
       if (idKey === "full_script") {
@@ -1151,13 +1199,25 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
         setSyncedAudioDurationSec(null);
       }
       setTimeout(() => {
-        if (unmountedRef.current || activeCarIdRef.current !== reqCarId) return;
+        if (
+          unmountedRef.current ||
+          activeCarIdRef.current !== reqCarId ||
+          previewReqIdRef.current !== myPreviewReqId
+        ) {
+          return;
+        }
         if (audioRef.current) {
           audioRef.current.load();
           audioRef.current
             .play()
             .then(() => {
-              if (unmountedRef.current || activeCarIdRef.current !== reqCarId) return;
+              if (
+                unmountedRef.current ||
+                activeCarIdRef.current !== reqCarId ||
+                previewReqIdRef.current !== myPreviewReqId
+              ) {
+                return;
+              }
               if (idKey === "full_script" || syncTimeline) {
                 setTimelinePlaying(true);
               }
@@ -1166,11 +1226,15 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
         }
       }, 60);
     } catch (err: any) {
-      if (!unmountedRef.current && activeCarIdRef.current === reqCarId) {
+      if (
+        !unmountedRef.current &&
+        activeCarIdRef.current === reqCarId &&
+        previewReqIdRef.current === myPreviewReqId
+      ) {
         setFeedback({ type: "error", text: err.message });
       }
     } finally {
-      if (!unmountedRef.current) {
+      if (!unmountedRef.current && previewReqIdRef.current === myPreviewReqId) {
         setPreviewingAudioId(null);
       }
     }
@@ -1218,9 +1282,11 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
   };
 
   const handleCheckCloudNow = async () => {
+    const reqCarId = car.id;
     setCheckingCloudNow(true);
     try {
       const synced = await syncCompletedGitHubCloudRendersToVault(settings);
+      if (unmountedRef.current) return;
       setPendingCloudPhotoJobs(
         readPendingGitHubCloudJobs().filter((j) => j.kind === "photo_studio"),
       );
@@ -1229,7 +1295,8 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
           await studioApi.recordClientJob(j).catch(() => {});
           onJobCompleted(j);
         }
-        const forThisCar = synced.find((j) => j.carId === car.id) || synced[0];
+        if (unmountedRef.current || activeCarIdRef.current !== reqCarId) return;
+        const forThisCar = synced.find((j) => j.carId === reqCarId) || synced[0];
         if (forThisCar) {
           setActiveJob(forThisCar);
           setMonitorMode("rendered");
@@ -1238,16 +1305,20 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
           type: "success",
           text: `✅ Готово 60 FPS видео от 24/7 Облака е изтеглено и запазено на устройството!`,
         });
-      } else {
+      } else if (activeCarIdRef.current === reqCarId) {
         setFeedback({
           type: "info",
           text: "☁️ 24/7 сървърът все още обработва видеото — може да затворите Safari, ще се изтегли автоматично щом приключи.",
         });
       }
     } catch (err: any) {
-      setFeedback({ type: "error", text: err?.message || "Грешка при проверка на 24/7 Облака." });
+      if (!unmountedRef.current && activeCarIdRef.current === reqCarId) {
+        setFeedback({ type: "error", text: err?.message || "Грешка при проверка на 24/7 Облака." });
+      }
     } finally {
-      setCheckingCloudNow(false);
+      if (!unmountedRef.current) {
+        setCheckingCloudNow(false);
+      }
     }
   };
 
@@ -1380,18 +1451,25 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
 
   const handlePublishActiveJob = async () => {
     if (!activeJob) return;
+    const reqCarId = car.id;
     setPublishing(true);
     setFeedback(null);
     try {
       await onPublishJob(activeJob.id);
-      setFeedback({
-        type: "success",
-        text: "Видеото и корицата са качени успешно чрез Upload-Post API и записани в защитния регистър!",
-      });
+      if (!unmountedRef.current && activeCarIdRef.current === reqCarId) {
+        setFeedback({
+          type: "success",
+          text: "Видеото и корицата са качени успешно чрез Upload-Post API и записани в защитния регистър!",
+        });
+      }
     } catch (err: any) {
-      setFeedback({ type: "error", text: err.message });
+      if (!unmountedRef.current && activeCarIdRef.current === reqCarId) {
+        setFeedback({ type: "error", text: err.message });
+      }
     } finally {
-      setPublishing(false);
+      if (!unmountedRef.current) {
+        setPublishing(false);
+      }
     }
   };
 
@@ -1460,8 +1538,10 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
               id="studio-car-switcher"
               className="form-select"
               style={{ maxWidth: 340 }}
+              disabled={rendering}
               value={car.id}
               onChange={(e) => {
+                if (rendering) return;
                 const found = allCars.find((c) => c.id === e.target.value);
                 if (found) onSelectCar(found);
               }}
@@ -2621,14 +2701,25 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                       borderColor: "rgba(239, 68, 68, 0.4)",
                       color: "#fca5a5",
                     }}
-                    onClick={() => {
+                    onClick={async () => {
                       const targetId = activeJob.id;
-                      setActiveJob(null);
-                      void onDeleteJob(targetId);
-                      setFeedback({
-                        type: "info",
-                        text: "Готовото видео беше анулирано и изтрито от устройството.",
-                      });
+                      try {
+                        await onDeleteJob(targetId);
+                        if (!unmountedRef.current) {
+                          setActiveJob(null);
+                          setFeedback({
+                            type: "info",
+                            text: "Готовото видео беше анулирано и изтрито от устройството.",
+                          });
+                        }
+                      } catch (err: any) {
+                        if (!unmountedRef.current) {
+                          setFeedback({
+                            type: "error",
+                            text: err?.message || "Грешка при изтриване на видеото.",
+                          });
+                        }
+                      }
                     }}
                   >
                     <Trash2 size={13} /> Анулирай / Изтрий това видео
@@ -3282,7 +3373,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                 style={{ flex: 1, justifyContent: "center" }}
                 onClick={() => {
                   if (onResetVideoStudio) {
-                    void onResetVideoStudio();
+                    void onResetVideoStudio().catch(() => {});
                   } else {
                     void handleCancelPhotoRender();
                   }
@@ -3306,8 +3397,11 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                   }}
                   disabled={!activeJob && readyDownloadsCount === 0 && !rendering}
                   onClick={() => {
-                    setActiveJob(null);
-                    void onClearAllDownloads();
+                    void onClearAllDownloads()
+                      .then(() => {
+                        if (!unmountedRef.current) setActiveJob(null);
+                      })
+                      .catch(() => {});
                   }}
                   title="Изтрива и анулира всички готови видеа и изтегляния от устройството"
                 >

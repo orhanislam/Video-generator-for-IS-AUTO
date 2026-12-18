@@ -117,12 +117,13 @@ function encodeDosDateTime(date: Date): { dosTime: number; dosDate: number } {
  */
 export function buildStoreZipBytes(entries: ZipEntryInput[]): Uint8Array {
   const encoder = new TextEncoder();
-  const deduplicatedNames = deduplicateBatchFilenames(
-    entries.map((e, idx) => e.fileName || `IS_AUTO_photo_${idx + 1}.jpg`),
+  const sanitizedInputs = entries.map((e, idx) =>
+    (e.fileName || `IS_AUTO_photo_${idx + 1}.jpg`).replace(/[\\/]+/g, "_"),
   );
+  const deduplicatedNames = deduplicateBatchFilenames(sanitizedInputs);
 
   const prepared = entries.map((entry, idx) => {
-    const safeName = deduplicatedNames[idx].replace(/[\\/]+/g, "_");
+    const safeName = deduplicatedNames[idx];
     const nameBytes = encoder.encode(safeName);
     const crc = computeCrc32(entry.data);
     const { dosTime, dosDate } = encodeDosDateTime(entry.lastModified || new Date());

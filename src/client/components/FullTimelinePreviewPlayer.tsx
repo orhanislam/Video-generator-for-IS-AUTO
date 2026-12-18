@@ -342,13 +342,18 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
 
   const currentTimeRef = useRef(currentTime);
   const isPlayingRef = useRef(isPlaying);
+  const narrationLoadingRef = useRef(narrationLoading);
+  const isScrubbingRef = useRef(isScrubbing);
   const narratorAudioOnRef = useRef(narratorAudioOn);
   const engineAudioOnRef = useRef(engineAudioOn);
   const clipAudioOnRef = useRef(clipAudioOn);
   const playSessionIdRef = useRef(0);
+  const stabRunGenRef = useRef(0);
 
   currentTimeRef.current = currentTime;
   isPlayingRef.current = isPlaying;
+  narrationLoadingRef.current = narrationLoading;
+  isScrubbingRef.current = isScrubbing;
   narratorAudioOnRef.current = narratorAudioOn;
   engineAudioOnRef.current = engineAudioOn;
   clipAudioOnRef.current = clipAudioOn;
@@ -502,10 +507,17 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
           video.paused &&
           video.readyState >= 2
         ) {
-          void video.play().catch(() => {
+          void video.play().catch((err) => {
+            if (
+              (err as { name?: string } | null)?.name === "AbortError" ||
+              !isPlayingRef.current ||
+              slot !== activeSlotRef.current
+            ) {
+              return;
+            }
             try {
               video.muted = true;
-              void video.play();
+              void video.play().catch(() => {});
             } catch {}
           });
         }
@@ -847,10 +859,17 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
 
         if (shouldPlay && !waitingForTargetSeek) {
           if (activeVideo.paused) {
-            void activeVideo.play().catch(() => {
+            void activeVideo.play().catch((err) => {
+              if (
+                (err as { name?: string } | null)?.name === "AbortError" ||
+                !isPlayingRef.current ||
+                curSlot !== activeSlotRef.current
+              ) {
+                return;
+              }
               try {
                 activeVideo.muted = true;
-                void activeVideo.play();
+                void activeVideo.play().catch(() => {});
               } catch {}
             });
           }
@@ -1166,7 +1185,7 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
   );
 
   const seekFullTimeline = useCallback(
-    (targetSec: number, keepPlayingState = isPlayingRef.current) => {
+    (targetSec: number, keepPlayingState = isPlayingRef.current, skipAudioSchedule = false) => {
       const clamped = clamp(targetSec, 0, totalDuration);
       const seekWallMs = performance.now();
       currentTimeRef.current = clamped;
@@ -1175,8 +1194,12 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
       playbackAnchorWallMsRef.current = seekWallMs;
       lastFrameWallMsRef.current = seekWallMs;
       if (keepPlayingState) {
-        syncVideosForTime(clamped, true, true);
-        scheduleAudioTracksFrom(clamped, narrationBundleRef.current);
+        syncVideosForTime(clamped, !skipAudioSchedule, true);
+        if (skipAudioSchedule) {
+          stopScheduledAudio();
+        } else {
+          scheduleAudioTracksFrom(clamped, narrationBundleRef.current);
+        }
       } else {
         stopScheduledAudio();
         syncVideosForTime(clamped, false, true);
@@ -1246,6 +1269,13 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
     lastFrameWallMsRef.current = startWallMs;
     lastUiTimeSyncMsRef.current = startWallMs;
     const tick = (nowMs: number) => {
+      if (isScrubbingRef.current) {
+        playbackAnchorTimelineSecRef.current = currentTimeRef.current;
+        playbackAnchorWallMsRef.current = nowMs;
+        lastFrameWallMsRef.current = nowMs;
+        rafRef.current = window.requestAnimationFrame(tick);
+        return;
+      }
       lastFrameWallMsRef.current = nowMs;
       const prevSegIdx = activeSegIdxRef.current;
       const elapsedSec = Math.max(0, (nowMs - playbackAnchorWallMsRef.current) / 1000);
@@ -1282,15 +1312,54 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
   }, [isPlaying, pauseFullPlayback, syncVideosForTime, totalDuration]);
 
   // Re-sync live audio immediately if user toggles Narrator / Engine / Clip Audio while playing
+  // (preserves the live timeline playhead when loading narration mid-playback instead of rewinding!)
   useEffect(() => {
-    if (!isPlayingRef.current) return;
+    if (!isPlayingRef.current || isScrubbingRef.current) return;
     if (narratorAudioOn && hasNarrationOption && !narrationBundleRef.current) {
-      void startFullPlayback(currentTimeRef.current);
+      let cancelled = false;
+      const mySession = playSessionIdRef.current;
+      setNarrationLoading(true);
+      setNarrationError("");
+      void (async () => {
+        try {
+          const bundle = await onLoadFullNarration();
+          if (cancelled || playSessionIdRef.current !== mySession) return;
+          if (bundle) {
+            narrationBundleRef.current = bundle;
+            setNarrationBundle(bundle);
+            if (isPlayingRef.current && !isScrubbingRef.current) {
+              scheduleAudioTracksFrom(currentTimeRef.current, bundle);
+              syncVideosForTime(currentTimeRef.current, true);
+            }
+          }
+        } catch (err) {
+          if (!cancelled && playSessionIdRef.current === mySession) {
+            setNarrationError(
+              err instanceof Error ? err.message : "Грешка при зареждане на гласа на диктора.",
+            );
+          }
+        } finally {
+          if (!cancelled && playSessionIdRef.current === mySession) {
+            setNarrationLoading(false);
+          }
+        }
+      })();
+      return () => {
+        cancelled = true;
+      };
     } else {
       scheduleAudioTracksFrom(currentTimeRef.current, narrationBundleRef.current);
       syncVideosForTime(currentTimeRef.current, true);
     }
-  }, [narratorAudioOn, engineAudioOn, clipAudioOn, hasNarrationOption, scheduleAudioTracksFrom, startFullPlayback, syncVideosForTime]);
+  }, [
+    narratorAudioOn,
+    engineAudioOn,
+    clipAudioOn,
+    hasNarrationOption,
+    onLoadFullNarration,
+    scheduleAudioTracksFrom,
+    syncVideosForTime,
+  ]);
 
   // Auto-scroll active shot card into view cleanly
   useEffect(() => {
@@ -1313,6 +1382,7 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
         onClose();
       } else if (e.code === "Space") {
         e.preventDefault();
+        if (narrationLoadingRef.current || segments.length === 0) return;
         if (isPlayingRef.current) pauseFullPlayback();
         else void startFullPlayback();
       } else if (e.key === "ArrowLeft") {
@@ -1325,9 +1395,9 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [jumpToSegment, onClose, pauseFullPlayback, startFullPlayback]);
+  }, [jumpToSegment, onClose, pauseFullPlayback, segments.length, startFullPlayback]);
 
-  // Pointer scrubbing on multi-shot timeline bar
+  // Pointer scrubbing on multi-shot timeline bar (defers WebAudio rebuild until pointerup!)
   const clientXToTimelineSec = useCallback(
     (clientX: number): number => {
       const el = scrubberRef.current;
@@ -1341,25 +1411,30 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
 
   const handleScrubDown = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
+    isScrubbingRef.current = true;
     setIsScrubbing(true);
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
     } catch {}
-    seekFullTimeline(clientXToTimelineSec(e.clientX), isPlayingRef.current);
+    seekFullTimeline(clientXToTimelineSec(e.clientX), isPlayingRef.current, true);
   };
 
   const handleScrubMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!isScrubbing) return;
+    if (!isScrubbingRef.current) return;
     e.preventDefault();
-    seekFullTimeline(clientXToTimelineSec(e.clientX), isPlayingRef.current);
+    seekFullTimeline(clientXToTimelineSec(e.clientX), isPlayingRef.current, true);
   };
 
   const handleScrubUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!isScrubbing) return;
+    if (!isScrubbingRef.current) return;
+    isScrubbingRef.current = false;
     setIsScrubbing(false);
     try {
       e.currentTarget.releasePointerCapture(e.pointerId);
     } catch {}
+    if (isPlayingRef.current) {
+      seekFullTimeline(currentTimeRef.current, true, false);
+    }
   };
 
   // Resolve visual overlays for current frame
@@ -1448,6 +1523,7 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
 
   useEffect(() => {
     return () => {
+      stabRunGenRef.current += 1;
       try {
         stabAbortRef.current?.abort();
       } catch {}
@@ -1459,6 +1535,7 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
     if (isPlayingRef.current) {
       pauseFullPlayback();
     }
+    const myGen = ++stabRunGenRef.current;
     setStabAnalyzing(true);
     setStabAnalyzeText("Анализирам треперенето...");
     const ctrl = new AbortController();
@@ -1471,18 +1548,21 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
         availXFactor: 1.0,
         abortSignal: ctrl.signal,
         onProgress: (idx, total) => {
+          if (ctrl.signal.aborted || stabRunGenRef.current !== myGen) return;
           setStabAnalyzeText(`Стабилизатор ${idx + 1}/${total}...`);
         },
       });
-      if (!ctrl.signal.aborted) {
+      if (!ctrl.signal.aborted && stabRunGenRef.current === myGen) {
         setLiveStabMap(map);
         setLiveStabEnabled(true);
       }
     } catch {
       // ignore abort
     } finally {
-      setStabAnalyzing(false);
-      setStabAnalyzeText("");
+      if (stabRunGenRef.current === myGen) {
+        setStabAnalyzing(false);
+        setStabAnalyzeText("");
+      }
     }
   }, [clips, effProEdit, pauseFullPlayback, segments, stabAnalyzing]);
 
@@ -1778,6 +1858,7 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
             <div
               className="full-player-viewport"
               onClick={() => {
+                if (narrationLoadingRef.current || segments.length === 0) return;
                 if (isPlaying) pauseFullPlayback();
                 else void startFullPlayback();
               }}

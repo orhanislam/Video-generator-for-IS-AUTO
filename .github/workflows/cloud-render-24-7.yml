@@ -106,12 +106,14 @@ jobs:
               write_output(False)
               raise SystemExit(0)
 
+          import time
+          now_ts = int(time.time())
           processed = set()
           for rel in ("processed-queue.json", "index.json"):
               try:
-                  u = f"https://raw.githubusercontent.com/{repo}/cloud-renders-vault/{rel}"
+                  u = f"https://raw.githubusercontent.com/{repo}/cloud-renders-vault/{rel}?t={now_ts}"
                   with urllib.request.urlopen(urllib.request.Request(u, headers={"User-Agent": "is-auto-precheck"}), timeout=8) as r:
-                      obj = json.loads(r.read().decode("utf-8"))
+                      obj = json.loads(r.read(4 * 1024 * 1024).decode("utf-8"))
                   for jid in obj.get("processedJobIds", []) or []:
                       processed.add(str(jid))
                   for job in obj.get("jobs", []) or []:
@@ -120,8 +122,6 @@ jobs:
               except Exception:
                   pass
 
-          import time
-          now_ts = int(time.time())
           pending_ids = []
 
           # Channel 1 (Primary CORS-safe browser queue): textdb.dev
@@ -129,7 +129,7 @@ jobs:
               try:
                   tdb_url = f"https://textdb.dev/api/data/{textdb_key}?t={now_ts}"
                   with urllib.request.urlopen(urllib.request.Request(tdb_url, headers={"User-Agent": "is-auto-precheck"}), timeout=10) as r:
-                      tdb_txt = r.read().decode("utf-8", errors="replace").strip()
+                      tdb_txt = r.read(4 * 1024 * 1024).decode("utf-8", errors="replace").strip()
                   if tdb_txt.startswith("{") or tdb_txt.startswith("["):
                       tdb_obj = json.loads(tdb_txt)
                       items = tdb_obj if isinstance(tdb_obj, list) else (tdb_obj.get("items") or [])
@@ -146,7 +146,7 @@ jobs:
               try:
                   ntfy_url = f"https://ntfy.sh/{topic}/json?poll=1&since=6h"
                   with urllib.request.urlopen(urllib.request.Request(ntfy_url, headers={"User-Agent": "is-auto-precheck"}), timeout=12) as r:
-                      raw_lines = r.read().decode("utf-8", errors="replace").splitlines()
+                      raw_lines = r.read(4 * 1024 * 1024).decode("utf-8", errors="replace").splitlines()
                   for line in reversed(raw_lines):
                       line = line.strip()
                       if not line:
@@ -174,7 +174,7 @@ jobs:
                                       urllib.request.Request(att_url, headers={"User-Agent": "is-auto-precheck"}),
                                       timeout=10,
                                   ) as ar:
-                                      env = json.loads(ar.read().decode("utf-8", errors="replace"))
+                                      env = json.loads(ar.read(2 * 1024 * 1024).decode("utf-8", errors="replace"))
                           if isinstance(env, dict) and env.get("k") in ("p256", "p256ref") and env.get("id"):
                               jid = str(env["id"])
                               if jid not in processed and jid not in pending_ids:
@@ -202,6 +202,7 @@ jobs:
       JOB_ID: ${{ inputs.job_id }}
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       CLOUD_QUEUE_PRIVATE_KEY_JWK: ${{ secrets.CLOUD_QUEUE_PRIVATE_KEY_JWK }}
+      CLOUD_QUEUE_AUTH_SECRET: ${{ secrets.CLOUD_QUEUE_AUTH_SECRET }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
       ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
       GOOGLE_CLOUD_TTS_API_KEY: ${{ secrets.GOOGLE_CLOUD_TTS_API_KEY }}
@@ -283,6 +284,7 @@ jobs:
           fi
           CLEAN_ID="$(printf '%s' "$JOB_ID" | tr -cd 'a-zA-Z0-9_-')"
           LABEL="${CLEAN_ID:-e2ee-queue}"
+          PUSHED=0
           for attempt in 1 2 3; do
             TMP_PUSH_DIR="$(mktemp -d)"
             REMOTE_SHA=""
@@ -302,6 +304,35 @@ jobs:
                       return json.load(fh)
               except Exception:
                   return None
+
+          # Preserve whichever gpu-worker.json has the newer updatedAt timestamp
+          live_gpu = load_json(os.path.join(live_dir, "gpu-worker.json"))
+          local_gpu = load_json(os.path.join(local_dir, "gpu-worker.json"))
+          if isinstance(live_gpu, dict) and (
+              not isinstance(local_gpu, dict)
+              or int(live_gpu.get("updatedAt") or 0) >= int(local_gpu.get("updatedAt") or 0)
+          ):
+              with open(os.path.join(local_dir, "gpu-worker.json"), "w", encoding="utf-8") as fh:
+                  json.dump(live_gpu, fh, ensure_ascii=False, indent=2)
+
+          # Preserve freshest autopilot-ledger.json union
+          live_led = load_json(os.path.join(live_dir, "autopilot-ledger.json"))
+          local_led = load_json(os.path.join(local_dir, "autopilot-ledger.json"))
+          if isinstance(live_led, list) or isinstance(local_led, list):
+              by_k = {}
+              for rec in (live_led if isinstance(live_led, list) else []) + (local_led if isinstance(local_led, list) else []):
+                  if not isinstance(rec, dict):
+                      continue
+                  k = str(rec.get("requestId") or rec.get("carId") or rec.get("videoSha256") or "")
+                  if not k:
+                      continue
+                  prev = by_k.get(k)
+                  if not prev or int(rec.get("publishedAt") or 0) >= int(prev.get("publishedAt") or 0):
+                      by_k[k] = rec
+              if by_k:
+                  merged_led = sorted(by_k.values(), key=lambda x: int(x.get("publishedAt") or 0), reverse=True)[:500]
+                  with open(os.path.join(local_dir, "autopilot-ledger.json"), "w", encoding="utf-8") as fh:
+                      json.dump(merged_led, fh, ensure_ascii=False, indent=2)
 
           # Merge index.json keeping both concurrent cloud renders (sorted newest-first, capped to 10)
           live_idx = load_json(os.path.join(live_dir, "index.json")) or {}
@@ -368,6 +399,7 @@ jobs:
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add -A
             if git diff --cached --quiet; then
+              PUSHED=1
               popd >/dev/null
               break
             fi
@@ -375,11 +407,13 @@ jobs:
             PUSH_URL="https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
             if [ -n "$REMOTE_SHA" ]; then
               if git push --force-with-lease="refs/heads/cloud-renders-vault:${REMOTE_SHA}" "$PUSH_URL" cloud-renders-vault:cloud-renders-vault; then
+                PUSHED=1
                 popd >/dev/null
                 break
               fi
             else
               if git push "$PUSH_URL" cloud-renders-vault:cloud-renders-vault; then
+                PUSHED=1
                 popd >/dev/null
                 break
               fi
@@ -387,6 +421,10 @@ jobs:
             popd >/dev/null
             sleep 3
           done
+          if [ "$PUSHED" -ne 1 ]; then
+            echo "❌ Failed to push cloud-renders-vault after 3 attempts."
+            exit 1
+          fi
 
       - name: Guarantee ephemeral staging branch cleanup
         if: always() && env.JOB_ID != ''

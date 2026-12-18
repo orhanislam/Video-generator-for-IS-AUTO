@@ -189,16 +189,31 @@ async function runGeminiExactPass(inventory: CarListing[]): Promise<void> {
           `[reanalyze:gemini-exact] ${completed}/${targetIndices.length} cars done (${totalPhotosVerified} photos Gemini-verified)...`,
         );
         await saveInventory(inventory);
-        await fs.mkdir(path.dirname(ttsPacksFile), { recursive: true });
-        await fs.writeFile(ttsPacksFile, JSON.stringify(existingTtsPacks), "utf-8").catch(() => {});
+        await flushTtsPacksAtomically();
       }
     }
   };
 
+  let ttsPackSaveChain: Promise<void> = Promise.resolve();
+  const flushTtsPacksAtomically = () => {
+    ttsPackSaveChain = ttsPackSaveChain
+      .catch(() => {})
+      .then(async () => {
+        await fs.mkdir(path.dirname(ttsPacksFile), { recursive: true });
+        const tmpFile = `${ttsPacksFile}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
+        try {
+          await fs.writeFile(tmpFile, JSON.stringify(existingTtsPacks), "utf-8");
+          await fs.rename(tmpFile, ttsPacksFile);
+        } catch {
+          await fs.unlink(tmpFile).catch(() => {});
+        }
+      });
+    return ttsPackSaveChain;
+  };
+
   await Promise.all(Array.from({ length: concurrency }, () => worker()));
   await saveInventory(inventory);
-  await fs.mkdir(path.dirname(ttsPacksFile), { recursive: true });
-  await fs.writeFile(ttsPacksFile, JSON.stringify(existingTtsPacks), "utf-8").catch(() => {});
+  await flushTtsPacksAtomically();
   console.log(
     `[reanalyze:gemini-exact] ✔ Completed! ${completed} cars updated, ${totalPhotosVerified} photos tagged with Gemini Vision.`,
   );

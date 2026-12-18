@@ -213,16 +213,21 @@ export async function decodeAudioBufferGestureFree(
 }
 
 let sharedYieldChannel: MessageChannel | null = null;
-const pendingChannelWaiters: Array<() => void> = [];
+let nextChannelWaiterId = 1;
+const pendingChannelWaiters = new Map<number, () => void>();
 
 function ensureYieldChannel(): MessageChannel | null {
   if (sharedYieldChannel) return sharedYieldChannel;
   if (typeof MessageChannel === "undefined") return null;
   try {
     const mc = new MessageChannel();
-    mc.port1.onmessage = () => {
-      const next = pendingChannelWaiters.shift();
-      next?.();
+    mc.port1.onmessage = (ev: MessageEvent) => {
+      const id = Number(ev.data);
+      const waiter = pendingChannelWaiters.get(id);
+      if (waiter) {
+        pendingChannelWaiters.delete(id);
+        waiter();
+      }
     };
     (mc.port1 as unknown as { unref?: () => void }).unref?.();
     (mc.port2 as unknown as { unref?: () => void }).unref?.();
@@ -247,9 +252,11 @@ export function yieldUnthrottledRenderTick(abortSignal?: AbortSignal): Promise<v
     if (mc) {
       return new Promise<void>((resolve) => {
         let done = false;
+        const cid = nextChannelWaiterId++;
         const finish = () => {
           if (!done) {
             done = true;
+            pendingChannelWaiters.delete(cid);
             resolve();
           }
         };
@@ -258,12 +265,11 @@ export function yieldUnthrottledRenderTick(abortSignal?: AbortSignal): Promise<v
           globalThis.clearTimeout(safetyTid);
           finish();
         };
-        pendingChannelWaiters.push(waiter);
+        pendingChannelWaiters.set(cid, waiter);
         try {
-          mc.port2.postMessage(0);
+          mc.port2.postMessage(cid);
         } catch {
-          const idx = pendingChannelWaiters.indexOf(waiter);
-          if (idx >= 0) pendingChannelWaiters.splice(idx, 1);
+          pendingChannelWaiters.delete(cid);
           globalThis.clearTimeout(safetyTid);
           finish();
         }
@@ -293,6 +299,7 @@ function ensureTimerWorker(): Worker | null {
   try {
     const src = `
       const timers = new Map();
+      self.postMessage({ ready: true });
       self.onmessage = (e) => {
         const msg = e.data;
         if (!msg) return;
@@ -312,11 +319,20 @@ function ensureTimerWorker(): Worker | null {
       };
     `;
     const url = URL.createObjectURL(new Blob([src], { type: "application/javascript" }));
+    let urlRevoked = false;
+    const revokeWorkerUrl = () => {
+      if (urlRevoked) return;
+      urlRevoked = true;
+      try {
+        URL.revokeObjectURL(url);
+      } catch {}
+    };
     const worker = new Worker(url);
-    try {
-      URL.revokeObjectURL(url);
-    } catch {}
     worker.onmessage = (ev: MessageEvent) => {
+      if (ev.data && typeof ev.data === "object" && (ev.data as { ready?: boolean }).ready) {
+        revokeWorkerUrl();
+        return;
+      }
       const id = Number(ev.data);
       const cb = workerTimerCallbacks.get(id);
       if (cb) {
@@ -325,6 +341,7 @@ function ensureTimerWorker(): Worker | null {
       }
     };
     worker.onerror = () => {
+      revokeWorkerUrl();
       sharedTimerWorkerFailed = true;
       sharedTimerWorker = null;
       const pending = Array.from(workerTimerCallbacks.values());
@@ -381,25 +398,25 @@ export function scheduleUnthrottledTimeout(cb: () => void, ms: number): () => vo
       if (mc) {
         let cancelled = false;
         let fired = false;
+        const cid = nextChannelWaiterId++;
         const run = () => {
           if (cancelled || fired) return;
           fired = true;
+          pendingChannelWaiters.delete(cid);
           globalThis.clearTimeout(safetyTid);
           cb();
         };
         const safetyTid = globalThis.setTimeout(run, 60);
-        pendingChannelWaiters.push(run);
+        pendingChannelWaiters.set(cid, run);
         try {
-          mc.port2.postMessage(0);
+          mc.port2.postMessage(cid);
           return () => {
             cancelled = true;
-            const idx = pendingChannelWaiters.indexOf(run);
-            if (idx >= 0) pendingChannelWaiters.splice(idx, 1);
+            pendingChannelWaiters.delete(cid);
             globalThis.clearTimeout(safetyTid);
           };
         } catch {
-          const idx = pendingChannelWaiters.indexOf(run);
-          if (idx >= 0) pendingChannelWaiters.splice(idx, 1);
+          pendingChannelWaiters.delete(cid);
           globalThis.clearTimeout(safetyTid);
         }
       }

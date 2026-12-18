@@ -96,6 +96,75 @@ function detectInitialRuntimeMode(): "node_server" | "static_cloud" {
   return "node_server";
 }
 
+const BufferedSecInput: React.FC<{
+  value: number;
+  step?: string;
+  min?: string;
+  className?: string;
+  disabled?: boolean;
+  onCommit: (val: number) => void;
+}> = ({ value, step = "0.05", min = "0", className, disabled, onCommit }) => {
+  const [draft, setDraft] = useState(() => String(Number(value.toFixed(2))));
+  const focusedRef = useRef(false);
+
+  useEffect(() => {
+    if (!focusedRef.current) {
+      setDraft(String(Number(value.toFixed(2))));
+    }
+  }, [value]);
+
+  const commitDraft = () => {
+    const trimmed = draft.trim();
+    if (trimmed !== "") {
+      const parsed = Number(trimmed.replace(",", "."));
+      if (Number.isFinite(parsed) && parsed >= 0) {
+        onCommit(parsed);
+        setDraft(String(Number(parsed.toFixed(2))));
+        return;
+      }
+    }
+    setDraft(String(Number(value.toFixed(2))));
+  };
+
+  return (
+    <input
+      type="number"
+      step={step}
+      min={min}
+      className={className}
+      disabled={disabled}
+      value={draft}
+      onFocus={() => {
+        focusedRef.current = true;
+      }}
+      onChange={(e) => {
+        const raw = e.target.value;
+        setDraft(raw);
+        const inputType = (e.nativeEvent as InputEvent | undefined)?.inputType;
+        if (!inputType && raw.trim() !== "") {
+          const parsed = Number(raw.replace(",", "."));
+          if (Number.isFinite(parsed) && parsed >= 0) {
+            onCommit(parsed);
+          }
+        }
+      }}
+      onBlur={() => {
+        focusedRef.current = false;
+        commitDraft();
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") {
+          e.currentTarget.blur();
+        } else if (e.key === "Escape") {
+          focusedRef.current = false;
+          setDraft(String(Number(value.toFixed(2))));
+          e.currentTarget.blur();
+        }
+      }}
+    />
+  );
+};
+
 export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
   selectedCar,
   inventory,
@@ -173,6 +242,19 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
   const renderAbortRef = useRef<AbortController | null>(null);
   const cloudReconnectAbortRef = useRef<AbortController | null>(null);
   const activeCloudJobIdRef = useRef<string | null>(null);
+  const isMountedRef = useRef<boolean>(true);
+  const transcribeGenRef = useRef<number>(0);
+  const windowScrubReleaseCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      transcribeGenRef.current += 1;
+      windowScrubReleaseCleanupRef.current?.();
+      windowScrubReleaseCleanupRef.current = null;
+    };
+  }, []);
 
   // Authoritative scrub/seek playhead & iOS Safari AVPlayer sync refs
   const displayTimeRef = useRef<number>(0);
@@ -656,12 +738,17 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
           } catch {}
         }
         // Always release scrub even if finger/pointer lifts outside the range slider on iPhone
+        windowScrubReleaseCleanupRef.current?.();
         const onWindowRelease = () => {
+          windowScrubReleaseCleanupRef.current?.();
+          windowScrubReleaseCleanupRef.current = null;
+          finishScrub();
+        };
+        windowScrubReleaseCleanupRef.current = () => {
           window.removeEventListener("pointerup", onWindowRelease);
           window.removeEventListener("pointercancel", onWindowRelease);
           window.removeEventListener("touchend", onWindowRelease);
           window.removeEventListener("touchcancel", onWindowRelease);
-          finishScrub();
         };
         window.addEventListener("pointerup", onWindowRelease, { once: true });
         window.addEventListener("pointercancel", onWindowRelease, { once: true });
@@ -935,6 +1022,12 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
     modelUsed: string;
     neuralAligned?: boolean;
   }> => {
+    const myGen = ++transcribeGenRef.current;
+    const isStillCurrent = () =>
+      isMountedRef.current &&
+      transcribeGenRef.current === myGen &&
+      (!activeSessionIdRef.current || activeSessionIdRef.current === args.sid);
+
     setErrorMsg("");
     setTranscribing(true);
     setTranscribeStatus("🎧 Извличам аудио вълната за Neural CTC (ms) синхрон...");
@@ -948,11 +1041,13 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
         carTitle: args.carTitle ?? options.carTitle,
         carPriceText: args.carPriceText ?? options.carPriceText,
         maxWordsPerCue: args.maxWordsPerCue ?? options.maxWordsPerCue,
-        onStatus: (msg) => setTranscribeStatus(msg),
+        onStatus: (msg) => {
+          if (isStillCurrent()) setTranscribeStatus(msg);
+        },
       });
       // Never overwrite manually imported .srt or user timeline edits if background auto-transcribe finished late
       if (
-        (activeSessionIdRef.current && activeSessionIdRef.current !== args.sid) ||
+        !isStillCurrent() ||
         (typeof args.guardMutationSeq === "number" &&
           cuesMutationSeqRef.current !== args.guardMutationSeq)
       ) {
@@ -978,6 +1073,7 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
       // Jump live preview to cue #1 when paused near 0:00 so subtitles are visibly showcased immediately
       if (res.cues.length > 0) {
         window.setTimeout(() => {
+          if (!isStillCurrent()) return;
           const vid = videoRef.current;
           if (vid && vid.paused && !isScrubbingRef.current && displayTimeRef.current < 0.25) {
             const targetT = Math.min(
@@ -994,15 +1090,19 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
       );
       return res;
     } catch (err: any) {
-      const msg = err?.message || "Грешка при автоматичната транскрипция.";
-      setErrorMsg(msg);
-      if (/API|ключ|key/i.test(msg)) {
-        setShowInlineKeyBox(true);
+      if (isStillCurrent()) {
+        const msg = err?.message || "Грешка при автоматичната транскрипция.";
+        setErrorMsg(msg);
+        if (/API|ключ|key/i.test(msg)) {
+          setShowInlineKeyBox(true);
+        }
       }
       throw err;
     } finally {
-      setTranscribing(false);
-      setTranscribeStatus("");
+      if (isMountedRef.current && transcribeGenRef.current === myGen) {
+        setTranscribing(false);
+        setTranscribeStatus("");
+      }
     }
   };
 
@@ -1589,9 +1689,11 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
         `🎉 Готово! ${res.qaReport ? `${res.qaReport.resolution} @ ${res.qaReport.fps} FPS ` : ""}видеото${cuesForRender.length > 0 && optionsForRender.subtitlesEnabled ? ` с ${cuesForRender.length} вградени IS AUTO субтитри` : ""} е готово за изтегляне${res.qaReport ? ` (QA ${res.qaReport.score}/100)` : ""}.`,
       );
     } catch (err: any) {
+      const wasDetachedCloudJob = Boolean(activeCloudJobIdRef.current);
+      activeCloudJobIdRef.current = null;
       if (err?.message === "RENDER_ABORTED" || abortCtrl.signal.aborted) {
         onNotify?.(
-          activeCloudJobIdRef.current
+          wasDetachedCloudJob
             ? "ℹ️ Изчакването е затворено, но задачата продължава на 24/7 сървъра."
             : "⏹️ Обработката беше спряна.",
         );
@@ -1658,6 +1760,8 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
     </div>
   );
 
+  const dropzoneDisabled = uploading || rendering;
+
   return (
     <div className="presenter-studio-root">
       {/* Header Banner */}
@@ -1689,26 +1793,36 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
         {/* Upload Dropzone + Optional Linked Car */}
         <div className="presenter-upload-bar">
           <div
-            className={`presenter-dropzone ${dragOver ? "dragover" : ""}`}
+            className={`presenter-dropzone ${dragOver && !dropzoneDisabled ? "dragover" : ""}`}
+            aria-disabled={dropzoneDisabled}
+            style={dropzoneDisabled ? { opacity: 0.6, cursor: "not-allowed" } : undefined}
             onDragOver={(e) => {
               e.preventDefault();
-              setDragOver(true);
+              if (!dropzoneDisabled) setDragOver(true);
             }}
             onDragLeave={() => setDragOver(false)}
             onDrop={(e) => {
               e.preventDefault();
               setDragOver(false);
+              if (dropzoneDisabled) return;
               const f = e.dataTransfer.files?.[0];
               if (f) void handleVideoFileChosen(f);
             }}
-            onClick={() => fileInputRef.current?.click()}
+            onClick={() => {
+              if (!dropzoneDisabled) fileInputRef.current?.click();
+            }}
           >
             <input
               ref={fileInputRef}
               type="file"
+              disabled={dropzoneDisabled}
               accept="video/mp4,video/quicktime,video/webm,video/*,.mp4,.mov,.m4v,.webm"
               style={{ display: "none" }}
               onChange={(e) => {
+                if (dropzoneDisabled) {
+                  e.currentTarget.value = "";
+                  return;
+                }
                 const f = e.target.files?.[0];
                 if (f) void handleVideoFileChosen(f);
                 e.currentTarget.value = "";
@@ -2807,26 +2921,22 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
                         >
                           #{idx + 1}
                         </button>
-                        <input
-                          type="number"
+                        <BufferedSecInput
                           step="0.05"
                           min="0"
                           className="presenter-cue-time"
-                          value={Number(cue.startSec.toFixed(2))}
-                          onChange={(e) =>
-                            handleCueTimeChange(cue.id, "startSec", Number(e.target.value))
-                          }
+                          disabled={rendering || transcribing}
+                          value={cue.startSec}
+                          onCommit={(val) => handleCueTimeChange(cue.id, "startSec", val)}
                         />
                         <span style={{ opacity: 0.45 }}>→</span>
-                        <input
-                          type="number"
+                        <BufferedSecInput
                           step="0.05"
                           min="0"
                           className="presenter-cue-time"
-                          value={Number(cue.endSec.toFixed(2))}
-                          onChange={(e) =>
-                            handleCueTimeChange(cue.id, "endSec", Number(e.target.value))
-                          }
+                          disabled={rendering || transcribing}
+                          value={cue.endSec}
+                          onCommit={(val) => handleCueTimeChange(cue.id, "endSec", val)}
                         />
                         <input
                           type="text"
@@ -2866,35 +2976,48 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
                 <div className="presenter-cue-list" style={{ maxHeight: 140 }}>
                   {callouts.map((co) => (
                     <div key={co.id} className="presenter-cue-item">
-                      <input
-                        type="number"
+                      <BufferedSecInput
                         step="0.2"
                         min="0"
                         className="presenter-cue-time"
+                        disabled={rendering}
                         value={co.startSec}
-                        onChange={(e) =>
+                        onCommit={(val) =>
                           setCallouts((prev) =>
                             prev
-                              .map((x) =>
-                                x.id === co.id ? { ...x, startSec: Number(e.target.value) } : x,
-                              )
+                              .map((x) => {
+                                if (x.id !== co.id) return x;
+                                const durLimit = Math.max(0.5, getEffectiveDurationSec() || 3600);
+                                const nextStart = Number(
+                                  Math.max(0, Math.min(durLimit - 0.25, val)).toFixed(2),
+                                );
+                                const nextEnd = Number(
+                                  Math.min(durLimit, Math.max(x.endSec, nextStart + 0.25)).toFixed(2),
+                                );
+                                return { ...x, startSec: nextStart, endSec: nextEnd };
+                              })
                               .sort((a, b) => a.startSec - b.startSec),
                           )
                         }
                       />
                       <span style={{ opacity: 0.45 }}>→</span>
-                      <input
-                        type="number"
+                      <BufferedSecInput
                         step="0.2"
                         min="0"
                         className="presenter-cue-time"
+                        disabled={rendering}
                         value={co.endSec}
-                        onChange={(e) =>
+                        onCommit={(val) =>
                           setCallouts((prev) =>
                             prev
-                              .map((x) =>
-                                x.id === co.id ? { ...x, endSec: Number(e.target.value) } : x,
-                              )
+                              .map((x) => {
+                                if (x.id !== co.id) return x;
+                                const durLimit = Math.max(0.5, getEffectiveDurationSec() || 3600);
+                                const nextEnd = Number(
+                                  Math.max(x.startSec + 0.25, Math.min(durLimit, val)).toFixed(2),
+                                );
+                                return { ...x, endSec: nextEnd };
+                              })
                               .sort((a, b) => a.startSec - b.startSec),
                           )
                         }

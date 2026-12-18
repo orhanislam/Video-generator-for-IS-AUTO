@@ -128,18 +128,23 @@ function sofiaWallTimeToUtcMs(
   hour = 12,
   minute = 0,
 ): number {
-  const guessUtc = Date.UTC(year, month0, day, hour, minute, 0);
-  const actual = getSofiaParts(guessUtc);
-  const actualAsUtc = Date.UTC(
-    actual.year,
-    actual.month,
-    actual.day,
-    actual.hour,
-    actual.minute,
-    0,
-  );
-  const offsetMs = actualAsUtc - guessUtc;
-  return guessUtc - offsetMs;
+  const targetAsUtc = Date.UTC(year, month0, day, hour, minute, 0);
+  let candidateUtc = targetAsUtc;
+  for (let pass = 0; pass < 2; pass++) {
+    const actual = getSofiaParts(candidateUtc);
+    const actualAsUtc = Date.UTC(
+      actual.year,
+      actual.month,
+      actual.day,
+      actual.hour,
+      actual.minute,
+      0,
+    );
+    const diffMs = targetAsUtc - actualAsUtc;
+    if (diffMs === 0) break;
+    candidateUtc += diffMs;
+  }
+  return candidateUtc;
 }
 
 /**
@@ -304,11 +309,8 @@ export function parseBulgarianListingDate(
     };
   }
 
-  // DD monthName [YYYYг.] [в HH:MM ч.]
-  const bgDateMatch = low.match(
-    /(\d{1,2})\s+([а-я]+)\.?(?:\s+(\d{4})\s*г?\.?)?/i,
-  );
-  if (bgDateMatch) {
+  // DD monthName [YYYYг.] [в HH:MM ч.] — scan all matches so leading text like "15 минути" / "VIP 7 дни" does not mask the real date
+  for (const bgDateMatch of low.matchAll(/(\d{1,2})\s+([а-я]+)\.?(?:\s+(\d{4})\s*г?\.?)?/gi)) {
     const day = Number(bgDateMatch[1]);
     const monKey = bgDateMatch[2].toLowerCase();
     const month0 = BG_MONTHS[monKey];
@@ -550,16 +552,20 @@ export function filterAndSortOutdoorCarsForPrices<
       }
     });
 
+  const getEffectiveDelta = (car: T): number =>
+    car.priceDeltaEur ??
+    (car.previousPriceEur && car.previousPriceEur > 0 ? car.priceEur - car.previousPriceEur : 0);
+
   outdoorWithFreshness.sort((a, b) => {
     if (sort === "biggest_drop") {
-      const da = a.freshness.hasConfirmedPriceChange ? a.car.priceDeltaEur || 0 : 1e9;
-      const db = b.freshness.hasConfirmedPriceChange ? b.car.priceDeltaEur || 0 : 1e9;
+      const da = a.freshness.hasConfirmedPriceChange ? getEffectiveDelta(a.car) : 1e9;
+      const db = b.freshness.hasConfirmedPriceChange ? getEffectiveDelta(b.car) : 1e9;
       if (da !== db) return da - db;
       return b.freshness.effectiveDateAt - a.freshness.effectiveDateAt;
     }
     if (sort === "biggest_increase") {
-      const da = a.freshness.hasConfirmedPriceChange ? a.car.priceDeltaEur || 0 : -1e9;
-      const db = b.freshness.hasConfirmedPriceChange ? b.car.priceDeltaEur || 0 : -1e9;
+      const da = a.freshness.hasConfirmedPriceChange ? getEffectiveDelta(a.car) : -1e9;
+      const db = b.freshness.hasConfirmedPriceChange ? getEffectiveDelta(b.car) : -1e9;
       if (da !== db) return db - da;
       return b.freshness.effectiveDateAt - a.freshness.effectiveDateAt;
     }

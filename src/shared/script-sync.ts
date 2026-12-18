@@ -1987,15 +1987,17 @@ export function updateClauseTextInSegment(
       const splitIdx = nextSplits[parentKey];
       if (parentKey === oldPinKey) continue;
       const parentWords = parentKey.split(" ").filter(Boolean);
-      const leftHalfKey = parentWords.slice(0, splitIdx).join(" ");
-      const rightHalfKey = parentWords.slice(splitIdx).join(" ");
+      const leftHalfRaw = parentWords.slice(0, splitIdx).join(" ");
+      const rightHalfRaw = parentWords.slice(splitIdx).join(" ");
+      const leftHalfKey = normalizeClausePinKey(leftHalfRaw);
+      const rightHalfKey = normalizeClausePinKey(rightHalfRaw);
       let updatedParentKey = "";
       let updatedSplitIdx = splitIdx;
       if (leftHalfKey === oldPinKey) {
-        updatedParentKey = normalizeClausePinKey(`${newPinKey} ${rightHalfKey}`);
+        updatedParentKey = normalizeClausePinKey(`${newPinKey} ${rightHalfRaw}`);
         updatedSplitIdx = Math.max(1, splitIdx + wordDelta);
       } else if (rightHalfKey === oldPinKey) {
-        updatedParentKey = normalizeClausePinKey(`${leftHalfKey} ${newPinKey}`);
+        updatedParentKey = normalizeClausePinKey(`${leftHalfRaw} ${newPinKey}`);
       } else if (parentKey.includes(oldPinKey)) {
         updatedParentKey = normalizeClausePinKey(parentKey.replace(oldPinKey, newPinKey));
       }
@@ -2073,8 +2075,8 @@ export function removeClauseFromSegment(
     for (const parentKey of Object.keys(nextSplits)) {
       const splitIdx = nextSplits[parentKey];
       const parentWords = parentKey.split(" ").filter(Boolean);
-      const leftHalfKey = parentWords.slice(0, splitIdx).join(" ");
-      const rightHalfKey = parentWords.slice(splitIdx).join(" ");
+      const leftHalfKey = normalizeClausePinKey(parentWords.slice(0, splitIdx).join(" "));
+      const rightHalfKey = normalizeClausePinKey(parentWords.slice(splitIdx).join(" "));
       if (parentKey === oldPinKey || leftHalfKey === oldPinKey || rightHalfKey === oldPinKey) {
         delete nextSplits[parentKey];
         changed = true;

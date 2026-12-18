@@ -7,11 +7,10 @@
  * continuing to 100% completion EVEN WHEN SAFARI IS COMPLETELY CLOSED OR THE IPHONE IS TURNED OFF!
  */
 
-import { execFile, spawn } from "child_process";
+import { spawn } from "child_process";
 import fs from "fs/promises";
 import os from "os";
 import path from "path";
-import { promisify } from "util";
 import { createCanvas, GlobalFonts, type SKRSContext2D } from "@napi-rs/canvas";
 import {
   buildZeroDriftTransitionSchedule,
@@ -56,7 +55,15 @@ import {
   type VidstabTrfAnalysis,
 } from "../shared/pro-stabilizer.js";
 import { buildShotLockedNarratorSchedule } from "../shared/shot-plan.js";
-import { assertSafeIdToken, resolvePathInsideDir } from "./security.js";
+import {
+  assertSafeIdToken,
+  assertSafeMediaExt,
+  assertSafeMediaFileMagic,
+  escapeFfmpegFilterPathValue,
+  execSafeMediaFile as execFileAsync,
+  hardenMediaArgs,
+  resolvePathInsideDir,
+} from "./security.js";
 import type {
   CarListing,
   PhotoZone,
@@ -75,8 +82,6 @@ import {
   saveJob,
 } from "./storage.js";
 import { synthesizeSegmentedNarration } from "./tts-engine.js";
-
-const execFileAsync = promisify(execFile);
 
 try {
   GlobalFonts.registerFromPath(
@@ -372,12 +377,25 @@ interface NarratorPlacement {
 
 const activeServerClipJobs = new Map<string, StagedServerClipJob>();
 const STALE_UNSTARTED_CLIP_JOB_TTL_MS = 30 * 60 * 1000;
+const clipJobEvictionListeners = new Set<(jobId: string) => void>();
+
+export function registerServerClipJobEvictionListener(listener: (jobId: string) => void): () => void {
+  clipJobEvictionListeners.add(listener);
+  return () => {
+    clipJobEvictionListeners.delete(listener);
+  };
+}
 
 function cleanupAbandonedServerClipJobs(): void {
   const cutoff = Date.now() - STALE_UNSTARTED_CLIP_JOB_TTL_MS;
   for (const [id, entry] of activeServerClipJobs.entries()) {
     if (!entry.started && entry.createdAt < cutoff) {
       activeServerClipJobs.delete(id);
+      for (const listener of clipJobEvictionListeners) {
+        try {
+          listener(id);
+        } catch {}
+      }
       if (entry.stagingDir && !entry.preserveStagingOnFinish) {
         void fs.rm(entry.stagingDir, { recursive: true, force: true }).catch(() => {});
       }
@@ -553,16 +571,30 @@ export async function storeServerClipRenderMediaSlot(params: {
   filenameHint?: string;
   onJobTrack?: (job: RenderedVideoJob) => void;
 }): Promise<RenderedVideoJob> {
+  cleanupAbandonedServerClipJobs();
   const entry = activeServerClipJobs.get(params.jobId);
   if (!entry) {
     throw new Error("Сървърната задача за рендиране не е намерена или е изтекла.");
+  }
+  if (entry.started) {
+    throw new Error("Задачата за рендиране вече е стартирана — не може да презаписвате медийни слотове.");
   }
   if (!params.bytes || params.bytes.byteLength < 8) {
     throw new Error(`Празен медиен файл за слот ${params.slot}.`);
   }
   const cleanSlot = assertSafeIdToken(params.slot, "slot", 64);
-  const extMatch = String(params.filenameHint || "").match(/\.[a-zA-Z0-9]{2,5}$/);
-  const ext = extMatch ? extMatch[0].toLowerCase() : ".mp4";
+  const allowedSlots = new Set<string>(
+    (entry.manifest.clipsMeta || []).map((c) => `clip_${c.clipIndex}`),
+  );
+  if (entry.manifest.hasDedicatedCarSoundFile) {
+    allowedSlots.add("car_sound");
+  }
+  if (!allowedSlots.has(cleanSlot)) {
+    throw new Error(`Неочакван медиен слот за тази задача: ${cleanSlot}`);
+  }
+  assertSafeMediaFileMagic(params.bytes, `медиен слот ${cleanSlot}`);
+  const rawExtMatch = String(params.filenameHint || "").match(/\.[a-zA-Z0-9]{1,8}$/);
+  const ext = rawExtMatch ? assertSafeMediaExt(rawExtMatch[0], ".mp4") : ".mp4";
   const filePath = resolvePathInsideDir(entry.stagingDir, `${cleanSlot}${ext}`);
   await fs.writeFile(filePath, params.bytes);
   entry.uploadedSlots.set(cleanSlot, filePath);
@@ -1946,12 +1978,7 @@ function drawServerHudFrame(params: {
 }
 
 function escapeFfmpegFilterPath(filePath: string): string {
-  return filePath
-    .replace(/\\/g, "/")
-    .replace(/:/g, "\\:")
-    .replace(/'/g, "\\'")
-    .replace(/\[/g, "\\[")
-    .replace(/\]/g, "\\]");
+  return escapeFfmpegFilterPathValue(filePath);
 }
 
 function buildFfmpegGradeFilter(
@@ -3059,7 +3086,7 @@ async function executeServerClipRenderPipeline(
           ttsLabel = synth.engineUsedLabel;
           wordTimings = synth.wordTimings;
           timedSegments = synth.timedSegments;
-        } catch {
+        } catch (ttsErr: any) {
           // Fallback to built-in keyless BorislavNeural if external key failed
           if (engine !== "google_free") {
             const synth = await synthesizeSegmentedNarration({
@@ -3073,6 +3100,10 @@ async function executeServerClipRenderPipeline(
             ttsLabel = synth.engineUsedLabel;
             wordTimings = synth.wordTimings;
             timedSegments = synth.timedSegments;
+          } else {
+            throw new Error(
+              `Грешка при генериране на дикторския глас (BorislavNeural): ${ttsErr?.message || String(ttsErr)}`,
+            );
           }
         }
       }
@@ -3930,7 +3961,7 @@ async function executeServerClipRenderPipeline(
     await new Promise<void>((resolve, reject) => {
       const ff = spawn(
         "ffmpeg",
-        [
+        hardenMediaArgs("ffmpeg", [
           "-y",
           "-v",
           "error",
@@ -3966,24 +3997,42 @@ async function executeServerClipRenderPipeline(
           "+faststart",
           "-shortest",
           finalMp4Path,
-        ],
+        ]),
         { stdio: ["pipe", "ignore", "pipe"] },
       );
 
       let stderrTxt = "";
       let stdinClosed = false;
+      let settled = false;
+      const renderTimeoutId = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        stdinClosed = true;
+        try {
+          ff.kill("SIGKILL");
+        } catch {}
+        reject(new Error("FFmpeg финализирането надвиши лимита от 10 минути и беше прекъснато."));
+      }, 10 * 60 * 1000);
+
       ff.stdin.on("error", () => {
         stdinClosed = true;
       });
       ff.stderr.on("data", (d) => {
-        stderrTxt += String(d);
+        stderrTxt = (stderrTxt + String(d)).slice(-16384);
       });
       ff.on("error", (err) => {
         stdinClosed = true;
-        reject(err);
+        clearTimeout(renderTimeoutId);
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
       });
       ff.on("close", (code) => {
         stdinClosed = true;
+        clearTimeout(renderTimeoutId);
+        if (settled) return;
+        settled = true;
         if (code === 0) resolve();
         else reject(new Error(`FFmpeg финализиране завърши с код ${code}: ${stderrTxt.slice(-400)}`));
       });
@@ -4067,10 +4116,14 @@ async function executeServerClipRenderPipeline(
             ff.stdin.end();
           }
         } catch (pipeErr) {
+          clearTimeout(renderTimeoutId);
           try {
             ff.kill("SIGKILL");
           } catch {}
-          reject(pipeErr);
+          if (!settled) {
+            settled = true;
+            reject(pipeErr);
+          }
         }
       })();
     });

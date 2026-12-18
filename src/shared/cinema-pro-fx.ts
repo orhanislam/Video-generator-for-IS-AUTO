@@ -901,10 +901,11 @@ export function evaluateCinemaColorScienceRgb(
   const highlightMask =
     smoothstep(0.42, 0.88, lum) * (1 - 0.78 * smoothstep(0.91, 1.0, lum));
   const shadowFactor = 1 + grade.shadows * 0.52 * shadowMask;
-  const highDelta = grade.highlights * 0.28 * highlightMask;
-  r = clamp01(r * shadowFactor + highDelta * r);
-  g = clamp01(g * shadowFactor + highDelta * g);
-  b = clamp01(b * shadowFactor + highDelta * b);
+  const highlightFactor = 1 + grade.highlights * 0.28 * highlightMask;
+  const toneGain = shadowFactor * highlightFactor;
+  r = clamp01(r * toneGain);
+  g = clamp01(g * toneGain);
+  b = clamp01(b * toneGain);
 
   // 4. White-Point-Normalized Anchored Filmic S-Contrast (0->0, 0.46->0.46, 1->1)
   const effectiveContrast = grade.contrast * (1 + 0.075 * clamp01(grade.filmicScurve));

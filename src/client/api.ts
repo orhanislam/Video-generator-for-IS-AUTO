@@ -358,24 +358,45 @@ export const studioApi = {
       postMode?: UploadPostMode;
       caption?: string;
     },
-  ) =>
-    (await detectMode()) === "static_cloud" ||
-    jobId.startsWith("clip_job_") ||
-    jobId.startsWith("job_gh_") ||
-    jobId.startsWith("pres_gh_") ||
-    jobId.startsWith("presenter_")
-      ? serverlessStudioApi.publishJob(jobId, params)
-      : requestJson<{
-          ok: boolean;
-          published: boolean;
-          requestId?: string;
-          jobs: RenderedVideoJob[];
-          ledger: PublishedCarRecord[];
-          inventory: ClientCarListing[];
-        }>(`/api/jobs/${encodeURIComponent(jobId)}/publish`, {
-          method: "POST",
-          body: JSON.stringify(params || {}),
-        }),
+  ) => {
+    const mode = await detectMode();
+    if (mode === "static_cloud") {
+      return serverlessStudioApi.publishJob(jobId, params);
+    }
+    const isClientOnlyPrefix =
+      jobId.startsWith("clip_job_") ||
+      jobId.startsWith("job_gh_") ||
+      jobId.startsWith("pres_gh_") ||
+      jobId.startsWith("presenter_");
+    if (!isClientOnlyPrefix) {
+      return requestJson<{
+        ok: boolean;
+        published: boolean;
+        requestId?: string;
+        jobs: RenderedVideoJob[];
+        ledger: PublishedCarRecord[];
+        inventory: ClientCarListing[];
+      }>(`/api/jobs/${encodeURIComponent(jobId)}/publish`, {
+        method: "POST",
+        body: JSON.stringify(params || {}),
+      });
+    }
+    try {
+      return await requestJson<{
+        ok: boolean;
+        published: boolean;
+        requestId?: string;
+        jobs: RenderedVideoJob[];
+        ledger: PublishedCarRecord[];
+        inventory: ClientCarListing[];
+      }>(`/api/jobs/${encodeURIComponent(jobId)}/publish`, {
+        method: "POST",
+        body: JSON.stringify(params || {}),
+      });
+    } catch {
+      return serverlessStudioApi.publishJob(jobId, params, { skipStaticSeedFetch: true });
+    }
+  },
 
   saveSettings: async (patch: Partial<StudioSettings>) =>
     (await detectMode()) === "static_cloud"

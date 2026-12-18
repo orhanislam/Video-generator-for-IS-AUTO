@@ -110,7 +110,8 @@ function inferCleanVideoOrAudioMime(rawType: string | undefined, filename: strin
 }
 
 function buildCarSoundSignature(file: File): string {
-  return `${CAR_SOUND_BIN_PREFIX}_${file.name}_${file.size}_${file.lastModified || 0}`;
+  const safeName = String(file.name || "engine").replace(/::/g, "_");
+  return `${CAR_SOUND_BIN_PREFIX}_${safeName}_${file.size}_${file.lastModified || 0}`;
 }
 
 export async function probeFileActuallyReadable(
@@ -451,7 +452,7 @@ async function pruneOrphanBinaryChunks(
   const allKeys = await idbListKeys(db, BIN_STORE_NAME);
   const toDelete: string[] = [];
   for (const key of allKeys) {
-    const sep = key.indexOf("::");
+    const sep = key.lastIndexOf("::");
     const prefix = sep >= 0 ? key.slice(0, sep) : key;
     if (!activeBinaryIds.has(prefix)) {
       toDelete.push(key);
@@ -560,7 +561,7 @@ function loadCanvasFromDataUrl(
   });
 }
 
-export async function saveClipStudioSessionToIdb(params: {
+type SaveClipSessionParams = {
   selectedCarId: string | null;
   customTitle: string;
   customPriceEur: number;
@@ -577,7 +578,40 @@ export async function saveClipStudioSessionToIdb(params: {
   voiceConfig: VoiceMixConfig;
   backgroundAudioConfig?: ClipBackgroundAudioConfig;
   proEdit?: ProEditConfig;
-}): Promise<void> {
+};
+
+let sessionIdbMutationChain: Promise<void> = Promise.resolve();
+let queuedSaveParams: SaveClipSessionParams | null = null;
+let queuedSaveDrainPromise: Promise<void> | null = null;
+
+function enqueueSessionIdbOp(fn: () => Promise<void>): Promise<void> {
+  const next = sessionIdbMutationChain.then(fn, fn);
+  sessionIdbMutationChain = next.catch(() => {});
+  return next;
+}
+
+export function saveClipStudioSessionToIdb(params: SaveClipSessionParams): Promise<void> {
+  queuedSaveParams = params;
+  if (!queuedSaveDrainPromise) {
+    queuedSaveDrainPromise = enqueueSessionIdbOp(async () => {
+      try {
+        while (queuedSaveParams) {
+          const nextParams = queuedSaveParams;
+          queuedSaveParams = null;
+          await saveClipStudioSessionToIdbImpl(nextParams);
+        }
+      } finally {
+        queuedSaveDrainPromise = null;
+        if (queuedSaveParams) {
+          void saveClipStudioSessionToIdb(queuedSaveParams);
+        }
+      }
+    });
+  }
+  return queuedSaveDrainPromise;
+}
+
+async function saveClipStudioSessionToIdbImpl(params: SaveClipSessionParams): Promise<void> {
   const db = await openSessionDb();
   if (!db) return;
 
@@ -1053,30 +1087,32 @@ export async function markPendingClipUploadCompletedInIdb(
  * When `deleteOrphanBinaries` is true, frees binary chunks of cancelled pending items while
  * preserving binaries of already-completed clips in `studio_session`.
  */
-export async function clearPendingClipUploadsInIdb(opts?: {
+export function clearPendingClipUploadsInIdb(opts?: {
   deleteOrphanBinaries?: boolean;
 }): Promise<void> {
-  const db = await openSessionDb();
-  if (!db) return;
-  try {
-    const pendingKeys = await idbListKeys(db, UPLOAD_QUEUE_STORE_NAME);
-    if (pendingKeys.length > 0) {
-      await idbDeleteKeys(db, UPLOAD_QUEUE_STORE_NAME, pendingKeys);
-    }
-    if (opts?.deleteOrphanBinaries) {
-      const session = await idbGet<PersistedClipStudioSession>(db, STORE_NAME, ACTIVE_KEY);
-      const keepIds = new Set<string>();
-      for (const c of session?.clips || []) {
-        if (c?.clipId) keepIds.add(c.clipId);
+  return enqueueSessionIdbOp(async () => {
+    const db = await openSessionDb();
+    if (!db) return;
+    try {
+      const pendingKeys = await idbListKeys(db, UPLOAD_QUEUE_STORE_NAME);
+      if (pendingKeys.length > 0) {
+        await idbDeleteKeys(db, UPLOAD_QUEUE_STORE_NAME, pendingKeys);
       }
-      if (session?.carSoundSignature) {
-        keepIds.add(session.carSoundSignature);
+      if (opts?.deleteOrphanBinaries) {
+        const session = await idbGet<PersistedClipStudioSession>(db, STORE_NAME, ACTIVE_KEY);
+        const keepIds = new Set<string>(inProgressStagingBinaryIds);
+        for (const c of session?.clips || []) {
+          if (c?.clipId) keepIds.add(c.clipId);
+        }
+        if (session?.carSoundSignature) {
+          keepIds.add(session.carSoundSignature);
+        }
+        await pruneOrphanBinaryChunks(db, keepIds);
       }
-      await pruneOrphanBinaryChunks(db, keepIds);
+    } catch {
+      // ignore
+    } finally {
+      db.close();
     }
-  } catch {
-    // ignore
-  } finally {
-    db.close();
-  }
+  });
 }

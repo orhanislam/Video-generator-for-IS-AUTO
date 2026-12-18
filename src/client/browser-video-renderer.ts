@@ -1260,6 +1260,7 @@ async function verifyEncodedAudioChunksDecodable(
     timestampUs: number;
     durationUs: number;
   }>,
+  expectNonSilent = true,
 ): Promise<boolean> {
   if (
     typeof AudioDecoder === "undefined" ||
@@ -1305,7 +1306,7 @@ async function verifyEncodedAudioChunksDecodable(
     });
 
     decoder.configure(decoderConfig);
-    for (const chunk of sampleChunks.slice(0, 16)) {
+    for (const chunk of sampleChunks.slice(0, 24)) {
       if (decErr) break;
       decoder.decode(
         new EncodedAudioChunk({
@@ -1317,7 +1318,7 @@ async function verifyEncodedAudioChunksDecodable(
       );
     }
     await awaitWithTimeout(decoder.flush(), 2500, undefined);
-    return !decErr && decodedFrames > 0 && maxPeak > 0.001;
+    return !decErr && decodedFrames > 0 && (!expectNonSilent || maxPeak > 0.0005);
   } catch {
     return false;
   } finally {
@@ -1392,6 +1393,21 @@ async function encodeBrowserVideoWithWebCodecs(params: {
     const exactAudioPcm = new Float32Array(exactAudioSamples);
     exactAudioPcm.set(rawPcm.subarray(0, Math.min(rawPcm.length, exactAudioSamples)), 0);
 
+    // Find loudest source audio timestamp so verifyEncodedAudioChunksDecodable probes real audio
+    // even when a video has a >0.35s silent lead-in before narration begins!
+    let sourceAudioPeak = 0;
+    let sourcePeakIdx = 0;
+    for (let i = 0; i < exactAudioPcm.length; i += 8) {
+      const a = Math.abs(exactAudioPcm[i]);
+      if (a > sourceAudioPeak) {
+        sourceAudioPeak = a;
+        sourcePeakIdx = i;
+      }
+    }
+    const peakCenterUs = Math.round((sourcePeakIdx / opts.audioSampleRate) * 1_000_000);
+    const peakWindowStartUs = Math.max(0, peakCenterUs - 180_000);
+    const peakWindowEndUs = peakCenterUs + 320_000;
+
     const audioSanitizer = createAudioChunkSanitizer({
       container: opts.container,
       sampleRate: opts.audioSampleRate,
@@ -1411,6 +1427,38 @@ async function encodeBrowserVideoWithWebCodecs(params: {
       timestampUs: number;
       durationUs: number;
     }> = [];
+    const peakProbeChunks: Array<{
+      data: Uint8Array;
+      type: "key" | "delta";
+      timestampUs: number;
+      durationUs: number;
+    }> = [];
+    const recordAudioProbeChunk = (sanitized: {
+      data: Uint8Array;
+      type: "key" | "delta";
+      timestampUs: number;
+      durationUs: number;
+    }) => {
+      if (probeAudioChunks.length < 8) {
+        probeAudioChunks.push({
+          data: new Uint8Array(sanitized.data),
+          type: sanitized.type,
+          timestampUs: sanitized.timestampUs,
+          durationUs: sanitized.durationUs,
+        });
+      } else if (
+        peakProbeChunks.length < 12 &&
+        sanitized.timestampUs >= peakWindowStartUs &&
+        sanitized.timestampUs <= peakWindowEndUs
+      ) {
+        peakProbeChunks.push({
+          data: new Uint8Array(sanitized.data),
+          type: sanitized.type,
+          timestampUs: sanitized.timestampUs,
+          durationUs: sanitized.durationUs,
+        });
+      }
+    };
     let firstAudioDecoderConfig: AudioDecoderConfig | null = null;
 
     let addSanitizedVideoChunk: (
@@ -1473,14 +1521,7 @@ async function encodeBrowserVideoWithWebCodecs(params: {
             description: new Uint8Array(sanitized.meta.decoderConfig.description),
           };
         }
-        if (probeAudioChunks.length < 16) {
-          probeAudioChunks.push({
-            data: new Uint8Array(sanitized.data),
-            type: sanitized.type,
-            timestampUs: sanitized.timestampUs,
-            durationUs: sanitized.durationUs,
-          });
-        }
+        recordAudioProbeChunk(sanitized);
         muxer.addAudioChunkRaw(
           sanitized.data,
           sanitized.type,
@@ -1557,14 +1598,7 @@ async function encodeBrowserVideoWithWebCodecs(params: {
             description: new Uint8Array(sanitized.meta.decoderConfig.description),
           };
         }
-        if (probeAudioChunks.length < 16) {
-          probeAudioChunks.push({
-            data: new Uint8Array(sanitized.data),
-            type: sanitized.type,
-            timestampUs: sanitized.timestampUs,
-            durationUs: sanitized.durationUs,
-          });
-        }
+        recordAudioProbeChunk(sanitized);
         muxer.addAudioChunkRaw(
           sanitized.data,
           sanitized.type,
@@ -1643,8 +1677,11 @@ async function encodeBrowserVideoWithWebCodecs(params: {
           timestamp: timestampUs,
           duration: frameDurationUs,
         });
-        videoEncoder.encode(vf, { keyFrame: f === 0 || f % (fps * 2) === 0 });
-        vf.close();
+        try {
+          videoEncoder.encode(vf, { keyFrame: f === 0 || f % (fps * 2) === 0 });
+        } finally {
+          vf.close();
+        }
 
         const targetAudioSample =
           f === totalFrames - 1
@@ -1671,8 +1708,11 @@ async function encodeBrowserVideoWithWebCodecs(params: {
             timestamp: Math.round((audioCursor / opts.audioSampleRate) * 1_000_000),
             data: pcmData,
           });
-          audioEncoder.encode(audioData);
-          audioData.close();
+          try {
+            audioEncoder.encode(audioData);
+          } finally {
+            audioData.close();
+          }
           audioCursor += len;
         }
 
@@ -1727,9 +1767,12 @@ async function encodeBrowserVideoWithWebCodecs(params: {
       }
 
       if (firstAudioDecoderConfig) {
+        const combinedProbeChunks =
+          peakProbeChunks.length > 0 ? [...probeAudioChunks, ...peakProbeChunks] : probeAudioChunks;
         const audioDecodable = await verifyEncodedAudioChunksDecodable(
           firstAudioDecoderConfig,
-          probeAudioChunks,
+          combinedProbeChunks,
+          sourceAudioPeak > 0.005,
         );
         if (!audioDecodable) {
           return null;

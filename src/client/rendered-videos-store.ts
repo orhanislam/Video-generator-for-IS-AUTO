@@ -720,12 +720,14 @@ function hydrateVideoRecord(rec: PersistedRenderedVideoRecord): HydratedRendered
     rec.videoMimeType || rec.job.videoMimeType || videoBlob.type,
     rec.ext,
   );
+  const fallbackServerVideoUrl =
+    rec.job.videoUrl && !rec.job.videoUrl.startsWith("blob:") ? rec.job.videoUrl : undefined;
   const hydratedJob: RenderedVideoJob = {
     ...rec.job,
     status: "completed",
     progress: 100,
     stageMessage: "Готово!",
-    videoUrl: videoUrl || undefined,
+    videoUrl: videoUrl || fallbackServerVideoUrl,
     videoMimeType: cleanVideoMime,
     coverUrl: coverUrl || rec.job.coverUrl,
   };
@@ -816,6 +818,7 @@ export async function saveRenderedVideoToVault(params: {
       (a, b) => b.savedAt - a.savedAt,
     );
     for (const old of sortedFallback.slice(MAX_STORED_VIDEOS)) {
+      revokeCachedObjectUrls(old.id, false);
       fallbackVideosStore.delete(old.id);
     }
   }
@@ -1020,11 +1023,17 @@ export async function mergeJobsWithPersistedVault(
     seen.add(j.id);
     const hit = persistedById.get(j.id);
     if (hit) {
+      const nonBlobServerVideoUrl =
+        j.videoUrl && !j.videoUrl.startsWith("blob:") ? j.videoUrl : undefined;
       merged.push({
         ...j,
         ...hit.job,
+        videoUrl: hit.job.videoUrl || nonBlobServerVideoUrl,
         uploadPostPublished: j.uploadPostPublished ?? hit.job.uploadPostPublished,
         uploadPostRequestId: j.uploadPostRequestId ?? hit.job.uploadPostRequestId,
+        uploadPostPlatforms: j.uploadPostPlatforms ?? hit.job.uploadPostPlatforms,
+        uploadPostPublishedAt: j.uploadPostPublishedAt ?? hit.job.uploadPostPublishedAt,
+        uploadPostError: j.uploadPostError ?? hit.job.uploadPostError,
       });
     } else if (j.videoUrl?.startsWith("blob:")) {
       merged.push({

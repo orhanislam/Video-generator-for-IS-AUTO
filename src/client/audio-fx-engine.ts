@@ -32,6 +32,7 @@ import {
 } from "../shared/halal-natural-audio";
 import {
   extractAdtsAacFromMp4Buffer,
+  extractMp4AudioTrimOffsetSec,
   isLikelyMp4Container,
 } from "../shared/mp4-aac-extractor";
 import {
@@ -55,6 +56,8 @@ export interface DecodedMediaAudio {
   sampleRate: number;
   durationSec: number;
   usedRawAdtsExtraction?: boolean;
+  /** True when MP4 `edts/elst` audio trim/priming offset was already applied to `buffer` & `monoSamples`. */
+  elstTrimApplied?: boolean;
 }
 
 function createCompatibleAudioContext(): AudioContext | null {
@@ -73,9 +76,56 @@ function createCompatibleAudioContext(): AudioContext | null {
   }
 }
 
+function applyAudioBufferTrimOffset(buf: AudioBuffer, trimOffsetSec: number): AudioBuffer {
+  if (!Number.isFinite(trimOffsetSec) || Math.abs(trimOffsetSec) < 0.01) return buf;
+  const sr = buf.sampleRate;
+  const shiftSamples = Math.round(trimOffsetSec * sr);
+  if (shiftSamples === 0) return buf;
+
+  const chCount = Math.max(1, buf.numberOfChannels);
+  const newLen = buf.length - shiftSamples;
+  if (newLen < Math.round(sr * 0.15)) return buf;
+
+  let out: AudioBuffer | null = null;
+  try {
+    if (typeof AudioBuffer === "function") {
+      out = new AudioBuffer({ numberOfChannels: chCount, length: newLen, sampleRate: sr });
+    }
+  } catch {
+    out = null;
+  }
+  if (!out) {
+    try {
+      const OfflineCtx =
+        window.OfflineAudioContext ||
+        (window as unknown as { webkitOfflineAudioContext?: typeof OfflineAudioContext })
+          .webkitOfflineAudioContext;
+      if (OfflineCtx) {
+        out = new OfflineCtx(chCount, Math.max(1, newLen), sr).createBuffer(chCount, newLen, sr);
+      }
+    } catch {
+      out = null;
+    }
+  }
+  if (!out) return buf;
+
+  for (let ch = 0; ch < chCount; ch++) {
+    const src = buf.getChannelData(ch);
+    const dst = out.getChannelData(ch);
+    if (shiftSamples > 0) {
+      dst.set(src.subarray(shiftSamples, shiftSamples + newLen), 0);
+    } else {
+      const pad = -shiftSamples;
+      dst.set(src.subarray(0, Math.min(src.length, newLen - pad)), pad);
+    }
+  }
+  return out;
+}
+
 function toDecodedMediaAudio(
   decoded: AudioBuffer,
   usedRawAdtsExtraction = false,
+  elstTrimApplied = false,
 ): DecodedMediaAudio {
   const len = decoded.length;
   const mono = new Float32Array(len);
@@ -93,6 +143,7 @@ function toDecodedMediaAudio(
     sampleRate: decoded.sampleRate,
     durationSec: decoded.duration,
     usedRawAdtsExtraction,
+    elstTrimApplied,
   };
 }
 
@@ -248,6 +299,14 @@ export async function decodeMediaAudioFromFile(
 
   const mp4Container = isLikelyMp4Container(arrayBuf);
   const isLargeMediaFile = arrayBuf.byteLength > 4 * 1024 * 1024;
+  let mp4ElstTrimSec = 0;
+  if (mp4Container) {
+    try {
+      mp4ElstTrimSec = extractMp4AudioTrimOffsetSec(arrayBuf);
+    } catch {
+      mp4ElstTrimSec = 0;
+    }
+  }
 
   try {
     // Fast Low-RAM Path for large MP4/MOV video clips (> 4 MB):
@@ -270,7 +329,8 @@ export async function decodeMediaAudioFromFile(
         try {
           const decodedAac = await decodeAudioBufferGestureFree(adtsCopy, 9000, MASTER_SAMPLE_RATE);
           if (decodedAac && decodedAac.length > 0) {
-            return toDecodedMediaAudio(decodedAac, true);
+            const aligned = applyAudioBufferTrimOffset(decodedAac, mp4ElstTrimSec);
+            return toDecodedMediaAudio(aligned, true, true);
           }
         } catch {}
       }
@@ -282,7 +342,7 @@ export async function decodeMediaAudioFromFile(
         try {
           const decoded = await decodeAudioBufferGestureFree(directBuf, 9000, MASTER_SAMPLE_RATE);
           if (decoded && decoded.length > 0) {
-            return toDecodedMediaAudio(decoded, false);
+            return toDecodedMediaAudio(decoded, false, true);
           }
         } catch {}
       }
@@ -294,7 +354,7 @@ export async function decodeMediaAudioFromFile(
         const decoded = await decodeAudioBufferGestureFree(tier1Input, 9000, MASTER_SAMPLE_RATE);
         if (decoded && decoded.length > 0) {
           arrayBuf = null;
-          return toDecodedMediaAudio(decoded, false);
+          return toDecodedMediaAudio(decoded, false, true);
         }
       } catch {
         // Proceed to Tier 2 ISO-BMFF MPEG-4 -> ADTS AAC extractor
@@ -311,7 +371,8 @@ export async function decodeMediaAudioFromFile(
             ) as ArrayBuffer;
             const decodedAac = await decodeAudioBufferGestureFree(adtsCopy, 9000, MASTER_SAMPLE_RATE);
             if (decodedAac && decodedAac.length > 0) {
-              return toDecodedMediaAudio(decodedAac, true);
+              const aligned = applyAudioBufferTrimOffset(decodedAac, mp4ElstTrimSec);
+              return toDecodedMediaAudio(aligned, true, true);
             }
           }
         } catch {
@@ -1064,6 +1125,51 @@ export async function mixMasterTimelineAudio(params: {
       voiceConfig.aiVoiceChoice !== "none",
   );
 
+  const scheduleMergedDuckWindows = (
+    gainParam: AudioParam,
+    baseGain: number,
+    clipStart: number,
+    clipEnd: number,
+    rawWindows: Array<{ startSec: number; endSec: number; targetGain: number }>,
+    attackTau = 0.045,
+    releaseTau = 0.11,
+  ) => {
+    const clipped = rawWindows
+      .map((w) => ({
+        start: Math.max(clipStart, w.startSec),
+        end: Math.min(clipEnd, w.endSec),
+        gain: Math.max(0.001, Math.min(baseGain, w.targetGain)),
+      }))
+      .filter((w) => w.end > w.start + 0.005);
+    if (clipped.length === 0) return;
+
+    const ptSet = new Set<number>([clipStart, clipEnd]);
+    for (const w of clipped) {
+      ptSet.add(Number(w.start.toFixed(4)));
+      ptSet.add(Number(w.end.toFixed(4)));
+    }
+    const pts = Array.from(ptSet).sort((a, b) => a - b);
+
+    let prevGain = baseGain;
+    for (let i = 0; i < pts.length - 1; i++) {
+      const t0 = pts[i];
+      const t1 = pts[i + 1];
+      if (t1 - t0 < 0.002) continue;
+      const mid = (t0 + t1) * 0.5;
+      let target = baseGain;
+      for (const w of clipped) {
+        if (w.start <= mid && w.end >= mid && w.gain < target) {
+          target = w.gain;
+        }
+      }
+      if (Math.abs(target - prevGain) > 0.001) {
+        const tau = target < prevGain ? attackTau : releaseTau;
+        gainParam.setTargetAtTime(target, Math.max(0, t0), tau);
+        prevGain = target;
+      }
+    }
+  };
+
   // 1. Place clip audio (in tts_only mode, ONLY dedicated car engine clips play — zero human voices or raw B-roll mic chatter!)
   for (const seg of timeline.segments) {
     // If processed car sound replaces this clip's raw noisy audio, skip the raw track here
@@ -1130,27 +1236,29 @@ export async function mixMasterTimelineAudio(params: {
       engGain.gain.setValueAtTime(baseVol, seg.outStart);
 
       // Duck smoothly if an explicit carSoundSchedule overlaps or if human speech speaks over it
+      const clipEngDucks: Array<{ startSec: number; endSec: number; targetGain: number }> = [];
       if (
         timeline.carSoundSchedule &&
         carSoundConfig.enabled &&
         timeline.carSoundSchedule.outStart < seg.outEnd &&
         timeline.carSoundSchedule.outEnd > seg.outStart
       ) {
-        const dStart = Math.max(seg.outStart, timeline.carSoundSchedule.outStart);
-        const dEnd = Math.min(seg.outEnd, timeline.carSoundSchedule.outEnd);
-        engGain.gain.setTargetAtTime(0.02, dStart, 0.03);
-        if (dEnd < seg.outEnd - 0.05) {
-          engGain.gain.setTargetAtTime(baseVol, dEnd, 0.12);
-        }
+        clipEngDucks.push({
+          startSec: timeline.carSoundSchedule.outStart,
+          endSec: timeline.carSoundSchedule.outEnd,
+          targetGain: 0.02,
+        });
       }
       for (const sw of timeline.speechWindows) {
         if (sw.outStart < seg.outEnd && sw.outEnd > seg.outStart) {
-          const duckStart = Math.max(seg.outStart, sw.outStart - 0.1);
-          const duckEnd = Math.min(seg.outEnd, sw.outEnd + 0.1);
-          engGain.gain.setTargetAtTime(baseVol * 0.22, duckStart, 0.06);
-          engGain.gain.setTargetAtTime(baseVol, duckEnd, 0.12);
+          clipEngDucks.push({
+            startSec: sw.outStart - 0.1,
+            endSec: sw.outEnd + 0.1,
+            targetGain: baseVol * 0.22,
+          });
         }
       }
+      scheduleMergedDuckWindows(engGain.gain, baseVol, seg.outStart, seg.outEnd, clipEngDucks, 0.04, 0.12);
 
       engNode.connect(engGain);
       engGain.connect(master.destination);
@@ -1198,19 +1306,30 @@ export async function mixMasterTimelineAudio(params: {
         timeline.carSoundSchedule.outStart < seg.outEnd &&
         timeline.carSoundSchedule.outEnd > seg.outStart
       ) {
-        const dStart = Math.max(seg.outStart, timeline.carSoundSchedule.outStart);
-        const dEnd = Math.min(seg.outEnd, timeline.carSoundSchedule.outEnd);
-        gain.gain.setTargetAtTime(0.012, dStart, 0.03);
-        if (dEnd < seg.outEnd - 0.05) {
-          gain.gain.setTargetAtTime(baseBrollGain, dEnd, 0.12);
-        }
+        scheduleMergedDuckWindows(
+          gain.gain,
+          baseBrollGain,
+          seg.outStart,
+          seg.outEnd,
+          [
+            {
+              startSec: timeline.carSoundSchedule.outStart,
+              endSec: timeline.carSoundSchedule.outEnd,
+              targetGain: 0.012,
+            },
+          ],
+          0.03,
+          0.12,
+        );
       }
 
       node.connect(brollHpf);
       brollHpf.connect(brollLpf);
       brollLpf.connect(gain);
       gain.connect(master.destination);
-      node.start(seg.outStart, 0, Math.max(0.1, seg.outEnd - seg.outStart));
+      // Use start(when, offset) + stop(outEnd) so fast-mo playbackRate > 1 never truncates in buffer-time!
+      node.start(seg.outStart, 0);
+      node.stop(Math.max(seg.outStart + 0.1, seg.outEnd));
       hasAnyAudio = true;
     }
   }
@@ -1233,17 +1352,26 @@ export async function mixMasterTimelineAudio(params: {
     engGain.gain.setValueAtTime(baseVol, timeline.carSoundSchedule.outStart);
 
     // If human speech starts while engine rev is still tailing out, duck engine smoothly so voice stays 100% clear!
-    for (const sw of timeline.speechWindows) {
-      if (
-        sw.outStart < timeline.carSoundSchedule.outEnd &&
-        sw.outEnd > timeline.carSoundSchedule.outStart
-      ) {
-        const duckStart = Math.max(timeline.carSoundSchedule.outStart, sw.outStart - 0.1);
-        const duckEnd = Math.min(timeline.carSoundSchedule.outEnd, sw.outEnd + 0.1);
-        engGain.gain.setTargetAtTime(baseVol * 0.22, duckStart, 0.06);
-        engGain.gain.setTargetAtTime(baseVol, duckEnd, 0.12);
-      }
-    }
+    const schedDucks = timeline.speechWindows
+      .filter(
+        (sw) =>
+          sw.outStart < timeline.carSoundSchedule!.outEnd &&
+          sw.outEnd > timeline.carSoundSchedule!.outStart,
+      )
+      .map((sw) => ({
+        startSec: sw.outStart - 0.1,
+        endSec: sw.outEnd + 0.1,
+        targetGain: baseVol * 0.22,
+      }));
+    scheduleMergedDuckWindows(
+      engGain.gain,
+      baseVol,
+      timeline.carSoundSchedule.outStart,
+      timeline.carSoundSchedule.outEnd,
+      schedDucks,
+      0.06,
+      0.12,
+    );
 
     engNode.connect(engGain);
     engGain.connect(master.destination);
@@ -1305,13 +1433,19 @@ export async function mixMasterTimelineAudio(params: {
       const ttsGain = master.createGain();
       ttsGain.gain.setValueAtTime(1.0, 0);
 
-      const sortedDucks = [...timeline.narratorDuckWindows].sort((a, b) => a.startSec - b.startSec);
-      for (const dw of sortedDucks) {
-        const s = Math.max(0, dw.startSec);
-        const e = Math.max(s + 0.08, dw.endSec);
-        ttsGain.gain.setTargetAtTime(dw.gainLinear, s, 0.045);
-        ttsGain.gain.setTargetAtTime(1.0, e, 0.11);
-      }
+      scheduleMergedDuckWindows(
+        ttsGain.gain,
+        1.0,
+        0,
+        timeline.totalDurationSec,
+        timeline.narratorDuckWindows.map((dw) => ({
+          startSec: Math.max(0, dw.startSec),
+          endSec: Math.max(Math.max(0, dw.startSec) + 0.08, dw.endSec),
+          targetGain: dw.gainLinear,
+        })),
+        0.045,
+        0.11,
+      );
 
       ttsNode.connect(ttsGain);
       ttsGain.connect(master.destination);

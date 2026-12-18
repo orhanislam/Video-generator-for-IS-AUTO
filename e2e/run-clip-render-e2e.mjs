@@ -65,15 +65,49 @@ try {
   await page.goto(url, { waitUntil: "load", timeout: 120_000 });
   await page.waitForFunction(() => window.__harnessReady === true, null, { timeout: 120_000 });
   if (scenario.mode === "overlay") {
+    const overlay = await page.evaluate((i) => window.__measureOverlaySafeZone(i), {
+      title: scenario.customTitle,
+      priceEur: scenario.customPriceEur,
+    });
+    const outro = await page.evaluate((i) => window.__measureOutroText(i), {
+      title: scenario.customTitle,
+      priceEur: scenario.customPriceEur,
+    });
+    const failures = [];
+    const safe = overlay?.safe || {};
+    for (const [key, box] of Object.entries(overlay?.results || {})) {
+      if (!box || box.count <= 0) {
+        failures.push(`${key}: empty render`);
+        continue;
+      }
+      if ((box.inButtons || 0) > 0) {
+        failures.push(`${key}: ${box.inButtons}px inside right TikTok buttons`);
+      }
+      if (typeof safe.leftSafeX === "number" && box.minX < safe.leftSafeX - 18) {
+        failures.push(`${key}: minX=${box.minX} < leftSafeX=${safe.leftSafeX}`);
+      }
+      if (typeof safe.topSafeY === "number" && box.minY < safe.topSafeY - 12) {
+        failures.push(`${key}: minY=${box.minY} < topSafeY=${safe.topSafeY}`);
+      }
+      if (typeof safe.bottomSafeY === "number" && box.maxY > safe.bottomSafeY + 12) {
+        failures.push(`${key}: maxY=${box.maxY} > bottomSafeY=${safe.bottomSafeY}`);
+      }
+    }
+    if (!outro || outro.maxX < 0) {
+      failures.push("outro: empty text render");
+    } else {
+      if ((outro.inButtons || 0) > 0) {
+        failures.push(`outro: ${outro.inButtons}px inside right TikTok buttons`);
+      }
+      if ((outro.inLeftCrop || 0) > 0) {
+        failures.push(`outro: ${outro.inLeftCrop}px inside left crop`);
+      }
+    }
     report = {
-      overlay: await page.evaluate((i) => window.__measureOverlaySafeZone(i), {
-        title: scenario.customTitle,
-        priceEur: scenario.customPriceEur,
-      }),
-      outro: await page.evaluate((i) => window.__measureOutroText(i), {
-        title: scenario.customTitle,
-        priceEur: scenario.customPriceEur,
-      }),
+      ok: failures.length === 0,
+      ...(failures.length > 0 ? { error: failures.join("; "), failures } : {}),
+      overlay,
+      outro,
     };
   } else {
     const t0 = Date.now();
@@ -105,4 +139,8 @@ try {
   fs.writeFileSync(`${outBase}.json`, JSON.stringify(report, null, 2));
   await browser.close();
 }
-console.log(JSON.stringify({ ok: report?.ok ?? true, error: report?.error, outFile: report?.outFile }, null, 0));
+const ok = Boolean(report?.ok);
+console.log(JSON.stringify({ ok, error: report?.error, outFile: report?.outFile }, null, 0));
+if (!ok) {
+  process.exitCode = 1;
+}

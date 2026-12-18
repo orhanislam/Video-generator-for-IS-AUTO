@@ -2118,9 +2118,18 @@ class SequentialHtmlVideoSegmentReader {
       this.slowNextCtx = this.slowNextCanvas.getContext("2d");
       this.slowNextIdx = -1;
     }
-    const longSide = 64;
-    const pw = cw >= ch ? longSide : Math.max(32, Math.round((cw / Math.max(1, ch)) * longSide));
-    const ph = ch > cw ? longSide : Math.max(32, Math.round((ch / Math.max(1, cw)) * longSide));
+    const minShort = 48;
+    const maxLong = 96;
+    const aspect = cw / Math.max(1, ch);
+    let pw: number;
+    let ph: number;
+    if (cw >= ch) {
+      ph = minShort;
+      pw = Math.min(maxLong, Math.max(minShort, Math.round(minShort * aspect)));
+    } else {
+      pw = minShort;
+      ph = Math.min(maxLong, Math.max(minShort, Math.round(minShort / Math.max(0.25, aspect))));
+    }
     if (!this.slowProbeCanvas || this.slowProbeCanvas.width !== pw || this.slowProbeCanvas.height !== ph) {
       this.slowProbeCanvas = document.createElement("canvas");
       this.slowProbeCanvas.width = pw;
@@ -2857,12 +2866,12 @@ function drawSourceInto1080x1920Stage(
       targetCtx.beginPath();
       targetCtx.rect(fx, fy, fw, fh);
       targetCtx.clip();
-      const sTx = stabilization.txNorm * fw;
-      const sTy = stabilization.tyNorm * fh;
-      const absCos = Math.abs(Math.cos(stabilization.angleRad));
-      const absSin = Math.abs(Math.sin(stabilization.angleRad));
       const halfFw = fw * 0.5;
       const halfFh = fh * 0.5;
+      const sTx = Math.max(-halfFw * 0.45, Math.min(halfFw * 0.45, stabilization.txNorm * fw));
+      const sTy = Math.max(-halfFh * 0.45, Math.min(halfFh * 0.45, stabilization.tyNorm * fh));
+      const absCos = Math.abs(Math.cos(stabilization.angleRad));
+      const absSin = Math.abs(Math.sin(stabilization.angleRad));
       const availHalfFw = Math.max(1, halfFw - Math.abs(sTx));
       const availHalfFh = Math.max(1, halfFh - Math.abs(sTy));
       const rotHalfFw = halfFw * absCos + halfFh * absSin;
@@ -3752,7 +3761,6 @@ async function startParallelHardwareAacCapture(
   const mimeCandidates = [
     "audio/mp4;codecs=mp4a.40.2",
     "audio/mp4;codecs=mp4a.40.5",
-    "audio/aac",
     ...(isAppleWebKit ? ["audio/mp4"] : []),
   ];
   const audioMime = mimeCandidates.find((m) => {
@@ -4790,17 +4798,21 @@ export async function renderFallbackMediaRecorder(
       if (!recorder) return;
       if (wantPaused) {
         if (recorder.state === "recording" && typeof recorder.pause === "function") {
-          recorder.pause();
-          if (audioSrc && audioGateGain) {
-            audioGateGain.gain.value = 0;
-            audioSrc.playbackRate.value = 0;
+          if (audioCtx && audioSrc && audioGateGain) {
+            const now = audioCtx.currentTime;
+            audioGateGain.gain.cancelScheduledValues(now);
+            audioGateGain.gain.setTargetAtTime(0, now, 0.003);
+            audioSrc.playbackRate.setValueAtTime(0, now);
           }
+          recorder.pause();
         }
       } else if (recorder.state === "paused" && typeof recorder.resume === "function") {
         recorder.resume();
-        if (audioSrc && audioGateGain) {
-          audioSrc.playbackRate.value = 1;
-          audioGateGain.gain.value = 1;
+        if (audioCtx && audioSrc && audioGateGain) {
+          const now = audioCtx.currentTime;
+          audioSrc.playbackRate.setValueAtTime(1, now);
+          audioGateGain.gain.cancelScheduledValues(now);
+          audioGateGain.gain.setTargetAtTime(1, now, 0.004);
         }
       }
     } catch {}
@@ -4916,8 +4928,13 @@ export async function renderFallbackMediaRecorder(
       ...(hasLiveAudioTrack ? { audioBitsPerSecond: 256_000 } : {}),
     });
     const chunks: Blob[] = [];
+    let recorderError: Error | null = null;
     recorder.ondataavailable = (e) => {
       if (e.data?.size) chunks.push(e.data);
+    };
+    recorder.onerror = (ev: any) => {
+      const msg = ev?.error?.message || ev?.message || "MediaRecorder грешка при запис на видеото.";
+      recorderError = new Error(String(msg));
     };
 
     const { timeline, clips } = input;
@@ -5107,7 +5124,7 @@ export async function renderFallbackMediaRecorder(
         stabTransform,
         instVelocity: ramp.instantaneousVelocity,
         whipIntensity: ramp.whipIntensity,
-        targetFps: 30,
+        targetFps: recFps,
       });
       await captureAndDrawGradedVideoFrame({
         ctx: backCtx,
@@ -5194,14 +5211,18 @@ export async function renderFallbackMediaRecorder(
       manualFrameTrack?.requestFrame?.();
     } catch {}
     let lastFrameCommittedAt = performance.now();
+    let lastComposeMs = 0;
     let lastUiUpdateAt = 0;
     const coverTargetIdx = Math.min(Math.max(0, totalRecFrames - 1), Math.min(6, totalRecFrames - 1));
 
     if (!coverBlob && coverTargetIdx === 0) {
-      coverBlob = await canvasToBlobWithTimeout(canvas, "image/jpeg", 0.9, 600);
+      coverBlob = await canvasToBlobWithTimeout(renderBackCanvas, "image/jpeg", 0.9, 600);
     }
 
     for (let f = 1; f < totalRecFrames; f++) {
+      if (recorderError) {
+        throw recorderError;
+      }
       if (input.abortSignal?.aborted) {
         setRecordingClockPaused(false);
         cleanupAudioNodes();
@@ -5213,37 +5234,53 @@ export async function renderFallbackMediaRecorder(
         throw new Error("RENDER_ABORTED");
       }
 
-      // 1. Hold frame `f - 1` on an IDLE main thread for `frameDurMs` (`1000 / recFps`) so Blink immediately
-      //    delivers `requestFrame()` across IPC to `VideoTrackRecorder` and advances container PTS by `1 / recFps`.
-      const waitPrevMs = frameDurMs - (performance.now() - lastFrameCommittedAt);
-      if (waitPrevMs > 1.5) {
-        await waitUnthrottledMs(Math.round(waitPrevMs), input.abortSignal);
-      } else {
-        await yieldUnthrottledRenderTick(input.abortSignal);
+      const t = f / recFps;
+      const nextSeg =
+        timeline.segments.find((s) => t >= s.outStart && t < s.outEnd) ||
+        timeline.segments[timeline.segments.length - 1];
+      const willSwitchSeg = Boolean(nextSeg && nextSeg.idx !== prevSegIdx);
+      const willPauseForSlowDecode =
+        willSwitchSeg ||
+        lastComposeMs > frameDurMs * 0.55 ||
+        (!coverBlob && f === coverTargetIdx);
+
+      // Only pause MediaRecorder around genuinely slow clip switches / heavy decodes or cover snapshot
+      // so fast consecutive frames keep continuous audio without 30/60 Hz pause/resume click artifacts!
+      if (willPauseForSlowDecode) {
+        const waitPrevMs = frameDurMs - (performance.now() - lastFrameCommittedAt);
+        if (waitPrevMs > 1.5) {
+          await waitUnthrottledMs(Math.round(waitPrevMs), input.abortSignal);
+        }
+        setRecordingClockPaused(true);
       }
 
-      // 2. Pause `MediaRecorder` SYNCHRONOUSLY BEFORE any 4K decode, `<video>` seek, or synchronous Canvas2D/WebGL
-      //    work runs — guarantees 0ms of CPU/decode stall ever stretches the recorded container duration!
-      setRecordingClockPaused(true);
-
-      const t = f / recFps;
+      const composeStart = performance.now();
       await composeSyntheticFrameToBackbuffer(f, t);
+      lastComposeMs = performance.now() - composeStart;
 
-      // 3. Atomic blit onto captured `canvas`, resume recording clock, and push exact frame `f`!
+      // Capture cover from offscreen backbuffer while already paused (eliminates double-held cover frame!)
+      if (!coverBlob && f === coverTargetIdx) {
+        coverBlob = await canvasToBlobWithTimeout(renderBackCanvas, "image/jpeg", 0.9, 600);
+      }
+
+      if (!willPauseForSlowDecode) {
+        const waitRemainMs = frameDurMs - (performance.now() - lastFrameCommittedAt);
+        if (waitRemainMs > 1.5) {
+          await waitUnthrottledMs(Math.round(waitRemainMs), input.abortSignal);
+        } else {
+          await yieldUnthrottledRenderTick(input.abortSignal);
+        }
+      }
+
+      // Atomic blit onto captured `canvas`, resume recording clock if paused, and push exact frame `f`!
       ctx.drawImage(renderBackCanvas, 0, 0);
-      setRecordingClockPaused(false);
+      if (willPauseForSlowDecode) {
+        setRecordingClockPaused(false);
+      }
       try {
         manualFrameTrack?.requestFrame?.();
       } catch {}
       lastFrameCommittedAt = performance.now();
-
-      if (!coverBlob && f === coverTargetIdx) {
-        await waitUnthrottledMs(Math.round(frameDurMs), input.abortSignal);
-        setRecordingClockPaused(true);
-        coverBlob = await canvasToBlobWithTimeout(canvas, "image/jpeg", 0.9, 600);
-        setRecordingClockPaused(false);
-        lastFrameCommittedAt = performance.now();
-      }
 
       const nowUi = Date.now();
       if (f % 6 === 0 || f === totalRecFrames - 1 || nowUi - lastUiUpdateAt >= 220) {
@@ -5264,7 +5301,7 @@ export async function renderFallbackMediaRecorder(
 
     if (!coverBlob) {
       setRecordingClockPaused(true);
-      coverBlob = await canvasToBlobWithTimeout(canvas, "image/jpeg", 0.9, 500);
+      coverBlob = await canvasToBlobWithTimeout(renderBackCanvas, "image/jpeg", 0.9, 500);
       setRecordingClockPaused(false);
     }
 
@@ -5286,10 +5323,17 @@ export async function renderFallbackMediaRecorder(
     if (input.abortSignal?.aborted) {
       throw new Error("RENDER_ABORTED");
     }
+    if (recorderError) {
+      throw recorderError;
+    }
 
     const cleanOutMime = mime.includes("mp4") ? "video/mp4" : mime ? "video/webm" : "video/mp4";
+    const finalBlob = new Blob(chunks, { type: cleanOutMime });
+    if (finalBlob.size === 0) {
+      throw new Error("Локалният MediaRecorder запис завърши празен (0 байта). Опитайте отново или използвайте облачен рендер.");
+    }
     return {
-      blob: new Blob(chunks, { type: cleanOutMime }),
+      blob: finalBlob,
       coverBlob,
       ext: cleanOutMime.includes("mp4") ? "mp4" : "webm",
       fps: recFps,

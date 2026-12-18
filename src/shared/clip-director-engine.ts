@@ -5257,8 +5257,11 @@ export function buildAllClipsTimeline(params: {
             }
 
             // Fit output duration of `seg` to `targetEntryOutDur` within smooth B-roll speed bounds,
-            // EXCEPT when the user explicitly locked Slow-Mo / Fast-Mo speed for this shot or clip!
-            if (!seg.manualSpeedLocked) {
+            // EXCEPT when the user explicitly locked Slow-Mo / Fast-Mo speed OR when keeping raw engine audio (`car_sound`)!
+            if (
+              !seg.manualSpeedLocked &&
+              !(cSlot.isCover && seg.keepOriginalAudio && seg.audioRole === "car_sound")
+            ) {
               const maxFitSpeed = cSlot.isCover ? 1.5 : 1.22;
               const fittedSpeed = clamp(rawSpan / Math.max(0.45, targetEntryOutDur), minFitSpeed, maxFitSpeed);
               seg.speed = round2(fittedSpeed);
@@ -5300,7 +5303,12 @@ export function buildAllClipsTimeline(params: {
                 avoidRanges: usedSourceRangesByClip.get(entry.clip.clipIndex),
               });
               for (const pSeg of selfSegs) {
-                if (!cSlot.isCover && cSlot.text) {
+                if (cSlot.isCover) {
+                  pSeg.isEngineIntroCover = true;
+                  if (params.carSoundConfig.enabled && params.carSoundConfig.placement === "intro_hook") {
+                    pSeg.keepOriginalAudio = false;
+                  }
+                } else if (cSlot.text) {
                   pSeg.narrationText = cSlot.text;
                   pSeg.narrationSlot = ci;
                 }
@@ -5343,6 +5351,15 @@ export function buildAllClipsTimeline(params: {
               avoidRanges: usedSourceRangesByClip.get(padClip.clipIndex),
             });
             for (const pSeg of padSegs) {
+              if (cSlot.isCover) {
+                pSeg.isEngineIntroCover = true;
+                if (params.carSoundConfig.enabled && params.carSoundConfig.placement === "intro_hook") {
+                  pSeg.keepOriginalAudio = false;
+                }
+              } else if (cSlot.text) {
+                pSeg.narrationText = cSlot.text;
+                pSeg.narrationSlot = ci;
+              }
               const pSpan = Math.max(0.4, pSeg.endSec - pSeg.startSec);
               pSeg.speed = round2(clamp(pSpan / Math.max(0.45, rem), 0.74, 1.16));
               pSeg.transitionIn = rawSegments.length === 0 ? "none" : pSeg.transitionIn;
@@ -5370,11 +5387,14 @@ export function buildAllClipsTimeline(params: {
   }
 
   // If no separate carSoundConfig is enabled, check whether the opening clip(s) starting at 0.0s
-  // are dedicated Engine Startup / Gas Rev video clips so they also play crystal-clear FIRST before AI Narrator!
+  // are dedicated Engine Startup / Gas Rev video clips OR explicit `engine_intro` covers so they play FIRST before AI Narrator!
   let openingEngineClipsDur = 0;
   if (!params.carSoundConfig.enabled) {
     for (const seg of rawSegments) {
-      if (seg.engineEventRole && seg.engineEventRole !== "none" && !seg.hasHumanSpeech) {
+      if (
+        ((seg.engineEventRole && seg.engineEventRole !== "none") || seg.isEngineIntroCover) &&
+        !seg.hasHumanSpeech
+      ) {
         openingEngineClipsDur += Math.max(0.4, (seg.endSec - seg.startSec) / seg.speed);
       } else {
         break;
@@ -5612,7 +5632,11 @@ export function buildAllClipsTimeline(params: {
       srcStart + 0.3,
       params.carSoundConfig.durationSec,
     );
-    const soundDur = Math.min(Math.max(0.5, rawEngineDur), Math.max(0.8, bodyDurationSec));
+    const cappedRawEngineDur =
+      params.carSoundConfig.placement === "intro_hook"
+        ? Math.min(6.8, rawEngineDur)
+        : rawEngineDur;
+    const soundDur = Math.min(Math.max(0.5, cappedRawEngineDur), Math.max(0.8, bodyDurationSec));
 
     let outStart = 0;
     let replacesClipIndex: number | null = null;
@@ -5650,14 +5674,15 @@ export function buildAllClipsTimeline(params: {
       }
     }
 
-    const hasUserEngineIntroRow = (params.shotPlan || []).some((r) => r.kind === "engine_intro");
     const introCoverSeg =
       params.carSoundConfig.placement === "intro_hook" && segments[0]?.isEngineIntroCover
         ? segments[0]
         : null;
     const maxIntroEnd =
-      hasUserEngineIntroRow && introCoverSeg
-        ? Math.max(0.4, introCoverSeg.outEnd)
+      params.carSoundConfig.placement === "intro_hook"
+        ? introCoverSeg
+          ? Math.max(0.4, Math.min(6.8, introCoverSeg.outEnd))
+          : Math.min(6.8, bodyDurationSec)
         : bodyDurationSec;
     const outEnd = round2(Math.min(bodyDurationSec, maxIntroEnd, outStart + soundDur));
     // Only pass splice windows downstream when BOTH parts are audible (single-part cuts use srcTrim).

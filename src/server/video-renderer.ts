@@ -45,6 +45,7 @@ import {
 } from "./storage.js";
 import {
   assertSafeIdToken,
+  hardenMediaArgs,
   isPathInsideDir,
   resolvePathInsideDir,
   sanitizeIdToken,
@@ -1438,7 +1439,7 @@ export async function renderCarCommercialVideo(
     await new Promise<void>((resolve, reject) => {
       const ff = spawn(
         "ffmpeg",
-        [
+        hardenMediaArgs("ffmpeg", [
           "-y",
           "-f",
           "rawvideo",
@@ -1471,24 +1472,35 @@ export async function renderCarCommercialVideo(
           "+faststart",
           "-shortest",
           outputMp4Path,
-        ],
+        ]),
         { stdio: ["pipe", "ignore", "pipe"] },
       );
 
       let stderrTail = "";
       let ffExited = false;
+      let settled = false;
       let wakeDrainWaiter: (() => void) | null = null;
       const markFfExited = () => {
         ffExited = true;
+        clearTimeout(renderTimeoutId);
         if (wakeDrainWaiter) {
           const fn = wakeDrainWaiter;
           wakeDrainWaiter = null;
           fn();
         }
       };
+      const renderTimeoutId = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        markFfExited();
+        try {
+          ff.kill("SIGKILL");
+        } catch {}
+        reject(new Error("FFmpeg рендирането надвиши лимита от 10 минути и беше прекъснато."));
+      }, 10 * 60 * 1000);
 
       ff.stderr.on("data", (chunk) => {
-        stderrTail = (stderrTail + chunk.toString()).slice(-1200);
+        stderrTail = (stderrTail + chunk.toString()).slice(-1600);
       });
       ff.stdin.on("error", () => {
         // Prevent uncaught EPIPE / ERR_STREAM_DESTROYED crashes if FFmpeg terminates early
@@ -1496,10 +1508,15 @@ export async function renderCarCommercialVideo(
       });
       ff.on("error", (err) => {
         markFfExited();
-        reject(err);
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
       });
       ff.on("close", (code) => {
         markFfExited();
+        if (settled) return;
+        settled = true;
         if (code === 0) resolve();
         else reject(new Error(`FFmpeg завърши с код ${code}: ${stderrTail}`));
       });
@@ -1554,10 +1571,14 @@ export async function renderCarCommercialVideo(
           }
         } catch (err) {
           if (!ffExited) {
+            markFfExited();
             try {
               ff.kill("SIGKILL");
             } catch {}
-            reject(err);
+            if (!settled) {
+              settled = true;
+              reject(err);
+            }
           }
         }
       };
@@ -1582,6 +1603,11 @@ export async function renderCarCommercialVideo(
     onProgress?.(job);
     return job;
   } catch (err: any) {
+    await Promise.all([
+      fs.unlink(outputMp4Path).catch(() => {}),
+      fs.unlink(outputCoverPath).catch(() => {}),
+      fs.unlink(masterAudioPath).catch(() => {}),
+    ]);
     job.status = "failed";
     job.error = err?.message || String(err);
     job.stageMessage = `Грешка при рендиране: ${job.error}`;

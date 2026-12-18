@@ -94,9 +94,13 @@ export interface CarPhotoSemanticMasks {
   skyMask: Float32Array;
   /** Immutable snapshot of original AI sky mask so brush edits & reset remain non-destructive. */
   originalSkyMask?: Float32Array;
+  /** Pre-car-suppression guided sky probability (0..1) so erasing car mask leaves 0% halo. */
+  rawSkyMask?: Float32Array;
   groundMask: Float32Array;
   /** Immutable snapshot of original AI ground mask so brush edits & reset remain non-destructive. */
   originalGroundMask?: Float32Array;
+  /** Pre-car-suppression guided ground probability (0..1) so erasing car mask leaves 0% halo. */
+  rawGroundMask?: Float32Array;
   contactShadowMask: Float32Array;
   /** Packed RGBA (R=car, G=sky, B=ground, A=contactShadow) ready for WebGL texImage2D */
   rgbaMaskPixels: Uint8ClampedArray;
@@ -1216,6 +1220,7 @@ async function getBrowserRmbgBundle(): Promise<{
         ]);
         return { model, processor, RawImage };
       } catch {
+        sharedRmbgBundlePromise = null;
         return null;
       }
     })();
@@ -1237,6 +1242,7 @@ async function getBrowserSegformerPipeline(): Promise<any | null> {
           { dtype: "q8" },
         );
       } catch {
+        sharedSegformerPipelinePromise = null;
         return null;
       }
     })();
@@ -1793,6 +1799,8 @@ export function segmentCarPhotoFromRgba(
   const carMask = new Float32Array(n);
   const skyMask = new Float32Array(n);
   const groundMask = new Float32Array(n);
+  const rawSkyMask = new Float32Array(n);
+  const rawGroundMask = new Float32Array(n);
   let skySum = 0;
   let groundSum = 0;
 
@@ -1802,9 +1810,13 @@ export function segmentCarPhotoFromRgba(
         ? clamp01(guidedCarRaw[i])
         : smoothstep(0.24, 0.76, guidedCarRaw[i]);
     carMask[i] = cm;
+    const rawS = smoothstep(0.2, 0.78, guidedSkyRaw[i]);
+    const rawG = smoothstep(0.18, 0.78, guidedGroundRaw[i]);
+    rawSkyMask[i] = rawS;
+    rawGroundMask[i] = rawG;
     const availBg = 1 - cm * (shotZone === "interior" ? 0.35 : 0.96);
-    const sm = clamp01(smoothstep(0.2, 0.78, guidedSkyRaw[i]) * availBg);
-    const gm = clamp01(smoothstep(0.18, 0.78, guidedGroundRaw[i]) * availBg * (1 - sm));
+    const sm = clamp01(rawS * availBg);
+    const gm = clamp01(rawG * availBg * (1 - sm));
     skyMask[i] = sm;
     groundMask[i] = gm;
     skySum += sm;
@@ -1844,8 +1856,10 @@ export function segmentCarPhotoFromRgba(
     originalCarMask: new Float32Array(carMask),
     skyMask,
     originalSkyMask: new Float32Array(skyMask),
+    rawSkyMask,
     groundMask,
     originalGroundMask: new Float32Array(groundMask),
+    rawGroundMask,
     contactShadowMask: contactShadow,
     rgbaMaskPixels,
     carBBox: bbox,
@@ -1928,8 +1942,11 @@ function rebuildDerivedMasksFromCarMask(
   const n = w * h;
   const baseSky = masks.originalSkyMask ?? masks.skyMask;
   const baseGround = masks.originalGroundMask ?? masks.groundMask;
+  const rawSky = masks.rawSkyMask;
+  const rawGround = masks.rawGroundMask;
   const nextSky = new Float32Array(n);
   const nextGround = new Float32Array(n);
+  const carWeight = shotZone === "interior" ? 0.35 : 0.96;
   let skySum = 0;
   let groundSum = 0;
 
@@ -1942,18 +1959,42 @@ function rebuildDerivedMasksFromCarMask(
       skySum += sm;
       groundSum += gm;
     }
-  } else {
+  } else if (rawSky && rawGround) {
     for (let i = 0; i < n; i++) {
-      const origCar = masks.originalCarMask[i];
-      const origAvailBg = Math.max(0.05, 1 - origCar * (shotZone === "interior" ? 0.35 : 0.96));
-      const nextAvailBg = 1 - nextCarMask[i] * (shotZone === "interior" ? 0.35 : 0.96);
-      const bgScale = nextAvailBg / origAvailBg;
-      const sm = clamp01(baseSky[i] * bgScale);
-      const gm = clamp01(baseGround[i] * bgScale * (1 - sm));
+      const nextAvailBg = 1 - nextCarMask[i] * carWeight;
+      const sm = clamp01(rawSky[i] * nextAvailBg);
+      const gm = clamp01(rawGround[i] * nextAvailBg * (1 - sm));
       nextSky[i] = sm;
       nextGround[i] = gm;
       skySum += sm;
       groundSum += gm;
+    }
+  } else {
+    for (let i = 0; i < n; i++) {
+      const origCar = masks.originalCarMask[i];
+      const nextCar = nextCarMask[i];
+      if (Math.abs(nextCar - origCar) < 1e-6) {
+        const sm = baseSky[i];
+        const gm = baseGround[i];
+        nextSky[i] = sm;
+        nextGround[i] = gm;
+        skySum += sm;
+        groundSum += gm;
+      } else {
+        const origAvailBg = Math.max(1e-4, 1 - origCar * carWeight);
+        const nextAvailBg = 1 - nextCar * carWeight;
+        const origSky = baseSky[i];
+        const estRawSky = clamp01(origSky / origAvailBg);
+        const estRawGround = clamp01(
+          baseGround[i] / Math.max(1e-4, origAvailBg * Math.max(1e-4, 1 - origSky)),
+        );
+        const sm = clamp01(estRawSky * nextAvailBg);
+        const gm = clamp01(estRawGround * nextAvailBg * (1 - sm));
+        nextSky[i] = sm;
+        nextGround[i] = gm;
+        skySum += sm;
+        groundSum += gm;
+      }
     }
   }
 

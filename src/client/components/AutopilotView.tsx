@@ -40,7 +40,12 @@ export const AutopilotView: React.FC<AutopilotViewProps> = ({
   onRunAutopilotNow,
   onUnlockCar,
 }) => {
-  const [form, setForm] = useState<AutopilotConfig>(autopilot);
+  const [form, setFormState] = useState<AutopilotConfig>(autopilot);
+  const dirtyRef = React.useRef(false);
+  const setForm: React.Dispatch<React.SetStateAction<AutopilotConfig>> = (val) => {
+    dirtyRef.current = true;
+    setFormState(val);
+  };
   const [newSlot, setNewSlot] = useState("14:00");
   const [saving, setSaving] = useState(false);
   const [runningNow, setRunningNow] = useState(false);
@@ -49,7 +54,9 @@ export const AutopilotView: React.FC<AutopilotViewProps> = ({
   );
 
   useEffect(() => {
-    setForm(autopilot);
+    if (!dirtyRef.current) {
+      setFormState(autopilot);
+    }
   }, [autopilot]);
 
   const togglePlatform = (p: UploadPlatform) => {
@@ -81,6 +88,7 @@ export const AutopilotView: React.FC<AutopilotViewProps> = ({
     setNotice(null);
     try {
       await onSaveAutopilot(form);
+      dirtyRef.current = false;
       setNotice({
         type: "success",
         text: "Настройките на Автопилота и Upload-Post API са запазени успешно!",
@@ -97,6 +105,7 @@ export const AutopilotView: React.FC<AutopilotViewProps> = ({
     setNotice(null);
     try {
       await onSaveAutopilot(form);
+      dirtyRef.current = false;
       await onRunAutopilotNow();
       setNotice({
         type: "success",
@@ -113,13 +122,14 @@ export const AutopilotView: React.FC<AutopilotViewProps> = ({
     if (saving) return;
     const prevForm = form;
     const nextForm = { ...prevForm, enabled: !prevForm.enabled };
-    setForm(nextForm);
+    setFormState(nextForm);
     setSaving(true);
     setNotice(null);
     try {
       await onSaveAutopilot(nextForm);
+      dirtyRef.current = false;
     } catch (err: any) {
-      setForm(prevForm);
+      setFormState(prevForm);
       setNotice({
         type: "error",
         text: err?.message || "Неуспешна промяна на статуса на Автопилота.",

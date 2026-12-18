@@ -16,7 +16,7 @@ import {
   TriangleAlert,
   Tv,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { DirectorCutSegment } from "../../shared/clip-director-engine";
 import { PHOTO_SHOT_LABELS_BG } from "../../shared/photo-shot-tags";
 import {
@@ -91,11 +91,24 @@ export function ShotPlanEditor(props: ShotPlanEditorProps) {
   const firstRowIsEngineIntro = rows.length > 0 && isEngineIntroRow(rows[0]);
   let cumulative = 0;
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
   const handleCopy = async () => {
     try {
       await navigator.clipboard.writeText(formatShotPlanAsText(rows, clips));
       setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopied(false);
+        copyTimerRef.current = null;
+      }, 2000);
     } catch {
       /* clipboard unavailable — text stays editable below */
     }
@@ -454,6 +467,9 @@ export function ShotPlanEditor(props: ShotPlanEditorProps) {
                     style={{ fontSize: 11.5, padding: "3px 6px", flex: "1 1 165px", minWidth: 0 }}
                   >
                     {!main && <option value="">— избери клип —</option>}
+                    {main && !main.included && (
+                      <option value={main.clipId}>{clipLabel(main)} (изключен)</option>
+                    )}
                     {selectable.map((c) => (
                       <option key={c.clipId} value={c.clipId}>
                         {clipLabel(c)}

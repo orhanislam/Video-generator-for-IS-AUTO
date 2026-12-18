@@ -28,18 +28,38 @@ async function pathExists(p) {
   }
 }
 
-async function resolveOriginPushUrl(cwd) {
+async function resolveGitOriginAndAuthEnv(cwd, tmpDirForAskpass) {
   const { stdout } = await execFileAsync("git", ["remote", "get-url", "origin"], { cwd });
   const rawUrl = stdout.trim();
   const pat = (process.env.GITHUB_TOKEN || process.env.GH_TOKEN || process.env.NUR_GITHUB_PAT || "").trim();
   if (pat && rawUrl.startsWith("https://github.com/") && process.env.GITHUB_ACTIONS === "true") {
-    const repoPath = rawUrl.slice("https://github.com/".length);
-    return `https://x-access-token:${pat}@github.com/${repoPath}`;
+    const askpassScript = path.join(tmpDirForAskpass, `git-askpass-${process.pid}.sh`);
+    await fs.writeFile(
+      askpassScript,
+      "#!/bin/sh\ncase \"$1\" in\n  *Username*) printf '%s\\n' 'x-access-token' ;;\n  *) printf '%s\\n' \"$ISAUTO_GIT_PAT\" ;;\nesac\n",
+      { mode: 0o700 },
+    );
+    return {
+      url: rawUrl,
+      env: {
+        ...process.env,
+        GIT_ASKPASS: askpassScript,
+        GIT_TERMINAL_PROMPT: "0",
+        ISAUTO_GIT_PAT: pat,
+      },
+    };
   }
-  return rawUrl;
+  return { url: rawUrl, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } };
 }
 
-async function seedExistingGhPagesInto(seedOutDir, repoCwd) {
+function redactTokenInError(err) {
+  const pat = (process.env.GITHUB_TOKEN || process.env.GH_TOKEN || process.env.NUR_GITHUB_PAT || "").trim();
+  const msg = err instanceof Error ? err.stack || err.message : String(err);
+  if (!pat) return msg;
+  return msg.split(pat).join("***REDACTED***");
+}
+
+async function seedExistingGhPagesInto(seedOutDir, repoCwd, tmpRoot) {
   // 1. Check if caller provided --seed-dir=<dir> (e.g. from actions/checkout of gh-pages)
   const seedArg = process.argv.find((a) => a.startsWith("--seed-dir="));
   if (seedArg) {
@@ -51,12 +71,12 @@ async function seedExistingGhPagesInto(seedOutDir, repoCwd) {
   }
 
   // 2. Try shallow-cloning `gh-pages` branch from origin (`--depth=1`)
-  const originUrl = await resolveOriginPushUrl(repoCwd);
+  const { url: originUrl, env: gitEnv } = await resolveGitOriginAndAuthEnv(repoCwd, tmpRoot);
   try {
     await execFileAsync(
       "git",
       ["clone", "--branch", "gh-pages", "--single-branch", "--depth", "1", originUrl, seedOutDir],
-      { cwd: repoCwd, timeout: 60_000 },
+      { cwd: repoCwd, env: gitEnv, timeout: 60_000 },
     );
     await fs.rm(path.join(seedOutDir, ".git"), { recursive: true, force: true }).catch(() => {});
     console.log("[gh-pages] Hydrated existing gh-pages branch (--depth=1) for fast incremental update.");
@@ -67,10 +87,25 @@ async function seedExistingGhPagesInto(seedOutDir, repoCwd) {
   }
 }
 
+async function carHasAllLocalPhotoFiles(car) {
+  const photos = Array.isArray(car?.photos) ? car.photos : [];
+  if (photos.length === 0) return false;
+  for (const p of photos) {
+    if (!p?.localCachePath || !(await pathExists(p.localCachePath))) {
+      return false;
+    }
+  }
+  return true;
+}
+
 async function hydrateRemoteCarBundlesIfNeeded(activeCars, staticCarsDir, seedCarsDir, changedCarIds) {
   const missingCars = [];
   for (const car of activeCars) {
-    if (changedCarIds && changedCarIds.has(car.id)) continue;
+    // Only skip hydrating the existing photo/TTS bundle when this car is marked changed AND
+    // every photo has a fresh localCachePath file on disk (price-only changes have NO localCachePath!)
+    if (changedCarIds && changedCarIds.has(car.id) && (await carHasAllLocalPhotoFiles(car))) {
+      continue;
+    }
     const targetFile = path.join(staticCarsDir, `${car.id}.json`);
     if (await pathExists(targetFile)) continue;
 
@@ -147,10 +182,10 @@ async function main() {
     : null;
 
   const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "isauto-gh-pages-"));
-  const seedDir = await seedExistingGhPagesInto(path.join(tmpRoot, "seed"), repoCwd);
-  const seedCarsDir = seedDir ? path.join(seedDir, "static-data", "cars") : null;
 
   try {
+    const seedDir = await seedExistingGhPagesInto(path.join(tmpRoot, "seed"), repoCwd, tmpRoot);
+    const seedCarsDir = seedDir ? path.join(seedDir, "static-data", "cars") : null;
     const distDir = path.resolve(repoCwd, "dist");
 
     // 1. Build UI (`dist/`) or reuse UI files from `seedDir` when `--only-data` is passed
@@ -248,7 +283,13 @@ async function main() {
           }
         }
 
-        const carPhotoPack = { ...(existingBundleObj?.photos || {}) };
+        const activePhotoIds = new Set((car.photos || []).map((p) => p?.id).filter(Boolean));
+        const carPhotoPack = {};
+        for (const [pid, dataUrl] of Object.entries(existingBundleObj?.photos || {})) {
+          if (activePhotoIds.has(pid) && typeof dataUrl === "string") {
+            carPhotoPack[pid] = dataUrl;
+          }
+        }
         const newPhotos = [];
         const heroPhoto =
           (car.photos || []).find((p) => p.zone === "exterior" && !p.excluded) ||
@@ -457,7 +498,7 @@ async function main() {
     // 3. Publish `dist/` as a single-commit orphan `gh-pages` branch (zero history bloat!)
     const publishGitDir = path.join(tmpRoot, "publish");
     await fs.cp(distDir, publishGitDir, { recursive: true });
-    const pushUrl = await resolveOriginPushUrl(repoCwd);
+    const { url: pushUrl, env: gitEnv } = await resolveGitOriginAndAuthEnv(repoCwd, tmpRoot);
 
     await execFileAsync("git", ["init", "-b", "gh-pages"], { cwd: publishGitDir });
     await execFileAsync("git", ["config", "user.name", "IS AUTO GitHub Sync Bot"], {
@@ -475,6 +516,7 @@ async function main() {
     console.log("[gh-pages] Pushing single-commit orphan branch to origin/gh-pages...");
     await execFileAsync("git", ["push", "--force", pushUrl, "gh-pages:gh-pages"], {
       cwd: publishGitDir,
+      env: gitEnv,
       timeout: 180_000,
       maxBuffer: 25 * 1024 * 1024,
     });
@@ -491,6 +533,6 @@ async function main() {
 main()
   .then(() => process.exit(0))
   .catch((err) => {
-    console.error("[gh-pages] Deployment error:", err);
+    console.error("[gh-pages] Deployment error:", redactTokenInError(err));
     process.exit(1);
   });

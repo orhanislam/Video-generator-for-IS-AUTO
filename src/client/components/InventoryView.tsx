@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   CalendarClock,
   Camera,
@@ -119,6 +119,11 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
 
   const totalUiPages = Math.max(1, Math.ceil(filteredCars.length / CARS_PER_UI_PAGE));
   const safeUiPage = Math.min(uiPage, totalUiPages);
+  useEffect(() => {
+    if (uiPage > totalUiPages) {
+      setUiPage(totalUiPages);
+    }
+  }, [uiPage, totalUiPages]);
   const visibleCars = showAllOnOnePage
     ? filteredCars
     : filteredCars.slice((safeUiPage - 1) * CARS_PER_UI_PAGE, safeUiPage * CARS_PER_UI_PAGE);
@@ -688,7 +693,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                       className="btn btn-secondary btn-sm"
                       disabled={safeUiPage <= 1}
                       onClick={() => {
-                        setUiPage((p) => Math.max(1, p - 1));
+                        setUiPage((p) => Math.max(1, Math.min(p, totalUiPages) - 1));
                         window.scrollTo({ top: 0, behavior: "smooth" });
                       }}
                     >
@@ -702,7 +707,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                       className="btn btn-secondary btn-sm"
                       disabled={safeUiPage >= totalUiPages}
                       onClick={() => {
-                        setUiPage((p) => Math.min(totalUiPages, p + 1));
+                        setUiPage((p) => Math.min(totalUiPages, Math.min(p, totalUiPages) + 1));
                         window.scrollTo({ top: 0, behavior: "smooth" });
                       }}
                     >

@@ -578,12 +578,9 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   const setShotPlan = (
     updater: ShotPlanRow[] | null | ((prev: ShotPlanRow[] | null) => ShotPlanRow[] | null),
   ) => {
-    shotPlanRef.current = typeof updater === "function" ? updater(shotPlanRef.current) : updater;
-    setShotPlanRaw((prev) => {
-      const next = typeof updater === "function" ? updater(prev) : updater;
-      shotPlanRef.current = next;
-      return next;
-    });
+    const next = typeof updater === "function" ? updater(shotPlanRef.current) : updater;
+    shotPlanRef.current = next;
+    setShotPlanRaw(next);
   };
   const setShotPlanVoiceover = (nextVo: string) => {
     shotPlanVoiceoverRef.current = nextVo;
@@ -770,6 +767,15 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   } | null>(null);
   const renderAbortRef = useRef<AbortController | null>(null);
   const activeKeepAliveRef = useRef<BackgroundKeepAliveSession | null>(null);
+  const isMountedRef = useRef<boolean>(true);
+  const isServerDetachedRenderRef = useRef<boolean>(false);
+  isServerDetachedRenderRef.current = isServerDetachedRender;
+  const auditionGenRef = useRef<number>(0);
+
+  const cancelAllAuditions = () => {
+    auditionGenRef.current += 1;
+    stopAudioAudition();
+  };
 
   // Live snapshot ref so background upload callbacks always read fresh React state without stale closures
   const latestStateRef = useRef({
@@ -798,6 +804,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     backgroundAudioConfig,
     proEdit,
     onUploadProgressNotify,
+    onRenderProgressNotify,
   });
   latestStateRef.current = {
     selectedCar,
@@ -825,6 +832,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     backgroundAudioConfig,
     proEdit,
     onUploadProgressNotify,
+    onRenderProgressNotify,
   };
 
   const generateClipScriptRef = useRef<
@@ -1469,13 +1477,29 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     return () => document.removeEventListener("visibilitychange", onVis);
   }, []);
 
-  // Dispose WebGL preview grader, upload queue & audio audition on unmount
+  // Dispose WebGL preview grader, upload queue, render controllers, clip decoders & audio audition on unmount
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
       uploadQueueRef.current?.dispose();
       uploadQueueRef.current = null;
       latestStateRef.current.onUploadProgressNotify?.(null);
-      stopAudioAudition();
+      if (!isServerDetachedRenderRef.current) {
+        try {
+          renderAbortRef.current?.abort();
+        } catch {}
+        renderAbortRef.current = null;
+        latestStateRef.current.onRenderProgressNotify?.(null);
+      }
+      try {
+        activeKeepAliveRef.current?.release();
+      } catch {}
+      activeKeepAliveRef.current = null;
+      cancelAllAuditions();
+      for (const c of clipsRef.current) {
+        releaseVideoElementDecoder(c.videoEl, c.objectUrl);
+      }
       if (atmosPreviewAudioRef.current) {
         try {
           atmosPreviewAudioRef.current.pause();
@@ -2324,15 +2348,23 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   };
 
   const handleSortExteriorToInterior = () => {
-    if (clips.length < 2) return;
+    const currentClips = clipsRef.current;
+    if (currentClips.length < 2) return;
+    const curCarSound = latestStateRef.current.carSoundConfig;
     const prevSourceId =
-      carSoundConfig.sourceMode === "from_clip" && carSoundConfig.sourceClipIndex !== null
-        ? clips[carSoundConfig.sourceClipIndex]?.clipId
+      curCarSound.sourceMode === "from_clip" && curCarSound.sourceClipIndex !== null
+        ? currentClips[curCarSound.sourceClipIndex]?.clipId
         : null;
-    const sorted = sortClipsExteriorThenInterior(clips);
+    const sorted = sortClipsExteriorThenInterior(currentClips);
+    clipsRef.current = sorted;
     setClips(sorted);
     if (prevSourceId) {
       const nextIdx = sorted.findIndex((c) => c.clipId === prevSourceId);
+      const nextCarSound = {
+        ...curCarSound,
+        sourceClipIndex: nextIdx >= 0 ? nextIdx : null,
+      };
+      latestStateRef.current.carSoundConfig = nextCarSound;
       setCarSoundConfig((prev) => ({
         ...prev,
         sourceClipIndex: nextIdx >= 0 ? nextIdx : null,
@@ -2884,17 +2916,25 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   }, [shotPlan, clips]);
 
   const moveClip = (idx: number, dir: -1 | 1) => {
+    const currentClips = clipsRef.current;
     const target = idx + dir;
-    if (target < 0 || target >= clips.length) return;
-    const next = [...clips];
+    if (target < 0 || target >= currentClips.length) return;
+    const next = [...currentClips];
     const tmp = next[idx];
     next[idx] = next[target];
     next[target] = tmp;
     const reindexed = next.map((c, i) => ({ ...c, clipIndex: i }));
+    clipsRef.current = reindexed;
     setClips(reindexed);
-    if (carSoundConfig.sourceMode === "from_clip" && carSoundConfig.sourceClipIndex !== null) {
-      const movedClipId = clips[carSoundConfig.sourceClipIndex]?.clipId;
+    const curCarSound = latestStateRef.current.carSoundConfig;
+    if (curCarSound.sourceMode === "from_clip" && curCarSound.sourceClipIndex !== null) {
+      const movedClipId = currentClips[curCarSound.sourceClipIndex]?.clipId;
       const newSourceIdx = reindexed.findIndex((c) => c.clipId === movedClipId);
+      const nextCarSound = {
+        ...curCarSound,
+        sourceClipIndex: newSourceIdx >= 0 ? newSourceIdx : null,
+      };
+      latestStateRef.current.carSoundConfig = nextCarSound;
       setCarSoundConfig((prev) => ({
         ...prev,
         sourceClipIndex: newSourceIdx >= 0 ? newSourceIdx : null,
@@ -2935,6 +2975,11 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
             : { ...prev, sourceClipIndex: null, enabled: false }
           : prev,
       );
+      if (remappedIdx < 0) {
+        cancelAllAuditions();
+        setAuditionState("idle");
+        setCarSoundRawBuffer(null);
+      }
     }
     if (previewClipIdx >= next.length) setPreviewClipIdx(Math.max(0, next.length - 1));
   };
@@ -2944,7 +2989,9 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     autoScriptGenReqIdRef.current += 1;
     lastAutoGeneratedClipSigRef.current = "";
     void uploadQueueRef.current?.cancelAll({ deleteOrphanBinaries: true });
-    stopAudioAudition();
+    cancelAllAuditions();
+    setAuditionState("idle");
+    setVoiceAuditionState("idle");
     for (const c of clipsRef.current) {
       releaseVideoElementDecoder(c.videoEl, c.objectUrl);
     }
@@ -2960,6 +3007,17 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     setManualResumeCheckpoint(null);
     setPendingAutoResumePayload(null);
     setRenderError("");
+    const curCarSound = latestStateRef.current.carSoundConfig;
+    const nextCarSoundConfig: CarSoundConfig =
+      curCarSound.sourceMode === "from_clip"
+        ? { ...DEFAULT_CAR_SOUND_CONFIG }
+        : curCarSound;
+    if (curCarSound.sourceMode === "from_clip") {
+      latestStateRef.current.carSoundConfig = nextCarSoundConfig;
+      setCarSoundRawBuffer(null);
+      setCarSoundNotice("");
+      setCarSoundConfig(nextCarSoundConfig);
+    }
     void clearPendingRenderCheckpoint("clip_director");
     if (!carSoundFile && !voiceoverManuallyEditedRef.current) {
       void clearClipStudioSessionInIdb();
@@ -2976,10 +3034,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         hashtags,
         clips: [],
         carSoundFile,
-        carSoundConfig:
-          carSoundConfig.sourceMode === "from_clip"
-            ? { ...carSoundConfig, sourceClipIndex: null, enabled: false }
-            : carSoundConfig,
+        carSoundConfig: nextCarSoundConfig,
         colorGrade,
         voiceConfig,
         backgroundAudioConfig,
@@ -3395,19 +3450,21 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   // Audition Photo-Studio-grade Bulgarian AI Narrator right inside Panel 4!
   const handleAuditionNarratorVoice = async () => {
     if (voiceAuditionState !== "idle") {
-      stopAudioAudition();
+      cancelAllAuditions();
       setVoiceAuditionState("idle");
       return;
     }
     const text = voiceoverText.trim();
     if (!text || voiceConfig.aiVoiceChoice === "none") return;
-    stopAudioAudition();
+    cancelAllAuditions();
+    const myAuditionGen = auditionGenRef.current;
     setAuditionState("idle");
     setVoiceAuditionState("synthesizing");
     try {
       const staticBundle = selectedCar
         ? await loadStaticCarBundle(selectedCar.id).catch(() => null)
         : null;
+      if (!isMountedRef.current || auditionGenRef.current !== myAuditionGen) return;
       const res = await synthesizeClipDirectorStudioNarration({
         text,
         voiceChoice: voiceConfig.aiVoiceChoice,
@@ -3420,6 +3477,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         elevenLabsKey: settings.elevenLabsApiKey,
         elevenLabsVoiceId: settings.elevenLabsVoiceId,
       });
+      if (!isMountedRef.current || auditionGenRef.current !== myAuditionGen) return;
       if (!res.audioBuffer) {
         setVoiceAuditionState("idle");
         if (res.errorDetail) {
@@ -3429,19 +3487,23 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
       }
       setLastAuditionedVoiceLabel(res.label);
       setVoiceAuditionState("playing");
-      await playAudioBufferAudition(res.audioBuffer, 0, res.audioBuffer.duration, () =>
-        setVoiceAuditionState("idle"),
-      );
+      await playAudioBufferAudition(res.audioBuffer, 0, res.audioBuffer.duration, () => {
+        if (isMountedRef.current && auditionGenRef.current === myAuditionGen) {
+          setVoiceAuditionState("idle");
+        }
+      });
     } catch (err: any) {
-      setVoiceAuditionState("idle");
-      setRenderError(err?.message || "Грешка при синтеза на гласа.");
+      if (isMountedRef.current && auditionGenRef.current === myAuditionGen) {
+        setVoiceAuditionState("idle");
+        setRenderError(err?.message || "Грешка при синтеза на гласа.");
+      }
     }
   };
 
   // Re-analyze already-loaded Car Engine Sound buffer for optimal Startup + Best Throttle Gas Rev splice
   const handleReanalyzeCarSound = () => {
     if (!carSoundRawBuffer) return;
-    stopAudioAudition();
+    cancelAllAuditions();
     setAuditionState("idle");
     const chCount = Math.max(1, carSoundRawBuffer.numberOfChannels);
     const len = carSoundRawBuffer.length;
@@ -3480,7 +3542,8 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     opts?: { silentOnFail?: boolean },
   ): Promise<boolean> => {
     if (!file) return false;
-    stopAudioAudition();
+    cancelAllAuditions();
+    setAuditionState("idle");
     if (!opts?.silentOnFail) {
       setRenderError("");
       setCarSoundNotice("");
@@ -3537,12 +3600,18 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
 
   // Extract Car Engine Sound directly from one of the uploaded video clips!
   const handleUseClipAsCarSound = async (clip: LoadedDirectorClip) => {
-    stopAudioAudition();
+    cancelAllAuditions();
+    setAuditionState("idle");
     setCarSoundLoading(true);
     try {
       const audioBuf = await ensureClipAudioBuffer(clip);
+      if (!isMountedRef.current) return;
+      // Resolve live clip index by clipId so concurrent reorders/deletions never write a stale index
+      const liveIdx = clipsRef.current.findIndex((c) => c.clipId === clip.clipId);
+      if (liveIdx < 0) return;
+      const liveClip = clipsRef.current[liveIdx];
       if (!audioBuf) {
-        setRenderError(`Клип ${clip.clipIndex + 1} (${clip.filename}) няма аудио пътека.`);
+        setRenderError(`Клип ${liveIdx + 1} (${liveClip.filename}) няма аудио пътека.`);
         return;
       }
       const mono = audioBuf.getChannelData(0);
@@ -3557,8 +3626,8 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         ...prev,
         enabled: true,
         sourceMode: "from_clip",
-        sourceClipIndex: clip.clipIndex,
-        filename: `Клип ${clip.clipIndex + 1} (${clip.filename})`,
+        sourceClipIndex: liveIdx,
+        filename: `Клип ${liveIdx + 1} (${liveClip.filename})`,
         durationSec: Math.round(audioBuf.duration * 100) / 100,
         trimStartSec: analysis.recommendedTrimStartSec,
         trimEndSec: analysis.recommendedTrimEndSec,
@@ -3576,11 +3645,13 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         useRevPart: true,
       }));
       setCarSoundNotice(
-        `✅ Звукът от Клип ${clip.clipIndex + 1} е анализиран: ${analysis.summaryBg}!`,
+        `✅ Звукът от Клип ${liveIdx + 1} е анализиран: ${analysis.summaryBg}!`,
       );
-      updateClip(clip.clipIndex, { audioRole: "car_sound" });
+      updateClip(liveIdx, { audioRole: "car_sound" });
     } finally {
-      setCarSoundLoading(false);
+      if (isMountedRef.current) {
+        setCarSoundLoading(false);
+      }
     }
   };
 
@@ -3590,34 +3661,45 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   // Audition Raw Spliced Highlight vs FX-Processed Car Engine Sound right inside the UI!
   const handleAuditionCarSound = async (mode: "raw" | "fx") => {
     if (!carSoundRawBuffer) return;
-    if (auditionState === mode) {
-      stopAudioAudition();
+    if (auditionState === mode || (mode === "fx" && auditionState === "processing")) {
+      cancelAllAuditions();
       setAuditionState("idle");
       return;
     }
-    stopAudioAudition();
+    cancelAllAuditions();
+    const myAuditionGen = auditionGenRef.current;
     setVoiceAuditionState("idle");
     if (mode === "raw") {
       setAuditionState("raw");
       try {
         const rawSliced = await extractRawSplicedCarSoundBuffer(carSoundRawBuffer, carSoundConfig);
-        await playAudioBufferAudition(rawSliced, 0, rawSliced.duration, () =>
-          setAuditionState("idle"),
-        );
+        if (!isMountedRef.current || auditionGenRef.current !== myAuditionGen) return;
+        await playAudioBufferAudition(rawSliced, 0, rawSliced.duration, () => {
+          if (isMountedRef.current && auditionGenRef.current === myAuditionGen) {
+            setAuditionState("idle");
+          }
+        });
       } catch {
-        setAuditionState("idle");
+        if (isMountedRef.current && auditionGenRef.current === myAuditionGen) {
+          setAuditionState("idle");
+        }
       }
     } else {
       setAuditionState("processing");
       try {
         const processed = await processCarEngineSoundBuffer(carSoundRawBuffer, carSoundConfig);
+        if (!isMountedRef.current || auditionGenRef.current !== myAuditionGen) return;
         setAuditionState("fx");
-        await playAudioBufferAudition(processed, 0, processed.duration, () =>
-          setAuditionState("idle"),
-        );
+        await playAudioBufferAudition(processed, 0, processed.duration, () => {
+          if (isMountedRef.current && auditionGenRef.current === myAuditionGen) {
+            setAuditionState("idle");
+          }
+        });
       } catch (err: any) {
-        setAuditionState("idle");
-        setRenderError(err?.message || "Грешка при аудио обработката.");
+        if (isMountedRef.current && auditionGenRef.current === myAuditionGen) {
+          setAuditionState("idle");
+          setRenderError(err?.message || "Грешка при аудио обработката.");
+        }
       }
     }
   };
@@ -3726,22 +3808,27 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   const handleAuditionEnginePart = async (part: "startup" | "rev") => {
     if (!carSoundRawBuffer) return;
     if (auditionState === part) {
-      stopAudioAudition();
+      cancelAllAuditions();
       setAuditionState("idle");
       return;
     }
-    stopAudioAudition();
+    cancelAllAuditions();
+    const myAuditionGen = auditionGenRef.current;
     setVoiceAuditionState("idle");
     const cfg = buildManualEngineWindows(carSoundConfig);
     const wnd = part === "startup" ? cfg.spliceStartupWindow : cfg.spliceRevWindow;
     if (!wnd) return;
     setAuditionState(part);
     try {
-      await playAudioBufferAudition(carSoundRawBuffer, wnd.startSec, wnd.endSec, () =>
-        setAuditionState("idle"),
-      );
+      await playAudioBufferAudition(carSoundRawBuffer, wnd.startSec, wnd.endSec, () => {
+        if (isMountedRef.current && auditionGenRef.current === myAuditionGen) {
+          setAuditionState("idle");
+        }
+      });
     } catch {
-      setAuditionState("idle");
+      if (isMountedRef.current && auditionGenRef.current === myAuditionGen) {
+        setAuditionState("idle");
+      }
     }
   };
 
@@ -3753,6 +3840,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   };
 
   const handleCancelRender = async () => {
+    const wasDetached = isServerDetachedRenderRef.current || isServerDetachedRender;
     renderAbortRef.current?.abort();
     renderAbortRef.current = null;
     activeKeepAliveRef.current?.release();
@@ -3762,13 +3850,19 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     setIsServerDetachedRender(false);
     setManualResumeCheckpoint(null);
     setPendingAutoResumePayload(null);
-    await clearPendingRenderCheckpoint("clip_director");
+    if (!wasDetached) {
+      await clearPendingRenderCheckpoint("clip_director");
+    }
     setRendering(false);
     setIsAutoResumedRender(false);
     setRenderPct(0);
     setRenderStage("");
     onRenderProgressNotify?.(null);
-    setCarSoundNotice("⏹️ Рендирането беше анулирано.");
+    setCarSoundNotice(
+      wasDetached
+        ? "ℹ️ Изчакването е затворено — видеото продължава да се рендира на 24/7 сървъра и ще се зареди автоматично щом приключи!"
+        : "⏹️ Рендирането беше анулирано.",
+    );
   };
 
   const handleResetEntireClipStudio = async (opts?: { silentNotice?: boolean }) => {
@@ -3780,7 +3874,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     renderAbortRef.current = null;
     activeKeepAliveRef.current?.release();
     activeKeepAliveRef.current = null;
-    stopAudioAudition();
+    cancelAllAuditions();
     setAuditionState("idle");
     setVoiceAuditionState("idle");
     if (atmosPreviewAudioRef.current) {
@@ -3869,28 +3963,44 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
 
   const handleDeleteCurrentRenderedVideo = async () => {
     const cur = renderResult;
-    setRenderResult(null);
-    if (cur?.jobId && onDeleteJob) {
-      await onDeleteJob(cur.jobId);
-    } else if (cur?.url && cur.url.startsWith("blob:")) {
-      try {
-        URL.revokeObjectURL(cur.url);
-      } catch {}
+    try {
+      if (cur?.jobId && onDeleteJob) {
+        await onDeleteJob(cur.jobId);
+      } else if (cur?.url && cur.url.startsWith("blob:")) {
+        try {
+          URL.revokeObjectURL(cur.url);
+        } catch {}
+      }
+      if (isMountedRef.current) {
+        setRenderResult(null);
+        setCarSoundNotice("🗑️ Готовото видео беше анулирано и изтрито от устройството.");
+      }
+    } catch (err: any) {
+      if (isMountedRef.current) {
+        setRenderError(err?.message || "Грешка при изтриване на видеото.");
+      }
     }
-    setCarSoundNotice("🗑️ Готовото видео беше анулирано и изтрито от устройството.");
   };
 
   const handleCancelAllDownloadsFromClipStudio = async () => {
-    if (rendering || manualResumeCheckpoint) {
-      await handleCancelRender();
+    try {
+      if (rendering || manualResumeCheckpoint) {
+        await handleCancelRender();
+      }
+      if (onClearAllDownloads) {
+        await onClearAllDownloads();
+      }
+      if (isMountedRef.current) {
+        setRenderResult(null);
+        setCarSoundNotice(
+          "✅ Всички изтегляния и запазени готови видеа бяха анулирани и изчистени от устройството.",
+        );
+      }
+    } catch (err: any) {
+      if (isMountedRef.current) {
+        setRenderError(err?.message || "Грешка при изчистване на изтеглянията.");
+      }
     }
-    setRenderResult(null);
-    if (onClearAllDownloads) {
-      await onClearAllDownloads();
-    }
-    setCarSoundNotice(
-      "✅ Всички изтегляния и запазени готови видеа бяха анулирани и изчистени от устройството.",
-    );
   };
 
   useEffect(() => {
@@ -5409,8 +5519,11 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                                           `🎙️ Включен е гласът на човека за Клип ${i + 1} (режим „Видео с човек + Премиум TTS“). Можете да изберете „Само гласът на човека“ или обратно „Само Премиум TTS“ в Секция 4.`,
                                         );
                                       }
-                                      if (r.id === "car_sound" && clip.audioBuffer) {
-                                        handleUseClipAsCarSound(clip);
+                                      if (
+                                        r.id === "car_sound" &&
+                                        (clip.hasAudioTrack || Boolean(clip.audioBuffer))
+                                      ) {
+                                        void handleUseClipAsCarSound(clip);
                                       }
                                     }}
                                   >
@@ -5487,12 +5600,12 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                               </div>
 
                             <div className="clip-order-btns">
-                              {clip.audioBuffer && (
+                              {(clip.hasAudioTrack || Boolean(clip.audioBuffer)) && (
                                 <button
                                   type="button"
                                   className="btn btn-ghost btn-sm"
                                   title="Използвай звука от този клип като обработен звук на колата"
-                                  onClick={() => handleUseClipAsCarSound(clip)}
+                                  onClick={() => void handleUseClipAsCarSound(clip)}
                                 >
                                   <Gauge size={13} />
                                 </button>
@@ -6607,7 +6720,8 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                         type="button"
                         className="btn btn-ghost btn-sm"
                         onClick={() => {
-                          stopAudioAudition();
+                          cancelAllAuditions();
+                          setAuditionState("idle");
                           setCarSoundFile(null);
                           setCarSoundRawBuffer(null);
                           setCarSoundNotice("");

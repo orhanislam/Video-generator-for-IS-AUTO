@@ -265,6 +265,11 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
   const batchGenRef = useRef<number>(0);
   const deletedIdsRef = useRef<Set<string>>(new Set());
   const batchRunningRef = useRef<boolean>(false);
+  const blobQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const activeBlobBatchesRef = useRef<number>(0);
+  const plateDetectGenRef = useRef<number>(0);
+  const sliderGestureUndoCapturedRef = useRef<boolean>(false);
+  const sharingAllRef = useRef<boolean>(false);
   const splitDraggingRef = useRef<boolean>(false);
   const brushPaintingRef = useRef<boolean>(false);
   const plateDraggingRef = useRef<boolean>(false);
@@ -273,6 +278,20 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
   );
   const itemsRef = useRef<StudioPhotoItem[]>(items);
   itemsRef.current = items;
+
+  useEffect(() => {
+    const resetSliderGesture = () => {
+      sliderGestureUndoCapturedRef.current = false;
+    };
+    window.addEventListener("pointerup", resetSliderGesture);
+    window.addEventListener("pointercancel", resetSliderGesture);
+    window.addEventListener("keyup", resetSliderGesture);
+    return () => {
+      window.removeEventListener("pointerup", resetSliderGesture);
+      window.removeEventListener("pointercancel", resetSliderGesture);
+      window.removeEventListener("keyup", resetSliderGesture);
+    };
+  }, []);
 
   const hasGeminiKeyConfigured = Boolean(
     appSettings?.hasGeminiApiKey ||
@@ -293,6 +312,7 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
   useEffect(() => {
     unmountedRef.current = false;
     return () => {
+      plateDetectGenRef.current += 1;
       unmountedRef.current = true;
       batchGenRef.current += 1;
       graderRef.current?.dispose();
@@ -547,8 +567,8 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
   );
 
   const processIncomingBlobs = useCallback(
-    async (incoming: Array<{ blob: Blob; name: string }>) => {
-      if (!incoming.length) return;
+    (incoming: Array<{ blob: Blob; name: string }>): Promise<void> => {
+      if (!incoming.length) return Promise.resolve();
 
       const defaultSettings = createDefaultPhotoEditSettings("natural_true_color");
       const staged: StudioPhotoItem[] = incoming.map((entry, idx) => ({
@@ -578,178 +598,201 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
       }));
 
       const myGen = batchGenRef.current;
+      const snapFormat = exportFormat;
+      const snapResolution = exportResolution;
       setItems((prev) => [...prev, ...staged]);
       setActiveId((prev) => prev || staged[0].id);
 
-      let completedInBatch = 0;
-      for (let i = 0; i < staged.length; i++) {
-        if (unmountedRef.current || batchGenRef.current !== myGen) break;
-        const current = staged[i];
-        const rawBlob = incoming[i].blob;
+      activeBlobBatchesRef.current += 1;
+      const run = blobQueueRef.current
+        .catch(() => {})
+        .then(async () => {
+          let completedInBatch = 0;
+          try {
+            for (let i = 0; i < staged.length; i++) {
+              if (unmountedRef.current || batchGenRef.current !== myGen) break;
+              const current = staged[i];
+              const rawBlob = incoming[i].blob;
 
-        if (deletedIdsRef.current.has(current.id)) {
-          continue;
-        }
-        if (
-          itemsRef.current.length > 0 &&
-          !itemsRef.current.some((x) => x.id === current.id) &&
-          i > 0
-        ) {
-          continue;
-        }
+              if (deletedIdsRef.current.has(current.id)) {
+                continue;
+              }
+              if (
+                itemsRef.current.length > 0 &&
+                !itemsRef.current.some((x) => x.id === current.id) &&
+                i > 0
+              ) {
+                continue;
+              }
 
-        setBatchBusyMessage(
-          `AI Маскиране & Индивидуална Pro Настройка (${i + 1} / ${staged.length}): ${current.originalName}`,
-        );
+              setBatchBusyMessage(
+                `AI Маскиране & Индивидуална Pro Настройка (${i + 1} / ${staged.length}): ${current.originalName}`,
+              );
 
-        setItems((prev) =>
-          prev.map((it) => (it.id === current.id ? { ...it, status: "masking" } : it)),
-        );
+              setItems((prev) =>
+                prev.map((it) => (it.id === current.id ? { ...it, status: "masking" } : it)),
+              );
 
-        let decoded: Awaited<ReturnType<typeof decodeImageBlobToNormalizedCanvas>> | null = null;
-        try {
-          decoded = await decodeImageBlobToNormalizedCanvas(rawBlob, 4096);
-          if (
-            unmountedRef.current ||
-            batchGenRef.current !== myGen ||
-            deletedIdsRef.current.has(current.id)
-          ) {
-            decoded.sourceCanvas.width = 1;
-            decoded.sourceCanvas.height = 1;
-            decoded.previewCanvas.width = 1;
-            decoded.previewCanvas.height = 1;
-            if (unmountedRef.current || batchGenRef.current !== myGen) break;
-            continue;
+              let decoded: Awaited<ReturnType<typeof decodeImageBlobToNormalizedCanvas>> | null = null;
+              try {
+                decoded = await decodeImageBlobToNormalizedCanvas(rawBlob, 4096);
+                if (
+                  unmountedRef.current ||
+                  batchGenRef.current !== myGen ||
+                  deletedIdsRef.current.has(current.id)
+                ) {
+                  decoded.sourceCanvas.width = 1;
+                  decoded.sourceCanvas.height = 1;
+                  decoded.previewCanvas.width = 1;
+                  decoded.previewCanvas.height = 1;
+                  if (unmountedRef.current || batchGenRef.current !== myGen) break;
+                  continue;
+                }
+                const masks = await segmentCarPhotoSource(
+                  decoded.previewCanvas,
+                  decoded.previewCanvas.width,
+                  decoded.previewCanvas.height,
+                  { preferNeuralAi: true },
+                );
+                if (
+                  unmountedRef.current ||
+                  batchGenRef.current !== myGen ||
+                  deletedIdsRef.current.has(current.id)
+                ) {
+                  decoded.sourceCanvas.width = 1;
+                  decoded.sourceCanvas.height = 1;
+                  decoded.previewCanvas.width = 1;
+                  decoded.previewCanvas.height = 1;
+                  if (unmountedRef.current || batchGenRef.current !== myGen) break;
+                  continue;
+                }
+
+                const autoPresetId: PhotoStudioPresetId = "natural_true_color";
+                const diagnosis = diagnosePhotoAdaptiveProfile(masks);
+                const tunedSettings = createAdaptivePhotoEditSettings(masks, autoPresetId);
+                const defaultExtras = createDefaultCompositionExtras();
+
+                setItems((prev) =>
+                  prev.map((it) =>
+                    it.id === current.id
+                      ? {
+                          ...it,
+                          status: "grading",
+                          naturalWidth: decoded!.naturalWidth,
+                          naturalHeight: decoded!.naturalHeight,
+                          sourceCanvas: decoded!.sourceCanvas,
+                          previewCanvas: decoded!.previewCanvas,
+                          thumbUrl: decoded!.thumbDataUrl,
+                          masks,
+                          diagnosis,
+                          settings: tunedSettings,
+                          extras: defaultExtras,
+                        }
+                      : it,
+                  ),
+                );
+
+                await new Promise<void>((r) => window.setTimeout(r, 12));
+                if (
+                  unmountedRef.current ||
+                  batchGenRef.current !== myGen ||
+                  deletedIdsRef.current.has(current.id)
+                ) {
+                  if (unmountedRef.current || batchGenRef.current !== myGen) break;
+                  continue;
+                }
+
+                const editedThumbUrl = generateUpdatedThumbDataUrl(
+                  decoded.previewCanvas,
+                  masks,
+                  tunedSettings,
+                  defaultExtras,
+                );
+                const exported = await exportEditedPhotoBlob({
+                  grader: getOrCreateGrader(),
+                  sourceCanvas: decoded.sourceCanvas,
+                  masks,
+                  settings: tunedSettings,
+                  extras: defaultExtras,
+                  format: snapFormat,
+                  maxExportDimension: resolveExportMaxDimension(snapResolution),
+                });
+                if (
+                  unmountedRef.current ||
+                  batchGenRef.current !== myGen ||
+                  deletedIdsRef.current.has(current.id)
+                ) {
+                  if (unmountedRef.current || batchGenRef.current !== myGen) break;
+                  continue;
+                }
+
+                completedInBatch++;
+                setItems((prev) =>
+                  prev.map((it) =>
+                    it.id === current.id
+                      ? {
+                          ...it,
+                          status: "ready",
+                          editedThumbUrl,
+                          editedBlob: exported.blob,
+                          editedFormat: snapFormat,
+                          editedResolution: snapResolution,
+                          exportWidth: exported.width,
+                          exportHeight: exported.height,
+                          exportDirty: false,
+                        }
+                      : it,
+                  ),
+                );
+              } catch (err: any) {
+                if (
+                  decoded &&
+                  (unmountedRef.current ||
+                    batchGenRef.current !== myGen ||
+                    deletedIdsRef.current.has(current.id))
+                ) {
+                  decoded.sourceCanvas.width = 1;
+                  decoded.sourceCanvas.height = 1;
+                  decoded.previewCanvas.width = 1;
+                  decoded.previewCanvas.height = 1;
+                }
+                if (
+                  !unmountedRef.current &&
+                  batchGenRef.current === myGen &&
+                  !deletedIdsRef.current.has(current.id)
+                ) {
+                  setItems((prev) =>
+                    prev.map((it) =>
+                      it.id === current.id
+                        ? {
+                            ...it,
+                            status: "error",
+                            errorMessage: err?.message || "Грешка при обработка на снимката",
+                          }
+                        : it,
+                    ),
+                  );
+                }
+              }
+            }
+
+            if (!unmountedRef.current && batchGenRef.current === myGen && completedInBatch > 0) {
+              onNotify?.(
+                completedInBatch === 1
+                  ? "Снимката е диагностицирана и настроена индивидуално според боята, светлината и кадъра!"
+                  : `Готово! Всяка от ${completedInBatch}-те снимки е настроена уникално според собствените си изисквания!`,
+              );
+            }
+          } finally {
+            activeBlobBatchesRef.current = Math.max(0, activeBlobBatchesRef.current - 1);
+            if (!unmountedRef.current && activeBlobBatchesRef.current === 0) {
+              setBatchBusyMessage("");
+            }
           }
-          const masks = await segmentCarPhotoSource(
-            decoded.previewCanvas,
-            decoded.previewCanvas.width,
-            decoded.previewCanvas.height,
-            { preferNeuralAi: true },
-          );
-          if (
-            unmountedRef.current ||
-            batchGenRef.current !== myGen ||
-            deletedIdsRef.current.has(current.id)
-          ) {
-            decoded.sourceCanvas.width = 1;
-            decoded.sourceCanvas.height = 1;
-            decoded.previewCanvas.width = 1;
-            decoded.previewCanvas.height = 1;
-            if (unmountedRef.current || batchGenRef.current !== myGen) break;
-            continue;
-          }
+        });
 
-          const autoPresetId: PhotoStudioPresetId = "natural_true_color";
-          const diagnosis = diagnosePhotoAdaptiveProfile(masks);
-          const tunedSettings = createAdaptivePhotoEditSettings(masks, autoPresetId);
-          const defaultExtras = createDefaultCompositionExtras();
-
-          setItems((prev) =>
-            prev.map((it) =>
-              it.id === current.id
-                ? {
-                    ...it,
-                    status: "grading",
-                    naturalWidth: decoded!.naturalWidth,
-                    naturalHeight: decoded!.naturalHeight,
-                    sourceCanvas: decoded!.sourceCanvas,
-                    previewCanvas: decoded!.previewCanvas,
-                    thumbUrl: decoded!.thumbDataUrl,
-                    masks,
-                    diagnosis,
-                    settings: tunedSettings,
-                    extras: defaultExtras,
-                  }
-                : it,
-            ),
-          );
-
-          await new Promise<void>((r) => window.setTimeout(r, 12));
-          if (
-            unmountedRef.current ||
-            batchGenRef.current !== myGen ||
-            deletedIdsRef.current.has(current.id)
-          ) {
-            if (unmountedRef.current || batchGenRef.current !== myGen) break;
-            continue;
-          }
-
-          const editedThumbUrl = generateUpdatedThumbDataUrl(
-            decoded.previewCanvas,
-            masks,
-            tunedSettings,
-            defaultExtras,
-          );
-          const exported = await exportEditedPhotoBlob({
-            grader: getOrCreateGrader(),
-            sourceCanvas: decoded.sourceCanvas,
-            masks,
-            settings: tunedSettings,
-            extras: defaultExtras,
-            format: exportFormat,
-            maxExportDimension: resolveExportMaxDimension(exportResolution),
-          });
-          if (
-            unmountedRef.current ||
-            batchGenRef.current !== myGen ||
-            deletedIdsRef.current.has(current.id)
-          ) {
-            if (unmountedRef.current || batchGenRef.current !== myGen) break;
-            continue;
-          }
-
-          completedInBatch++;
-          setItems((prev) =>
-            prev.map((it) =>
-              it.id === current.id
-                ? {
-                    ...it,
-                    status: "ready",
-                    editedThumbUrl,
-                    editedBlob: exported.blob,
-                    editedFormat: exportFormat,
-                    editedResolution: exportResolution,
-                    exportWidth: exported.width,
-                    exportHeight: exported.height,
-                    exportDirty: false,
-                  }
-                : it,
-            ),
-          );
-        } catch (err: any) {
-          if (decoded && (unmountedRef.current || batchGenRef.current !== myGen || deletedIdsRef.current.has(current.id))) {
-            decoded.sourceCanvas.width = 1;
-            decoded.sourceCanvas.height = 1;
-            decoded.previewCanvas.width = 1;
-            decoded.previewCanvas.height = 1;
-          }
-          if (!unmountedRef.current && batchGenRef.current === myGen && !deletedIdsRef.current.has(current.id)) {
-            setItems((prev) =>
-              prev.map((it) =>
-                it.id === current.id
-                  ? {
-                      ...it,
-                      status: "error",
-                      errorMessage: err?.message || "Грешка при обработка на снимката",
-                    }
-                  : it,
-              ),
-            );
-          }
-        }
-      }
-
-      if (!unmountedRef.current && batchGenRef.current === myGen) {
-        setBatchBusyMessage("");
-        if (completedInBatch > 0) {
-          onNotify?.(
-            completedInBatch === 1
-              ? "Снимката е диагностицирана и настроена индивидуално според боята, светлината и кадъра!"
-              : `Готово! Всяка от ${completedInBatch}-те снимки е настроена уникално според собствените си изисквания!`,
-          );
-        }
-      }
+      blobQueueRef.current = run;
+      return run;
     },
     [exportFormat, exportResolution, generateUpdatedThumbDataUrl, getOrCreateGrader, onNotify],
   );
@@ -805,7 +848,9 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
     } finally {
       if (!unmountedRef.current) {
         setImportingCarPhotos(false);
-        setBatchBusyMessage("");
+        if (activeBlobBatchesRef.current === 0) {
+          setBatchBusyMessage("");
+        }
       }
     }
   }, [selectedCar, importingCarPhotos, processIncomingBlobs, onNotify]);
@@ -886,6 +931,24 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
       updateActiveItemState((it) => ({ extras: updater(it.extras) }), recordUndo);
     },
     [updateActiveItemState],
+  );
+
+  const updateActiveSettingsSlider = useCallback(
+    (updater: (prev: PhotoStudioEditSettings) => PhotoStudioEditSettings) => {
+      const shouldRecord = !sliderGestureUndoCapturedRef.current;
+      sliderGestureUndoCapturedRef.current = true;
+      updateActiveSettings(updater, shouldRecord);
+    },
+    [updateActiveSettings],
+  );
+
+  const updateActiveExtrasSlider = useCallback(
+    (updater: (prev: PhotoStudioCompositionExtras) => PhotoStudioCompositionExtras) => {
+      const shouldRecord = !sliderGestureUndoCapturedRef.current;
+      sliderGestureUndoCapturedRef.current = true;
+      updateActiveExtras(updater, shouldRecord);
+    },
+    [updateActiveExtras],
   );
 
   const handleUndo = useCallback(() => {
@@ -1144,6 +1207,9 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
   // 1-Click AI License Plate Detection (Gemini Vision)
   const handleAutoDetectLicensePlate = useCallback(async () => {
     if (!activeItem || !activeItem.previewCanvas || detectingPlate) return;
+    const targetItemId = activeItem.id;
+    const myGen = batchGenRef.current;
+    const myPlateGen = ++plateDetectGenRef.current;
     setDetectingPlate(true);
     try {
       const src =
@@ -1156,9 +1222,41 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
         mimeType: "image/jpeg",
       });
 
-      if (unmountedRef.current) return;
+      if (
+        unmountedRef.current ||
+        batchGenRef.current !== myGen ||
+        plateDetectGenRef.current !== myPlateGen ||
+        deletedIdsRef.current.has(targetItemId)
+      ) {
+        return;
+      }
+
+      const applyExtrasToTarget = (
+        updater: (prev: PhotoStudioCompositionExtras) => PhotoStudioCompositionExtras,
+      ) => {
+        setItems((prev) =>
+          prev.map((it) => {
+            if (it.id !== targetItemId) return it;
+            return {
+              ...it,
+              extras: updater(it.extras),
+              undoStack: [
+                ...it.undoStack.slice(-24),
+                {
+                  settings: { ...it.settings },
+                  extras: cloneExtras(it.extras),
+                  useAiEnhanced: it.useAiEnhanced,
+                },
+              ],
+              redoStack: [],
+              exportDirty: true,
+            };
+          }),
+        );
+      };
+
       if (!box.found) {
-        updateActiveExtras((prev) => ({
+        applyExtrasToTarget((prev) => ({
           ...prev,
           licensePlate: { ...prev.licensePlate, enabled: true },
         }));
@@ -1173,7 +1271,7 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
         2.6,
         Math.min(5.2, (box.width / Math.max(0.012, box.height)) * imgAspect),
       );
-      updateActiveExtras((prev) => ({
+      applyExtrasToTarget((prev) => ({
         ...prev,
         licensePlate: {
           ...prev.licensePlate,
@@ -1188,15 +1286,19 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
       }));
       onNotify?.("🔍 Номерът е открит автоматично и покрит с табела IS AUTO ВАРНА!");
     } catch (err: any) {
-      if (!unmountedRef.current) {
+      if (
+        !unmountedRef.current &&
+        batchGenRef.current === myGen &&
+        plateDetectGenRef.current === myPlateGen
+      ) {
         onNotify?.(err?.message || "Грешка при откриване на регистрационен номер");
       }
     } finally {
-      if (!unmountedRef.current) {
+      if (!unmountedRef.current && plateDetectGenRef.current === myPlateGen) {
         setDetectingPlate(false);
       }
     }
-  }, [activeItem, detectingPlate, updateActiveExtras, onNotify]);
+  }, [activeItem, detectingPlate, onNotify]);
 
   const handleAutoCalibrateAll = useCallback(async () => {
     if (!activeItem || items.length <= 1 || batchRunningRef.current || aiBatchBusy) return;
@@ -1398,16 +1500,22 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
   const handleDownloadSingle = useCallback(
     async (item: StudioPhotoItem, e?: React.MouseEvent) => {
       e?.stopPropagation();
-      const blob = await ensureFreshItemBlob(item, exportFormat, exportResolution);
-      if (!blob) return;
-      const fileName = sanitizePhotoExportFilename(item.originalName, exportFormat, "IS_AUTO_pro");
-      await downloadBlobFileSafely(blob, fileName);
+      try {
+        const blob = await ensureFreshItemBlob(item, exportFormat, exportResolution);
+        if (!blob || unmountedRef.current) return;
+        const fileName = sanitizePhotoExportFilename(item.originalName, exportFormat, "IS_AUTO_pro");
+        await downloadBlobFileSafely(blob, fileName);
+      } catch (err: any) {
+        if (!unmountedRef.current) {
+          onNotify?.(err?.message || "Грешка при изтегляне на снимката.");
+        }
+      }
     },
-    [ensureFreshItemBlob, exportFormat, exportResolution],
+    [ensureFreshItemBlob, exportFormat, exportResolution, onNotify],
   );
 
   const handleDownloadAllZip = useCallback(async () => {
-    if (!readyItems.length || downloadingZip) return;
+    if (!readyItems.length || downloadingZip || sharingAllRef.current) return;
     setDownloadingZip(true);
     setBatchBusyMessage(`Подготовка на ${readyItems.length} HD снимки в .ZIP архив...`);
     try {
@@ -1418,6 +1526,7 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
       const entries: Array<{ fileName: string; data: Uint8Array }> = [];
 
       for (let i = 0; i < readyItems.length; i++) {
+        if (unmountedRef.current) return;
         const item = readyItems[i];
         const blob = await ensureFreshItemBlob(item, exportFormat, exportResolution);
         if (!blob) continue;
@@ -1428,62 +1537,92 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
         });
       }
 
-      if (!entries.length) return;
+      if (!entries.length || unmountedRef.current) return;
       const zipBlob = buildStoreZipBlob(entries);
       const zipName = `IS_AUTO_Photo_Studio_Pro_${entries.length}_photos.zip`;
       await downloadBlobFileSafely(zipBlob, zipName, { preferIosShareSheet: false });
-      onNotify?.(`Изтеглен е ZIP архив с ${entries.length} обработени Pro снимки!`);
+      if (!unmountedRef.current) {
+        onNotify?.(`Изтеглен е ZIP архив с ${entries.length} обработени Pro снимки!`);
+      }
+    } catch (err: any) {
+      if (!unmountedRef.current) {
+        onNotify?.(err?.message || "Грешка при създаване на .ZIP архива.");
+      }
     } finally {
-      setDownloadingZip(false);
-      setBatchBusyMessage("");
+      if (!unmountedRef.current) {
+        setDownloadingZip(false);
+        if (activeBlobBatchesRef.current === 0) {
+          setBatchBusyMessage("");
+        }
+      }
     }
   }, [readyItems, downloadingZip, exportFormat, exportResolution, ensureFreshItemBlob, onNotify]);
 
   const handleShareAllMobile = useCallback(async () => {
-    if (!readyItems.length) return;
-    const files: Array<{ blob: Blob; fileName: string }> = [];
-    const uniqueNames = deduplicateBatchFilenames(
-      readyItems.map((it) =>
-        sanitizePhotoExportFilename(it.originalName, exportFormat, "IS_AUTO_pro"),
-      ),
-    );
-    for (let i = 0; i < readyItems.length; i++) {
-      const blob = await ensureFreshItemBlob(readyItems[i], exportFormat, exportResolution);
-      if (blob) files.push({ blob, fileName: uniqueNames[i] });
+    if (!readyItems.length || downloadingZip || sharingAllRef.current) return;
+    sharingAllRef.current = true;
+    setDownloadingZip(true);
+    setBatchBusyMessage(`Подготовка на ${readyItems.length} HD снимки за споделяне...`);
+    let fallbackToZip = false;
+    try {
+      const files: Array<{ blob: Blob; fileName: string }> = [];
+      const uniqueNames = deduplicateBatchFilenames(
+        readyItems.map((it) =>
+          sanitizePhotoExportFilename(it.originalName, exportFormat, "IS_AUTO_pro"),
+        ),
+      );
+      for (let i = 0; i < readyItems.length; i++) {
+        if (unmountedRef.current) return;
+        const blob = await ensureFreshItemBlob(readyItems[i], exportFormat, exportResolution);
+        if (blob) files.push({ blob, fileName: uniqueNames[i] });
+      }
+      if (!files.length || unmountedRef.current) return;
+      const shared = await shareMultiplePhotosToGallery(files);
+      if (!shared) {
+        fallbackToZip = true;
+      }
+    } catch (err: any) {
+      if (!unmountedRef.current) {
+        onNotify?.(err?.message || "Грешка при споделяне на снимките.");
+      }
+    } finally {
+      sharingAllRef.current = false;
+      if (!unmountedRef.current) {
+        setDownloadingZip(false);
+        if (activeBlobBatchesRef.current === 0) {
+          setBatchBusyMessage("");
+        }
+      }
     }
-    const shared = await shareMultiplePhotosToGallery(files);
-    if (!shared) {
+    if (fallbackToZip && !unmountedRef.current) {
       await handleDownloadAllZip();
     }
-  }, [readyItems, exportFormat, exportResolution, ensureFreshItemBlob, handleDownloadAllZip]);
+  }, [readyItems, downloadingZip, exportFormat, exportResolution, ensureFreshItemBlob, handleDownloadAllZip, onNotify]);
 
   const handleRemoveItem = useCallback((id: string, e?: React.MouseEvent) => {
     e?.stopPropagation();
     deletedIdsRef.current.add(id);
-    setItems((prev) => {
-      const target = prev.find((x) => x.id === id);
-      for (const c of [
-        target?.sourceCanvas,
-        target?.previewCanvas,
-        target?.aiEnhancedCanvas,
-        target?.aiEnhancedPreviewCanvas,
-      ]) {
-        if (c) {
-          c.width = 1;
-          c.height = 1;
-        }
+    const snapshot = itemsRef.current;
+    const target = snapshot.find((x) => x.id === id);
+    const nextFallbackId = snapshot.find((x) => x.id !== id)?.id || null;
+    setItems((prev) => prev.filter((x) => x.id !== id));
+    setActiveId((currActive) => (currActive === id ? nextFallbackId : currActive));
+    for (const c of [
+      target?.sourceCanvas,
+      target?.previewCanvas,
+      target?.aiEnhancedCanvas,
+      target?.aiEnhancedPreviewCanvas,
+    ]) {
+      if (c) {
+        c.width = 1;
+        c.height = 1;
       }
-      const next = prev.filter((x) => x.id !== id);
-      setActiveId((currActive) => {
-        if (currActive !== id) return currActive;
-        return next[0]?.id || null;
-      });
-      return next;
-    });
+    }
   }, []);
 
   const handleClearAll = useCallback(() => {
     batchGenRef.current += 1;
+    plateDetectGenRef.current += 1;
     deletedIdsRef.current.clear();
     for (const it of itemsRef.current) {
       for (const c of [
@@ -2016,9 +2155,6 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
                           type="button"
                           className={`photo-quick-filter-chip ${isActive ? "active" : ""}`}
                           onClick={() => {
-                            if (activeItem.useAiEnhanced) {
-                              updateActiveItemState(() => ({ useAiEnhanced: false }), false);
-                            }
                             handleSelectPreset(preset.id);
                           }}
                           title={preset.taglineBg}
@@ -2914,8 +3050,11 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
                           step={0.02}
                           value={activeItem.settings.carPop}
                           onChange={(e) =>
-                            updateActiveSettings((p) => ({ ...p, carPop: Number(e.target.value) }))
+                            updateActiveSettingsSlider((p) => ({ ...p, carPop: Number(e.target.value) }))
                           }
+                          onBlur={() => {
+                            sliderGestureUndoCapturedRef.current = false;
+                          }}
                         />
                       </div>
 
@@ -2934,11 +3073,14 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
                           step={0.02}
                           value={activeItem.settings.sharpness ?? 0.56}
                           onChange={(e) =>
-                            updateActiveSettings((p) => ({
+                            updateActiveSettingsSlider((p) => ({
                               ...p,
                               sharpness: Number(e.target.value),
                             }))
                           }
+                          onBlur={() => {
+                            sliderGestureUndoCapturedRef.current = false;
+                          }}
                         />
                       </div>
 
@@ -2957,8 +3099,11 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
                           step={0.02}
                           value={activeItem.settings.dehaze ?? 0.34}
                           onChange={(e) =>
-                            updateActiveSettings((p) => ({ ...p, dehaze: Number(e.target.value) }))
+                            updateActiveSettingsSlider((p) => ({ ...p, dehaze: Number(e.target.value) }))
                           }
+                          onBlur={() => {
+                            sliderGestureUndoCapturedRef.current = false;
+                          }}
                         />
                       </div>
 
@@ -2975,11 +3120,14 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
                           step={0.02}
                           value={activeItem.settings.bgSeparation}
                           onChange={(e) =>
-                            updateActiveSettings((p) => ({
+                            updateActiveSettingsSlider((p) => ({
                               ...p,
                               bgSeparation: Number(e.target.value),
                             }))
                           }
+                          onBlur={() => {
+                            sliderGestureUndoCapturedRef.current = false;
+                          }}
                         />
                       </div>
 
@@ -2996,11 +3144,14 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
                           step={0.02}
                           value={activeItem.settings.skyDrama}
                           onChange={(e) =>
-                            updateActiveSettings((p) => ({
+                            updateActiveSettingsSlider((p) => ({
                               ...p,
                               skyDrama: Number(e.target.value),
                             }))
                           }
+                          onBlur={() => {
+                            sliderGestureUndoCapturedRef.current = false;
+                          }}
                         />
                       </div>
 
@@ -3019,11 +3170,14 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
                           step={0.02}
                           value={activeItem.settings.overcastSkyRescue ?? 0.58}
                           onChange={(e) =>
-                            updateActiveSettings((p) => ({
+                            updateActiveSettingsSlider((p) => ({
                               ...p,
                               overcastSkyRescue: Number(e.target.value),
                             }))
                           }
+                          onBlur={() => {
+                            sliderGestureUndoCapturedRef.current = false;
+                          }}
                         />
                       </div>
 
@@ -3042,11 +3196,14 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
                           step={0.02}
                           value={activeItem.settings.foliageCalm ?? 0.68}
                           onChange={(e) =>
-                            updateActiveSettings((p) => ({
+                            updateActiveSettingsSlider((p) => ({
                               ...p,
                               foliageCalm: Number(e.target.value),
                             }))
                           }
+                          onBlur={() => {
+                            sliderGestureUndoCapturedRef.current = false;
+                          }}
                         />
                       </div>
 
@@ -3063,11 +3220,14 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
                           step={0.02}
                           value={activeItem.settings.intensity}
                           onChange={(e) =>
-                            updateActiveSettings((p) => ({
+                            updateActiveSettingsSlider((p) => ({
                               ...p,
                               intensity: Number(e.target.value),
                             }))
                           }
+                          onBlur={() => {
+                            sliderGestureUndoCapturedRef.current = false;
+                          }}
                         />
                       </div>
 
@@ -3087,11 +3247,14 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
                           step={0.02}
                           value={activeItem.settings.exposureOffset}
                           onChange={(e) =>
-                            updateActiveSettings((p) => ({
+                            updateActiveSettingsSlider((p) => ({
                               ...p,
                               exposureOffset: Number(e.target.value),
                             }))
                           }
+                          onBlur={() => {
+                            sliderGestureUndoCapturedRef.current = false;
+                          }}
                         />
                       </div>
 
@@ -3111,11 +3274,14 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
                           step={0.02}
                           value={activeItem.settings.shadowsOffset}
                           onChange={(e) =>
-                            updateActiveSettings((p) => ({
+                            updateActiveSettingsSlider((p) => ({
                               ...p,
                               shadowsOffset: Number(e.target.value),
                             }))
                           }
+                          onBlur={() => {
+                            sliderGestureUndoCapturedRef.current = false;
+                          }}
                         />
                       </div>
 
@@ -3135,11 +3301,14 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
                           step={0.02}
                           value={activeItem.settings.highlightsOffset}
                           onChange={(e) =>
-                            updateActiveSettings((p) => ({
+                            updateActiveSettingsSlider((p) => ({
                               ...p,
                               highlightsOffset: Number(e.target.value),
                             }))
                           }
+                          onBlur={() => {
+                            sliderGestureUndoCapturedRef.current = false;
+                          }}
                         />
                       </div>
 
@@ -3159,11 +3328,14 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
                           step={0.02}
                           value={activeItem.settings.temperatureOffset}
                           onChange={(e) =>
-                            updateActiveSettings((p) => ({
+                            updateActiveSettingsSlider((p) => ({
                               ...p,
                               temperatureOffset: Number(e.target.value),
                             }))
                           }
+                          onBlur={() => {
+                            sliderGestureUndoCapturedRef.current = false;
+                          }}
                         />
                       </div>
 
@@ -3183,11 +3355,14 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
                           step={0.02}
                           value={activeItem.settings.vibranceOffset}
                           onChange={(e) =>
-                            updateActiveSettings((p) => ({
+                            updateActiveSettingsSlider((p) => ({
                               ...p,
                               vibranceOffset: Number(e.target.value),
                             }))
                           }
+                          onBlur={() => {
+                            sliderGestureUndoCapturedRef.current = false;
+                          }}
                         />
                       </div>
                     </div>
@@ -3260,11 +3435,14 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
                           step={0.2}
                           value={activeItem.extras.framing.rotationDeg}
                           onChange={(e) =>
-                            updateActiveExtras((prev) => ({
+                            updateActiveExtrasSlider((prev) => ({
                               ...prev,
                               framing: { ...prev.framing, rotationDeg: Number(e.target.value) },
                             }))
                           }
+                          onBlur={() => {
+                            sliderGestureUndoCapturedRef.current = false;
+                          }}
                         />
                       </div>
 
@@ -3281,11 +3459,14 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
                           step={0.02}
                           value={activeItem.extras.framing.zoom}
                           onChange={(e) =>
-                            updateActiveExtras((prev) => ({
+                            updateActiveExtrasSlider((prev) => ({
                               ...prev,
                               framing: { ...prev.framing, zoom: Number(e.target.value) },
                             }))
                           }
+                          onBlur={() => {
+                            sliderGestureUndoCapturedRef.current = false;
+                          }}
                         />
                       </div>
                     </div>
@@ -3413,7 +3594,7 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
                             step={0.005}
                             value={activeItem.extras.licensePlate.width}
                             onChange={(e) =>
-                              updateActiveExtras((prev) => ({
+                              updateActiveExtrasSlider((prev) => ({
                                 ...prev,
                                 licensePlate: {
                                   ...prev.licensePlate,
@@ -3421,6 +3602,9 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
                                 },
                               }))
                             }
+                            onBlur={() => {
+                              sliderGestureUndoCapturedRef.current = false;
+                            }}
                           />
                         </div>
 
@@ -3437,7 +3621,7 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
                             step={1}
                             value={activeItem.extras.licensePlate.rotationDeg}
                             onChange={(e) =>
-                              updateActiveExtras((prev) => ({
+                              updateActiveExtrasSlider((prev) => ({
                                 ...prev,
                                 licensePlate: {
                                   ...prev.licensePlate,
@@ -3445,6 +3629,9 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
                                 },
                               }))
                             }
+                            onBlur={() => {
+                              sliderGestureUndoCapturedRef.current = false;
+                            }}
                           />
                         </div>
 
@@ -3461,7 +3648,7 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
                             step={1}
                             value={activeItem.extras.licensePlate.skewXDeg}
                             onChange={(e) =>
-                              updateActiveExtras((prev) => ({
+                              updateActiveExtrasSlider((prev) => ({
                                 ...prev,
                                 licensePlate: {
                                   ...prev.licensePlate,
@@ -3469,6 +3656,9 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
                                 },
                               }))
                             }
+                            onBlur={() => {
+                              sliderGestureUndoCapturedRef.current = false;
+                            }}
                           />
                         </div>
                       </div>
@@ -3543,11 +3733,14 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
                             step={0.05}
                             value={activeItem.extras.watermark.opacity}
                             onChange={(e) =>
-                              updateActiveExtras((prev) => ({
+                              updateActiveExtrasSlider((prev) => ({
                                 ...prev,
                                 watermark: { ...prev.watermark, opacity: Number(e.target.value) },
                               }))
                             }
+                            onBlur={() => {
+                              sliderGestureUndoCapturedRef.current = false;
+                            }}
                           />
                         </div>
                       </div>

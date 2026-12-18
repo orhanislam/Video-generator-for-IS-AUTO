@@ -205,6 +205,37 @@ export const App: React.FC = () => {
     }, 4500);
   };
 
+  // Cleanup global timers and in-flight abort controllers on unmount
+  useEffect(() => {
+    return () => {
+      if (noticeTimerRef.current !== null) {
+        window.clearTimeout(noticeTimerRef.current);
+        noticeTimerRef.current = null;
+      }
+      photoResumeAbortRef.current?.abort();
+      photoResumeAbortRef.current = null;
+    };
+  }, []);
+
+  // Keep sofiaTimeText live while viewing Autopilot (SofiaClockChip ticks independently in topbar)
+  useEffect(() => {
+    if (activeTab !== "autopilot") return;
+    const updateSofia = () => {
+      setSofiaTimeText(
+        new Intl.DateTimeFormat("en-GB", {
+          timeZone: "Europe/Sofia",
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit",
+          hour12: false,
+        }).format(new Date()),
+      );
+    };
+    updateSofia();
+    const timer = window.setInterval(updateSofia, 15_000);
+    return () => window.clearInterval(timer);
+  }, [activeTab]);
+
   const showEmbeddedClipDirector =
     (activeTab === "inventory" && inlineRendererOpen) ||
     (activeTab === "studio" && studioSourceMode === "video_clips");
@@ -409,29 +440,34 @@ export const App: React.FC = () => {
   // Auto-sync finished 24/7 GitHub Cloud renders into IndexedDB vault whenever the user opens or returns to Safari!
   useEffect(() => {
     if (loading || !settings) return;
+    let cancelled = false;
     let syncing = false;
     const runVaultSync = async () => {
-      if (syncing) return;
+      if (syncing || cancelled) return;
       syncing = true;
       try {
         const synced = await syncCompletedGitHubCloudRendersToVault(settings);
+        if (cancelled) return;
         if (synced.length > 0) {
           const syncedIds = new Set(synced.map((s) => s.id));
           for (const job of synced) {
             await studioApi.recordClientJob(job).catch(() => {});
           }
+          if (cancelled) return;
           // Clear matching photo_studio / clip_director cloud checkpoints once the rendered MP4 arrives in IndexedDB
           const [pendingPhotoCp, pendingClipCp] = await Promise.all([
             loadPendingRenderCheckpoint("photo_studio").catch(() => null),
             loadPendingRenderCheckpoint("clip_director").catch(() => null),
           ]);
+          if (cancelled) return;
           if (pendingPhotoCp?.cloudJobId && syncedIds.has(pendingPhotoCp.cloudJobId)) {
             await clearPendingRenderCheckpoint("photo_studio").catch(() => {});
-            setManualPhotoCheckpoint(null);
+            if (!cancelled) setManualPhotoCheckpoint(null);
           }
           if (pendingClipCp?.cloudJobId && syncedIds.has(pendingClipCp.cloudJobId)) {
             await clearPendingRenderCheckpoint("clip_director").catch(() => {});
           }
+          if (cancelled) return;
           setJobs((prev) => {
             return [...synced, ...prev.filter((j) => !syncedIds.has(j.id))];
           });
@@ -462,6 +498,7 @@ export const App: React.FC = () => {
     }, 20_000);
 
     return () => {
+      cancelled = true;
       document.removeEventListener("visibilitychange", onVisChange);
       window.clearInterval(intervalId);
     };
@@ -486,30 +523,51 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     if (!hasInFlightServerJob || runtimeMode !== "node_server") return;
+    let cancelled = false;
+    let inFlight = false;
     const poll = window.setInterval(async () => {
+      if (inFlight || cancelled) return;
+      inFlight = true;
       try {
         const res = await studioApi.getJobs();
-        setJobs(res.jobs);
-      } catch {}
+        if (!cancelled) setJobs(res.jobs);
+      } catch {
+      } finally {
+        inFlight = false;
+      }
     }, 1600);
-    return () => window.clearInterval(poll);
+    return () => {
+      cancelled = true;
+      window.clearInterval(poll);
+    };
   }, [hasInFlightServerJob, runtimeMode]);
 
   // Fast 1.2s progress poll while active multi-page scan / watcher cycle is running
   useEffect(() => {
-    if (!scanState.running) return;
+    if (!scanState.running || runtimeMode !== "node_server") return;
+    let cancelled = false;
+    let inFlight = false;
     const poll = window.setInterval(async () => {
+      if (inFlight || cancelled) return;
+      inFlight = true;
       try {
         const st = await studioApi.getScanStatus();
+        if (cancelled) return;
         setScanState(st.scanState);
         if (st.watcher) setWatcher(st.watcher);
         if (!st.scanState.running) {
           await loadBootstrap();
         }
-      } catch {}
+      } catch {
+      } finally {
+        inFlight = false;
+      }
     }, 1200);
-    return () => window.clearInterval(poll);
-  }, [scanState.running]);
+    return () => {
+      cancelled = true;
+      window.clearInterval(poll);
+    };
+  }, [scanState.running, runtimeMode]);
 
   // Continuous background watcher live-refresh:
   // IMPORTANT: Pause heavy background bootstrap.json re-fetches while user has the Video Clip Renderer
@@ -518,12 +576,16 @@ export const App: React.FC = () => {
     if (loading || !watcher?.enabled || showEmbeddedClipDirector || activeTab === "photo_studio") {
       return;
     }
+    let cancelled = false;
+    let inFlight = false;
     const intervalMs = runtimeMode === "node_server" ? 20_000 : 90_000;
     const timer = window.setInterval(async () => {
-      if (scanState.running) return;
+      if (scanState.running || inFlight || cancelled) return;
+      inFlight = true;
       try {
         if (runtimeMode === "node_server") {
           const st = await studioApi.getWatcherStatus();
+          if (cancelled) return;
           setWatcher(st.watcher);
           if (st.watcher.running) {
             setScanState({
@@ -542,6 +604,7 @@ export const App: React.FC = () => {
           }
         } else {
           const fresh = await studioApi.runWatcherNow({ mode: "watch_new" });
+          if (cancelled) return;
           setWatcher(fresh.watcher);
           const checkedChanged = Boolean(
             fresh.watcher?.lastCheckedAt &&
@@ -559,9 +622,15 @@ export const App: React.FC = () => {
             setDiagnostics(fresh.diagnostics);
           }
         }
-      } catch {}
+      } catch {
+      } finally {
+        inFlight = false;
+      }
     }, intervalMs);
-    return () => window.clearInterval(timer);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
   }, [
     loading,
     runtimeMode,
@@ -655,8 +724,13 @@ export const App: React.FC = () => {
   };
 
   const handleToggleOutdoorManual = async (carId: string, isOutdoor: boolean) => {
-    const res = await studioApi.updateCarOutdoor(carId, isOutdoor);
-    setInventory((prev) => prev.map((c) => (c.id === carId ? res.car : c)));
+    setGlobalError("");
+    try {
+      const res = await studioApi.updateCarOutdoor(carId, isOutdoor);
+      setInventory((prev) => prev.map((c) => (c.id === carId ? res.car : c)));
+    } catch (err: any) {
+      setGlobalError(err?.message || "Грешка при промяна на статуса БЕЗ шатра");
+    }
   };
 
   const handlePublishJob = async (jobId: string) => {
@@ -667,12 +741,18 @@ export const App: React.FC = () => {
   };
 
   const handleDeleteJob = async (jobId: string) => {
-    const res = await studioApi.deleteJob(jobId);
-    setJobs(res.jobs);
-    if (quickVideoPreviewOpen) {
-      setQuickVideoPreviewOpen(false);
+    setGlobalError("");
+    try {
+      const res = await studioApi.deleteJob(jobId);
+      setJobs(res.jobs);
+      if (quickVideoPreviewOpen) {
+        setQuickVideoPreviewOpen(false);
+      }
+      showTemporaryNotice("🗑️ Готовото видео беше анулирано и изтрито от устройството.");
+    } catch (err: any) {
+      setGlobalError(err?.message || "Грешка при изтриване на видеото.");
+      throw err;
     }
-    showTemporaryNotice("🗑️ Готовото видео беше анулирано и изтрито от устройството.");
   };
 
   const handleClearAllDownloads = async () => {
@@ -684,9 +764,14 @@ export const App: React.FC = () => {
     setManualPhotoCheckpoint(null);
     setQuickVideoPreviewOpen(false);
     setDismissedReadyJobId(null);
-    const res = await studioApi.clearAllJobs();
-    setJobs(res.jobs);
-    showTemporaryNotice("✅ Всички изтегляния и запазени готови видеа са анулирани и изчистени.");
+    try {
+      const res = await studioApi.clearAllJobs();
+      setJobs(res.jobs);
+      showTemporaryNotice("✅ Всички изтегляния и запазени готови видеа са анулирани и изчистени.");
+    } catch (err: any) {
+      setGlobalError(err?.message || "Грешка при изчистване на запазените видеа.");
+      throw err;
+    }
   };
 
   const handleResetEntireVideoStudio = async () => {
@@ -697,13 +782,18 @@ export const App: React.FC = () => {
     setPhotoResumeProgress(null);
     setManualPhotoCheckpoint(null);
     setClipRenderProgress(null);
-    await Promise.all([
-      clearClipStudioSessionInIdb(),
-      clearPendingRenderCheckpoint("clip_director"),
-      clearPendingRenderCheckpoint("photo_studio"),
-    ]);
-    setStudioResetNonce((n) => n + 1);
-    showTemporaryNotice("✅ Видео Студиото беше анулирано и нулирано напълно.");
+    try {
+      await Promise.all([
+        clearClipStudioSessionInIdb(),
+        clearPendingRenderCheckpoint("clip_director"),
+        clearPendingRenderCheckpoint("photo_studio"),
+      ]);
+      setStudioResetNonce((n) => n + 1);
+      showTemporaryNotice("✅ Видео Студиото беше анулирано и нулирано напълно.");
+    } catch (err: any) {
+      setGlobalError(err?.message || "Грешка при нулиране на Видео Студиото.");
+      throw err;
+    }
   };
 
   const persistPrintedMap = (next: Record<string, PrintedPriceMarker>) => {
@@ -1291,7 +1381,7 @@ export const App: React.FC = () => {
                           borderColor: "rgba(239, 68, 68, 0.42)",
                           color: "#fca5a5",
                         }}
-                        onClick={() => void handleDeleteJob(latestReadyVideoJob.id)}
+                        onClick={() => void handleDeleteJob(latestReadyVideoJob.id).catch(() => {})}
                         title="Изтрий това готово видео от устройството"
                       >
                         <Trash2 size={14} /> Изтрий видеото
@@ -1305,7 +1395,7 @@ export const App: React.FC = () => {
                           borderColor: "rgba(239, 68, 68, 0.55)",
                           color: "#fecaca",
                         }}
-                        onClick={() => void handleClearAllDownloads()}
+                        onClick={() => void handleClearAllDownloads().catch(() => {})}
                         title="Анулирай и изчисти всички запазени готови видеа и изтегляния"
                       >
                         ✕ Анулирай изтеглянията ({readyVideoJobs.length})
@@ -1315,7 +1405,7 @@ export const App: React.FC = () => {
                         id="btn-banner-reset-studio"
                         type="button"
                         className="btn btn-ghost btn-sm"
-                        onClick={() => void handleResetEntireVideoStudio()}
+                        onClick={() => void handleResetEntireVideoStudio().catch(() => {})}
                         title="Анулирай и нулирай напълно Видео Студиото (клипове, звук, рендери и кеш)"
                       >
                         <RotateCcw size={14} /> Анулирай Студиото

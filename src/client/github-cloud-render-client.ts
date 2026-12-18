@@ -383,22 +383,23 @@ async function fetchWithTimeout(
   timeoutMs: number,
   parentSignal?: AbortSignal,
 ): Promise<Response> {
-  if (parentSignal?.aborted) throw new Error("RENDER_ABORTED");
+  const effParent = parentSignal ?? (init.signal || undefined);
+  if (effParent?.aborted) throw new Error("RENDER_ABORTED");
   const ctrl = new AbortController();
   const onParentAbort = () => ctrl.abort();
-  parentSignal?.addEventListener("abort", onParentAbort, { once: true });
+  effParent?.addEventListener("abort", onParentAbort, { once: true });
   const tid = globalThis.setTimeout(() => ctrl.abort(), timeoutMs);
   try {
     return await fetch(url, { ...init, signal: ctrl.signal });
   } catch (err: any) {
-    if (parentSignal?.aborted) throw new Error("RENDER_ABORTED");
+    if (effParent?.aborted) throw new Error("RENDER_ABORTED");
     if (ctrl.signal.aborted) {
       throw new Error(`CLOUD_UPLOAD_TIMEOUT (${Math.round(timeoutMs / 1000)}s)`);
     }
     throw err;
   } finally {
     globalThis.clearTimeout(tid);
-    parentSignal?.removeEventListener("abort", onParentAbort);
+    effParent?.removeEventListener("abort", onParentAbort);
   }
 }
 
@@ -527,19 +528,19 @@ async function publishOrphanStagingBranchAndDispatch(params: {
   };
 
   // 1. Create orphan Git tree
-  const treeRes = await fetch(`https://api.github.com/repos/${repo}/git/trees`, {
+  const treeRes = await fetchWithTimeout(`https://api.github.com/repos/${repo}/git/trees`, {
     method: "POST",
     headers,
     signal: abortSignal,
     body: JSON.stringify({ tree: treeEntries }),
-  });
+  }, 25_000);
   const treeJson: any = await treeRes.json().catch(() => ({}));
   if (!treeRes.ok || !treeJson?.sha) {
     throw new Error(treeJson?.message || `Неуспешно създаване на облачно дърво (HTTP ${treeRes.status}).`);
   }
 
   // 2. Create parentless orphan commit (zero git history weight!)
-  const commitRes = await fetch(`https://api.github.com/repos/${repo}/git/commits`, {
+  const commitRes = await fetchWithTimeout(`https://api.github.com/repos/${repo}/git/commits`, {
     method: "POST",
     headers,
     signal: abortSignal,
@@ -548,7 +549,7 @@ async function publishOrphanStagingBranchAndDispatch(params: {
       tree: treeJson.sha,
       parents: [],
     }),
-  });
+  }, 25_000);
   const commitJson: any = await commitRes.json().catch(() => ({}));
   if (!commitRes.ok || !commitJson?.sha) {
     throw new Error(commitJson?.message || `Неуспешно записване на облачната задача (HTTP ${commitRes.status}).`);
@@ -556,7 +557,7 @@ async function publishOrphanStagingBranchAndDispatch(params: {
 
   // 3. Create ephemeral staging ref `refs/heads/cloud-render-queue/<jobId>`
   const refName = `refs/heads/cloud-render-queue/${jobId}`;
-  const refRes = await fetch(`https://api.github.com/repos/${repo}/git/refs`, {
+  const refRes = await fetchWithTimeout(`https://api.github.com/repos/${repo}/git/refs`, {
     method: "POST",
     headers,
     signal: abortSignal,
@@ -564,14 +565,14 @@ async function publishOrphanStagingBranchAndDispatch(params: {
       ref: refName,
       sha: commitJson.sha,
     }),
-  });
+  }, 25_000);
   if (!refRes.ok) {
     const refErr: any = await refRes.json().catch(() => ({}));
     throw new Error(refErr?.message || `Неуспешно създаване на облачен ref (HTTP ${refRes.status}).`);
   }
 
   // 4. Trigger 24/7 GitHub Actions Cloud Render workflow on `main`
-  const dispatchRes = await fetch(
+  const dispatchRes = await fetchWithTimeout(
     `https://api.github.com/repos/${repo}/actions/workflows/${CLOUD_RENDER_WORKFLOW_FILE}/dispatches`,
     {
       method: "POST",
@@ -584,13 +585,15 @@ async function publishOrphanStagingBranchAndDispatch(params: {
         },
       }),
     },
+    25_000,
   );
 
   if (!dispatchRes.ok) {
     // Clean up temporary ref if workflow dispatch was rejected (e.g. missing workflow permission)
-    await fetch(
+    await fetchWithTimeout(
       `https://api.github.com/repos/${repo}/git/refs/heads/cloud-render-queue/${jobId}`,
       { method: "DELETE", headers: ghHeaders(token) },
+      12_000,
     ).catch(() => {});
     const dispErr: any = await dispatchRes.json().catch(() => ({}));
     throw new Error(
@@ -612,7 +615,7 @@ async function fetchVaultJsonFile<T>(
   const cleanTok = cleanGitHubToken(token);
   if (cleanTok) {
     try {
-      const apiRes = await fetch(
+      const apiRes = await fetchWithTimeout(
         `https://api.github.com/repos/${repo}/contents/${relPath}?ref=${CLOUD_RENDER_VAULT_BRANCH}`,
         {
           headers: {
@@ -622,6 +625,7 @@ async function fetchVaultJsonFile<T>(
           cache: "no-store",
           signal: abortSignal,
         },
+        15_000,
       );
       if (apiRes.ok) {
         return (await apiRes.json()) as T;
@@ -631,12 +635,13 @@ async function fetchVaultJsonFile<T>(
   }
 
   try {
-    const rawRes = await fetch(
+    const rawRes = await fetchWithTimeout(
       `https://raw.githubusercontent.com/${repo}/${CLOUD_RENDER_VAULT_BRANCH}/${relPath}?t=${Date.now()}`,
       {
         cache: "no-store",
         signal: abortSignal,
       },
+      15_000,
     );
     if (!rawRes.ok) return null;
     return (await rawRes.json()) as T;
@@ -807,13 +812,14 @@ export async function pollGitHubCloudRenderJobToCompletion(params: {
         const reqHeaders: Record<string, string> = cleanTok
           ? ghHeaders(cleanTok)
           : { Accept: "application/vnd.github+json" };
-        const runsRes = await fetch(
+        const runsRes = await fetchWithTimeout(
           `https://api.github.com/repos/${repo}/actions/workflows/${CLOUD_RENDER_WORKFLOW_FILE}/runs?per_page=6`,
           {
             headers: reqHeaders,
             cache: "no-store",
             signal: params.abortSignal,
           },
+          15_000,
         );
         if (runsRes.ok) {
           const runsJson: any = await runsRes.json();
@@ -848,7 +854,7 @@ export async function pollGitHubCloudRenderJobToCompletion(params: {
                 cleanTok,
                 params.abortSignal,
               );
-              if (retryVault?.job?.status === "completed") {
+              if (retryVault?.job?.status === "completed" && retryVault.videoPartPaths?.length > 0) {
                 completedRecord = retryVault;
                 break;
               }
@@ -1911,12 +1917,20 @@ export async function pollGitHubCloudPresenterJobToCompletion(params: {
     // Also check if background vault sync in App.tsx already pulled this job into IndexedDB!
     const cachedVault = await getPersistedRenderedVideoById(jobId).catch(() => null);
     if (cachedVault?.videoBlob && cachedVault.videoBlob.size > 0 && cachedVault.job?.status === "completed") {
+      const metaRecord =
+        vaultRecord ||
+        (await fetchVaultJsonFile<CloudVaultJobRecord>(
+          repo,
+          `jobs/${jobId}/job.json`,
+          cleanTok,
+          params.abortSignal,
+        ).catch(() => null));
       untrackPendingGitHubCloudJob(jobId);
       const videoUrl = cachedVault.videoUrl || URL.createObjectURL(cachedVault.videoBlob);
       const coverUrl =
         cachedVault.coverUrl ||
         (cachedVault.coverBlob ? URL.createObjectURL(cachedVault.coverBlob) : undefined);
-      const srtText = vaultRecord?.srtText || "";
+      const srtText = metaRecord?.srtText || "";
       const srtUrl = srtText
         ? URL.createObjectURL(new Blob([srtText], { type: "text/plain;charset=utf-8" }))
         : undefined;
@@ -1936,11 +1950,11 @@ export async function pollGitHubCloudPresenterJobToCompletion(params: {
           coverUrl,
           srtUrl,
           srtText,
-          qaReport: vaultRecord?.qaReport,
-          appliedEditsBg: vaultRecord?.appliedEditsBg || [
+          qaReport: metaRecord?.qaReport,
+          appliedEditsBg: metaRecord?.appliedEditsBg || [
             "☁️ 24/7 Облачен FFmpeg 60 FPS рендер",
           ],
-          skippedEditsBg: vaultRecord?.skippedEditsBg || [],
+          skippedEditsBg: metaRecord?.skippedEditsBg || [],
           renderedJob: hydratedJob,
         },
       };
@@ -1965,13 +1979,14 @@ export async function pollGitHubCloudPresenterJobToCompletion(params: {
         const reqHeaders: Record<string, string> = cleanTok
           ? ghHeaders(cleanTok)
           : { Accept: "application/vnd.github+json" };
-        const runsRes = await fetch(
+        const runsRes = await fetchWithTimeout(
           `https://api.github.com/repos/${repo}/actions/workflows/${CLOUD_RENDER_WORKFLOW_FILE}/runs?per_page=6`,
           {
             headers: reqHeaders,
             cache: "no-store",
             signal: params.abortSignal,
           },
+          15_000,
         );
         if (runsRes.ok) {
           const runsJson: any = await runsRes.json();
@@ -2003,7 +2018,7 @@ export async function pollGitHubCloudPresenterJobToCompletion(params: {
                 cleanTok,
                 params.abortSignal,
               );
-              if (retryVault?.job?.status === "completed") {
+              if (retryVault?.job?.status === "completed" && retryVault.videoPartPaths?.length > 0) {
                 completedRecord = retryVault;
                 break;
               }

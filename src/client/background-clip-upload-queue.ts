@@ -157,6 +157,7 @@ export class BackgroundClipUploadQueue {
   private batchResumedFromDisk = false;
   private nextOrder = 1;
   private pumpRunning = false;
+  private activeStagingPromise: Promise<void> | null = null;
   private abortCtrl: AbortController | null = null;
   private keepAlive: BackgroundKeepAliveSession | null = null;
   private releaseKeepAliveTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
@@ -244,7 +245,9 @@ export class BackgroundClipUploadQueue {
     const finishedCount = completedCount + failedCount;
     const pendingCount = Math.max(0, totalCount - finishedCount);
     const active = pendingCount > 0 || this.pumpRunning;
-    const allStagedOnDisk = stagedCount >= totalCount - failedCount;
+    const allStagedOnDisk = allItems.every(
+      (it) => it.stagedOnDisk || it.status === "completed" || it.status === "failed",
+    );
     const overallPct =
       totalCount > 0
         ? Math.min(active ? 99 : 100, Math.max(active ? 3 : 100, Math.round(weightedSum / totalCount)))
@@ -472,6 +475,12 @@ export class BackgroundClipUploadQueue {
     this.batchResumedFromDisk = false;
     this.pumpRunning = false;
     this.releaseKeepAliveNow();
+    if (this.activeStagingPromise) {
+      await Promise.race([
+        this.activeStagingPromise.catch(() => {}),
+        new Promise<void>((r) => globalThis.setTimeout(r, 2500)),
+      ]);
+    }
     await clearPendingClipUploadsInIdb({
       deleteOrphanBinaries: opts?.deleteOrphanBinaries !== false,
     });
@@ -516,7 +525,8 @@ export class BackgroundClipUploadQueue {
           this.emitSnapshot();
 
           let lastEmitAt = Date.now();
-          const stagedEntry = await stageFileForBackgroundUploadInIdb({
+          let stagedEntry: Awaited<ReturnType<typeof stageFileForBackgroundUploadInIdb>> = null;
+          const stageRun = stageFileForBackgroundUploadInIdb({
             queueId: item.queueId,
             file: item.file,
             kind: item.kind,
@@ -532,6 +542,15 @@ export class BackgroundClipUploadQueue {
               }
             },
           });
+          this.activeStagingPromise = stageRun.then(
+            () => undefined,
+            () => undefined,
+          );
+          try {
+            stagedEntry = await stageRun;
+          } finally {
+            this.activeStagingPromise = null;
+          }
 
           if (ctrl.signal.aborted || this.disposed) break;
 

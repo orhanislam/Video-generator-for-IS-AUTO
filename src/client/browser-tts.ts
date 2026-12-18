@@ -534,15 +534,18 @@ async function fetchSingleGeminiTtsChunkWav(params: {
         const firstBytes = decodedArrays[0].bytes;
         const rateMatch = firstMime.match(/rate=(\d+)/);
         const sampleRate = rateMatch ? Number(rateMatch[1]) : 24000;
+        const lowerMime = firstMime.toLowerCase();
+        const isExplicitCompressed =
+          /(mpeg|mp3|ogg|opus|aac|mp4|m4a|webm|flac)/i.test(lowerMime);
+        const isRiffWav =
+          firstBytes.length >= 4 &&
+          firstBytes[0] === 0x52 &&
+          firstBytes[1] === 0x49 &&
+          firstBytes[2] === 0x46 &&
+          firstBytes[3] === 0x46;
         const isRawPcm =
-          firstMime.includes("l16") ||
-          firstMime.includes("pcm") ||
-          !(
-            firstBytes[0] === 0x52 &&
-            firstBytes[1] === 0x49 &&
-            firstBytes[2] === 0x46 &&
-            firstBytes[3] === 0x46
-          );
+          !isExplicitCompressed &&
+          (lowerMime.includes("l16") || lowerMime.includes("pcm") || !isRiffWav);
 
         if (isRawPcm || decodedArrays.length === 1) {
           if (isRawPcm) {
@@ -1024,6 +1027,7 @@ export async function synthesizeSampleLockedBrowserTimeline(params: {
   elevenLabsKey?: string;
   elevenLabsVoiceId?: string;
   allowOfflinePiperFallback?: boolean;
+  disableCloudUpgrade?: boolean;
   audioCtx?: AudioContext;
 }): Promise<{
   masterBuffer: AudioBuffer;
@@ -1195,34 +1199,40 @@ export async function synthesizeSampleLockedBrowserTimeline(params: {
           if (params.allowOfflinePiperFallback === false) {
             throw new Error("LIVE_CLOUD_BORISLAV_UNAVAILABLE");
           }
-          // 2) If user has Gemini / ElevenLabs / Google Cloud API key configured, upgrade the ENTIRE timeline
-          //    to ONE unified Premium Studio Cloud voice instead of dropping to offline WASM!
-          const cleanGem = String(params.geminiKey || "").trim();
-          const cleanEl = String(params.elevenLabsKey || "").trim();
-          const cleanCloud = String(params.googleCloudKey || "").trim();
-          if (cleanGem.length >= 12 && !cleanGem.includes("••••")) {
-            return synthesizeSampleLockedBrowserTimeline({
-              ...params,
-              engine: "gemini_studio",
-              prebundledTtsMap: undefined,
-            });
+          // 2) If user has Gemini / ElevenLabs / Google Cloud API key configured (and caller didn't explicitly
+          //    request the final offline safety-net fallback), upgrade the ENTIRE timeline to ONE unified
+          //    Premium Studio Cloud voice instead of dropping to offline WASM!
+          if (!params.disableCloudUpgrade) {
+            const cleanGem = String(params.geminiKey || "").trim();
+            const cleanEl = String(params.elevenLabsKey || "").trim();
+            const cleanCloud = String(params.googleCloudKey || "").trim();
+            if (cleanGem.length >= 12 && !cleanGem.includes("••••")) {
+              return synthesizeSampleLockedBrowserTimeline({
+                ...params,
+                engine: "gemini_studio",
+                voiceName: undefined,
+                prebundledTtsMap: undefined,
+              });
+            }
+            if (cleanEl.length >= 12 && !cleanEl.includes("••••")) {
+              return synthesizeSampleLockedBrowserTimeline({
+                ...params,
+                engine: "elevenlabs",
+                voiceName: undefined,
+                prebundledTtsMap: undefined,
+              });
+            }
+            if (cleanCloud.length >= 12 && !cleanCloud.includes("••••")) {
+              return synthesizeSampleLockedBrowserTimeline({
+                ...params,
+                engine: "google_cloud",
+                voiceName: undefined,
+                prebundledTtsMap: undefined,
+              });
+            }
           }
-          if (cleanEl.length >= 12 && !cleanEl.includes("••••")) {
-            return synthesizeSampleLockedBrowserTimeline({
-              ...params,
-              engine: "elevenlabs",
-              prebundledTtsMap: undefined,
-            });
-          }
-          if (cleanCloud.length >= 12 && !cleanCloud.includes("••••")) {
-            return synthesizeSampleLockedBrowserTimeline({
-              ...params,
-              engine: "google_cloud",
-              prebundledTtsMap: undefined,
-            });
-          }
-          // 3) Zero API keys configured & custom edited text: disable partial prebundled map so 100% of segments
-          //    use the EXACT SAME voice from start to finish (zero mid-video voice switching!).
+          // 3) Zero API keys configured (or final offline safety net): disable partial prebundled map so 100% of
+          //    segments use the EXACT SAME voice from start to finish (zero mid-video voice switching!).
           effectivePrebundledMap = undefined;
         }
       }
@@ -1866,6 +1876,12 @@ export async function synthesizeClipDirectorStudioNarration(params: {
   const hasElKey = cleanElKey.length >= 12 && !cleanElKey.includes("••••");
   const hasCloudKey = cleanCloudKey.length >= 12 && !cleanCloudKey.includes("••••");
 
+  const hasPrebundledMap = Boolean(
+    !isExplicitFemale &&
+      params.prebundledTtsMap &&
+      Object.keys(params.prebundledTtsMap).length > 0,
+  );
+
   // 0ms path: identical narration already synthesized (preview / earlier render / before iOS reload)
   const narrationCacheKey = buildNarrationCacheKey({
     text: params.text,
@@ -1877,6 +1893,7 @@ export async function synthesizeClipDirectorStudioNarration(params: {
     hasGeminiKey: hasGemKey,
     hasElevenLabsKey: hasElKey,
     hasGoogleCloudKey: hasCloudKey,
+    hasPrebundledMap,
   });
   if (!params.skipCache) {
     const cachedNarr = await loadCachedNarration(narrationCacheKey).catch(() => null);
@@ -1914,6 +1931,7 @@ export async function synthesizeClipDirectorStudioNarration(params: {
     voiceName?: string;
     femaleVoice?: boolean;
     allowOfflinePiperFallback?: boolean;
+    disableCloudUpgrade?: boolean;
   }
 
   const plans: CandidatePlan[] = [];
@@ -1923,7 +1941,8 @@ export async function synthesizeClipDirectorStudioNarration(params: {
         (p) =>
           p.engine === plan.engine &&
           Boolean(p.femaleVoice) === Boolean(plan.femaleVoice) &&
-          Boolean(p.allowOfflinePiperFallback) === Boolean(plan.allowOfflinePiperFallback),
+          Boolean(p.allowOfflinePiperFallback) === Boolean(plan.allowOfflinePiperFallback) &&
+          Boolean(p.disableCloudUpgrade) === Boolean(plan.disableCloudUpgrade),
       )
     ) {
       plans.push(plan);
@@ -2049,6 +2068,7 @@ export async function synthesizeClipDirectorStudioNarration(params: {
       engine: "google_free",
       femaleVoice: isExplicitFemale,
       allowOfflinePiperFallback: true,
+      disableCloudUpgrade: true,
     });
   }
 
@@ -2071,19 +2091,26 @@ export async function synthesizeClipDirectorStudioNarration(params: {
         googleCloudKey: cleanCloudKey,
         googleCloudVoiceName: params.googleCloudVoiceName,
         geminiKey: cleanGemKey,
-        geminiVoiceName: plan.voiceName || resolvedGeminiVoice,
+        geminiVoiceName:
+          plan.engine === "gemini_studio"
+            ? plan.voiceName || resolvedGeminiVoice
+            : resolvedGeminiVoice,
         elevenLabsKey: cleanElKey,
         elevenLabsVoiceId: params.elevenLabsVoiceId,
         allowOfflinePiperFallback: plan.allowOfflinePiperFallback,
+        disableCloudUpgrade: plan.disableCloudUpgrade,
       });
-      void saveCachedNarration(narrationCacheKey, {
-        pcm: res.masterBuffer.getChannelData(0).slice(),
-        sampleRate: res.masterBuffer.sampleRate,
-        label: res.engineLabel,
-        wordTimings: res.wordTimings,
-        timedSegments: res.timedSegments,
-        savedAt: Date.now(),
-      }).catch(() => {});
+      const isEmergencyOfflineDegrade = Boolean(hasAnyCloudApiKey && plan.disableCloudUpgrade);
+      if (!isEmergencyOfflineDegrade) {
+        void saveCachedNarration(narrationCacheKey, {
+          pcm: res.masterBuffer.getChannelData(0).slice(),
+          sampleRate: res.masterBuffer.sampleRate,
+          label: res.engineLabel,
+          wordTimings: res.wordTimings,
+          timedSegments: res.timedSegments,
+          savedAt: Date.now(),
+        }).catch(() => {});
+      }
       return {
         audioBuffer: res.masterBuffer,
         durationSec: res.masterBuffer.duration,

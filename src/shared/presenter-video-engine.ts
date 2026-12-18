@@ -1963,7 +1963,7 @@ export function alignPresenterWordsToAudioPcm(params: {
     prevGroupEndSec = Math.max(prevGroupEndSec, cursor);
   }
 
-  // 6. Apply chunkOffsetSec & enforce strict monotonic timestamps
+  // 6. Apply chunkOffsetSec & enforce strict monotonic timestamps within [0, maxDur]
   const finalWords: PresenterWordTiming[] = [];
   let lastEnd = 0;
   for (const w of alignedLocal) {
@@ -1971,6 +1971,34 @@ export function alignPresenterWordsToAudioPcm(params: {
     const endSec = Number(Math.max(startSec + 0.05, Math.min(maxDur, offset + w.endSec)).toFixed(3));
     finalWords.push({ ...w, startSec, endSec });
     lastEnd = endSec;
+  }
+
+  // If dense trailing words walked past `maxDur`, compress the overflowing tail cleanly into `[anchorStart, maxDur]`
+  if (finalWords.length > 0 && finalWords[finalWords.length - 1].endSec > maxDur) {
+    let overflowIdx = finalWords.length - 1;
+    while (overflowIdx > 0 && finalWords[overflowIdx].endSec > maxDur) {
+      overflowIdx--;
+    }
+    const anchorStart = overflowIdx === 0 ? Math.min(finalWords[0].startSec, Math.max(0, maxDur - 0.05)) : finalWords[overflowIdx].startSec;
+    const rawSpan = Math.max(0.05, finalWords[finalWords.length - 1].endSec - anchorStart);
+    const availSpan = Math.max(0.05, maxDur - anchorStart);
+    const scale = availSpan / rawSpan;
+    const tailCount = finalWords.length - overflowIdx;
+    const minWordDur = Math.min(0.04, availSpan / Math.max(1, tailCount));
+    let cursor = anchorStart;
+    for (let i = overflowIdx; i < finalWords.length; i++) {
+      const w = finalWords[i];
+      const remWords = finalWords.length - 1 - i;
+      const mappedStart = anchorStart + (w.startSec - anchorStart) * scale;
+      const mappedEnd = anchorStart + (w.endSec - anchorStart) * scale;
+      const s = Number(Math.max(cursor, Math.min(maxDur - minWordDur * (remWords + 1), mappedStart)).toFixed(3));
+      const e =
+        i === finalWords.length - 1
+          ? Number(maxDur.toFixed(3))
+          : Number(Math.max(s + minWordDur, Math.min(maxDur - minWordDur * remWords, mappedEnd)).toFixed(3));
+      finalWords[i] = { ...w, startSec: s, endSec: Math.min(Number(maxDur.toFixed(3)), e) };
+      cursor = finalWords[i].endSec;
+    }
   }
   return finalWords;
 }
@@ -2639,22 +2667,28 @@ export function splitPresenterCueAtTime(
       const ratio = (split - cue.startSec) / Math.max(0.05, cue.endSec - cue.startSec);
       splitWordIdx = Math.max(1, Math.min(words.length - 1, Math.round(ratio * words.length)));
     }
-    const leftText = words
-      .slice(0, splitWordIdx)
-      .map((w) => w.text)
-      .join(" ");
-    const rightText = words
-      .slice(splitWordIdx)
-      .map((w) => w.text)
-      .join(" ");
+    const leftWords = words.slice(0, splitWordIdx);
+    const rightWords = words.slice(splitWordIdx);
+    const leftText = leftWords.map((w) => w.text).join(" ");
+    const rightText = rightWords.map((w) => w.text).join(" ");
+    const leftOrigStart = leftWords[0]?.startSec ?? cue.startSec;
+    const leftOrigEnd = Math.max(
+      leftOrigStart + 0.04,
+      leftWords[leftWords.length - 1]?.endSec ?? split,
+    );
+    const rightOrigStart = rightWords[0]?.startSec ?? split;
+    const rightOrigEnd = Math.max(
+      rightOrigStart + 0.04,
+      rightWords[rightWords.length - 1]?.endSec ?? cue.endSec,
+    );
 
     const leftCue = scalePresenterCueWordsToRange(
       {
         id: cue.id,
-        startSec: cue.startSec,
-        endSec: split,
+        startSec: leftOrigStart,
+        endSec: leftOrigEnd,
         text: leftText,
-        words: words.slice(0, splitWordIdx),
+        words: leftWords,
       },
       cue.startSec,
       split,
@@ -2663,10 +2697,10 @@ export function splitPresenterCueAtTime(
     const rightCue = scalePresenterCueWordsToRange(
       {
         id: `${cue.id}_b_${Date.now().toString(36)}`,
-        startSec: split,
-        endSec: cue.endSec,
+        startSec: rightOrigStart,
+        endSec: rightOrigEnd,
         text: rightText,
-        words: words.slice(splitWordIdx),
+        words: rightWords,
       },
       split,
       cue.endSec,

@@ -426,6 +426,23 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
   }, []);
 
   const narrationReqGenRef = useRef(0);
+  const narrationLoadGenRef = useRef(0);
+  const activeShotNarrationKeyRef = useRef(shotNarrationKey);
+  activeShotNarrationKeyRef.current = shotNarrationKey;
+  const playReqGenRef = useRef(0);
+
+  // Buffered draft strings for exact От / До numeric inputs so Backspace never slams to 0
+  const [startInputDraft, setStartInputDraft] = useState(() => String(clampedStart));
+  const [endInputDraft, setEndInputDraft] = useState(() => String(clampedEnd));
+  const activeTrimInputRef = useRef<"start" | "end" | null>(null);
+  useEffect(() => {
+    if (activeTrimInputRef.current !== "start") {
+      setStartInputDraft(String(clampedStart));
+    }
+    if (activeTrimInputRef.current !== "end") {
+      setEndInputDraft(String(clampedEnd));
+    }
+  }, [clampedStart, clampedEnd, clip.clipId, shotContext?.rowNumber]);
 
   const stopNarrationAudio = useCallback(() => {
     narrationReqGenRef.current += 1;
@@ -442,20 +459,25 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
 
   const loadNarrationSlice = useCallback(async (): Promise<ShotNarrationAudioSlice | null> => {
     if (!onLoadShotNarration) return null;
-    if (narrationSliceCacheRef.current?.key === shotNarrationKey) {
+    const reqKey = shotNarrationKey;
+    if (narrationSliceCacheRef.current?.key === reqKey) {
       return narrationSliceCacheRef.current.slice;
     }
+    const myLoadGen = ++narrationLoadGenRef.current;
     setNarratorLoading(true);
     setNarratorError("");
     try {
       const slice = await onLoadShotNarration();
+      if (narrationLoadGenRef.current !== myLoadGen || activeShotNarrationKeyRef.current !== reqKey) {
+        return null;
+      }
       if (!slice) {
         setNarratorError(
           isEngineIntro ? "Няма зареден звук на двигателя." : "Няма текст за диктор за този кадър.",
         );
         return null;
       }
-      narrationSliceCacheRef.current = { key: shotNarrationKey, slice };
+      narrationSliceCacheRef.current = { key: reqKey, slice };
       const realSpeechDur = Math.max(0.25, Math.round((slice.endSec - slice.startSec) * 100) / 100);
       setNarratorSliceDur(realSpeechDur);
       // Refine the selection span to the exact measured speech length ONLY when the user explicitly
@@ -482,6 +504,9 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
       }
       return slice;
     } catch (err) {
+      if (narrationLoadGenRef.current !== myLoadGen || activeShotNarrationKeyRef.current !== reqKey) {
+        return null;
+      }
       const msg =
         err instanceof Error
           ? err.message
@@ -491,7 +516,9 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
       setNarratorError(msg);
       return null;
     } finally {
-      setNarratorLoading(false);
+      if (narrationLoadGenRef.current === myLoadGen) {
+        setNarratorLoading(false);
+      }
     }
   }, [isEngineIntro, onLoadShotNarration, onTrimChange, shotNarrationKey]);
 
@@ -544,6 +571,8 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
 
   // Stop narration audio & reset manual resize flag when switching shots/clips or closing
   useEffect(() => {
+    narrationLoadGenRef.current += 1;
+    setNarratorLoading(false);
     stopNarrationAudio();
     userResizedHandlesRef.current = false;
     userPositionedWindowRef.current = false;
@@ -557,6 +586,8 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
   // Clean up Web Audio context on unmount
   useEffect(() => {
     return () => {
+      narrationLoadGenRef.current += 1;
+      playReqGenRef.current += 1;
       stopNarrationAudio();
       if (audioCtxRef.current) {
         try {
@@ -628,7 +659,7 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
           currentTimeRef.current = trimStartRef.current;
           setCurrentTime(trimStartRef.current);
           video.playbackRate = effectiveSpeedRef.current;
-          void video.play();
+          void video.play().catch(() => {});
           if (narratorEnabledRef.current) {
             void startNarrationAudioAtRef.current(0);
           }
@@ -894,6 +925,7 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
   );
 
   const pausePlayback = useCallback(() => {
+    playReqGenRef.current += 1;
     const v = videoRef.current;
     if (v) {
       try {
@@ -912,6 +944,7 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
         pausePlayback();
         return;
       }
+      const myPlayGen = ++playReqGenRef.current;
       // Unlock Web Audio synchronously inside tap/click gesture before any await (critical on iOS Safari!)
       if (narratorEnabledRef.current) {
         ensureAudioContextUnlocked();
@@ -932,6 +965,7 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
         v.volume = narratorEnabledRef.current ? (isEngineIntro ? 0 : 0.2) : 1.0;
         v.playbackRate = effectiveSpeedRef.current;
         await v.play();
+        if (playReqGenRef.current !== myPlayGen) return;
         if (narratorEnabledRef.current) {
           const shotOffsetSec =
             targetMode === "range"
@@ -939,13 +973,20 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
               : 0;
           void startNarrationAudioAt(shotOffsetSec);
         }
-      } catch {
+      } catch (err) {
+        if (
+          (err as { name?: string } | null)?.name === "AbortError" ||
+          playReqGenRef.current !== myPlayGen
+        ) {
+          return;
+        }
         // Autoplay / audio policy fallback: mute clip video and retry cleanly
         try {
           v.muted = true;
           setMuted(true);
           v.playbackRate = effectiveSpeedRef.current;
           await v.play();
+          if (playReqGenRef.current !== myPlayGen) return;
           setPlayMode(targetMode);
           if (narratorEnabledRef.current) {
             const shotOffsetSec =
@@ -954,7 +995,13 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
                 : 0;
             void startNarrationAudioAt(shotOffsetSec);
           }
-        } catch {
+        } catch (retryErr) {
+          if (
+            (retryErr as { name?: string } | null)?.name === "AbortError" ||
+            playReqGenRef.current !== myPlayGen
+          ) {
+            return;
+          }
           stopNarrationAudio();
           setPlayMode("paused");
         }
@@ -2133,16 +2180,51 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
                   step="0.1"
                   min={0}
                   max={round1(Math.max(0, clampedEnd - MIN_TRIM_SPAN_SEC))}
-                  value={clampedStart}
+                  value={startInputDraft}
+                  onFocus={() => {
+                    activeTrimInputRef.current = "start";
+                  }}
                   onChange={(e) => {
-                    const val = Number(e.target.value);
-                    if (!Number.isFinite(val)) return;
-                    userResizedHandlesRef.current = true;
-                    userPositionedWindowRef.current = true;
-                    const curEnd = trimEndRef.current;
-                    const nextS = round2(clamp(val, 0, Math.max(0, curEnd - MIN_TRIM_SPAN_SEC)));
-                    commitManualTrim(nextS, curEnd);
-                    seekTo(nextS);
+                    const raw = e.target.value;
+                    setStartInputDraft(raw);
+                    const inputType = (e.nativeEvent as InputEvent | undefined)?.inputType;
+                    if (!inputType && raw.trim() !== "") {
+                      const val = Number(raw.replace(",", "."));
+                      if (Number.isFinite(val)) {
+                        userResizedHandlesRef.current = true;
+                        userPositionedWindowRef.current = true;
+                        const curEnd = trimEndRef.current;
+                        const nextS = round2(clamp(val, 0, Math.max(0, curEnd - MIN_TRIM_SPAN_SEC)));
+                        commitManualTrim(nextS, curEnd);
+                        seekTo(nextS);
+                      }
+                    }
+                  }}
+                  onBlur={() => {
+                    activeTrimInputRef.current = null;
+                    const trimmed = startInputDraft.trim();
+                    if (trimmed !== "") {
+                      const val = Number(trimmed.replace(",", "."));
+                      if (Number.isFinite(val)) {
+                        userResizedHandlesRef.current = true;
+                        userPositionedWindowRef.current = true;
+                        const curEnd = trimEndRef.current;
+                        const nextS = round2(clamp(val, 0, Math.max(0, curEnd - MIN_TRIM_SPAN_SEC)));
+                        commitManualTrim(nextS, curEnd);
+                        seekTo(nextS);
+                        setStartInputDraft(String(nextS));
+                        return;
+                      }
+                    }
+                    setStartInputDraft(String(clampedStart));
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") e.currentTarget.blur();
+                    else if (e.key === "Escape") {
+                      activeTrimInputRef.current = null;
+                      setStartInputDraft(String(clampedStart));
+                      e.currentTarget.blur();
+                    }
                   }}
                 />
               </label>
@@ -2157,18 +2239,55 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
                   step="0.1"
                   min={round1(Math.min(safeDur, clampedStart + MIN_TRIM_SPAN_SEC))}
                   max={round1(safeDur)}
-                  value={clampedEnd}
+                  value={endInputDraft}
+                  onFocus={() => {
+                    activeTrimInputRef.current = "end";
+                  }}
                   onChange={(e) => {
-                    const val = Number(e.target.value);
-                    if (!Number.isFinite(val)) return;
-                    userResizedHandlesRef.current = true;
-                    userPositionedWindowRef.current = true;
-                    const curStart = trimStartRef.current;
-                    const nextE = round2(
-                      clamp(val, Math.min(durationRef.current, curStart + MIN_TRIM_SPAN_SEC), durationRef.current),
-                    );
-                    commitManualTrim(curStart, nextE);
-                    seekTo(nextE);
+                    const raw = e.target.value;
+                    setEndInputDraft(raw);
+                    const inputType = (e.nativeEvent as InputEvent | undefined)?.inputType;
+                    if (!inputType && raw.trim() !== "") {
+                      const val = Number(raw.replace(",", "."));
+                      if (Number.isFinite(val)) {
+                        userResizedHandlesRef.current = true;
+                        userPositionedWindowRef.current = true;
+                        const curStart = trimStartRef.current;
+                        const nextE = round2(
+                          clamp(val, Math.min(durationRef.current, curStart + MIN_TRIM_SPAN_SEC), durationRef.current),
+                        );
+                        commitManualTrim(curStart, nextE);
+                        seekTo(nextE);
+                      }
+                    }
+                  }}
+                  onBlur={() => {
+                    activeTrimInputRef.current = null;
+                    const trimmed = endInputDraft.trim();
+                    if (trimmed !== "") {
+                      const val = Number(trimmed.replace(",", "."));
+                      if (Number.isFinite(val)) {
+                        userResizedHandlesRef.current = true;
+                        userPositionedWindowRef.current = true;
+                        const curStart = trimStartRef.current;
+                        const nextE = round2(
+                          clamp(val, Math.min(durationRef.current, curStart + MIN_TRIM_SPAN_SEC), durationRef.current),
+                        );
+                        commitManualTrim(curStart, nextE);
+                        seekTo(nextE);
+                        setEndInputDraft(String(nextE));
+                        return;
+                      }
+                    }
+                    setEndInputDraft(String(clampedEnd));
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") e.currentTarget.blur();
+                    else if (e.key === "Escape") {
+                      activeTrimInputRef.current = null;
+                      setEndInputDraft(String(clampedEnd));
+                      e.currentTarget.blur();
+                    }
                   }}
                 />
               </label>

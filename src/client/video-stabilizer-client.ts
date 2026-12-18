@@ -467,6 +467,7 @@ export function solveSegmentStabilizationFromRaw(
     hasHumanSpeech?: boolean;
     viewportAspect?: number;
     availXFactor?: number;
+    framingMode?: "smart_crop" | "blur_bg";
   },
 ): ClipStabilizationTrajectory {
   const cfg = normalizeProEditConfig(proEditRaw);
@@ -487,6 +488,7 @@ export function solveSegmentStabilizationFromRaw(
       hasHumanSpeech: options?.hasHumanSpeech,
       viewportAspect: options?.viewportAspect ?? 9 / 16,
       availXFactor: options?.availXFactor,
+      framingMode: options?.framingMode,
     },
   });
 }
@@ -502,6 +504,7 @@ export async function analyzeAndSolveClipStabilizationInBrowser(params: {
   proEdit: Partial<ProEditConfig>;
   hasHumanSpeech?: boolean;
   availXFactor?: number;
+  framingMode?: "smart_crop" | "blur_bg";
   abortSignal?: AbortSignal;
   onProgress?: (fraction: number) => void;
 }): Promise<{
@@ -519,6 +522,7 @@ export async function analyzeAndSolveClipStabilizationInBrowser(params: {
   const trajectory = solveSegmentStabilizationFromRaw(raw, params.proEdit, {
     hasHumanSpeech: params.hasHumanSpeech,
     availXFactor: params.availXFactor,
+    framingMode: params.framingMode,
   });
   return { raw, trajectory };
 }
@@ -569,6 +573,7 @@ export async function prepareTimelineStabilizationMapInBrowser(params: {
         const traj = solveSegmentStabilizationFromRaw(raw, cfg, {
           hasHumanSpeech: seg.hasHumanSpeech,
           availXFactor: params.availXFactor,
+          framingMode: seg.framing === "blur_bg" ? "blur_bg" : "smart_crop",
         });
         map.set(seg.idx, traj);
       }

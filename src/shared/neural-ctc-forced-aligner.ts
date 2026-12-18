@@ -273,15 +273,15 @@ export function forcedAlignCtcViterbi(
     next = tmp;
   }
 
-  let s = S > 1 && alpha[S - 1] > alpha[S - 2] ? S - 1 : S - 2;
+  let s = S <= 1 ? 0 : alpha[S - 1] > alpha[S - 2] ? S - 1 : S - 2;
   const path = new Int32Array(T);
   const frameLogP = new Float32Array(T);
   for (let t = T - 1; t >= 0; t--) {
-    const col = ext[s];
+    const col = ext[Math.max(0, s)];
     path[t] = col;
     frameLogP[t] = logProbs[t * C + col];
-    const idx = t * S + s;
-    s -= (back[idx >> 2] >> ((idx & 3) << 1)) & 3;
+    const idx = t * S + Math.max(0, s);
+    s = Math.max(0, s - ((back[idx >> 2] >> ((idx & 3) << 1)) & 3));
   }
 
   return { path, frameLogP };
@@ -606,10 +606,10 @@ async function computeWindowedCtcEmissions(
       const avail = Math.max(0, Number(logits.dims[1]) - cf);
       extractColumns(logits, cf, Math.min(wf, avail));
     }
-    totalFrames -= Math.floor(extension / session.strideSamples);
+    totalFrames = Math.max(0, totalFrames - Math.floor(extension / session.strideSamples));
   }
 
-  const emissions = new Float32Array(totalFrames * C);
+  const emissions = new Float32Array(Math.max(0, totalFrames) * C);
   let offset = 0;
   for (const part of parts) {
     const len = Math.min(part.length, emissions.length - offset);

@@ -425,7 +425,8 @@ function parsePrimaryVideoTrackFromMoovPayload(
       const avcC = childBoxes.find((cb) => cb.type === "avcC");
       if (!avcC || avcC.dataStart + 7 > avcC.end) continue;
       description = moovPayload.slice(avcC.dataStart, avcC.end);
-      webCodecsCodec = `avc1.${hex2(description[1])}${hex2(description[2])}${hex2(description[3])}`;
+      const avcPrefix = vidEntry.type === "avc3" ? "avc3" : "avc1";
+      webCodecsCodec = `${avcPrefix}.${hex2(description[1])}${hex2(description[2])}${hex2(description[3])}`;
       const avcProfile = description[1];
       if (
         avcProfile === 100 ||
@@ -636,11 +637,14 @@ function parsePrimaryVideoTrackFromMoovPayload(
     }
 
     let rawMinPtsTick = Number.POSITIVE_INFINITY;
+    let rawMaxPtsTick = Number.NEGATIVE_INFINITY;
     for (let i = 0; i < writtenSamples; i++) {
       const ptsTick = dtsTicks[i] + ctsOffsets[i];
       if (ptsTick < rawMinPtsTick) rawMinPtsTick = ptsTick;
+      if (ptsTick > rawMaxPtsTick) rawMaxPtsTick = ptsTick;
     }
     if (!Number.isFinite(rawMinPtsTick)) rawMinPtsTick = 0;
+    if (!Number.isFinite(rawMaxPtsTick)) rawMaxPtsTick = rawMinPtsTick;
 
     // Decode `stss` (sync sample keyframes, 1-based)
     const syncSet = new Set<number>();
@@ -654,22 +658,21 @@ function parsePrimaryVideoTrackFromMoovPayload(
       }
     }
 
-    // Apply `edts/elst` B-frame composition delay compensation when present, or shift negative QuickTime `ctts` to >= 0
+    // Apply `edts/elst` trim & B-frame composition delay (including multi-second iPhone Photos trims!).
+    // Keep pre-roll samples strictly negative (`ptsUs < 0`) so `decodeForwardTo(0)` decodes past them
+    // and presents the exact trimmed-in frame at `t = 0` instead of committing trimmed-out frame #0!
     let ptsShiftTicks = 0;
-    if (rawMinPtsTick < 0) {
-      ptsShiftTicks = -rawMinPtsTick + elstEmptyDelayTicks;
-    } else if (
-      elstMediaTimeTicks > 0 &&
-      elstMediaTimeTicks <= rawMinPtsTick + timescale * 2
-    ) {
+    if (elstMediaTimeTicks > 0 && elstMediaTimeTicks >= rawMinPtsTick && elstMediaTimeTicks <= rawMaxPtsTick) {
       ptsShiftTicks = -elstMediaTimeTicks + elstEmptyDelayTicks;
+    } else if (rawMinPtsTick < 0) {
+      ptsShiftTicks = -rawMinPtsTick + elstEmptyDelayTicks;
     } else if (elstEmptyDelayTicks > 0) {
       ptsShiftTicks = elstEmptyDelayTicks;
     }
 
     const samples: DemuxedVideoSample[] = [];
     const keyframeDecodeIndices: number[] = [];
-    let minPtsUs = Number.POSITIVE_INFINITY;
+    let minPresentationPtsUs = Number.POSITIVE_INFINITY;
     let maxPtsUs = 0;
     let sumDurationUs = 0;
 
@@ -679,16 +682,13 @@ function parsePrimaryVideoTrackFromMoovPayload(
       if (sz <= 0 || off < 0 || off + sz > totalFileByteLength) continue;
       const isKey = stss ? syncSet.has(i) || i === 0 : true;
       const dtsUs = Math.round((dtsTicks[i] / timescale) * 1_000_000);
-      const ptsUs = Math.max(
-        0,
-        Math.round(((dtsTicks[i] + ctsOffsets[i] + ptsShiftTicks) / timescale) * 1_000_000),
-      );
+      const ptsUs = Math.round(((dtsTicks[i] + ctsOffsets[i] + ptsShiftTicks) / timescale) * 1_000_000);
       const durationUs = Math.max(1, Math.round((durTicks[i] / timescale) * 1_000_000));
       const decodeIndex = samples.length;
       if (isKey) {
         keyframeDecodeIndices.push(decodeIndex);
       }
-      if (ptsUs < minPtsUs) minPtsUs = ptsUs;
+      if (ptsUs >= 0 && ptsUs < minPresentationPtsUs) minPresentationPtsUs = ptsUs;
       if (ptsUs > maxPtsUs) maxPtsUs = ptsUs;
       sumDurationUs += durationUs;
       samples.push({
@@ -704,14 +704,16 @@ function parsePrimaryVideoTrackFromMoovPayload(
 
     if (samples.length === 0) continue;
 
-    const totalDurSec =
-      mdhdDurationTicks > 0
-        ? mdhdDurationTicks / timescale
-        : (curDts || samples.length * (timescale / 30)) / timescale;
     const meanSampleDurationUs = Math.max(
       4000,
       Math.round(sumDurationUs / Math.max(1, samples.length)),
     );
+    const totalDurSec =
+      elstMediaTimeTicks > 0 && maxPtsUs > 0
+        ? (maxPtsUs + meanSampleDurationUs) / 1_000_000
+        : mdhdDurationTicks > 0
+          ? mdhdDurationTicks / timescale
+          : (curDts || samples.length * (timescale / 30)) / timescale;
 
     const candidate: DemuxedMp4VideoTrack = {
       codecFourcc: vidEntry.type,
@@ -726,8 +728,8 @@ function parsePrimaryVideoTrackFromMoovPayload(
       description,
       timescale,
       durationSec: Math.max(0.1, totalDurSec),
-      minPtsUs: Number.isFinite(minPtsUs) ? minPtsUs : 0,
-      maxPtsUs,
+      minPtsUs: Number.isFinite(minPresentationPtsUs) ? minPresentationPtsUs : 0,
+      maxPtsUs: Math.max(0, maxPtsUs),
       meanSampleDurationUs,
       samples,
       keyframeDecodeIndices: keyframeDecodeIndices.length > 0 ? keyframeDecodeIndices : [0],
@@ -751,7 +753,7 @@ function parsePrimaryVideoTrackFromMoovPayload(
  */
 function buildFragmentedVideoTrackFromMoofs(
   header: FragmentedTrackHeaderInfo,
-  moofs: Array<{ moofStart: number; moofHeaderSize: number; payload: Uint8Array }>,
+  moofs: Array<{ moofStart: number; moofHeaderSize: number; payload: Uint8Array; mdatDataStart?: number }>,
   totalFileByteLength: number,
 ): DemuxedMp4VideoTrack | null {
   const rawSamples: Array<{
@@ -780,8 +782,9 @@ function buildFragmentedVideoTrackFromMoofs(
       if (header.trackId > 0 && trackId !== header.trackId) continue;
 
       let p = tfhd.dataStart + 8;
+      const hasExplicitBaseDataOffset = (tfhdFlags & 0x000001) !== 0;
       let baseDataOffset = moof.moofStart;
-      if (tfhdFlags & 0x000001) {
+      if (hasExplicitBaseDataOffset) {
         if (p + 8 > tfhd.end) continue;
         baseDataOffset = readU64AsNumber(dv, p);
         p += 8;
@@ -814,7 +817,11 @@ function buildFragmentedVideoTrackFromMoofs(
         }
       }
 
-      let implicitDataCursor = baseDataOffset;
+      // When neither `tfhd.base_data_offset` nor `trun.data_offset` is present, sample data begins at the following `mdat` payload
+      let implicitDataCursor =
+        !hasExplicitBaseDataOffset && moof.mdatDataStart !== undefined
+          ? moof.mdatDataStart
+          : baseDataOffset;
       for (const trun of trafBoxes.filter((b) => b.type === "trun")) {
         if (trun.dataStart + 8 > trun.end) continue;
         const trunVer = u8[trun.dataStart];
@@ -889,21 +896,25 @@ function buildFragmentedVideoTrackFromMoofs(
   if (rawSamples.length === 0) return null;
 
   let rawMinPtsTick = Number.POSITIVE_INFINITY;
+  let rawMaxPtsTick = Number.NEGATIVE_INFINITY;
   for (const rs of rawSamples) {
     const pt = rs.dtsTicks + rs.ctsTicks;
     if (pt < rawMinPtsTick) rawMinPtsTick = pt;
+    if (pt > rawMaxPtsTick) rawMaxPtsTick = pt;
   }
   if (!Number.isFinite(rawMinPtsTick)) rawMinPtsTick = 0;
+  if (!Number.isFinite(rawMaxPtsTick)) rawMaxPtsTick = rawMinPtsTick;
 
+  // Handle BOTH large `tfdt` offsets AND `elst` trims cleanly without regressing when an fMP4 has both
+  // a non-zero `tfdt` (e.g. +100s) and a small priming `elst` (e.g. 1 frame)!
   let ptsShiftTicks = 0;
-  if (rawMinPtsTick < 0) {
-    ptsShiftTicks = -rawMinPtsTick + header.elstEmptyDelayTicks;
-  } else if (
+  if (
     header.elstMediaTimeTicks > 0 &&
-    header.elstMediaTimeTicks <= rawMinPtsTick + header.timescale * 2
+    header.elstMediaTimeTicks >= rawMinPtsTick &&
+    header.elstMediaTimeTicks <= rawMaxPtsTick
   ) {
     ptsShiftTicks = -header.elstMediaTimeTicks + header.elstEmptyDelayTicks;
-  } else if (rawMinPtsTick > 0) {
+  } else if (rawMinPtsTick !== 0) {
     ptsShiftTicks = -rawMinPtsTick + header.elstEmptyDelayTicks;
   } else if (header.elstEmptyDelayTicks > 0) {
     ptsShiftTicks = header.elstEmptyDelayTicks;
@@ -911,7 +922,7 @@ function buildFragmentedVideoTrackFromMoofs(
 
   const samples: DemuxedVideoSample[] = [];
   const keyframeDecodeIndices: number[] = [];
-  let minPtsUs = Number.POSITIVE_INFINITY;
+  let minPresentationPtsUs = Number.POSITIVE_INFINITY;
   let maxPtsUs = 0;
   let sumDurationUs = 0;
 
@@ -920,13 +931,10 @@ function buildFragmentedVideoTrackFromMoofs(
     const decodeIndex = samples.length;
     const isKey = rs.isKeyframe || decodeIndex === 0;
     const dtsUs = Math.round((rs.dtsTicks / header.timescale) * 1_000_000);
-    const ptsUs = Math.max(
-      0,
-      Math.round(((rs.dtsTicks + rs.ctsTicks + ptsShiftTicks) / header.timescale) * 1_000_000),
-    );
+    const ptsUs = Math.round(((rs.dtsTicks + rs.ctsTicks + ptsShiftTicks) / header.timescale) * 1_000_000);
     const durationUs = Math.max(1, Math.round((rs.durTicks / header.timescale) * 1_000_000));
     if (isKey) keyframeDecodeIndices.push(decodeIndex);
-    if (ptsUs < minPtsUs) minPtsUs = ptsUs;
+    if (ptsUs >= 0 && ptsUs < minPresentationPtsUs) minPresentationPtsUs = ptsUs;
     if (ptsUs > maxPtsUs) maxPtsUs = ptsUs;
     sumDurationUs += durationUs;
     samples.push({
@@ -946,10 +954,12 @@ function buildFragmentedVideoTrackFromMoofs(
     4000,
     Math.round(sumDurationUs / Math.max(1, samples.length)),
   );
+  const effectiveMinPtsUs = Number.isFinite(minPresentationPtsUs) ? minPresentationPtsUs : 0;
+  const effectiveMaxPtsUs = Math.max(0, maxPtsUs);
   const spanDurSec =
-    (maxPtsUs - (Number.isFinite(minPtsUs) ? minPtsUs : 0) + meanSampleDurationUs) / 1_000_000;
+    (effectiveMaxPtsUs - effectiveMinPtsUs + meanSampleDurationUs) / 1_000_000;
   const totalDurSec =
-    header.mdhdDurationTicks > 0
+    header.mdhdDurationTicks > 0 && header.elstMediaTimeTicks <= 0
       ? header.mdhdDurationTicks / header.timescale
       : Math.max(spanDurSec, sumDurationUs / 1_000_000);
 
@@ -966,8 +976,8 @@ function buildFragmentedVideoTrackFromMoofs(
     description: header.description,
     timescale: header.timescale,
     durationSec: Math.max(0.1, totalDurSec),
-    minPtsUs: Number.isFinite(minPtsUs) ? minPtsUs : 0,
-    maxPtsUs,
+    minPtsUs: effectiveMinPtsUs,
+    maxPtsUs: effectiveMaxPtsUs,
     meanSampleDurationUs,
     samples,
     keyframeDecodeIndices: keyframeDecodeIndices.length > 0 ? keyframeDecodeIndices : [0],
@@ -995,13 +1005,26 @@ export function demuxMp4VideoTrack(
   if (parsed.track) return parsed.track;
 
   if (parsed.fragmentedCandidate) {
-    const moofs = topBoxes
-      .filter((b) => b.type === "moof")
-      .map((b) => ({
-        moofStart: b.start,
-        moofHeaderSize: b.headerSize,
-        payload: u8.subarray(b.dataStart, b.end),
-      }));
+    const moofs: Array<{
+      moofStart: number;
+      moofHeaderSize: number;
+      payload: Uint8Array;
+      mdatDataStart?: number;
+    }> = [];
+    for (const b of topBoxes) {
+      if (b.type === "moof") {
+        moofs.push({
+          moofStart: b.start,
+          moofHeaderSize: b.headerSize,
+          payload: u8.subarray(b.dataStart, b.end),
+        });
+      } else if (b.type === "mdat" && moofs.length > 0) {
+        const last = moofs[moofs.length - 1];
+        if (last.mdatDataStart === undefined) {
+          last.mdatDataStart = b.dataStart;
+        }
+      }
+    }
     if (moofs.length > 0) {
       return buildFragmentedVideoTrackFromMoofs(
         parsed.fragmentedCandidate,
@@ -1038,6 +1061,7 @@ export async function demuxMp4VideoTrackFromBlob(
     moofStart: number;
     moofHeaderSize: number;
     payload: Uint8Array;
+    mdatDataStart?: number;
   }> = [];
 
   while (pos + 8 <= totalSize && guardBoxes++ < 65536) {
@@ -1102,6 +1126,11 @@ export async function demuxMp4VideoTrackFromBlob(
         } catch {
           return null;
         }
+      }
+    } else if (type === "mdat" && collectedMoofs.length > 0) {
+      const lastMoof = collectedMoofs[collectedMoofs.length - 1];
+      if (lastMoof.mdatDataStart === undefined) {
+        lastMoof.mdatDataStart = pos + headerSize;
       }
     }
 
@@ -1981,15 +2010,17 @@ export class WebCodecsSegmentVideoReader {
     let dyCanvas = 0;
     try {
       if (this.anchorCanvas && typeof document !== "undefined") {
-        const longSide = 64;
+        // Keep shortSide >= 48 (pro-stabilizer requires >= 40px on both axes!) so 9:16 & 16:9 slow-mo activates real optical flow
+        const minShortSide = 48;
+        const maxLongSide = 96;
         const pw =
           this.width >= this.height
-            ? longSide
-            : Math.max(32, Math.round((this.width / Math.max(1, this.height)) * longSide));
+            ? Math.min(maxLongSide, Math.max(minShortSide, Math.round((this.width / Math.max(1, this.height)) * minShortSide)))
+            : minShortSide;
         const ph =
           this.height > this.width
-            ? longSide
-            : Math.max(32, Math.round((this.height / Math.max(1, this.width)) * longSide));
+            ? Math.min(maxLongSide, Math.max(minShortSide, Math.round((this.height / Math.max(1, this.width)) * minShortSide)))
+            : minShortSide;
         if (
           !this.slowMoProbeCanvas ||
           this.slowMoProbeCanvas.width !== pw ||

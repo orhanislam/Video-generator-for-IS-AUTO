@@ -47,6 +47,8 @@ const FRAGMENT_SHADER_SRC = `
   uniform float u_splitX; // -1 = full graded, 0..1 = left original / right graded
   uniform float u_cinemaLutAmt; // 0 = off, 0..1 = automotive selective color sculpting strength
   uniform float u_tealShift; // sky hue shift (0 in natural mode, -0.048 teal-orange, -0.018 luxury)
+  uniform float u_blueSatBoost; // blue saturation boost (-0.10 dark_matte_stealth, 0.12 natural, 0.08 cinema)
+  uniform float u_stealthMode; // 1.0 for dark_matte_stealth shadow desaturation, 0.0 otherwise
   uniform float u_naturalMode; // 1.0 for natural_vivid_clear / natural_auto_fix, 0.0 for cinema looks
   uniform vec2 u_motionBlurVec; // directional 180°/270° shutter half-vector in UV space (0,0 = off)
 
@@ -148,23 +150,24 @@ const FRAGMENT_SHADER_SRC = `
 
     vec3 col = orig;
 
-    // 1. 9-Tap Isotropic Optical Unsharp Mask Clarity (halo-guarded at highlights & noise-guarded in deep shadows)
-    if (u_clarity > 0.01) {
+    // 1. 9-Tap Isotropic Optical Unsharp Mask Clarity (halo-guarded at highlights, shadows & motion blur)
+    float effClarity = u_clarity * (1.0 - smoothstep(0.0004, 0.0035, mbLen));
+    if (effClarity > 0.01) {
       vec2 tx = vec2(u_texelSize.x, 0.0);
       vec2 ty = vec2(0.0, u_texelSize.y);
-      vec3 cL = texture2D(u_tex, v_uv - tx).rgb;
-      vec3 cR = texture2D(u_tex, v_uv + tx).rgb;
-      vec3 cU = texture2D(u_tex, v_uv - ty).rgb;
-      vec3 cD = texture2D(u_tex, v_uv + ty).rgb;
-      vec3 cUL = texture2D(u_tex, v_uv - tx - ty).rgb;
-      vec3 cUR = texture2D(u_tex, v_uv + tx - ty).rgb;
-      vec3 cDL = texture2D(u_tex, v_uv - tx + ty).rgb;
-      vec3 cDR = texture2D(u_tex, v_uv + tx + ty).rgb;
+      vec3 cL = texture2D(u_tex, clamp(v_uv - tx, 0.001, 0.999)).rgb;
+      vec3 cR = texture2D(u_tex, clamp(v_uv + tx, 0.001, 0.999)).rgb;
+      vec3 cU = texture2D(u_tex, clamp(v_uv - ty, 0.001, 0.999)).rgb;
+      vec3 cD = texture2D(u_tex, clamp(v_uv + ty, 0.001, 0.999)).rgb;
+      vec3 cUL = texture2D(u_tex, clamp(v_uv - tx - ty, 0.001, 0.999)).rgb;
+      vec3 cUR = texture2D(u_tex, clamp(v_uv + tx - ty, 0.001, 0.999)).rgb;
+      vec3 cDL = texture2D(u_tex, clamp(v_uv - tx + ty, 0.001, 0.999)).rgb;
+      vec3 cDR = texture2D(u_tex, clamp(v_uv + tx + ty, 0.001, 0.999)).rgb;
       vec3 blur = (cL + cR + cU + cD) * 0.16 + (cUL + cUR + cDL + cDR) * 0.09;
       float curL = getLuma(col);
       float detail = curL - getLuma(blur);
       float haloGuard = (1.0 - smoothstep(0.84, 0.98, curL) * 0.72) * smoothstep(0.02, 0.10, curL);
-      float sharpDelta = clamp(detail * (u_clarity * 1.55) * haloGuard, -0.14, 0.14);
+      float sharpDelta = clamp(detail * (effClarity * 1.55) * haloGuard, -0.14, 0.14);
       col = clamp(col + vec3(sharpDelta), 0.0, 1.0);
     }
 
@@ -233,11 +236,10 @@ const FRAGMENT_SHADER_SRC = `
         hsv.z *= 1.0 - greenValCut * u_cinemaLutAmt * greenMask;
         hsv.x += greenHueNudge * u_cinemaLutAmt * greenMask;
 
-        float blueSatBoost = mix(0.08, 0.12, u_naturalMode);
         float blueValDepth = mix(0.05, 0.03, u_naturalMode);
         float blueMask = max(0.0, 1.0 - hueDist(hsv.x, 0.61) / 0.11) * chromaGate;
         hsv.x += u_tealShift * u_cinemaLutAmt * blueMask;
-        hsv.y = clamp(hsv.y * (1.0 + blueSatBoost * u_cinemaLutAmt * blueMask), 0.0, 1.0);
+        hsv.y = clamp(hsv.y * (1.0 + u_blueSatBoost * u_cinemaLutAmt * blueMask), 0.0, 1.0);
         hsv.z *= 1.0 - blueValDepth * u_cinemaLutAmt * blueMask;
 
         float redBoost = mix(0.12, 0.15, u_naturalMode);
@@ -247,6 +249,11 @@ const FRAGMENT_SHADER_SRC = `
         if (u_naturalMode > 0.5) {
           float warmMask = max(0.0, 1.0 - hueDist(hsv.x, 0.11) / 0.065) * chromaGate * (1.0 - skinMask * 0.92);
           hsv.y = clamp(hsv.y * (1.0 + 0.10 * u_cinemaLutAmt * warmMask), 0.0, 1.0);
+        }
+
+        if (u_stealthMode > 0.5 && hsv.z < 0.28) {
+          float lowGate = smoothstep(0.03, 0.14, hsv.z) * (1.0 - smoothstep(0.18, 0.28, hsv.z));
+          hsv.y *= 1.0 - 0.18 * u_cinemaLutAmt * lowGate;
         }
 
         col = clamp(hsvToRgb(vec3(fract(hsv.x + 1.0), clamp(hsv.y, 0.0, 1.0), clamp(hsv.z, 0.0, 1.0))), 0.0, 1.0);
@@ -387,6 +394,8 @@ export class WebGlColorGrader {
         "u_splitX",
         "u_cinemaLutAmt",
         "u_tealShift",
+        "u_blueSatBoost",
+        "u_stealthMode",
         "u_naturalMode",
         "u_motionBlurVec",
       ];
@@ -396,6 +405,7 @@ export class WebGlColorGrader {
 
       this.ready = true;
     } catch {
+      this.dispose();
       this.ready = false;
     }
   }
@@ -522,9 +532,10 @@ export class WebGlColorGrader {
     gl.uniform1f(this.uniforms.u_skinProtect, grade.skinProtection ? 1 : 0);
     gl.uniform1f(this.uniforms.u_splitX, splitX);
 
-    const pid = grade.presetId || cinemaLutOptions?.presetId || "natural_vivid_clear";
+    const pid = cinemaLutOptions?.presetId || grade.presetId || "natural_vivid_clear";
     const lutEnabled = cinemaLutOptions?.enabled !== false && pid !== "none";
     const isNatural = pid === "natural_vivid_clear" || pid === "natural_auto_fix";
+    const isStealth = pid === "dark_matte_stealth";
     const lutAmt = !lutEnabled
       ? 0
       : pid === "natural_vivid_clear"
@@ -538,11 +549,14 @@ export class WebGlColorGrader {
       ? 0
       : pid === "teal_orange_commercial"
         ? -0.048
-        : pid === "dark_matte_stealth"
+        : isStealth
           ? -0.022
           : -0.018;
+    const blueSatBoost = isStealth ? -0.1 : isNatural ? 0.12 : 0.08;
     gl.uniform1f(this.uniforms.u_cinemaLutAmt, lutAmt);
     gl.uniform1f(this.uniforms.u_tealShift, tealShift);
+    gl.uniform1f(this.uniforms.u_blueSatBoost, blueSatBoost);
+    gl.uniform1f(this.uniforms.u_stealthMode, isStealth ? 1 : 0);
     gl.uniform1f(this.uniforms.u_naturalMode, isNatural ? 1 : 0);
 
     const mbRaw = cinemaLutOptions?.motionBlurVecUv;
@@ -619,6 +633,7 @@ export function applyColorGradeCpuFallback(
   dstH: number,
   grade: ResolvedColorGradeUniforms,
   splitX = -1,
+  cinemaLutOptions?: { enabled?: boolean; presetId?: string },
 ): void {
   dstCtx.save();
   dstCtx.filter = "none";
@@ -658,6 +673,41 @@ export function applyColorGradeCpuFallback(
     const u = (pos - rollKnee) / rollHeadroom;
     return clamp01(rollKnee + rollHeadroom * (u / Math.sqrt(1 + u * u)));
   };
+
+  // Step 1 parity: 9-tap isotropic optical unsharp mask clarity when enabled (matches GLSL step 1)
+  const clarityAmt = grade.clarity > 0.01 ? grade.clarity : 0;
+  if (clarityAmt > 0.01 && dstW >= 3 && dstH >= 3) {
+    const xStartC = splitCol > 0 ? splitCol : 0;
+    const lumaBuf = new Float32Array(dstW * dstH);
+    const inv255 = 1 / 255;
+    for (let i = 0, p = 0; p < lumaBuf.length; i += 4, p++) {
+      lumaBuf[p] = (0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2]) * inv255;
+    }
+    for (let y = 0; y < dstH; y++) {
+      const yUp = y > 0 ? y - 1 : 0;
+      const yDn = y + 1 < dstH ? y + 1 : dstH - 1;
+      const rowC = y * dstW;
+      const rowU = yUp * dstW;
+      const rowD = yDn * dstW;
+      for (let x = xStartC; x < dstW; x++) {
+        const xL = x > 0 ? x - 1 : 0;
+        const xR = x + 1 < dstW ? x + 1 : dstW - 1;
+        const curL = lumaBuf[rowC + x];
+        const blurL =
+          (lumaBuf[rowC + xL] + lumaBuf[rowC + xR] + lumaBuf[rowU + x] + lumaBuf[rowD + x]) * 0.16 +
+          (lumaBuf[rowU + xL] + lumaBuf[rowU + xR] + lumaBuf[rowD + xL] + lumaBuf[rowD + xR]) * 0.09;
+        const detail = curL - blurL;
+        if (Math.abs(detail) > 1e-4) {
+          const haloGuard = (1 - smoothstep(0.84, 0.98, curL) * 0.72) * smoothstep(0.02, 0.1, curL);
+          const sharpDelta = Math.max(-0.14, Math.min(0.14, detail * (clarityAmt * 1.55) * haloGuard)) * 255;
+          const idx = (rowC + x) << 2;
+          d[idx] = Math.max(0, Math.min(255, Math.round(d[idx] + sharpDelta)));
+          d[idx + 1] = Math.max(0, Math.min(255, Math.round(d[idx + 1] + sharpDelta)));
+          d[idx + 2] = Math.max(0, Math.min(255, Math.round(d[idx + 2] + sharpDelta)));
+        }
+      }
+    }
+  }
 
   const effContrast = Math.max(0.65, Math.min(1.65, grade.contrast * (1 + 0.075 * filmicAmt)));
   const applyContrast = Math.abs(effContrast - 1) > 0.004;
@@ -742,6 +792,38 @@ export function applyColorGradeCpuFallback(
   const baseSat = grade.saturation;
   const baseVib = grade.vibrance;
 
+  // Step 7.5 parity: Selective Hue Sculpting parameters (matches GPU shader & server .cube LUT 1:1)
+  const pid = cinemaLutOptions?.presetId || grade.presetId || "natural_vivid_clear";
+  const lutEnabled = cinemaLutOptions?.enabled !== false && pid !== "none";
+  const isNatural = pid === "natural_vivid_clear" || pid === "natural_auto_fix";
+  const isStealth = pid === "dark_matte_stealth";
+  const lutAmt = !lutEnabled
+    ? 0
+    : pid === "natural_vivid_clear"
+      ? 0.72
+      : pid === "natural_auto_fix"
+        ? 0.42
+        : pid === "clean_showroom_daylight"
+          ? 0.55
+          : 0.85;
+  const tealShift = isNatural
+    ? 0
+    : pid === "teal_orange_commercial"
+      ? -0.048
+      : isStealth
+        ? -0.022
+        : -0.018;
+  const blueSatBoost = isStealth ? -0.1 : isNatural ? 0.12 : 0.08;
+  const greenSatCut = isNatural ? 0.14 : 0.22;
+  const greenValCut = isNatural ? 0.03 : 0.06;
+  const greenHueNudge = isNatural ? 0.008 : 0.015;
+  const blueValDepth = isNatural ? 0.03 : 0.05;
+  const redBoost = isNatural ? 0.15 : 0.12;
+  const hueDist = (a: number, b: number) => {
+    const diff = Math.abs(a - b);
+    return diff > 0.5 ? 1 - diff : diff;
+  };
+
   for (let y = 0; y < dstH; y++) {
     const rowBase = y * dstW;
     const vigRowOff = (y >> 2) * vgCols;
@@ -822,6 +904,102 @@ export function applyColorGradeCpuFallback(
       else if (g < 0) g = 0;
       if (b > 1) b = 1;
       else if (b < 0) b = 0;
+
+      if (lutAmt > 0.01) {
+        const cMax = r > g ? (r > b ? r : b) : g > b ? g : b;
+        const cMin = r < g ? (r < b ? r : b) : g < b ? g : b;
+        const delta = cMax - cMin;
+        if (cMax > 0.08 && delta > 0.01) {
+          const hsvS = delta / (cMax + 1e-5);
+          const hsvV = cMax;
+          const chromaGate =
+            smoothstep(0.14, 0.36, hsvS) * smoothstep(0.08, 0.22, hsvV) * (1 - skin * 0.85);
+          if (chromaGate > 0.005) {
+            let hsvH = 0;
+            if (cMax === r) {
+              hsvH = ((g - b) / delta) / 6;
+              if (hsvH < 0) hsvH += 1;
+            } else if (cMax === g) {
+              hsvH = ((b - r) / delta + 2) / 6;
+            } else {
+              hsvH = ((r - g) / delta + 4) / 6;
+            }
+            let nh = hsvH;
+            let ns = hsvS;
+            let nv = hsvV;
+
+            const greenMask = Math.max(0, 1 - hueDist(nh, 0.31) / 0.13) * chromaGate;
+            if (greenMask > 0.005) {
+              ns *= 1 - greenSatCut * lutAmt * greenMask;
+              nv *= 1 - greenValCut * lutAmt * greenMask;
+              nh += greenHueNudge * lutAmt * greenMask;
+            }
+            const blueMask = Math.max(0, 1 - hueDist(nh, 0.61) / 0.11) * chromaGate;
+            if (blueMask > 0.005) {
+              nh += tealShift * lutAmt * blueMask;
+              ns = clamp01(ns * (1 + blueSatBoost * lutAmt * blueMask));
+              nv *= 1 - blueValDepth * lutAmt * blueMask;
+            }
+            const redMask = Math.max(0, 1 - hueDist(nh, 0.0) / 0.075) * chromaGate;
+            if (redMask > 0.005) {
+              ns = clamp01(ns * (1 + redBoost * lutAmt * redMask));
+            }
+            if (isNatural) {
+              const warmMask =
+                Math.max(0, 1 - hueDist(nh, 0.11) / 0.065) * chromaGate * (1 - skin * 0.92);
+              if (warmMask > 0.005) {
+                ns = clamp01(ns * (1 + 0.1 * lutAmt * warmMask));
+              }
+            }
+            if (isStealth && nv < 0.28) {
+              const lowGate = smoothstep(0.03, 0.14, nv) * (1 - smoothstep(0.18, 0.28, nv));
+              ns *= 1 - 0.18 * lutAmt * lowGate;
+            }
+
+            nh = ((nh % 1) + 1) % 1;
+            ns = clamp01(ns);
+            nv = clamp01(nv);
+            const h6 = nh * 6;
+            const sector = Math.floor(h6);
+            const f = h6 - sector;
+            const p = nv * (1 - ns);
+            const q = nv * (1 - f * ns);
+            const tVal = nv * (1 - (1 - f) * ns);
+            switch (sector % 6) {
+              case 0:
+                r = nv;
+                g = tVal;
+                b = p;
+                break;
+              case 1:
+                r = q;
+                g = nv;
+                b = p;
+                break;
+              case 2:
+                r = p;
+                g = nv;
+                b = tVal;
+                break;
+              case 3:
+                r = p;
+                g = q;
+                b = nv;
+                break;
+              case 4:
+                r = tVal;
+                g = p;
+                b = nv;
+                break;
+              default:
+                r = nv;
+                g = p;
+                b = q;
+                break;
+            }
+          }
+        }
+      }
 
       if (vigGrid) {
         const vig = vigGrid[vigRowOff + (x >> 2)];
@@ -954,5 +1132,5 @@ export function renderGradeSplitPreview(
     }
   }
 
-  applyColorGradeCpuFallback(sourceCanvas, ctx, w, h, grade, clampedSplit);
+  applyColorGradeCpuFallback(sourceCanvas, ctx, w, h, grade, clampedSplit, cinemaLutOptions);
 }

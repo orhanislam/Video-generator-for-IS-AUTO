@@ -133,6 +133,7 @@ export async function resolveReachableCloudRenderServerInfo(
       videoEncoder: localProbed?.videoEncoder || "libx264",
       gpuName: localProbed?.gpuName || null,
       defaultFps: localProbed?.defaultFps || 60,
+      proFx: localProbed?.proFx || null,
       source: "same_origin_server",
     };
   }

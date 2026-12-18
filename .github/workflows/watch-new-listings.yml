@@ -58,17 +58,26 @@ jobs:
       - name: Install dependencies
         run: npm ci --no-audit --no-fund
 
-      - name: Restore CLIP model & BorislavNeural TTS cache
+      - name: Compute daily cache date (Europe/Sofia)
+        id: cache_date
+        run: echo "day=$(date +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache HuggingFace CLIP model (immutable — never churned per run)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: isauto-hf-clip-vit-b32-q8-v1
+
+      - name: Restore BorislavNeural TTS cache (1 entry per day max)
         uses: actions/cache@v4
         with:
           path: |
             data/cache/tts-packs-borislav-v5
             data/cache/car-tts-packs.json
-            ~/.cache/huggingface
-          key: isauto-github-watcher-v4-${{ github.run_id }}
+          key: isauto-github-tts-v5-${{ steps.cache_date.outputs.day }}
           restore-keys: |
+            isauto-github-tts-v5-
             isauto-github-watcher-v4-
-            isauto-watcher-v3-
 
       - name: Scan ALL pages (new cars + СЪС шатра -> БЕЗ шатра updates) & deploy to GitHub Pages
         run: |

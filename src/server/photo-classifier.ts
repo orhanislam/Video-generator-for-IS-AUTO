@@ -26,7 +26,7 @@ import {
   supportsGeminiThinkingBudgetZero,
 } from "../shared/vision-recognition.js";
 import { resolveLatestGeminiModels } from "../shared/gemini-model-resolver.js";
-import { assertSafeExternalHttpUrlWithDns } from "./security.js";
+import { assertSafeExternalHttpUrlWithDns, readBoundedResponseBuffer } from "./security.js";
 import { PHOTO_CACHE_DIR, ensureDataDirs } from "./storage.js";
 
 export { PHOTO_SHOT_LABELS_BG };
@@ -190,6 +190,7 @@ async function getClipTextEmbeddingsMap(): Promise<Map<string, number[]> | null>
         return map;
       } catch (err) {
         console.warn("[photo-classifier] CLIP text embeddings unavailable, using pixel fallback:", err);
+        clipTextEmbMapPromise = null;
         return null;
       }
     })();
@@ -241,6 +242,7 @@ async function getClipVisionEmbedder(): Promise<{
         return { processor, visionModel, RawImage };
       } catch (err) {
         console.warn("[photo-classifier] CLIP Vision embedder unavailable:", err);
+        clipVisionEmbedderPromise = null;
         return null;
       }
     })();
@@ -692,13 +694,20 @@ export async function fetchAndCachePhoto(
         break;
       }
       if (!res || !res.ok) throw new Error(`HTTP ${res?.status ?? 0} fetching image ${url}`);
-      const rawBuf = Buffer.from(await res.arrayBuffer());
+      const rawBuf = await readBoundedResponseBuffer(res, 25 * 1024 * 1024, "снимка");
       const normalizedJpg = await sharp(rawBuf)
         .rotate()
         .resize({ width: 1920, height: 1920, fit: "inside", withoutEnlargement: true })
         .jpeg({ quality: 92, mozjpeg: true })
         .toBuffer();
-      await fs.writeFile(cachedJpg, normalizedJpg);
+      const tmpJpg = `${cachedJpg}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
+      try {
+        await fs.writeFile(tmpJpg, normalizedJpg);
+        await fs.rename(tmpJpg, cachedJpg);
+      } catch (writeErr) {
+        await fs.unlink(tmpJpg).catch(() => {});
+        throw writeErr;
+      }
       return { localPath: cachedJpg, buffer: normalizedJpg };
     } catch (err) {
       if (err instanceof Error && /Забранен|Непозволен|Невалиден|пренасочвания/i.test(err.message)) {

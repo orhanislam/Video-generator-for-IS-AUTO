@@ -71,13 +71,14 @@ jobs:
             --seed-dir=.gh-pages-seed \
             --vault-dir=.cloud-renders-vault
 
-      - name: Publish rendered 60 FPS Autopilot MP4 to cloud-renders-vault (auto-syncs to iPhone!)
+      - name: Publish rendered 60 FPS Autopilot MP4 & ledger to cloud-renders-vault (auto-syncs to iPhone!)
         if: success()
         run: |
           set -euo pipefail
-          if [ ! -f ".cloud-renders-vault/index.json" ]; then
+          if [ ! -f ".cloud-renders-vault/index.json" ] && [ ! -f ".cloud-renders-vault/autopilot-ledger.json" ]; then
             exit 0
           fi
+          PUSHED=0
           for attempt in 1 2 3; do
             TMP_PUSH_DIR="$(mktemp -d)"
             REMOTE_SHA=""
@@ -86,33 +87,62 @@ jobs:
               "$TMP_PUSH_DIR/live" 2>/dev/null; then
               REMOTE_SHA="$(git -C "$TMP_PUSH_DIR/live" rev-parse HEAD 2>/dev/null || true)"
               rm -rf "$TMP_PUSH_DIR/live/.git"
-              # Preserve any concurrently published 24/7 cloud jobs + Colab GPU worker discovery JSON
+              # Preserve any concurrently published 24/7 cloud jobs
               mkdir -p .cloud-renders-vault/jobs
               cp -rn "$TMP_PUSH_DIR/live/jobs/." .cloud-renders-vault/jobs/ 2>/dev/null || true
-              if [ -f "$TMP_PUSH_DIR/live/gpu-worker.json" ] && [ ! -f ".cloud-renders-vault/gpu-worker.json" ]; then
-                cp "$TMP_PUSH_DIR/live/gpu-worker.json" .cloud-renders-vault/gpu-worker.json
-              fi
               LIVE_DIR="$TMP_PUSH_DIR/live" LOCAL_DIR=".cloud-renders-vault" python3 - << 'PYMERGE'
-          import json, os, shutil
+          import json, os, shutil, time
 
           live_dir = os.environ["LIVE_DIR"]
           local_dir = os.environ["LOCAL_DIR"]
 
-          def read_json(p):
+          def read_json(p, fallback=None):
               try:
                   with open(p, "r", encoding="utf-8") as fh:
                       return json.load(fh)
               except Exception:
-                  return {}
+                  return {} if fallback is None else fallback
+
+          # 0. Preserve whichever gpu-worker.json has the newer updatedAt timestamp
+          live_gpu = read_json(os.path.join(live_dir, "gpu-worker.json"), None)
+          local_gpu = read_json(os.path.join(local_dir, "gpu-worker.json"), None)
+          if isinstance(live_gpu, dict) and (
+              not isinstance(local_gpu, dict)
+              or int(live_gpu.get("updatedAt") or 0) >= int(local_gpu.get("updatedAt") or 0)
+          ):
+              with open(os.path.join(local_dir, "gpu-worker.json"), "w", encoding="utf-8") as fh:
+                  json.dump(live_gpu, fh, indent=2, ensure_ascii=False)
+
+          # 0b. Merge durable anti-duplicate autopilot-ledger.json (immune to Actions cache eviction)
+          live_led = read_json(os.path.join(live_dir, "autopilot-ledger.json"), [])
+          local_led = read_json(os.path.join(local_dir, "autopilot-ledger.json"), [])
+          if isinstance(live_led, list) or isinstance(local_led, list):
+              by_k = {}
+              for rec in (live_led if isinstance(live_led, list) else []) + (local_led if isinstance(local_led, list) else []):
+                  if not isinstance(rec, dict):
+                      continue
+                  k = str(rec.get("requestId") or rec.get("carId") or rec.get("videoSha256") or "")
+                  if not k:
+                      continue
+                  prev = by_k.get(k)
+                  if not prev or int(rec.get("publishedAt") or 0) >= int(prev.get("publishedAt") or 0):
+                      by_k[k] = rec
+              if by_k:
+                  merged_led = sorted(by_k.values(), key=lambda x: int(x.get("publishedAt") or 0), reverse=True)[:500]
+                  with open(os.path.join(local_dir, "autopilot-ledger.json"), "w", encoding="utf-8") as fh:
+                      json.dump(merged_led, fh, indent=2, ensure_ascii=False)
 
           # 1. Merge index.json (dedup by jobId, newest first, retain up to 10 jobs)
-          live_idx = read_json(os.path.join(live_dir, "index.json"))
-          local_idx = read_json(os.path.join(local_dir, "index.json"))
+          live_idx = read_json(os.path.join(live_dir, "index.json"), {})
+          local_idx = read_json(os.path.join(local_dir, "index.json"), {})
           by_id = {}
           for src in (live_idx.get("jobs") or [], local_idx.get("jobs") or []):
               for item in src:
                   if isinstance(item, dict) and item.get("jobId"):
-                      by_id[str(item["jobId"])] = item
+                      jid = str(item["jobId"])
+                      prev = by_id.get(jid)
+                      if not prev or int(item.get("completedAt") or 0) >= int(prev.get("completedAt") or 0):
+                          by_id[jid] = item
           merged_jobs = sorted(
               by_id.values(),
               key=lambda j: int(j.get("completedAt") or 0),
@@ -122,19 +152,35 @@ jobs:
           kept_ids = {str(j.get("jobId") or "") for j in kept_jobs if j.get("jobId")}
           jobs_dir = os.path.join(local_dir, "jobs")
           if os.path.isdir(jobs_dir):
+              now_ms = int(time.time() * 1000)
               for entry in os.listdir(jobs_dir):
-                  if entry not in kept_ids:
-                      shutil.rmtree(os.path.join(jobs_dir, entry), ignore_errors=True)
-          merged_idx = {
-              "updatedAt": max(int(live_idx.get("updatedAt") or 0), int(local_idx.get("updatedAt") or 0)),
-              "jobs": kept_jobs,
-          }
-          with open(os.path.join(local_dir, "index.json"), "w", encoding="utf-8") as fh:
-              json.dump(merged_idx, fh, indent=2, ensure_ascii=False)
+                  if entry in kept_ids:
+                      continue
+                  full_entry = os.path.join(jobs_dir, entry)
+                  if not os.path.isdir(full_entry):
+                      continue
+                  # Preserve tiny recent (<24h) failed status records created by cloud-render-24-7.yml
+                  rec = read_json(os.path.join(full_entry, "job.json"), {})
+                  job_obj = rec.get("job") if isinstance(rec, dict) else {}
+                  is_recent_failed = (
+                      isinstance(job_obj, dict)
+                      and job_obj.get("status") == "failed"
+                      and not (rec.get("videoPartPaths") or [])
+                      and (now_ms - int(rec.get("publishedAt") or 0)) < 24 * 3600 * 1000
+                  )
+                  if not is_recent_failed:
+                      shutil.rmtree(full_entry, ignore_errors=True)
+          if kept_jobs or os.path.exists(os.path.join(local_dir, "index.json")):
+              merged_idx = {
+                  "updatedAt": max(int(live_idx.get("updatedAt") or 0), int(local_idx.get("updatedAt") or 0)),
+                  "jobs": kept_jobs,
+              }
+              with open(os.path.join(local_dir, "index.json"), "w", encoding="utf-8") as fh:
+                  json.dump(merged_idx, fh, indent=2, ensure_ascii=False)
 
           # 2. Merge processed-queue.json (union, preserve newest first, up to 200 IDs)
-          live_pq = read_json(os.path.join(live_dir, "processed-queue.json"))
-          local_pq = read_json(os.path.join(local_dir, "processed-queue.json"))
+          live_pq = read_json(os.path.join(live_dir, "processed-queue.json"), {})
+          local_pq = read_json(os.path.join(local_dir, "processed-queue.json"), {})
           seen = set()
           merged_ids = []
           for src in (local_pq.get("processedJobIds") or [], live_pq.get("processedJobIds") or []):
@@ -166,6 +212,7 @@ jobs:
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add -A
             if git diff --cached --quiet; then
+              PUSHED=1
               popd >/dev/null
               break
             fi
@@ -173,11 +220,13 @@ jobs:
             PUSH_URL="https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
             if [ -n "$REMOTE_SHA" ]; then
               if git push --force-with-lease="refs/heads/cloud-renders-vault:${REMOTE_SHA}" "$PUSH_URL" cloud-renders-vault:cloud-renders-vault; then
+                PUSHED=1
                 popd >/dev/null
                 break
               fi
             else
               if git push "$PUSH_URL" cloud-renders-vault:cloud-renders-vault; then
+                PUSHED=1
                 popd >/dev/null
                 break
               fi
@@ -185,6 +234,10 @@ jobs:
             popd >/dev/null
             sleep 3
           done
+          if [ "$PUSHED" -ne 1 ]; then
+            echo "❌ Failed to push autopilot cloud-renders-vault update after 3 attempts."
+            exit 1
+          fi
 
       - name: Upload rendered 1080p60 MP4 & Cover artifact
         uses: actions/upload-artifact@v4

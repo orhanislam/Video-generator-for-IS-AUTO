@@ -1,8 +1,6 @@
-import { execFile } from "child_process";
 import crypto from "crypto";
 import fs from "fs/promises";
 import path from "path";
-import { promisify } from "util";
 import { createCanvas, GlobalFonts, loadImage } from "@napi-rs/canvas";
 import { resolveLatestGeminiModels } from "../shared/gemini-model-resolver.js";
 import { alignDisplayWordsWithNeuralCtc } from "../shared/neural-ctc-forced-aligner.js";
@@ -43,7 +41,9 @@ import {
 import type { RenderedVideoJob, VideoAspectRatio } from "../shared/types.js";
 import {
   assertSafeIdToken,
+  assertSafeMediaFileMagic,
   escapeFfmpegFilterPathValue,
+  execSafeMediaFile as execFileAsync,
   resolvePathInsideDir,
 } from "./security.js";
 import {
@@ -54,8 +54,6 @@ import {
   RENDERS_DIR,
   saveJob,
 } from "./storage.js";
-
-const execFileAsync = promisify(execFile);
 
 try {
   GlobalFonts.registerFromPath(
@@ -430,7 +428,7 @@ export async function diagnosePresenterVideoFile(
               videoPath,
               "-an",
               "-vf",
-              `scale=480:-2,vidstabdetect=shakiness=6:accuracy=9:stepsize=6:result='${trfPath.replace(/'/g, "\\'")}'`,
+              `scale=480:-2,vidstabdetect=shakiness=6:accuracy=9:stepsize=6:result='${escapeFfmpegFilterPathValue(trfPath)}'`,
               "-f",
               "null",
               "-",
@@ -509,6 +507,7 @@ export async function createPresenterVideoSession(params: {
   if (!params.bytes || params.bytes.length < 1024) {
     throw new Error("Каченият видео файл е празен или повреден.");
   }
+  assertSafeMediaFileMagic(params.bytes, "видео файл");
   await ensureDataDirs();
   await pruneStalePresenterState().catch(() => {});
   const sessionId = `pres_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
@@ -1946,6 +1945,8 @@ export async function renderStandaloneServerPresenterJob(params: {
   }
 }
 
+const MAX_ACTIVE_PRESENTER_RENDERS = 2;
+
 export function startPresenterVideoRenderJob(params: {
   sessionId: string;
   cues: PresenterSubtitleCue[];
@@ -1956,9 +1957,22 @@ export function startPresenterVideoRenderJob(params: {
   onJobTrack?: (job: RenderedVideoJob) => void;
   onJobSettled?: (jobId: string) => void;
 }): PresenterRenderJobState {
+  void pruneStalePresenterState().catch(() => {});
   const session = getPresenterSession(params.sessionId);
   if (!session) {
     throw new Error("Видео сесията не е намерена. Качи видеото отново.");
+  }
+
+  let activeCount = 0;
+  for (const existing of presenterRenderJobs.values()) {
+    if (existing.status === "queued" || existing.status === "processing") {
+      activeCount++;
+    }
+  }
+  if (activeCount >= MAX_ACTIVE_PRESENTER_RENDERS) {
+    throw new Error(
+      `В момента вече се обработват ${activeCount} презентатор видеа. Изчакай текущият рендер да завърши.`,
+    );
   }
 
   const options: PresenterEditOptions = {
@@ -2046,10 +2060,12 @@ export function startPresenterVideoRenderJob(params: {
       const msg = err?.message || String(err);
       state.status = "failed";
       state.error = msg;
+      state.completedAt = Date.now();
       state.stageMessage = `Грешка при рендер: ${msg}`;
       trackLive("failed", state.progress, state.stageMessage);
     } finally {
       params.onJobSettled?.(jobId);
+      void pruneStalePresenterState().catch(() => {});
     }
   })();
 

@@ -90,20 +90,27 @@ async function synthesizeStudioBorislavPackClip(
       const sm7bEqOnly =
         "highpass=f=65,equalizer=f=125:t=q:w=1.0:g=2.2,equalizer=f=3200:t=q:w=1.2:g=1.4";
 
-      await execFileAsync("ffmpeg", [
-        "-y",
-        "-i",
-        rawMp3,
-        "-af",
-        sm7bEqOnly,
-        "-f",
-        "f32le",
-        "-ar",
-        "24000",
-        "-ac",
-        "1",
-        rawF32,
-      ]);
+      await execFileAsync(
+        "ffmpeg",
+        [
+          "-y",
+          "-nostdin",
+          "-protocol_whitelist",
+          "file",
+          "-i",
+          rawMp3,
+          "-af",
+          sm7bEqOnly,
+          "-f",
+          "f32le",
+          "-ar",
+          "24000",
+          "-ac",
+          "1",
+          rawF32,
+        ],
+        { timeout: 60_000, maxBuffer: 8 * 1024 * 1024 },
+      );
 
       const f32Buf = await fs.readFile(rawF32);
       const pcm = new Float32Array(
@@ -137,24 +144,31 @@ async function synthesizeStudioBorislavPackClip(
         Buffer.from(normPcm.buffer, normPcm.byteOffset, normPcm.byteLength),
       );
 
-      await execFileAsync("ffmpeg", [
-        "-y",
-        "-f",
-        "f32le",
-        "-ar",
-        "24000",
-        "-ac",
-        "1",
-        "-i",
-        trimF32,
-        "-c:a",
-        "libmp3lame",
-        "-b:a",
-        "64k",
-        "-write_xing",
-        "0",
-        cachedMp3,
-      ]);
+      await execFileAsync(
+        "ffmpeg",
+        [
+          "-y",
+          "-nostdin",
+          "-protocol_whitelist",
+          "file",
+          "-f",
+          "f32le",
+          "-ar",
+          "24000",
+          "-ac",
+          "1",
+          "-i",
+          trimF32,
+          "-c:a",
+          "libmp3lame",
+          "-b:a",
+          "64k",
+          "-write_xing",
+          "0",
+          cachedMp3,
+        ],
+        { timeout: 60_000, maxBuffer: 8 * 1024 * 1024 },
+      );
 
       const finalWords = trimmed.calibratedNativeWords || rawWords;
       await fs.writeFile(cachedJson, JSON.stringify(finalWords), "utf-8");

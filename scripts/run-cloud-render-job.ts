@@ -22,8 +22,11 @@ import type {
 import { renderStandaloneServerClipJob } from "../src/server/clip-director-server-renderer.js";
 import { renderStandaloneServerPresenterJob } from "../src/server/presenter-video-processor.js";
 import {
+  assertSafeExternalHttpUrlWithDns,
   assertSafeIdToken,
   assertSafeMediaExt,
+  assertSafeMediaFileMagic,
+  readBoundedResponseBuffer,
   resolvePathInsideDir,
 } from "../src/server/security.js";
 import { renderCarCommercialVideo } from "../src/server/video-renderer.js";
@@ -42,6 +45,13 @@ import type { RenderedVideoJob } from "../src/shared/types.js";
 const MAX_SINGLE_VAULT_FILE_BYTES = 65 * 1024 * 1024; // 65 MB threshold
 const VAULT_PART_CHUNK_BYTES = 60 * 1024 * 1024; // 60 MB chunks
 const MAX_VAULT_JOBS_RETAINED = 10;
+const MAX_RELAY_PART_BYTES = 32 * 1024 * 1024; // 32 MB per encrypted relay chunk
+const MAX_RELAY_HTML_BYTES = 1 * 1024 * 1024; // 1 MB for tmpfiles.org HTML resolver
+const MAX_SLOT_TOTAL_BYTES = 350 * 1024 * 1024; // 350 MB per media slot
+const MAX_JOB_TOTAL_MEDIA_BYTES = 600 * 1024 * 1024; // 600 MB per job
+const MAX_MEDIA_SLOTS_PER_JOB = 40;
+const MAX_PARTS_PER_SLOT = 80;
+const MAX_RELAY_REDIRECTS = 5;
 
 function parseArg(flag: string): string {
   const prefix = `--${flag}=`;
@@ -53,17 +63,71 @@ function hasFlag(flag: string): boolean {
   return process.argv.includes(`--${flag}`);
 }
 
+async function fetchBoundedWithSafeRedirects(
+  startUrl: string,
+  headers: Record<string, string>,
+  timeoutMs: number,
+  maxBytes: number,
+  label: string,
+): Promise<Buffer> {
+  let currentUrl = startUrl;
+  for (let hop = 0; hop <= MAX_RELAY_REDIRECTS; hop++) {
+    await assertSafeExternalHttpUrlWithDns(currentUrl, { label });
+    const res = await fetch(currentUrl, {
+      headers,
+      redirect: "manual",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get("location");
+      if (loc) {
+        try {
+          await res.body?.cancel();
+        } catch {}
+        if (hop >= MAX_RELAY_REDIRECTS) {
+          throw new Error(`Твърде много пренасочвания за ${label}.`);
+        }
+        currentUrl = new URL(loc, currentUrl).toString();
+        continue;
+      }
+    }
+    if (!res.ok) {
+      try {
+        await res.body?.cancel();
+      } catch {}
+      throw new Error(`HTTP ${res.status}`);
+    }
+    return readBoundedResponseBuffer(res, maxBytes, label);
+  }
+  throw new Error(`Неуспешно пренасочване за ${label}.`);
+}
+
 async function reassembleSlotParts(
   stagingDir: string,
   partPaths: string[],
   destPath: string,
+  budget: { remainingBytes: number },
 ): Promise<void> {
+  if (partPaths.length > MAX_PARTS_PER_SLOT) {
+    throw new Error(`Твърде много части за медиен слот (${partPaths.length}).`);
+  }
   await fs.mkdir(path.dirname(destPath), { recursive: true });
   const outHandle = await fs.open(destPath, "w");
+  let slotBytes = 0;
+  let checkedMagic = false;
   try {
     for (const relPart of partPaths) {
       const partFull = resolvePathInsideDir(stagingDir, relPart);
       const bytes = await fs.readFile(partFull);
+      slotBytes += bytes.byteLength;
+      budget.remainingBytes -= bytes.byteLength;
+      if (slotBytes > MAX_SLOT_TOTAL_BYTES || budget.remainingBytes < 0) {
+        throw new Error("Общият размер на медийните файлове надвишава допустимия лимит.");
+      }
+      if (!checkedMagic && bytes.byteLength > 0) {
+        assertSafeMediaFileMagic(bytes, "сглобен медиен файл");
+        checkedMagic = true;
+      }
       await outHandle.write(bytes);
     }
   } finally {
@@ -89,15 +153,14 @@ export async function fetchEncryptedRelayPartBytes(url: string): Promise<Uint8Ar
 
       if (isTmpfiles && !/^https:\/\/tmpfiles\.org\/dl\//i.test(url)) {
         // Resolve the signed /dl/<token>/... direct link from the tmpfiles.org page
-        const pageRes = await fetch(url, {
+        const htmlBuf = await fetchBoundedWithSafeRedirects(
+          url,
           headers,
-          redirect: "follow",
-          signal: AbortSignal.timeout(25_000),
-        });
-        if (!pageRes.ok) {
-          throw new Error(`tmpfiles.org page HTTP ${pageRes.status}`);
-        }
-        const html = await pageRes.text();
+          25_000,
+          MAX_RELAY_HTML_BYTES,
+          "tmpfiles.org страница",
+        );
+        const html = htmlBuf.toString("utf-8");
         const dlMatch = html.match(/https?:\/\/tmpfiles\.org\/dl\/[^"'\s<>]+/i);
         if (!dlMatch?.[0]) {
           throw new Error("tmpfiles.org не съдържа валиден линк за изтегляне.");
@@ -107,21 +170,22 @@ export async function fetchEncryptedRelayPartBytes(url: string): Promise<Uint8Ar
         headers.Cookie = "verified=2024-05-24";
       }
 
-      const res = await fetch(targetUrl, {
+      const buf = await fetchBoundedWithSafeRedirects(
+        targetUrl,
         headers,
-        redirect: "follow",
-        signal: AbortSignal.timeout(90_000),
-      });
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status}`);
+        90_000,
+        MAX_RELAY_PART_BYTES,
+        "криптиран медиен сегмент",
+      );
+      if (buf.byteLength < 28) {
+        throw new Error(`Празен или повреден сегмент (${buf.byteLength} bytes)`);
       }
-      const ab = await res.arrayBuffer();
-      if (ab.byteLength < 28) {
-        throw new Error(`Празен или повреден сегмент (${ab.byteLength} bytes)`);
-      }
-      return new Uint8Array(ab);
+      return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
     } catch (err: any) {
       lastErr = err?.message || String(err);
+      if (/Забранен|Непозволен|Невалиден|надвишава лимита/i.test(lastErr)) {
+        throw new Error(lastErr);
+      }
       if (attempt < 2) {
         await new Promise((r) => setTimeout(r, 1200 * (attempt + 1)));
       }
@@ -134,14 +198,29 @@ export async function downloadAndDecryptSlotParts(
   encryptedPartUrls: string[],
   mediaKeyB64: string,
   destPath: string,
+  budget: { remainingBytes: number } = { remainingBytes: MAX_JOB_TOTAL_MEDIA_BYTES },
 ): Promise<void> {
+  if (encryptedPartUrls.length > MAX_PARTS_PER_SLOT) {
+    throw new Error(`Твърде много криптирани части (${encryptedPartUrls.length}).`);
+  }
   await fs.mkdir(path.dirname(destPath), { recursive: true });
   const outHandle = await fs.open(destPath, "w");
+  let slotBytes = 0;
+  let checkedMagic = false;
   try {
     for (let i = 0; i < encryptedPartUrls.length; i++) {
       const url = encryptedPartUrls[i];
       const cipherBytes = await fetchEncryptedRelayPartBytes(url);
       const plain = await decryptBinaryChunkAesGcm(cipherBytes, mediaKeyB64);
+      slotBytes += plain.byteLength;
+      budget.remainingBytes -= plain.byteLength;
+      if (slotBytes > MAX_SLOT_TOTAL_BYTES || budget.remainingBytes < 0) {
+        throw new Error("Общият размер на декриптираната медия надвишава допустимия лимит.");
+      }
+      if (!checkedMagic && plain.byteLength > 0) {
+        assertSafeMediaFileMagic(plain, "декриптиран медиен файл");
+        checkedMagic = true;
+      }
       await outHandle.write(plain);
     }
   } finally {
@@ -355,9 +434,14 @@ async function hydrateEnvelopeMediaSlots(
   workDir: string,
   stagingDir?: string,
 ): Promise<Map<string, string>> {
+  const slots = Array.isArray(envelope.mediaSlots) ? envelope.mediaSlots : [];
+  if (slots.length > MAX_MEDIA_SLOTS_PER_JOB) {
+    throw new Error(`Твърде много медийни слотове (${slots.length} > ${MAX_MEDIA_SLOTS_PER_JOB}).`);
+  }
+  const budget = { remainingBytes: MAX_JOB_TOTAL_MEDIA_BYTES };
   const uploadedSlots = new Map<string, string>();
   const reassembledDir = path.join(workDir, "input_media");
-  for (const slotDesc of envelope.mediaSlots || []) {
+  for (const slotDesc of slots) {
     const safeSlot = assertSafeIdToken(slotDesc.slot, "slot", 64);
     const cleanExt = assertSafeMediaExt(slotDesc.ext, ".mp4");
     const destFile = resolvePathInsideDir(reassembledDir, `${safeSlot}${cleanExt}`);
@@ -372,6 +456,7 @@ async function hydrateEnvelopeMediaSlots(
         slotDesc.encryptedPartUrls,
         envelope.encryptedMediaKeyB64,
         destFile,
+        budget,
       );
     } else {
       if (!stagingDir) {
@@ -380,7 +465,7 @@ async function hydrateEnvelopeMediaSlots(
       console.log(
         `[24/7-cloud-render] Сглобявам ${safeSlot} (${slotDesc.partPaths.length} части, ${Math.round(((slotDesc.totalBytes || 0) / (1024 * 1024)) * 10) / 10} MB)...`,
       );
-      await reassembleSlotParts(stagingDir, slotDesc.partPaths, destFile);
+      await reassembleSlotParts(stagingDir, slotDesc.partPaths, destFile, budget);
     }
     uploadedSlots.set(safeSlot, destFile);
   }
@@ -757,6 +842,12 @@ async function pollAndRenderE2eeQueue(vaultDir: string): Promise<number> {
   if (!privKeyJwk) {
     throw new Error("Липсва CLOUD_QUEUE_PRIVATE_KEY_JWK secret за декриптиране на E2EE опашката.");
   }
+  const queueAuthSecret = (process.env.CLOUD_QUEUE_AUTH_SECRET || "").trim();
+  if (!queueAuthSecret) {
+    console.warn(
+      "[24/7-cloud-render] ⚠️ CLOUD_QUEUE_AUTH_SECRET не е зададен — E2EE опашката приема неподписани заявки (препоръчително е да зададете CLOUD_QUEUE_AUTH_SECRET).",
+    );
+  }
 
   const [processedIds, vaultIndex] = await Promise.all([
     readProcessedQueueIds(vaultDir),
@@ -780,7 +871,8 @@ async function pollAndRenderE2eeQueue(vaultDir: string): Promise<number> {
       },
     );
     if (textdbRes.ok) {
-      const rawText = await textdbRes.text();
+      const rawBuf = await readBoundedResponseBuffer(textdbRes, 4 * 1024 * 1024, "textdb опашка");
+      const rawText = rawBuf.toString("utf-8");
       const fromTextdb = await parseTextdbQueueJsonForEncryptedEnvelopes({
         rawText,
         processedIds,
@@ -806,7 +898,8 @@ async function pollAndRenderE2eeQueue(vaultDir: string): Promise<number> {
       signal: AbortSignal.timeout(15_000),
     });
     if (res.ok) {
-      const rawLines = (await res.text()).split(/\r?\n/).filter(Boolean);
+      const rawBuf = await readBoundedResponseBuffer(res, 4 * 1024 * 1024, "ntfy опашка");
+      const rawLines = rawBuf.toString("utf-8").split(/\r?\n/).filter(Boolean);
       const fromNtfy = await parseNtfyQueueLinesForEncryptedEnvelopes({
         rawLines,
         processedIds,
@@ -861,6 +954,10 @@ async function pollAndRenderE2eeQueue(vaultDir: string): Promise<number> {
       const envelope = await decryptEnvelopeFromCloudQueue<GitHubCloudJobEnvelope>(
         encMsg,
         privKeyJwk,
+        {
+          authSecret: queueAuthSecret || undefined,
+          maxAgeMs: 6.5 * 3600 * 1000,
+        },
       );
       let photoPayloadFp: string | null = null;
       if (envelope.kind === "photo_studio" && envelope.photoStudioPayload) {

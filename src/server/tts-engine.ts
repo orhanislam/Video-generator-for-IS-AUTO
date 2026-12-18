@@ -1,8 +1,6 @@
-import { execFile } from "child_process";
 import fs from "fs/promises";
 import os from "os";
 import path from "path";
-import { promisify } from "util";
 import type { PhotoZone, ScriptSegment, TtsEngineType, WordTiming } from "../shared/types.js";
 import {
   alignAcousticPcmToSpokenTokens,
@@ -25,8 +23,7 @@ import {
   normalizeBulgarianCarTextForTts,
   splitBulgarianTextForGoogleFreeTts,
 } from "./bulgarian-numbers.js";
-
-const execFileAsync = promisify(execFile);
+import { execSafeMediaFile as execFileAsync } from "./security.js";
 
 export async function probeAudioDurationSec(filePath: string): Promise<number> {
   const { stdout } = await execFileAsync("ffprobe", [
@@ -1398,6 +1395,10 @@ export async function synthesizeSegmentedNarration(params: {
       masterPcm: normalizedMaster,
       sampleRate,
     };
+  } catch (err) {
+    await fs.unlink(masterWavPath).catch(() => {});
+    await fs.unlink(params.outputMasterMp3Path).catch(() => {});
+    throw err;
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
   }

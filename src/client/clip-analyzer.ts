@@ -257,10 +257,17 @@ export function loadVideoElementFromFile(
 
     let settled = false;
     let primeTimer: ReturnType<typeof globalThis.setTimeout> | number = 0;
+    const clearHandlers = () => {
+      video.onloadeddata = null;
+      video.onloadedmetadata = null;
+      video.onerror = null;
+    };
+
     const timer = globalThis.setTimeout(() => {
       if (settled) return;
       settled = true;
       globalThis.clearTimeout(primeTimer);
+      clearHandlers();
       video.remove();
       URL.revokeObjectURL(url);
       reject(new Error(`Таймаут при зареждане на видео клипа ${file.name}.`));
@@ -271,6 +278,7 @@ export function loadVideoElementFromFile(
       settled = true;
       globalThis.clearTimeout(timer);
       globalThis.clearTimeout(primeTimer);
+      clearHandlers();
       resolve({ video, url });
     };
 
@@ -299,6 +307,7 @@ export function loadVideoElementFromFile(
         if (settled) return;
         if (video.readyState < 2) {
           const played = await playVideoWithTimeout(video, 300);
+          if (settled) return;
           if (played) {
             try {
               video.pause();
@@ -318,6 +327,7 @@ export function loadVideoElementFromFile(
       settled = true;
       globalThis.clearTimeout(timer);
       globalThis.clearTimeout(primeTimer);
+      clearHandlers();
       video.remove();
       URL.revokeObjectURL(url);
       reject(

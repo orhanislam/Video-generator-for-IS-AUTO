@@ -74,9 +74,40 @@ const LS_SETTINGS = "isauto_studio_settings_v1";
 const LS_AUTOPILOT = "isauto_studio_autopilot_v1";
 const LS_WATCHER_CFG = "isauto_studio_watcher_cfg_v1";
 const LS_RECENT_HOOKS = "isauto_studio_recent_hooks_v1";
-const LS_INVENTORY = `isauto_studio_inventory_${BUILD_TAG}`;
+const LS_INVENTORY = "isauto_studio_inventory_v2";
 const LS_JOBS = "isauto_studio_jobs_v1";
 const LS_LEDGER = "isauto_studio_ledger_v1";
+
+function migrateAndCleanupLegacyInventoryKeys(): void {
+  if (typeof window === "undefined" || typeof window.localStorage === "undefined") return;
+  try {
+    const legacyKeys: string[] = [];
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const k = window.localStorage.key(i);
+      if (k && k.startsWith("isauto_studio_inventory_") && k !== LS_INVENTORY) {
+        legacyKeys.push(k);
+      }
+    }
+    if (legacyKeys.length === 0) return;
+    if (!window.localStorage.getItem(LS_INVENTORY)) {
+      for (const lk of legacyKeys) {
+        const raw = window.localStorage.getItem(lk);
+        if (raw && raw.length > 2) {
+          try {
+            window.localStorage.setItem(LS_INVENTORY, raw);
+            break;
+          } catch {}
+        }
+      }
+    }
+    for (const lk of legacyKeys) {
+      try {
+        window.localStorage.removeItem(lk);
+      } catch {}
+    }
+  } catch {}
+}
+migrateAndCleanupLegacyInventoryKeys();
 
 const inMemoryBlobs = new Map<string, { video?: Blob; cover?: Blob }>();
 
@@ -786,9 +817,10 @@ export const serverlessStudioApi = {
     });
 
     const persistJobToLocalList = (finalJob: RenderedVideoJob) => {
+      const currentJobs = readLs<RenderedVideoJob[]>(LS_JOBS, boot.jobs);
       const lsSafeJobs = [
         { ...finalJob, videoUrl: undefined, coverUrl: undefined },
-        ...boot.jobs
+        ...currentJobs
           .filter((j) => j.id !== finalJob.id)
           .map((j) => ({
             ...j,
@@ -1198,8 +1230,16 @@ export const serverlessStudioApi = {
       postMode?: UploadPostMode;
       caption?: string;
     },
+    opts?: { skipStaticSeedFetch?: boolean },
   ) {
-    const boot = await this.bootstrap();
+    const boot = opts?.skipStaticSeedFetch
+      ? {
+          autopilot: readLs<Partial<AutopilotConfig>>(LS_AUTOPILOT, {}),
+          ledger: readLs<PublishedCarRecord[]>(LS_LEDGER, []),
+          inventory: readLs<ClientCarListing[]>(LS_INVENTORY, []),
+          jobs: await mergeJobsWithPersistedVault(readLs<RenderedVideoJob[]>(LS_JOBS, [])),
+        }
+      : await this.bootstrap();
     const job = boot.jobs.find((j) => j.id === jobId);
     if (!job) throw new Error("Видеото не е намерено.");
 
@@ -1325,37 +1365,35 @@ export const serverlessStudioApi = {
 
   async saveSettings(patch: Partial<StudioSettings>) {
     const boot = await this.bootstrap();
-    const newCloudKey =
-      patch.googleCloudTtsApiKey && !patch.googleCloudTtsApiKey.includes("••••")
-        ? patch.googleCloudTtsApiKey.trim()
-        : "";
-    const newGeminiKey =
-      patch.geminiApiKey && !patch.geminiApiKey.includes("••••")
-        ? patch.geminiApiKey.trim()
-        : "";
-    const newElevenKey =
-      patch.elevenLabsApiKey && !patch.elevenLabsApiKey.includes("••••")
-        ? patch.elevenLabsApiKey.trim()
-        : "";
-    const resolvedCloudKey = newCloudKey || boot.settings.googleCloudTtsApiKey;
-    const resolvedGeminiKey = newGeminiKey || boot.settings.geminiApiKey;
-    const resolvedElevenKey = newElevenKey || boot.settings.elevenLabsApiKey;
-    const resolvedGhToken =
-      patch.githubCloudRenderToken === undefined
-        ? boot.settings.githubCloudRenderToken || ""
-        : patch.githubCloudRenderToken.includes("••••")
-          ? boot.settings.githubCloudRenderToken || ""
-          : patch.githubCloudRenderToken.trim();
+    const resolveSecretPatch = (nextVal: string | undefined, prevVal: string | undefined): string => {
+      if (nextVal === undefined) return prevVal || "";
+      const trimmed = String(nextVal).trim();
+      if (trimmed.includes("••••")) return prevVal || "";
+      return trimmed;
+    };
+    const resolvedCloudKey = resolveSecretPatch(
+      patch.googleCloudTtsApiKey,
+      boot.settings.googleCloudTtsApiKey,
+    );
+    const resolvedGeminiKey = resolveSecretPatch(patch.geminiApiKey, boot.settings.geminiApiKey);
+    const resolvedElevenKey = resolveSecretPatch(
+      patch.elevenLabsApiKey,
+      boot.settings.elevenLabsApiKey,
+    );
+    const resolvedGhToken = resolveSecretPatch(
+      patch.githubCloudRenderToken,
+      boot.settings.githubCloudRenderToken,
+    );
 
     const explicitEngineChange =
       patch.ttsEngine !== undefined && patch.ttsEngine !== boot.settings.ttsEngine;
     let resolvedEngine: TtsEngineType = patch.ttsEngine || boot.settings.ttsEngine || "google_free";
     if (!explicitEngineChange && resolvedEngine === "google_free") {
-      if (newGeminiKey && newGeminiKey !== boot.settings.geminiApiKey) {
+      if (resolvedGeminiKey && resolvedGeminiKey !== boot.settings.geminiApiKey) {
         resolvedEngine = "gemini_studio";
-      } else if (newElevenKey && newElevenKey !== boot.settings.elevenLabsApiKey) {
+      } else if (resolvedElevenKey && resolvedElevenKey !== boot.settings.elevenLabsApiKey) {
         resolvedEngine = "elevenlabs";
-      } else if (newCloudKey && newCloudKey !== boot.settings.googleCloudTtsApiKey) {
+      } else if (resolvedCloudKey && resolvedCloudKey !== boot.settings.googleCloudTtsApiKey) {
         resolvedEngine = "google_cloud";
       }
     }
@@ -1395,13 +1433,16 @@ export const serverlessStudioApi = {
 
   async saveAutopilot(patch: Partial<AutopilotConfig>) {
     const boot = await this.bootstrap();
+    const nextUploadKey =
+      patch.uploadPostApiKey === undefined
+        ? boot.autopilot.uploadPostApiKey
+        : String(patch.uploadPostApiKey).includes("••••")
+          ? boot.autopilot.uploadPostApiKey
+          : String(patch.uploadPostApiKey).trim();
     const next: AutopilotConfig = {
       ...boot.autopilot,
       ...patch,
-      uploadPostApiKey:
-        patch.uploadPostApiKey && !patch.uploadPostApiKey.includes("••••")
-          ? patch.uploadPostApiKey
-          : boot.autopilot.uploadPostApiKey,
+      uploadPostApiKey: nextUploadKey,
     };
     writeLs(LS_AUTOPILOT, next);
     return {

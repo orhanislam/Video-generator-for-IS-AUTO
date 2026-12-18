@@ -21,6 +21,7 @@ import {
   findPublishedRecordForCar,
   saveInventory,
   saveScanDiagnostics,
+  updateInventoryAtomic,
 } from "./storage.js";
 
 import { categorizeExtras } from "../shared/script-sync.js";
@@ -33,7 +34,11 @@ import {
   parseBulgarianListingDate,
   parseListingPriceEur,
 } from "../shared/price-tracker.js";
-import { assertSafeExternalHttpUrl, assertSafeExternalHttpUrlWithDns } from "./security.js";
+import {
+  assertSafeExternalHttpUrl,
+  assertSafeExternalHttpUrlWithDns,
+  readBoundedResponseBuffer,
+} from "./security.js";
 export { categorizeExtras };
 
 export interface IsAutoCatalogCard {
@@ -420,6 +425,8 @@ async function fetchHtmlWithOptionalProxy(
     "Upgrade-Insecure-Requests": "1",
   };
 
+  const MAX_HTML_BYTES = 15 * 1024 * 1024;
+
   if (proxyUrl && proxyUrl.trim()) {
     assertSafeExternalHttpUrl(url, { label: "URL за сканиране" });
     await assertSafeExternalHttpUrlWithDns(proxyUrl.trim(), {
@@ -428,6 +435,12 @@ async function fetchHtmlWithOptionalProxy(
     });
     const agent = new HttpsProxyAgent(proxyUrl.trim());
     return new Promise((resolve, reject) => {
+      let settled = false;
+      const failOnce = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        reject(err instanceof Error ? err : new Error(String(err)));
+      };
       const target = new URL(url);
       const lib = target.protocol === "https:" ? https : http;
       const req = lib.get(
@@ -438,7 +451,7 @@ async function fetchHtmlWithOptionalProxy(
           timeout: timeoutMs,
         },
         (res) => {
-          res.on("error", reject);
+          res.on("error", failOnce);
           if (
             res.statusCode &&
             res.statusCode >= 300 &&
@@ -446,23 +459,48 @@ async function fetchHtmlWithOptionalProxy(
             res.headers.location
           ) {
             res.resume();
-            const nextUrl = new URL(res.headers.location, url).toString();
+            let nextUrl: string;
+            try {
+              nextUrl = new URL(res.headers.location, url).toString();
+            } catch {
+              failOnce(new Error(`Невалиден Location header при пренасочване от ${url}`));
+              return;
+            }
             fetchHtmlWithOptionalProxy(nextUrl, proxyUrl, timeoutMs, redirectDepth + 1).then(
-              resolve,
-              reject,
+              (val) => {
+                if (!settled) {
+                  settled = true;
+                  resolve(val);
+                }
+              },
+              failOnce,
             );
             return;
           }
           const chunks: Buffer[] = [];
-          res.on("data", (c) => chunks.push(Buffer.from(c)));
+          let totalBytes = 0;
+          res.on("data", (c) => {
+            if (settled) return;
+            const bufChunk = Buffer.from(c);
+            totalBytes += bufChunk.byteLength;
+            if (totalBytes > MAX_HTML_BYTES) {
+              req.destroy();
+              res.destroy();
+              failOnce(new Error(`HTML отговорът надвишава лимита от 15 MB за ${url}`));
+              return;
+            }
+            chunks.push(bufChunk);
+          });
           res.on("end", () => {
+            if (settled) return;
+            settled = true;
             const buf = Buffer.concat(chunks);
             const html = decodeHtmlBuffer(buf, String(res.headers["content-type"] || ""));
             resolve({ status: res.statusCode || 200, html });
           });
         },
       );
-      req.on("error", reject);
+      req.on("error", failOnce);
       req.on("timeout", () => {
         req.destroy(new Error("Request timeout"));
       });
@@ -490,11 +528,15 @@ async function fetchHtmlWithOptionalProxy(
             if (hop >= MAX_SCRAPER_REDIRECTS) {
               throw new Error(`Твърде много пренасочвания (>${MAX_SCRAPER_REDIRECTS}) за ${url}`);
             }
-            currentUrl = new URL(loc, currentUrl).toString();
+            try {
+              currentUrl = new URL(loc, currentUrl).toString();
+            } catch {
+              throw new Error(`Невалиден Location header при пренасочване от ${currentUrl}`);
+            }
             continue;
           }
         }
-        const buf = Buffer.from(await res.arrayBuffer());
+        const buf = await readBoundedResponseBuffer(res, MAX_HTML_BYTES, "HTML страница");
         const html = decodeHtmlBuffer(buf, res.headers.get("content-type") || "");
         if (res.status >= 502 && attempt === 0) {
           await new Promise((r) => setTimeout(r, 500));
@@ -503,7 +545,7 @@ async function fetchHtmlWithOptionalProxy(
         return { status: res.status, html };
       }
     } catch (err) {
-      if (err instanceof Error && /Забранен|Непозволен|Невалиден|пренасочвания/i.test(err.message)) {
+      if (err instanceof Error && /Забранен|Непозволен|Невалиден|пренасочвания|надвишава лимита/i.test(err.message)) {
         throw err;
       }
       lastErr = err;
@@ -1337,7 +1379,14 @@ function mergeManualPhotoOverrides(fresh: CarListing, existing?: CarListing): Ca
       return {
         ...p,
         ...(ov.manualOverride
-          ? { zone: ov.zone, manualOverride: true, zoneConfidence: 1, zoneReason: "Ръчен избор" }
+          ? {
+              zone: ov.zone,
+              ...(ov.shotTag ? { shotTag: ov.shotTag } : {}),
+              ...(ov.exactBadgeBg ? { exactBadgeBg: ov.exactBadgeBg } : {}),
+              manualOverride: true,
+              zoneConfidence: 1,
+              zoneReason: ov.zoneReason || "Ръчен избор",
+            }
           : {}),
         ...(ov.excluded ? { excluded: true } : {}),
       };
@@ -2855,9 +2904,23 @@ export async function scanIsAutoInventory(options?: ScanInventoryOptions): Promi
     return b.scannedAt - a.scannedAt;
   });
 
-  await saveInventory(merged);
+  const finalMerged = await updateInventoryAtomic((latestOnDisk) => {
+    const latestById = new Map(latestOnDisk.map((c) => [c.id, c]));
+    const withConcurrentOverrides = merged.map((car) => {
+      const live = latestById.get(car.id);
+      return live ? mergeManualPhotoOverrides(car, live) : car;
+    });
+    // Also preserve any manual_import added concurrently while scan was running
+    const mergedIds = new Set(withConcurrentOverrides.map((c) => c.id));
+    for (const live of latestOnDisk) {
+      if (live.source === "manual_import" && !mergedIds.has(live.id)) {
+        withConcurrentOverrides.push(live);
+      }
+    }
+    return { cars: withConcurrentOverrides, result: withConcurrentOverrides };
+  });
 
-  const outdoorSelectedCount = merged.filter((c) => c.isOutdoorDaylight).length;
+  const outdoorSelectedCount = finalMerged.filter((c) => c.isOutdoorDaylight).length;
   const indoorRejectedCount = skippedUnderTentCount;
 
   const diagnostics: ScanDiagnostics = {
@@ -2882,7 +2945,7 @@ export async function scanIsAutoInventory(options?: ScanInventoryOptions): Promi
   await saveScanDiagnostics(diagnostics);
 
   const ledger = await readPublishedLedger();
-  const hydrated = merged.map((c) => ({
+  const hydrated = finalMerged.map((c) => ({
     ...c,
     publishedInfo: findPublishedRecordForCar(c, ledger),
   }));
@@ -3049,10 +3112,25 @@ export async function syncOutdoorCarPricesAndDates(options?: {
     );
   }
 
-  await saveInventory(updatedList);
+  const persistedUpdatedList = await updateInventoryAtomic((latestCars) => {
+    const updatedById = new Map(updatedList.map((c) => [c.id, c]));
+    const mergedLatest = latestCars.map((existing) => {
+      const updated = updatedById.get(existing.id);
+      if (!updated) return existing;
+      // Preserve any concurrent manual photo overrides applied while price sync was running
+      const withOverrides = mergeManualPhotoOverrides(updated, existing);
+      return withOverrides;
+    });
+    // Include any cars present in updatedList that weren't in latestCars (rare)
+    const latestIds = new Set(latestCars.map((c) => c.id));
+    for (const c of updatedList) {
+      if (!latestIds.has(c.id)) mergedLatest.push(c);
+    }
+    return { cars: mergedLatest, result: mergedLatest };
+  });
 
   const ledger = await readPublishedLedger();
-  const hydrated = updatedList.map((c) => ({
+  const hydrated = persistedUpdatedList.map((c) => ({
     ...c,
     publishedInfo: findPublishedRecordForCar(c, ledger),
   }));
@@ -3111,9 +3189,12 @@ export async function importSingleListing(params: {
 
   car.source = params.html ? "manual_import" : car.source;
 
-  const existing = await readInventory();
-  const filtered = existing.filter((c) => c.id !== car!.id);
-  await saveInventory([car, ...filtered]);
+  const finalCar = await updateInventoryAtomic((existing) => {
+    const prevSame = existing.find((c) => c.id === car!.id);
+    const mergedCar = prevSame ? mergeManualPhotoOverrides(car!, prevSame) : car!;
+    const filtered = existing.filter((c) => c.id !== mergedCar.id);
+    return { cars: [mergedCar, ...filtered], result: mergedCar };
+  });
 
-  return car;
+  return finalCar;
 }

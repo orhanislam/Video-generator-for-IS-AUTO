@@ -71,12 +71,21 @@ echo "🚀 Стартиране на 60 FPS NVENC GPU рендер сървър�
 NODE_ENV=production PORT="${PORT}" nohup npm start >/tmp/isauto-gpu-server.log 2>&1 &
 SERVER_PID=$!
 
+HEALTH_OK=0
 for _ in $(seq 1 30); do
   if curl -fsS "http://127.0.0.1:${PORT}/api/health" >/tmp/isauto-health.json 2>/dev/null; then
+    HEALTH_OK=1
     break
   fi
   sleep 1
 done
+
+if [ "$HEALTH_OK" -ne 1 ]; then
+  echo "❌ Сървърът на порт ${PORT} не отговори на /api/health за 30 секунди. Лог:"
+  tail -n 60 /tmp/isauto-gpu-server.log || true
+  kill "$SERVER_PID" 2>/dev/null || true
+  exit 1
+fi
 
 echo "🔍 Статус на рендер двигателя:"
 cat /tmp/isauto-health.json || true
@@ -98,7 +107,7 @@ done
 if [ -z "$TUNNEL_URL" ]; then
   echo "❌ Неуспешно отваряне на Cloudflare HTTPS тунел. Лог:"
   cat /tmp/cloudflared-isauto.log || true
-  kill "$SERVER_PID" 2>/dev/null || true
+  kill "$TUNNEL_PID" "$SERVER_PID" 2>/dev/null || true
   exit 1
 fi
 
@@ -106,28 +115,39 @@ fi
 if [ -n "${GITHUB_TOKEN:-}" ]; then
   echo "☁️ Автоматично свързване на Google Colab GPU със сайта (${REPO_SLUG})..."
   GPU_NAME_DETECTED="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n 1 || echo 'Google Colab GPU')"
-  PUSH_URL="https://x-access-token:${GITHUB_TOKEN}@github.com/${REPO_SLUG}.git"
+  REPO_HTTPS_URL="https://github.com/${REPO_SLUG}.git"
   PUBLISHED_GPU=0
   for attempt in 1 2 3; do
     TMP_VAULT="$(mktemp -d)"
+    ASKPASS_SCRIPT="${TMP_VAULT}/git-askpass.sh"
+    cat > "$ASKPASS_SCRIPT" <<'ASKPASS_EOF'
+#!/bin/sh
+case "$1" in
+  *Username*) printf '%s\n' 'x-access-token' ;;
+  *) printf '%s\n' "$GITHUB_TOKEN" ;;
+esac
+ASKPASS_EOF
+    chmod 700 "$ASKPASS_SCRIPT"
     REMOTE_SHA=""
-    if git clone --branch cloud-renders-vault --single-branch --depth 1 \
-      "$PUSH_URL" "$TMP_VAULT/vault" 2>/dev/null; then
+    if GIT_ASKPASS="$ASKPASS_SCRIPT" GIT_TERMINAL_PROMPT=0 git clone --branch cloud-renders-vault --single-branch --depth 1 \
+      "$REPO_HTTPS_URL" "$TMP_VAULT/vault" 2>/dev/null; then
       REMOTE_SHA="$(git -C "$TMP_VAULT/vault" rev-parse HEAD 2>/dev/null || true)"
       rm -rf "$TMP_VAULT/vault/.git"
     else
       mkdir -p "$TMP_VAULT/vault"
     fi
 
-    NOW_MS="$(node -p 'Date.now()')"
-    cat > "$TMP_VAULT/vault/gpu-worker.json" <<EOF
-{
-  "url": "${TUNNEL_URL}",
-  "gpuName": "${GPU_NAME_DETECTED}",
-  "fps": 60,
-  "updatedAt": ${NOW_MS}
-}
-EOF
+    TUNNEL_URL="$TUNNEL_URL" GPU_NAME_DETECTED="$GPU_NAME_DETECTED" OUT_JSON="$TMP_VAULT/vault/gpu-worker.json" \
+      node -e '
+        const fs = require("fs");
+        const payload = {
+          url: process.env.TUNNEL_URL || "",
+          gpuName: (process.env.GPU_NAME_DETECTED || "Google Colab GPU").trim(),
+          fps: 60,
+          updatedAt: Date.now(),
+        };
+        fs.writeFileSync(process.env.OUT_JSON, JSON.stringify(payload, null, 2) + "\n", "utf-8");
+      '
 
     pushd "$TMP_VAULT/vault" >/dev/null
     git init -q
@@ -137,14 +157,14 @@ EOF
     git add -A
     git commit -q -m "chore(colab-gpu): register live T4 GPU worker tunnel" || true
     if [ -n "$REMOTE_SHA" ]; then
-      if git push --force-with-lease="refs/heads/cloud-renders-vault:${REMOTE_SHA}" "$PUSH_URL" cloud-renders-vault:cloud-renders-vault >/dev/null 2>&1; then
+      if GIT_ASKPASS="$ASKPASS_SCRIPT" GIT_TERMINAL_PROMPT=0 git push --force-with-lease="refs/heads/cloud-renders-vault:${REMOTE_SHA}" "$REPO_HTTPS_URL" cloud-renders-vault:cloud-renders-vault >/dev/null 2>&1; then
         PUBLISHED_GPU=1
         popd >/dev/null
         rm -rf "$TMP_VAULT"
         break
       fi
     else
-      if git push "$PUSH_URL" cloud-renders-vault:cloud-renders-vault >/dev/null 2>&1; then
+      if GIT_ASKPASS="$ASKPASS_SCRIPT" GIT_TERMINAL_PROMPT=0 git push "$REPO_HTTPS_URL" cloud-renders-vault:cloud-renders-vault >/dev/null 2>&1; then
         PUBLISHED_GPU=1
         popd >/dev/null
         rm -rf "$TMP_VAULT"

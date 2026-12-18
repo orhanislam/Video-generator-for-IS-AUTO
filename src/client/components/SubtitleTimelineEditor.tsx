@@ -252,6 +252,25 @@ export const SubtitleTimelineEditor: React.FC<SubtitleTimelineEditorProps> = ({
     [cues, inspectedCue],
   );
 
+  // Buffered draft strings for inspector start/end inputs so Backspace never slams empty text to 0
+  const [startDraft, setStartDraft] = useState("");
+  const [endDraft, setEndDraft] = useState("");
+  const activeTimeInputRef = useRef<"start" | "end" | null>(null);
+
+  useEffect(() => {
+    if (!inspectedCue) {
+      setStartDraft("");
+      setEndDraft("");
+      return;
+    }
+    if (activeTimeInputRef.current !== "start") {
+      setStartDraft(String(Number(inspectedCue.startSec.toFixed(2))));
+    }
+    if (activeTimeInputRef.current !== "end") {
+      setEndDraft(String(Number(inspectedCue.endSec.toFixed(2))));
+    }
+  }, [inspectedCue?.id, inspectedCue?.startSec, inspectedCue?.endSec]);
+
   // Keep playhead in view during active playback
   useEffect(() => {
     if (!isPlaying || dragRef.current) return;
@@ -760,6 +779,7 @@ export const SubtitleTimelineEditor: React.FC<SubtitleTimelineEditorProps> = ({
 
   // Keyboard shortcuts when timeline root is focused (never hijack text inputs)
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (disabled) return;
     const tag = (e.target as HTMLElement | null)?.tagName;
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") {
@@ -998,7 +1018,13 @@ export const SubtitleTimelineEditor: React.FC<SubtitleTimelineEditorProps> = ({
             <div
               className="sub-tl-wave-lane"
               onClick={(e) => {
-                if (dragRef.current || performance.now() - lastDragEndMsRef.current < 140) return;
+                if (
+                  disabled ||
+                  dragRef.current ||
+                  performance.now() - lastDragEndMsRef.current < 140
+                ) {
+                  return;
+                }
                 onSeek(clientXToTimelineSec(e.clientX));
               }}
             >
@@ -1020,6 +1046,7 @@ export const SubtitleTimelineEditor: React.FC<SubtitleTimelineEditorProps> = ({
               style={{ height: subtitleTrackHeightPx }}
               onClick={(e) => {
                 if (
+                  disabled ||
                   e.target !== e.currentTarget ||
                   dragRef.current ||
                   performance.now() - lastDragEndMsRef.current < 140
@@ -1219,8 +1246,42 @@ export const SubtitleTimelineEditor: React.FC<SubtitleTimelineEditorProps> = ({
                 min="0"
                 max={safeDuration}
                 disabled={disabled}
-                value={Number(inspectedCue.startSec.toFixed(2))}
-                onChange={(e) => handleResizeSelectedField("start", Number(e.target.value))}
+                value={startDraft}
+                onFocus={() => {
+                  activeTimeInputRef.current = "start";
+                }}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setStartDraft(raw);
+                  const inputType = (e.nativeEvent as InputEvent | undefined)?.inputType;
+                  if (!inputType && raw.trim() !== "") {
+                    const parsed = Number(raw.replace(",", "."));
+                    if (Number.isFinite(parsed) && parsed >= 0) {
+                      handleResizeSelectedField("start", parsed);
+                    }
+                  }
+                }}
+                onBlur={() => {
+                  activeTimeInputRef.current = null;
+                  const trimmed = startDraft.trim();
+                  if (trimmed !== "") {
+                    const parsed = Number(trimmed.replace(",", "."));
+                    if (Number.isFinite(parsed) && parsed >= 0) {
+                      handleResizeSelectedField("start", parsed);
+                      return;
+                    }
+                  }
+                  setStartDraft(String(Number(inspectedCue.startSec.toFixed(2))));
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.currentTarget.blur();
+                  } else if (e.key === "Escape") {
+                    activeTimeInputRef.current = null;
+                    setStartDraft(String(Number(inspectedCue.startSec.toFixed(2))));
+                    e.currentTarget.blur();
+                  }
+                }}
               />
             </label>
             <span className="sub-tl-time-arrow">→</span>
@@ -1232,8 +1293,42 @@ export const SubtitleTimelineEditor: React.FC<SubtitleTimelineEditorProps> = ({
                 min="0.15"
                 max={safeDuration}
                 disabled={disabled}
-                value={Number(inspectedCue.endSec.toFixed(2))}
-                onChange={(e) => handleResizeSelectedField("end", Number(e.target.value))}
+                value={endDraft}
+                onFocus={() => {
+                  activeTimeInputRef.current = "end";
+                }}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setEndDraft(raw);
+                  const inputType = (e.nativeEvent as InputEvent | undefined)?.inputType;
+                  if (!inputType && raw.trim() !== "") {
+                    const parsed = Number(raw.replace(",", "."));
+                    if (Number.isFinite(parsed) && parsed >= 0) {
+                      handleResizeSelectedField("end", parsed);
+                    }
+                  }
+                }}
+                onBlur={() => {
+                  activeTimeInputRef.current = null;
+                  const trimmed = endDraft.trim();
+                  if (trimmed !== "") {
+                    const parsed = Number(trimmed.replace(",", "."));
+                    if (Number.isFinite(parsed) && parsed >= 0) {
+                      handleResizeSelectedField("end", parsed);
+                      return;
+                    }
+                  }
+                  setEndDraft(String(Number(inspectedCue.endSec.toFixed(2))));
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.currentTarget.blur();
+                  } else if (e.key === "Escape") {
+                    activeTimeInputRef.current = null;
+                    setEndDraft(String(Number(inspectedCue.endSec.toFixed(2))));
+                    e.currentTarget.blur();
+                  }
+                }}
               />
             </label>
             <span className="sub-tl-dur-chip">

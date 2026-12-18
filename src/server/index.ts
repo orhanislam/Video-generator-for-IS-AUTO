@@ -1,4 +1,5 @@
 import cors from "cors";
+import crypto from "crypto";
 import express from "express";
 import fs from "fs/promises";
 import os from "os";
@@ -80,6 +81,7 @@ import {
   createDetachedServerClipRenderJob,
   detectServerFfmpegGpuSupport,
   getServerClipRenderJobById,
+  registerServerClipJobEvictionListener,
   startDetachedServerClipRenderJob,
   storeServerClipRenderMediaSlot,
   type ServerClipRenderManifest,
@@ -87,19 +89,86 @@ import {
 import { synthesizeSingleBulgarianClip } from "./tts-engine.js";
 import { publishJobToUploadPost } from "./upload-post.js";
 import { renderCarCommercialVideo } from "./video-renderer.js";
-import { assertSafeExternalHttpUrlWithDns, isPathInsideDir } from "./security.js";
+import {
+  assertSafeExternalHttpUrlWithDns,
+  isPathInsideDir,
+  timingSafeEqualString,
+} from "./security.js";
 
 const app = express();
 const PORT = Number(process.env.PORT || 3030);
 
-app.use(cors());
+const EXTRA_ALLOWED_ORIGINS = new Set(
+  String(process.env.STUDIO_ALLOWED_ORIGINS || "")
+    .split(",")
+    .map((o) => o.trim().replace(/\/+$/, ""))
+    .filter(Boolean),
+);
+
+function isAllowedCorsOrigin(origin: string | undefined): boolean {
+  if (!origin) return true; // Same-origin or non-browser client
+  const clean = origin.trim().replace(/\/+$/, "");
+  if (EXTRA_ALLOWED_ORIGINS.has(clean)) return true;
+  try {
+    const parsed = new URL(clean);
+    const host = parsed.hostname.toLowerCase();
+    if (host === "localhost" || host === "127.0.0.1" || host === "::1") return true;
+    if (parsed.protocol === "https:" && host === "orhanislam.github.io") return true;
+    if (parsed.protocol === "https:" && host.endsWith(".hf.space")) return true;
+    if (parsed.protocol === "https:" && host.endsWith(".trycloudflare.com")) return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+app.use((_req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  next();
+});
+
+app.use(
+  cors({
+    origin: (origin, cb) => {
+      if (isAllowedCorsOrigin(origin)) cb(null, true);
+      else cb(null, false);
+    },
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "Authorization", "X-Studio-Token", "X-File-Name"],
+  }),
+);
 app.use(express.json({ limit: "12mb" }));
+
+const CONFIGURED_STUDIO_API_TOKEN = String(process.env.STUDIO_API_TOKEN || "").trim();
+if (CONFIGURED_STUDIO_API_TOKEN) {
+  app.use("/api", (req, res, next) => {
+    if (req.method === "OPTIONS" || req.path === "/health") {
+      next();
+      return;
+    }
+    const authHeader = String(req.headers.authorization || "");
+    const bearer = authHeader.toLowerCase().startsWith("bearer ")
+      ? authHeader.slice(7).trim()
+      : "";
+    const headerTok = String(req.headers["x-studio-token"] || "").trim();
+    const provided = bearer || headerTok;
+    if (!provided || !timingSafeEqualString(provided, CONFIGURED_STUDIO_API_TOKEN)) {
+      res.status(401).json({ ok: false, error: "Изисква се валиден STUDIO_API_TOKEN." });
+      return;
+    }
+    next();
+  });
+}
 
 // Serve cached normalized photos and rendered MP4/cover/audio files
 app.use("/media/photos", express.static(PHOTO_CACHE_DIR, { maxAge: "7d" }));
 app.use("/media/renders", express.static(RENDERS_DIR, { maxAge: "1h" }));
 
 const inFlightRenders = new Map<string, RenderedVideoJob>();
+registerServerClipJobEvictionListener((evictedJobId) => {
+  inFlightRenders.delete(evictedJobId);
+});
 
 function mergeInFlightJobs(savedJobs: RenderedVideoJob[]): RenderedVideoJob[] {
   const savedIds = new Set(savedJobs.map((j) => j.id));
@@ -851,7 +920,10 @@ app.post("/api/script/sync", async (req, res) => {
 
 // 6. Preview Bulgarian TTS Voice Immediately
 app.post("/api/tts/preview", async (req, res) => {
-  const tmpMp3 = path.join(os.tmpdir(), `tts_preview_${Date.now()}.mp3`);
+  const tmpMp3 = path.join(
+    os.tmpdir(),
+    `tts_preview_${Date.now()}_${crypto.randomBytes(4).toString("hex")}.mp3`,
+  );
   try {
     const settings = await readSettings();
     const text = String(

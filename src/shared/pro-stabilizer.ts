@@ -89,6 +89,7 @@ export interface ClipStabilizationTrajectory {
   srcWidth: number;
   srcHeight: number;
   viewportAspect: number;
+  framingMode?: "smart_crop" | "blur_bg";
   availXFactor?: number;
   availYFactor?: number;
   startSec: number;
@@ -107,6 +108,8 @@ export interface ProStabilizerOptions {
   adaptiveZoom?: boolean;
   rollingShutterFix?: boolean;
   viewportAspect?: number;
+  /** Framing mode: `smart_crop` (9:16 cover crop) vs `blur_bg` (fit-to-width contain, zero free X margin). */
+  framingMode?: "smart_crop" | "blur_bg";
   /** Available extra horizontal/vertical source coverage ratios (`>= 1.0`). */
   availXFactor?: number;
   availYFactor?: number;
@@ -1100,22 +1103,25 @@ export function buildStabilizationTrajectoryFromMotions(params: {
   const rollingShutterFix = options.rollingShutterFix !== false;
 
   // Compute free source margin when cropping 16:9 horizontal -> 9:16 vertical!
-  // Horizontal clips have ~1.5x–2.0x extra horizontal coverage around center, allowing HUGE X stabilization at 0% zoom!
+  // In `blur_bg` (fit-to-width contain), the FULL source width is displayed with ZERO extra horizontal margin.
+  const isBlurBgContain = options.framingMode === "blur_bg";
   const srcAspect = Math.max(0.25, srcWidth / Math.max(1, srcHeight));
   const defaultAvailX =
-    srcAspect > viewportAspect * 1.08
+    !isBlurBgContain && srcAspect > viewportAspect * 1.08
       ? Math.min(1.42, 1.0 + (srcAspect / viewportAspect - 1.0) * 0.35)
       : 1.0;
   const availXFactor = Math.max(1.0, options.availXFactor ?? defaultAvailX);
   const availYFactor = Math.max(1.0, options.availYFactor ?? 1.0);
 
   // Convert pixel deltas into normalized viewport coordinates!
-  // Wait: source analysis frame has aspect srcAspect; inside a 9:16 cover crop,
-  // 1 unit of viewport height corresponds to `baseSrcH` in source pixels, and
-  // 1 unit of viewport width corresponds to `baseSrcW` in source pixels!
+  // In `blur_bg` mode, the full source frame width/height maps 1:1 to the fitted frame;
+  // in `smart_crop` cover mode, 1 unit of viewport height corresponds to `baseAnaH` and 1 unit of width to `baseAnaW`.
   let baseAnaW: number;
   let baseAnaH: number;
-  if (analysisWidth / Math.max(1, analysisHeight) >= viewportAspect) {
+  if (isBlurBgContain) {
+    baseAnaW = analysisWidth;
+    baseAnaH = analysisHeight;
+  } else if (analysisWidth / Math.max(1, analysisHeight) >= viewportAspect) {
     baseAnaH = analysisHeight;
     baseAnaW = analysisHeight * viewportAspect;
   } else {
@@ -1308,6 +1314,7 @@ export function buildStabilizationTrajectoryFromMotions(params: {
     srcWidth,
     srcHeight,
     viewportAspect,
+    framingMode: options.framingMode,
     availXFactor,
     availYFactor,
     startSec,

@@ -52,8 +52,13 @@ export function buildNarrationCacheKey(parts: {
   hasGeminiKey?: boolean;
   hasElevenLabsKey?: boolean;
   hasGoogleCloudKey?: boolean;
+  hasPrebundledMap?: boolean;
 }): string {
-  const normText = String(parts.text || "").replace(/\s+/g, " ").trim();
+  const normText = String(parts.text || "")
+    .replace(/\r\n?/g, "\n")
+    .replace(/[ \t]+/g, " ")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
   return `tts_v3_pure_bg::${fnv1a(
     [
       normText,
@@ -65,6 +70,7 @@ export function buildNarrationCacheKey(parts: {
       parts.hasGeminiKey ? "g" : "",
       parts.hasElevenLabsKey ? "e" : "",
       parts.hasGoogleCloudKey ? "c" : "",
+      parts.hasPrebundledMap ? "p" : "",
     ].join("§"),
   )}`;
 }
@@ -74,7 +80,14 @@ function openDb(): Promise<IDBDatabase | null> {
   return new Promise((resolve) => {
     let settled = false;
     const done = (db: IDBDatabase | null) => {
-      if (settled) return;
+      if (settled) {
+        if (db) {
+          try {
+            db.close();
+          } catch {}
+        }
+        return;
+      }
       settled = true;
       resolve(db);
     };
@@ -181,28 +194,31 @@ export async function saveCachedNarration(key: string, entry: CachedNarration): 
         const entries: Array<{ key: IDBValidKey; savedAt: number }> = [];
         const curReq = store.openCursor();
         curReq.onsuccess = () => {
-          const cursor = curReq.result;
-          if (cursor) {
-            entries.push({
-              key: cursor.key,
-              savedAt: Number((cursor.value as { savedAt?: number } | undefined)?.savedAt || 0),
-            });
-            cursor.continue();
-            return;
-          }
-          if (entries.length > MAX_ENTRIES) {
-            entries.sort((a, b) => a.savedAt - b.savedAt);
-            const toDelete = entries.length - MAX_ENTRIES;
-            let deleted = 0;
-            for (const item of entries) {
-              if (deleted >= toDelete) break;
-              if (item.key !== key) {
-                store.delete(item.key);
-                deleted++;
+          try {
+            const cursor = curReq.result;
+            if (cursor) {
+              entries.push({
+                key: cursor.key,
+                savedAt: Number((cursor.value as { savedAt?: number } | undefined)?.savedAt || 0),
+              });
+              cursor.continue();
+              return;
+            }
+            if (entries.length > MAX_ENTRIES) {
+              entries.sort((a, b) => a.savedAt - b.savedAt);
+              const toDelete = entries.length - MAX_ENTRIES;
+              let deleted = 0;
+              for (const item of entries) {
+                if (deleted >= toDelete) break;
+                if (item.key !== key) {
+                  store.delete(item.key);
+                  deleted++;
+                }
               }
             }
-          }
+          } catch {}
         };
+        curReq.onerror = () => {};
         tx.oncomplete = () => resolve();
         tx.onerror = () => resolve();
         tx.onabort = () => resolve();

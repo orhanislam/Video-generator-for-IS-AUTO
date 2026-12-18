@@ -218,13 +218,28 @@ export async function publishJobToUploadPost(params: {
     }
 
     const cfg = await readAutopilotConfig();
-    const rawKey = (params.apiKey !== undefined ? params.apiKey : cfg.uploadPostApiKey)
+    const rawKeyInput =
+      typeof params.apiKey === "string"
+        ? params.apiKey
+        : params.apiKey === undefined
+          ? cfg.uploadPostApiKey
+          : "";
+    const rawKey = String(rawKeyInput || "")
       .trim()
       .replace(/^Apikey\s+/i, "");
-    const userHandle = (params.user !== undefined ? params.user : cfg.uploadPostUser).trim();
+    const rawUserInput =
+      typeof params.user === "string"
+        ? params.user
+        : params.user === undefined
+          ? cfg.uploadPostUser
+          : "";
+    const userHandle = String(rawUserInput || "").trim();
+    const validPlatforms: UploadPlatform[] = Array.isArray(params.platforms)
+      ? params.platforms.filter((p): p is UploadPlatform => typeof p === "string" && p.trim().length > 0)
+      : [];
     const platforms: UploadPlatform[] =
-      params.platforms && params.platforms.length > 0
-        ? params.platforms
+      validPlatforms.length > 0
+        ? validPlatforms
         : cfg.uploadPostPlatforms.length > 0
           ? cfg.uploadPostPlatforms
           : ["tiktok"];
@@ -249,7 +264,11 @@ export async function publishJobToUploadPost(params: {
       : null;
 
     const seoFilename = buildSeoSlugFilename(job.carTitle);
-    const captionText = (params.captionOverride || job.caption || job.carTitle).slice(0, 2200);
+    const captionSource =
+      typeof params.captionOverride === "string" && params.captionOverride.trim()
+        ? params.captionOverride
+        : job.caption || job.carTitle || "";
+    const captionText = String(captionSource).slice(0, 2200);
 
     // Try fast R2 edge staging first (optional), falling back automatically to direct multipart FormData Blob
     const stagedCoverUrl = coverBuffer
@@ -268,7 +287,7 @@ export async function publishJobToUploadPost(params: {
     form.append("tiktok_description", captionText);
 
     for (const platform of platforms) {
-      form.append("platform[]", platform);
+      form.append("platform[]", String(platform));
     }
 
     if (postMode === "MEDIA_UPLOAD") {

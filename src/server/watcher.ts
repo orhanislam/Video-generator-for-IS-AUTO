@@ -11,7 +11,7 @@ import { getSofiaTime } from "./sofia-time.js";
 import {
   readPersistedWatcherState,
   readSettings,
-  savePersistedWatcherState,
+  updatePersistedWatcherStateAtomic,
 } from "./storage.js";
 
 let watcherSchedulerStarted = false;
@@ -91,35 +91,36 @@ export async function getCatalogWatcherSnapshot(): Promise<CatalogWatcherState> 
 export async function updateCatalogWatcherConfig(
   patch: Partial<CatalogWatcherConfig>,
 ): Promise<CatalogWatcherState> {
-  const persisted = await readPersistedWatcherState();
-  const nextInterval =
-    patch.intervalMinutes !== undefined
-      ? Math.max(2, Math.min(240, Number(patch.intervalMinutes) || 15))
-      : persisted.config.intervalMinutes;
-  const nextEnabled =
-    patch.enabled !== undefined ? Boolean(patch.enabled) : persisted.config.enabled;
+  await updatePersistedWatcherStateAtomic((persisted) => {
+    const nextInterval =
+      patch.intervalMinutes !== undefined
+        ? Math.max(2, Math.min(240, Number(patch.intervalMinutes) || 15))
+        : persisted.config.intervalMinutes;
+    const nextEnabled =
+      patch.enabled !== undefined ? Boolean(patch.enabled) : persisted.config.enabled;
 
-  const nextConfig: CatalogWatcherConfig = {
-    enabled: nextEnabled,
-    intervalMinutes: nextInterval,
-    strictNoTentOnly:
-      patch.strictNoTentOnly !== undefined
-        ? Boolean(patch.strictNoTentOnly)
-        : persisted.config.strictNoTentOnly,
-    scanAllPages:
-      patch.scanAllPages !== undefined
-        ? Boolean(patch.scanAllPages)
-        : persisted.config.scanAllPages,
-    useGeminiTieBreaker:
-      patch.useGeminiTieBreaker !== undefined
-        ? Boolean(patch.useGeminiTieBreaker)
-        : persisted.config.useGeminiTieBreaker,
-  };
+    const nextConfig: CatalogWatcherConfig = {
+      enabled: nextEnabled,
+      intervalMinutes: nextInterval,
+      strictNoTentOnly:
+        patch.strictNoTentOnly !== undefined
+          ? Boolean(patch.strictNoTentOnly)
+          : persisted.config.strictNoTentOnly,
+      scanAllPages:
+        patch.scanAllPages !== undefined
+          ? Boolean(patch.scanAllPages)
+          : persisted.config.scanAllPages,
+      useGeminiTieBreaker:
+        patch.useGeminiTieBreaker !== undefined
+          ? Boolean(patch.useGeminiTieBreaker)
+          : persisted.config.useGeminiTieBreaker,
+    };
 
-  await savePersistedWatcherState({
-    ...persisted,
-    config: nextConfig,
-    nextCheckAt: nextEnabled ? Date.now() + nextInterval * 60_000 : undefined,
+    return {
+      ...persisted,
+      config: nextConfig,
+      nextCheckAt: nextEnabled ? Date.now() + nextInterval * 60_000 : undefined,
+    };
   });
 
   return getCatalogWatcherSnapshot();
@@ -235,9 +236,8 @@ export async function runCatalogWatchCycle(options?: {
         );
       },
       onPageCheckpoint: async (cp) => {
-        const latest = await readPersistedWatcherState();
         const drainedEvents = newEvents.splice(0, newEvents.length);
-        await savePersistedWatcherState({
+        await updatePersistedWatcherStateAtomic((latest) => ({
           ...latest,
           lastRunPagesCrawled: cp.pageNumber,
           totalPages: cp.totalPages,
@@ -245,7 +245,7 @@ export async function runCatalogWatchCycle(options?: {
           lastRunSkippedTent: cp.skippedUnderTentCount,
           screenedListings: cp.updatedScreenedCache,
           recentEvents: [...drainedEvents, ...(latest.recentEvents || [])].slice(0, 60),
-        });
+        }));
       },
     });
 
@@ -267,8 +267,7 @@ export async function runCatalogWatchCycle(options?: {
       }),
     );
 
-    const refreshed = await readPersistedWatcherState();
-    await savePersistedWatcherState({
+    await updatePersistedWatcherStateAtomic((refreshed) => ({
       ...refreshed,
       lastCheckedAt: finishedAt,
       lastCheckedSofia: `${sofia.dateYmd} ${sofia.timeHms}`,
@@ -282,7 +281,7 @@ export async function runCatalogWatchCycle(options?: {
       message: summaryMsg,
       screenedListings: result.updatedScreenedCache,
       recentEvents: [...newEvents, ...(refreshed.recentEvents || [])].slice(0, 60),
-    });
+    }));
 
     liveRuntime = {
       running: false,
@@ -302,25 +301,30 @@ export async function runCatalogWatchCycle(options?: {
     };
   } catch (err: any) {
     const errMsg = err?.message || String(err);
-    const refreshed = await readPersistedWatcherState();
-    await savePersistedWatcherState({
-      ...refreshed,
-      lastCheckedAt: Date.now(),
-      lastCheckedSofia: `${getSofiaTime().dateYmd} ${getSofiaTime().timeHms}`,
-      nextCheckAt: refreshed.config.enabled
-        ? Date.now() + refreshed.config.intervalMinutes * 60_000
-        : undefined,
-      message: `Грешка при проверка: ${errMsg}`,
-      recentEvents: [
-        makeWatcherEvent({ type: "error", message: errMsg }),
-        ...(refreshed.recentEvents || []),
-      ].slice(0, 60),
-    });
+    let fallbackTotalPages = liveRuntime.totalPages;
+    try {
+      const updated = await updatePersistedWatcherStateAtomic((refreshed) => ({
+        ...refreshed,
+        lastCheckedAt: Date.now(),
+        lastCheckedSofia: `${getSofiaTime().dateYmd} ${getSofiaTime().timeHms}`,
+        nextCheckAt: refreshed.config.enabled
+          ? Date.now() + refreshed.config.intervalMinutes * 60_000
+          : undefined,
+        message: `Грешка при проверка: ${errMsg}`,
+        recentEvents: [
+          makeWatcherEvent({ type: "error", message: errMsg }),
+          ...(refreshed.recentEvents || []),
+        ].slice(0, 60),
+      }));
+      fallbackTotalPages = updated.totalPages;
+    } catch (persistErr) {
+      console.warn("[watcher] Failed to persist watcher error state:", persistErr);
+    }
 
     liveRuntime = {
       running: false,
       currentPage: 0,
-      totalPages: refreshed.totalPages,
+      totalPages: fallbackTotalPages,
       progress: 0,
       message: `Грешка: ${errMsg}`,
     };
@@ -330,9 +334,31 @@ export async function runCatalogWatchCycle(options?: {
       cars: [],
       newlyImportedCars: [],
       priceChangedCars: [],
-      watcher: await getCatalogWatcherSnapshot(),
+      watcher: await getCatalogWatcherSnapshot().catch(() => ({
+        enabled: true,
+        intervalMinutes: 15,
+        strictNoTentOnly: true,
+        scanAllPages: true,
+        useGeminiTieBreaker: true,
+        running: false,
+        currentPage: 0,
+        totalPages: fallbackTotalPages,
+        progress: 0,
+        message: `Грешка: ${errMsg}`,
+        totalScreenedCached: 0,
+        totalNoTentKnown: 0,
+        totalUnderTentSkipped: 0,
+        lastRunNewImported: 0,
+        lastRunSkippedTent: 0,
+        lastRunPagesCrawled: 0,
+        recentEvents: [],
+      })),
       error: errMsg,
     };
+  } finally {
+    if (liveRuntime.running) {
+      liveRuntime = { ...liveRuntime, running: false };
+    }
   }
 }
 

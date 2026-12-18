@@ -13,6 +13,7 @@ export interface EncryptedCloudQueueMessage {
   epk: string; // Ephemeral P-256 uncompressed public key (65 bytes, base64)
   iv: string; // 12-byte AES-GCM IV (base64)
   ct: string; // AES-256-GCM ciphertext + 16-byte auth tag (base64)
+  sig?: string; // Optional HMAC-SHA256 sender authentication tag (base64)
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -44,6 +45,50 @@ function toExactArrayBuffer(u8: Uint8Array): ArrayBuffer {
   return u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength) as ArrayBuffer;
 }
 
+function buildSignatureSigningInput(
+  msg: Pick<EncryptedCloudQueueMessage, "k" | "id" | "ts" | "epk" | "iv" | "ct">,
+): Uint8Array {
+  return new TextEncoder().encode(
+    `${msg.k}|${msg.id}|${msg.ts}|${msg.epk}|${msg.iv}|${msg.ct}`,
+  );
+}
+
+export async function computeCloudQueueEnvelopeSignature(
+  msg: Pick<EncryptedCloudQueueMessage, "k" | "id" | "ts" | "epk" | "iv" | "ct">,
+  authSecret: string,
+): Promise<string> {
+  const subtle = globalThis.crypto.subtle;
+  const keyBytes = new TextEncoder().encode(authSecret);
+  const hmacKey = await subtle.importKey(
+    "raw",
+    toExactArrayBuffer(keyBytes),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const sigAb = await subtle.sign("HMAC", hmacKey, toExactArrayBuffer(buildSignatureSigningInput(msg)));
+  return bytesToBase64(new Uint8Array(sigAb));
+}
+
+export async function verifyCloudQueueEnvelopeSignature(
+  msg: EncryptedCloudQueueMessage,
+  authSecret: string,
+): Promise<boolean> {
+  if (!authSecret || typeof msg.sig !== "string" || !msg.sig) return false;
+  try {
+    const expected = base64ToBytes(await computeCloudQueueEnvelopeSignature(msg, authSecret));
+    const provided = base64ToBytes(msg.sig);
+    if (expected.byteLength !== provided.byteLength || expected.byteLength === 0) return false;
+    let diff = 0;
+    for (let i = 0; i < expected.byteLength; i++) {
+      diff |= expected[i] ^ provided[i];
+    }
+    return diff === 0;
+  } catch {
+    return false;
+  }
+}
+
 async function deriveAes256GcmKey(
   sharedBits: ArrayBuffer,
   epkRaw: Uint8Array,
@@ -60,6 +105,7 @@ async function deriveAes256GcmKey(
 export async function encryptEnvelopeForCloudQueue<T extends { jobId: string }>(
   payload: T,
   serverPublicKeyB64: string,
+  authSecret?: string,
 ): Promise<EncryptedCloudQueueMessage> {
   const subtle = globalThis.crypto.subtle;
   const serverPubRaw = base64ToBytes(serverPublicKeyB64);
@@ -92,7 +138,7 @@ export async function encryptEnvelopeForCloudQueue<T extends { jobId: string }>(
     toExactArrayBuffer(plainBytes),
   );
 
-  return {
+  const envelope: EncryptedCloudQueueMessage = {
     k: "p256",
     id: payload.jobId,
     ts: Date.now(),
@@ -100,12 +146,34 @@ export async function encryptEnvelopeForCloudQueue<T extends { jobId: string }>(
     iv: bytesToBase64(iv),
     ct: bytesToBase64(new Uint8Array(cipherAb)),
   };
+  const cleanSecret = String(authSecret || "").trim();
+  if (cleanSecret) {
+    envelope.sig = await computeCloudQueueEnvelopeSignature(envelope, cleanSecret);
+  }
+  return envelope;
 }
 
 export async function decryptEnvelopeFromCloudQueue<T>(
   msg: EncryptedCloudQueueMessage,
   serverPrivateKeyJwkJson: string,
+  opts?: { authSecret?: string; maxAgeMs?: number; maxFutureSkewMs?: number },
 ): Promise<T> {
+  if (opts?.maxAgeMs && opts.maxAgeMs > 0) {
+    const ts = Number(msg.ts || 0);
+    const now = Date.now();
+    const maxSkew = opts.maxFutureSkewMs ?? 10 * 60 * 1000;
+    if (!Number.isFinite(ts) || ts <= 0 || now - ts > opts.maxAgeMs || ts - now > maxSkew) {
+      throw new Error("Изтекъл или невалиден timestamp на E2EE облачната задача.");
+    }
+  }
+  const cleanSecret = String(opts?.authSecret || "").trim();
+  if (cleanSecret) {
+    const validSig = await verifyCloudQueueEnvelopeSignature(msg, cleanSecret);
+    if (!validSig) {
+      throw new Error("Неаутентикирана E2EE облачна задача (невалиден HMAC подпис).");
+    }
+  }
+
   const subtle = globalThis.crypto.subtle;
   const privJwk = JSON.parse(serverPrivateKeyJwkJson) as JsonWebKey;
   const serverPrivKey = await subtle.importKey(

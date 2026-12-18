@@ -931,6 +931,7 @@ const FRAGMENT_SHADER_SRC = `
   uniform sampler2D u_photoTex;
   uniform sampler2D u_maskTex;
   uniform vec2 u_texelSize;
+  uniform vec2 u_maskTexelSize;
 
   // 0 = edited (with optional u_splitX), 1 = AI mask overlay, 2 = original
   uniform float u_viewMode;
@@ -1428,15 +1429,17 @@ const FRAGMENT_SHADER_SRC = `
       float edgeBand = 4.0 * carM * (1.0 - carM);
       vec3 edgeCleanCar = col;
       if (edgeBand > 0.04) {
-        float mL = texture2D(u_maskTex, v_uv - vec2(u_texelSize.x * 2.0, 0.0)).r;
-        float mR = texture2D(u_maskTex, v_uv + vec2(u_texelSize.x * 2.0, 0.0)).r;
-        float mU = texture2D(u_maskTex, v_uv - vec2(0.0, u_texelSize.y * 2.0)).r;
-        float mD = texture2D(u_maskTex, v_uv + vec2(0.0, u_texelSize.y * 2.0)).r;
+        vec2 mStep = max(u_maskTexelSize, u_texelSize * 2.0);
+        float mL = texture2D(u_maskTex, clamp(v_uv - vec2(mStep.x, 0.0), vec2(0.0), vec2(1.0))).r;
+        float mR = texture2D(u_maskTex, clamp(v_uv + vec2(mStep.x, 0.0), vec2(0.0), vec2(1.0))).r;
+        float mU = texture2D(u_maskTex, clamp(v_uv - vec2(0.0, mStep.y), vec2(0.0), vec2(1.0))).r;
+        float mD = texture2D(u_maskTex, clamp(v_uv + vec2(0.0, mStep.y), vec2(0.0), vec2(1.0))).r;
         vec2 inward = vec2(mR - mL, mD - mU);
         float lenIn = length(inward);
         if (lenIn > 0.02) {
           vec2 dir = inward / lenIn;
-          vec2 innerUv = clamp(v_uv + dir * u_texelSize * 2.5, vec2(0.0), vec2(1.0));
+          vec2 innerStep = max(u_texelSize * 2.5, u_maskTexelSize * 1.5);
+          vec2 innerUv = clamp(v_uv + dir * innerStep, vec2(0.0), vec2(1.0));
           vec3 innerCol = texture2D(u_photoTex, innerUv).rgb;
           edgeCleanCar = mix(col, innerCol, edgeBand * 0.62);
         } else {
@@ -1472,6 +1475,7 @@ export class PhotoStudioWebGlGrader {
   private canvas: HTMLCanvasElement;
   private gl: WebGLRenderingContext | null = null;
   private program: WebGLProgram | null = null;
+  private vertexBuffer: WebGLBuffer | null = null;
   private photoTex: WebGLTexture | null = null;
   private maskTex: WebGLTexture | null = null;
   private uniforms: Record<string, WebGLUniformLocation | null> = {};
@@ -1484,13 +1488,24 @@ export class PhotoStudioWebGlGrader {
     this.lastPhotoSource = null;
     this.lastMaskBuffer = null;
   };
-  public readonly ready: boolean = false;
+  private readonly onContextRestored = () => {
+    this.lastPhotoSource = null;
+    this.lastMaskBuffer = null;
+    if (this.initGlResources()) {
+      this.contextLost = false;
+      this.ready = true;
+    } else {
+      this.ready = false;
+    }
+  };
+  public ready: boolean = false;
 
   constructor(width = 640, height = 480) {
     this.canvas = document.createElement("canvas");
     this.canvas.width = Math.max(1, width);
     this.canvas.height = Math.max(1, height);
     this.canvas.addEventListener("webglcontextlost", this.onContextLost, false);
+    this.canvas.addEventListener("webglcontextrestored", this.onContextRestored, false);
 
     try {
       const mobile = isCompactMobileGpu();
@@ -1509,25 +1524,45 @@ export class PhotoStudioWebGlGrader {
 
       if (!gl) return;
       this.gl = gl;
+      this.ready = this.initGlResources();
+    } catch {
+      this.ready = false;
+    }
+  }
 
+  private initGlResources(): boolean {
+    const gl = this.gl;
+    if (!gl || gl.isContextLost()) return false;
+    try {
       const vs = this.compileShader(gl, gl.VERTEX_SHADER, VERTEX_SHADER_SRC);
       const fs = this.compileShader(gl, gl.FRAGMENT_SHADER, FRAGMENT_SHADER_SRC);
-      if (!vs || !fs) return;
+      if (!vs || !fs) {
+        if (vs) gl.deleteShader(vs);
+        if (fs) gl.deleteShader(fs);
+        return false;
+      }
 
       const prog = gl.createProgram();
-      if (!prog) return;
+      if (!prog) {
+        gl.deleteShader(vs);
+        gl.deleteShader(fs);
+        return false;
+      }
       gl.attachShader(prog, vs);
       gl.attachShader(prog, fs);
       gl.linkProgram(prog);
+      gl.deleteShader(vs);
+      gl.deleteShader(fs);
       if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
         gl.deleteProgram(prog);
-        return;
+        return false;
       }
       this.program = prog;
       gl.useProgram(prog);
 
       const verts = new Float32Array([-1, -1, 0, 1, 1, -1, 1, 1, -1, 1, 0, 0, 1, 1, 1, 0]);
       const buf = gl.createBuffer();
+      this.vertexBuffer = buf;
       gl.bindBuffer(gl.ARRAY_BUFFER, buf);
       gl.bufferData(gl.ARRAY_BUFFER, verts, gl.STATIC_DRAW);
 
@@ -1540,11 +1575,13 @@ export class PhotoStudioWebGlGrader {
 
       this.photoTex = this.createLinearTexture(gl);
       this.maskTex = this.createLinearTexture(gl);
+      this.uniforms = {};
 
       const uniformNames = [
         "u_photoTex",
         "u_maskTex",
         "u_texelSize",
+        "u_maskTexelSize",
         "u_viewMode",
         "u_splitX",
         "u_exposure",
@@ -1582,9 +1619,9 @@ export class PhotoStudioWebGlGrader {
         this.uniforms[name] = gl.getUniformLocation(prog, name);
       }
 
-      this.ready = true;
+      return Boolean(this.photoTex && this.maskTex);
     } catch {
-      this.ready = false;
+      return false;
     }
   }
 
@@ -1713,6 +1750,11 @@ export class PhotoStudioWebGlGrader {
     gl.uniform1i(this.uniforms.u_photoTex, 0);
     gl.uniform1i(this.uniforms.u_maskTex, 1);
     gl.uniform2f(this.uniforms.u_texelSize, 1 / Math.max(1, outWidth), 1 / Math.max(1, outHeight));
+    gl.uniform2f(
+      this.uniforms.u_maskTexelSize,
+      1 / Math.max(1, masks.width),
+      1 / Math.max(1, masks.height),
+    );
     gl.uniform1f(this.uniforms.u_viewMode, viewCode);
     gl.uniform1f(this.uniforms.u_splitX, effSplitX);
 
@@ -1771,10 +1813,12 @@ export class PhotoStudioWebGlGrader {
 
   public dispose(): void {
     this.canvas.removeEventListener("webglcontextlost", this.onContextLost, false);
+    this.canvas.removeEventListener("webglcontextrestored", this.onContextRestored, false);
     if (this.gl) {
       try {
         if (this.photoTex) this.gl.deleteTexture(this.photoTex);
         if (this.maskTex) this.gl.deleteTexture(this.maskTex);
+        if (this.vertexBuffer) this.gl.deleteBuffer(this.vertexBuffer);
         if (this.program) this.gl.deleteProgram(this.program);
         this.gl.getExtension("WEBGL_lose_context")?.loseContext();
       } catch {}
@@ -1783,10 +1827,12 @@ export class PhotoStudioWebGlGrader {
     this.canvas.height = 1;
     this.gl = null;
     this.program = null;
+    this.vertexBuffer = null;
     this.photoTex = null;
     this.maskTex = null;
     this.lastPhotoSource = null;
     this.lastMaskBuffer = null;
+    this.ready = false;
   }
 }
 

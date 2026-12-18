@@ -99,6 +99,9 @@ interface AacCodecInfo {
   adtsProfileMinus1: number; // 1 = AAC-LC (most universal)
   sampleRateIndex: number; // 0..12
   channelConfig: number; // 1..7
+  audioObjectType?: number;
+  rawAudioSpecificConfig?: Uint8Array;
+  outputSampleRate?: number;
 }
 
 /**
@@ -131,6 +134,7 @@ function parseEsdsAudioSpecificConfig(
       pos += 3;
       if (flags & 0x80) pos += 2;
       if (flags & 0x40) {
+        if (pos >= end) break;
         const urlLen = u8[pos] || 0;
         pos += 1 + urlLen;
       }
@@ -141,6 +145,8 @@ function parseEsdsAudioSpecificConfig(
     } else if (tag === 0x05) {
       // DecoderSpecificInfo (AudioSpecificConfig)
       if (pos + 2 > end || len < 2) return null;
+      const ascLen = Math.min(len, end - pos);
+      const rawAudioSpecificConfig = u8.slice(pos, pos + ascLen);
       const b0 = u8[pos];
       const b1 = u8[pos + 1];
       let audioObjectType = (b0 >> 3) & 0x1f;
@@ -163,13 +169,26 @@ function parseEsdsAudioSpecificConfig(
       }
 
       let srIdx = readBits(4);
+      let explicitSampleRate: number | undefined;
       if (srIdx === 0x0f) {
-        const explicitRate = readBits(24);
-        srIdx = findSampleRateIndex(explicitRate);
+        explicitSampleRate = readBits(24);
+        srIdx = findSampleRateIndex(explicitSampleRate);
       }
       const chCfg = readBits(4);
 
-      // For SBR / HE-AAC (5) or PS / HE-AACv2 (29), each raw frame's core AAC stream uses core srIdx and AAC-LC (profile 2 -> minus1 = 1)
+      // For explicit HE-AAC (SBR = 5) or HE-AACv2 (PS = 29), capture extension sampling frequency
+      // so raw MP4 muxing preserves full SBR bandwidth instead of stripping to core half-rate!
+      let extSampleRate: number | undefined;
+      if (audioObjectType === 5 || audioObjectType === 29) {
+        const extSrIdx = readBits(4);
+        if (extSrIdx === 0x0f) {
+          extSampleRate = readBits(24);
+        } else if (extSrIdx >= 0 && extSrIdx < MPEG4_SAMPLE_RATES.length) {
+          extSampleRate = MPEG4_SAMPLE_RATES[extSrIdx];
+        }
+      }
+
+      // For SBR / HE-AAC (5) or PS / HE-AACv2 (29), ADTS header profile uses core AAC-LC (profile 2 -> minus1 = 1)
       const adtsProfileMinus1 =
         audioObjectType >= 1 && audioObjectType <= 4 && audioObjectType !== 2
           ? audioObjectType - 1
@@ -180,6 +199,9 @@ function parseEsdsAudioSpecificConfig(
         adtsProfileMinus1,
         sampleRateIndex: srIdx >= 0 && srIdx <= 12 ? srIdx : 3,
         channelConfig: chCfg >= 1 && chCfg <= 7 ? chCfg : 2,
+        audioObjectType,
+        rawAudioSpecificConfig,
+        outputSampleRate: extSampleRate || explicitSampleRate,
       };
     } else {
       pos += len;
@@ -517,13 +539,19 @@ export function extractRawAacFramesFromMp4Buffer(
 
   const { codec, frames } = located;
   const srIdx = Math.max(0, Math.min(MPEG4_SAMPLE_RATES.length - 1, codec.sampleRateIndex));
-  const sampleRate = MPEG4_SAMPLE_RATES[srIdx] || 48000;
+  const coreSampleRate = MPEG4_SAMPLE_RATES[srIdx] || 48000;
+  const sampleRate = codec.outputSampleRate && codec.outputSampleRate > 0
+    ? codec.outputSampleRate
+    : coreSampleRate;
   const channelConfig = Math.max(1, Math.min(7, codec.channelConfig || 2));
   const numberOfChannels = channelConfig === 7 ? 8 : channelConfig;
   const aot = (codec.adtsProfileMinus1 & 0x03) + 1;
   const b0 = ((aot & 0x1f) << 3) | ((srIdx >> 1) & 0x07);
   const b1 = ((srIdx & 0x01) << 7) | ((channelConfig & 0x0f) << 3);
-  const audioSpecificConfig = new Uint8Array([b0, b1]);
+  const audioSpecificConfig =
+    codec.rawAudioSpecificConfig && codec.rawAudioSpecificConfig.byteLength >= 2
+      ? codec.rawAudioSpecificConfig
+      : new Uint8Array([b0, b1]);
 
   const rawFrames: Uint8Array[] = [];
   for (const f of frames) {
@@ -659,9 +687,9 @@ export function extractMp4AudioTrimOffsetSec(input: ArrayBuffer | Uint8Array): n
     }
 
     const edts = trakBoxes.find((b) => b.type === "edts");
-    if (!edts) return 0;
+    if (!edts) continue;
     const elst = listBoxes(u8, dv, edts.dataStart, edts.end).find((b) => b.type === "elst");
-    if (!elst || elst.dataStart + 8 > elst.end) return 0;
+    if (!elst || elst.dataStart + 8 > elst.end) continue;
 
     const ver = u8[elst.dataStart];
     const entryCount = readU32(dv, elst.dataStart + 4);
@@ -690,7 +718,6 @@ export function extractMp4AudioTrimOffsetSec(input: ArrayBuffer | Uint8Array): n
         return Number.isFinite(netOffset) ? Number(netOffset.toFixed(4)) : 0;
       }
     }
-    return 0;
   }
 
   return 0;

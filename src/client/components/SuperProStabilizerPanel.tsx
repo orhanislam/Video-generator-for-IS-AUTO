@@ -196,19 +196,24 @@ export const SuperProStabilizerPanel: React.FC<SuperProStabilizerPanelProps> = (
       return;
     }
 
+    let cancelled = false;
     const url = URL.createObjectURL(activeClip.file);
     compareUrlRef.current = url;
     const v = compareVideoRef.current;
     let metaApplied = false;
     const onMeta = () => {
-      if (metaApplied || !v) return;
+      if (cancelled || metaApplied || !v) return;
       metaApplied = true;
       try {
         v.currentTime = clipStartSec;
       } catch {}
       void v.play().then(
-        () => setComparePlaying(true),
-        () => setComparePlaying(false),
+        () => {
+          if (!cancelled) setComparePlaying(true);
+        },
+        () => {
+          if (!cancelled) setComparePlaying(false);
+        },
       );
     };
     if (v) {
@@ -219,6 +224,7 @@ export const SuperProStabilizerPanel: React.FC<SuperProStabilizerPanelProps> = (
     }
 
     return () => {
+      cancelled = true;
       if (v) {
         v.removeEventListener("loadedmetadata", onMeta);
         try {
@@ -234,7 +240,7 @@ export const SuperProStabilizerPanel: React.FC<SuperProStabilizerPanelProps> = (
         compareUrlRef.current = null;
       }
     };
-  }, [compareOpen, activeClip?.file, clipStartSec]);
+  }, [compareOpen, activeClip?.clipId, activeClip?.file, clipStartSec, compareShowStab]);
 
   useEffect(() => {
     if (!compareOpen) return;
