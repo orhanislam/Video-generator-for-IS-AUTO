@@ -87,6 +87,7 @@ import {
 import { synthesizeSingleBulgarianClip } from "./tts-engine.js";
 import { publishJobToUploadPost } from "./upload-post.js";
 import { renderCarCommercialVideo } from "./video-renderer.js";
+import { assertSafeExternalHttpUrlWithDns, isPathInsideDir } from "./security.js";
 
 const app = express();
 const PORT = Number(process.env.PORT || 3030);
@@ -138,26 +139,30 @@ function decorateCarsWithLocalPhotoUrls<T extends { photos: Array<{ localCachePa
 
 // 0. Healthcheck & Keep-Alive Endpoint (for Docker / Cloud / Google Colab GPU / cron-job.org keep-alive)
 app.get("/api/health", async (_req, res) => {
-  const sofia = getSofiaTime();
-  const gpu = await detectServerFfmpegGpuSupport().catch(() => ({
-    gpuAccelerated: false,
-    encoder: "libx264" as const,
-    gpuName: undefined,
-    defaultFps: 60 as const,
-    proFx: undefined,
-  }));
-  res.json({
-    ok: true,
-    service: "is-auto-varna-video-studio",
-    sofiaTime: sofia.timeHms,
-    sofiaDate: sofia.dateYmd,
-    uptimeSec: Math.round(process.uptime()),
-    gpuAccelerated: gpu.gpuAccelerated,
-    videoEncoder: gpu.encoder,
-    gpuName: gpu.gpuName || null,
-    defaultFps: gpu.defaultFps,
-    proFx: gpu.proFx || null,
-  });
+  try {
+    const sofia = getSofiaTime();
+    const gpu = await detectServerFfmpegGpuSupport().catch(() => ({
+      gpuAccelerated: false,
+      encoder: "libx264" as const,
+      gpuName: undefined,
+      defaultFps: 60 as const,
+      proFx: undefined,
+    }));
+    res.json({
+      ok: true,
+      service: "is-auto-varna-video-studio",
+      sofiaTime: sofia.timeHms,
+      sofiaDate: sofia.dateYmd,
+      uptimeSec: Math.round(process.uptime()),
+      gpuAccelerated: gpu.gpuAccelerated,
+      videoEncoder: gpu.encoder,
+      gpuName: gpu.gpuName || null,
+      defaultFps: gpu.defaultFps,
+      proFx: gpu.proFx || null,
+    });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err?.message || String(err) });
+  }
 });
 
 // 1. Studio Bootstrap State
@@ -221,6 +226,14 @@ app.post("/api/scan", async (req, res) => {
       req.body?.proxyUrl !== undefined ? req.body.proxyUrl : settings.mobileBgProxyUrl || "",
     );
 
+    await assertSafeExternalHttpUrlWithDns(dealerUrl, { label: "dealerUrl" });
+    if (proxyUrl.trim()) {
+      await assertSafeExternalHttpUrlWithDns(proxyUrl.trim(), {
+        label: "proxyUrl",
+        allowCredentials: true,
+      });
+    }
+
     const result = await runCatalogWatchCycle({
       dealerUrl,
       proxyUrl,
@@ -246,6 +259,7 @@ app.post("/api/scan", async (req, res) => {
     }
 
     activeScanState = { running: false, message: result.watcher.message, progress: 100 };
+    invalidateThumbAtlasCache();
     res.json({
       ok: true,
       cars: decorateCarsWithLocalPhotoUrls(result.cars),
@@ -259,22 +273,27 @@ app.post("/api/scan", async (req, res) => {
       message: `Грешка: ${err?.message || err}`,
       progress: 0,
     };
-    res.status(500).json({ ok: false, error: err?.message || String(err) });
+    const isValidationErr = /Забранен|Непозволен|Невалиден/i.test(String(err?.message || ""));
+    res.status(isValidationErr ? 400 : 500).json({ ok: false, error: err?.message || String(err) });
   }
 });
 
 app.get("/api/scan/status", async (_req, res) => {
-  const watcher = await getCatalogWatcherSnapshot();
-  const scanState = watcher.running
-    ? {
-        running: true,
-        message: watcher.message,
-        progress: watcher.progress,
-        currentPage: watcher.currentPage,
-        totalPages: watcher.totalPages,
-      }
-    : activeScanState;
-  res.json({ ok: true, scanState, watcher });
+  try {
+    const watcher = await getCatalogWatcherSnapshot();
+    const scanState = watcher.running
+      ? {
+          running: true,
+          message: watcher.message,
+          progress: watcher.progress,
+          currentPage: watcher.currentPage,
+          totalPages: watcher.totalPages,
+        }
+      : activeScanState;
+    res.json({ ok: true, scanState, watcher });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err?.message || String(err) });
+  }
 });
 
 // 2b. Continuous Paginated "БЕЗ ШАТРА" Catalog Watcher Endpoints
@@ -329,6 +348,7 @@ app.post("/api/watcher/run-now", async (req, res) => {
       res.status(500).json({ ok: false, error: result.error, watcher: result.watcher });
       return;
     }
+    invalidateThumbAtlasCache();
     res.json({
       ok: true,
       cars: decorateCarsWithLocalPhotoUrls(result.cars),
@@ -363,12 +383,18 @@ app.post("/api/prices/check", async (_req, res) => {
 // 3. Direct URL / Pasted HTML Import from mobile.bg
 app.post("/api/import-listing", async (req, res) => {
   try {
+    const rawUrl = typeof req.body?.url === "string" ? req.body.url.trim() : "";
+    const rawHtml = typeof req.body?.html === "string" ? req.body.html.trim() : "";
+    if (rawUrl && !rawHtml) {
+      await assertSafeExternalHttpUrlWithDns(rawUrl, { label: "URL на обява" });
+    }
     const settings = await readSettings();
     const car = await importSingleListing({
-      url: req.body?.url,
-      html: req.body?.html,
+      url: rawUrl || undefined,
+      html: rawHtml || undefined,
       proxyUrl: settings.mobileBgProxyUrl,
     });
+    invalidateThumbAtlasCache(car.id);
     const inventory = await readInventory();
     res.json({
       ok: true,
@@ -380,13 +406,40 @@ app.post("/api/import-listing", async (req, res) => {
   }
 });
 
-// 3b. Single-Request Batch Thumbnail Atlas (eliminates burst parallel image requests)
+// 3b. Single-Request Batch Thumbnail Atlas (eliminates burst parallel image requests, bounded LRU max 50)
+const MAX_THUMB_ATLAS_CACHE_ENTRIES = 50;
 const thumbAtlasCache = new Map<string, Record<string, string>>();
+
+function getThumbAtlasCache(carId: string): Record<string, string> | undefined {
+  const hit = thumbAtlasCache.get(carId);
+  if (!hit) return undefined;
+  thumbAtlasCache.delete(carId);
+  thumbAtlasCache.set(carId, hit);
+  return hit;
+}
+
+function setThumbAtlasCache(carId: string, atlas: Record<string, string>): void {
+  thumbAtlasCache.delete(carId);
+  thumbAtlasCache.set(carId, atlas);
+  while (thumbAtlasCache.size > MAX_THUMB_ATLAS_CACHE_ENTRIES) {
+    const oldestKey = thumbAtlasCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    thumbAtlasCache.delete(oldestKey);
+  }
+}
+
+function invalidateThumbAtlasCache(carId?: string): void {
+  if (carId) {
+    thumbAtlasCache.delete(carId);
+  } else {
+    thumbAtlasCache.clear();
+  }
+}
 
 app.get("/api/cars/:carId/thumbnails", async (req, res) => {
   try {
     const { carId } = req.params;
-    const cached = thumbAtlasCache.get(carId);
+    const cached = getThumbAtlasCache(carId);
     if (cached) {
       res.json({ ok: true, thumbnails: cached });
       return;
@@ -403,7 +456,7 @@ app.get("/api/cars/:carId/thumbnails", async (req, res) => {
     await Promise.all(
       car.photos.map(async (p) => {
         try {
-          if (p.localCachePath) {
+          if (p.localCachePath && isPathInsideDir(PHOTO_CACHE_DIR, p.localCachePath)) {
             const buf = await fs.readFile(p.localCachePath);
             const thumb = await sharp(buf)
               .resize(320, 240, { fit: "cover" })
@@ -416,7 +469,7 @@ app.get("/api/cars/:carId/thumbnails", async (req, res) => {
     );
 
     if (Object.keys(thumbnails).length > 0) {
-      thumbAtlasCache.set(carId, thumbnails);
+      setThumbAtlasCache(carId, thumbnails);
     }
     res.json({ ok: true, thumbnails });
   } catch (err: any) {
@@ -494,6 +547,7 @@ app.patch("/api/cars/:carId/photos/:photoId", async (req, res) => {
       return;
     }
 
+    invalidateThumbAtlasCache(carId);
     res.json({ ok: true, car: decorateCarsWithLocalPhotoUrls([updated])[0] });
   } catch (err: any) {
     res.status(500).json({ ok: false, error: err?.message || String(err) });
@@ -520,6 +574,7 @@ app.post("/api/cars/:carId/reanalyze-photos", async (req, res) => {
       ...existing,
       photos: analyzed.photos,
     }));
+    invalidateThumbAtlasCache(carId);
     res.json({
       ok: true,
       car: decorateCarsWithLocalPhotoUrls([updated || { ...car, photos: analyzed.photos }])[0],
@@ -841,7 +896,16 @@ app.post("/api/render", async (req, res) => {
   try {
     const payload = req.body as RenderRequest & { carSnapshot?: CarListing };
     const inventory = await readInventory();
-    const car = inventory.find((c) => c.id === payload.carId) || payload.carSnapshot;
+    const invCar = inventory.find((c) => c.id === payload.carId);
+    const sanitizedSnapshot: CarListing | undefined = payload.carSnapshot
+      ? {
+          ...payload.carSnapshot,
+          photos: Array.isArray(payload.carSnapshot.photos)
+            ? payload.carSnapshot.photos.map(({ localCachePath: _ignored, ...p }) => p)
+            : [],
+        }
+      : undefined;
+    const car = invCar || sanitizedSnapshot;
     if (!car) {
       res.status(404).json({ ok: false, error: "Избраният автомобил не е намерен." });
       return;
@@ -1068,8 +1132,12 @@ app.get("/api/presenter/jobs/:jobId", (req, res) => {
 });
 
 app.get("/api/jobs", async (_req, res) => {
-  const jobs = await readJobs();
-  res.json({ ok: true, jobs: mergeInFlightJobs(jobs) });
+  try {
+    const jobs = await readJobs();
+    res.json({ ok: true, jobs: mergeInFlightJobs(jobs) });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err?.message || String(err) });
+  }
 });
 
 app.delete("/api/jobs/:jobId", async (req, res) => {
@@ -1106,7 +1174,7 @@ app.post("/api/jobs/:jobId/publish", async (req, res) => {
     res.json({
       ok: true,
       ...result,
-      jobs,
+      jobs: mergeInFlightJobs(jobs),
       ledger,
       inventory: decorateCarsWithLocalPhotoUrls(inventory),
     });
@@ -1126,13 +1194,17 @@ app.post("/api/settings", async (req, res) => {
 });
 
 app.get("/api/autopilot", async (_req, res) => {
-  const cfg = await readAutopilotConfig();
-  res.json({
-    ok: true,
-    autopilot: toClientSafeAutopilotConfig(cfg),
-    busy: isAutopilotBusy(),
-    sofiaClock: getSofiaTime(),
-  });
+  try {
+    const cfg = await readAutopilotConfig();
+    res.json({
+      ok: true,
+      autopilot: toClientSafeAutopilotConfig(cfg),
+      busy: isAutopilotBusy(),
+      sofiaClock: getSofiaTime(),
+    });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err?.message || String(err) });
+  }
 });
 
 app.post("/api/autopilot/config", async (req, res) => {
@@ -1156,7 +1228,7 @@ app.post("/api/autopilot/run-now", async (_req, res) => {
     res.json({
       ...result,
       autopilot: toClientSafeAutopilotConfig(autopilot),
-      jobs,
+      jobs: mergeInFlightJobs(jobs),
       ledger,
       inventory: decorateCarsWithLocalPhotoUrls(inventory),
     });

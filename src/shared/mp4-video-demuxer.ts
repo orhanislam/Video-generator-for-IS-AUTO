@@ -310,7 +310,7 @@ function parsePrimaryVideoTrackFromMoovPayload(
     const mvhdVer = moovPayload[mvhd.dataStart];
     if (mvhdVer === 1 && mvhd.dataStart + 24 <= mvhd.end) {
       mvhdTimescale = Math.max(1, readU32(dv, mvhd.dataStart + 20));
-    } else {
+    } else if (mvhdVer === 0) {
       mvhdTimescale = Math.max(1, readU32(dv, mvhd.dataStart + 12));
     }
   }
@@ -363,7 +363,7 @@ function parsePrimaryVideoTrackFromMoovPayload(
       if (mdhdVer === 1 && mdhd.dataStart + 32 <= mdhd.end) {
         timescale = Math.max(1, readU32(dv, mdhd.dataStart + 20));
         mdhdDurationTicks = readU64AsNumber(dv, mdhd.dataStart + 24);
-      } else {
+      } else if (mdhdVer === 0) {
         timescale = Math.max(1, readU32(dv, mdhd.dataStart + 12));
         mdhdDurationTicks = readU32(dv, mdhd.dataStart + 16);
       }
@@ -426,8 +426,41 @@ function parsePrimaryVideoTrackFromMoovPayload(
       if (!avcC || avcC.dataStart + 7 > avcC.end) continue;
       description = moovPayload.slice(avcC.dataStart, avcC.end);
       webCodecsCodec = `avc1.${hex2(description[1])}${hex2(description[2])}${hex2(description[3])}`;
-      if (description[1] === 110 && description.byteLength >= 10) {
-        bitDepthLuma = 8 + (description[9] & 0x07);
+      const avcProfile = description[1];
+      if (
+        avcProfile === 100 ||
+        avcProfile === 110 ||
+        avcProfile === 122 ||
+        avcProfile === 244
+      ) {
+        let p = 5;
+        let ok = p < description.byteLength;
+        if (ok) {
+          const numSps = description[p++] & 0x1f;
+          for (let s = 0; s < numSps; s++) {
+            if (p + 2 > description.byteLength) {
+              ok = false;
+              break;
+            }
+            const spsLen = (description[p] << 8) | description[p + 1];
+            p += 2 + spsLen;
+          }
+        }
+        if (ok && p < description.byteLength) {
+          const numPps = description[p++];
+          for (let q = 0; q < numPps; q++) {
+            if (p + 2 > description.byteLength) {
+              ok = false;
+              break;
+            }
+            const ppsLen = (description[p] << 8) | description[p + 1];
+            p += 2 + ppsLen;
+          }
+        }
+        if (ok && p + 3 <= description.byteLength) {
+          // ISO 14496-15 High Profile extension: [chroma_format, bit_depth_luma_minus8, bit_depth_chroma_minus8, ...]
+          bitDepthLuma = 8 + (description[p + 1] & 0x07);
+        }
       }
     } else {
       const hvcC = childBoxes.find((cb) => cb.type === "hvcC");
@@ -776,7 +809,7 @@ function buildFragmentedVideoTrackFromMoofs(
         const tfdtVer = u8[tfdt.dataStart];
         if (tfdtVer === 1 && tfdt.dataStart + 12 <= tfdt.end) {
           curDts = readU64AsNumber(dv, tfdt.dataStart + 4);
-        } else {
+        } else if (tfdtVer === 0) {
           curDts = readU32(dv, tfdt.dataStart + 4);
         }
       }
@@ -870,6 +903,10 @@ function buildFragmentedVideoTrackFromMoofs(
     header.elstMediaTimeTicks <= rawMinPtsTick + header.timescale * 2
   ) {
     ptsShiftTicks = -header.elstMediaTimeTicks + header.elstEmptyDelayTicks;
+  } else if (rawMinPtsTick > 0) {
+    ptsShiftTicks = -rawMinPtsTick + header.elstEmptyDelayTicks;
+  } else if (header.elstEmptyDelayTicks > 0) {
+    ptsShiftTicks = header.elstEmptyDelayTicks;
   }
 
   const samples: DemuxedVideoSample[] = [];
@@ -909,10 +946,12 @@ function buildFragmentedVideoTrackFromMoofs(
     4000,
     Math.round(sumDurationUs / Math.max(1, samples.length)),
   );
+  const spanDurSec =
+    (maxPtsUs - (Number.isFinite(minPtsUs) ? minPtsUs : 0) + meanSampleDurationUs) / 1_000_000;
   const totalDurSec =
     header.mdhdDurationTicks > 0
       ? header.mdhdDurationTicks / header.timescale
-      : Math.max((maxPtsUs - (Number.isFinite(minPtsUs) ? minPtsUs : 0) + meanSampleDurationUs) / 1_000_000, runningDtsTicks / header.timescale);
+      : Math.max(spanDurSec, sumDurationUs / 1_000_000);
 
   return {
     codecFourcc: header.codecFourcc,
@@ -1001,7 +1040,7 @@ export async function demuxMp4VideoTrackFromBlob(
     payload: Uint8Array;
   }> = [];
 
-  while (pos + 8 <= totalSize && guardBoxes++ < 4096) {
+  while (pos + 8 <= totalSize && guardBoxes++ < 65536) {
     let hdrAb: ArrayBuffer;
     try {
       hdrAb = await blob.slice(pos, Math.min(totalSize, pos + 16)).arrayBuffer();
@@ -1663,8 +1702,9 @@ export class WebCodecsSegmentVideoReader {
     this.decoderFlushedAtEos = false;
     this.inFlightDecodes = 0;
     this.lastOutputAt = 0;
+    let dec: VideoDecoder | null = null;
     try {
-      const dec = new VideoDecoder({
+      dec = new VideoDecoder({
         output: (vf) => {
           this.inFlightDecodes = Math.max(0, this.inFlightDecodes - 1);
           this.lastOutputAt = Date.now();
@@ -1708,6 +1748,11 @@ export class WebCodecsSegmentVideoReader {
       this.decoder = dec;
       return true;
     } catch {
+      if (dec) {
+        try {
+          if (dec.state !== "closed") dec.close();
+        } catch {}
+      }
       return false;
     }
   }

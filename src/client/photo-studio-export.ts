@@ -76,19 +76,23 @@ export function sanitizePhotoExportFilename(
  * Deduplicates filenames within a batch so two files named `IMG_001.JPG` never collide inside a ZIP archive.
  */
 export function deduplicateBatchFilenames(names: string[]): string[] {
-  const used = new Map<string, number>();
+  const used = new Set<string>();
   return names.map((name) => {
-    const key = name.toLowerCase();
-    const prev = used.get(key) || 0;
-    used.set(key, prev + 1);
-    if (prev === 0) return name;
+    if (!used.has(name.toLowerCase())) {
+      used.add(name.toLowerCase());
+      return name;
+    }
 
     const dotIdx = name.lastIndexOf(".");
-    if (dotIdx <= 0) return `${name}_${prev + 1}`;
-    const stem = name.slice(0, dotIdx);
-    const ext = name.slice(dotIdx);
-    const candidate = `${stem}_${prev + 1}${ext}`;
-    used.set(candidate.toLowerCase(), 1);
+    const stem = dotIdx > 0 ? name.slice(0, dotIdx) : name;
+    const ext = dotIdx > 0 ? name.slice(dotIdx) : "";
+    let n = 2;
+    let candidate = `${stem}_${n}${ext}`;
+    while (used.has(candidate.toLowerCase())) {
+      n++;
+      candidate = `${stem}_${n}${ext}`;
+    }
+    used.add(candidate.toLowerCase());
     return candidate;
   });
 }
@@ -285,23 +289,13 @@ export function renderCompleteStudioPhotoToCanvas(params: {
   gradedCanvas.width = workW;
   gradedCanvas.height = workH;
 
-  if (params.useAiEnhanced && params.aiEnhancedCanvas && viewMode !== "mask_overlay") {
+  const effectivePreFrameMode: PhotoPreviewViewMode = viewMode === "split" ? "edited" : viewMode;
+
+  if (params.useAiEnhanced && params.aiEnhancedCanvas && effectivePreFrameMode !== "mask_overlay") {
     const gCtx = gradedCanvas.getContext("2d");
     if (gCtx) {
-      if (viewMode === "original") {
+      if (effectivePreFrameMode === "original") {
         gCtx.drawImage(params.sourceCanvas, 0, 0, workW, workH);
-      } else if (viewMode === "split") {
-        // Left side = original raw photo, Right side = Gemini AI Studio Pro result!
-        gCtx.drawImage(params.aiEnhancedCanvas, 0, 0, workW, workH);
-        const splitPx = Math.max(0, Math.min(workW, Math.round(splitX * workW)));
-        if (splitPx > 0) {
-          gCtx.save();
-          gCtx.beginPath();
-          gCtx.rect(0, 0, splitPx, workH);
-          gCtx.clip();
-          gCtx.drawImage(params.sourceCanvas, 0, 0, workW, workH);
-          gCtx.restore();
-        }
       } else {
         // Apply any user fine-tuning exposure/contrast/vibrance tweaks cleanly or copy direct AI result
         const hasManualColorTrim =
@@ -351,8 +345,8 @@ export function renderCompleteStudioPhotoToCanvas(params: {
       workH,
       params.masks,
       params.settings,
-      viewMode,
-      splitX,
+      effectivePreFrameMode,
+      0.5,
     );
   }
 
@@ -376,9 +370,38 @@ export function renderCompleteStudioPhotoToCanvas(params: {
     tCtx?.drawImage(gradedCanvas, 0, 0, workW, workH);
   }
 
-  // Release scratch canvas immediately
+  // Release scratch graded canvas immediately
   gradedCanvas.width = 1;
   gradedCanvas.height = 1;
+
+  // Apply Before/After split AFTER framing so the vertical seam stays perfectly upright & aligned with the HTML handle!
+  if (viewMode === "split") {
+    const splitPx = Math.max(0, Math.min(outW, Math.round(splitX * outW)));
+    const tCtx = params.targetCanvas.getContext("2d");
+    if (tCtx && splitPx > 0) {
+      const origScratch = document.createElement("canvas");
+      if (params.extras?.framing) {
+        drawFramedCanvas(
+          params.sourceCanvas,
+          origScratch,
+          params.extras.framing,
+          params.maxLongEdge,
+        );
+      } else {
+        origScratch.width = outW;
+        origScratch.height = outH;
+        origScratch.getContext("2d")?.drawImage(params.sourceCanvas, 0, 0, outW, outH);
+      }
+      tCtx.save();
+      tCtx.beginPath();
+      tCtx.rect(0, 0, splitPx, outH);
+      tCtx.clip();
+      tCtx.drawImage(origScratch, 0, 0, outW, outH);
+      tCtx.restore();
+      origScratch.width = 1;
+      origScratch.height = 1;
+    }
+  }
 
   // Draw crisp vector overlays (License Plate Privacy Cover & Corner Dealership Badge)
   if (params.extras && viewMode !== "original" && viewMode !== "mask_overlay") {

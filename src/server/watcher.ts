@@ -154,24 +154,12 @@ export async function runCatalogWatchCycle(options?: {
     };
   }
 
-  const persisted = await readPersistedWatcherState();
-  const settings = await readSettings();
   const mode = options?.mode || "watch_new";
-  const strictNoTentOnly =
-    options?.strictNoTentOnly !== undefined
-      ? options.strictNoTentOnly
-      : persisted.config.strictNoTentOnly;
-  const maxPages =
-    options?.maxPages !== undefined
-      ? options.maxPages
-      : persisted.config.scanAllPages
-        ? 60
-        : 3;
-
+  // Acquire running lock synchronously BEFORE any await to prevent concurrent watcher runs
   liveRuntime = {
     running: true,
     currentPage: 0,
-    totalPages: persisted.totalPages || 0,
+    totalPages: liveRuntime.totalPages || 0,
     progress: 3,
     message:
       mode === "full_all_pages"
@@ -182,6 +170,24 @@ export async function runCatalogWatchCycle(options?: {
   const newEvents: CatalogWatcherEvent[] = [];
 
   try {
+    const persisted = await readPersistedWatcherState();
+    const settings = await readSettings();
+    const strictNoTentOnly =
+      options?.strictNoTentOnly !== undefined
+        ? options.strictNoTentOnly
+        : persisted.config.strictNoTentOnly;
+    const maxPages =
+      options?.maxPages !== undefined
+        ? options.maxPages
+        : persisted.config.scanAllPages
+          ? 60
+          : 3;
+
+    liveRuntime = {
+      ...liveRuntime,
+      totalPages: persisted.totalPages || liveRuntime.totalPages || 0,
+    };
+
     const result = await scanIsAutoInventory({
       dealerUrl: options?.dealerUrl || settings.dealerUrl,
       proxyUrl: options?.proxyUrl !== undefined ? options.proxyUrl : settings.mobileBgProxyUrl,
@@ -230,6 +236,7 @@ export async function runCatalogWatchCycle(options?: {
       },
       onPageCheckpoint: async (cp) => {
         const latest = await readPersistedWatcherState();
+        const drainedEvents = newEvents.splice(0, newEvents.length);
         await savePersistedWatcherState({
           ...latest,
           lastRunPagesCrawled: cp.pageNumber,
@@ -237,7 +244,7 @@ export async function runCatalogWatchCycle(options?: {
           lastRunNewImported: cp.newlyImportedCount,
           lastRunSkippedTent: cp.skippedUnderTentCount,
           screenedListings: cp.updatedScreenedCache,
-          recentEvents: [...newEvents, ...(latest.recentEvents || [])].slice(0, 60),
+          recentEvents: [...drainedEvents, ...(latest.recentEvents || [])].slice(0, 60),
         });
       },
     });

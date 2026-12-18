@@ -89,14 +89,15 @@ const FRAGMENT_SHADER_SRC = `
     return clamp(mix(lo, hi, step(vec3(0.0031308), clamped)), 0.0, 1.0);
   }
 
-  // Smooth linear-light shoulder rolloff: preserves [0..0.75] 1:1 and maps 1.0 -> 1.0 at 0EV
-  // while smoothly compressing >1.0 super-white specular highlights without hue shifts.
+  // Smooth C2 linear-light shoulder rolloff: preserves [0..knee] 1:1 while smoothly
+  // compressing >knee super-white specular highlights asymptotically toward 1.0 without hard-clipping.
   vec3 rolloffSuperWhitesLinear(vec3 lin, float filmicAmt) {
     vec3 pos = max(lin, vec3(0.0));
-    float k = 0.28 + 0.52 * clamp(filmicAmt, 0.0, 1.0);
-    vec3 excessAboveOne = max(pos - vec3(1.0), vec3(0.0));
-    vec3 compressed = pos / (vec3(1.0) + k * excessAboveOne);
-    return clamp(mix(pos, compressed, step(vec3(0.78), pos)), 0.0, 1.0);
+    float knee = 0.92 - 0.04 * clamp(filmicAmt, 0.0, 1.0);
+    float headroom = max(0.04, 1.0 - knee);
+    vec3 u = max(pos - vec3(knee), vec3(0.0)) / headroom;
+    vec3 compressed = vec3(knee) + headroom * (u * inversesqrt(vec3(1.0) + u * u));
+    return clamp(mix(pos, compressed, step(vec3(knee), pos)), 0.0, 1.0);
   }
 
   // Zero-crush Naka-Rushton anchored S-contrast curve:
@@ -268,6 +269,9 @@ export class WebGlColorGrader {
   private canvas: HTMLCanvasElement;
   private gl: WebGLRenderingContext | null = null;
   private program: WebGLProgram | null = null;
+  private vertexShader: WebGLShader | null = null;
+  private fragmentShader: WebGLShader | null = null;
+  private vertexBuffer: WebGLBuffer | null = null;
   private texture: WebGLTexture | null = null;
   private uniforms: Record<string, WebGLUniformLocation | null> = {};
   public readonly ready: boolean = false;
@@ -298,6 +302,11 @@ export class WebGlColorGrader {
       if (dbg) {
         const rendererStr = String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || "");
         if (/SwiftShader|llvmpipe|Software Rasterizer|Basic Render Driver/i.test(rendererStr)) {
+          try {
+            gl.getExtension("WEBGL_lose_context")?.loseContext();
+          } catch {}
+          this.canvas.width = 1;
+          this.canvas.height = 1;
           return;
         }
       }
@@ -305,15 +314,26 @@ export class WebGlColorGrader {
 
       const vs = this.compileShader(gl, gl.VERTEX_SHADER, VERTEX_SHADER_SRC);
       const fs = this.compileShader(gl, gl.FRAGMENT_SHADER, FRAGMENT_SHADER_SRC);
-      if (!vs || !fs) return;
+      if (!vs || !fs) {
+        if (vs) gl.deleteShader(vs);
+        if (fs) gl.deleteShader(fs);
+        this.dispose();
+        return;
+      }
+      this.vertexShader = vs;
+      this.fragmentShader = fs;
 
       const prog = gl.createProgram();
-      if (!prog) return;
+      if (!prog) {
+        this.dispose();
+        return;
+      }
       gl.attachShader(prog, vs);
       gl.attachShader(prog, fs);
       gl.linkProgram(prog);
       if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
         gl.deleteProgram(prog);
+        this.dispose();
         return;
       }
       this.program = prog;
@@ -327,6 +347,7 @@ export class WebGlColorGrader {
          1,  1, 1, 0,
       ]);
       const buf = gl.createBuffer();
+      this.vertexBuffer = buf;
       gl.bindBuffer(gl.ARRAY_BUFFER, buf);
       gl.bufferData(gl.ARRAY_BUFFER, verts, gl.STATIC_DRAW);
 
@@ -535,15 +556,51 @@ export class WebGlColorGrader {
   }
 
   public dispose(): void {
-    if (this.gl && this.texture) {
-      this.gl.deleteTexture(this.texture);
-    }
-    if (this.gl && this.program) {
-      this.gl.deleteProgram(this.program);
+    const gl = this.gl;
+    if (gl) {
+      if (this.texture) {
+        try {
+          gl.deleteTexture(this.texture);
+        } catch {}
+      }
+      if (this.vertexBuffer) {
+        try {
+          gl.deleteBuffer(this.vertexBuffer);
+        } catch {}
+      }
+      if (this.program) {
+        try {
+          gl.deleteProgram(this.program);
+        } catch {}
+      }
+      if (this.vertexShader) {
+        try {
+          gl.deleteShader(this.vertexShader);
+        } catch {}
+      }
+      if (this.fragmentShader) {
+        try {
+          gl.deleteShader(this.fragmentShader);
+        } catch {}
+      }
+      try {
+        gl.getExtension("WEBGL_lose_context")?.loseContext();
+      } catch {}
     }
     this.gl = null;
     this.program = null;
+    this.vertexShader = null;
+    this.fragmentShader = null;
+    this.vertexBuffer = null;
     this.texture = null;
+    this.canvas.width = 1;
+    this.canvas.height = 1;
+    if (this.videoStageCanvas) {
+      this.videoStageCanvas.width = 1;
+      this.videoStageCanvas.height = 1;
+      this.videoStageCanvas = null;
+      this.videoStageCtx = null;
+    }
   }
 }
 
@@ -593,11 +650,13 @@ export function applyColorGradeCpuFallback(
     return cl <= 0.0031308 ? cl * 12.92 : clamp01(1.055 * Math.pow(cl, 1 / 2.4) - 0.055);
   };
   const filmicAmt = clamp01(grade.filmicScurve);
-  const rollK = 0.28 + 0.52 * filmicAmt;
+  const rollKnee = 0.92 - 0.04 * filmicAmt;
+  const rollHeadroom = Math.max(0.04, 1 - rollKnee);
   const rolloffLin = (v: number) => {
-    if (v <= 0) return 0;
-    if (v <= 1) return v;
-    return clamp01(v / (1 + rollK * (v - 1)));
+    const pos = Math.max(0, v);
+    if (pos <= rollKnee) return pos;
+    const u = (pos - rollKnee) / rollHeadroom;
+    return clamp01(rollKnee + rollHeadroom * (u / Math.sqrt(1 + u * u)));
   };
 
   const effContrast = Math.max(0.65, Math.min(1.65, grade.contrast * (1 + 0.075 * filmicAmt)));

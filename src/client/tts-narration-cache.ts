@@ -108,7 +108,11 @@ function openDb(): Promise<IDBDatabase | null> {
 
 export async function loadCachedNarration(key: string): Promise<CachedNarration | null> {
   const mem = memoryCache.get(key);
-  if (mem) return mem;
+  if (mem) {
+    memoryCache.delete(key);
+    memoryCache.set(key, mem);
+    return mem;
+  }
   const db = await openDb();
   if (!db) return null;
   try {
@@ -134,7 +138,12 @@ export async function loadCachedNarration(key: string): Promise<CachedNarration 
       timedSegments: Array.isArray(rec.timedSegments) ? rec.timedSegments : [],
       savedAt: Number(rec.savedAt || Date.now()),
     };
+    memoryCache.delete(key);
     memoryCache.set(key, entry);
+    if (memoryCache.size > 8) {
+      const firstKey = memoryCache.keys().next().value;
+      if (firstKey && firstKey !== key) memoryCache.delete(firstKey);
+    }
     return entry;
   } finally {
     try {
@@ -144,6 +153,7 @@ export async function loadCachedNarration(key: string): Promise<CachedNarration 
 }
 
 export async function saveCachedNarration(key: string, entry: CachedNarration): Promise<void> {
+  memoryCache.delete(key);
   memoryCache.set(key, entry);
   if (memoryCache.size > 8) {
     const firstKey = memoryCache.keys().next().value;
@@ -167,13 +177,29 @@ export async function saveCachedNarration(key: string, entry: CachedNarration): 
           },
           key,
         );
-        // Evict oldest entries beyond MAX_ENTRIES so the cache never bloats iOS storage
-        const keysReq = store.getAllKeys();
-        keysReq.onsuccess = () => {
-          const keys = keysReq.result || [];
-          if (keys.length > MAX_ENTRIES) {
-            for (const k of keys.slice(0, keys.length - MAX_ENTRIES)) {
-              if (k !== key) store.delete(k);
+        // Evict oldest entries by `savedAt` (not lexicographical hash order) beyond MAX_ENTRIES
+        const entries: Array<{ key: IDBValidKey; savedAt: number }> = [];
+        const curReq = store.openCursor();
+        curReq.onsuccess = () => {
+          const cursor = curReq.result;
+          if (cursor) {
+            entries.push({
+              key: cursor.key,
+              savedAt: Number((cursor.value as { savedAt?: number } | undefined)?.savedAt || 0),
+            });
+            cursor.continue();
+            return;
+          }
+          if (entries.length > MAX_ENTRIES) {
+            entries.sort((a, b) => a.savedAt - b.savedAt);
+            const toDelete = entries.length - MAX_ENTRIES;
+            let deleted = 0;
+            for (const item of entries) {
+              if (deleted >= toDelete) break;
+              if (item.key !== key) {
+                store.delete(item.key);
+                deleted++;
+              }
             }
           }
         };

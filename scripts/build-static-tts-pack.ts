@@ -268,9 +268,9 @@ async function main() {
     }
   }
 
-  // Collect all pending cars and deduplicate their missing unique clip texts into one flat worker queue
+  // Deduplicate missing clips by normalized spoken text so parallel workers never race on the same hash file!
   const pendingCars: Array<{ car: CarListing; texts: string[] }> = [];
-  const uniqueTextsSet = new Set<string>();
+  const rawTextsBySpoken = new Map<string, string[]>();
 
   for (const car of cars) {
     const texts = Array.from(
@@ -292,34 +292,42 @@ async function main() {
     pendingCars.push({ car, texts });
     for (const t of texts) {
       if (!existingClipByText.has(t)) {
-        uniqueTextsSet.add(t);
+        const spokenKey = buildSingleTextDisplayToSpokenMap(t).unifiedSpokenText;
+        const bucket = rawTextsBySpoken.get(spokenKey);
+        if (bucket) {
+          if (!bucket.includes(t)) bucket.push(t);
+        } else {
+          rawTextsBySpoken.set(spokenKey, [t]);
+        }
       }
     }
   }
 
-  const uniqueQueue = Array.from(uniqueTextsSet);
+  const uniqueSpokenQueue = Array.from(rawTextsBySpoken.values());
   const clipByText = new Map<string, PrebundledTtsClip>(existingClipByText);
   console.log(
-    `[tts-pack] Processing ${pendingCars.length} cars (${uniqueQueue.length} newly needed unique clips) with 16 parallel workers...`,
+    `[tts-pack] Processing ${pendingCars.length} cars (${uniqueSpokenQueue.length} newly needed unique spoken clips) with 16 parallel workers...`,
   );
 
   let nextIdx = 0;
   let completed = 0;
-  const workerCount = Math.min(16, Math.max(1, uniqueQueue.length));
+  const workerCount = Math.min(16, Math.max(1, uniqueSpokenQueue.length));
 
-  if (uniqueQueue.length > 0) {
+  if (uniqueSpokenQueue.length > 0) {
     await Promise.all(
       Array.from({ length: workerCount }, async () => {
         while (true) {
           const idx = nextIdx++;
-          if (idx >= uniqueQueue.length) break;
-          const txt = uniqueQueue[idx];
-          const clip = await synthesizeStudioBorislavPackClip(txt, cacheDir);
-          clipByText.set(txt, clip);
+          if (idx >= uniqueSpokenQueue.length) break;
+          const groupTexts = uniqueSpokenQueue[idx];
+          const clip = await synthesizeStudioBorislavPackClip(groupTexts[0], cacheDir);
+          for (const rawTxt of groupTexts) {
+            clipByText.set(rawTxt, clip);
+          }
           completed++;
-          if (completed % 40 === 0 || completed === uniqueQueue.length) {
+          if (completed % 40 === 0 || completed === uniqueSpokenQueue.length) {
             console.log(
-              `[tts-pack]   ✔ Synthesized/loaded ${completed}/${uniqueQueue.length} unique BorislavNeural clips`,
+              `[tts-pack]   ✔ Synthesized/loaded ${completed}/${uniqueSpokenQueue.length} unique BorislavNeural clips`,
             );
           }
         }

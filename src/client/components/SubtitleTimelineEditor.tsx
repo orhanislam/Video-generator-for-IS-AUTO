@@ -72,8 +72,10 @@ interface ActiveDragState {
   lastClientX: number;
   origStartSec: number;
   origEndSec: number;
+  origPlayheadSec: number;
   origCues: PresenterSubtitleCue[];
   origCallouts: PresenterCallout[];
+  latestCues?: PresenterSubtitleCue[];
   hasMoved: boolean;
 }
 
@@ -416,12 +418,13 @@ export const SubtitleTimelineEditor: React.FC<SubtitleTimelineEditorProps> = ({
           cueId: drag.targetId,
           targetStartSec: targetStart,
           durationSec: safeDurationRef.current,
-          playheadSec: currentTimeRef.current,
+          playheadSec: drag.origPlayheadSec,
           snapThresholdSec,
           rippleFollowing: rippleModeRef.current,
           sortByTime: true,
         });
         if (result.movedCue) {
+          drag.latestCues = result.cues;
           onCuesChange(result.cues);
           setDragVisual({
             targetId: drag.targetId,
@@ -446,11 +449,12 @@ export const SubtitleTimelineEditor: React.FC<SubtitleTimelineEditorProps> = ({
           edge,
           targetTimeSec: targetTime,
           durationSec: safeDurationRef.current,
-          playheadSec: currentTimeRef.current,
+          playheadSec: drag.origPlayheadSec,
           snapThresholdSec,
           sortByTime: true,
         });
         if (result.resizedCue) {
+          drag.latestCues = result.cues;
           onCuesChange(result.cues);
           setDragVisual({
             targetId: drag.targetId,
@@ -554,7 +558,7 @@ export const SubtitleTimelineEditor: React.FC<SubtitleTimelineEditorProps> = ({
     if (drag.kind === "move-cue" || drag.kind === "resize-start" || drag.kind === "resize-end") {
       if (drag.hasMoved) {
         // Commit a single clean Undo snapshot for the completed drag gesture
-        onCuesChange(cuesRef.current, { recordUndoFrom: drag.origCues });
+        onCuesChange(drag.latestCues ?? cuesRef.current, { recordUndoFrom: drag.origCues });
         onScrubEnd?.();
       } else {
         // Clean tap/click without dragging -> select tab & seek playhead straight to its start!
@@ -628,6 +632,7 @@ export const SubtitleTimelineEditor: React.FC<SubtitleTimelineEditorProps> = ({
       lastClientX: e.clientX,
       origStartSec,
       origEndSec,
+      origPlayheadSec: currentTimeRef.current,
       origCues: cuesRef.current,
       origCallouts: calloutsRef.current,
       hasMoved: kind === "scrub-ruler",

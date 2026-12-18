@@ -179,8 +179,8 @@ export function estimateFramePairSimilarityMotion(
     };
   }
 
-  const patchHalf = clamp(options?.patchHalf ?? Math.round(minDim * 0.055), 4, 7);
-  const maxSearch = clamp(options?.maxSearchPx ?? Math.round(minDim * 0.14), 8, 22);
+  const patchHalf = clamp(options?.patchHalf ?? Math.round(minDim * 0.055), 3, 7);
+  const maxSearch = clamp(options?.maxSearchPx ?? Math.round(minDim * 0.14), 5, 22);
   const margin = patchHalf + maxSearch + 2;
   if (width <= margin * 2 + 4 || height <= margin * 2 + 4) {
     return {

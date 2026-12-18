@@ -42,6 +42,11 @@ import {
 } from "../shared/presenter-video-engine.js";
 import type { RenderedVideoJob, VideoAspectRatio } from "../shared/types.js";
 import {
+  assertSafeIdToken,
+  escapeFfmpegFilterPathValue,
+  resolvePathInsideDir,
+} from "./security.js";
+import {
   computeFileSha256,
   DATA_DIR,
   ensureDataDirs,
@@ -103,8 +108,53 @@ export interface PresenterRenderJobState {
   completedAt?: number;
 }
 
+const PRESENTER_SESSION_TTL_MS = 6 * 60 * 60 * 1000;
+const PRESENTER_JOB_TTL_MS = 12 * 60 * 60 * 1000;
+const MAX_PRESENTER_SESSIONS = 24;
+const MAX_PRESENTER_RENDER_JOBS = 60;
+
 const presenterSessions = new Map<string, PresenterSessionRecord>();
 const presenterRenderJobs = new Map<string, PresenterRenderJobState>();
+
+async function pruneStalePresenterState(): Promise<void> {
+  const now = Date.now();
+  const activeJobSessionIds = new Set<string>();
+  for (const job of presenterRenderJobs.values()) {
+    if (job.status === "queued" || job.status === "processing") {
+      activeJobSessionIds.add(job.sessionId);
+    }
+  }
+
+  // Prune expired or excess sessions (deleting their staging directories on disk)
+  const sessionsOldestFirst = Array.from(presenterSessions.entries()).sort(
+    (a, b) => a[1].createdAt - b[1].createdAt,
+  );
+  const resolvedBase = path.resolve(PRESENTER_SESSIONS_DIR);
+  for (const [sid, rec] of sessionsOldestFirst) {
+    if (activeJobSessionIds.has(sid)) continue;
+    const expired = now - rec.createdAt > PRESENTER_SESSION_TTL_MS;
+    const overLimit = presenterSessions.size > MAX_PRESENTER_SESSIONS;
+    if (!expired && !overLimit) break;
+    presenterSessions.delete(sid);
+    const sessionDir = path.resolve(path.dirname(rec.sourcePath));
+    if (sessionDir.startsWith(resolvedBase + path.sep)) {
+      await fs.rm(sessionDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
+  // Prune expired or excess completed/failed render job records
+  const jobsOldestFirst = Array.from(presenterRenderJobs.entries()).sort(
+    (a, b) => (a[1].completedAt || a[1].createdAt) - (b[1].completedAt || b[1].createdAt),
+  );
+  for (const [jid, job] of jobsOldestFirst) {
+    if (job.status === "queued" || job.status === "processing") continue;
+    const refTs = job.completedAt || job.createdAt;
+    const expired = now - refTs > PRESENTER_JOB_TTL_MS;
+    const overLimit = presenterRenderJobs.size > MAX_PRESENTER_RENDER_JOBS;
+    if (!expired && !overLimit) break;
+    presenterRenderJobs.delete(jid);
+  }
+}
 
 let cachedFfmpegFilters: Set<string> | null = null;
 
@@ -460,6 +510,7 @@ export async function createPresenterVideoSession(params: {
     throw new Error("Каченият видео файл е празен или повреден.");
   }
   await ensureDataDirs();
+  await pruneStalePresenterState().catch(() => {});
   const sessionId = `pres_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
   const sessionDir = path.join(PRESENTER_SESSIONS_DIR, sessionId);
   await fs.mkdir(sessionDir, { recursive: true });
@@ -467,12 +518,18 @@ export async function createPresenterVideoSession(params: {
   const ext = sanitizeExt(params.filenameHint);
   const safeName = (params.filenameHint || `presenter${ext}`).replace(/[^\p{L}\p{N}._-]+/gu, "_");
   const sourcePath = path.join(sessionDir, `source${ext}`);
-  await fs.writeFile(sourcePath, params.bytes);
 
-  const diagnostics = await diagnosePresenterVideoFile(
-    sourcePath,
-    params.aspectRatio || "9:16",
-  );
+  let diagnostics: PresenterVideoDiagnostics;
+  try {
+    await fs.writeFile(sourcePath, params.bytes);
+    diagnostics = await diagnosePresenterVideoFile(
+      sourcePath,
+      params.aspectRatio || "9:16",
+    );
+  } catch (err) {
+    await fs.rm(sessionDir, { recursive: true, force: true }).catch(() => {});
+    throw err;
+  }
 
   const rec: PresenterSessionRecord = {
     sessionId,
@@ -483,6 +540,7 @@ export async function createPresenterVideoSession(params: {
     diagnostics,
   };
   presenterSessions.set(sessionId, rec);
+  void pruneStalePresenterState().catch(() => {});
   return rec;
 }
 
@@ -542,6 +600,7 @@ async function transcribeServerChunkWithGemini(params: {
       const res = await fetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: AbortSignal.timeout(90_000),
         body: JSON.stringify({
           contents: [
             {
@@ -1359,6 +1418,30 @@ export interface StandalonePresenterRenderOutput {
   skippedEditsBg: string[];
 }
 
+/**
+ * Builds an FFmpeg zscale+tonemap HDR->SDR BT.709 filter chain with explicit input & output
+ * colorspace metadata so 10-bit or HLG/PQ streams with unspecified primaries/matrix never crash
+ * libzimg with `code 3074: no path between colorspaces`.
+ */
+export function buildPresenterHdrTonemapFilter(diag: {
+  colorTransfer?: string;
+  colorPrimaries?: string;
+}): string {
+  const ct = String(diag.colorTransfer || "").toLowerCase();
+  const cp = String(diag.colorPrimaries || "").toLowerCase();
+  const inTrc = ct.includes("smpte2084")
+    ? "smpte2084"
+    : ct.includes("arib-std-b67")
+      ? "arib-std-b67"
+      : ct.includes("bt709") || ct.includes("iec61966")
+        ? "bt709"
+        : "arib-std-b67";
+  const isBt709Primaries = cp.includes("bt709");
+  const inPrim = isBt709Primaries ? "bt709" : "bt2020";
+  const inMatrix = isBt709Primaries ? "bt709" : "bt2020nc";
+  return `zscale=pin=${inPrim}:min=${inMatrix}:tin=${inTrc}:p=${inPrim}:m=${inMatrix}:t=linear:npl=100,format=gbrpf32le,tonemap=tonemap=hable:desat=0,zscale=p=bt709:t=bt709:m=bt709:r=tv`;
+}
+
 export async function renderStandaloneServerPresenterJob(params: {
   jobId: string;
   sessionId?: string;
@@ -1380,7 +1463,7 @@ export async function renderStandaloneServerPresenterJob(params: {
     ...DEFAULT_PRESENTER_EDIT_OPTIONS,
     ...(params.options || {}),
   };
-  const jobId = params.jobId;
+  const jobId = assertSafeIdToken(params.jobId, "jobId");
   const createdAt = params.createdAt ?? Date.now();
   const carTitle = (
     options.carTitle ||
@@ -1388,10 +1471,8 @@ export async function renderStandaloneServerPresenterJob(params: {
     "IS AUTO Презентация"
   ).trim();
 
-  const workDir = path.join(
-    params.workRootDir || path.dirname(params.sourceFilePath),
-    `render_${jobId}`,
-  );
+  const workRoot = path.resolve(params.workRootDir || path.dirname(params.sourceFilePath));
+  const workDir = resolvePathInsideDir(workRoot, `render_${jobId}`);
 
   try {
     await ensureDataDirs();
@@ -1410,17 +1491,22 @@ export async function renderStandaloneServerPresenterJob(params: {
 
     // Cloud Auto-Transcription: if cues are empty but subtitlesEnabled is on and server has GEMINI_API_KEY,
     // automatically generate Neural CTC (ms) synchronized Bulgarian subtitles right on the 24/7 server!
+    const serverSettings = await readSettings().catch(() => null);
+    const resolvedGeminiKey = sanitizeGeminiApiKey(
+      serverSettings?.geminiApiKey || process.env.GEMINI_API_KEY,
+    );
     if (
       activeCues.length === 0 &&
       options.subtitlesEnabled &&
       diag.hasAudio &&
-      sanitizeGeminiApiKey(process.env.GEMINI_API_KEY)
+      resolvedGeminiKey
     ) {
       params.onProgress?.(14, "✨ AI генерира Neural CTC (ms) БГ субтитри на 24/7 сървъра...");
       try {
         const tr = await transcribePresenterFileWithGemini({
           sourcePath: params.sourceFilePath,
           durationSec: diag.durationSec,
+          geminiApiKey: resolvedGeminiKey,
           carTitle: options.carTitle,
           carPriceText: options.carPriceText,
           maxWordsPerCue: options.maxWordsPerCue,
@@ -1616,9 +1702,7 @@ export async function renderStandaloneServerPresenterJob(params: {
     // HDR -> SDR BT.709 Tonemapping ONLY if HDR
     if (effective.hdrTonemap) {
       if (filters.has("zscale") && filters.has("tonemap")) {
-        videoFilters.push(
-          "zscale=t=linear:npl=100,format=gbrpf32le,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv",
-        );
+        videoFilters.push(buildPresenterHdrTonemapFilter(diag));
       } else {
         videoFilters.push("eq=gamma=1.06:contrast=1.04:saturation=1.05");
       }
@@ -1627,7 +1711,8 @@ export async function renderStandaloneServerPresenterJob(params: {
     // Face-Safe 2-Pass Stabilization ONLY if shake detected or explicitly enabled
     if (effective.stabilize && filters.has("vidstabdetect") && filters.has("vidstabtransform")) {
       params.onProgress?.(36, "Анализ и Face-Safe стабилизация (≤10% кроп)...");
-      const trfPath = path.join(workDir, "face_safe_stab.trf");
+      const trfPath = resolvePathInsideDir(workDir, "face_safe_stab.trf");
+      const safeTrf = escapeFfmpegFilterPathValue(trfPath);
       await execFileAsync(
         "ffmpeg",
         [
@@ -1638,7 +1723,7 @@ export async function renderStandaloneServerPresenterJob(params: {
           workingVideoPath,
           "-an",
           "-vf",
-          `scale=${outW}:${outH}:force_original_aspect_ratio=increase,crop=${outW}:${outH},vidstabdetect=shakiness=6:accuracy=12:stepsize=6:result='${trfPath.replace(/'/g, "\\'")}'`,
+          `scale=${outW}:${outH}:force_original_aspect_ratio=increase,crop=${outW}:${outH},vidstabdetect=shakiness=6:accuracy=12:stepsize=6:result='${safeTrf}'`,
           "-f",
           "null",
           "-",
@@ -1646,7 +1731,7 @@ export async function renderStandaloneServerPresenterJob(params: {
         { maxBuffer: 16 * 1024 * 1024 },
       );
       videoFilters.push(
-        `vidstabtransform=input='${trfPath.replace(/'/g, "\\'")}':smoothing=18:optzoom=2:zoomspeed=0.15:maxangle=0.044:interpol=bicubic`,
+        `vidstabtransform=input='${safeTrf}':smoothing=18:optzoom=2:zoomspeed=0.15:maxangle=0.044:interpol=bicubic`,
       );
       if (filters.has("cas")) {
         videoFilters.push("cas=strength=0.16");
@@ -1704,9 +1789,9 @@ export async function renderStandaloneServerPresenterJob(params: {
       74,
       `Финално кодиране ${outW}×${outH} @ ${targetFps} FPS H.264 High (CRF ${outputSpec.ffmpegCrf}) + AAC ${outputSpec.audioBitrateKbps}kbps...`,
     );
-    const finalMp4Path = path.join(RENDERS_DIR, `${jobId}.mp4`);
-    const finalCoverPath = path.join(RENDERS_DIR, `${jobId}_cover.jpg`);
-    const finalSrtPath = path.join(RENDERS_DIR, `${jobId}.srt`);
+    const finalMp4Path = resolvePathInsideDir(RENDERS_DIR, `${jobId}.mp4`);
+    const finalCoverPath = resolvePathInsideDir(RENDERS_DIR, `${jobId}_cover.jpg`);
+    const finalSrtPath = resolvePathInsideDir(RENDERS_DIR, `${jobId}.srt`);
 
     const ffmpegArgs: string[] = ["-hide_banner", "-v", "error", "-y", "-i", workingVideoPath];
     if (overlayConcatPath) {

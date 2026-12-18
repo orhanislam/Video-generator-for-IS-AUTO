@@ -21,6 +21,11 @@ import type {
 } from "../src/client/github-cloud-render-client.js";
 import { renderStandaloneServerClipJob } from "../src/server/clip-director-server-renderer.js";
 import { renderStandaloneServerPresenterJob } from "../src/server/presenter-video-processor.js";
+import {
+  assertSafeIdToken,
+  assertSafeMediaExt,
+  resolvePathInsideDir,
+} from "../src/server/security.js";
 import { renderCarCommercialVideo } from "../src/server/video-renderer.js";
 import {
   CLOUD_QUEUE_NTFY_TOPIC,
@@ -57,7 +62,7 @@ async function reassembleSlotParts(
   const outHandle = await fs.open(destPath, "w");
   try {
     for (const relPart of partPaths) {
-      const partFull = path.join(stagingDir, relPart);
+      const partFull = resolvePathInsideDir(stagingDir, relPart);
       const bytes = await fs.readFile(partFull);
       await outHandle.write(bytes);
     }
@@ -149,13 +154,14 @@ async function packageRenderedMp4IntoVault(
   vaultDir: string,
   jobId: string,
 ): Promise<string[]> {
+  const safeJobId = assertSafeIdToken(jobId, "jobId");
   const stat = await fs.stat(srcMp4Path);
-  const jobVaultDir = path.join(vaultDir, "jobs", jobId);
+  const jobVaultDir = resolvePathInsideDir(path.join(vaultDir, "jobs"), safeJobId);
   await fs.mkdir(jobVaultDir, { recursive: true });
 
   if (stat.size <= MAX_SINGLE_VAULT_FILE_BYTES) {
-    const rel = `jobs/${jobId}/video.mp4`;
-    await fs.copyFile(srcMp4Path, path.join(vaultDir, rel));
+    const rel = `jobs/${safeJobId}/video.mp4`;
+    await fs.copyFile(srcMp4Path, resolvePathInsideDir(vaultDir, rel));
     return [rel];
   }
 
@@ -167,8 +173,8 @@ async function packageRenderedMp4IntoVault(
     const buf = Buffer.allocUnsafe(4 * 1024 * 1024);
     while (offset < stat.size) {
       const partTargetLen = Math.min(VAULT_PART_CHUNK_BYTES, stat.size - offset);
-      const rel = `jobs/${jobId}/video.mp4.part${String(partIdx).padStart(3, "0")}`;
-      const partFull = path.join(vaultDir, rel);
+      const rel = `jobs/${safeJobId}/video.mp4.part${String(partIdx).padStart(3, "0")}`;
+      const partFull = resolvePathInsideDir(vaultDir, rel);
       const outHandle = await fs.open(partFull, "w");
       try {
         let writtenInPart = 0;
@@ -232,10 +238,17 @@ async function pruneAndSaveVaultIndex(
   index.jobs.sort((a, b) => (b.completedAt || 0) - (a.completedAt || 0));
   const kept = index.jobs.slice(0, MAX_VAULT_JOBS_RETAINED);
   const removed = index.jobs.slice(MAX_VAULT_JOBS_RETAINED);
+  const jobsRoot = path.join(vaultDir, "jobs");
 
   for (const oldJob of removed) {
     if (!oldJob.jobId) continue;
-    const oldDir = path.join(vaultDir, "jobs", oldJob.jobId);
+    let safeOldId: string;
+    try {
+      safeOldId = assertSafeIdToken(oldJob.jobId, "oldJob.jobId");
+    } catch {
+      continue;
+    }
+    const oldDir = resolvePathInsideDir(jobsRoot, safeOldId);
     await fs.rm(oldDir, { recursive: true, force: true }).catch(() => {});
   }
 
@@ -262,7 +275,7 @@ export async function publishCompletedServerJobToVault(params: {
   skippedEditsBg?: string[];
 }): Promise<RenderedVideoJob> {
   const { completedJob, vaultDir } = params;
-  const jobId = params.jobIdOverride || completedJob.id;
+  const jobId = assertSafeIdToken(params.jobIdOverride || completedJob.id, "jobId");
   if (!completedJob.videoFilePath || !fsSync.existsSync(completedJob.videoFilePath)) {
     throw new Error("Рендерът завърши, но изходният MP4 файл не беше открит.");
   }
@@ -276,7 +289,7 @@ export async function publishCompletedServerJobToVault(params: {
   let coverRelPath: string | undefined;
   if (completedJob.coverFilePath && fsSync.existsSync(completedJob.coverFilePath)) {
     coverRelPath = `jobs/${jobId}/cover.jpg`;
-    await fs.copyFile(completedJob.coverFilePath, path.join(vaultDir, coverRelPath));
+    await fs.copyFile(completedJob.coverFilePath, resolvePathInsideDir(vaultDir, coverRelPath));
   }
 
   const sanitizedJob: RenderedVideoJob = {
@@ -306,7 +319,7 @@ export async function publishCompletedServerJobToVault(params: {
     publishedAt: Date.now(),
   };
 
-  const jobRecordPath = path.join(vaultDir, "jobs", jobId, "job.json");
+  const jobRecordPath = resolvePathInsideDir(path.join(vaultDir, "jobs"), jobId, "job.json");
   await fs.mkdir(path.dirname(jobRecordPath), { recursive: true });
   await fs.writeFile(jobRecordPath, JSON.stringify(record, null, 2), "utf-8");
 
@@ -345,14 +358,15 @@ async function hydrateEnvelopeMediaSlots(
   const uploadedSlots = new Map<string, string>();
   const reassembledDir = path.join(workDir, "input_media");
   for (const slotDesc of envelope.mediaSlots || []) {
-    const cleanExt = slotDesc.ext?.startsWith(".") ? slotDesc.ext : `.${slotDesc.ext || "mp4"}`;
-    const destFile = path.join(reassembledDir, `${slotDesc.slot}${cleanExt}`);
+    const safeSlot = assertSafeIdToken(slotDesc.slot, "slot", 64);
+    const cleanExt = assertSafeMediaExt(slotDesc.ext, ".mp4");
+    const destFile = resolvePathInsideDir(reassembledDir, `${safeSlot}${cleanExt}`);
     if (slotDesc.encryptedPartUrls && slotDesc.encryptedPartUrls.length > 0) {
       if (!envelope.encryptedMediaKeyB64) {
-        throw new Error(`Липсва encryptedMediaKeyB64 за слот ${slotDesc.slot}.`);
+        throw new Error(`Липсва encryptedMediaKeyB64 за слот ${safeSlot}.`);
       }
       console.log(
-        `[24/7-cloud-render] Изтеглям и декриптирам ${slotDesc.slot} (${slotDesc.encryptedPartUrls.length} части)...`,
+        `[24/7-cloud-render] Изтеглям и декриптирам ${safeSlot} (${slotDesc.encryptedPartUrls.length} части)...`,
       );
       await downloadAndDecryptSlotParts(
         slotDesc.encryptedPartUrls,
@@ -361,14 +375,14 @@ async function hydrateEnvelopeMediaSlots(
       );
     } else {
       if (!stagingDir) {
-        throw new Error(`Липсва stagingDir за слот ${slotDesc.slot}.`);
+        throw new Error(`Липсва stagingDir за слот ${safeSlot}.`);
       }
       console.log(
-        `[24/7-cloud-render] Сглобявам ${slotDesc.slot} (${slotDesc.partPaths.length} части, ${Math.round(((slotDesc.totalBytes || 0) / (1024 * 1024)) * 10) / 10} MB)...`,
+        `[24/7-cloud-render] Сглобявам ${safeSlot} (${slotDesc.partPaths.length} части, ${Math.round(((slotDesc.totalBytes || 0) / (1024 * 1024)) * 10) / 10} MB)...`,
       );
       await reassembleSlotParts(stagingDir, slotDesc.partPaths, destFile);
     }
-    uploadedSlots.set(slotDesc.slot, destFile);
+    uploadedSlots.set(safeSlot, destFile);
   }
   return uploadedSlots;
 }
@@ -380,10 +394,11 @@ export async function executeCloudJobEnvelope(params: {
   jobIdOverride?: string;
 }): Promise<void> {
   const { envelope, vaultDir, stagingDir } = params;
-  const jobId = params.jobIdOverride || envelope.jobId;
-  if (!jobId) {
+  const rawJobId = params.jobIdOverride || envelope.jobId;
+  if (!rawJobId) {
     throw new Error("Липсва jobId в облачната задача.");
   }
+  const jobId = assertSafeIdToken(rawJobId, "jobId");
 
   console.log(
     `[24/7-cloud-render] Стартирам ${envelope.kind} рендер за задача ${jobId} (${envelope.targetFps || 60} FPS)...`,
@@ -464,8 +479,14 @@ export async function executeCloudJobEnvelope(params: {
       if (!payload?.carSnapshot || !payload?.renderRequest) {
         throw new Error("Липсва photoStudioPayload за фото студио рендер.");
       }
+      const safeSnapshot = {
+        ...payload.carSnapshot,
+        photos: Array.isArray(payload.carSnapshot.photos)
+          ? payload.carSnapshot.photos.map(({ localCachePath: _ignored, ...p }) => p)
+          : [],
+      };
       completedJob = await renderCarCommercialVideo(
-        payload.carSnapshot,
+        safeSnapshot,
         {
           ...payload.renderRequest,
           targetFps: envelope.targetFps === 30 ? 30 : 60,
@@ -527,7 +548,7 @@ export async function executeCloudJobEnvelope(params: {
         videoPartPaths: [],
         publishedAt: Date.now(),
       };
-      const failPath = path.join(vaultDir, "jobs", jobId, "job.json");
+      const failPath = resolvePathInsideDir(path.join(vaultDir, "jobs"), jobId, "job.json");
       await fs.mkdir(path.dirname(failPath), { recursive: true });
       await fs.writeFile(failPath, JSON.stringify(failedRecord, null, 2), "utf-8");
       await recordProcessedQueueId(vaultDir, jobId);
@@ -544,7 +565,12 @@ async function resolveWireEntryToEncryptedEnvelope(
 ): Promise<EncryptedCloudQueueMessage | null> {
   if (!candidate || typeof candidate !== "object") return null;
   if (candidate.k === "p256" && typeof candidate.id === "string" && candidate.id) {
-    return candidate as EncryptedCloudQueueMessage;
+    try {
+      assertSafeIdToken(candidate.id, "envelope.id");
+      return candidate as EncryptedCloudQueueMessage;
+    } catch {
+      return null;
+    }
   }
   if (
     candidate.k === "p256ref" &&
@@ -553,13 +579,23 @@ async function resolveWireEntryToEncryptedEnvelope(
     typeof candidate.u === "string" &&
     candidate.u
   ) {
+    try {
+      assertSafeIdToken(candidate.id, "envelope.id");
+    } catch {
+      return null;
+    }
     const rawText = fetchRefText
       ? await fetchRefText(candidate.u)
       : new TextDecoder().decode(await fetchEncryptedRelayPartBytes(candidate.u));
     if (rawText && rawText.trim().startsWith("{")) {
       const parsed = JSON.parse(rawText.trim()) as EncryptedCloudQueueMessage;
       if (parsed && parsed.k === "p256" && typeof parsed.id === "string" && parsed.id) {
-        return parsed;
+        try {
+          assertSafeIdToken(parsed.id, "envelope.id");
+          return parsed;
+        } catch {
+          return null;
+        }
       }
     }
   }
@@ -593,6 +629,11 @@ export async function parseTextdbQueueJsonForEncryptedEnvelopes(params: {
     const itemId = typeof item?.id === "string" ? item.id : "";
     if (!itemId || params.processedIds.has(itemId) || seen.has(itemId)) continue;
     try {
+      assertSafeIdToken(itemId, "itemId");
+    } catch {
+      continue;
+    }
+    try {
       const env = await resolveWireEntryToEncryptedEnvelope(item, params.fetchRefText);
       if (env && !params.processedIds.has(env.id) && !seen.has(env.id)) {
         seen.add(env.id);
@@ -620,8 +661,10 @@ export async function parseNtfyQueueLinesForEncryptedEnvelopes(params: {
   processedIds: ReadonlySet<string>;
   nowUnixSec?: number;
   fetchAttachmentText?: (url: string) => Promise<string | null>;
+  onExpiredRefId?: (expiredJobId: string) => void;
 }): Promise<EncryptedCloudQueueMessage[]> {
   const nowSec = params.nowUnixSec ?? Math.floor(Date.now() / 1000);
+  const nowMs = nowSec * 1000;
   const fetchAttachment =
     params.fetchAttachmentText ??
     (async (url: string): Promise<string | null> => {
@@ -640,11 +683,12 @@ export async function parseNtfyQueueLinesForEncryptedEnvelopes(params: {
   for (let i = params.rawLines.length - 1; i >= 0; i--) {
     const line = params.rawLines[i]?.trim();
     if (!line) continue;
+    let candId = "";
+    let candidate: any = null;
     try {
       const outer = JSON.parse(line);
       if (outer?.event && outer.event !== "message") continue;
 
-      let candidate: any = null;
       if (typeof outer?.message === "string" && outer.message.trim().startsWith("{")) {
         candidate = JSON.parse(outer.message.trim());
       } else if (!outer?.event && (outer?.k === "p256" || outer?.k === "p256ref") && typeof outer?.id === "string") {
@@ -667,8 +711,13 @@ export async function parseNtfyQueueLinesForEncryptedEnvelopes(params: {
         }
       }
 
-      const candId = typeof candidate?.id === "string" ? candidate.id : "";
+      candId = typeof candidate?.id === "string" ? candidate.id : "";
       if (!candId || params.processedIds.has(candId) || seenInBatch.has(candId)) {
+        continue;
+      }
+      try {
+        assertSafeIdToken(candId, "candId");
+      } catch {
         continue;
       }
 
@@ -687,7 +736,17 @@ export async function parseNtfyQueueLinesForEncryptedEnvelopes(params: {
         seenInBatch.add(env.id);
         pendingNewestFirst.push(env);
       }
-    } catch {}
+    } catch (err: any) {
+      if (candidate?.k === "p256ref" && candId) {
+        const msg = String(err?.message || err || "");
+        const itemTs = Number(candidate?.ts || 0);
+        const isTooOld = itemTs > 0 && nowMs - itemTs > 3.5 * 3600 * 1000;
+        const isGone = /\bHTTP\s+(?:404|410)\b/i.test(msg) || /не съдържа валиден линк/i.test(msg);
+        if (isGone || isTooOld) {
+          params.onExpiredRefId?.(candId);
+        }
+      }
+    }
   }
 
   return pendingNewestFirst;
@@ -709,7 +768,7 @@ async function pollAndRenderE2eeQueue(vaultDir: string): Promise<number> {
 
   const pendingMessages: EncryptedCloudQueueMessage[] = [];
   const seenIds = new Set<string>();
-  const expiredRefIds: string[] = [];
+  const expiredRefIds = new Set<string>();
 
   // Channel 1 (Primary CORS-safe browser queue): textdb.dev
   try {
@@ -726,7 +785,7 @@ async function pollAndRenderE2eeQueue(vaultDir: string): Promise<number> {
         rawText,
         processedIds,
         onExpiredRefId: (deadId) => {
-          expiredRefIds.push(deadId);
+          expiredRefIds.add(deadId);
         },
       });
       for (const m of fromTextdb) {
@@ -740,18 +799,7 @@ async function pollAndRenderE2eeQueue(vaultDir: string): Promise<number> {
     console.warn("[24/7-cloud-render] Предупреждение при четене на textdb опашката:", err?.message || err);
   }
 
-  // Persist permanently expired p256ref entries immediately so precheck stops booting runners every minute
-  for (const deadId of expiredRefIds) {
-    if (!seenIds.has(deadId)) {
-      console.log(
-        `[24/7-cloud-render] Маркирам изтекла p256ref задача ${deadId} като обработена (изтекъл временен буфер).`,
-      );
-      await recordProcessedQueueId(vaultDir, deadId);
-      processedIds.add(deadId);
-    }
-  }
-
-  // Channel 2 (Backup queue): ntfy.sh
+  // Channel 2 (Backup queue): ntfy.sh — ALWAYS check BEFORE marking Channel 1 expired IDs as processed!
   try {
     const res = await fetch(`https://ntfy.sh/${CLOUD_QUEUE_NTFY_TOPIC}/json?poll=1&since=6h`, {
       headers: { "User-Agent": "is-auto-24-7-cloud-renderer" },
@@ -762,6 +810,9 @@ async function pollAndRenderE2eeQueue(vaultDir: string): Promise<number> {
       const fromNtfy = await parseNtfyQueueLinesForEncryptedEnvelopes({
         rawLines,
         processedIds,
+        onExpiredRefId: (deadId) => {
+          expiredRefIds.add(deadId);
+        },
       });
       for (const m of fromNtfy) {
         if (!seenIds.has(m.id)) {
@@ -772,6 +823,17 @@ async function pollAndRenderE2eeQueue(vaultDir: string): Promise<number> {
     }
   } catch (err: any) {
     console.warn("[24/7-cloud-render] Предупреждение при четене на ntfy опашката:", err?.message || err);
+  }
+
+  // Persist permanently expired p256ref entries ONLY if neither Channel 1 nor Channel 2 had a valid copy
+  for (const deadId of expiredRefIds) {
+    if (!seenIds.has(deadId)) {
+      console.log(
+        `[24/7-cloud-render] Маркирам изтекла p256ref задача ${deadId} като обработена (изтекъл временен буфер).`,
+      );
+      await recordProcessedQueueId(vaultDir, deadId);
+      processedIds.add(deadId);
+    }
   }
 
   if (pendingMessages.length === 0) {
@@ -788,6 +850,13 @@ async function pollAndRenderE2eeQueue(vaultDir: string): Promise<number> {
 
   for (const encMsg of pendingMessages) {
     if (renderedCount >= 3) break;
+    let safeEncId: string;
+    try {
+      safeEncId = assertSafeIdToken(encMsg.id, "encMsg.id");
+    } catch {
+      console.warn(`[24/7-cloud-render] Пропускам E2EE задача с невалидно ID.`);
+      continue;
+    }
     try {
       const envelope = await decryptEnvelopeFromCloudQueue<GitHubCloudJobEnvelope>(
         encMsg,
@@ -802,9 +871,9 @@ async function pollAndRenderE2eeQueue(vaultDir: string): Promise<number> {
         });
         if (renderedPhotoPayloadFingerprints.has(photoPayloadFp)) {
           console.log(
-            `[24/7-cloud-render] Маркирам по-стар дублиран опит ${encMsg.id} като обработен (най-новият вече е рендиран).`,
+            `[24/7-cloud-render] Маркирам по-стар дублиран опит ${safeEncId} като обработен (най-новият вече е рендиран).`,
           );
-          await recordProcessedQueueId(vaultDir, encMsg.id);
+          await recordProcessedQueueId(vaultDir, safeEncId);
           continue;
         }
       }
@@ -812,7 +881,7 @@ async function pollAndRenderE2eeQueue(vaultDir: string): Promise<number> {
       await executeCloudJobEnvelope({
         envelope,
         vaultDir,
-        jobIdOverride: encMsg.id,
+        jobIdOverride: safeEncId,
       });
       if (photoPayloadFp) {
         renderedPhotoPayloadFingerprints.add(photoPayloadFp);
@@ -820,10 +889,10 @@ async function pollAndRenderE2eeQueue(vaultDir: string): Promise<number> {
       renderedCount++;
     } catch (jobErr: any) {
       console.error(
-        `[24/7-cloud-render] Пропускам неуспешна E2EE задача ${encMsg.id}:`,
+        `[24/7-cloud-render] Пропускам неуспешна E2EE задача ${safeEncId}:`,
         jobErr?.message || jobErr,
       );
-      await recordProcessedQueueId(vaultDir, encMsg.id);
+      await recordProcessedQueueId(vaultDir, safeEncId);
     }
   }
   return renderedCount;

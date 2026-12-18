@@ -105,27 +105,35 @@ export async function ensureDataDirs(): Promise<void> {
   await fs.mkdir(RENDERS_DIR, { recursive: true });
 }
 
-const writeLocks = new Map<string, Promise<void>>();
+const fileLocks = new Map<string, Promise<unknown>>();
+
+async function withFileLock<T>(filePath: string, task: () => Promise<T>): Promise<T> {
+  const prev = fileLocks.get(filePath) || Promise.resolve();
+  const run = prev.catch(() => {}).then(task);
+  const tail = run.then(
+    () => {},
+    () => {},
+  );
+  fileLocks.set(filePath, tail);
+  return run;
+}
+
+async function writeJsonAtomicUnlocked(filePath: string, data: unknown): Promise<void> {
+  await ensureDataDirs();
+  const json = JSON.stringify(data, null, 2);
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
+  const bakPath = `${filePath}.bak`;
+  await fs.writeFile(tmpPath, json, "utf-8");
+  try {
+    await fs.copyFile(filePath, bakPath);
+  } catch {
+    // First write may not have existing file
+  }
+  await fs.rename(tmpPath, filePath);
+}
 
 async function writeJsonAtomic(filePath: string, data: unknown): Promise<void> {
-  const prev = writeLocks.get(filePath) || Promise.resolve();
-  const next = prev
-    .catch(() => {})
-    .then(async () => {
-      await ensureDataDirs();
-      const json = JSON.stringify(data, null, 2);
-      const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-      const bakPath = `${filePath}.bak`;
-      await fs.writeFile(tmpPath, json, "utf-8");
-      try {
-        await fs.copyFile(filePath, bakPath);
-      } catch {
-        // First write may not have existing file
-      }
-      await fs.rename(tmpPath, filePath);
-    });
-  writeLocks.set(filePath, next);
-  await next;
+  await withFileLock(filePath, () => writeJsonAtomicUnlocked(filePath, data));
 }
 
 async function readJsonSafe<T>(filePath: string, fallback: T): Promise<T> {
@@ -142,11 +150,42 @@ async function readJsonSafe<T>(filePath: string, fallback: T): Promise<T> {
   }
 }
 
+function nonEmptyOrFallback(
+  savedVal: string | undefined,
+  envVal: string | undefined,
+  defVal = "",
+): string {
+  const s = typeof savedVal === "string" ? savedVal.trim() : "";
+  if (s) return s;
+  const e = typeof envVal === "string" ? envVal.trim() : "";
+  return e || defVal;
+}
+
 export async function readSettings(): Promise<StudioSettings> {
   const raw = await readJsonSafe<Partial<StudioSettings>>(SETTINGS_FILE, {});
   return {
     ...DEFAULT_SETTINGS,
     ...raw,
+    mobileBgProxyUrl: nonEmptyOrFallback(
+      raw.mobileBgProxyUrl,
+      process.env.MOBILE_BG_PROXY_URL,
+      DEFAULT_SETTINGS.mobileBgProxyUrl,
+    ),
+    googleCloudTtsApiKey: nonEmptyOrFallback(
+      raw.googleCloudTtsApiKey,
+      process.env.GOOGLE_CLOUD_TTS_API_KEY,
+      DEFAULT_SETTINGS.googleCloudTtsApiKey,
+    ),
+    geminiApiKey: nonEmptyOrFallback(
+      raw.geminiApiKey,
+      process.env.GEMINI_API_KEY,
+      DEFAULT_SETTINGS.geminiApiKey,
+    ),
+    elevenLabsApiKey: nonEmptyOrFallback(
+      raw.elevenLabsApiKey,
+      process.env.ELEVENLABS_API_KEY,
+      DEFAULT_SETTINGS.elevenLabsApiKey,
+    ),
     branding: {
       ...DEFAULT_SETTINGS.branding,
       ...(raw.branding || {}),
@@ -155,65 +194,73 @@ export async function readSettings(): Promise<StudioSettings> {
 }
 
 export async function saveSettings(patch: Partial<StudioSettings>): Promise<StudioSettings> {
-  const current = await readSettings();
-  const nextCloudKey = isMaskedSecret(patch.googleCloudTtsApiKey)
-    ? current.googleCloudTtsApiKey
-    : patch.googleCloudTtsApiKey !== undefined
-      ? patch.googleCloudTtsApiKey.trim()
-      : current.googleCloudTtsApiKey;
-  const nextGeminiKey = isMaskedSecret(patch.geminiApiKey)
-    ? current.geminiApiKey
-    : patch.geminiApiKey !== undefined
-      ? patch.geminiApiKey.trim()
-      : current.geminiApiKey;
-  const nextElevenKey = isMaskedSecret(patch.elevenLabsApiKey)
-    ? current.elevenLabsApiKey
-    : patch.elevenLabsApiKey !== undefined
-      ? patch.elevenLabsApiKey.trim()
-      : current.elevenLabsApiKey;
-  const nextGithubToken = isMaskedSecret(patch.githubCloudRenderToken)
-    ? current.githubCloudRenderToken || ""
-    : patch.githubCloudRenderToken !== undefined
-      ? patch.githubCloudRenderToken.trim()
-      : current.githubCloudRenderToken || "";
+  return withFileLock(SETTINGS_FILE, async () => {
+    const current = await readSettings();
+    const nextCloudKey = isMaskedSecret(patch.googleCloudTtsApiKey)
+      ? current.googleCloudTtsApiKey
+      : patch.googleCloudTtsApiKey !== undefined
+        ? patch.googleCloudTtsApiKey.trim()
+        : current.googleCloudTtsApiKey;
+    const nextGeminiKey = isMaskedSecret(patch.geminiApiKey)
+      ? current.geminiApiKey
+      : patch.geminiApiKey !== undefined
+        ? patch.geminiApiKey.trim()
+        : current.geminiApiKey;
+    const nextElevenKey = isMaskedSecret(patch.elevenLabsApiKey)
+      ? current.elevenLabsApiKey
+      : patch.elevenLabsApiKey !== undefined
+        ? patch.elevenLabsApiKey.trim()
+        : current.elevenLabsApiKey;
+    const nextGithubToken = isMaskedSecret(patch.githubCloudRenderToken)
+      ? current.githubCloudRenderToken || ""
+      : patch.githubCloudRenderToken !== undefined
+        ? patch.githubCloudRenderToken.trim()
+        : current.githubCloudRenderToken || "";
 
-  const explicitEngineChange =
-    patch.ttsEngine !== undefined && patch.ttsEngine !== current.ttsEngine;
-  let resolvedEngine = patch.ttsEngine || current.ttsEngine;
-  if (!explicitEngineChange && resolvedEngine === "google_free") {
-    if (nextGeminiKey && nextGeminiKey !== current.geminiApiKey) {
-      resolvedEngine = "gemini_studio";
-    } else if (nextElevenKey && nextElevenKey !== current.elevenLabsApiKey) {
-      resolvedEngine = "elevenlabs";
-    } else if (nextCloudKey && nextCloudKey !== current.googleCloudTtsApiKey) {
-      resolvedEngine = "google_cloud";
+    const explicitEngineChange =
+      patch.ttsEngine !== undefined && patch.ttsEngine !== current.ttsEngine;
+    let resolvedEngine = patch.ttsEngine || current.ttsEngine;
+    if (!explicitEngineChange && resolvedEngine === "google_free") {
+      if (nextGeminiKey && nextGeminiKey !== current.geminiApiKey) {
+        resolvedEngine = "gemini_studio";
+      } else if (nextElevenKey && nextElevenKey !== current.elevenLabsApiKey) {
+        resolvedEngine = "elevenlabs";
+      } else if (nextCloudKey && nextCloudKey !== current.googleCloudTtsApiKey) {
+        resolvedEngine = "google_cloud";
+      }
     }
-  }
 
-  const next: StudioSettings = {
-    ...current,
-    ...patch,
-    ttsEngine: resolvedEngine,
-    googleCloudTtsApiKey: nextCloudKey,
-    geminiApiKey: nextGeminiKey,
-    elevenLabsApiKey: nextElevenKey,
-    githubCloudRenderToken: nextGithubToken,
-    branding: {
-      ...current.branding,
-      ...(patch.branding || {}),
-    },
-  };
-  await writeJsonAtomic(SETTINGS_FILE, next);
-  return next;
+    const next: StudioSettings = {
+      ...current,
+      ...patch,
+      ttsEngine: resolvedEngine,
+      googleCloudTtsApiKey: nextCloudKey,
+      geminiApiKey: nextGeminiKey,
+      elevenLabsApiKey: nextElevenKey,
+      githubCloudRenderToken: nextGithubToken,
+      branding: {
+        ...current.branding,
+        ...(patch.branding || {}),
+      },
+    };
+    await writeJsonAtomicUnlocked(SETTINGS_FILE, next);
+    return next;
+  });
 }
 
 export function toClientSafeSettings(s: StudioSettings): StudioSettings {
-  const hasCloud = Boolean(s.googleCloudTtsApiKey && s.googleCloudTtsApiKey.trim().length > 0);
+  const hasCloud = Boolean(
+    (s.googleCloudTtsApiKey && s.googleCloudTtsApiKey.trim().length > 0) ||
+      (process.env.GOOGLE_CLOUD_TTS_API_KEY && process.env.GOOGLE_CLOUD_TTS_API_KEY.trim().length > 0),
+  );
   const hasGemini = Boolean(
     (s.geminiApiKey && s.geminiApiKey.trim().length > 0) ||
       (process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 0),
   );
-  const hasEleven = Boolean(s.elevenLabsApiKey && s.elevenLabsApiKey.trim().length > 0);
+  const hasEleven = Boolean(
+    (s.elevenLabsApiKey && s.elevenLabsApiKey.trim().length > 0) ||
+      (process.env.ELEVENLABS_API_KEY && process.env.ELEVENLABS_API_KEY.trim().length > 0),
+  );
   const hasGh = Boolean(s.githubCloudRenderToken && s.githubCloudRenderToken.trim().length > 0);
   return {
     ...s,
@@ -237,6 +284,11 @@ export async function readAutopilotConfig(): Promise<AutopilotConfig> {
   return {
     ...DEFAULT_AUTOPILOT,
     ...raw,
+    uploadPostApiKey: nonEmptyOrFallback(
+      raw.uploadPostApiKey,
+      process.env.UPLOAD_POST_API_KEY,
+      DEFAULT_AUTOPILOT.uploadPostApiKey,
+    ),
     timezone: "Europe/Sofia",
     scheduleTimes: scheduleTimes.length > 0 ? scheduleTimes : DEFAULT_AUTOPILOT.scheduleTimes,
     uploadPostPlatforms:
@@ -254,30 +306,32 @@ export async function readAutopilotConfig(): Promise<AutopilotConfig> {
 }
 
 export async function saveAutopilotConfig(patch: Partial<AutopilotConfig>): Promise<AutopilotConfig> {
-  const current = await readAutopilotConfig();
-  const nextSlots =
-    patch.scheduleTimes !== undefined
-      ? normalizeScheduleSlots(patch.scheduleTimes)
-      : current.scheduleTimes;
+  await withFileLock(AUTOPILOT_FILE, async () => {
+    const current = await readAutopilotConfig();
+    const nextSlots =
+      patch.scheduleTimes !== undefined
+        ? normalizeScheduleSlots(patch.scheduleTimes)
+        : current.scheduleTimes;
 
-  const next: AutopilotConfig = {
-    ...current,
-    ...patch,
-    timezone: "Europe/Sofia",
-    scheduleTimes: nextSlots,
-    uploadPostApiKey: isMaskedSecret(patch.uploadPostApiKey)
-      ? current.uploadPostApiKey
-      : patch.uploadPostApiKey !== undefined
-        ? patch.uploadPostApiKey.trim().replace(/^Apikey\s+/i, "")
-        : current.uploadPostApiKey,
-    completedScheduleSlots: Array.isArray(patch.completedScheduleSlots)
-      ? Array.from(new Set(patch.completedScheduleSlots)).slice(-80)
-      : current.completedScheduleSlots,
-    historyLog: Array.isArray(patch.historyLog)
-      ? patch.historyLog.slice(0, 50)
-      : current.historyLog,
-  };
-  await writeJsonAtomic(AUTOPILOT_FILE, next);
+    const next: AutopilotConfig = {
+      ...current,
+      ...patch,
+      timezone: "Europe/Sofia",
+      scheduleTimes: nextSlots,
+      uploadPostApiKey: isMaskedSecret(patch.uploadPostApiKey)
+        ? current.uploadPostApiKey
+        : patch.uploadPostApiKey !== undefined
+          ? patch.uploadPostApiKey.trim().replace(/^Apikey\s+/i, "")
+          : current.uploadPostApiKey,
+      completedScheduleSlots: Array.isArray(patch.completedScheduleSlots)
+        ? Array.from(new Set(patch.completedScheduleSlots)).slice(-80)
+        : current.completedScheduleSlots,
+      historyLog: Array.isArray(patch.historyLog)
+        ? patch.historyLog.slice(0, 50)
+        : current.historyLog,
+    };
+    await writeJsonAtomicUnlocked(AUTOPILOT_FILE, next);
+  });
   return readAutopilotConfig();
 }
 
@@ -307,15 +361,19 @@ export async function updateCarInInventory(
   carId: string,
   updater: (car: CarListing) => CarListing,
 ): Promise<CarListing | null> {
-  const cars = await readJsonSafe<CarListing[]>(INVENTORY_FILE, []);
-  const idx = cars.findIndex((c) => c.id === carId);
-  if (idx === -1) return null;
-  cars[idx] = updater(cars[idx]);
-  await writeJsonAtomic(INVENTORY_FILE, cars);
+  const updatedCar = await withFileLock(INVENTORY_FILE, async () => {
+    const cars = await readJsonSafe<CarListing[]>(INVENTORY_FILE, []);
+    const idx = cars.findIndex((c) => c.id === carId);
+    if (idx === -1) return null;
+    cars[idx] = updater(cars[idx]);
+    await writeJsonAtomicUnlocked(INVENTORY_FILE, cars);
+    return cars[idx];
+  });
+  if (!updatedCar) return null;
   const ledger = await readPublishedLedger();
   return {
-    ...cars[idx],
-    publishedInfo: findPublishedRecordForCar(cars[idx], ledger),
+    ...updatedCar,
+    publishedInfo: findPublishedRecordForCar(updatedCar, ledger),
   };
 }
 
@@ -332,38 +390,49 @@ export async function readJobs(): Promise<RenderedVideoJob[]> {
 }
 
 export async function saveJob(job: RenderedVideoJob): Promise<void> {
-  const jobs = await readJobs();
-  const idx = jobs.findIndex((j) => j.id === job.id);
-  if (idx >= 0) {
-    jobs[idx] = job;
-  } else {
-    jobs.unshift(job);
-  }
-  await writeJsonAtomic(JOBS_FILE, jobs.slice(0, 100));
+  await withFileLock(JOBS_FILE, async () => {
+    const jobs = await readJobs();
+    const idx = jobs.findIndex((j) => j.id === job.id);
+    if (idx >= 0) {
+      jobs[idx] = job;
+    } else {
+      jobs.unshift(job);
+    }
+    await writeJsonAtomicUnlocked(JOBS_FILE, jobs.slice(0, 100));
+  });
 }
 
 export async function updateJob(
   jobId: string,
   updater: (job: RenderedVideoJob) => void,
 ): Promise<RenderedVideoJob | null> {
-  const jobs = await readJobs();
-  const idx = jobs.findIndex((j) => j.id === jobId);
-  if (idx === -1) return null;
-  updater(jobs[idx]);
-  await writeJsonAtomic(JOBS_FILE, jobs);
-  return jobs[idx];
+  return withFileLock(JOBS_FILE, async () => {
+    const jobs = await readJobs();
+    const idx = jobs.findIndex((j) => j.id === jobId);
+    if (idx === -1) return null;
+    updater(jobs[idx]);
+    await writeJsonAtomicUnlocked(JOBS_FILE, jobs);
+    return jobs[idx];
+  });
 }
 
 export async function deleteJob(jobId: string): Promise<RenderedVideoJob[]> {
-  const jobs = await readJobs();
-  const target = jobs.find((j) => j.id === jobId);
-  const next = jobs.filter((j) => j.id !== jobId);
-  await writeJsonAtomic(JOBS_FILE, next);
+  const { target, next } = await withFileLock(JOBS_FILE, async () => {
+    const jobs = await readJobs();
+    const found = jobs.find((j) => j.id === jobId);
+    const remaining = jobs.filter((j) => j.id !== jobId);
+    await writeJsonAtomicUnlocked(JOBS_FILE, remaining);
+    return { target: found, next: remaining };
+  });
   if (target?.videoFilePath) {
     await fs.unlink(target.videoFilePath).catch(() => {});
   }
   if (target?.coverFilePath) {
     await fs.unlink(target.coverFilePath).catch(() => {});
+  }
+  if (/^[a-zA-Z0-9_-]{1,120}$/.test(jobId)) {
+    await fs.unlink(path.join(RENDERS_DIR, `${jobId}.mp3`)).catch(() => {});
+    await fs.unlink(path.join(RENDERS_DIR, `${jobId}.srt`)).catch(() => {});
   }
   return next;
 }
@@ -453,15 +522,19 @@ export async function checkDuplicateUploadGuard(params: {
 }
 
 export async function recordPublishedCarInLedger(record: PublishedCarRecord): Promise<void> {
-  const ledger = await readPublishedLedger();
-  ledger.unshift(record);
-  await writeJsonAtomic(LEDGER_FILE, ledger.slice(0, 500));
+  await withFileLock(LEDGER_FILE, async () => {
+    const ledger = await readPublishedLedger();
+    ledger.unshift(record);
+    await writeJsonAtomicUnlocked(LEDGER_FILE, ledger.slice(0, 500));
+  });
 }
 
 export async function removeLedgerRecord(carId: string): Promise<void> {
-  const ledger = await readPublishedLedger();
-  const filtered = ledger.filter((r) => r.carId !== carId);
-  await writeJsonAtomic(LEDGER_FILE, filtered);
+  await withFileLock(LEDGER_FILE, async () => {
+    const ledger = await readPublishedLedger();
+    const filtered = ledger.filter((r) => r.carId !== carId);
+    await writeJsonAtomicUnlocked(LEDGER_FILE, filtered);
+  });
 }
 
 export async function computeFileSha256(filePath: string): Promise<string> {

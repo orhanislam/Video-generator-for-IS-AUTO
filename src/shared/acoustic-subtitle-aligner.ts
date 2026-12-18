@@ -1287,7 +1287,7 @@ export function alignAcousticPcmToSpokenTokens(
           const pMin = Math.max(prevLo, f - maxSpanFrames);
           const pMax = Math.min(prevHi, f - minWordFrames);
           let bestCost = INF;
-          let bestPrev = pMin;
+          let bestPrev = Math.min(prevHi, Math.max(prevLo, Math.min(f - 1, expectedF[k - 1])));
 
           for (let pf = pMin; pf <= pMax; pf++) {
             const base = prevDp[pf - prevLo];
@@ -1298,6 +1298,24 @@ export function alignAcousticPcmToSpokenTokens(
             if (base + durCost < bestCost) {
               bestCost = base + durCost;
               bestPrev = pf;
+            }
+          }
+
+          if (bestCost >= INF / 2) {
+            // Fallback across any strictly earlier monotonic predecessor so timings never jump backwards
+            const relaxHi = Math.min(prevHi, Math.max(prevLo, f - 1));
+            for (let pf = prevLo; pf <= relaxHi; pf++) {
+              const base = prevDp[pf - prevLo];
+              if (base >= INF / 2) continue;
+              const penalty = 12 + Math.abs(pf - expectedF[k - 1]) * 0.05;
+              if (base + penalty < bestCost) {
+                bestCost = base + penalty;
+                bestPrev = pf;
+              }
+            }
+            if (bestCost >= INF / 2) {
+              bestPrev = Math.min(prevHi, Math.max(prevLo, Math.min(f, expectedF[k - 1])));
+              bestCost = 100 + Math.abs(bestPrev - expectedF[k - 1]) * 0.1;
             }
           }
 
@@ -1331,11 +1349,16 @@ export function alignAcousticPcmToSpokenTokens(
     const wordFrames = new Array<number>(count + 1);
     wordFrames[0] = isl.fStart;
     wordFrames[count] = isl.fEnd;
-    let curF = bestLastF;
+    let curF = Math.max(isl.fStart, Math.min(isl.fEnd, bestLastF));
     for (let k = lastK; k >= 1; k--) {
       wordFrames[k] = curF;
       const idx = Math.max(0, Math.min(backRows[k].length - 1, curF - winLo[k]));
-      curF = backRows[k][idx];
+      curF = Math.max(isl.fStart, Math.min(curF, backRows[k][idx]));
+    }
+    for (let k = 1; k <= count; k++) {
+      if (wordFrames[k] < wordFrames[k - 1]) {
+        wordFrames[k] = wordFrames[k - 1];
+      }
     }
 
     for (let i = 0; i < count; i++) {
@@ -1639,9 +1662,13 @@ export function projectSpokenTimingsToDisplaySegments(params: {
     let en = lastSp ? lastSp.end : st + 0.2;
 
     if (st < prevWordEnd) st = prevWordEnd;
-    if (st >= safeDur - 0.04) st = Math.max(0, safeDur - 0.16);
-    if (en <= st + 0.015) en = st + 0.03;
+    if (st >= safeDur - 0.04) {
+      st = Math.max(prevWordEnd, Math.min(safeDur - 0.02, Math.max(0, safeDur - 0.16)));
+    }
+    if (st > safeDur) st = safeDur;
+    if (en <= st + 0.015) en = Math.min(safeDur, st + 0.03);
     if (en > safeDur) en = safeDur;
+    if (en < st) en = st;
 
     prevWordEnd = en;
     wordTimings.push({

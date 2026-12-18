@@ -189,11 +189,24 @@ export function parseListingPriceEur(rawText: string): number {
   const clean = String(rawText || "").replace(/\u00a0/g, " ").trim();
   if (!clean || /договаряне|запитване/i.test(clean)) return 0;
 
-  const isBgn = /(?:лв\.?|bgn)/i.test(clean) && !/(?:€|eur|евро)/i.test(clean);
-  const numMatch = clean.match(/(\d[\d\s.,]*\d|\d)/);
-  if (!numMatch) return 0;
+  const hasEur = /(?:€|eur|евро)/i.test(clean);
+  const hasBgn = /(?:лв\.?|bgn)/i.test(clean);
+  const isBgn = hasBgn && !hasEur;
 
-  let token = numMatch[1].replace(/\s+/g, "");
+  let rawNum: string | null = null;
+  if (hasEur && hasBgn) {
+    // Dual-currency listing (e.g. "97 596 лв. / 49 900 €" or "€ 49 900 / 97 596 лв."): extract EUR directly
+    const eurAfter = clean.match(/(\d[\d\s.,]*\d|\d)\s*(?:€|eur|евро)/i);
+    const eurBefore = clean.match(/(?:€|eur|евро)\s*(\d[\d\s.,]*\d|\d)/i);
+    rawNum = eurAfter?.[1] ?? eurBefore?.[1] ?? null;
+  }
+  if (!rawNum) {
+    const numMatch = clean.match(/(\d[\d\s.,]*\d|\d)/);
+    rawNum = numMatch?.[1] ?? null;
+  }
+  if (!rawNum) return 0;
+
+  const token = rawNum.replace(/\s+/g, "");
   // Detect decimal cents suffix like `.50` or `,17` (exactly 1-2 digits after last separator)
   const decMatch = token.match(/^([\d.,]+)[.,](\d{1,2})$/);
   let parsed = 0;
@@ -353,10 +366,11 @@ export function formatRelativeDaysBg(tsMs: number, nowMs = Date.now()): string {
   if (days === 0) return "днес";
   if (days === 1) return "вчера";
   if (days < 30) return `преди ${days} дни`;
-  const months = Math.floor(days / 30);
-  if (months === 1) return "преди 1 месец";
-  if (months < 12) return `преди ${months} мес.`;
-  const years = Math.floor(days / 365);
+  if (days < 365) {
+    const months = Math.min(11, Math.floor(days / 30));
+    return months <= 1 ? "преди 1 месец" : `преди ${months} мес.`;
+  }
+  const years = Math.max(1, Math.floor(days / 365));
   return years === 1 ? "преди 1 год." : `преди ${years} год.`;
 }
 

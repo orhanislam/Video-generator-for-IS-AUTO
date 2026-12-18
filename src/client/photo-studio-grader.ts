@@ -991,10 +991,11 @@ const FRAGMENT_SHADER_SRC = `
 
   vec3 rolloffSuperWhitesLinear(vec3 lin, float filmicAmt) {
     vec3 pos = max(lin, vec3(0.0));
-    float k = 0.28 + 0.54 * clamp(filmicAmt, 0.0, 1.0);
-    vec3 excess = max(pos - vec3(1.0), vec3(0.0));
-    vec3 compressed = pos / (vec3(1.0) + k * excess);
-    return clamp(mix(pos, compressed, step(vec3(0.78), pos)), 0.0, 1.0);
+    float knee = 0.92 - 0.04 * clamp(filmicAmt, 0.0, 1.0);
+    float headroom = max(0.04, 1.0 - knee);
+    vec3 u = max(pos - vec3(knee), vec3(0.0)) / headroom;
+    vec3 compressed = vec3(knee) + headroom * (u * inversesqrt(vec3(1.0) + u * u));
+    return clamp(mix(pos, compressed, step(vec3(knee), pos)), 0.0, 1.0);
   }
 
   float anchoredContrast1(float x, float gamma, float pivot) {
@@ -1831,7 +1832,9 @@ export function applyMaskedPhotoGradeCpuRgba(
   const wbNormR = rawWbR / wbLuma;
   const wbNormG = rawWbG / wbLuma;
   const wbNormB = rawWbB / wbLuma;
-  const rollK = 0.28 + 0.54 * clamp01(u.filmic);
+  const filmicAmt = clamp01(u.filmic);
+  const rollKnee = 0.92 - 0.04 * filmicAmt;
+  const rollHeadroom = Math.max(0.04, 1 - rollKnee);
   const splitCol = viewMode === "split" ? Math.round(clamp01(splitX) * width) : -1;
 
   const centerX = 0.5 * (u.carMinX + u.carMaxX);
@@ -1991,8 +1994,12 @@ export function applyMaskedPhotoGradeCpuRgba(
         skyM * u.skyExposureDrop;
       const evMul = Math.pow(2, zoneEv);
 
-      const roll = (lin: number) =>
-        lin <= 0.78 ? Math.max(0, lin) : clamp01(lin / (1 + rollK * Math.max(0, lin - 1)));
+      const roll = (lin: number) => {
+        const pos = Math.max(0, lin);
+        if (pos <= rollKnee) return pos;
+        const uu = (pos - rollKnee) / rollHeadroom;
+        return clamp01(rollKnee + rollHeadroom * (uu / Math.sqrt(1 + uu * uu)));
+      };
 
       r = linToSrgbCpu(roll(srgbToLinCpu(r) * evMul * wbNormR));
       g = linToSrgbCpu(roll(srgbToLinCpu(g) * evMul * wbNormG));

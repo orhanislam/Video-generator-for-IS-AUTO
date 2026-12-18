@@ -218,10 +218,19 @@ export function drawFramedCanvas(
 
   const drawW = sourceCanvas.width * geom.effectiveScale;
   const drawH = sourceCanvas.height * geom.effectiveScale;
-  const maxPanX = Math.max(0, (drawW - geom.outWidth) * 0.48);
-  const maxPanY = Math.max(0, (drawH - geom.outHeight) * 0.48);
-  const panOffsetX = clamp(framing.panX || 0, -1, 1) * maxPanX;
-  const panOffsetY = clamp(framing.panY || 0, -1, 1) * maxPanY;
+  const cosR = Math.cos(geom.rotationRad);
+  const sinR = Math.sin(geom.rotationRad);
+  const absCos = Math.abs(cosR);
+  const absSin = Math.abs(sinR);
+  // Exact remaining slack inside the rotated source image beyond the 4 corners of the output viewport
+  const needHalfW = (geom.outWidth * absCos + geom.outHeight * absSin) * 0.5;
+  const needHalfH = (geom.outWidth * absSin + geom.outHeight * absCos) * 0.5;
+  const slackLocalX = Math.max(0, drawW * 0.5 - needHalfW) * 0.98;
+  const slackLocalY = Math.max(0, drawH * 0.5 - needHalfH) * 0.98;
+  const localPanX = clamp(framing.panX || 0, -1, 1) * slackLocalX;
+  const localPanY = clamp(framing.panY || 0, -1, 1) * slackLocalY;
+  const panOffsetX = localPanX * cosR - localPanY * sinR;
+  const panOffsetY = localPanX * sinR + localPanY * cosR;
 
   ctx.translate(geom.outWidth * 0.5 + panOffsetX, geom.outHeight * 0.5 + panOffsetY);
   if (Math.abs(geom.rotationRad) > 1e-4) {

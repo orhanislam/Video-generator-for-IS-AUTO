@@ -359,7 +359,11 @@ export const studioApi = {
       caption?: string;
     },
   ) =>
-    (await detectMode()) === "static_cloud" || jobId.startsWith("clip_job_")
+    (await detectMode()) === "static_cloud" ||
+    jobId.startsWith("clip_job_") ||
+    jobId.startsWith("job_gh_") ||
+    jobId.startsWith("pres_gh_") ||
+    jobId.startsWith("presenter_")
       ? serverlessStudioApi.publishJob(jobId, params)
       : requestJson<{
           ok: boolean;

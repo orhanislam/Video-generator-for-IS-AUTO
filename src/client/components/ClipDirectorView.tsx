@@ -1897,6 +1897,11 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
       },
       onVideoClipReady: async (analyzed) => {
         const hadNoClips = clipsRef.current.length === 0;
+        const st = latestStateRef.current;
+        const prevSourceClipId =
+          st.carSoundConfig.sourceMode === "from_clip" && st.carSoundConfig.sourceClipIndex !== null
+            ? clipsRef.current[st.carSoundConfig.sourceClipIndex]?.clipId
+            : undefined;
         const withoutDup = clipsRef.current.filter((c) => c.clipId !== analyzed.clipId);
         const merged = enforceStartupBeforeRevClipOrder([...withoutDup, analyzed]).map(
           (c, idx) => ({
@@ -1910,10 +1915,22 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
           setPreviewClipIdx(0);
         }
 
+        let effectiveCarSoundConfig = st.carSoundConfig;
+        if (prevSourceClipId) {
+          const remappedIdx = merged.findIndex((c) => c.clipId === prevSourceClipId);
+          const nextIdx = remappedIdx >= 0 ? remappedIdx : null;
+          if (nextIdx !== st.carSoundConfig.sourceClipIndex) {
+            effectiveCarSoundConfig = { ...st.carSoundConfig, sourceClipIndex: nextIdx };
+            latestStateRef.current.carSoundConfig = effectiveCarSoundConfig;
+            setCarSoundConfig((prev) =>
+              prev.sourceMode === "from_clip" ? { ...prev, sourceClipIndex: nextIdx } : prev,
+            );
+          }
+        }
+
         // Auto-attach a combined reversed (gas-before-ignition) clip to the Engine Startup -> Gas Rev splicer!
-        const st = latestStateRef.current;
         if (
-          !st.carSoundConfig.enabled &&
+          !effectiveCarSoundConfig.enabled &&
           !st.carSoundRawBuffer &&
           analyzed.engineEventRole === "startup_and_rev" &&
           analyzed.audioBuffer &&
@@ -1939,7 +1956,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
           hashtags: st.hashtags,
           clips: merged,
           carSoundFile: st.carSoundFile,
-          carSoundConfig: st.carSoundConfig,
+          carSoundConfig: effectiveCarSoundConfig,
           colorGrade: st.colorGrade,
           voiceConfig: st.voiceConfig,
           backgroundAudioConfig: st.backgroundAudioConfig,
@@ -2029,14 +2046,31 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
               setAutoMatchStatus(res.detectedSummaryBg);
             }
             if (Object.keys(res.clipVisionPatches).length > 0) {
+              const curCarSound = latestStateRef.current.carSoundConfig;
+              const prevSourceClipId =
+                curCarSound.sourceMode === "from_clip" && curCarSound.sourceClipIndex !== null
+                  ? clipsRef.current[curCarSound.sourceClipIndex]?.clipId
+                  : undefined;
+              const snapshotIdxById = new Map(latestClips.map((c) => [c.clipId, c.clipIndex]));
               finalAnalyzedClips = enforceStartupBeforeRevClipOrder(
                 clipsRef.current.map((c) => {
-                  const p = res.clipVisionPatches[c.clipIndex];
+                  const snapIdx = snapshotIdxById.get(c.clipId);
+                  const p = snapIdx !== undefined ? res.clipVisionPatches[snapIdx] : undefined;
                   return p && !c.manualZoneOverride ? { ...c, ...p } : c;
                 }),
               ).map((c, idx) => ({ ...c, clipIndex: idx }));
               clipsRef.current = finalAnalyzedClips;
               setClips(finalAnalyzedClips);
+              if (prevSourceClipId) {
+                const remappedIdx = finalAnalyzedClips.findIndex((c) => c.clipId === prevSourceClipId);
+                const nextIdx = remappedIdx >= 0 ? remappedIdx : null;
+                if (nextIdx !== curCarSound.sourceClipIndex) {
+                  latestStateRef.current.carSoundConfig = { ...curCarSound, sourceClipIndex: nextIdx };
+                  setCarSoundConfig((prev) =>
+                    prev.sourceMode === "from_clip" ? { ...prev, sourceClipIndex: nextIdx } : prev,
+                  );
+                }
+              }
             } else {
               finalAnalyzedClips = clipsRef.current;
             }
@@ -2100,46 +2134,69 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   };
 
   const handleAutoIdentifyCarAndInterior = async () => {
-    if (!clips.length) {
+    const snapshotClips = clipsRef.current;
+    if (!snapshotClips.length) {
       setAutoMatchStatus("Първо качете поне 1 видео клип на колата.");
       return;
     }
+    const myGen = analysisAbortGenRef.current;
     setMatchingCar(true);
     setAutoMatchStatus("Gemini HD Vision / SigLIP 2 анализира всеки кадър и интериора...");
     try {
       const cleanGemKey = (settings.geminiApiKey || "").trim();
       const hasDirectKey = cleanGemKey.length >= 12 && !cleanGemKey.includes("••••");
       const res = await autoIdentifyCarAndInteriorFromClips(
-        clips,
+        snapshotClips,
         inventory,
         hasDirectKey ? cleanGemKey : "",
         {
           forceReanalyze: true,
           serverProxyAnalyze: settings.hasGeminiApiKey ? studioApi.analyzeClipsVision : undefined,
-          onStatus: (msg) => setAutoMatchStatus(msg),
+          onStatus: (msg) => {
+            if (analysisAbortGenRef.current === myGen) setAutoMatchStatus(msg);
+          },
         },
       );
+      if (analysisAbortGenRef.current !== myGen) return;
       setAutoMatches(res.matches);
       setAutoMatchStatus(res.detectedSummaryBg);
 
-      let updatedClips = clips;
+      let updatedClips = clipsRef.current;
       if (Object.keys(res.clipVisionPatches).length > 0) {
+        const curCarSound = latestStateRef.current.carSoundConfig;
+        const prevSourceClipId =
+          curCarSound.sourceMode === "from_clip" && curCarSound.sourceClipIndex !== null
+            ? clipsRef.current[curCarSound.sourceClipIndex]?.clipId
+            : undefined;
+        const snapshotIdxById = new Map(snapshotClips.map((c) => [c.clipId, c.clipIndex]));
         updatedClips = enforceStartupBeforeRevClipOrder(
-          clips.map((c) => {
-            const patch = res.clipVisionPatches[c.clipIndex];
+          clipsRef.current.map((c) => {
+            const snapIdx = snapshotIdxById.get(c.clipId);
+            const patch = snapIdx !== undefined ? res.clipVisionPatches[snapIdx] : undefined;
             return patch && !c.manualZoneOverride ? { ...c, ...patch } : c;
           }),
         ).map((c, idx) => ({ ...c, clipIndex: idx }));
         clipsRef.current = updatedClips;
         setClips(updatedClips);
+        if (prevSourceClipId) {
+          const remappedIdx = updatedClips.findIndex((c) => c.clipId === prevSourceClipId);
+          const nextIdx = remappedIdx >= 0 ? remappedIdx : null;
+          if (nextIdx !== curCarSound.sourceClipIndex) {
+            latestStateRef.current.carSoundConfig = { ...curCarSound, sourceClipIndex: nextIdx };
+            setCarSoundConfig((prev) =>
+              prev.sourceMode === "from_clip" ? { ...prev, sourceClipIndex: nextIdx } : prev,
+            );
+          }
+        }
       }
 
-      let matchedCar = selectedCar;
+      const freshSelectedCar = latestStateRef.current.selectedCar;
+      let matchedCar = freshSelectedCar;
       let switchedCar = false;
       if (res.matches.length > 0 && res.matches[0].score >= 82) {
         const found = inventory.find((c) => c.id === res.matches[0].carId);
         if (found) {
-          switchedCar = found.id !== selectedCar?.id;
+          switchedCar = found.id !== freshSelectedCar?.id;
           matchedCar = found;
           if (switchedCar) {
             lastSyncedCarIdRef.current = found.id;
@@ -2154,12 +2211,14 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
         }
       }
 
+      if (analysisAbortGenRef.current !== myGen) return;
       if (switchedCar || !voiceoverManuallyEditedRef.current) {
         if (switchedCar) {
           voiceoverManuallyEditedRef.current = false;
           setVoiceoverManuallyEdited(false);
         }
         lastAutoGeneratedClipSigRef.current = "";
+        const fresh = latestStateRef.current;
         await generateClipScriptRef.current({
           targetClips: updatedClips,
           targetCar: matchedCar,
@@ -2167,14 +2226,16 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
           forceRefresh: true,
           fallbackTitle: switchedCar
             ? matchedCar?.title || ""
-            : customTitle || matchedCar?.title || "",
+            : fresh.customTitle || matchedCar?.title || "",
           fallbackPriceEur: switchedCar
             ? matchedCar?.priceEur || 0
-            : customPriceEur || matchedCar?.priceEur || 0,
+            : fresh.customPriceEur || matchedCar?.priceEur || 0,
         });
       }
     } catch (err: any) {
-      setAutoMatchStatus(err?.message || "Грешка при автоматичното разпознаване.");
+      if (analysisAbortGenRef.current === myGen) {
+        setAutoMatchStatus(err?.message || "Грешка при автоматичното разпознаване.");
+      }
     } finally {
       setMatchingCar(false);
     }
@@ -2842,17 +2903,39 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   };
 
   const removeClip = (clipIndex: number) => {
-    const target = clips.find((c) => c.clipIndex === clipIndex);
+    const currentClips = clipsRef.current;
+    const target = currentClips.find((c) => c.clipIndex === clipIndex);
     if (target) {
       releaseVideoElementDecoder(target.videoEl, target.objectUrl);
     }
-    const next = clips
+    const curCarSound = latestStateRef.current.carSoundConfig;
+    const prevSourceClipId =
+      curCarSound.sourceMode === "from_clip" && curCarSound.sourceClipIndex !== null
+        ? currentClips[curCarSound.sourceClipIndex]?.clipId
+        : undefined;
+    const next = currentClips
       .filter((c) => c.clipIndex !== clipIndex)
       .map((c, i) => ({ ...c, clipIndex: i }));
     clipsRef.current = next;
+    analysisAbortGenRef.current += 1;
     autoScriptGenReqIdRef.current += 1;
     lastAutoGeneratedClipSigRef.current = "";
     setClips(next);
+    if (prevSourceClipId) {
+      const remappedIdx = next.findIndex((c) => c.clipId === prevSourceClipId);
+      const nextCarSound =
+        remappedIdx >= 0
+          ? { ...curCarSound, sourceClipIndex: remappedIdx }
+          : { ...curCarSound, sourceClipIndex: null, enabled: false };
+      latestStateRef.current.carSoundConfig = nextCarSound;
+      setCarSoundConfig((prev) =>
+        prev.sourceMode === "from_clip"
+          ? remappedIdx >= 0
+            ? { ...prev, sourceClipIndex: remappedIdx }
+            : { ...prev, sourceClipIndex: null, enabled: false }
+          : prev,
+      );
+    }
     if (previewClipIdx >= next.length) setPreviewClipIdx(Math.max(0, next.length - 1));
   };
 
@@ -2907,27 +2990,33 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
 
   // Smart 1-click optical & motion-steadiness auto-trimming across all uploaded B-roll clips!
   const handleSmartAutoTrimAllClips = async () => {
-    if (!clips.length || smartTrimBusy) return;
+    const sourceClips = clipsRef.current;
+    if (!sourceClips.length || smartTrimBusy) return;
     const myGen = analysisAbortGenRef.current;
     setSmartTrimBusy(true);
     const targetSpan =
-      clips.length >= 14 ? 1.95 : clips.length >= 9 ? 2.35 : clips.length >= 6 ? 2.85 : 3.5;
+      sourceClips.length >= 14 ? 1.95 : sourceClips.length >= 9 ? 2.35 : sourceClips.length >= 6 ? 2.85 : 3.5;
     try {
-      const updated: LoadedDirectorClip[] = [];
-      for (let i = 0; i < clips.length; i++) {
+      const patchesById = new Map<string, Partial<LoadedDirectorClip>>();
+      for (let i = 0; i < sourceClips.length; i++) {
         if (analysisAbortGenRef.current !== myGen) return;
-        const c = clips[i];
+        const c = sourceClips[i];
         setAnalyzingMsg(
-          `✂️ Изрязвам най-острия и стабилен момент в Клип ${i + 1} / ${clips.length} (${c.filename})...`,
+          `✂️ Изрязвам най-острия и стабилен момент в Клип ${i + 1} / ${sourceClips.length} (${c.filename})...`,
         );
         const patch = await reanalyzeClipOptimalTrim(c, targetSpan, {
           ignoreHumanSpeech: voiceConfig.mode === "tts_only",
         });
         if (analysisAbortGenRef.current !== myGen) return;
-        updated.push({ ...c, ...patch, manualTrimLocked: false, clipIndex: i });
+        patchesById.set(c.clipId, { ...patch, manualTrimLocked: false });
       }
       if (analysisAbortGenRef.current === myGen) {
-        setClips(updated);
+        const merged = clipsRef.current.map((c, idx) => {
+          const patch = patchesById.get(c.clipId);
+          return patch ? { ...c, ...patch, clipIndex: idx } : { ...c, clipIndex: idx };
+        });
+        clipsRef.current = merged;
+        setClips(merged);
       }
     } finally {
       setAnalyzingMsg("");
@@ -4323,7 +4412,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
       });
       onJobCompleted?.(hydrated.job);
     } catch (err: any) {
-      if (err?.message !== "RENDER_ABORTED") {
+      if (renderAbortRef.current === abortCtrl && err?.message !== "RENDER_ABORTED") {
         if (!detachedCloudStillRunning) {
           await clearPendingRenderCheckpoint("clip_director");
           setRenderError(err?.message || "Възникна грешка при рендирането на видеото.");
@@ -4338,13 +4427,15 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
       if (activeKeepAliveRef.current === keepAlive) {
         activeKeepAliveRef.current = null;
       }
-      setPipActive(false);
-      setPipSupported(false);
-      setIsServerDetachedRender(false);
-      renderAbortRef.current = null;
-      setRendering(false);
-      setIsAutoResumedRender(false);
-      onRenderProgressNotify?.(null);
+      if (renderAbortRef.current === abortCtrl) {
+        setPipActive(false);
+        setPipSupported(false);
+        setIsServerDetachedRender(false);
+        renderAbortRef.current = null;
+        setRendering(false);
+        setIsAutoResumedRender(false);
+        onRenderProgressNotify?.(null);
+      }
     }
   };
 

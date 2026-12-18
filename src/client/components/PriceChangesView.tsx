@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   ArrowDownRight,
   ArrowUpRight,
@@ -61,8 +61,22 @@ export const PriceChangesView: React.FC<PriceChangesViewProps> = ({
   const [checkBanner, setCheckBanner] = useState<string>("");
   const [printMode, setPrintMode] = useState<PrintSheetMode>("summary_table");
   const [printCarsOverride, setPrintCarsOverride] = useState<ClientCarListing[] | null>(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
-  const nowMs = Date.now();
+  useEffect(() => {
+    setNowMs(Date.now());
+  }, [inventory]);
+
+  useEffect(() => {
+    const onAfterPrint = () => setPrintCarsOverride(null);
+    window.addEventListener("afterprint", onAfterPrint);
+    return () => window.removeEventListener("afterprint", onAfterPrint);
+  }, []);
+
+  useEffect(() => {
+    setPrintCarsOverride(null);
+  }, [filterMode, sortMode, searchQuery, selectedIds]);
+
   const outdoorCars = useMemo(() => inventory.filter((c) => c.isOutdoorDaylight), [inventory]);
 
   const counts = useMemo(() => {
@@ -164,6 +178,7 @@ export const PriceChangesView: React.FC<PriceChangesViewProps> = ({
     setCheckBanner("");
     try {
       const res = await onCheckPricesNow();
+      setNowMs(res.checkedAt || Date.now());
       setCheckBanner(
         runtimeMode === "node_server"
           ? `Проверени ${res.matchedOutdoorCount} коли БЕЗ шатра в isautovarna.mobile.bg — засечени ${res.priceChangesCount} нови промени в цените (${formatSofiaDateTime(res.checkedAt, true)}).`

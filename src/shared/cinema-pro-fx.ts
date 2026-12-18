@@ -881,13 +881,15 @@ export function evaluateCinemaColorScienceRgb(
   lg *= rawWbG / wbLuma;
   lb *= rawWbB / wbLuma;
 
-  // 2. Smooth Linear-Light Super-White Filmic Shoulder Roll-Off -> Perceptual sRGB
-  const filmicK = 0.28 + 0.52 * clamp01(grade.filmicScurve);
+  // 2. Smooth C2 Linear-Light Super-White Filmic Shoulder Roll-Off -> Perceptual sRGB
+  const filmicAmt = clamp01(grade.filmicScurve);
+  const knee = 0.92 - 0.04 * filmicAmt;
+  const headroom = Math.max(0.04, 1 - knee);
   const roll = (v: number): number => {
     const pos = Math.max(0, v);
-    if (pos <= 0.78) return pos;
-    const excess = Math.max(0, pos - 1);
-    return clamp01(pos / (1 + filmicK * excess));
+    if (pos <= knee) return pos;
+    const u = (pos - knee) / headroom;
+    return clamp01(knee + headroom * (u / Math.sqrt(1 + u * u)));
   };
   let r = linearToSrgb1(roll(lr));
   let g = linearToSrgb1(roll(lg));

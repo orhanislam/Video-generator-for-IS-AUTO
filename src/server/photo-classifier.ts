@@ -26,6 +26,7 @@ import {
   supportsGeminiThinkingBudgetZero,
 } from "../shared/vision-recognition.js";
 import { resolveLatestGeminiModels } from "../shared/gemini-model-resolver.js";
+import { assertSafeExternalHttpUrlWithDns } from "./security.js";
 import { PHOTO_CACHE_DIR, ensureDataDirs } from "./storage.js";
 
 export { PHOTO_SHOT_LABELS_BG };
@@ -643,6 +644,7 @@ export async function fetchAndCachePhoto(
   url: string,
   referer = "https://isautovarna.mobile.bg/",
 ): Promise<{ localPath: string; buffer: Buffer }> {
+  await assertSafeExternalHttpUrlWithDns(url, { label: "URL на снимка" });
   await ensureDataDirs();
   const hash = crypto.createHash("sha1").update(url).digest("hex").slice(0, 20);
   const cachedJpg = path.join(PHOTO_CACHE_DIR, `${hash}.jpg`);
@@ -659,16 +661,37 @@ export async function fetchAndCachePhoto(
   let lastErr: unknown;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const res = await fetch(url, {
-        headers: {
-          "User-Agent":
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-          Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-          Referer: referer,
-        },
-        signal: AbortSignal.timeout(15_000),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status} fetching image ${url}`);
+      let currentUrl = url;
+      let res: Response | null = null;
+      for (let hop = 0; hop <= 5; hop++) {
+        await assertSafeExternalHttpUrlWithDns(currentUrl, { label: "URL на снимка" });
+        const attemptRes = await fetch(currentUrl, {
+          headers: {
+            "User-Agent":
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+            Referer: referer,
+          },
+          redirect: "manual",
+          signal: AbortSignal.timeout(15_000),
+        });
+        if (attemptRes.status >= 300 && attemptRes.status < 400) {
+          const loc = attemptRes.headers.get("location");
+          if (loc) {
+            try {
+              await attemptRes.body?.cancel();
+            } catch {}
+            if (hop >= 5) {
+              throw new Error(`Твърде много пренасочвания за снимка ${url}`);
+            }
+            currentUrl = new URL(loc, currentUrl).toString();
+            continue;
+          }
+        }
+        res = attemptRes;
+        break;
+      }
+      if (!res || !res.ok) throw new Error(`HTTP ${res?.status ?? 0} fetching image ${url}`);
       const rawBuf = Buffer.from(await res.arrayBuffer());
       const normalizedJpg = await sharp(rawBuf)
         .rotate()
@@ -678,6 +701,9 @@ export async function fetchAndCachePhoto(
       await fs.writeFile(cachedJpg, normalizedJpg);
       return { localPath: cachedJpg, buffer: normalizedJpg };
     } catch (err) {
+      if (err instanceof Error && /Забранен|Непозволен|Невалиден|пренасочвания/i.test(err.message)) {
+        throw err;
+      }
       lastErr = err;
       await new Promise((r) => setTimeout(r, 350));
     }

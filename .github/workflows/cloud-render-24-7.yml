@@ -285,13 +285,15 @@ jobs:
           LABEL="${CLEAN_ID:-e2ee-queue}"
           for attempt in 1 2 3; do
             TMP_PUSH_DIR="$(mktemp -d)"
+            REMOTE_SHA=""
             if git clone --branch cloud-renders-vault --single-branch --depth 1 \
               "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
               "$TMP_PUSH_DIR/live" 2>/dev/null; then
+              REMOTE_SHA="$(git -C "$TMP_PUSH_DIR/live" rev-parse HEAD 2>/dev/null || true)"
               rm -rf "$TMP_PUSH_DIR/live/.git"
               cp -rn "$TMP_PUSH_DIR/live/." .cloud-renders-vault/ 2>/dev/null || true
               python3 - "$TMP_PUSH_DIR/live" ".cloud-renders-vault" << 'PYMERGE'
-          import json, os, sys
+          import json, os, shutil, sys, time
           live_dir, local_dir = sys.argv[1], sys.argv[2]
 
           def load_json(p):
@@ -313,10 +315,34 @@ jobs:
                   prev = by_id.get(jid)
                   if not prev or (j.get("completedAt") or 0) >= (prev.get("completedAt") or 0):
                       by_id[jid] = j
+          kept_ids = set()
           if by_id:
               merged_jobs = sorted(by_id.values(), key=lambda x: x.get("completedAt") or 0, reverse=True)[:10]
+              kept_ids = {str(j.get("jobId") or "") for j in merged_jobs if j.get("jobId")}
               with open(os.path.join(local_dir, "index.json"), "w", encoding="utf-8") as fh:
                   json.dump({"updatedAt": max(live_idx.get("updatedAt") or 0, local_idx.get("updatedAt") or 0), "jobs": merged_jobs}, fh, ensure_ascii=False, indent=2)
+
+          # Prune evicted jobs/<id> directories so orphan branch never bloats infinitely
+          jobs_dir = os.path.join(local_dir, "jobs")
+          if os.path.isdir(jobs_dir):
+              now_ms = int(time.time() * 1000)
+              for entry in os.listdir(jobs_dir):
+                  if entry in kept_ids:
+                      continue
+                  full_entry = os.path.join(jobs_dir, entry)
+                  if not os.path.isdir(full_entry):
+                      continue
+                  # Keep tiny recent (<24h) failed status records so clients can read error details; delete old MP4 folders
+                  rec = load_json(os.path.join(full_entry, "job.json")) or {}
+                  job_obj = rec.get("job") if isinstance(rec, dict) else {}
+                  is_recent_failed = (
+                      isinstance(job_obj, dict)
+                      and job_obj.get("status") == "failed"
+                      and not (rec.get("videoPartPaths") or [])
+                      and (now_ms - int(rec.get("publishedAt") or 0)) < 24 * 3600 * 1000
+                  )
+                  if not is_recent_failed:
+                      shutil.rmtree(full_entry, ignore_errors=True)
 
           # Merge processed-queue.json keeping union of processed IDs (capped to 200)
           live_pq = load_json(os.path.join(live_dir, "processed-queue.json")) or {}
@@ -346,9 +372,17 @@ jobs:
               break
             fi
             git commit -q -m "chore(cloud-renders-vault): publish 60fps render ${LABEL}"
-            if git push -f "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" cloud-renders-vault:cloud-renders-vault; then
-              popd >/dev/null
-              break
+            PUSH_URL="https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+            if [ -n "$REMOTE_SHA" ]; then
+              if git push --force-with-lease="refs/heads/cloud-renders-vault:${REMOTE_SHA}" "$PUSH_URL" cloud-renders-vault:cloud-renders-vault; then
+                popd >/dev/null
+                break
+              fi
+            else
+              if git push "$PUSH_URL" cloud-renders-vault:cloud-renders-vault; then
+                popd >/dev/null
+                break
+              fi
             fi
             popd >/dev/null
             sleep 3

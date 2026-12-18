@@ -1892,9 +1892,17 @@ async function encodeBrowserVideoWithWebCodecs(params: {
             muxerAudioCodec: "A_OPUS",
           });
           if (blob) return blob;
-        } catch {}
+        } catch (err: any) {
+          if (err?.message === "RENDER_ABORTED" || abortSignal?.aborted) {
+            throw new Error("RENDER_ABORTED");
+          }
+        }
       }
-    } catch {}
+    } catch (err: any) {
+      if (err?.message === "RENDER_ABORTED" || abortSignal?.aborted) {
+        throw new Error("RENDER_ABORTED");
+      }
+    }
   }
 
   return null;
@@ -2068,6 +2076,9 @@ export async function renderCarVideoInBrowser(params: {
       );
     }
     shots[0].startSec = 0;
+    if (shots[0].endSec < 0.08) {
+      shots[0].endSec = 0.08;
+    }
     for (let i = 1; i < shots.length; i++) {
       if (Math.abs(shots[i].startSec - shots[i - 1].endSec) > 0.001) {
         shots[i].startSec = shots[i - 1].endSec;
@@ -2076,7 +2087,19 @@ export async function renderCarVideoInBrowser(params: {
         shots[i].endSec = shots[i].startSec + 0.1;
       }
     }
-    shots[shots.length - 1].endSec = exactDurationSec;
+    const rawLastShotEnd = shots[shots.length - 1].endSec;
+    if (
+      exactDurationSec > 0.05 &&
+      (rawLastShotEnd > exactDurationSec + 0.001 || shots[shots.length - 1].startSec >= exactDurationSec - 0.02)
+    ) {
+      const scale = exactDurationSec / Math.max(0.05, rawLastShotEnd);
+      for (let i = 0; i < shots.length; i++) {
+        shots[i].startSec = i === 0 ? 0 : shots[i - 1].endSec;
+        shots[i].endSec = i === shots.length - 1 ? exactDurationSec : shots[i].endSec * scale;
+      }
+    } else {
+      shots[shots.length - 1].endSec = exactDurationSec;
+    }
 
     // Mix 100% Salafi Halal natural SFX + natural background ambience synced to exact shot transitions (zero music/instruments)
     const halalCfg = resolveHalalAudioConfig(req.branding);
@@ -2189,7 +2212,13 @@ export async function renderCarVideoInBrowser(params: {
 
     if (!videoBlob) {
       if (!audioCtx) {
-        audioCtx = new AudioContext();
+        const FallbackCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+        if (!FallbackCtx) {
+          throw new Error("Браузърът не поддържа WebAudio за локално рендиране на видео.");
+        }
+        audioCtx = new FallbackCtx();
       }
       const liveAudioCtx = audioCtx;
       if (liveAudioCtx.state !== "running") {
@@ -2234,8 +2263,14 @@ export async function renderCarVideoInBrowser(params: {
       });
 
       const chunks: BlobPart[] = [];
+      let recorderError: Error | null = null;
       recorder.ondataavailable = (ev) => {
         if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+      };
+      recorder.onerror = (ev: any) => {
+        recorderError = new Error(
+          ev?.error?.message || "Грешка при локалния запис на видеото (MediaRecorder).",
+        );
       };
 
       const audioStartCtxTime = liveAudioCtx.currentTime + 0.025;
@@ -2256,7 +2291,7 @@ export async function renderCarVideoInBrowser(params: {
 
       await new Promise<void>((resolve) => {
         const timer = window.setInterval(() => {
-          if (abortSignal?.aborted) {
+          if (abortSignal?.aborted || recorderError) {
             window.clearInterval(timer);
             resolve();
             return;
@@ -2345,12 +2380,20 @@ export async function renderCarVideoInBrowser(params: {
         abortSignal,
         timeoutMs: 2200,
       });
+      if (recorderError) {
+        throw recorderError;
+      }
       const cleanMime = chosenMime.includes("mp4")
         ? "video/mp4"
         : chosenMime
           ? "video/webm"
           : "video/mp4";
       videoBlob = new Blob(chunks, { type: cleanMime });
+      if (videoBlob.size === 0) {
+        throw new Error(
+          "Локалният запис на видеото върна празен файл (0 байта). Опитайте отново или използвайте 24/7 Облачния рендер.",
+        );
+      }
     }
 
     const videoUrl = URL.createObjectURL(videoBlob);
@@ -2890,13 +2933,17 @@ export async function reclassifyCarPhotosWithGeminiInBrowser(
               target.zoneConfidence = 0.98;
             }
             const effectiveZone = target.zone;
-            target.shotTag = item.shotTag;
-            target.shotLabelBg = PHOTO_SHOT_LABELS_BG[item.shotTag];
-            target.exactBadgeBg = formatShortZoneBadge(
-              effectiveZone,
-              item.shotTag,
-              item.exactBadgeBg,
-            );
+            if (!target.manualOverride || item.zone === effectiveZone) {
+              target.shotTag = item.shotTag;
+              target.shotLabelBg = PHOTO_SHOT_LABELS_BG[item.shotTag];
+              target.exactBadgeBg = formatShortZoneBadge(
+                effectiveZone,
+                item.shotTag,
+                item.exactBadgeBg,
+              );
+            } else if (!target.exactBadgeBg) {
+              target.exactBadgeBg = formatShortZoneBadge(effectiveZone, target.shotTag);
+            }
             if (item.visualDescriptionBg) {
               target.visualDescriptionBg = item.visualDescriptionBg;
             }

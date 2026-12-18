@@ -105,10 +105,15 @@ export class LiveSlowMoCanvasSmoother {
     this.currCanvas.height = targetH;
     this.currCtx = this.currCanvas.getContext("2d", { alpha: false });
 
-    const probeLong = 64;
-    const pScale = maxDim > probeLong ? probeLong / maxDim : 1;
-    this.probeW = Math.max(32, Math.round(videoWidth * pScale));
-    this.probeH = Math.max(32, Math.round(videoHeight * pScale));
+    const minDim = Math.min(videoWidth, videoHeight);
+    const probeShortTarget = 48;
+    const rawPScale = Math.min(
+      1,
+      Math.max(probeShortTarget / Math.max(1, minDim), 64 / Math.max(1, maxDim)),
+    );
+    const pScale = maxDim * rawPScale > 120 ? 120 / maxDim : rawPScale;
+    this.probeW = Math.max(48, Math.round(videoWidth * pScale));
+    this.probeH = Math.max(48, Math.round(videoHeight * pScale));
     if (!this.probeCanvas) {
       this.probeCanvas = document.createElement("canvas");
     }

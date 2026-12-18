@@ -87,10 +87,12 @@ function toUint8ArrayView(src?: AllowSharedBufferSource): Uint8Array | null {
  * AAC WebCodecs encoder emits ADTS instead of raw access units expected by MP4 `mp4a`.
  */
 export function stripAdtsHeaderIfPresent(data: Uint8Array): Uint8Array {
-  if (data.byteLength > 9 && data[0] === 0xff && (data[1] & 0xf0) === 0xf0) {
+  if (data.byteLength > 9 && data[0] === 0xff && (data[1] & 0xf6) === 0xf0) {
+    const aacFrameLength =
+      ((data[3] & 0x03) << 11) | (data[4] << 3) | ((data[5] >> 5) & 0x07);
     const hasCrc = (data[1] & 0x01) === 0;
     const headerLen = hasCrc ? 9 : 7;
-    if (data.byteLength > headerLen) {
+    if (aacFrameLength === data.byteLength && data.byteLength > headerLen) {
       return data.subarray(headerLen);
     }
   }
@@ -722,24 +724,65 @@ function findAsciiSequence(buf: Uint8Array, ascii: string, fromIdx = 0): number 
 }
 
 /**
+ * Walks top-level ISO-BMFF boxes and returns the `moov` payload slice so config checks
+ * never match accidental ASCII fourccs inside compressed `mdat` video/audio payloads.
+ */
+function findMp4MoovBoxSlice(mp4Bytes: Uint8Array): Uint8Array | null {
+  if (mp4Bytes.byteLength < 8) return null;
+  const view = new DataView(mp4Bytes.buffer, mp4Bytes.byteOffset, mp4Bytes.byteLength);
+  let offset = 0;
+  let guard = 0;
+  while (offset + 8 <= mp4Bytes.byteLength && guard++ < 65536) {
+    const size32 = view.getUint32(offset, false);
+    const type = String.fromCharCode(
+      mp4Bytes[offset + 4],
+      mp4Bytes[offset + 5],
+      mp4Bytes[offset + 6],
+      mp4Bytes[offset + 7],
+    );
+    let boxSize = size32;
+    let headerSize = 8;
+    if (size32 === 1) {
+      if (offset + 16 > mp4Bytes.byteLength) break;
+      const hi = view.getUint32(offset + 8, false);
+      const lo = view.getUint32(offset + 12, false);
+      boxSize = hi * 4294967296 + lo;
+      headerSize = 16;
+    } else if (size32 === 0) {
+      boxSize = mp4Bytes.byteLength - offset;
+    }
+    if (boxSize < headerSize || offset + boxSize > mp4Bytes.byteLength) {
+      break;
+    }
+    if (type === "moov") {
+      return mp4Bytes.subarray(offset + headerSize, offset + boxSize);
+    }
+    offset += boxSize;
+  }
+  return null;
+}
+
+/**
  * Verifies that a muxed MP4 contains an `mp4a` audio track with a pure 2..5-byte `esds`
  * AudioSpecificConfig descriptor (rejects silent 0-byte or double-wrapped >5-byte `esds` boxes).
  */
 export function hasMp4NonEmptyEsdsAudioConfig(mp4Bytes: Uint8Array): boolean {
-  const mp4aIdx = findAsciiSequence(mp4Bytes, "mp4a");
+  const moovSlice = findMp4MoovBoxSlice(mp4Bytes);
+  if (!moovSlice) return false;
+  const mp4aIdx = findAsciiSequence(moovSlice, "mp4a");
   if (mp4aIdx < 0) return false;
-  const esdsIdx = findAsciiSequence(mp4Bytes, "esds", mp4aIdx);
-  if (esdsIdx < 4 || esdsIdx + 4 > mp4Bytes.byteLength) return false;
+  const esdsIdx = findAsciiSequence(moovSlice, "esds", mp4aIdx);
+  if (esdsIdx < 4 || esdsIdx + 4 > moovSlice.byteLength) return false;
 
   const boxStart = esdsIdx - 4;
-  const view = new DataView(mp4Bytes.buffer, mp4Bytes.byteOffset, mp4Bytes.byteLength);
+  const view = new DataView(moovSlice.buffer, moovSlice.byteOffset, moovSlice.byteLength);
   const boxSize = view.getUint32(boxStart, false);
-  if (boxSize < 39 || boxStart + boxSize > mp4Bytes.byteLength) {
+  if (boxSize < 39 || boxStart + boxSize > moovSlice.byteLength) {
     return false;
   }
 
   // If mp4-muxer extended descriptor tags are used (`0x05 0x80 0x80 0x80 <len>`), confirm 2 <= len <= 5
-  const boxSlice = mp4Bytes.subarray(boxStart, boxStart + boxSize);
+  const boxSlice = moovSlice.subarray(boxStart, boxStart + boxSize);
   for (let i = 0; i <= boxSlice.byteLength - 5; i++) {
     if (
       boxSlice[i] === 0x05 &&
@@ -762,26 +805,28 @@ export function hasMp4ValidVideoAndAudioConfigs(
   mp4Bytes: Uint8Array,
   opts: { hasVideo: boolean; hasAudio: boolean; audioCodec?: "aac" | "opus" },
 ): boolean {
+  const moovSlice = findMp4MoovBoxSlice(mp4Bytes);
+  if (!moovSlice) return false;
   if (opts.hasVideo) {
-    const avc1Idx = findAsciiSequence(mp4Bytes, "avc1");
+    const avc1Idx = findAsciiSequence(moovSlice, "avc1");
     if (avc1Idx < 0) return false;
-    const avcCIdx = findAsciiSequence(mp4Bytes, "avcC", avc1Idx);
-    if (avcCIdx < 4 || avcCIdx + 5 > mp4Bytes.byteLength) return false;
+    const avcCIdx = findAsciiSequence(moovSlice, "avcC", avc1Idx);
+    if (avcCIdx < 4 || avcCIdx + 5 > moovSlice.byteLength) return false;
     const boxStart = avcCIdx - 4;
-    const view = new DataView(mp4Bytes.buffer, mp4Bytes.byteOffset, mp4Bytes.byteLength);
+    const view = new DataView(moovSlice.buffer, moovSlice.byteOffset, moovSlice.byteLength);
     const boxSize = view.getUint32(boxStart, false);
-    if (boxSize < 15 || boxStart + boxSize > mp4Bytes.byteLength) {
+    if (boxSize < 15 || boxStart + boxSize > moovSlice.byteLength) {
       return false;
     }
-    if (mp4Bytes[avcCIdx + 4] !== 1) {
+    if (moovSlice[avcCIdx + 4] !== 1) {
       return false;
     }
   }
   if (opts.hasAudio) {
     if (opts.audioCodec === "opus") {
-      const opusIdx = findAsciiSequence(mp4Bytes, "Opus");
+      const opusIdx = findAsciiSequence(moovSlice, "Opus");
       if (opusIdx < 0) return false;
-      const dOpsIdx = findAsciiSequence(mp4Bytes, "dOps", opusIdx);
+      const dOpsIdx = findAsciiSequence(moovSlice, "dOps", opusIdx);
       if (dOpsIdx < 4) return false;
     } else if (!hasMp4NonEmptyEsdsAudioConfig(mp4Bytes)) {
       return false;

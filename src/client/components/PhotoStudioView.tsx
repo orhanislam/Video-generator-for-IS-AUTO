@@ -121,6 +121,7 @@ type MaskBrushTool = "off" | "add" | "erase";
 interface PhotoStudioViewProps {
   selectedCar: ClientCarListing | null;
   settings?: StudioSettings | null;
+  isActive?: boolean;
   onNotify?: (message: string) => void;
 }
 
@@ -227,6 +228,7 @@ function isCompactMobileDevice(): boolean {
 export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
   selectedCar,
   settings: appSettings,
+  isActive = true,
   onNotify,
 }) => {
   const isCompactMobile = useMemo(() => isCompactMobileDevice(), []);
@@ -259,6 +261,10 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
   const stageCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const canvasWrapRef = useRef<HTMLDivElement | null>(null);
   const graderRef = useRef<PhotoStudioWebGlGrader | null>(null);
+  const unmountedRef = useRef<boolean>(false);
+  const batchGenRef = useRef<number>(0);
+  const deletedIdsRef = useRef<Set<string>>(new Set());
+  const batchRunningRef = useRef<boolean>(false);
   const splitDraggingRef = useRef<boolean>(false);
   const brushPaintingRef = useRef<boolean>(false);
   const plateDraggingRef = useRef<boolean>(false);
@@ -275,6 +281,7 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
 
   // Lazy WebGL creation: zero GPU allocation when simply opening ?tab=photos on iOS Safari!
   const getOrCreateGrader = useCallback((): PhotoStudioWebGlGrader | null => {
+    if (unmountedRef.current) return null;
     if (!graderRef.current) {
       graderRef.current = isCompactMobile
         ? new PhotoStudioWebGlGrader(640, 480)
@@ -284,7 +291,10 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
   }, [isCompactMobile]);
 
   useEffect(() => {
+    unmountedRef.current = false;
     return () => {
+      unmountedRef.current = true;
+      batchGenRef.current += 1;
       graderRef.current?.dispose();
       graderRef.current = null;
       for (const it of itemsRef.current) {
@@ -567,13 +577,19 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
         exportDirty: false,
       }));
 
+      const myGen = batchGenRef.current;
       setItems((prev) => [...prev, ...staged]);
       setActiveId((prev) => prev || staged[0].id);
 
+      let completedInBatch = 0;
       for (let i = 0; i < staged.length; i++) {
+        if (unmountedRef.current || batchGenRef.current !== myGen) break;
         const current = staged[i];
         const rawBlob = incoming[i].blob;
 
+        if (deletedIdsRef.current.has(current.id)) {
+          continue;
+        }
         if (
           itemsRef.current.length > 0 &&
           !itemsRef.current.some((x) => x.id === current.id) &&
@@ -590,14 +606,39 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
           prev.map((it) => (it.id === current.id ? { ...it, status: "masking" } : it)),
         );
 
+        let decoded: Awaited<ReturnType<typeof decodeImageBlobToNormalizedCanvas>> | null = null;
         try {
-          const decoded = await decodeImageBlobToNormalizedCanvas(rawBlob, 4096);
+          decoded = await decodeImageBlobToNormalizedCanvas(rawBlob, 4096);
+          if (
+            unmountedRef.current ||
+            batchGenRef.current !== myGen ||
+            deletedIdsRef.current.has(current.id)
+          ) {
+            decoded.sourceCanvas.width = 1;
+            decoded.sourceCanvas.height = 1;
+            decoded.previewCanvas.width = 1;
+            decoded.previewCanvas.height = 1;
+            if (unmountedRef.current || batchGenRef.current !== myGen) break;
+            continue;
+          }
           const masks = await segmentCarPhotoSource(
             decoded.previewCanvas,
             decoded.previewCanvas.width,
             decoded.previewCanvas.height,
             { preferNeuralAi: true },
           );
+          if (
+            unmountedRef.current ||
+            batchGenRef.current !== myGen ||
+            deletedIdsRef.current.has(current.id)
+          ) {
+            decoded.sourceCanvas.width = 1;
+            decoded.sourceCanvas.height = 1;
+            decoded.previewCanvas.width = 1;
+            decoded.previewCanvas.height = 1;
+            if (unmountedRef.current || batchGenRef.current !== myGen) break;
+            continue;
+          }
 
           const autoPresetId: PhotoStudioPresetId = "natural_true_color";
           const diagnosis = diagnosePhotoAdaptiveProfile(masks);
@@ -610,11 +651,11 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
                 ? {
                     ...it,
                     status: "grading",
-                    naturalWidth: decoded.naturalWidth,
-                    naturalHeight: decoded.naturalHeight,
-                    sourceCanvas: decoded.sourceCanvas,
-                    previewCanvas: decoded.previewCanvas,
-                    thumbUrl: decoded.thumbDataUrl,
+                    naturalWidth: decoded!.naturalWidth,
+                    naturalHeight: decoded!.naturalHeight,
+                    sourceCanvas: decoded!.sourceCanvas,
+                    previewCanvas: decoded!.previewCanvas,
+                    thumbUrl: decoded!.thumbDataUrl,
                     masks,
                     diagnosis,
                     settings: tunedSettings,
@@ -625,6 +666,14 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
           );
 
           await new Promise<void>((r) => window.setTimeout(r, 12));
+          if (
+            unmountedRef.current ||
+            batchGenRef.current !== myGen ||
+            deletedIdsRef.current.has(current.id)
+          ) {
+            if (unmountedRef.current || batchGenRef.current !== myGen) break;
+            continue;
+          }
 
           const editedThumbUrl = generateUpdatedThumbDataUrl(
             decoded.previewCanvas,
@@ -641,7 +690,16 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
             format: exportFormat,
             maxExportDimension: resolveExportMaxDimension(exportResolution),
           });
+          if (
+            unmountedRef.current ||
+            batchGenRef.current !== myGen ||
+            deletedIdsRef.current.has(current.id)
+          ) {
+            if (unmountedRef.current || batchGenRef.current !== myGen) break;
+            continue;
+          }
 
+          completedInBatch++;
           setItems((prev) =>
             prev.map((it) =>
               it.id === current.id
@@ -660,28 +718,40 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
             ),
           );
         } catch (err: any) {
-          setItems((prev) =>
-            prev.map((it) =>
-              it.id === current.id
-                ? {
-                    ...it,
-                    status: "error",
-                    errorMessage: err?.message || "Грешка при обработка на снимката",
-                  }
-                : it,
-            ),
-          );
+          if (decoded && (unmountedRef.current || batchGenRef.current !== myGen || deletedIdsRef.current.has(current.id))) {
+            decoded.sourceCanvas.width = 1;
+            decoded.sourceCanvas.height = 1;
+            decoded.previewCanvas.width = 1;
+            decoded.previewCanvas.height = 1;
+          }
+          if (!unmountedRef.current && batchGenRef.current === myGen && !deletedIdsRef.current.has(current.id)) {
+            setItems((prev) =>
+              prev.map((it) =>
+                it.id === current.id
+                  ? {
+                      ...it,
+                      status: "error",
+                      errorMessage: err?.message || "Грешка при обработка на снимката",
+                    }
+                  : it,
+              ),
+            );
+          }
         }
       }
 
-      setBatchBusyMessage("");
-      onNotify?.(
-        staged.length === 1
-          ? "Снимката е диагностицирана и настроена индивидуално според боята, светлината и кадъра!"
-          : `Готово! Всяка от ${staged.length}-те снимки е настроена уникално според собствените си изисквания!`,
-      );
+      if (!unmountedRef.current && batchGenRef.current === myGen) {
+        setBatchBusyMessage("");
+        if (completedInBatch > 0) {
+          onNotify?.(
+            completedInBatch === 1
+              ? "Снимката е диагностицирана и настроена индивидуално според боята, светлината и кадъра!"
+              : `Готово! Всяка от ${completedInBatch}-те снимки е настроена уникално според собствените си изисквания!`,
+          );
+        }
+      }
     },
-    [exportFormat, exportResolution, generateUpdatedThumbDataUrl, onNotify],
+    [exportFormat, exportResolution, generateUpdatedThumbDataUrl, getOrCreateGrader, onNotify],
   );
 
   const handleFilesSelected = useCallback(
@@ -709,6 +779,7 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
     try {
       const fetched: Array<{ blob: Blob; name: string }> = [];
       for (let i = 0; i < urls.length; i++) {
+        if (unmountedRef.current) return;
         try {
           const resp = await fetch(urls[i]);
           if (!resp.ok) continue;
@@ -723,6 +794,7 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
           // Skip unreachable CORS URLs gracefully
         }
       }
+      if (unmountedRef.current) return;
       if (!fetched.length) {
         onNotify?.(
           "Директното извличане от mobile.bg е блокирано от CORS в статичен режим — качете снимките директно от устройството.",
@@ -731,8 +803,10 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
       }
       await processIncomingBlobs(fetched);
     } finally {
-      setImportingCarPhotos(false);
-      setBatchBusyMessage("");
+      if (!unmountedRef.current) {
+        setImportingCarPhotos(false);
+        setBatchBusyMessage("");
+      }
     }
   }, [selectedCar, importingCarPhotos, processIncomingBlobs, onNotify]);
 
@@ -743,11 +817,16 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
       const resp = await fetch(demoCarPhotoUrl);
       if (!resp.ok) throw new Error("Демо снимката не е намерена");
       const blob = await resp.blob();
+      if (unmountedRef.current) return;
       await processIncomingBlobs([{ blob, name: "BMW_M5_V8_Outdoor_Lot.jpg" }]);
     } catch (err: any) {
-      onNotify?.(err?.message || "Грешка при зареждане на демо снимката");
+      if (!unmountedRef.current) {
+        onNotify?.(err?.message || "Грешка при зареждане на демо снимката");
+      }
     } finally {
-      setImportingCarPhotos(false);
+      if (!unmountedRef.current) {
+        setImportingCarPhotos(false);
+      }
     }
   }, [importingCarPhotos, processIncomingBlobs, onNotify]);
 
@@ -866,10 +945,14 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
           const adaptive = createAdaptivePhotoEditSettings(it.masks, presetId, {
             preserveBackdrop: it.settings.backdropMode,
           });
-          return { settings: { ...adaptive, autoToneEnabled: it.settings.autoToneEnabled } };
+          return {
+            useAiEnhanced: false,
+            settings: { ...adaptive, autoToneEnabled: it.settings.autoToneEnabled },
+          };
         }
         const spec = PHOTO_STUDIO_PRESETS[presetId];
         return {
+          useAiEnhanced: false,
           settings: {
             ...it.settings,
             preset: presetId,
@@ -917,6 +1000,7 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
       replacePlate: boolean,
     ): Promise<boolean> => {
       if (!item.sourceCanvas || !item.masks) return false;
+      const myGen = batchGenRef.current;
 
       setItems((prev) =>
         prev.map((it) =>
@@ -939,6 +1023,14 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
           photoDiagnosisPrompt: itemDiagnosis.aiRetouchDirective,
         });
 
+        if (
+          unmountedRef.current ||
+          batchGenRef.current !== myGen ||
+          deletedIdsRef.current.has(item.id)
+        ) {
+          return false;
+        }
+
         if (!res.ok || !res.imageBase64) {
           const errMsg = res.error || "Gemini AI Studio върна грешка";
           setItems((prev) =>
@@ -954,6 +1046,18 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
           res.imageBase64,
           res.mimeType || "image/jpeg",
         );
+
+        if (
+          unmountedRef.current ||
+          batchGenRef.current !== myGen ||
+          deletedIdsRef.current.has(item.id)
+        ) {
+          decodedAi.fullCanvas.width = 1;
+          decodedAi.fullCanvas.height = 1;
+          decodedAi.previewCanvas.width = 1;
+          decodedAi.previewCanvas.height = 1;
+          return false;
+        }
 
         setItems((prev) =>
           prev.map((it) => {
@@ -988,10 +1092,16 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
         return true;
       } catch (err: any) {
         const msg = err?.message || "Грешка при AI обработка";
-        setItems((prev) =>
-          prev.map((it) => (it.id === item.id ? { ...it, aiBusy: false, aiError: msg } : it)),
-        );
-        onNotify?.(msg);
+        if (
+          !unmountedRef.current &&
+          batchGenRef.current === myGen &&
+          !deletedIdsRef.current.has(item.id)
+        ) {
+          setItems((prev) =>
+            prev.map((it) => (it.id === item.id ? { ...it, aiBusy: false, aiError: msg } : it)),
+          );
+          onNotify?.(msg);
+        }
         return false;
       }
     },
@@ -999,12 +1109,16 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
   );
 
   const handleRunAiStudioBatchAll = useCallback(async () => {
-    if (!readyItems.length || aiBatchBusy) return;
+    if (!readyItems.length || aiBatchBusy || batchRunningRef.current) return;
+    const myGen = batchGenRef.current;
+    batchRunningRef.current = true;
     setAiBatchBusy(true);
     let okCount = 0;
     try {
       for (let i = 0; i < readyItems.length; i++) {
+        if (unmountedRef.current || batchGenRef.current !== myGen) break;
         const it = readyItems[i];
+        if (deletedIdsRef.current.has(it.id)) continue;
         setBatchBusyMessage(
           `✨ Gemini ${aiQualityTier === "pro" ? "3 Pro" : "Flash"} Image Studio (${i + 1} / ${
             readyItems.length
@@ -1013,12 +1127,17 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
         const ok = await runGeminiAiEnhanceForItem(it, aiSceneId, aiQualityTier, aiReplacePlate);
         if (ok) okCount++;
       }
-      onNotify?.(
-        `✨ AI Studio Pro завърши: ${okCount} / ${readyItems.length} снимки са готови за изтегляне!`,
-      );
+      if (!unmountedRef.current && batchGenRef.current === myGen) {
+        onNotify?.(
+          `✨ AI Studio Pro завърши: ${okCount} / ${readyItems.length} снимки са готови за изтегляне!`,
+        );
+      }
     } finally {
-      setAiBatchBusy(false);
-      setBatchBusyMessage("");
+      batchRunningRef.current = false;
+      if (!unmountedRef.current) {
+        setAiBatchBusy(false);
+        setBatchBusyMessage("");
+      }
     }
   }, [readyItems, aiBatchBusy, aiQualityTier, aiSceneId, aiReplacePlate, runGeminiAiEnhanceForItem, onNotify]);
 
@@ -1037,6 +1156,7 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
         mimeType: "image/jpeg",
       });
 
+      if (unmountedRef.current) return;
       if (!box.found) {
         updateActiveExtras((prev) => ({
           ...prev,
@@ -1048,7 +1168,11 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
         return;
       }
 
-      const detectedAspect = Math.max(2.6, Math.min(5.2, box.width / Math.max(0.012, box.height)));
+      const imgAspect = Math.max(1, src.width) / Math.max(1, src.height);
+      const detectedAspect = Math.max(
+        2.6,
+        Math.min(5.2, (box.width / Math.max(0.012, box.height)) * imgAspect),
+      );
       updateActiveExtras((prev) => ({
         ...prev,
         licensePlate: {
@@ -1064,14 +1188,20 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
       }));
       onNotify?.("🔍 Номерът е открит автоматично и покрит с табела IS AUTO ВАРНА!");
     } catch (err: any) {
-      onNotify?.(err?.message || "Грешка при откриване на регистрационен номер");
+      if (!unmountedRef.current) {
+        onNotify?.(err?.message || "Грешка при откриване на регистрационен номер");
+      }
     } finally {
-      setDetectingPlate(false);
+      if (!unmountedRef.current) {
+        setDetectingPlate(false);
+      }
     }
   }, [activeItem, detectingPlate, updateActiveExtras, onNotify]);
 
   const handleAutoCalibrateAll = useCallback(async () => {
-    if (!activeItem || items.length <= 1) return;
+    if (!activeItem || items.length <= 1 || batchRunningRef.current || aiBatchBusy) return;
+    const myGen = batchGenRef.current;
+    batchRunningRef.current = true;
     const sharedPreset = activeItem.settings.preset;
     const sharedBackdrop = activeItem.settings.backdropMode;
     const sharedFraming = { ...activeItem.extras.framing };
@@ -1082,77 +1212,94 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
     const snapshot = itemsRef.current;
     let calibratedCount = 0;
 
-    for (let i = 0; i < snapshot.length; i++) {
-      const it = snapshot[i];
-      if (!it.sourceCanvas || !it.masks) continue;
-      setBatchBusyMessage(
-        `Уникална Pro калибрация (${i + 1} / ${snapshot.length}): ${it.originalName}`,
-      );
-      await new Promise<void>((r) => window.setTimeout(r, 8));
-      try {
-        const diagnosis = diagnosePhotoAdaptiveProfile(it.masks);
-        const uniqueSettings = createAdaptivePhotoEditSettings(it.masks, sharedPreset, {
-          preserveBackdrop: sharedBackdrop,
-        });
-        const mergedExtras: PhotoStudioCompositionExtras = {
-          ...it.extras,
-          framing: { ...sharedFraming },
-          watermark: { ...sharedWatermark },
-        };
-        const editedThumbUrl = it.previewCanvas
-          ? generateUpdatedThumbDataUrl(
-              it.previewCanvas,
-              it.masks,
-              uniqueSettings,
-              mergedExtras,
-              it.aiEnhancedPreviewCanvas,
-              false,
-            )
-          : it.editedThumbUrl;
-        const exported = await exportEditedPhotoBlob({
-          grader: getOrCreateGrader(),
-          sourceCanvas: it.sourceCanvas,
-          aiEnhancedCanvas: it.aiEnhancedCanvas,
-          useAiEnhanced: false,
-          masks: it.masks,
-          settings: uniqueSettings,
-          extras: mergedExtras,
-          format: snapFormat,
-          maxExportDimension: resolveExportMaxDimension(snapRes),
-        });
-        calibratedCount++;
-        setItems((prev) =>
-          prev.map((row) =>
-            row.id === it.id
-              ? {
-                  ...row,
-                  useAiEnhanced: false,
-                  diagnosis,
-                  settings: uniqueSettings,
-                  extras: mergedExtras,
-                  editedThumbUrl,
-                  editedBlob: exported.blob,
-                  editedFormat: snapFormat,
-                  editedResolution: snapRes,
-                  exportWidth: exported.width,
-                  exportHeight: exported.height,
-                  exportDirty: false,
-                }
-              : row,
-          ),
+    try {
+      for (let i = 0; i < snapshot.length; i++) {
+        if (unmountedRef.current || batchGenRef.current !== myGen) break;
+        const it = snapshot[i];
+        if (deletedIdsRef.current.has(it.id) || !it.sourceCanvas || !it.masks) continue;
+        setBatchBusyMessage(
+          `Уникална Pro калибрация (${i + 1} / ${snapshot.length}): ${it.originalName}`,
         );
-      } catch {
-        // continue batch
+        await new Promise<void>((r) => window.setTimeout(r, 8));
+        if (unmountedRef.current || batchGenRef.current !== myGen) break;
+        if (deletedIdsRef.current.has(it.id)) continue;
+        try {
+          const diagnosis = diagnosePhotoAdaptiveProfile(it.masks);
+          const uniqueSettings = createAdaptivePhotoEditSettings(it.masks, sharedPreset, {
+            preserveBackdrop: sharedBackdrop,
+          });
+          const mergedExtras: PhotoStudioCompositionExtras = {
+            ...it.extras,
+            framing: { ...sharedFraming },
+            watermark: { ...sharedWatermark },
+          };
+          const editedThumbUrl = it.previewCanvas
+            ? generateUpdatedThumbDataUrl(
+                it.previewCanvas,
+                it.masks,
+                uniqueSettings,
+                mergedExtras,
+                it.aiEnhancedPreviewCanvas,
+                false,
+              )
+            : it.editedThumbUrl;
+          const exported = await exportEditedPhotoBlob({
+            grader: getOrCreateGrader(),
+            sourceCanvas: it.sourceCanvas,
+            aiEnhancedCanvas: it.aiEnhancedCanvas,
+            useAiEnhanced: false,
+            masks: it.masks,
+            settings: uniqueSettings,
+            extras: mergedExtras,
+            format: snapFormat,
+            maxExportDimension: resolveExportMaxDimension(snapRes),
+          });
+          if (unmountedRef.current || batchGenRef.current !== myGen || deletedIdsRef.current.has(it.id)) {
+            if (unmountedRef.current || batchGenRef.current !== myGen) break;
+            continue;
+          }
+          calibratedCount++;
+          setItems((prev) =>
+            prev.map((row) =>
+              row.id === it.id
+                ? {
+                    ...row,
+                    useAiEnhanced: false,
+                    diagnosis,
+                    settings: uniqueSettings,
+                    extras: mergedExtras,
+                    editedThumbUrl,
+                    editedBlob: exported.blob,
+                    editedFormat: snapFormat,
+                    editedResolution: snapRes,
+                    exportWidth: exported.width,
+                    exportHeight: exported.height,
+                    exportDirty: false,
+                  }
+                : row,
+            ),
+          );
+        } catch {
+          // continue batch
+        }
+      }
+      if (!unmountedRef.current && batchGenRef.current === myGen) {
+        onNotify?.(
+          `✨ Всяка от ${calibratedCount}-те снимки е калибрирана уникално според собствените си изисквания!`,
+        );
+      }
+    } finally {
+      batchRunningRef.current = false;
+      if (!unmountedRef.current) {
+        setBatchBusyMessage("");
       }
     }
-    setBatchBusyMessage("");
-    onNotify?.(
-      `✨ Всяка от ${calibratedCount}-те снимки е калибрирана уникално според собствените си изисквания!`,
-    );
-  }, [activeItem, items.length, exportFormat, exportResolution, generateUpdatedThumbDataUrl, onNotify]);
+  }, [activeItem, items.length, aiBatchBusy, exportFormat, exportResolution, generateUpdatedThumbDataUrl, getOrCreateGrader, onNotify]);
 
   const handleApplySettingsToAll = useCallback(async () => {
-    if (!activeItem || items.length <= 1) return;
+    if (!activeItem || items.length <= 1 || batchRunningRef.current || aiBatchBusy) return;
+    const myGen = batchGenRef.current;
+    batchRunningRef.current = true;
     const sharedSettings = { ...activeItem.settings };
     const sharedFraming = { ...activeItem.extras.framing };
     const sharedWatermark = { ...activeItem.extras.watermark };
@@ -1173,65 +1320,80 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
     );
 
     const snapshot = itemsRef.current;
-    for (let i = 0; i < snapshot.length; i++) {
-      const it = snapshot[i];
-      if (!it.sourceCanvas || !it.masks) continue;
-      setBatchBusyMessage(
-        `Прилагане на стила и кадъра върху всички снимки (${i + 1} / ${snapshot.length})...`,
-      );
-      await new Promise<void>((r) => window.setTimeout(r, 8));
-      try {
-        const mergedExtras: PhotoStudioCompositionExtras = {
-          ...it.extras,
-          framing: { ...sharedFraming },
-          watermark: { ...sharedWatermark },
-        };
-        const editedThumbUrl = it.previewCanvas
-          ? generateUpdatedThumbDataUrl(
-              it.previewCanvas,
-              it.masks,
-              sharedSettings,
-              mergedExtras,
-              it.aiEnhancedPreviewCanvas,
-              it.useAiEnhanced,
-            )
-          : it.editedThumbUrl;
-        const exported = await exportEditedPhotoBlob({
-          grader: getOrCreateGrader(),
-          sourceCanvas: it.sourceCanvas,
-          aiEnhancedCanvas: it.aiEnhancedCanvas,
-          useAiEnhanced: it.useAiEnhanced,
-          masks: it.masks,
-          settings: sharedSettings,
-          extras: mergedExtras,
-          format: snapFormat,
-          maxExportDimension: resolveExportMaxDimension(snapRes),
-        });
-        setItems((prev) =>
-          prev.map((row) =>
-            row.id === it.id
-              ? {
-                  ...row,
-                  settings: { ...sharedSettings },
-                  extras: mergedExtras,
-                  editedThumbUrl,
-                  editedBlob: exported.blob,
-                  editedFormat: snapFormat,
-                  editedResolution: snapRes,
-                  exportWidth: exported.width,
-                  exportHeight: exported.height,
-                  exportDirty: false,
-                }
-              : row,
-          ),
+    try {
+      for (let i = 0; i < snapshot.length; i++) {
+        if (unmountedRef.current || batchGenRef.current !== myGen) break;
+        const it = snapshot[i];
+        if (deletedIdsRef.current.has(it.id) || !it.sourceCanvas || !it.masks) continue;
+        setBatchBusyMessage(
+          `Прилагане на стила и кадъра върху всички снимки (${i + 1} / ${snapshot.length})...`,
         );
-      } catch {
-        // continue batch
+        await new Promise<void>((r) => window.setTimeout(r, 8));
+        if (unmountedRef.current || batchGenRef.current !== myGen) break;
+        if (deletedIdsRef.current.has(it.id)) continue;
+        try {
+          const mergedExtras: PhotoStudioCompositionExtras = {
+            ...it.extras,
+            framing: { ...sharedFraming },
+            watermark: { ...sharedWatermark },
+          };
+          const editedThumbUrl = it.previewCanvas
+            ? generateUpdatedThumbDataUrl(
+                it.previewCanvas,
+                it.masks,
+                sharedSettings,
+                mergedExtras,
+                it.aiEnhancedPreviewCanvas,
+                it.useAiEnhanced,
+              )
+            : it.editedThumbUrl;
+          const exported = await exportEditedPhotoBlob({
+            grader: getOrCreateGrader(),
+            sourceCanvas: it.sourceCanvas,
+            aiEnhancedCanvas: it.aiEnhancedCanvas,
+            useAiEnhanced: it.useAiEnhanced,
+            masks: it.masks,
+            settings: sharedSettings,
+            extras: mergedExtras,
+            format: snapFormat,
+            maxExportDimension: resolveExportMaxDimension(snapRes),
+          });
+          if (unmountedRef.current || batchGenRef.current !== myGen || deletedIdsRef.current.has(it.id)) {
+            if (unmountedRef.current || batchGenRef.current !== myGen) break;
+            continue;
+          }
+          setItems((prev) =>
+            prev.map((row) =>
+              row.id === it.id
+                ? {
+                    ...row,
+                    settings: { ...sharedSettings },
+                    extras: mergedExtras,
+                    editedThumbUrl,
+                    editedBlob: exported.blob,
+                    editedFormat: snapFormat,
+                    editedResolution: snapRes,
+                    exportWidth: exported.width,
+                    exportHeight: exported.height,
+                    exportDirty: false,
+                  }
+                : row,
+            ),
+          );
+        } catch {
+          // continue batch
+        }
+      }
+      if (!unmountedRef.current && batchGenRef.current === myGen) {
+        onNotify?.(`Стилът и кадърът са приложени върху всички ${snapshot.length} снимки!`);
+      }
+    } finally {
+      batchRunningRef.current = false;
+      if (!unmountedRef.current) {
+        setBatchBusyMessage("");
       }
     }
-    setBatchBusyMessage("");
-    onNotify?.(`Стилът и кадърът са приложени върху всички ${snapshot.length} снимки!`);
-  }, [activeItem, items.length, exportFormat, exportResolution, generateUpdatedThumbDataUrl, onNotify]);
+  }, [activeItem, items.length, aiBatchBusy, exportFormat, exportResolution, generateUpdatedThumbDataUrl, getOrCreateGrader, onNotify]);
 
   const handleDownloadSingle = useCallback(
     async (item: StudioPhotoItem, e?: React.MouseEvent) => {
@@ -1297,6 +1459,7 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
 
   const handleRemoveItem = useCallback((id: string, e?: React.MouseEvent) => {
     e?.stopPropagation();
+    deletedIdsRef.current.add(id);
     setItems((prev) => {
       const target = prev.find((x) => x.id === id);
       for (const c of [
@@ -1320,6 +1483,8 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
   }, []);
 
   const handleClearAll = useCallback(() => {
+    batchGenRef.current += 1;
+    deletedIdsRef.current.clear();
     for (const it of itemsRef.current) {
       for (const c of [
         it.sourceCanvas,
@@ -1407,8 +1572,9 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
     setSplitX(norm);
   }, []);
 
-  // Keyboard shortcuts: Left/Right across batch + Ctrl/Cmd+Z Undo + Ctrl/Cmd+Shift+Z Redo
+  // Keyboard shortcuts: ONLY active when Photo Studio tab is visible so hidden mounted tab never hijacks Ctrl+Z / Arrows!
   useEffect(() => {
+    if (!isActive) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
@@ -1432,7 +1598,7 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [items, activeIndex, handleUndo, handleRedo]);
+  }, [isActive, items, activeIndex, handleUndo, handleRedo]);
 
   const canNativeShareFiles =
     typeof navigator !== "undefined" && typeof navigator.share === "function";
@@ -2055,6 +2221,7 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
                         type="button"
                         className="photo-studio-nav-arrow prev"
                         disabled={activeIndex <= 0}
+                        onPointerDown={(e) => e.stopPropagation()}
                         onClick={(e) => {
                           e.stopPropagation();
                           if (activeIndex > 0) setActiveId(items[activeIndex - 1].id);
@@ -2067,6 +2234,7 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
                         type="button"
                         className="photo-studio-nav-arrow next"
                         disabled={activeIndex >= items.length - 1}
+                        onPointerDown={(e) => e.stopPropagation()}
                         onClick={(e) => {
                           e.stopPropagation();
                           if (activeIndex < items.length - 1) {

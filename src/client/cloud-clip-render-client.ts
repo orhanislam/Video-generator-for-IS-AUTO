@@ -183,6 +183,13 @@ export async function pollCloudClipRenderJobToCompletion(params: {
   let finishedJob: RenderedVideoJob | null = null;
   let consecutiveNetworkErrors = 0;
 
+  class CloudRenderFatalError extends Error {
+    constructor(message: string) {
+      super(message);
+      this.name = "CloudRenderFatalError";
+    }
+  }
+
   while (!finishedJob) {
     if (params.abortSignal?.aborted) {
       throw new Error("RENDER_ABORTED");
@@ -196,7 +203,7 @@ export async function pollCloudClipRenderJobToCompletion(params: {
           : {}),
       });
       if (res.status === 404) {
-        throw new Error("CLOUD_JOB_NOT_FOUND");
+        throw new CloudRenderFatalError("CLOUD_JOB_NOT_FOUND");
       }
       const data = await res.json();
       if (!res.ok || data?.ok === false || !data?.job) {
@@ -206,7 +213,9 @@ export async function pollCloudClipRenderJobToCompletion(params: {
       const job = data.job as RenderedVideoJob;
 
       if (job.status === "failed") {
-        throw new Error(job.error || job.stageMessage || "Сървърното рендиране завърши с грешка.");
+        throw new CloudRenderFatalError(
+          job.error || job.stageMessage || "Сървърното рендиране завърши с грешка.",
+        );
       }
 
       if (job.status === "completed" && job.videoUrl) {
@@ -222,9 +231,9 @@ export async function pollCloudClipRenderJobToCompletion(params: {
       );
     } catch (err: any) {
       if (
+        err instanceof CloudRenderFatalError ||
         err?.message === "RENDER_ABORTED" ||
-        err?.message === "CLOUD_JOB_NOT_FOUND" ||
-        String(err?.message || "").includes("завърши с грешка")
+        err?.message === "CLOUD_JOB_NOT_FOUND"
       ) {
         throw err;
       }
@@ -235,15 +244,15 @@ export async function pollCloudClipRenderJobToCompletion(params: {
     }
 
     await new Promise<void>((resolve) => {
-      const tid = globalThis.setTimeout(resolve, 1400);
-      params.abortSignal?.addEventListener(
-        "abort",
-        () => {
-          globalThis.clearTimeout(tid);
-          resolve();
-        },
-        { once: true },
-      );
+      const onAbort = () => {
+        globalThis.clearTimeout(tid);
+        resolve();
+      };
+      const tid = globalThis.setTimeout(() => {
+        params.abortSignal?.removeEventListener("abort", onAbort);
+        resolve();
+      }, 1400);
+      params.abortSignal?.addEventListener("abort", onAbort, { once: true });
     });
   }
 
@@ -341,6 +350,8 @@ export async function submitAndPollCloudClipRender(params: {
             title: params.selectedCar.title,
             priceEur: params.selectedCar.priceEur,
             priceText: params.selectedCar.priceText,
+            vatNote: params.selectedCar.vatNote,
+            description: params.selectedCar.description,
             carSignature: params.selectedCar.carSignature,
             sourceUrl: params.selectedCar.sourceUrl,
           }

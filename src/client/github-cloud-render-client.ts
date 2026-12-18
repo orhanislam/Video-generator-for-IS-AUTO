@@ -684,15 +684,15 @@ async function downloadVaultBinaryPartsAsBlob(params: {
       }
       if (attempt < 3) {
         await new Promise<void>((resolve) => {
-          const tid = globalThis.setTimeout(resolve, 900 * (attempt + 1));
-          params.abortSignal?.addEventListener(
-            "abort",
-            () => {
-              globalThis.clearTimeout(tid);
-              resolve();
-            },
-            { once: true },
-          );
+          const onAbort = () => {
+            globalThis.clearTimeout(tid);
+            resolve();
+          };
+          const tid = globalThis.setTimeout(() => {
+            params.abortSignal?.removeEventListener("abort", onAbort);
+            resolve();
+          }, 900 * (attempt + 1));
+          params.abortSignal?.addEventListener("abort", onAbort, { once: true });
         });
       }
     }
@@ -835,12 +835,13 @@ export async function pollGitHubCloudRenderJobToCompletion(params: {
           } else if (elapsedSec > 35 && runs.length > 0) {
             const latest = runs[0];
             const latestCreatedMs = Date.parse(latest?.created_at || "") || 0;
+            // Only attribute a failed workflow run to THIS job if it started AFTER our poll began
+            // (and in zero-token mode, confirm our jobId was actually touched in processed-queue.json or job.json)
             if (
               latest?.status === "completed" &&
               latest?.conclusion === "failure" &&
-              latestCreatedMs >= startedPollAt - 30_000
+              latestCreatedMs >= startedPollAt - 2_000
             ) {
-              // Double-check vault once more before reporting failure
               const retryVault = await fetchVaultJsonFile<CloudVaultJobRecord>(
                 repo,
                 `jobs/${jobId}/job.json`,
@@ -851,12 +852,34 @@ export async function pollGitHubCloudRenderJobToCompletion(params: {
                 completedRecord = retryVault;
                 break;
               }
-              consecutiveFailures++;
-              if (consecutiveFailures >= 2) {
+              if (retryVault?.job?.status === "failed") {
                 untrackPendingGitHubCloudJob(jobId);
                 throw new Error(
-                  "24/7 GitHub Actions задачата завърши с грешка. Проверете Actions логовете в GitHub.",
+                  retryVault.job.error ||
+                    retryVault.job.stageMessage ||
+                    "24/7 облачният рендер завърши с грешка.",
                 );
+              }
+              let correlatesToThisJob = Boolean(cleanTok);
+              if (!correlatesToThisJob) {
+                const pq = await fetchVaultJsonFile<{ processedJobIds?: string[] }>(
+                  repo,
+                  "processed-queue.json",
+                  cleanTok,
+                  params.abortSignal,
+                );
+                correlatesToThisJob = Boolean(
+                  Array.isArray(pq?.processedJobIds) && pq.processedJobIds.includes(jobId),
+                );
+              }
+              if (correlatesToThisJob) {
+                consecutiveFailures++;
+                if (consecutiveFailures >= 2) {
+                  untrackPendingGitHubCloudJob(jobId);
+                  throw new Error(
+                    "24/7 GitHub Actions задачата завърши с грешка. Проверете Actions логовете в GitHub.",
+                  );
+                }
               }
             }
           }
@@ -875,15 +898,15 @@ export async function pollGitHubCloudRenderJobToCompletion(params: {
     params.onProgress?.(estPct, stageText);
 
     await new Promise<void>((resolve) => {
-      const tid = globalThis.setTimeout(resolve, 4200);
-      params.abortSignal?.addEventListener(
-        "abort",
-        () => {
-          globalThis.clearTimeout(tid);
-          resolve();
-        },
-        { once: true },
-      );
+      const onAbort = () => {
+        globalThis.clearTimeout(tid);
+        resolve();
+      };
+      const tid = globalThis.setTimeout(() => {
+        params.abortSignal?.removeEventListener("abort", onAbort);
+        resolve();
+      }, 4200);
+      params.abortSignal?.addEventListener("abort", onAbort, { once: true });
     });
   }
 
@@ -1549,6 +1572,7 @@ export async function uploadEncryptedZeroTokenChunkWithFallback(params: {
   filebinId: string;
   partIdx: number;
   encryptedBytes: Uint8Array;
+  keepalive?: boolean;
   abortSignal?: AbortSignal;
 }): Promise<string> {
   const partName = `p${String(params.partIdx).padStart(3, "0")}.bin`;
@@ -1556,6 +1580,7 @@ export async function uploadEncryptedZeroTokenChunkWithFallback(params: {
     params.encryptedBytes.byteOffset,
     params.encryptedBytes.byteOffset + params.encryptedBytes.byteLength,
   ) as ArrayBuffer;
+  const allowKeepalive = Boolean(params.keepalive && bodyBuf.byteLength <= 58_000);
 
   let lastErr = "Грешка при качване към 24/7 облачния буфер.";
 
@@ -1571,6 +1596,7 @@ export async function uploadEncryptedZeroTokenChunkWithFallback(params: {
         {
           method: "POST",
           body: fd,
+          ...(allowKeepalive ? { keepalive: true } : {}),
         },
         60_000,
         params.abortSignal,
@@ -1603,6 +1629,7 @@ export async function uploadEncryptedZeroTokenChunkWithFallback(params: {
             "Content-Type": "text/plain",
           },
           body: bodyBuf,
+          ...(allowKeepalive ? { keepalive: true } : {}),
         },
         60_000,
         params.abortSignal,
@@ -1631,6 +1658,7 @@ export async function uploadEncryptedZeroTokenChunkWithFallback(params: {
               Filename: `p${String(params.partIdx).padStart(3, "0")}.enc`,
             },
             body: bodyBuf,
+            ...(allowKeepalive ? { keepalive: true } : {}),
           },
           20_000,
           params.abortSignal,
@@ -1693,6 +1721,7 @@ export async function publishEncryptedEnvelopeTo24x7CloudQueue(params: {
         filebinId: `isauto_${randTag}_env`,
         partIdx: 0,
         encryptedBytes: encBytes,
+        keepalive: params.keepalive,
         abortSignal,
       });
       wireEntry = {
@@ -1720,23 +1749,38 @@ export async function publishEncryptedEnvelopeTo24x7CloudQueue(params: {
     if (abortSignal?.aborted) throw new Error("RENDER_ABORTED");
     try {
       let existingItems: CloudQueueWireEntry[] = [];
-      try {
-        const getRes = await fetchWithTimeout(
-          `${textdbUrl}?t=${Date.now()}`,
-          { method: "GET", cache: "no-store" },
-          10_000,
-          abortSignal,
-        );
-        if (getRes.ok) {
-          const txt = (await getRes.text()).trim();
-          if (txt.startsWith("{")) {
-            const parsed = JSON.parse(txt);
-            if (Array.isArray(parsed?.items)) {
-              existingItems = parsed.items;
-            }
+      let readExistingOk = false;
+      const getRes = await fetchWithTimeout(
+        `${textdbUrl}?t=${Date.now()}`,
+        {
+          method: "GET",
+          cache: "no-store",
+          ...(params.keepalive ? { keepalive: true } : {}),
+        },
+        10_000,
+        abortSignal,
+      );
+      if (getRes.ok) {
+        readExistingOk = true;
+        const txt = (await getRes.text()).trim();
+        if (txt.startsWith("{")) {
+          const parsed = JSON.parse(txt);
+          if (Array.isArray(parsed?.items)) {
+            existingItems = parsed.items;
           }
         }
-      } catch {}
+      } else if (getRes.status === 404) {
+        // Brand-new key on textdb.dev: safe to initialize empty queue
+        readExistingOk = true;
+      } else {
+        textdbErr = `textdb GET HTTP ${getRes.status}`;
+      }
+
+      if (!readExistingOk) {
+        // Never overwrite textdb.dev with `[wireEntry]` if GET failed — that would wipe pending jobs!
+        await new Promise((r) => globalThis.setTimeout(r, 600 * (attempt + 1)));
+        continue;
+      }
 
       const cutoff = Date.now() - 12 * 3600 * 1000;
       const mergedItems: CloudQueueWireEntry[] = [wireEntry];
@@ -1951,7 +1995,7 @@ export async function pollGitHubCloudPresenterJobToCompletion(params: {
             if (
               latest?.status === "completed" &&
               latest?.conclusion === "failure" &&
-              latestCreatedMs >= startedPollAt - 30_000
+              latestCreatedMs >= startedPollAt - 2_000
             ) {
               const retryVault = await fetchVaultJsonFile<CloudVaultJobRecord>(
                 repo,
@@ -1963,12 +2007,34 @@ export async function pollGitHubCloudPresenterJobToCompletion(params: {
                 completedRecord = retryVault;
                 break;
               }
-              consecutiveFailures++;
-              if (consecutiveFailures >= 2) {
+              if (retryVault?.job?.status === "failed") {
                 untrackPendingGitHubCloudJob(jobId);
                 throw new Error(
-                  "24/7 GitHub Actions задачата завърши с грешка. Проверете Actions логовете в GitHub.",
+                  retryVault.job.error ||
+                    retryVault.job.stageMessage ||
+                    "24/7 облачният рендер завърши с грешка.",
                 );
+              }
+              let correlatesToThisJob = Boolean(cleanTok);
+              if (!correlatesToThisJob) {
+                const pq = await fetchVaultJsonFile<{ processedJobIds?: string[] }>(
+                  repo,
+                  "processed-queue.json",
+                  cleanTok,
+                  params.abortSignal,
+                );
+                correlatesToThisJob = Boolean(
+                  Array.isArray(pq?.processedJobIds) && pq.processedJobIds.includes(jobId),
+                );
+              }
+              if (correlatesToThisJob) {
+                consecutiveFailures++;
+                if (consecutiveFailures >= 2) {
+                  untrackPendingGitHubCloudJob(jobId);
+                  throw new Error(
+                    "24/7 GitHub Actions задачата завърши с грешка. Проверете Actions логовете в GitHub.",
+                  );
+                }
               }
             }
           }
@@ -1987,15 +2053,15 @@ export async function pollGitHubCloudPresenterJobToCompletion(params: {
     params.onProgress?.(estPct, stageText);
 
     await new Promise<void>((resolve) => {
-      const tid = globalThis.setTimeout(resolve, 4200);
-      params.abortSignal?.addEventListener(
-        "abort",
-        () => {
-          globalThis.clearTimeout(tid);
-          resolve();
-        },
-        { once: true },
-      );
+      const onAbort = () => {
+        globalThis.clearTimeout(tid);
+        resolve();
+      };
+      const tid = globalThis.setTimeout(() => {
+        params.abortSignal?.removeEventListener("abort", onAbort);
+        resolve();
+      }, 4200);
+      params.abortSignal?.addEventListener("abort", onAbort, { once: true });
     });
   }
 

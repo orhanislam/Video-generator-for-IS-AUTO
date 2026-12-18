@@ -179,69 +179,70 @@ export async function publishJobToUploadPost(params: {
     };
   }
 
-  // 1. Strict Anti-Duplicate Guard (Car ID, External ID, Physical Car Signature, URL, Video SHA-256, and Job Flag)
-  if (!params.forceBypassDuplicate) {
-    if (job.uploadPostPublished && job.uploadPostRequestId) {
-      return {
-        published: false,
-        alreadyPublished: true,
-        requestId: job.uploadPostRequestId,
-        error: `Това видео вече е качено (Request ID: ${job.uploadPostRequestId}).`,
-      };
-    }
-
-    const inventory = await readInventory();
-    const car: CarListing | undefined = inventory.find((c) => c.id === job.carId);
-    const videoSha256 = job.videoSha256 || (await computeFileSha256(job.videoFilePath));
-
-    const dupCheck = await checkDuplicateUploadGuard({
-      carId: job.carId,
-      externalId: car?.externalId,
-      carSignature: job.carSignature || car?.carSignature,
-      sourceUrl: job.sourceUrl || car?.sourceUrl,
-      videoSha256,
-    });
-
-    if (dupCheck.blocked) {
-      return {
-        published: false,
-        alreadyPublished: true,
-        requestId: dupCheck.record?.requestId,
-        error: dupCheck.reason,
-      };
-    }
-  }
-
-  const cfg = await readAutopilotConfig();
-  const rawKey = (params.apiKey !== undefined ? params.apiKey : cfg.uploadPostApiKey)
-    .trim()
-    .replace(/^Apikey\s+/i, "");
-  const userHandle = (params.user !== undefined ? params.user : cfg.uploadPostUser).trim();
-  const platforms: UploadPlatform[] =
-    params.platforms && params.platforms.length > 0
-      ? params.platforms
-      : cfg.uploadPostPlatforms.length > 0
-        ? cfg.uploadPostPlatforms
-        : ["tiktok"];
-  const postMode: UploadPostMode = params.postMode || cfg.postMode || "DIRECT_POST";
-
-  if (!rawKey) {
-    return {
-      published: false,
-      error: "Липсва Upload-Post API ключ. Въведете го в секция Автопилот.",
-    };
-  }
-  if (!userHandle) {
-    return {
-      published: false,
-      error: "Липсва Upload-Post потребител (user). Въведете го в секция Автопилот.",
-    };
-  }
-
+  // Acquire in-flight upload lock synchronously BEFORE any await to eliminate TOCTOU duplicate uploads
   activeUploadLocks.add(lockKey);
   activeUploadLocks.add(job.carId);
 
   try {
+    // 1. Strict Anti-Duplicate Guard (Car ID, External ID, Physical Car Signature, URL, Video SHA-256, and Job Flag)
+    if (!params.forceBypassDuplicate) {
+      if (job.uploadPostPublished && job.uploadPostRequestId) {
+        return {
+          published: false,
+          alreadyPublished: true,
+          requestId: job.uploadPostRequestId,
+          error: `Това видео вече е качено (Request ID: ${job.uploadPostRequestId}).`,
+        };
+      }
+
+      const inventory = await readInventory();
+      const car: CarListing | undefined = inventory.find((c) => c.id === job.carId);
+      const videoSha256 = job.videoSha256 || (await computeFileSha256(job.videoFilePath));
+
+      const dupCheck = await checkDuplicateUploadGuard({
+        carId: job.carId,
+        externalId: car?.externalId,
+        carSignature: job.carSignature || car?.carSignature,
+        sourceUrl: job.sourceUrl || car?.sourceUrl,
+        videoSha256,
+      });
+
+      if (dupCheck.blocked) {
+        return {
+          published: false,
+          alreadyPublished: true,
+          requestId: dupCheck.record?.requestId,
+          error: dupCheck.reason,
+        };
+      }
+    }
+
+    const cfg = await readAutopilotConfig();
+    const rawKey = (params.apiKey !== undefined ? params.apiKey : cfg.uploadPostApiKey)
+      .trim()
+      .replace(/^Apikey\s+/i, "");
+    const userHandle = (params.user !== undefined ? params.user : cfg.uploadPostUser).trim();
+    const platforms: UploadPlatform[] =
+      params.platforms && params.platforms.length > 0
+        ? params.platforms
+        : cfg.uploadPostPlatforms.length > 0
+          ? cfg.uploadPostPlatforms
+          : ["tiktok"];
+    const postMode: UploadPostMode = params.postMode || cfg.postMode || "DIRECT_POST";
+
+    if (!rawKey) {
+      return {
+        published: false,
+        error: "Липсва Upload-Post API ключ. Въведете го в секция Автопилот.",
+      };
+    }
+    if (!userHandle) {
+      return {
+        published: false,
+        error: "Липсва Upload-Post потребител (user). Въведете го в секция Автопилот.",
+      };
+    }
+
     const videoBuffer = await fs.readFile(job.videoFilePath);
     const coverBuffer = job.coverFilePath
       ? await fs.readFile(job.coverFilePath).catch(() => null)

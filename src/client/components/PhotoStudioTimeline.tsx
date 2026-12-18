@@ -184,12 +184,11 @@ export const PhotoStudioTimeline: React.FC<PhotoStudioTimelineProps> = ({
       return;
     }
     setClauseTextDraft(selectedSlot.spokenClause);
-    const activePh = photoById.get(selectedSlot.photoId);
-    const shortDefault = activePh
+    const shortDefault = selectedPhoto
       ? formatShortZoneBadge(
-          activePh.zone,
-          activePh.shotTag,
-          selectedSlot.customBadgeBg || activePh.exactBadgeBg,
+          selectedPhoto.zone,
+          selectedPhoto.shotTag,
+          selectedSlot.customBadgeBg || selectedPhoto.exactBadgeBg,
         ).replace(/^(?:ЕКСТЕРИОР|ИНТЕРИОР)\s*•\s*/i, "")
       : "";
     setBadgeDraft(selectedSlot.customBadgeBg || shortDefault);
@@ -199,7 +198,18 @@ export const PhotoStudioTimeline: React.FC<PhotoStudioTimelineProps> = ({
     selectedSlot?.spokenClause,
     selectedSlot?.photoId,
     selectedSlot?.customBadgeBg,
+    selectedPhoto?.zone,
+    selectedPhoto?.shotTag,
+    selectedPhoto?.exactBadgeBg,
   ]);
+
+  const activePointerCleanupRef = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    return () => {
+      activePointerCleanupRef.current?.();
+      activePointerCleanupRef.current = null;
+    };
+  }, []);
 
   // Fit-to-width helper on initial render or Fit button click
   const handleFitTimeline = () => {
@@ -289,6 +299,7 @@ export const PhotoStudioTimeline: React.FC<PhotoStudioTimelineProps> = ({
   const handleRulerPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
     e.preventDefault();
+    activePointerCleanupRef.current?.();
     const target = e.currentTarget;
     try {
       target.setPointerCapture(e.pointerId);
@@ -298,14 +309,21 @@ export const PhotoStudioTimeline: React.FC<PhotoStudioTimelineProps> = ({
     const onMove = (ev: PointerEvent) => {
       scrubFromClientX(ev.clientX);
     };
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onUp);
       try {
         target.releasePointerCapture(e.pointerId);
       } catch {}
+      if (activePointerCleanupRef.current === cleanup) {
+        activePointerCleanupRef.current = null;
+      }
     };
+    const onUp = () => {
+      cleanup();
+    };
+    activePointerCleanupRef.current = cleanup;
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
     window.addEventListener("pointercancel", onUp);
@@ -322,6 +340,7 @@ export const PhotoStudioTimeline: React.FC<PhotoStudioTimelineProps> = ({
     const pinKey = leftSlot.clausePinKey || String(leftSlot.slotIndexInSegment ?? slotIndex);
     e.preventDefault();
     e.stopPropagation();
+    activePointerCleanupRef.current?.();
     const target = e.currentTarget;
     try {
       target.setPointerCapture(e.pointerId);
@@ -345,16 +364,23 @@ export const PhotoStudioTimeline: React.FC<PhotoStudioTimelineProps> = ({
       didRecordUndo = true;
     };
 
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onUp);
       try {
         target.releasePointerCapture(e.pointerId);
       } catch {}
+      if (activePointerCleanupRef.current === cleanup) {
+        activePointerCleanupRef.current = null;
+      }
+    };
+    const onUp = () => {
+      cleanup();
       setDragCutInfo(null);
     };
 
+    activePointerCleanupRef.current = cleanup;
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
     window.addEventListener("pointercancel", onUp);

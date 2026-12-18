@@ -54,6 +54,7 @@ export interface DecodedMediaAudio {
   monoSamples: Float32Array;
   sampleRate: number;
   durationSec: number;
+  usedRawAdtsExtraction?: boolean;
 }
 
 function createCompatibleAudioContext(): AudioContext | null {
@@ -72,7 +73,10 @@ function createCompatibleAudioContext(): AudioContext | null {
   }
 }
 
-function toDecodedMediaAudio(decoded: AudioBuffer): DecodedMediaAudio {
+function toDecodedMediaAudio(
+  decoded: AudioBuffer,
+  usedRawAdtsExtraction = false,
+): DecodedMediaAudio {
   const len = decoded.length;
   const mono = new Float32Array(len);
   const chCount = Math.max(1, decoded.numberOfChannels);
@@ -88,6 +92,7 @@ function toDecodedMediaAudio(decoded: AudioBuffer): DecodedMediaAudio {
     monoSamples: mono,
     sampleRate: decoded.sampleRate,
     durationSec: decoded.duration,
+    usedRawAdtsExtraction,
   };
 }
 
@@ -265,7 +270,7 @@ export async function decodeMediaAudioFromFile(
         try {
           const decodedAac = await decodeAudioBufferGestureFree(adtsCopy, 9000, MASTER_SAMPLE_RATE);
           if (decodedAac && decodedAac.length > 0) {
-            return toDecodedMediaAudio(decodedAac);
+            return toDecodedMediaAudio(decodedAac, true);
           }
         } catch {}
       }
@@ -277,7 +282,7 @@ export async function decodeMediaAudioFromFile(
         try {
           const decoded = await decodeAudioBufferGestureFree(directBuf, 9000, MASTER_SAMPLE_RATE);
           if (decoded && decoded.length > 0) {
-            return toDecodedMediaAudio(decoded);
+            return toDecodedMediaAudio(decoded, false);
           }
         } catch {}
       }
@@ -289,7 +294,7 @@ export async function decodeMediaAudioFromFile(
         const decoded = await decodeAudioBufferGestureFree(tier1Input, 9000, MASTER_SAMPLE_RATE);
         if (decoded && decoded.length > 0) {
           arrayBuf = null;
-          return toDecodedMediaAudio(decoded);
+          return toDecodedMediaAudio(decoded, false);
         }
       } catch {
         // Proceed to Tier 2 ISO-BMFF MPEG-4 -> ADTS AAC extractor
@@ -306,7 +311,7 @@ export async function decodeMediaAudioFromFile(
             ) as ArrayBuffer;
             const decodedAac = await decodeAudioBufferGestureFree(adtsCopy, 9000, MASTER_SAMPLE_RATE);
             if (decodedAac && decodedAac.length > 0) {
-              return toDecodedMediaAudio(decodedAac);
+              return toDecodedMediaAudio(decodedAac, true);
             }
           }
         } catch {
@@ -951,6 +956,7 @@ export async function playAudioBufferAudition(
   const ctx = new Ctx();
   activeAuditionCtx = ctx;
   if (ctx.state === "suspended") await resumeAudioContextWithTimeout(ctx, 350);
+  if (activeAuditionCtx !== ctx) return;
 
   const src = ctx.createBufferSource();
   src.buffer = buffer;
@@ -1257,8 +1263,9 @@ export async function mixMasterTimelineAudio(params: {
     if (params.narratorPlacements && params.narratorPlacements.length > 0) {
       const hasMultipleSlices = params.narratorPlacements.length > 1;
       for (const pl of params.narratorPlacements) {
-        const dur = Math.max(0.05, Math.min(ttsAudioBuffer.duration - pl.srcStartSec, pl.srcEndSec - pl.srcStartSec));
-        if (dur <= 0.04) continue;
+        const rawDur = Math.min(ttsAudioBuffer.duration - pl.srcStartSec, pl.srcEndSec - pl.srcStartSec);
+        if (!Number.isFinite(rawDur) || rawDur <= 0.04) continue;
+        const dur = Math.max(0.05, rawDur);
         const rate = pl.playbackRate && pl.playbackRate > 0 ? Math.max(0.5, Math.min(1.5, pl.playbackRate)) : 1.0;
         const outDur = dur / rate;
         const outS = Math.max(0, pl.outStartSec);

@@ -204,9 +204,9 @@ async function decodeVideoAudioBuffer(file: File): Promise<AudioBuffer | null> {
       detectMp4AudioTrimOffsetFromFile(file),
     ]);
     if (decoded?.buffer) {
-      // Only strip `elst` offset on large MP4s where decodeMediaAudioFromFile used raw ADTS extraction
-      // (WebKit's direct container decoder already applies `elst` on small <=4 MB files)
-      if (file.size > 4 * 1024 * 1024 && Math.abs(elstOffsetSec) >= 0.015) {
+      // Only strip `elst` offset when decodeMediaAudioFromFile used raw ADTS extraction
+      // (WebKit's direct container decoder already applies `elst` when decoding the MP4 container directly)
+      if (decoded.usedRawAdtsExtraction && Math.abs(elstOffsetSec) >= 0.015) {
         return applyAudioBufferStartOffset(decoded.buffer, elstOffsetSec);
       }
       return decoded.buffer;
@@ -1524,21 +1524,24 @@ function createPresenterOverlayCache(params: {
   const stripBottom = Math.min(outH, Math.ceil((1310 / 1920) * outH));
   const stripH = Math.max(1, stripBottom - stripY);
 
+  const sortedCallouts = hasCallouts
+    ? [...callouts].sort((a, b) => a.startSec - b.startSec)
+    : callouts;
   let calloutHint = 0;
   let lastKey = "";
   let lastWasEmpty = true;
 
   const findCalloutIdx = (t: number): number => {
     if (!hasCallouts) return -1;
-    if (calloutHint >= callouts.length) calloutHint = callouts.length - 1;
-    while (calloutHint > 0 && callouts[calloutHint].startSec > t) {
+    if (calloutHint >= sortedCallouts.length) calloutHint = sortedCallouts.length - 1;
+    while (calloutHint > 0 && sortedCallouts[calloutHint].startSec > t) {
       calloutHint--;
     }
-    while (calloutHint < callouts.length && callouts[calloutHint].endSec < t) {
+    while (calloutHint < sortedCallouts.length && sortedCallouts[calloutHint].endSec < t) {
       calloutHint++;
     }
-    for (let i = calloutHint; i < callouts.length; i++) {
-      const c = callouts[i];
+    for (let i = calloutHint; i < sortedCallouts.length; i++) {
+      const c = sortedCallouts[i];
       if (c.startSec > t) break;
       if (t >= c.startSec && t <= c.endSec && c.text.trim()) return i;
     }
@@ -1573,7 +1576,7 @@ function createPresenterOverlayCache(params: {
 
       let calloutStep = 99;
       if (calloutIdx !== -1) {
-        const coAge = Math.max(0, outTime - callouts[calloutIdx].startSec);
+        const coAge = Math.max(0, outTime - sortedCallouts[calloutIdx].startSec);
         calloutStep = coAge < 0.17 ? Math.round(coAge * fps) : 99;
       }
 
@@ -1590,7 +1593,7 @@ function createPresenterOverlayCache(params: {
           height: outH,
           timeSec: outTime,
           cues,
-          callouts,
+          callouts: sortedCallouts,
           options,
           showSafeZoneGuide: false,
         });
@@ -1873,8 +1876,11 @@ async function tryRenderPresenterWebCodecsMp4(params: {
           timestamp: Math.round((audioCursor / audioSampleRate) * 1_000_000),
           data: planar,
         });
-        aEnc.encode(ad);
-        ad.close();
+        try {
+          aEnc.encode(ad);
+        } finally {
+          ad.close();
+        }
         audioCursor += n;
         if (aEnc.encodeQueueSize > 24) {
           await waitForEncoderQueueDrain(aEnc, 8, () => audioEncErr, params.abortSignal, 6000);
@@ -1940,7 +1946,14 @@ async function tryRenderPresenterWebCodecsMp4(params: {
         encError = new Error(e.message || "VideoEncoder error");
       },
     });
-    enc.configure(chosenVideoConfig!);
+    try {
+      enc.configure(chosenVideoConfig!);
+    } catch (cfgErr) {
+      try {
+        if (enc.state !== "closed") enc.close();
+      } catch {}
+      throw cfgErr;
+    }
     activeVEnc = enc;
     return enc;
   };
@@ -2407,6 +2420,9 @@ async function renderPresenterFallbackMediaRecorder(params: {
     options: params.options,
   });
 
+  let combinedStream: MediaStream | null = null;
+  let activeRecorder: MediaRecorder | null = null;
+
   try {
     if (video.readyState < 1) {
       await waitForVideoEvent(video, "loadedmetadata");
@@ -2464,6 +2480,7 @@ async function renderPresenterFallbackMediaRecorder(params: {
 
     canvasStream = canvas.captureStream(targetFps);
     const combined = new MediaStream([...canvasStream.getVideoTracks(), ...audioTracks]);
+    combinedStream = combined;
 
     const preferredMime =
       [
@@ -2482,6 +2499,7 @@ async function renderPresenterFallbackMediaRecorder(params: {
       videoBitsPerSecond: targetVideoBps,
       audioBitsPerSecond: 256_000,
     });
+    activeRecorder = recorder;
 
     const chunks: BlobPart[] = [];
     recorder.ondataavailable = (ev) => {
@@ -2553,13 +2571,22 @@ async function renderPresenterFallbackMediaRecorder(params: {
       if (video.currentTime >= curKeep.srcEnd - 0.03 || video.ended) {
         keepIdx++;
         if (keepIdx < params.keeps.length) {
-          isSeekingKeep = true;
           const nextStart = params.keeps[keepIdx].srcStart;
-          const onSeeked = () => {
-            isSeekingKeep = false;
-          };
-          video.addEventListener("seeked", onSeeked, { once: true });
-          video.currentTime = nextStart;
+          if (Math.abs(video.currentTime - nextStart) < 0.02) {
+            if (!stopped && (video.paused || video.ended)) {
+              void video.play().catch(() => {});
+            }
+          } else {
+            isSeekingKeep = true;
+            const onSeeked = () => {
+              isSeekingKeep = false;
+              if (!stopped && (video.paused || video.ended)) {
+                void video.play().catch(() => {});
+              }
+            };
+            video.addEventListener("seeked", onSeeked, { once: true });
+            video.currentTime = nextStart;
+          }
         } else {
           stopped = true;
           video.pause();
@@ -2574,6 +2601,14 @@ async function renderPresenterFallbackMediaRecorder(params: {
       const onAbort = () => {
         stopped = true;
         video.pause();
+        try {
+          if (recorder.state !== "inactive") recorder.stop();
+        } catch {}
+        combined.getTracks().forEach((t) => {
+          try {
+            t.stop();
+          } catch {}
+        });
         reject(new Error("RENDER_ABORTED"));
       };
       params.abortSignal?.addEventListener("abort", onAbort, { once: true });
@@ -2631,11 +2666,27 @@ async function renderPresenterFallbackMediaRecorder(params: {
   } finally {
     overlayCache.dispose();
     video.pause();
+    try {
+      if (activeRecorder && activeRecorder.state !== "inactive") {
+        activeRecorder.stop();
+      }
+    } catch {}
     video.removeAttribute("src");
     video.load();
     hiddenHost.remove();
+    if (combinedStream) {
+      combinedStream.getTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch {}
+      });
+    }
     if (canvasStream) {
-      canvasStream.getTracks().forEach((t) => t.stop());
+      canvasStream.getTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch {}
+      });
     }
     if (audioCtx) {
       await audioCtx.close().catch(() => {});

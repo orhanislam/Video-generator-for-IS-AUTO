@@ -254,13 +254,16 @@ export function yieldUnthrottledRenderTick(abortSignal?: AbortSignal): Promise<v
           }
         };
         const safetyTid = globalThis.setTimeout(finish, 60);
-        pendingChannelWaiters.push(() => {
+        const waiter = () => {
           globalThis.clearTimeout(safetyTid);
           finish();
-        });
+        };
+        pendingChannelWaiters.push(waiter);
         try {
           mc.port2.postMessage(0);
         } catch {
+          const idx = pendingChannelWaiters.indexOf(waiter);
+          if (idx >= 0) pendingChannelWaiters.splice(idx, 1);
           globalThis.clearTimeout(safetyTid);
           finish();
         }
@@ -390,9 +393,13 @@ export function scheduleUnthrottledTimeout(cb: () => void, ms: number): () => vo
           mc.port2.postMessage(0);
           return () => {
             cancelled = true;
+            const idx = pendingChannelWaiters.indexOf(run);
+            if (idx >= 0) pendingChannelWaiters.splice(idx, 1);
             globalThis.clearTimeout(safetyTid);
           };
         } catch {
+          const idx = pendingChannelWaiters.indexOf(run);
+          if (idx >= 0) pendingChannelWaiters.splice(idx, 1);
           globalThis.clearTimeout(safetyTid);
         }
       }
@@ -723,9 +730,19 @@ export function startIosBackgroundRenderKeepAlive(
         wakeLock?: { request?: (kind: "screen") => Promise<{ release?: () => Promise<void> }> };
       };
       if (!released && navAny?.wakeLock?.request && document.visibilityState === "visible") {
-        void awaitWithTimeout(navAny.wakeLock.request("screen"), 400, null).then((s) => {
-          if (s && !released) wakeSentinel = s;
-        });
+        void Promise.resolve(navAny.wakeLock.request("screen"))
+          .then((s) => {
+            if (!s) return;
+            if (released || document.visibilityState !== "visible") {
+              void s.release?.().catch(() => {});
+              return;
+            }
+            if (wakeSentinel && wakeSentinel !== s) {
+              void wakeSentinel.release?.().catch(() => {});
+            }
+            wakeSentinel = s;
+          })
+          .catch(() => {});
       }
     } catch {}
   };

@@ -758,7 +758,7 @@ export async function restoreClipStudioSessionFromIdb(): Promise<{
         const readable = await probeFileActuallyReadable(item.file);
         if (readable) {
           hydratedFile = item.file;
-          void persistFileAsBinaryChunks(db, item.clipId, item.file).catch(() => {});
+          await persistFileAsBinaryChunks(db, item.clipId, item.file).catch(() => {});
         }
       }
 

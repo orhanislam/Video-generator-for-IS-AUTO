@@ -1505,38 +1505,42 @@ export function buildClauseSyncedShotTimeline(
     const mergedWithNextSet = new Set(
       (seg.clauseMergedWithNext || []).map((k) => normalizeClausePinKey(k)).filter(Boolean),
     );
-    const userMergedClauses: RawClause[] = [];
+    const mergeTwoClauses = (cur: RawClause, nxt: RawClause): RawClause & { userMerged?: boolean } => {
+      const combinedText = `${cur.text} ${nxt.text}`.replace(/\s+/g, " ").trim();
+      const combinedFeat =
+        cur.feat.featureKey !== null
+          ? cur.feat
+          : nxt.feat.featureKey !== null
+            ? nxt.feat
+            : detectClauseFeatureWithMileage(combinedText, cur.zone);
+      return {
+        startSec: cur.startSec,
+        endSec: Math.max(cur.endSec, nxt.endSec),
+        words: [...cur.words, ...nxt.words],
+        text: combinedText,
+        zone: combinedFeat.zone,
+        feat: combinedFeat,
+        userMerged: true,
+      };
+    };
+
+    const userMergedClauses: Array<RawClause & { userMerged?: boolean }> = [];
     for (let mi = 0; mi < mergedClauses.length; mi++) {
-      let cur = mergedClauses[mi];
+      let cur: RawClause & { userMerged?: boolean } = mergedClauses[mi];
       while (
         mi + 1 < mergedClauses.length &&
         mergedWithNextSet.has(normalizeClausePinKey(cur.text))
       ) {
-        const nxt = mergedClauses[mi + 1];
-        const combinedText = `${cur.text} ${nxt.text}`.replace(/\s+/g, " ").trim();
-        const combinedFeat =
-          cur.feat.featureKey !== null
-            ? cur.feat
-            : nxt.feat.featureKey !== null
-              ? nxt.feat
-              : detectClauseFeatureWithMileage(combinedText, cur.zone);
-        cur = {
-          startSec: cur.startSec,
-          endSec: nxt.endSec,
-          words: [...cur.words, ...nxt.words],
-          text: combinedText,
-          zone: combinedFeat.zone,
-          feat: combinedFeat,
-        };
+        cur = mergeTwoClauses(cur, mergedClauses[mi + 1]);
         mi++;
       }
       userMergedClauses.push(cur);
     }
 
-    // Apply user-forced manual splits + automatic splits of long clauses (>= 4.6s)
+    // Apply user-forced manual splits + automatic splits of long clauses (>= 4.6s, unless explicitly merged by user)
     const forcedSplits = seg.clauseForcedSplits || {};
-    const balancedClauses: RawClause[] = [];
-    const splitQueue: RawClause[] = [...userMergedClauses];
+    const splitResultClauses: Array<RawClause & { userMerged?: boolean }> = [];
+    const splitQueue: Array<RawClause & { userMerged?: boolean }> = [...userMergedClauses];
     let splitGuard = 0;
     while (splitQueue.length > 0 && splitGuard < 48) {
       splitGuard++;
@@ -1550,7 +1554,7 @@ export function buildClauseSyncedShotTimeline(
         Math.round(manualSplitAt) >= 1 &&
         Math.round(manualSplitAt) < c.words.length;
       const dur = c.endSec - c.startSec;
-      const autoLongSplit = !hasValidManualSplit && dur >= 4.6 && c.words.length >= 6;
+      const autoLongSplit = !hasValidManualSplit && !c.userMerged && dur >= 4.6 && c.words.length >= 6;
 
       if (hasValidManualSplit || autoLongSplit) {
         const splitIdx = hasValidManualSplit
@@ -1558,10 +1562,13 @@ export function buildClauseSyncedShotTimeline(
           : Math.floor(c.words.length / 2);
         const w1 = c.words.slice(0, splitIdx);
         const w2 = c.words.slice(splitIdx);
-        const midSec = Math.min(
-          c.endSec - 0.3,
-          Math.max(c.startSec + 0.3, (w1[w1.length - 1].end + w2[0].start) * 0.5),
-        );
+        const span = Math.max(0, c.endSec - c.startSec);
+        const pad = Math.min(0.3, Math.max(0.04, span * 0.25));
+        const rawMid = (w1[w1.length - 1].end + w2[0].start) * 0.5;
+        const midSec =
+          span <= pad * 2
+            ? c.startSec + span * 0.5
+            : Math.min(c.endSec - pad, Math.max(c.startSec + pad, rawMid));
         const text1 = w1.map((w) => w.word).join(" ");
         const text2 = w2.map((w) => w.word).join(" ");
         const feat1 = detectClauseFeatureWithMileage(text1, c.zone);
@@ -1589,14 +1596,28 @@ export function buildClauseSyncedShotTimeline(
           // Re-queue so nested user splits on either half are honored cleanly
           splitQueue.unshift(leftClause, rightClause);
         } else {
-          balancedClauses.push(leftClause, rightClause);
+          splitResultClauses.push(leftClause, rightClause);
         }
       } else {
-        balancedClauses.push(c);
+        splitResultClauses.push(c);
       }
     }
 
-    const assignedForZone = seg.assignedPhotoIds
+    // Second merge pass after splitting so user merges work across auto-split slots and right-halves of manual splits!
+    const balancedClauses: RawClause[] = [];
+    for (let bi = 0; bi < splitResultClauses.length; bi++) {
+      let cur: RawClause = splitResultClauses[bi];
+      while (
+        bi + 1 < splitResultClauses.length &&
+        mergedWithNextSet.has(normalizeClausePinKey(cur.text))
+      ) {
+        cur = mergeTwoClauses(cur, splitResultClauses[bi + 1]);
+        bi++;
+      }
+      balancedClauses.push(cur);
+    }
+
+    const assignedForZone = (seg.assignedPhotoIds || [])
       .map((id) => photoById.get(id))
       .filter((p): p is ClassifiedPhoto => Boolean(p))
       .map((p) => p.id);
@@ -1653,8 +1674,14 @@ export function buildClauseSyncedShotTimeline(
             ? slots[slots.length - 1].endSec
             : sStart;
       const slotStart = prevEnd;
+      const remainingAfter = balancedClauses.length - 1 - cIdx;
+      const remainBudget = Math.max(0, sEnd - slotStart);
+      const minStep = Math.min(0.3, Math.max(0.05, remainBudget / (remainingAfter + 1)));
+      const maxAllowedEnd = Math.max(slotStart + 0.04, sEnd - remainingAfter * Math.min(0.08, minStep));
       const slotEnd =
-        cIdx === balancedClauses.length - 1 ? sEnd : Math.max(slotStart + 0.3, clause.endSec);
+        cIdx === balancedClauses.length - 1
+          ? Math.max(slotStart + 0.04, sEnd)
+          : Math.min(maxAllowedEnd, Math.max(slotStart + minStep, clause.endSec));
       const rawCustomBadge = badgeOverrides[pinKey] || badgeOverrides[String(cIdx)];
       const cleanCustomBadge = rawCustomBadge ? rawCustomBadge.trim() : undefined;
       const wordCount =
@@ -1717,7 +1744,27 @@ export function buildClauseSyncedShotTimeline(
     timedSegments.length > 0 &&
     timedSegments[timedSegments.length - 1].endSec !== undefined
   ) {
-    slots[slots.length - 1].endSec = timedSegments[timedSegments.length - 1].endSec!;
+    const finalTargetEnd = timedSegments[timedSegments.length - 1].endSec!;
+    const rawLastEnd = slots[slots.length - 1].endSec;
+    if (
+      finalTargetEnd > 0.05 &&
+      (rawLastEnd > finalTargetEnd + 0.001 || slots[slots.length - 1].startSec >= finalTargetEnd - 0.02)
+    ) {
+      const originStart = slots[0].startSec;
+      const rawSpan = Math.max(0.05, rawLastEnd - originStart);
+      const targetSpan = Math.max(0.05, finalTargetEnd - originStart);
+      const scale = targetSpan / rawSpan;
+      for (let i = 0; i < slots.length; i++) {
+        slots[i].startSec =
+          i === 0 ? originStart : slots[i - 1].endSec;
+        slots[i].endSec =
+          i === slots.length - 1
+            ? finalTargetEnd
+            : Number((originStart + (slots[i].endSec - originStart) * scale).toFixed(3));
+      }
+    } else {
+      slots[slots.length - 1].endSec = finalTargetEnd;
+    }
   }
 
   return slots;
@@ -1877,14 +1924,30 @@ export function updateClauseTextInSegment(
   };
 
   let nextText = seg.text;
-  const exactIdx = nextText.indexOf(cleanOld);
-  if (exactIdx >= 0) {
-    const before = nextText.slice(0, exactIdx);
-    const rep = buildReplacement(before);
-    nextText = before + rep + nextText.slice(exactIdx + cleanOld.length);
-  } else {
-    const tokens = cleanOld.split(/\s+/).filter(Boolean);
-    if (tokens.length > 0) {
+  const tokens = cleanOld.split(/\s+/).filter(Boolean);
+  let replaced = false;
+  if (tokens.length > 0) {
+    // Prefer a boundary-anchored match so short clauses never match inside a longer unrelated word
+    const boundaryRx = new RegExp(
+      `(^|[\\s(„"«'\\[,;—–-])(${tokens.map(escapeRegexLiteral).join("\\s+")})(?=[\\s,.;!?…)”"»'\\]—–-]|$)`,
+      "iu",
+    );
+    const bm = boundaryRx.exec(nextText);
+    if (bm && bm.index !== undefined) {
+      const matchStart = bm.index + bm[1].length;
+      const before = nextText.slice(0, matchStart);
+      const rep = buildReplacement(before);
+      nextText = before + rep + nextText.slice(matchStart + bm[2].length);
+      replaced = true;
+    }
+  }
+  if (!replaced) {
+    const exactIdx = nextText.indexOf(cleanOld);
+    if (exactIdx >= 0) {
+      const before = nextText.slice(0, exactIdx);
+      const rep = buildReplacement(before);
+      nextText = before + rep + nextText.slice(exactIdx + cleanOld.length);
+    } else if (tokens.length > 0) {
       const rx = new RegExp(tokens.map(escapeRegexLiteral).join("\\s+"), "i");
       const m = rx.exec(nextText);
       if (m && m.index !== undefined) {
@@ -1896,6 +1959,9 @@ export function updateClauseTextInSegment(
   }
 
   nextText = nextText
+    .replace(/\s*,\s*,+/g, ", ")
+    .replace(/,\s*([.!?])/g, "$1")
+    .replace(/([,.;!?])\1+/g, "$1")
     .replace(/\s+([,.;!?])/g, "$1")
     .replace(/\s{2,}/g, " ")
     .trim();
@@ -1972,20 +2038,25 @@ export function removeClauseFromSegment(
   const tokens = cleanOld.split(/\s+/).filter(Boolean);
   let nextText = seg.text;
   if (tokens.length > 0) {
-    const rx = new RegExp(`(?:^|\\s)${tokens.map(escapeRegexLiteral).join("\\s+")}(?=[\\s,.;!?—–-]|$)`, "i");
-    nextText = nextText.replace(rx, " ");
+    const rx = new RegExp(
+      `(^|[\\s(„"«'\\[])(${tokens.map(escapeRegexLiteral).join("\\s+")})[,;]?\\s*(?=[\\s,.;!?…)”"»'\\]—–-]|$)`,
+      "iu",
+    );
+    nextText = nextText.replace(rx, "$1");
   }
 
   const origEndPunct = seg.text.trim().match(/([.!?])$/)?.[1] || "";
 
   nextText = nextText
+    .replace(/\(\s*\)|\[\s*\]|„\s*“|"\s*"|«\s*»/g, " ")
     .replace(/\s*,\s*,+/g, ", ")
     .replace(/\s+([,.;!?])/g, "$1")
-    .replace(/^[\s,;—–-]+/, "")
+    .replace(/^[\s,;:.—–-]+/, "")
     .replace(/,\s*([.!?])$/, "$1")
     // Strip dangling trailing conjunction left behind when the second half of "X и Y." is deleted
     .replace(/\s+(?:и|с|със|плюс|а|както|но|или)\s*([.!?])?$/iu, "$1")
     .replace(/,\s*([.!?])$/, "$1")
+    .replace(/([,.;!?])\1+/g, "$1")
     .replace(/\s{2,}/g, " ")
     .trim();
 
@@ -1994,7 +2065,28 @@ export function removeClauseFromSegment(
   }
 
   const oldPinKey = normalizeClausePinKey(cleanOld);
-  const migrated = migrateSegmentClauseKey(seg, oldPinKey, "");
+  let migrated = migrateSegmentClauseKey(seg, oldPinKey, "");
+  // Clean up any parent clauseForcedSplits whose left or right half was this deleted clause
+  if (migrated.clauseForcedSplits && oldPinKey) {
+    const nextSplits: Record<string, number> = { ...migrated.clauseForcedSplits };
+    let changed = false;
+    for (const parentKey of Object.keys(nextSplits)) {
+      const splitIdx = nextSplits[parentKey];
+      const parentWords = parentKey.split(" ").filter(Boolean);
+      const leftHalfKey = parentWords.slice(0, splitIdx).join(" ");
+      const rightHalfKey = parentWords.slice(splitIdx).join(" ");
+      if (parentKey === oldPinKey || leftHalfKey === oldPinKey || rightHalfKey === oldPinKey) {
+        delete nextSplits[parentKey];
+        changed = true;
+      }
+    }
+    if (changed) {
+      migrated = {
+        ...migrated,
+        clauseForcedSplits: Object.keys(nextSplits).length > 0 ? nextSplits : undefined,
+      };
+    }
+  }
   return {
     ...migrated,
     text: nextText,

@@ -38,10 +38,17 @@ import { assignSynchronizedPhotosToSegments, buildClauseSyncedShotTimeline, buil
 import {
   computeFileSha256,
   ensureDataDirs,
+  PHOTO_CACHE_DIR,
   readSettings,
   RENDERS_DIR,
   saveJob,
 } from "./storage.js";
+import {
+  assertSafeIdToken,
+  isPathInsideDir,
+  resolvePathInsideDir,
+  sanitizeIdToken,
+} from "./security.js";
 import { detectServerFfmpegGpuSupport } from "./clip-director-server-renderer.js";
 import { synthesizeSegmentedNarration, writeWavAndMp3Master } from "./tts-engine.js";
 
@@ -1003,14 +1010,16 @@ export async function renderCarCommercialVideo(
   await ensureDataDirs();
   const settings = await readSettings();
 
-  const jobId = customJobId || `job_${car.id}_${Date.now()}`;
+  const jobId = customJobId
+    ? assertSafeIdToken(customJobId, "jobId")
+    : `job_${sanitizeIdToken(car.id, "car", 48)}_${Date.now()}`;
   const W = req.aspectRatio === "9:16" ? 1080 : 1920;
   const H = req.aspectRatio === "9:16" ? 1920 : 1080;
   const FPS = req.targetFps === 30 ? 30 : 60;
 
-  const masterAudioPath = path.join(RENDERS_DIR, `${jobId}.mp3`);
-  const outputMp4Path = path.join(RENDERS_DIR, `${jobId}.mp4`);
-  const outputCoverPath = path.join(RENDERS_DIR, `${jobId}_cover.jpg`);
+  const masterAudioPath = resolvePathInsideDir(RENDERS_DIR, `${jobId}.mp3`);
+  const outputMp4Path = resolvePathInsideDir(RENDERS_DIR, `${jobId}.mp4`);
+  const outputCoverPath = resolvePathInsideDir(RENDERS_DIR, `${jobId}_cover.jpg`);
 
   const synchronizedSegments = assignSynchronizedPhotosToSegments(car, req.segments);
   const caption = buildSocialCaptionForCar(car);
@@ -1040,6 +1049,7 @@ export async function renderCarCommercialVideo(
   await saveJob(job);
   onProgress?.(job);
 
+  let tempNarrationWavPath: string | null = null;
   try {
     // Step 1: Synthesize Bulgarian TTS per segment with exact Exterior <-> Interior timestamps
     const narration = await synthesizeSegmentedNarration({
@@ -1056,6 +1066,9 @@ export async function renderCarCommercialVideo(
           : settings.elevenLabsVoiceId,
       outputMasterMp3Path: masterAudioPath,
     });
+    if (narration.masterWavPath && narration.masterWavPath !== masterAudioPath) {
+      tempNarrationWavPath = narration.masterWavPath;
+    }
 
     const totalFrames = Math.max(1, Math.round(narration.totalDurationSec * FPS));
     const exactDurationSec = totalFrames / FPS;
@@ -1140,7 +1153,7 @@ export async function renderCarCommercialVideo(
           }
         };
 
-        if (photo.localCachePath) {
+        if (photo.localCachePath && isPathInsideDir(PHOTO_CACHE_DIR, photo.localCachePath)) {
           buf = await fs.readFile(photo.localCachePath).catch(fetchFromOriginOrBundle);
         } else {
           buf = await fetchFromOriginOrBundle();
@@ -1299,8 +1312,11 @@ export async function renderCarCommercialVideo(
     if (shots.length === 0) {
       throw new Error("Няма налични снимки за рендиране на видеото.");
     }
-    // Guarantee zero black-frame time gaps even if any slot failed to prepare
+    // Guarantee zero black-frame time gaps and strictly positive durations even if any slot failed to prepare
     shots[0].startSec = 0;
+    if (shots[0].endSec < 0.08) {
+      shots[0].endSec = 0.08;
+    }
     for (let i = 1; i < shots.length; i++) {
       if (Math.abs(shots[i].startSec - shots[i - 1].endSec) > 0.001) {
         shots[i].startSec = shots[i - 1].endSec;
@@ -1309,7 +1325,19 @@ export async function renderCarCommercialVideo(
         shots[i].endSec = shots[i].startSec + 0.1;
       }
     }
-    shots[shots.length - 1].endSec = exactDurationSec;
+    const rawLastEnd = shots[shots.length - 1].endSec;
+    if (
+      exactDurationSec > 0.05 &&
+      (rawLastEnd > exactDurationSec + 0.001 || shots[shots.length - 1].startSec >= exactDurationSec - 0.02)
+    ) {
+      const scale = exactDurationSec / Math.max(0.05, rawLastEnd);
+      for (let i = 0; i < shots.length; i++) {
+        shots[i].startSec = i === 0 ? 0 : shots[i - 1].endSec;
+        shots[i].endSec = i === shots.length - 1 ? exactDurationSec : shots[i].endSec * scale;
+      }
+    } else {
+      shots[shots.length - 1].endSec = exactDurationSec;
+    }
 
     // Step 2b: Mix 100% Salafi Halal natural SFX + natural background ambience synced to exact shot transitions (zero music/instruments)
     const halalCfg = resolveHalalAudioConfig(req.branding);
@@ -1535,10 +1563,6 @@ export async function renderCarCommercialVideo(
       };
 
       pumpFrames();
-    }).finally(async () => {
-      if (narration.masterWavPath && narration.masterWavPath !== masterAudioPath) {
-        await fs.unlink(narration.masterWavPath).catch(() => {});
-      }
     });
 
     const videoSha256 = await computeFileSha256(outputMp4Path);
@@ -1564,5 +1588,9 @@ export async function renderCarCommercialVideo(
     await saveJob(job);
     onProgress?.(job);
     throw err;
+  } finally {
+    if (tempNarrationWavPath) {
+      await fs.unlink(tempNarrationWavPath).catch(() => {});
+    }
   }
 }

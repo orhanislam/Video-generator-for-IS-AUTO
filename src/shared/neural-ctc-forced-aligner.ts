@@ -462,8 +462,10 @@ export async function loadOmniAsrNeuralCtcSession(opts?: {
           if (!r.ok) throw new Error(`OmniASR vocab.json HTTP ${r.status}`);
           return (await r.json()) as Record<string, number>;
         });
+        // Prevent Node.js unhandledRejection crash if `from_pretrained` rejects while `vocabPromise` is in flight
+        vocabPromise.catch(() => {});
 
-        const model = await AutoModelForCTC.from_pretrained(OMNIASR_CTC_MODEL_ID, {
+        const modelPromise = AutoModelForCTC.from_pretrained(OMNIASR_CTC_MODEL_ID, {
           dtype,
           device,
           progress_callback: (p: any) => {
@@ -478,8 +480,9 @@ export async function loadOmniAsrNeuralCtcSession(opts?: {
             }
           },
         });
+        modelPromise.catch(() => {});
 
-        const rawVocab = await vocabPromise;
+        const [model, rawVocab] = await Promise.all([modelPromise, vocabPromise]);
         const vocab = new Map<string, number>();
         for (const [k, v] of Object.entries(rawVocab)) {
           vocab.set(k.toLowerCase(), Number(v));

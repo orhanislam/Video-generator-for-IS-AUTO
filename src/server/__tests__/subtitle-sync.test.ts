@@ -167,10 +167,10 @@ async function main() {
         "-y", "-v", "error", "-f", "lavfi", "-i", `color=c=${sp.color}:s=1280x960`,
         "-frames:v", "1", p,
       ]);
+      const pngBytes = fs.readFileSync(p);
       return {
         id: `${prefix}_p${idx}`,
-        url: `file://${p}`,
-        localCachePath: p,
+        url: `data:image/png;base64,${pngBytes.toString("base64")}`,
         index: idx,
         zone: sp.zone,
         zoneConfidence: 0.96,

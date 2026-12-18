@@ -195,11 +195,11 @@ export function rankGeminiModels(
 
     if (surface === "image_pro") {
       return Array.from(
-        new Set([...proImage, ...FALLBACK_GEMINI_IMAGE_PRO_MODELS, ...flashImage, ...liteImage]),
+        new Set([...proImage, ...flashImage, ...FALLBACK_GEMINI_IMAGE_PRO_MODELS, ...liteImage]),
       );
     }
     return Array.from(
-      new Set([...flashImage, ...FALLBACK_GEMINI_IMAGE_FAST_MODELS, ...proImage, ...liteImage]),
+      new Set([...flashImage, ...proImage, ...FALLBACK_GEMINI_IMAGE_FAST_MODELS, ...liteImage]),
     );
   }
 

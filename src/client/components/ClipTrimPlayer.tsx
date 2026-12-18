@@ -425,7 +425,10 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
     return audioCtxRef.current;
   }, []);
 
+  const narrationReqGenRef = useRef(0);
+
   const stopNarrationAudio = useCallback(() => {
+    narrationReqGenRef.current += 1;
     if (narrationSourceRef.current) {
       try {
         narrationSourceRef.current.onended = null;
@@ -498,16 +501,18 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
       const ctx = ensureAudioContextUnlocked();
       if (!ctx) return;
       stopNarrationAudio();
+      const myReqGen = ++narrationReqGenRef.current;
 
       const slice = await loadNarrationSlice();
       if (!slice) return;
-      // If user paused/switched while loading, abort cleanly
-      if (ctx.state === "closed") return;
+      // If user paused/switched/restarted while loading, abort cleanly
+      if (narrationReqGenRef.current !== myReqGen || ctx.state === "closed") return;
       if (ctx.state === "suspended") {
         try {
           await ctx.resume();
         } catch {}
       }
+      if (narrationReqGenRef.current !== myReqGen || (ctx.state as AudioContextState) === "closed") return;
 
       const sliceLen = Math.max(0.1, slice.endSec - slice.startSec);
       const safeOffset = clamp(offsetWithinShotSec, 0, Math.max(0, sliceLen - 0.05));
@@ -531,6 +536,11 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
     },
     [ensureAudioContextUnlocked, loadNarrationSlice, onLoadShotNarration, stopNarrationAudio],
   );
+
+  const startNarrationAudioAtRef = useRef(startNarrationAudioAt);
+  startNarrationAudioAtRef.current = startNarrationAudioAt;
+  const stopNarrationAudioRef = useRef(stopNarrationAudio);
+  stopNarrationAudioRef.current = stopNarrationAudio;
 
   // Stop narration audio & reset manual resize flag when switching shots/clips or closing
   useEffect(() => {
@@ -559,7 +569,7 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
 
   // Bind a single active blob URL for the currently watched clip and release immediately on switch/unmount (iOS WebKit safe)
   useEffect(() => {
-    stopNarrationAudio();
+    stopNarrationAudioRef.current();
     const fallbackDur = Math.max(0.4, clipDurationRef.current || 0.4);
     const startGuess = clamp(trimStartRef.current, 0, Math.max(0, fallbackDur - 0.05));
     setVideoDuration(fallbackDur);
@@ -620,18 +630,18 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
           video.playbackRate = effectiveSpeedRef.current;
           void video.play();
           if (narratorEnabledRef.current) {
-            void startNarrationAudioAt(0);
+            void startNarrationAudioAtRef.current(0);
           }
           return;
         } catch {}
       }
-      stopNarrationAudio();
+      stopNarrationAudioRef.current();
       setPlayMode("paused");
     };
 
     const onError = () => {
       setVideoLoadError("Браузърът не успя да декодира този видео формат за преглед.");
-      stopNarrationAudio();
+      stopNarrationAudioRef.current();
       setPlayMode("paused");
     };
 
@@ -664,7 +674,7 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
         URL.revokeObjectURL(blobUrl);
       } catch {}
     };
-  }, [clip.clipId, clip.file, collapsed, startNarrationAudioAt, stopNarrationAudio]);
+  }, [clip.clipId, clip.file, collapsed]);
 
   // Keep <video muted / volume / playbackRate> synchronized live when user adjusts slow-mo/fast-mo or audio!
   useEffect(() => {
@@ -936,8 +946,13 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
           setMuted(true);
           v.playbackRate = effectiveSpeedRef.current;
           await v.play();
+          setPlayMode(targetMode);
           if (narratorEnabledRef.current) {
-            void startNarrationAudioAt(0);
+            const shotOffsetSec =
+              targetMode === "range"
+                ? Math.max(0, (startPoint - trimStartRef.current) / Math.max(0.25, effectiveSpeedRef.current))
+                : 0;
+            void startNarrationAudioAt(shotOffsetSec);
           }
         } catch {
           stopNarrationAudio();
@@ -1019,7 +1034,9 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
       const resolvedSpeed =
         typeof nextSpeed === "number" && Number.isFinite(nextSpeed)
           ? clampShotSpeed(nextSpeed)
-          : 1.0;
+          : typeof autoSpeed === "number" && Number.isFinite(autoSpeed)
+            ? clampShotSpeed(autoSpeed)
+            : 1.0;
       const prevSpeed = Math.max(0.25, effectiveSpeedRef.current);
       const curStart = trimStartRef.current;
       const curEnd = trimEndRef.current;
@@ -1040,7 +1057,7 @@ export const ClipTrimPlayer: React.FC<ClipTrimPlayerProps> = ({
         seekTo(win.startSec);
       }
     },
-    [commitManualTrim, effectiveSpeechDur, isSpeedProtectedClip, onSpeedChange, seekTo],
+    [autoSpeed, commitManualTrim, effectiveSpeechDur, isSpeedProtectedClip, onSpeedChange, seekTo],
   );
 
   const handleMarkStartHere = useCallback(() => {

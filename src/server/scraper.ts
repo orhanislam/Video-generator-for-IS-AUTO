@@ -17,6 +17,7 @@ import {
   buildCanonicalCarSignature,
   readInventory,
   readPublishedLedger,
+  readSettings,
   findPublishedRecordForCar,
   saveInventory,
   saveScanDiagnostics,
@@ -32,6 +33,7 @@ import {
   parseBulgarianListingDate,
   parseListingPriceEur,
 } from "../shared/price-tracker.js";
+import { assertSafeExternalHttpUrl, assertSafeExternalHttpUrlWithDns } from "./security.js";
 export { categorizeExtras };
 
 export interface IsAutoCatalogCard {
@@ -383,23 +385,33 @@ export function extractBazarBgPageCards(
   return { cards, maxPageDetected };
 }
 
-function decodeHtmlBuffer(buf: Buffer, contentType = ""): string {
+export function decodeHtmlBuffer(buf: Buffer, contentType = ""): string {
   const ctLow = contentType.toLowerCase();
   if (ctLow.includes("1251")) {
     return new TextDecoder("windows-1251").decode(buf);
   }
   const utf8 = new TextDecoder("utf-8").decode(buf);
-  if (/charset=["']?windows-1251/i.test(utf8) || (utf8.includes("") && !ctLow.includes("utf-8"))) {
+  if (
+    /charset=["']?windows-1251/i.test(utf8) ||
+    (utf8.includes("\uFFFD") && !ctLow.includes("utf-8"))
+  ) {
     return new TextDecoder("windows-1251").decode(buf);
   }
   return utf8;
 }
 
+const MAX_SCRAPER_REDIRECTS = 6;
+
 async function fetchHtmlWithOptionalProxy(
   url: string,
   proxyUrl?: string,
   timeoutMs = 16_000,
+  redirectDepth = 0,
 ): Promise<{ status: number; html: string }> {
+  if (redirectDepth > MAX_SCRAPER_REDIRECTS) {
+    throw new Error(`Твърде много пренасочвания (>${MAX_SCRAPER_REDIRECTS}) за ${url}`);
+  }
+
   const headers: Record<string, string> = {
     "User-Agent":
       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -409,6 +421,11 @@ async function fetchHtmlWithOptionalProxy(
   };
 
   if (proxyUrl && proxyUrl.trim()) {
+    assertSafeExternalHttpUrl(url, { label: "URL за сканиране" });
+    await assertSafeExternalHttpUrlWithDns(proxyUrl.trim(), {
+      label: "Proxy URL",
+      allowCredentials: true,
+    });
     const agent = new HttpsProxyAgent(proxyUrl.trim());
     return new Promise((resolve, reject) => {
       const target = new URL(url);
@@ -417,18 +434,23 @@ async function fetchHtmlWithOptionalProxy(
         url,
         {
           headers,
-          agent: target.protocol === "https:" ? agent : undefined,
+          agent,
           timeout: timeoutMs,
         },
         (res) => {
+          res.on("error", reject);
           if (
             res.statusCode &&
             res.statusCode >= 300 &&
             res.statusCode < 400 &&
             res.headers.location
           ) {
+            res.resume();
             const nextUrl = new URL(res.headers.location, url).toString();
-            fetchHtmlWithOptionalProxy(nextUrl, proxyUrl, timeoutMs).then(resolve, reject);
+            fetchHtmlWithOptionalProxy(nextUrl, proxyUrl, timeoutMs, redirectDepth + 1).then(
+              resolve,
+              reject,
+            );
             return;
           }
           const chunks: Buffer[] = [];
@@ -447,27 +469,48 @@ async function fetchHtmlWithOptionalProxy(
     });
   }
 
+  let currentUrl = url;
   let lastErr: unknown;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const res = await fetch(url, {
-        headers,
-        redirect: "follow",
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-      const buf = Buffer.from(await res.arrayBuffer());
-      const html = decodeHtmlBuffer(buf, res.headers.get("content-type") || "");
-      if (res.status >= 502 && attempt === 0) {
-        await new Promise((r) => setTimeout(r, 500));
-        continue;
+      currentUrl = url;
+      for (let hop = 0; hop <= MAX_SCRAPER_REDIRECTS; hop++) {
+        await assertSafeExternalHttpUrlWithDns(currentUrl, { label: "URL за сканиране" });
+        const res = await fetch(currentUrl, {
+          headers,
+          redirect: "manual",
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        if (res.status >= 300 && res.status < 400) {
+          const loc = res.headers.get("location");
+          if (loc) {
+            try {
+              await res.body?.cancel();
+            } catch {}
+            if (hop >= MAX_SCRAPER_REDIRECTS) {
+              throw new Error(`Твърде много пренасочвания (>${MAX_SCRAPER_REDIRECTS}) за ${url}`);
+            }
+            currentUrl = new URL(loc, currentUrl).toString();
+            continue;
+          }
+        }
+        const buf = Buffer.from(await res.arrayBuffer());
+        const html = decodeHtmlBuffer(buf, res.headers.get("content-type") || "");
+        if (res.status >= 502 && attempt === 0) {
+          await new Promise((r) => setTimeout(r, 500));
+          break;
+        }
+        return { status: res.status, html };
       }
-      return { status: res.status, html };
     } catch (err) {
+      if (err instanceof Error && /Забранен|Непозволен|Невалиден|пренасочвания/i.test(err.message)) {
+        throw err;
+      }
       lastErr = err;
       await new Promise((r) => setTimeout(r, 400));
     }
   }
-  throw lastErr instanceof Error ? lastErr : new Error(`Network error fetching ${url}`);
+  throw lastErr instanceof Error ? lastErr : new Error(`Network error fetching ${currentUrl}`);
 }
 
 /**
@@ -581,17 +624,17 @@ export async function parseMobileBgDetailHtml(
   let priceText = "По договаряне";
 
   const eurMatch =
-    priceRaw.match(/([\d\s.,]{3,12})\s*(?:€|EUR|евро)/i) ||
-    fullText.match(/Цена[:\s]*([\d\s]{3,10})\s*(?:€|EUR|евро)/i);
+    priceRaw.match(/([\d\s.,]{3,14})\s*(?:€|EUR|евро)/i) ||
+    fullText.match(/Цена[:\s]*([\d\s.,]{3,14})\s*(?:€|EUR|евро)/i);
   const bgnMatch =
-    priceRaw.match(/([\d\s.,]{3,12})\s*лв\.?/i) ||
-    fullText.match(/Цена[:\s]*([\d\s]{3,10})\s*лв\.?/i);
+    priceRaw.match(/([\d\s.,]{3,14})\s*лв\.?/i) ||
+    fullText.match(/Цена[:\s]*([\d\s.,]{3,14})\s*лв\.?/i);
 
   if (eurMatch) {
-    priceEur = Number(eurMatch[1].replace(/[^\d]/g, "")) || 0;
+    priceEur = parseListingPriceEur(`${eurMatch[1]} €`);
   }
   if (bgnMatch) {
-    priceBgn = Number(bgnMatch[1].replace(/[^\d]/g, "")) || undefined;
+    priceBgn = parseListingPriceEur(bgnMatch[1]) || undefined;
     if (!priceEur && priceBgn) {
       priceEur = Math.round(priceBgn / 1.95583);
     }
@@ -752,7 +795,7 @@ export async function parseMobileBgDetailHtml(
  * Parses an official IS AUTO listing page (`https://isauto.net/avtomobili-i-djipove/<slug>`)
  * synced with IS AUTO's inventory when direct `mobile.bg` access is geo-restricted outside Bulgaria.
  */
-async function parseIsAutoOfficialDetailHtml(
+export async function parseIsAutoOfficialDetailHtml(
   html: string,
   url: string,
   options?: { geminiApiKey?: string; allowGeminiTieBreaker?: boolean },
@@ -778,8 +821,8 @@ async function parseIsAutoOfficialDetailHtml(
   let priceEur = 0;
   let vatNote = "";
   for (let i = 0; i < Math.min(80, bodyLines.length); i++) {
-    if (bodyLines[i] === "€" && i > 0 && /^[\d\s.,]{3,10}$/.test(bodyLines[i - 1])) {
-      priceEur = Number(bodyLines[i - 1].replace(/[^\d]/g, "")) || 0;
+    if (bodyLines[i] === "€" && i > 0 && /^[\d\s.,]{3,14}$/.test(bodyLines[i - 1])) {
+      priceEur = parseListingPriceEur(`${bodyLines[i - 1]} €`);
       if (bodyLines[i + 1]?.startsWith("/")) {
         vatNote = bodyLines[i + 1].replace(/^\/|\/$/g, "").trim();
       }
@@ -1051,11 +1094,11 @@ export async function parseBazarBgDetailHtml(
   }
   if (!priceEur) {
     const priceDom = $(".price, .adPrice, [class*='price']").first().text().replace(/\s+/g, " ").trim();
-    const eurM = priceDom.match(/([\d\s.,]{3,12})\s*(?:€|EUR|евро)/i);
-    const bgnM = priceDom.match(/([\d\s.,]{3,12})\s*лв\.?/i);
-    if (eurM) priceEur = Number(eurM[1].replace(/[^\d]/g, "")) || 0;
+    const eurM = priceDom.match(/([\d\s.,]{3,14})\s*(?:€|EUR|евро)/i);
+    const bgnM = priceDom.match(/([\d\s.,]{3,14})\s*лв\.?/i);
+    if (eurM) priceEur = parseListingPriceEur(`${eurM[1]} €`);
     else if (bgnM) {
-      priceBgn = Number(bgnM[1].replace(/[^\d]/g, "")) || undefined;
+      priceBgn = parseListingPriceEur(bgnM[1]) || undefined;
       if (priceBgn) priceEur = Math.round(priceBgn / 1.95583);
     }
   }
@@ -3046,13 +3089,20 @@ export async function importSingleListing(params: {
     html = fetched.html;
   }
 
+  const settings = await readSettings().catch(() => null);
+  const geminiApiKey = String(settings?.geminiApiKey || process.env.GEMINI_API_KEY || "").trim();
+  const parseOpts = {
+    geminiApiKey: geminiApiKey || undefined,
+    allowGeminiTieBreaker: Boolean(geminiApiKey),
+  };
+
   let car: CarListing | null = null;
   if (url.includes("bazar.bg")) {
-    car = await parseBazarBgDetailHtml(html, url);
+    car = await parseBazarBgDetailHtml(html, url, parseOpts);
   } else if (url.includes("isauto.net") && !html.includes("mobile.bg")) {
-    car = await parseIsAutoOfficialDetailHtml(html, url);
+    car = await parseIsAutoOfficialDetailHtml(html, url, parseOpts);
   } else {
-    car = await parseMobileBgDetailHtml(html, url);
+    car = await parseMobileBgDetailHtml(html, url, parseOpts);
   }
 
   if (!car || car.photos.length === 0) {

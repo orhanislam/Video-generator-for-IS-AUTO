@@ -484,6 +484,7 @@ export class BackgroundClipUploadQueue {
     this.disposed = true;
     this.abortCtrl?.abort();
     this.abortCtrl = null;
+    this.pumpRunning = false;
     this.stagingQueue.length = 0;
     this.analysisQueue.length = 0;
     this.releaseKeepAliveNow();
@@ -650,11 +651,12 @@ export class BackgroundClipUploadQueue {
         await yieldUnthrottledRenderTick(ctrl.signal);
       }
     } finally {
-      const wasAborted = ctrl.signal.aborted || this.disposed;
-      if (this.abortCtrl === ctrl) {
+      const isCurrentPump = this.abortCtrl === ctrl;
+      const wasAborted = ctrl.signal.aborted || this.disposed || !isCurrentPump;
+      if (isCurrentPump) {
         this.abortCtrl = null;
+        this.pumpRunning = false;
       }
-      this.pumpRunning = false;
 
       if (!wasAborted && this.stagingQueue.length === 0 && this.analysisQueue.length === 0) {
         const completedClips = [...this.batchCompletedClips];

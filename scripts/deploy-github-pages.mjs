@@ -193,6 +193,9 @@ async function main() {
       if (!skipTts) {
         console.log("[gh-pages] Pre-synthesizing Bulgarian BorislavNeural TTS voiceover packs...");
         const ttsArgs = ["scripts/build-static-tts-pack.ts"];
+        if (seedDir) {
+          ttsArgs.push(`--seed-dir=${seedDir}`);
+        }
         if (isIncremental && changedCarIds && changedCarIds.size > 0) {
           ttsArgs.push(`--only-car-ids=${Array.from(changedCarIds).join(",")}`);
         }

@@ -219,12 +219,51 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
     prevBlobSourceUrlRef.current = sourceUrl.startsWith("blob:") ? sourceUrl : "";
   }, [sourceUrl]);
 
+  const prevRenderResultRef = useRef<PresenterRenderResult | null>(null);
+
+  const revokeRenderResultBlobUrls = (res: PresenterRenderResult | null) => {
+    if (!res) return;
+    if (res.srtUrl && res.srtUrl.startsWith("blob:")) {
+      try {
+        URL.revokeObjectURL(res.srtUrl);
+      } catch {}
+    }
+    if (
+      res.videoUrl &&
+      res.videoUrl.startsWith("blob:") &&
+      res.videoUrl !== res.renderedJob?.videoUrl
+    ) {
+      try {
+        URL.revokeObjectURL(res.videoUrl);
+      } catch {}
+    }
+    if (
+      res.coverUrl &&
+      res.coverUrl.startsWith("blob:") &&
+      res.coverUrl !== res.renderedJob?.coverUrl
+    ) {
+      try {
+        URL.revokeObjectURL(res.coverUrl);
+      } catch {}
+    }
+  };
+
+  useEffect(() => {
+    const prev = prevRenderResultRef.current;
+    if (prev && prev !== renderResult) {
+      revokeRenderResultBlobUrls(prev);
+    }
+    prevRenderResultRef.current = renderResult;
+  }, [renderResult]);
+
   useEffect(() => {
     return () => {
       renderAbortRef.current?.abort();
       cloudReconnectAbortRef.current?.abort();
       keepAliveRef.current?.release();
       keepAliveRef.current = null;
+      revokeRenderResultBlobUrls(prevRenderResultRef.current);
+      prevRenderResultRef.current = null;
       if (prevBlobSourceUrlRef.current.startsWith("blob:")) {
         try {
           URL.revokeObjectURL(prevBlobSourceUrlRef.current);
@@ -1125,6 +1164,8 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
 
   const handleNeuralAlignCues = async () => {
     if (!sessionId || !activeDiagnostics || cues.length === 0) return;
+    const reqSessionId = sessionId;
+    const reqMutationSeq = cuesMutationSeqRef.current;
     setErrorMsg("");
     setAligningNeural(true);
     setAlignStatus("🎯 Зареждам OmniASR Neural CTC за ms синхронизация...");
@@ -1132,12 +1173,22 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
     try {
       const res = await alignPresenterCuesWithNeuralCtc({
         mode: runtimeMode,
-        sessionId,
+        sessionId: reqSessionId,
         file: sourceFile,
         cues,
         durationSec: activeDiagnostics.durationSec,
-        onStatus: (msg) => setAlignStatus(msg),
+        onStatus: (msg) => {
+          if (activeSessionIdRef.current === reqSessionId) {
+            setAlignStatus(msg);
+          }
+        },
       });
+      if (
+        (activeSessionIdRef.current && activeSessionIdRef.current !== reqSessionId) ||
+        cuesMutationSeqRef.current !== reqMutationSeq
+      ) {
+        return;
+      }
       cuesMutationSeqRef.current += 1;
       pushCueUndo(prevSnapshot);
       setCues(res.cues);
@@ -1157,10 +1208,14 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
         `🎯 ${res.cues.length} субтитри заключени по гласа (${res.engineLabel} • ${(res.alignedMs / 1000).toFixed(1)}s).`,
       );
     } catch (err: any) {
-      setErrorMsg(err?.message || "Грешка при Neural CTC синхронизация на субтитрите.");
+      if (!activeSessionIdRef.current || activeSessionIdRef.current === reqSessionId) {
+        setErrorMsg(err?.message || "Грешка при Neural CTC синхронизация на субтитрите.");
+      }
     } finally {
-      setAligningNeural(false);
-      setAlignStatus("");
+      if (!activeSessionIdRef.current || activeSessionIdRef.current === reqSessionId) {
+        setAligningNeural(false);
+        setAlignStatus("");
+      }
     }
   };
 
@@ -1326,15 +1381,17 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
     const endSec = Number(
       Math.min(activeDiagnostics?.durationSec || startSec + 4, startSec + 3.2).toFixed(1),
     );
-    setCallouts((prev) => [
-      ...prev,
-      {
-        id: `callout_${Date.now()}`,
-        startSec,
-        endSec: Math.max(startSec + 1.5, endSec),
-        text: options.carPriceText ? `ЦЕНА: ${options.carPriceText}` : "РЕАЛНИ КМ • БЕЗ УДАР",
-      },
-    ]);
+    setCallouts((prev) =>
+      [
+        ...prev,
+        {
+          id: `callout_${Date.now()}`,
+          startSec,
+          endSec: Math.max(startSec + 1.5, endSec),
+          text: options.carPriceText ? `ЦЕНА: ${options.carPriceText}` : "РЕАЛНИ КМ • БЕЗ УДАР",
+        },
+      ].sort((a, b) => a.startSec - b.startSec),
+    );
   };
 
   const handleCancelRender = () => {
@@ -2817,9 +2874,11 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
                         value={co.startSec}
                         onChange={(e) =>
                           setCallouts((prev) =>
-                            prev.map((x) =>
-                              x.id === co.id ? { ...x, startSec: Number(e.target.value) } : x,
-                            ),
+                            prev
+                              .map((x) =>
+                                x.id === co.id ? { ...x, startSec: Number(e.target.value) } : x,
+                              )
+                              .sort((a, b) => a.startSec - b.startSec),
                           )
                         }
                       />
@@ -2832,9 +2891,11 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
                         value={co.endSec}
                         onChange={(e) =>
                           setCallouts((prev) =>
-                            prev.map((x) =>
-                              x.id === co.id ? { ...x, endSec: Number(e.target.value) } : x,
-                            ),
+                            prev
+                              .map((x) =>
+                                x.id === co.id ? { ...x, endSec: Number(e.target.value) } : x,
+                              )
+                              .sort((a, b) => a.startSec - b.startSec),
                           )
                         }
                       />

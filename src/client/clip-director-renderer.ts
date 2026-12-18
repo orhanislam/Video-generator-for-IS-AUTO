@@ -3907,223 +3907,20 @@ export async function tryRenderWebCodecsMp4(
   // 2) Parallel hardware AAC capture via explicit `audio/mp4;codecs=mp4a.40.2` (older iOS 16.4 Safari)
   // 3) WebCodecs `opus` in ISO-BMFF MP4 (`Opus`/`dOps`, for Linux/Chromium builds without OS proprietary AAC)
   let parallelAacCapture: ParallelHardwareAacCaptureHandle | null = null;
-  if (masterAudio && !chosenAudioConfig && !hasValidPartialResume) {
-    parallelAacCapture = await startParallelHardwareAacCapture(
-      masterAudio,
-      input.keepAliveSession,
-      input.abortSignal,
-    );
-  }
-  if (masterAudio && !chosenAudioConfig && !parallelAacCapture) {
-    const opusConfig = await selectOptimalOpusEncoderConfig();
-    if (opusConfig) {
-      chosenAudioConfig = opusConfig;
-      muxerAudioCodec = "opus";
-    }
-  }
-  const useWebCodecsAudio = Boolean(chosenAudioConfig && masterAudio);
-  if (masterAudio && !useWebCodecsAudio && !parallelAacCapture && !hasValidPartialResume) {
-    const unlockedCtx = input.keepAliveSession?.getUnlockedAudioContext();
-    if (
-      unlockedCtx &&
-      unlockedCtx.state === "running" &&
-      typeof MediaRecorder !== "undefined"
-    ) {
-      return null;
-    }
-  }
-
-  const deferMuxUntilAudioExtracted = Boolean(parallelAacCapture);
-  const audioSampleRate = chosenAudioConfig?.sampleRate || MASTER_SAMPLE_RATE;
-  const audioChannels = chosenAudioConfig?.numberOfChannels || 2;
-
-  const target = new ArrayBufferTarget();
-  // Omit `frameRate` so mp4-muxer uses high-precision 57600 Hz timescale instead of 30/60 Hz
-  // (preventing 0-delta `stts` entries when Apple VTCompressionSession emits B-frame timestamps!).
-  const muxer = deferMuxUntilAudioExtracted
-    ? null
-    : new Mp4Muxer({
-        target,
-        video: { codec: "avc", width: W, height: H },
-        ...(useWebCodecsAudio
-          ? {
-              audio: {
-                codec: muxerAudioCodec,
-                numberOfChannels: audioChannels,
-                sampleRate: audioSampleRate,
-              },
-            }
-          : {}),
-        fastStart: "in-memory",
-        firstTimestampBehavior: "offset",
-      });
-
-  const collectedVideoChunks: SanitizedVideoChunk[] = [];
-  let encodedVideoChunks = 0;
-  if (hasValidPartialResume && resumedProgress) {
-    for (const savedChunk of resumedProgress.chunks) {
-      collectedVideoChunks.push(savedChunk);
-      encodedVideoChunks++;
-    }
-  }
-
-  const videoSanitizer = createVideoChunkSanitizer({
-    container: "mp4",
-    width: W,
-    height: H,
-    fps: activeFps,
-    codec: chosenCodec,
-    ...(hasValidPartialResume && resumedProgress
-      ? {
-          resumeState: {
-            chunkIndex: resumedProgress.chunks.length,
-            firstRawPtsUs: 0,
-            lastEmittedPtsUs:
-              resumedProgress.chunks[resumedProgress.chunks.length - 1].timestampUs,
-            cachedAvcC: resumedProgress.avcCDescription,
-          },
-        }
-      : {}),
-  });
-
-  const audioSanitizer = createAudioChunkSanitizer({
-    container: "mp4",
-    audioCodec: muxerAudioCodec,
-    sampleRate: audioSampleRate,
-    channels: audioChannels,
-  });
-
-  let encError: Error | null = null;
-  let pendingSegmentChunks: SanitizedVideoChunk[] = [];
-  let verifiedResumedAvcC = !hasValidPartialResume;
-
-  const vEnc = new VideoEncoder({
-    output: (chunk, meta) => {
-      try {
-        const raw = new Uint8Array(chunk.byteLength);
-        chunk.copyTo(raw);
-        const clean = videoSanitizer.sanitize({
-          data: raw,
-          type: chunk.type,
-          timestamp: chunk.timestamp,
-          duration: chunk.duration,
-          meta,
-        });
-        if (!verifiedResumedAvcC && resumedProgress) {
-          const observed = videoSanitizer.getLatestObservedAvcC();
-          if (observed && !areByteArraysEqual(observed, resumedProgress.avcCDescription)) {
-            encError = new Error("RESUMED_AVCC_MISMATCH");
-            return;
-          }
-          verifiedResumedAvcC = true;
-        }
-        const storedChunk: SanitizedVideoChunk = {
-          data: new Uint8Array(clean.data),
-          type: clean.type,
-          timestampUs: clean.timestampUs,
-          rawPresentationTimestampUs: clean.rawPresentationTimestampUs,
-          durationUs: clean.durationUs,
-          meta: clean.meta,
-        };
-        collectedVideoChunks.push(storedChunk);
-        if (input.checkpointId) {
-          pendingSegmentChunks.push({
-            data: storedChunk.data,
-            type: storedChunk.type,
-            timestampUs: storedChunk.timestampUs,
-            rawPresentationTimestampUs: storedChunk.rawPresentationTimestampUs,
-            durationUs: storedChunk.durationUs,
-          });
-        }
-        encodedVideoChunks++;
-      } catch (e: any) {
-        encError = e instanceof Error ? e : new Error(String(e));
-      }
-    },
-    error: (e) => {
-      encError = new Error(e.message || "VideoEncoder error");
-    },
-  });
-
-  vEnc.configure(chosenVideoConfig);
-
+  let vEnc: VideoEncoder | null = null;
   let aEnc: AudioEncoder | null = null;
-  if (useWebCodecsAudio && chosenAudioConfig && muxer) {
-    aEnc = new AudioEncoder({
-      output: (chunk, meta) => {
-        try {
-          const raw = new Uint8Array(chunk.byteLength);
-          chunk.copyTo(raw);
-          const clean = audioSanitizer.sanitize({
-            data: raw,
-            type: chunk.type,
-            timestamp: chunk.timestamp,
-            duration: chunk.duration,
-            meta,
-          });
-          muxer.addAudioChunkRaw(
-            clean.data,
-            clean.type,
-            clean.timestampUs,
-            clean.durationUs,
-            clean.meta as any,
-          );
-        } catch (e: any) {
-          encError = e instanceof Error ? e : new Error(String(e));
-        }
-      },
-      error: (e) => {
-        encError = new Error(e.message || "AudioEncoder error");
-      },
-    });
-    aEnc.configure(chosenAudioConfig);
-  }
-
-  const canvas = document.createElement("canvas");
-  canvas.width = W;
-  canvas.height = H;
-  const ctx = canvas.getContext("2d")!;
-
-  const stageCanvas = document.createElement("canvas");
-  stageCanvas.width = W;
-  stageCanvas.height = H;
-  const stageCtx = stageCanvas.getContext("2d")!;
-
-  const proEdit = normalizeProEditConfig(input.proEdit);
-  const clientTransitionSchedule = buildZeroDriftTransitionSchedule({
-    segments: timeline.segments,
-    outroDurationSec: input.outroEnabled ? timeline.outroDurationSec : 0,
-    pack: proEdit.transitionPack,
-    speedRampsEnabled: input.speedRampsEnabled !== false,
-  });
-  let stabilizationBySegIdx = new Map<number, ClipStabilizationTrajectory>();
-  if (proEdit.stabilizationMode !== "off" && !input.abortSignal?.aborted) {
-    stabilizationBySegIdx = await prepareTimelineStabilizationMapInBrowser({
-      segments: timeline.segments,
-      clips,
-      proEdit,
-      abortSignal: input.abortSignal,
-      onProgress: (idx, total, stageText) => {
-        const pct = 18 + Math.round(((idx + 0.5) / Math.max(1, total)) * 8);
-        input.onProgress?.(pct, stageText);
-      },
-    });
-  }
-  const phone = input.dealerPhone || IS_AUTO_DEALER.phone;
-  const address = input.dealerAddress || IS_AUTO_DEALER.address;
-  const safetyState = createClipFrameSafetyState(clips);
-  let prevSegIdx = -1;
-  let prevLogicalSegOrder = -1;
-  let currentSegStartFrame = startFrame;
   let activeHydratedClip: LoadedDirectorClip | null = null;
   let activeWebCodecsReader: WebCodecsSegmentVideoReader | null = null;
   let activeTier2Reader: SequentialHtmlVideoSegmentReader | null = null;
-  const webCodecsUnsupportedClipIds = new Set<string>();
-  let coverBlob: Blob | undefined = hasValidPartialResume ? resumedProgress?.coverBlob : undefined;
-  const coverTargetFrame = Math.min(
-    startFrame + Math.round(activeFps * 0.33),
-    Math.max(startFrame, totalFrames - 1),
-  );
+
+  const safeCloseEncoders = () => {
+    try {
+      if (vEnc && vEnc.state !== "closed") vEnc.close();
+    } catch {}
+    try {
+      if (aEnc && aEnc.state !== "closed") aEnc.close();
+    } catch {}
+  };
 
   const releaseActiveClipDecoders = () => {
     if (activeWebCodecsReader) {
@@ -4141,68 +3938,276 @@ export async function tryRenderWebCodecsMp4(
     }
   };
 
-  const resolveLogicalSegmentOrder = (frameIdx: number): number => {
-    const frameSec = frameIdx / activeFps;
-    if (
-      input.outroEnabled &&
-      timeline.outroDurationSec > 0 &&
-      frameSec >= timeline.bodyDurationSec
-    ) {
-      return timeline.segments.length;
-    }
-    const found =
-      timeline.segments.find((s) => frameSec >= s.outStart && frameSec < s.outEnd) ||
-      timeline.segments[timeline.segments.length - 1];
-    return found ? found.idx : 0;
-  };
-
-  // Interleaved audio cursor matching exact selected AudioEncoder sampleRate & channel layout
-  const preparedPcm =
-    aEnc && masterAudio
-      ? preparePcmChannelsForAacConfig(masterAudio, audioSampleRate, audioChannels)
-      : null;
-  const audioCh0 = preparedPcm ? preparedPcm.ch0 : null;
-  const audioCh1 = preparedPcm ? preparedPcm.ch1 : null;
-  const totalAudioSamples = preparedPcm ? preparedPcm.length : 0;
-  const audioChunkFrames = muxerAudioCodec === "opus" ? 960 : 1024;
-  let audioCursor = 0;
-
-  const encodeNextPcmSlice = (n: number) => {
-    if (!aEnc || !audioCh0 || n <= 0) return;
-    let planar: Float32Array<ArrayBuffer>;
-    if (audioChannels === 1 || !audioCh1) {
-      planar = new Float32Array(n);
-      planar.set(audioCh0.subarray(audioCursor, audioCursor + n), 0);
-    } else {
-      planar = new Float32Array(n * 2);
-      planar.set(audioCh0.subarray(audioCursor, audioCursor + n), 0);
-      planar.set(audioCh1.subarray(audioCursor, audioCursor + n), n);
-    }
-    const ad = new AudioData({
-      format: "f32-planar",
-      sampleRate: audioSampleRate,
-      numberOfFrames: n,
-      numberOfChannels: audioChannels,
-      timestamp: Math.round((audioCursor / audioSampleRate) * 1_000_000),
-      data: planar,
-    });
-    aEnc.encode(ad);
-    ad.close();
-    audioCursor += n;
-  };
-
-  let lastProgressUiAt = 0;
-
-  const safeCloseEncoders = () => {
-    try {
-      if (vEnc.state !== "closed") vEnc.close();
-    } catch {}
-    try {
-      if (aEnc && aEnc.state !== "closed") aEnc.close();
-    } catch {}
-  };
-
   try {
+    if (masterAudio && !chosenAudioConfig) {
+      parallelAacCapture = await startParallelHardwareAacCapture(
+        masterAudio,
+        input.keepAliveSession,
+        input.abortSignal,
+      );
+    }
+    if (masterAudio && !chosenAudioConfig && !parallelAacCapture) {
+      const opusConfig = await selectOptimalOpusEncoderConfig();
+      if (opusConfig) {
+        chosenAudioConfig = opusConfig;
+        muxerAudioCodec = "opus";
+      }
+    }
+    const useWebCodecsAudio = Boolean(chosenAudioConfig && masterAudio);
+    if (masterAudio && !useWebCodecsAudio && !parallelAacCapture) {
+      const unlockedCtx = input.keepAliveSession?.getUnlockedAudioContext();
+      if (
+        unlockedCtx &&
+        unlockedCtx.state === "running" &&
+        typeof MediaRecorder !== "undefined"
+      ) {
+        return null;
+      }
+    }
+
+    const deferMuxUntilAudioExtracted = Boolean(parallelAacCapture);
+    const audioSampleRate = chosenAudioConfig?.sampleRate || MASTER_SAMPLE_RATE;
+    const audioChannels = chosenAudioConfig?.numberOfChannels || 2;
+
+    const target = new ArrayBufferTarget();
+    // Omit `frameRate` so mp4-muxer uses high-precision 57600 Hz timescale instead of 30/60 Hz
+    // (preventing 0-delta `stts` entries when Apple VTCompressionSession emits B-frame timestamps!).
+    const muxer = deferMuxUntilAudioExtracted
+      ? null
+      : new Mp4Muxer({
+          target,
+          video: { codec: "avc", width: W, height: H },
+          ...(useWebCodecsAudio
+            ? {
+                audio: {
+                  codec: muxerAudioCodec,
+                  numberOfChannels: audioChannels,
+                  sampleRate: audioSampleRate,
+                },
+              }
+            : {}),
+          fastStart: "in-memory",
+          firstTimestampBehavior: "offset",
+        });
+
+    const collectedVideoChunks: SanitizedVideoChunk[] = [];
+    let encodedVideoChunks = 0;
+    if (hasValidPartialResume && resumedProgress) {
+      for (const savedChunk of resumedProgress.chunks) {
+        collectedVideoChunks.push(savedChunk);
+        encodedVideoChunks++;
+      }
+    }
+
+    const videoSanitizer = createVideoChunkSanitizer({
+      container: "mp4",
+      width: W,
+      height: H,
+      fps: activeFps,
+      codec: chosenCodec,
+      ...(hasValidPartialResume && resumedProgress
+        ? {
+            resumeState: {
+              chunkIndex: resumedProgress.chunks.length,
+              firstRawPtsUs: 0,
+              lastEmittedPtsUs:
+                resumedProgress.chunks[resumedProgress.chunks.length - 1].timestampUs,
+              cachedAvcC: resumedProgress.avcCDescription,
+            },
+          }
+        : {}),
+    });
+
+    const audioSanitizer = createAudioChunkSanitizer({
+      container: "mp4",
+      audioCodec: muxerAudioCodec,
+      sampleRate: audioSampleRate,
+      channels: audioChannels,
+    });
+
+    let encError: Error | null = null;
+    let pendingSegmentChunks: SanitizedVideoChunk[] = [];
+    let verifiedResumedAvcC = !hasValidPartialResume;
+
+    vEnc = new VideoEncoder({
+      output: (chunk, meta) => {
+        try {
+          const raw = new Uint8Array(chunk.byteLength);
+          chunk.copyTo(raw);
+          const clean = videoSanitizer.sanitize({
+            data: raw,
+            type: chunk.type,
+            timestamp: chunk.timestamp,
+            duration: chunk.duration,
+            meta,
+          });
+          if (!verifiedResumedAvcC && resumedProgress) {
+            const observed = videoSanitizer.getLatestObservedAvcC();
+            if (observed && !areByteArraysEqual(observed, resumedProgress.avcCDescription)) {
+              encError = new Error("RESUMED_AVCC_MISMATCH");
+              return;
+            }
+            verifiedResumedAvcC = true;
+          }
+          const storedChunk: SanitizedVideoChunk = {
+            data: new Uint8Array(clean.data),
+            type: clean.type,
+            timestampUs: clean.timestampUs,
+            rawPresentationTimestampUs: clean.rawPresentationTimestampUs,
+            durationUs: clean.durationUs,
+            meta: clean.meta,
+          };
+          collectedVideoChunks.push(storedChunk);
+          if (input.checkpointId) {
+            pendingSegmentChunks.push({
+              data: storedChunk.data,
+              type: storedChunk.type,
+              timestampUs: storedChunk.timestampUs,
+              rawPresentationTimestampUs: storedChunk.rawPresentationTimestampUs,
+              durationUs: storedChunk.durationUs,
+            });
+          }
+          encodedVideoChunks++;
+        } catch (e: any) {
+          encError = e instanceof Error ? e : new Error(String(e));
+        }
+      },
+      error: (e) => {
+        encError = new Error(e.message || "VideoEncoder error");
+      },
+    });
+
+    vEnc.configure(chosenVideoConfig);
+
+    if (useWebCodecsAudio && chosenAudioConfig && muxer) {
+      aEnc = new AudioEncoder({
+        output: (chunk, meta) => {
+          try {
+            const raw = new Uint8Array(chunk.byteLength);
+            chunk.copyTo(raw);
+            const clean = audioSanitizer.sanitize({
+              data: raw,
+              type: chunk.type,
+              timestamp: chunk.timestamp,
+              duration: chunk.duration,
+              meta,
+            });
+            muxer.addAudioChunkRaw(
+              clean.data,
+              clean.type,
+              clean.timestampUs,
+              clean.durationUs,
+              clean.meta as any,
+            );
+          } catch (e: any) {
+            encError = e instanceof Error ? e : new Error(String(e));
+          }
+        },
+        error: (e) => {
+          encError = new Error(e.message || "AudioEncoder error");
+        },
+      });
+      aEnc.configure(chosenAudioConfig);
+    }
+
+    const canvas = document.createElement("canvas");
+    canvas.width = W;
+    canvas.height = H;
+    const ctx = canvas.getContext("2d")!;
+
+    const stageCanvas = document.createElement("canvas");
+    stageCanvas.width = W;
+    stageCanvas.height = H;
+    const stageCtx = stageCanvas.getContext("2d")!;
+
+    const proEdit = normalizeProEditConfig(input.proEdit);
+    const clientTransitionSchedule = buildZeroDriftTransitionSchedule({
+      segments: timeline.segments,
+      outroDurationSec: input.outroEnabled ? timeline.outroDurationSec : 0,
+      pack: proEdit.transitionPack,
+      speedRampsEnabled: input.speedRampsEnabled !== false,
+    });
+    let stabilizationBySegIdx = new Map<number, ClipStabilizationTrajectory>();
+    if (proEdit.stabilizationMode !== "off" && !input.abortSignal?.aborted) {
+      stabilizationBySegIdx = await prepareTimelineStabilizationMapInBrowser({
+        segments: timeline.segments,
+        clips,
+        proEdit,
+        abortSignal: input.abortSignal,
+        onProgress: (idx, total, stageText) => {
+          const pct = 18 + Math.round(((idx + 0.5) / Math.max(1, total)) * 8);
+          input.onProgress?.(pct, stageText);
+        },
+      });
+    }
+    const phone = input.dealerPhone || IS_AUTO_DEALER.phone;
+    const address = input.dealerAddress || IS_AUTO_DEALER.address;
+    const safetyState = createClipFrameSafetyState(clips);
+    let prevSegIdx = -1;
+    let prevLogicalSegOrder = -1;
+    let currentSegStartFrame = startFrame;
+    const webCodecsUnsupportedClipIds = new Set<string>();
+    let coverBlob: Blob | undefined = hasValidPartialResume ? resumedProgress?.coverBlob : undefined;
+    const coverTargetFrame = Math.min(
+      startFrame + Math.round(activeFps * 0.33),
+      Math.max(startFrame, totalFrames - 1),
+    );
+
+    const resolveLogicalSegmentOrder = (frameIdx: number): number => {
+      const frameSec = frameIdx / activeFps;
+      if (
+        input.outroEnabled &&
+        timeline.outroDurationSec > 0 &&
+        frameSec >= timeline.bodyDurationSec
+      ) {
+        return timeline.segments.length;
+      }
+      const found =
+        timeline.segments.find((s) => frameSec >= s.outStart && frameSec < s.outEnd) ||
+        timeline.segments[timeline.segments.length - 1];
+      return found ? found.idx : 0;
+    };
+
+    // Interleaved audio cursor matching exact selected AudioEncoder sampleRate & channel layout
+    const preparedPcm =
+      aEnc && masterAudio
+        ? preparePcmChannelsForAacConfig(masterAudio, audioSampleRate, audioChannels)
+        : null;
+    const audioCh0 = preparedPcm ? preparedPcm.ch0 : null;
+    const audioCh1 = preparedPcm ? preparedPcm.ch1 : null;
+    const totalAudioSamples = preparedPcm ? preparedPcm.length : 0;
+    const audioChunkFrames = muxerAudioCodec === "opus" ? 960 : 1024;
+    let audioCursor = 0;
+
+    const encodeNextPcmSlice = (n: number) => {
+      if (!aEnc || !audioCh0 || n <= 0) return;
+      let planar: Float32Array<ArrayBuffer>;
+      if (audioChannels === 1 || !audioCh1) {
+        planar = new Float32Array(n);
+        planar.set(audioCh0.subarray(audioCursor, audioCursor + n), 0);
+      } else {
+        planar = new Float32Array(n * 2);
+        planar.set(audioCh0.subarray(audioCursor, audioCursor + n), 0);
+        planar.set(audioCh1.subarray(audioCursor, audioCursor + n), n);
+      }
+      const ad = new AudioData({
+        format: "f32-planar",
+        sampleRate: audioSampleRate,
+        numberOfFrames: n,
+        numberOfChannels: audioChannels,
+        timestamp: Math.round((audioCursor / audioSampleRate) * 1_000_000),
+        data: planar,
+      });
+      try {
+        aEnc.encode(ad);
+      } finally {
+        ad.close();
+      }
+      audioCursor += n;
+    };
+
+    let lastProgressUiAt = 0;
+
     // Fast-forward AAC audio stream up to `startFrame` when resuming mid-video from IndexedDB segments
     if (hasValidPartialResume && aEnc && audioCh0 && totalAudioSamples > 0) {
       const preTargetSample = Math.min(
@@ -4494,11 +4499,14 @@ export async function tryRenderWebCodecsMp4(
         timestamp: Math.round((f * 1_000_000) / activeFps),
         duration: Math.round(1_000_000 / activeFps),
       });
-      // Force IDR keyframe at every segment start so each persisted clip segment is a clean closed GOP!
-      vEnc.encode(frame, {
-        keyFrame: isSegmentFirstFrame || f === 0 || f % (activeFps * 2) === 0,
-      });
-      frame.close();
+      try {
+        // Force IDR keyframe at every segment start so each persisted clip segment is a clean closed GOP!
+        vEnc.encode(frame, {
+          keyFrame: isSegmentFirstFrame || f === 0 || f % (activeFps * 2) === 0,
+        });
+      } finally {
+        frame.close();
+      }
 
       // Interleave AAC mastered soundtrack alongside video frames
       if (aEnc && audioCh0 && totalAudioSamples > 0) {
@@ -4730,159 +4738,18 @@ export async function renderFallbackMediaRecorder(
   stageCanvas.height = H;
   const stageCtx = stageCanvas.getContext("2d")!;
 
-  let stream: MediaStream;
+  let stream: MediaStream | null = null;
   let manualFrameTrack: (MediaStreamTrack & { requestFrame?: () => void }) | null = null;
-  try {
-    const probeStream = canvas.captureStream(0);
-    const vt = probeStream.getVideoTracks()[0] as
-      | (MediaStreamTrack & { requestFrame?: () => void })
-      | undefined;
-    if (vt && typeof vt.requestFrame === "function") {
-      stream = probeStream;
-      manualFrameTrack = vt;
-    } else {
-      probeStream.getTracks().forEach((tr) => tr.stop());
-      stream = canvas.captureStream(recFps);
-    }
-  } catch {
-    stream = canvas.captureStream(recFps);
-  }
-
   let audioCtx: AudioContext | null = null;
   let ownsAudioCtx = false;
   let audioSrc: AudioBufferSourceNode | null = null;
   let audioGateGain: GainNode | null = null;
   let audioDest: MediaStreamAudioDestinationNode | null = null;
   let hasLiveAudioTrack = false;
-
-  if (masterAudio) {
-    const unlockedCtx = input.keepAliveSession?.getUnlockedAudioContext() || null;
-    if (unlockedCtx) {
-      audioCtx = unlockedCtx;
-      ownsAudioCtx = false;
-    } else {
-      const Ctx =
-        (typeof window !== "undefined" &&
-          (window.AudioContext ||
-            (window as unknown as { webkitAudioContext?: typeof AudioContext })
-              .webkitAudioContext)) ||
-        (globalThis as unknown as { AudioContext?: typeof AudioContext }).AudioContext;
-      if (Ctx) {
-        try {
-          audioCtx = new Ctx({ sampleRate: MASTER_SAMPLE_RATE });
-        } catch {
-          audioCtx = new Ctx();
-        }
-        ownsAudioCtx = true;
-      }
-    }
-
-    if (audioCtx) {
-      if (audioCtx.state === "suspended") {
-        await resumeAudioContextWithTimeout(audioCtx, 180);
-      }
-      // CRITICAL WebKit / iOS Safari guard: ONLY attach audio track if AudioContext is actually "running"!
-      // Attaching a suspended AudioContext destination (0 PCM frames) wedges Apple AVAssetWriter on recorder.stop() at 95%!
-      if (audioCtx.state === "running") {
-        try {
-          audioDest = audioCtx.createMediaStreamDestination();
-          audioGateGain = audioCtx.createGain();
-          audioGateGain.gain.value = 1;
-          audioSrc = audioCtx.createBufferSource();
-          audioSrc.buffer = masterAudio;
-          audioSrc.connect(audioGateGain);
-          audioGateGain.connect(audioDest);
-          const tracks = audioDest.stream.getAudioTracks();
-          if (tracks.length > 0) {
-            tracks.forEach((tr) => stream.addTrack(tr));
-            hasLiveAudioTrack = true;
-          }
-        } catch {
-          audioSrc = null;
-          audioGateGain = null;
-          audioDest = null;
-          hasLiveAudioTrack = false;
-        }
-      }
-    }
-  }
-
-  // Prioritize Constrained Baseline Level 5.0 / 4.2 / 3.0 FIRST so MediaRecorder also avoids High Profile B-frame freezes
-  const mimeCandidates = hasLiveAudioTrack
-    ? [
-        "video/mp4;codecs=avc1.42E032,mp4a.40.2",
-        "video/mp4;codecs=avc1.42E02A,mp4a.40.2",
-        "video/mp4;codecs=avc1.42E01E,mp4a.40.2",
-        "video/mp4;codecs=avc1.4D402A,mp4a.40.2",
-        "video/mp4",
-        "video/webm;codecs=vp9,opus",
-        "video/webm",
-      ]
-    : [
-        "video/mp4;codecs=avc1.42E032",
-        "video/mp4;codecs=avc1.42E02A",
-        "video/mp4;codecs=avc1.42E01E",
-        "video/mp4;codecs=avc1.4D402A",
-        "video/mp4",
-        "video/webm;codecs=vp9",
-        "video/webm",
-      ];
-
-  const mime =
-    mimeCandidates.find(
-      (m) => typeof MediaRecorder !== "undefined" && MediaRecorder.isTypeSupported(m),
-    ) || "";
-
-  const bitrate =
-    input.timeline.totalDurationSec > 95
-      ? 6_500_000
-      : input.timeline.totalDurationSec > 60
-        ? 10_500_000
-        : input.timeline.totalDurationSec > 40
-          ? 14_000_000
-          : 18_000_000;
-
-  const recorder = new MediaRecorder(stream, {
-    ...(mime ? { mimeType: mime } : {}),
-    videoBitsPerSecond: bitrate,
-    ...(hasLiveAudioTrack ? { audioBitsPerSecond: 256_000 } : {}),
-  });
-  const chunks: Blob[] = [];
-  recorder.ondataavailable = (e) => {
-    if (e.data?.size) chunks.push(e.data);
-  };
-
-  const { timeline, clips } = input;
-  const totalRecFrames = Math.max(1, Math.ceil(timeline.totalDurationSec * recFps));
-  const phone = input.dealerPhone || IS_AUTO_DEALER.phone;
-  const proEdit = normalizeProEditConfig(input.proEdit);
-  const clientTransitionSchedule = buildZeroDriftTransitionSchedule({
-    segments: timeline.segments,
-    outroDurationSec: input.outroEnabled ? timeline.outroDurationSec : 0,
-    pack: proEdit.transitionPack,
-    speedRampsEnabled: input.speedRampsEnabled !== false,
-  });
-  let stabilizationBySegIdx = new Map<number, ClipStabilizationTrajectory>();
-  if (proEdit.stabilizationMode !== "off" && !input.abortSignal?.aborted) {
-    stabilizationBySegIdx = await prepareTimelineStabilizationMapInBrowser({
-      segments: timeline.segments,
-      clips,
-      proEdit,
-      abortSignal: input.abortSignal,
-      onProgress: (idx, total, stageText) => {
-        const pct = 18 + Math.round(((idx + 0.5) / Math.max(1, total)) * 8);
-        input.onProgress?.(pct, stageText);
-      },
-    });
-  }
-  const address = input.dealerAddress || IS_AUTO_DEALER.address;
-  const safetyState = createClipFrameSafetyState(clips);
-  let prevSegIdx = -1;
+  let recorder: MediaRecorder | null = null;
   let activeHydratedClip: LoadedDirectorClip | null = null;
   let activeWebCodecsReader: WebCodecsSegmentVideoReader | null = null;
   let activeTier2Reader: SequentialHtmlVideoSegmentReader | null = null;
-  const webCodecsUnsupportedClipIds = new Set<string>();
-  let coverBlob: Blob | undefined;
 
   const releaseActiveDecoders = () => {
     if (activeWebCodecsReader) {
@@ -4920,6 +4787,7 @@ export async function renderFallbackMediaRecorder(
 
   const setRecordingClockPaused = (wantPaused: boolean) => {
     try {
+      if (!recorder) return;
       if (wantPaused) {
         if (recorder.state === "recording" && typeof recorder.pause === "function") {
           recorder.pause();
@@ -4938,91 +4806,200 @@ export async function renderFallbackMediaRecorder(
     } catch {}
   };
 
-  const composeSyntheticFrameToBackbuffer = async (frameIdx: number, t: number): Promise<void> => {
-    if (input.outroEnabled && timeline.outroDurationSec > 0 && t >= timeline.bodyDurationSec) {
-      releaseActiveDecoders();
-      drawOutroCard(
-        backCtx,
-        input.selectedCar,
-        input.customTitle,
-        input.customPriceEur,
-        phone,
-        address,
-        t - timeline.bodyDurationSec,
-        timeline.outroDurationSec,
-      );
-      return;
+  try {
+    try {
+      const probeStream = canvas.captureStream(0);
+      const vt = probeStream.getVideoTracks()[0] as
+        | (MediaStreamTrack & { requestFrame?: () => void })
+        | undefined;
+      if (vt && typeof vt.requestFrame === "function") {
+        stream = probeStream;
+        manualFrameTrack = vt;
+      } else {
+        probeStream.getTracks().forEach((tr) => tr.stop());
+        stream = canvas.captureStream(recFps);
+      }
+    } catch {
+      stream = canvas.captureStream(recFps);
     }
 
-    if (timeline.segments.length === 0 || clips.length === 0) {
-      return;
-    }
+    if (masterAudio) {
+      const unlockedCtx = input.keepAliveSession?.getUnlockedAudioContext() || null;
+      if (unlockedCtx) {
+        audioCtx = unlockedCtx;
+        ownsAudioCtx = false;
+      } else {
+        const Ctx =
+          (typeof window !== "undefined" &&
+            (window.AudioContext ||
+              (window as unknown as { webkitAudioContext?: typeof AudioContext })
+                .webkitAudioContext)) ||
+          (globalThis as unknown as { AudioContext?: typeof AudioContext }).AudioContext;
+        if (Ctx) {
+          try {
+            audioCtx = new Ctx({ sampleRate: MASTER_SAMPLE_RATE });
+          } catch {
+            audioCtx = new Ctx();
+          }
+          ownsAudioCtx = true;
+        }
+      }
 
-    const seg =
-      timeline.segments.find((s) => t >= s.outStart && t < s.outEnd) ||
-      timeline.segments[timeline.segments.length - 1];
-    const clip = clips.find((c) => c.clipIndex === seg.clipIndex) || clips[0];
-    const isCutBoundary = frameIdx === 0 || seg.idx !== prevSegIdx;
-    prevSegIdx = seg.idx;
-
-    const localT = Math.max(0, t - seg.outStart);
-    const ramp = evaluateCinemaSpeedRamp(seg, localT);
-    const srcT = ramp.srcT;
-
-    let wokeNewDecoderThisFrame = false;
-    let decodedFrameCanvas: HTMLCanvasElement | null = null;
-    if (!activeHydratedClip || activeHydratedClip.clipId !== clip.clipId) {
-      releaseActiveDecoders();
-      activeHydratedClip = clip;
-      if (!webCodecsUnsupportedClipIds.has(clip.clipId)) {
-        activeWebCodecsReader = await WebCodecsSegmentVideoReader.tryCreate(clip.file, srcT, {
-          skipHdrDolbyVision: false,
-        });
-        if (activeWebCodecsReader) {
-          decodedFrameCanvas = activeWebCodecsReader.canvas;
-        } else {
-          const isVisibleNow =
-            typeof document === "undefined" || document.visibilityState === "visible";
-          if (isVisibleNow) {
-            webCodecsUnsupportedClipIds.add(clip.clipId);
+      if (audioCtx) {
+        if (audioCtx.state === "suspended") {
+          await resumeAudioContextWithTimeout(audioCtx, 180);
+        }
+        // CRITICAL WebKit / iOS Safari guard: ONLY attach audio track if AudioContext is actually "running"!
+        // Attaching a suspended AudioContext destination (0 PCM frames) wedges Apple AVAssetWriter on recorder.stop() at 95%!
+        if (audioCtx.state === "running") {
+          try {
+            audioDest = audioCtx.createMediaStreamDestination();
+            audioGateGain = audioCtx.createGain();
+            audioGateGain.gain.value = 1;
+            audioSrc = audioCtx.createBufferSource();
+            audioSrc.buffer = masterAudio;
+            audioSrc.connect(audioGateGain);
+            audioGateGain.connect(audioDest);
+            const tracks = audioDest.stream.getAudioTracks();
+            if (tracks.length > 0) {
+              tracks.forEach((tr) => stream!.addTrack(tr));
+              hasLiveAudioTrack = true;
+            }
+          } catch {
+            audioSrc = null;
+            audioGateGain = null;
+            audioDest = null;
+            hasLiveAudioTrack = false;
           }
         }
       }
-      if (!activeWebCodecsReader) {
-        activeTier2Reader = await SequentialHtmlVideoSegmentReader.create(
-          clip,
-          srcT,
-          input.abortSignal,
+    }
+
+    // Prioritize Constrained Baseline Level 5.0 / 4.2 / 3.0 FIRST so MediaRecorder also avoids High Profile B-frame freezes
+    const mimeCandidates = hasLiveAudioTrack
+      ? [
+          "video/mp4;codecs=avc1.42E032,mp4a.40.2",
+          "video/mp4;codecs=avc1.42E02A,mp4a.40.2",
+          "video/mp4;codecs=avc1.42E01E,mp4a.40.2",
+          "video/mp4;codecs=avc1.4D402A,mp4a.40.2",
+          "video/mp4",
+          "video/webm;codecs=vp9,opus",
+          "video/webm",
+        ]
+      : [
+          "video/mp4;codecs=avc1.42E032",
+          "video/mp4;codecs=avc1.42E02A",
+          "video/mp4;codecs=avc1.42E01E",
+          "video/mp4;codecs=avc1.4D402A",
+          "video/mp4",
+          "video/webm;codecs=vp9",
+          "video/webm",
+        ];
+
+    const mime =
+      mimeCandidates.find(
+        (m) => typeof MediaRecorder !== "undefined" && MediaRecorder.isTypeSupported(m),
+      ) || "";
+
+    const bitrate =
+      input.timeline.totalDurationSec > 95
+        ? 6_500_000
+        : input.timeline.totalDurationSec > 60
+          ? 10_500_000
+          : input.timeline.totalDurationSec > 40
+            ? 14_000_000
+            : 18_000_000;
+
+    recorder = new MediaRecorder(stream, {
+      ...(mime ? { mimeType: mime } : {}),
+      videoBitsPerSecond: bitrate,
+      ...(hasLiveAudioTrack ? { audioBitsPerSecond: 256_000 } : {}),
+    });
+    const chunks: Blob[] = [];
+    recorder.ondataavailable = (e) => {
+      if (e.data?.size) chunks.push(e.data);
+    };
+
+    const { timeline, clips } = input;
+    const totalRecFrames = Math.max(1, Math.ceil(timeline.totalDurationSec * recFps));
+    const phone = input.dealerPhone || IS_AUTO_DEALER.phone;
+    const proEdit = normalizeProEditConfig(input.proEdit);
+    const clientTransitionSchedule = buildZeroDriftTransitionSchedule({
+      segments: timeline.segments,
+      outroDurationSec: input.outroEnabled ? timeline.outroDurationSec : 0,
+      pack: proEdit.transitionPack,
+      speedRampsEnabled: input.speedRampsEnabled !== false,
+    });
+    let stabilizationBySegIdx = new Map<number, ClipStabilizationTrajectory>();
+    if (proEdit.stabilizationMode !== "off" && !input.abortSignal?.aborted) {
+      stabilizationBySegIdx = await prepareTimelineStabilizationMapInBrowser({
+        segments: timeline.segments,
+        clips,
+        proEdit,
+        abortSignal: input.abortSignal,
+        onProgress: (idx, total, stageText) => {
+          const pct = 18 + Math.round(((idx + 0.5) / Math.max(1, total)) * 8);
+          input.onProgress?.(pct, stageText);
+        },
+      });
+    }
+    const address = input.dealerAddress || IS_AUTO_DEALER.address;
+    const safetyState = createClipFrameSafetyState(clips);
+    let prevSegIdx = -1;
+    const webCodecsUnsupportedClipIds = new Set<string>();
+    let coverBlob: Blob | undefined;
+
+    const composeSyntheticFrameToBackbuffer = async (frameIdx: number, t: number): Promise<void> => {
+      if (input.outroEnabled && timeline.outroDurationSec > 0 && t >= timeline.bodyDurationSec) {
+        releaseActiveDecoders();
+        drawOutroCard(
+          backCtx,
+          input.selectedCar,
+          input.customTitle,
+          input.customPriceEur,
+          phone,
+          address,
+          t - timeline.bodyDurationSec,
+          timeline.outroDurationSec,
         );
-        decodedFrameCanvas = await activeTier2Reader.decodeForwardTo(
-          srcT,
-          false,
-          input.abortSignal,
-          1.0,
-        );
-        wokeNewDecoderThisFrame = true;
+        return;
       }
-    } else if (activeWebCodecsReader) {
-      const ok = await activeWebCodecsReader.decodeForwardTo(
-        srcT,
-        isCutBoundary ? 1.0 : ramp.instantaneousVelocity,
-      );
-      if (ok) {
-        decodedFrameCanvas = activeWebCodecsReader.canvas;
-      } else {
-        activeWebCodecsReader.close();
-        activeWebCodecsReader = null;
-        activeWebCodecsReader = await WebCodecsSegmentVideoReader.tryCreate(clip.file, srcT, {
-          skipHdrDolbyVision: false,
-        });
-        if (activeWebCodecsReader) {
-          decodedFrameCanvas = activeWebCodecsReader.canvas;
-        } else {
-          const isVisibleNow =
-            typeof document === "undefined" || document.visibilityState === "visible";
-          if (isVisibleNow) {
-            webCodecsUnsupportedClipIds.add(clip.clipId);
+
+      if (timeline.segments.length === 0 || clips.length === 0) {
+        return;
+      }
+
+      const seg =
+        timeline.segments.find((s) => t >= s.outStart && t < s.outEnd) ||
+        timeline.segments[timeline.segments.length - 1];
+      const clip = clips.find((c) => c.clipIndex === seg.clipIndex) || clips[0];
+      const isCutBoundary = frameIdx === 0 || seg.idx !== prevSegIdx;
+      prevSegIdx = seg.idx;
+
+      const localT = Math.max(0, t - seg.outStart);
+      const ramp = evaluateCinemaSpeedRamp(seg, localT);
+      const srcT = ramp.srcT;
+
+      let wokeNewDecoderThisFrame = false;
+      let decodedFrameCanvas: HTMLCanvasElement | null = null;
+      if (!activeHydratedClip || activeHydratedClip.clipId !== clip.clipId) {
+        releaseActiveDecoders();
+        activeHydratedClip = clip;
+        if (!webCodecsUnsupportedClipIds.has(clip.clipId)) {
+          activeWebCodecsReader = await WebCodecsSegmentVideoReader.tryCreate(clip.file, srcT, {
+            skipHdrDolbyVision: false,
+          });
+          if (activeWebCodecsReader) {
+            decodedFrameCanvas = activeWebCodecsReader.canvas;
+          } else {
+            const isVisibleNow =
+              typeof document === "undefined" || document.visibilityState === "visible";
+            if (isVisibleNow) {
+              webCodecsUnsupportedClipIds.add(clip.clipId);
+            }
           }
+        }
+        if (!activeWebCodecsReader) {
           activeTier2Reader = await SequentialHtmlVideoSegmentReader.create(
             clip,
             srcT,
@@ -5032,161 +5009,194 @@ export async function renderFallbackMediaRecorder(
             srcT,
             false,
             input.abortSignal,
-            isCutBoundary ? 1.0 : ramp.instantaneousVelocity,
+            1.0,
           );
           wokeNewDecoderThisFrame = true;
         }
-      }
-    } else {
-      if (!activeTier2Reader) {
-        activeTier2Reader = await SequentialHtmlVideoSegmentReader.create(
-          clip,
+      } else if (activeWebCodecsReader) {
+        const ok = await activeWebCodecsReader.decodeForwardTo(
           srcT,
+          isCutBoundary ? 1.0 : ramp.instantaneousVelocity,
+        );
+        if (ok) {
+          decodedFrameCanvas = activeWebCodecsReader.canvas;
+        } else {
+          activeWebCodecsReader.close();
+          activeWebCodecsReader = null;
+          activeWebCodecsReader = await WebCodecsSegmentVideoReader.tryCreate(clip.file, srcT, {
+            skipHdrDolbyVision: false,
+          });
+          if (activeWebCodecsReader) {
+            decodedFrameCanvas = activeWebCodecsReader.canvas;
+          } else {
+            const isVisibleNow =
+              typeof document === "undefined" || document.visibilityState === "visible";
+            if (isVisibleNow) {
+              webCodecsUnsupportedClipIds.add(clip.clipId);
+            }
+            activeTier2Reader = await SequentialHtmlVideoSegmentReader.create(
+              clip,
+              srcT,
+              input.abortSignal,
+            );
+            decodedFrameCanvas = await activeTier2Reader.decodeForwardTo(
+              srcT,
+              false,
+              input.abortSignal,
+              isCutBoundary ? 1.0 : ramp.instantaneousVelocity,
+            );
+            wokeNewDecoderThisFrame = true;
+          }
+        }
+      } else {
+        if (!activeTier2Reader) {
+          activeTier2Reader = await SequentialHtmlVideoSegmentReader.create(
+            clip,
+            srcT,
+            input.abortSignal,
+          );
+        }
+        decodedFrameCanvas = await activeTier2Reader.decodeForwardTo(
+          srcT,
+          isCutBoundary,
           input.abortSignal,
+          isCutBoundary ? 1.0 : ramp.instantaneousVelocity,
         );
       }
-      decodedFrameCanvas = await activeTier2Reader.decodeForwardTo(
+
+      const vw = decodedFrameCanvas
+        ? decodedFrameCanvas.width
+        : clip.videoEl.videoWidth || clip.width || W;
+      const vh = decodedFrameCanvas
+        ? decodedFrameCanvas.height
+        : clip.videoEl.videoHeight || clip.height || H;
+      const disableSyntheticDrift =
+        !proEdit.dynamicCameraMotion || proEdit.stabilizationMode === "tripod_lock";
+      const pose = disableSyntheticDrift
+        ? {
+            cropX: Math.max(0, Math.min(1, seg.cropXRatio)),
+            cropY: Math.max(0.22, Math.min(0.78, seg.cropYRatio ?? 0.52)),
+            zoomFactor: 1.0,
+          }
+        : computeGimbalCameraPose(
+            seg,
+            ramp.normalizedProgress,
+            ramp.whipIntensity,
+            vw > vh,
+          );
+
+      const segStabTraj = stabilizationBySegIdx.get(seg.idx) ?? null;
+      const stabSampleT =
+        ramp.instantaneousVelocity >= 0.94 &&
+        activeWebCodecsReader &&
+        activeWebCodecsReader.lastPaintedPtsSec >= 0
+          ? activeWebCodecsReader.lastPaintedPtsSec
+          : srcT;
+      const stabTransform = segStabTraj ? sampleStabilizedFrameTransform(segStabTraj, stabSampleT) : null;
+
+      const activeVision = resolveClipActiveVisionAtTime(clip, srcT);
+      const gradeUniforms = resolveEffectiveColorGrade(
+        input.colorGrade,
+        clip,
+        activeVision.zone,
+        activeVision.shotTag,
+      );
+      const frameBlur = computeClientFrameMotionBlur({
+        proEdit,
+        seg,
+        stabTransform,
+        instVelocity: ramp.instantaneousVelocity,
+        whipIntensity: ramp.whipIntensity,
+        targetFps: 30,
+      });
+      await captureAndDrawGradedVideoFrame({
+        ctx: backCtx,
+        clip,
         srcT,
-        isCutBoundary,
-        input.abortSignal,
-        isCutBoundary ? 1.0 : ramp.instantaneousVelocity,
-      );
-    }
+        framing: seg.framing,
+        cropX: pose.cropX,
+        cropY: pose.cropY,
+        zoomFactor: pose.zoomFactor,
+        stabilization: stabTransform,
+        postWarpClarityBoost: segStabTraj?.postWarpClarityBoost ?? 0,
+        gradeUniforms,
+        cinemaLutOptions: {
+          enabled: proEdit.cinemaLutEnabled,
+          presetId: gradeUniforms.presetId || input.colorGrade.preset,
+          motionBlurVecUv: frameBlur.motionBlurVecUv,
+        },
+        temporalShutterAlpha: frameBlur.temporalShutterAlpha,
+        gpuGrader,
+        stageCanvas,
+        stageCtx,
+        safetyState,
+        verifyGpuOutput: frameIdx === 0 || isCutBoundary,
+        decodedFrameCanvas,
+        isNewSegmentBoundary: isCutBoundary && seg.idx > 0,
+        alreadyWokenThisFrame: wokeNewDecoderThisFrame,
+        abortSignal: input.abortSignal,
+      });
 
-    const vw = decodedFrameCanvas
-      ? decodedFrameCanvas.width
-      : clip.videoEl.videoWidth || clip.width || W;
-    const vh = decodedFrameCanvas
-      ? decodedFrameCanvas.height
-      : clip.videoEl.videoHeight || clip.height || H;
-    const disableSyntheticDrift =
-      !proEdit.dynamicCameraMotion || proEdit.stabilizationMode === "tripod_lock";
-    const pose = disableSyntheticDrift
-      ? {
-          cropX: Math.max(0, Math.min(1, seg.cropXRatio)),
-          cropY: Math.max(0.22, Math.min(0.78, seg.cropYRatio ?? 0.52)),
-          zoomFactor: 1.0,
-        }
-      : computeGimbalCameraPose(
-          seg,
-          ramp.normalizedProgress,
-          ramp.whipIntensity,
-          vw > vh,
+      const inBoundary = seg.idx > 0 ? clientTransitionSchedule.boundaries[seg.idx - 1] : null;
+      applySegmentCutTransition(
+        backCtx,
+        seg,
+        localT,
+        safetyState,
+        inBoundary ? { kind: inBoundary.clientKind, durationSec: inBoundary.durationSec } : null,
+      );
+
+      if (input.brandingEnabled) {
+        drawBrandingOverlay(
+          backCtx,
+          input.selectedCar,
+          input.customTitle,
+          input.customPriceEur,
+          input.zoneIndicatorEnabled !== false ? activeVision : null,
+          t,
+          timeline.bodyDurationSec,
         );
-
-    const segStabTraj = stabilizationBySegIdx.get(seg.idx) ?? null;
-    const stabSampleT =
-      ramp.instantaneousVelocity >= 0.94 &&
-      activeWebCodecsReader &&
-      activeWebCodecsReader.lastPaintedPtsSec >= 0
-        ? activeWebCodecsReader.lastPaintedPtsSec
-        : srcT;
-    const stabTransform = segStabTraj ? sampleStabilizedFrameTransform(segStabTraj, stabSampleT) : null;
-
-    const activeVision = resolveClipActiveVisionAtTime(clip, srcT);
-    const gradeUniforms = resolveEffectiveColorGrade(
-      input.colorGrade,
-      clip,
-      activeVision.zone,
-      activeVision.shotTag,
-    );
-    const frameBlur = computeClientFrameMotionBlur({
-      proEdit,
-      seg,
-      stabTransform,
-      instVelocity: ramp.instantaneousVelocity,
-      whipIntensity: ramp.whipIntensity,
-      targetFps: 30,
-    });
-    await captureAndDrawGradedVideoFrame({
-      ctx: backCtx,
-      clip,
-      srcT,
-      framing: seg.framing,
-      cropX: pose.cropX,
-      cropY: pose.cropY,
-      zoomFactor: pose.zoomFactor,
-      stabilization: stabTransform,
-      postWarpClarityBoost: segStabTraj?.postWarpClarityBoost ?? 0,
-      gradeUniforms,
-      cinemaLutOptions: {
-        enabled: proEdit.cinemaLutEnabled,
-        presetId: gradeUniforms.presetId || input.colorGrade.preset,
-        motionBlurVecUv: frameBlur.motionBlurVecUv,
-      },
-      temporalShutterAlpha: frameBlur.temporalShutterAlpha,
-      gpuGrader,
-      stageCanvas,
-      stageCtx,
-      safetyState,
-      verifyGpuOutput: frameIdx === 0 || isCutBoundary,
-      decodedFrameCanvas,
-      isNewSegmentBoundary: isCutBoundary && seg.idx > 0,
-      alreadyWokenThisFrame: wokeNewDecoderThisFrame,
-      abortSignal: input.abortSignal,
-    });
-
-    const inBoundary = seg.idx > 0 ? clientTransitionSchedule.boundaries[seg.idx - 1] : null;
-    applySegmentCutTransition(
-      backCtx,
-      seg,
-      localT,
-      safetyState,
-      inBoundary ? { kind: inBoundary.clientKind, durationSec: inBoundary.durationSec } : null,
-    );
-
-    if (input.brandingEnabled) {
-      drawBrandingOverlay(
-        backCtx,
-        input.selectedCar,
-        input.customTitle,
-        input.customPriceEur,
-        input.zoneIndicatorEnabled !== false ? activeVision : null,
+      }
+      const activeEngineBadge = resolveActiveEngineBadgeOverlay(
+        timeline,
+        input.carSoundConfig,
+        seg,
+        clip,
         t,
-        timeline.bodyDurationSec,
       );
-    }
-    const activeEngineBadge = resolveActiveEngineBadgeOverlay(
-      timeline,
-      input.carSoundConfig,
-      seg,
-      clip,
-      t,
-    );
-    if (activeEngineBadge) {
-      drawEngineSoundBadge(
-        backCtx,
-        t,
-        activeEngineBadge.alpha,
-        activeEngineBadge.text,
-        activeEngineBadge.isGasPhase,
-      );
-    }
-    if (input.subtitlesEnabled && cues.length > 0) {
-      drawSubtitleAtTime(backCtx, cues, t, proEdit.captionStyle);
-    }
-  };
+      if (activeEngineBadge) {
+        drawEngineSoundBadge(
+          backCtx,
+          t,
+          activeEngineBadge.alpha,
+          activeEngineBadge.text,
+          activeEngineBadge.isGasPhase,
+        );
+      }
+      if (input.subtitlesEnabled && cues.length > 0) {
+        drawSubtitleAtTime(backCtx, cues, t, proEdit.captionStyle);
+      }
+    };
 
-  // Pre-wake Clip 1 and paint Frame 0 (`t = 0`) onto `canvas` BEFORE starting MediaRecorder & audio playback!
-  if (!input.abortSignal?.aborted) {
-    await composeSyntheticFrameToBackbuffer(0, 0);
-    ctx.drawImage(renderBackCanvas, 0, 0);
-  }
+    // Pre-wake Clip 1 and paint Frame 0 (`t = 0`) onto `canvas` BEFORE starting MediaRecorder & audio playback!
+    if (!input.abortSignal?.aborted) {
+      await composeSyntheticFrameToBackbuffer(0, 0);
+      ctx.drawImage(renderBackCanvas, 0, 0);
+    }
 
-  recorder.start(250);
-  if (audioSrc && hasLiveAudioTrack) {
+    recorder.start(250);
+    if (audioSrc && hasLiveAudioTrack) {
+      try {
+        audioSrc.start(0);
+      } catch {}
+    }
     try {
-      audioSrc.start(0);
+      manualFrameTrack?.requestFrame?.();
     } catch {}
-  }
-  try {
-    manualFrameTrack?.requestFrame?.();
-  } catch {}
-  let lastFrameCommittedAt = performance.now();
-  let lastUiUpdateAt = 0;
-  const coverTargetIdx = Math.min(Math.max(0, totalRecFrames - 1), Math.min(6, totalRecFrames - 1));
+    let lastFrameCommittedAt = performance.now();
+    let lastUiUpdateAt = 0;
+    const coverTargetIdx = Math.min(Math.max(0, totalRecFrames - 1), Math.min(6, totalRecFrames - 1));
 
-  try {
     if (!coverBlob && coverTargetIdx === 0) {
       coverBlob = await canvasToBlobWithTimeout(canvas, "image/jpeg", 0.9, 600);
     }
@@ -5286,6 +5296,25 @@ export async function renderFallbackMediaRecorder(
     };
   } finally {
     setRecordingClockPaused(false);
+    try {
+      if (recorder && recorder.state !== "inactive") {
+        recorder.stop();
+      }
+    } catch {}
+    try {
+      stream?.getTracks().forEach((tr) => {
+        try {
+          tr.stop();
+        } catch {}
+      });
+    } catch {}
+    try {
+      audioDest?.stream.getTracks().forEach((tr) => {
+        try {
+          tr.stop();
+        } catch {}
+      });
+    } catch {}
     cleanupAudioNodes();
     releaseActiveDecoders();
   }

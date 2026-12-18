@@ -820,10 +820,11 @@ export const serverlessStudioApi = {
       }
     };
 
+    const explicitCloud = payload.renderLocation === "cloud_24_7";
     const preferLocalDevice = payload.renderLocation === "local_device";
 
     // ── Tier 1: Live Google Colab NVIDIA T4 GPU (`h264_nvenc`) or Custom Cloud Render Server ──
-    if (!preferLocalDevice && boot.settings.preferCloudRender24x7 !== false) {
+    if (!preferLocalDevice && (explicitCloud || boot.settings.preferCloudRender24x7 !== false)) {
       const liveServer = await resolveReachableCloudRenderServerInfo(boot.settings).catch(
         () => null,
       );
@@ -900,7 +901,7 @@ export const serverlessStudioApi = {
     }
 
     const cloud24x7Available =
-      boot.settings.preferCloudRender24x7 !== false &&
+      (explicitCloud || boot.settings.preferCloudRender24x7 !== false) &&
       isGitHub24x7CloudRenderConfigured(boot.settings);
 
     const canRenderLocallyInBrowser =
@@ -965,6 +966,7 @@ export const serverlessStudioApi = {
     // ── Tier 3: Instant On-Device 60 FPS WebCodecs Engine (~15s) + Best-Effort On-Close Cloud Handover ──
     if (canRenderLocallyInBrowser) {
       let lastCheckpointWriteAt = 0;
+      let localRenderSettled = false;
       const bgCloudState: {
         promise: Promise<{ jobId: string; repo: string; token: string }> | null;
         jobId: string;
@@ -974,7 +976,13 @@ export const serverlessStudioApi = {
       };
 
       const triggerBackgroundCloudBackupIfHidden = () => {
-        if (!cloud24x7Available || bgCloudState.promise || abortSignal?.aborted) {
+        if (
+          preferLocalDevice ||
+          !cloud24x7Available ||
+          localRenderSettled ||
+          bgCloudState.promise ||
+          abortSignal?.aborted
+        ) {
           return;
         }
         const pending = dispatchDetachedGitHubCloudPhotoJob({
@@ -983,6 +991,10 @@ export const serverlessStudioApi = {
           settings: boot.settings,
           keepalive: true,
         }).then(async (dispatched) => {
+          if (localRenderSettled || abortSignal?.aborted) {
+            untrackPendingGitHubCloudJob(dispatched.jobId);
+            return dispatched;
+          }
           bgCloudState.jobId = dispatched.jobId;
           await updatePendingRenderCheckpointProgress(
             "photo_studio",
@@ -1011,7 +1023,7 @@ export const serverlessStudioApi = {
         triggerBackgroundCloudBackupIfHidden();
       };
 
-      if (cloud24x7Available) {
+      if (!preferLocalDevice && cloud24x7Available) {
         document.addEventListener("visibilitychange", onVisChange);
         window.addEventListener("pagehide", onPageHide);
         if (document.visibilityState === "hidden") {
@@ -1041,6 +1053,7 @@ export const serverlessStudioApi = {
           },
         });
 
+        localRenderSettled = true;
         if (abortSignal?.aborted) {
           if (bgCloudState.jobId) untrackPendingGitHubCloudJob(bgCloudState.jobId);
           await clearPendingRenderCheckpoint("photo_studio");
@@ -1084,11 +1097,13 @@ export const serverlessStudioApi = {
         return { ok: true, job: hydrated.job };
       } catch (localErr: any) {
         if (abortSignal?.aborted || localErr?.message === "RENDER_ABORTED") {
+          localRenderSettled = true;
           if (bgCloudState.jobId) untrackPendingGitHubCloudJob(bgCloudState.jobId);
           await clearPendingRenderCheckpoint("photo_studio");
           throw new Error("RENDER_ABORTED");
         }
-        if (!cloud24x7Available) {
+        if (preferLocalDevice || !cloud24x7Available) {
+          localRenderSettled = true;
           await clearPendingRenderCheckpoint("photo_studio");
           throw localErr;
         }

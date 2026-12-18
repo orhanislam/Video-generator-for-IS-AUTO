@@ -107,27 +107,31 @@ async function runGeminiExactPass(inventory: CarListing[]): Promise<void> {
 
       const entries: Array<{ id: string; buffer: Buffer }> = [];
       let bundle: { photos: Record<string, string>; tts: Record<string, any> } | null = null;
-
-      // Try local cache first; if missing, fetch the car's GitHub Pages static bundle
-      const needsBundle = car.photos.some((p) => !p.localCachePath);
-      if (needsBundle) {
+      let bundleFetched = false;
+      const ensureBundle = async () => {
+        if (bundleFetched) return bundle;
+        bundleFetched = true;
         bundle = await fetchGitHubPagesCarBundle(car.id);
         if (bundle && Object.keys(bundle.tts || {}).length > 0 && !existingTtsPacks[car.id]) {
           existingTtsPacks[car.id] = bundle.tts;
         }
-      }
+        return bundle;
+      };
 
       for (const p of car.photos) {
         let buf: Buffer | null = null;
         if (p.localCachePath) {
           buf = await fs.readFile(p.localCachePath).catch(() => null);
         }
-        if (!buf && bundle?.photos?.[p.id]) {
-          buf = decodeDataUrlToBuffer(bundle.photos[p.id]);
-          if (buf) {
-            const cachedPath = path.join(PHOTO_CACHE_DIR, `hf_${car.id}_${p.id}.jpg`);
-            await fs.writeFile(cachedPath, buf).catch(() => {});
-            p.localCachePath = cachedPath;
+        if (!buf) {
+          const remoteBundle = await ensureBundle();
+          if (remoteBundle?.photos?.[p.id]) {
+            buf = decodeDataUrlToBuffer(remoteBundle.photos[p.id]);
+            if (buf) {
+              const cachedPath = path.join(PHOTO_CACHE_DIR, `hf_${car.id}_${p.id}.jpg`);
+              await fs.writeFile(cachedPath, buf).catch(() => {});
+              p.localCachePath = cachedPath;
+            }
           }
         }
         if (!buf && (p as any).localPreviewUrl) {

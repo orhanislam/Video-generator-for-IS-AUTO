@@ -80,12 +80,18 @@ jobs:
           fi
           for attempt in 1 2 3; do
             TMP_PUSH_DIR="$(mktemp -d)"
+            REMOTE_SHA=""
             if git clone --branch cloud-renders-vault --single-branch --depth 1 \
               "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
               "$TMP_PUSH_DIR/live" 2>/dev/null; then
+              REMOTE_SHA="$(git -C "$TMP_PUSH_DIR/live" rev-parse HEAD 2>/dev/null || true)"
               rm -rf "$TMP_PUSH_DIR/live/.git"
-              # Preserve any concurrently published 24/7 cloud jobs and merge index.json + processed-queue.json cleanly
+              # Preserve any concurrently published 24/7 cloud jobs + Colab GPU worker discovery JSON
+              mkdir -p .cloud-renders-vault/jobs
               cp -rn "$TMP_PUSH_DIR/live/jobs/." .cloud-renders-vault/jobs/ 2>/dev/null || true
+              if [ -f "$TMP_PUSH_DIR/live/gpu-worker.json" ] && [ ! -f ".cloud-renders-vault/gpu-worker.json" ]; then
+                cp "$TMP_PUSH_DIR/live/gpu-worker.json" .cloud-renders-vault/gpu-worker.json
+              fi
               LIVE_DIR="$TMP_PUSH_DIR/live" LOCAL_DIR=".cloud-renders-vault" python3 - << 'PYMERGE'
           import json, os, shutil
 
@@ -113,10 +119,12 @@ jobs:
               reverse=True,
           )
           kept_jobs = merged_jobs[:10]
-          for old in merged_jobs[10:]:
-              jid = str(old.get("jobId") or "")
-              if jid:
-                  shutil.rmtree(os.path.join(local_dir, "jobs", jid), ignore_errors=True)
+          kept_ids = {str(j.get("jobId") or "") for j in kept_jobs if j.get("jobId")}
+          jobs_dir = os.path.join(local_dir, "jobs")
+          if os.path.isdir(jobs_dir):
+              for entry in os.listdir(jobs_dir):
+                  if entry not in kept_ids:
+                      shutil.rmtree(os.path.join(jobs_dir, entry), ignore_errors=True)
           merged_idx = {
               "updatedAt": max(int(live_idx.get("updatedAt") or 0), int(local_idx.get("updatedAt") or 0)),
               "jobs": kept_jobs,
@@ -162,9 +170,17 @@ jobs:
               break
             fi
             git commit -q -m "chore(cloud-renders-vault): publish 24/7 autopilot 60fps render"
-            if git push -f "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" cloud-renders-vault:cloud-renders-vault; then
-              popd >/dev/null
-              break
+            PUSH_URL="https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+            if [ -n "$REMOTE_SHA" ]; then
+              if git push --force-with-lease="refs/heads/cloud-renders-vault:${REMOTE_SHA}" "$PUSH_URL" cloud-renders-vault:cloud-renders-vault; then
+                popd >/dev/null
+                break
+              fi
+            else
+              if git push "$PUSH_URL" cloud-renders-vault:cloud-renders-vault; then
+                popd >/dev/null
+                break
+              fi
             fi
             popd >/dev/null
             sleep 3

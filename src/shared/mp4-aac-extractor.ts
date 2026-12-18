@@ -337,7 +337,12 @@ function locateMp4AacTrackFrames(u8: Uint8Array): {
 
   if (stsz && stsc && (stco || co64) && stsz.dataStart + 12 <= stsz.end) {
     const defaultSampleSize = readU32(dv, stsz.dataStart + 4);
-    const sampleCount = readU32(dv, stsz.dataStart + 8);
+    const rawSampleCount = readU32(dv, stsz.dataStart + 8);
+    const maxTableSamples =
+      defaultSampleSize > 0
+        ? 2_000_000
+        : Math.min(2_000_000, Math.floor(Math.max(0, stsz.end - (stsz.dataStart + 12)) / 4));
+    const sampleCount = Math.min(rawSampleCount, maxTableSamples);
 
     if (sampleCount > 0) {
       const sampleSizes = new Uint32Array(sampleCount);
@@ -411,7 +416,7 @@ function locateMp4AacTrackFrames(u8: Uint8Array): {
 
       const tfhdFlags = readU32(dv, tfhd.dataStart) & 0xffffff;
       const trackId = readU32(dv, tfhd.dataStart + 4);
-      if (selectedTrackId > 0 && trafs.length > 1 && trackId !== selectedTrackId) {
+      if (selectedTrackId > 0 && trackId !== selectedTrackId) {
         continue;
       }
 
@@ -444,7 +449,7 @@ function locateMp4AacTrackFrames(u8: Uint8Array): {
       for (const trun of trafChildren.filter((c) => c.type === "trun")) {
         if (trun.dataStart + 8 > trun.end) continue;
         const trunFlags = readU32(dv, trun.dataStart) & 0xffffff;
-        const sampleCount = readU32(dv, trun.dataStart + 4);
+        const sampleCount = Math.min(readU32(dv, trun.dataStart + 4), 1_000_000);
         let tp = trun.dataStart + 8;
 
         let curOffset = runningOffset;
@@ -457,18 +462,36 @@ function locateMp4AacTrackFrames(u8: Uint8Array): {
         }
         if (trunFlags & 0x000004) tp += 4;
 
+        const hasPerSampleFields = (trunFlags & 0x000f00) !== 0;
+        if (!hasPerSampleFields && defaultSampleSize <= 0) {
+          continue;
+        }
+
         for (let i = 0; i < sampleCount; i++) {
-          if (trunFlags & 0x000100) tp += 4;
-          let sz = defaultSampleSize;
-          if (trunFlags & 0x000200) {
-            if (tp + 4 <= trun.end) sz = readU32(dv, tp);
+          if (hasPerSampleFields && tp >= trun.end) break;
+          if (trunFlags & 0x000100) {
+            if (tp + 4 > trun.end) break;
             tp += 4;
           }
-          if (trunFlags & 0x000400) tp += 4;
-          if (trunFlags & 0x000800) tp += 4;
+          let sz = defaultSampleSize;
+          if (trunFlags & 0x000200) {
+            if (tp + 4 > trun.end) break;
+            sz = readU32(dv, tp);
+            tp += 4;
+          }
+          if (trunFlags & 0x000400) {
+            if (tp + 4 > trun.end) break;
+            tp += 4;
+          }
+          if (trunFlags & 0x000800) {
+            if (tp + 4 > trun.end) break;
+            tp += 4;
+          }
 
           if (sz > 0 && curOffset >= 0 && curOffset + sz <= u8.length) {
             frames.push({ offset: curOffset, size: sz });
+          } else if (curOffset > u8.length) {
+            break;
           }
           curOffset += sz;
         }
@@ -495,10 +518,11 @@ export function extractRawAacFramesFromMp4Buffer(
   const { codec, frames } = located;
   const srIdx = Math.max(0, Math.min(MPEG4_SAMPLE_RATES.length - 1, codec.sampleRateIndex));
   const sampleRate = MPEG4_SAMPLE_RATES[srIdx] || 48000;
-  const numberOfChannels = Math.max(1, Math.min(2, codec.channelConfig || 2));
+  const channelConfig = Math.max(1, Math.min(7, codec.channelConfig || 2));
+  const numberOfChannels = channelConfig === 7 ? 8 : channelConfig;
   const aot = (codec.adtsProfileMinus1 & 0x03) + 1;
   const b0 = ((aot & 0x1f) << 3) | ((srIdx >> 1) & 0x07);
-  const b1 = ((srIdx & 0x01) << 7) | ((numberOfChannels & 0x0f) << 3);
+  const b1 = ((srIdx & 0x01) << 7) | ((channelConfig & 0x0f) << 3);
   const audioSpecificConfig = new Uint8Array([b0, b1]);
 
   const rawFrames: Uint8Array[] = [];
@@ -535,13 +559,19 @@ export function extractAdtsAacFromMp4Buffer(input: ArrayBuffer | Uint8Array): Ui
 
   const { codec: selectedCodec, frames } = located;
 
-  // Assemble ADTS AAC stream
+  // Assemble ADTS AAC stream (skip malformed raw frames exceeding 13-bit ADTS max length 8191 bytes)
+  const MAX_ADTS_FRAME_LEN = 0x1fff;
   let totalBytes = 0;
   for (const f of frames) {
     const alreadyAdts =
       f.size >= 7 && u8[f.offset] === 0xff && (u8[f.offset + 1] & 0xf6) === 0xf0;
-    totalBytes += alreadyAdts ? f.size : f.size + 7;
+    if (alreadyAdts) {
+      totalBytes += f.size;
+    } else if (f.size + 7 <= MAX_ADTS_FRAME_LEN) {
+      totalBytes += f.size + 7;
+    }
   }
+  if (totalBytes <= 0) return null;
 
   const out = new Uint8Array(totalBytes);
   let outPos = 0;
@@ -559,6 +589,7 @@ export function extractAdtsAacFromMp4Buffer(input: ArrayBuffer | Uint8Array): Ui
     }
 
     const frameLen = f.size + 7;
+    if (frameLen > MAX_ADTS_FRAME_LEN) continue;
     out[outPos] = 0xff;
     out[outPos + 1] = 0xf1; // MPEG-4, Layer 0, no CRC
     out[outPos + 2] = (profile << 6) | (srIdx << 2) | ((chCfg >> 2) & 0x01);
@@ -570,7 +601,7 @@ export function extractAdtsAacFromMp4Buffer(input: ArrayBuffer | Uint8Array): Ui
     outPos += frameLen;
   }
 
-  return out;
+  return outPos === out.length ? out : out.subarray(0, outPos);
 }
 
 function readI64AsNumber(dv: DataView, offset: number): number {

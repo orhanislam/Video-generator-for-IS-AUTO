@@ -285,16 +285,48 @@ async function masterAudioArrayBufferWithShureSm7b(
 }
 
 let piperSessionPromise: Promise<{ predict: (text: string) => Promise<Blob> }> | null = null;
-const memorySynthesisCache = new Map<
-  string,
-  {
-    arrayBuffer: ArrayBuffer;
-    mime: string;
-    label: string;
-    durationSec: number;
-    nativeSpokenWords?: RawSpokenWordTiming[];
+const MAX_MEMORY_SYNTHESIS_CACHE_ENTRIES = 24;
+type MemorySynthesisCacheEntry = {
+  arrayBuffer: ArrayBuffer;
+  mime: string;
+  label: string;
+  durationSec: number;
+  nativeSpokenWords?: RawSpokenWordTiming[];
+};
+const memorySynthesisCache = new Map<string, MemorySynthesisCacheEntry>();
+
+function getMemorySynthesisCache(key: string): MemorySynthesisCacheEntry | undefined {
+  const hit = memorySynthesisCache.get(key);
+  if (!hit) return undefined;
+  // Refresh LRU recency
+  memorySynthesisCache.delete(key);
+  memorySynthesisCache.set(key, hit);
+  return hit;
+}
+
+function setMemorySynthesisCache(key: string, entry: MemorySynthesisCacheEntry): void {
+  memorySynthesisCache.delete(key);
+  memorySynthesisCache.set(key, entry);
+  while (memorySynthesisCache.size > MAX_MEMORY_SYNTHESIS_CACHE_ENTRIES) {
+    const oldestKey = memorySynthesisCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    memorySynthesisCache.delete(oldestKey);
   }
->();
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs = 30_000,
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 async function getBulgarianPiperSession(): Promise<{ predict: (text: string) => Promise<Blob> }> {
   if (!piperSessionPromise) {
@@ -343,7 +375,7 @@ async function callLiveCloudBorislavNeuralInBrowser(
     ? "Вграден БГ Глас — Калина Neural (Без ключ)"
     : "Вграден БГ Глас — Борислав Neural (Без ключ)";
   const cacheKey = `borislav_local_sm7b_bg_v4::${voiceName}::${spokenText}`;
-  const cached = memorySynthesisCache.get(cacheKey);
+  const cached = getMemorySynthesisCache(cacheKey);
   if (cached) {
     return { wavBuffer: cached.arrayBuffer, durationSec: cached.durationSec, label: cached.label };
   }
@@ -373,7 +405,7 @@ async function callLiveCloudBorislavNeuralInBrowser(
     const mastered = await masterAudioArrayBufferWithShureSm7b(mp3Buffer, {
       skipCompressor: true,
     });
-    memorySynthesisCache.set(cacheKey, {
+    setMemorySynthesisCache(cacheKey, {
       arrayBuffer: mastered.wavBuffer,
       mime: "audio/wav",
       label,
@@ -401,7 +433,7 @@ async function fetchSingleGeminiTtsChunkWav(params: {
 }): Promise<{ wavBuffer: ArrayBuffer; modelUsed: string }> {
   const { chunkText, apiKey, voice, ttsModels } = params;
   const chunkCacheKey = `gemini_chunk_bg_v3::${voice}::${chunkText}`;
-  const cached = memorySynthesisCache.get(chunkCacheKey);
+  const cached = getMemorySynthesisCache(chunkCacheKey);
   if (cached) {
     return { wavBuffer: cached.arrayBuffer, modelUsed: cached.label };
   }
@@ -549,7 +581,7 @@ async function fetchSingleGeminiTtsChunkWav(params: {
           wavBuffer = floatMonoToWavArrayBuffer(joined, rate);
         }
 
-        memorySynthesisCache.set(chunkCacheKey, {
+        setMemorySynthesisCache(chunkCacheKey, {
           arrayBuffer: wavBuffer,
           mime: "audio/wav",
           label: model,
@@ -596,7 +628,7 @@ async function callGoogleAiStudioGeminiTts(params: {
 
   const voice = params.voiceName?.trim() || "Charon";
   const cacheKey = `gemini_studio_sm7b_bg_v3::${voice}::${params.spokenText}`;
-  const cached = memorySynthesisCache.get(cacheKey);
+  const cached = getMemorySynthesisCache(cacheKey);
   if (cached) {
     return {
       wavBuffer: cached.arrayBuffer,
@@ -667,7 +699,7 @@ async function callGoogleAiStudioGeminiTts(params: {
   // Apply exact Shure SM7B Broadcast EQ & -1 dBTP mastering from islamicreelsupdated!
   const mastered = await masterAudioArrayBufferWithShureSm7b(combinedUnmasteredWav);
   const label = `Google AI Studio TTS (${modelUsed} • ${voice} • SM7B Master)`;
-  memorySynthesisCache.set(cacheKey, {
+  setMemorySynthesisCache(cacheKey, {
     arrayBuffer: mastered.wavBuffer,
     mime: "audio/wav",
     label,
@@ -732,7 +764,7 @@ async function fetchSingleElevenLabsChunkAudio(params: {
   let rawWords: RawSpokenWordTiming[] = [];
 
   for (const modelCfg of ELEVENLABS_BULGARIAN_CANDIDATE_CONFIGS) {
-    const wtRes = await fetch(
+    const wtRes = await fetchWithTimeout(
       `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}/with-timestamps`,
       {
         method: "POST",
@@ -745,6 +777,7 @@ async function fetchSingleElevenLabsChunkAudio(params: {
           ...modelCfg,
         }),
       },
+      30_000,
     );
 
     if (wtRes.ok) {
@@ -771,7 +804,7 @@ async function fetchSingleElevenLabsChunkAudio(params: {
   if (!mp3Ab) {
     let lastDetail = "Неуспешен отговор от ElevenLabs.";
     for (const modelCfg of ELEVENLABS_BULGARIAN_CANDIDATE_CONFIGS) {
-      const res = await fetch(
+      const res = await fetchWithTimeout(
         `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}`,
         {
           method: "POST",
@@ -785,6 +818,7 @@ async function fetchSingleElevenLabsChunkAudio(params: {
             ...modelCfg,
           }),
         },
+        30_000,
       );
 
       if (res.ok) {
@@ -830,7 +864,7 @@ async function callElevenLabsStudioTts(params: {
 
   const voiceId = params.voiceId?.trim() || DEFAULT_ELEVENLABS_VOICE_ID;
   const cacheKey = `elevenlabs_sm7b_bg_v3::${voiceId}::${params.spokenText}`;
-  const cached = memorySynthesisCache.get(cacheKey);
+  const cached = getMemorySynthesisCache(cacheKey);
   if (cached) {
     return {
       wavBuffer: cached.arrayBuffer,
@@ -895,7 +929,7 @@ async function callElevenLabsStudioTts(params: {
   }
 
   const label = `ElevenLabs Multilingual v2 (Adam • SM7B Master)`;
-  memorySynthesisCache.set(cacheKey, {
+  setMemorySynthesisCache(cacheKey, {
     arrayBuffer: mastered.wavBuffer,
     mime: "audio/wav",
     label,
@@ -1440,7 +1474,7 @@ export async function synthesizeBrowserBulgarianAudio(params: {
         ? params.googleCloudVoiceName
         : "bg-BG-Standard-A";
     const cacheKey = `google_cloud_sm7b::${cloudVoice}::${spoken}`;
-    const mem = memorySynthesisCache.get(cacheKey);
+    const mem = getMemorySynthesisCache(cacheKey);
     if (mem) {
       return {
         arrayBuffer: mem.arrayBuffer,
@@ -1450,7 +1484,7 @@ export async function synthesizeBrowserBulgarianAudio(params: {
       };
     }
 
-    const res = await fetch(
+    const res = await fetchWithTimeout(
       `https://texttospeech.googleapis.com/v1/text:synthesize?key=${encodeURIComponent(cloudKey)}`,
       {
         method: "POST",
@@ -1461,6 +1495,7 @@ export async function synthesizeBrowserBulgarianAudio(params: {
           audioConfig: { audioEncoding: "MP3", speakingRate: 1.04 },
         }),
       },
+      30_000,
     );
     if (!res.ok) {
       const errJson = await res.json().catch(() => null);
@@ -1475,7 +1510,7 @@ export async function synthesizeBrowserBulgarianAudio(params: {
     const mp3Ab = dataUrlToArrayBuffer(json.audioContent);
     const mastered = await masterAudioArrayBufferWithShureSm7b(mp3Ab);
     const label = `Google Cloud TTS (${cloudVoice} • SM7B Master)`;
-    memorySynthesisCache.set(cacheKey, {
+    setMemorySynthesisCache(cacheKey, {
       arrayBuffer: mastered.wavBuffer,
       mime: "audio/wav",
       label,
@@ -1580,7 +1615,7 @@ export async function synthesizeBrowserBulgarianAudio(params: {
     throw new Error("LIVE_CLOUD_BORISLAV_UNAVAILABLE");
   }
   const cacheKey = `piper_bg_sm7b::${spoken}`;
-  const mem = memorySynthesisCache.get(cacheKey);
+  const mem = getMemorySynthesisCache(cacheKey);
   if (mem) {
     return {
       arrayBuffer: mem.arrayBuffer,
@@ -1595,7 +1630,7 @@ export async function synthesizeBrowserBulgarianAudio(params: {
   const rawPiperAb = await wavBlob.arrayBuffer();
   const masteredPiper = await masterAudioArrayBufferWithShureSm7b(rawPiperAb);
   const label = "Български Невронен TTS (Офлайн резервен — Dimitar • SM7B)";
-  memorySynthesisCache.set(cacheKey, {
+  setMemorySynthesisCache(cacheKey, {
     arrayBuffer: masteredPiper.wavBuffer,
     mime: "audio/wav",
     label,

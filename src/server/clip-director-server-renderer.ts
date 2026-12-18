@@ -56,6 +56,7 @@ import {
   type VidstabTrfAnalysis,
 } from "../shared/pro-stabilizer.js";
 import { buildShotLockedNarratorSchedule } from "../shared/shot-plan.js";
+import { assertSafeIdToken, resolvePathInsideDir } from "./security.js";
 import type {
   CarListing,
   PhotoZone,
@@ -370,14 +371,29 @@ interface NarratorPlacement {
 }
 
 const activeServerClipJobs = new Map<string, StagedServerClipJob>();
+const STALE_UNSTARTED_CLIP_JOB_TTL_MS = 30 * 60 * 1000;
+
+function cleanupAbandonedServerClipJobs(): void {
+  const cutoff = Date.now() - STALE_UNSTARTED_CLIP_JOB_TTL_MS;
+  for (const [id, entry] of activeServerClipJobs.entries()) {
+    if (!entry.started && entry.createdAt < cutoff) {
+      activeServerClipJobs.delete(id);
+      if (entry.stagingDir && !entry.preserveStagingOnFinish) {
+        void fs.rm(entry.stagingDir, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+  }
+}
 
 export function getActiveServerClipJobs(): RenderedVideoJob[] {
+  cleanupAbandonedServerClipJobs();
   return Array.from(activeServerClipJobs.values()).map((s) => s.job);
 }
 
 export async function getServerClipRenderJobById(
   jobId: string,
 ): Promise<RenderedVideoJob | null> {
+  cleanupAbandonedServerClipJobs();
   const active = activeServerClipJobs.get(jobId);
   if (active) return active.job;
   const saved = await readJobs();
@@ -390,6 +406,7 @@ export async function createDetachedServerClipRenderJob(
   customJobId?: string,
 ): Promise<{ jobId: string; job: RenderedVideoJob }> {
   await ensureDataDirs();
+  cleanupAbandonedServerClipJobs();
   const includedClips = (manifest.clipsMeta || []).filter((c) => c.included);
   if (includedClips.length === 0) {
     throw new Error("Няма включени видео клипове за сървърен рендер.");
@@ -399,7 +416,9 @@ export async function createDetachedServerClipRenderJob(
   const safeCarSlug = String(manifest.selectedCarId || "clips")
     .replace(/[^a-zA-Z0-9_-]+/g, "_")
     .slice(0, 28);
-  const jobId = customJobId || `clip_job_${safeCarSlug}_${nowTs}`;
+  const jobId = customJobId
+    ? assertSafeIdToken(customJobId, "jobId")
+    : `clip_job_${safeCarSlug}_${nowTs}`;
   const stagingDir = await fs.mkdtemp(path.join(os.tmpdir(), `isauto_clipsrv_${nowTs}_`));
   const resolvedFps = manifest.targetFps === 30 ? 30 : DEFAULT_SERVER_FPS;
 
@@ -464,6 +483,7 @@ export async function renderStandaloneServerClipJob(params: {
   onJobTrack?: (job: RenderedVideoJob) => void;
 }): Promise<RenderedVideoJob> {
   await ensureDataDirs();
+  const safeJobId = assertSafeIdToken(params.jobId, "jobId");
   const nowTs = Date.now();
   const resolvedFps = params.manifest.targetFps === 30 ? 30 : DEFAULT_SERVER_FPS;
   const includedClips = (params.manifest.clipsMeta || []).filter((c) => c.included);
@@ -481,7 +501,7 @@ export async function renderStandaloneServerClipJob(params: {
     "IS AUTO Варна";
 
   const entry: StagedServerClipJob = {
-    jobId: params.jobId,
+    jobId: safeJobId,
     stagingDir: params.stagingDir,
     manifest: params.manifest,
     uploadedSlots: params.uploadedSlots,
@@ -490,7 +510,7 @@ export async function renderStandaloneServerClipJob(params: {
     preserveStagingOnFinish: params.preserveStagingOnFinish,
     createdAt: nowTs,
     job: {
-      id: params.jobId,
+      id: safeJobId,
       carId: params.manifest.selectedCarId || "custom_clips",
       carTitle:
         params.manifest.customTitle ||
@@ -540,10 +560,10 @@ export async function storeServerClipRenderMediaSlot(params: {
   if (!params.bytes || params.bytes.byteLength < 8) {
     throw new Error(`Празен медиен файл за слот ${params.slot}.`);
   }
-  const cleanSlot = String(params.slot || "").replace(/[^a-zA-Z0-9_-]/g, "");
+  const cleanSlot = assertSafeIdToken(params.slot, "slot", 64);
   const extMatch = String(params.filenameHint || "").match(/\.[a-zA-Z0-9]{2,5}$/);
   const ext = extMatch ? extMatch[0].toLowerCase() : ".mp4";
-  const filePath = path.join(entry.stagingDir, `${cleanSlot}${ext}`);
+  const filePath = resolvePathInsideDir(entry.stagingDir, `${cleanSlot}${ext}`);
   await fs.writeFile(filePath, params.bytes);
   entry.uploadedSlots.set(cleanSlot, filePath);
 
@@ -2755,7 +2775,8 @@ async function stitchSegmentsWithZeroDriftXfade(params: {
 
     for (let k = 0; k < group.length; k++) {
       inputs.push("-i", group[k].path);
-      filterNodes.push(`[${k}:v]settb=1/${tbDenom},fps=${fps},setpts=PTS-STARTPTS[s${k}]`);
+      // Apply `settb` AFTER `fps` so all inputs share exact 1/${tbDenom} timebase (fps otherwise resets tb to 1/${fps})
+      filterNodes.push(`[${k}:v]fps=${fps},settb=1/${tbDenom},setpts=PTS-STARTPTS[s${k}]`);
     }
 
     let curLabel = "[s0]";
@@ -2765,15 +2786,18 @@ async function stitchSegmentsWithZeroDriftXfade(params: {
 
     for (let k = 1; k < group.length; k++) {
       const nextItem = group[k];
-      const outLabel = k === group.length - 1 ? "[vout]" : `[m${k}]`;
+      const isLastInPass = k === group.length - 1;
+      const outLabel = isLastInPass ? "[vout]" : `[m${k}]`;
+      const tbNorm = isLastInPass ? "" : `,settb=1/${tbDenom}`;
       if (prevTailPad > 0 && prevXfade !== "none") {
         const offsetSec = (runningOutFrames / fps).toFixed(6);
         const durSec = (prevTailPad / fps).toFixed(6);
         filterNodes.push(
-          `${curLabel}[s${k}]xfade=transition=${prevXfade}:duration=${durSec}:offset=${offsetSec}${outLabel}`,
+          `${curLabel}[s${k}]xfade=transition=${prevXfade}:duration=${durSec}:offset=${offsetSec}${tbNorm}${outLabel}`,
         );
       } else {
-        filterNodes.push(`${curLabel}[s${k}]concat=n=2:v=1:a=0${outLabel}`);
+        // `concat` outputs AV_TIME_BASE (1/1000000); re-normalize with `settb` so any subsequent `xfade` never crashes with timebase mismatch!
+        filterNodes.push(`${curLabel}[s${k}]concat=n=2:v=1:a=0${tbNorm}${outLabel}`);
       }
       curLabel = outLabel;
       runningOutFrames += nextItem.outFrames;
@@ -2782,9 +2806,7 @@ async function stitchSegmentsWithZeroDriftXfade(params: {
     }
 
     const expectedPassFrames = runningOutFrames + prevTailPad;
-    const filterComplex = `${filterNodes.join(";")};[vout]format=yuv420p[vfinal]`;
-    // Replace final output label cleanly
-    const finalGraph = filterComplex.replace("[vout];[vout]", "[vout];[vout]");
+    const finalGraph = `${filterNodes.join(";")};[vout]format=yuv420p[vfinal]`;
 
     await execFileAsync(
       "ffmpeg",
@@ -2865,9 +2887,12 @@ function computeDeterministicServerHudCacheKey(params: {
     const sc = timeline.carSoundSchedule;
     if (t >= sc.outStart - 0.02 && t <= sc.outEnd + 0.02) return null;
   }
+  const segClipMeta = seg ? params.clipsByIdx.get(seg.clipIndex) : undefined;
   if (
     seg &&
-    (seg.audioRole === "car_sound" || (seg.engineEventRole && seg.engineEventRole !== "none"))
+    (seg.audioRole === "car_sound" ||
+      segClipMeta?.audioRole === "car_sound" ||
+      (seg.engineEventRole && seg.engineEventRole !== "none"))
   ) {
     return null;
   }
@@ -2881,7 +2906,7 @@ function computeDeterministicServerHudCacheKey(params: {
 
   let zoneKey = "nozone";
   if (params.brandingEnabled && params.zoneIndicatorEnabled && seg) {
-    const clipMeta = params.clipsByIdx.get(seg.clipIndex);
+    const clipMeta = segClipMeta;
     const srcT = evaluateCinemaSpeedRamp(seg, Math.max(0, t - seg.outStart)).srcT;
     const vis = clipMeta
       ? resolveClipActiveVisionAtTime(clipMeta, srcT)
@@ -2895,18 +2920,16 @@ function computeDeterministicServerHudCacheKey(params: {
     if (cueIdx >= 0) {
       const cue = params.cues[cueIdx];
       if (t - cue.start < 0.095) return null;
-      let activeIdx = cue.words.findIndex(
-        (wt) => t >= wt.startSec - 0.015 && t <= wt.endSec + 0.045,
-      );
-      if (activeIdx === -1) {
-        for (let i = cue.words.length - 1; i >= 0; i--) {
-          if (t >= cue.words[i].startSec) {
-            activeIdx = i;
-            break;
-          }
+      const WORD_LEAD_SEC = 0.012;
+      let activeIdx = -1;
+      for (let i = 0; i < cue.words.length; i++) {
+        if (t >= cue.words[i].startSec - WORD_LEAD_SEC) {
+          activeIdx = i;
+        } else {
+          break;
         }
-        if (activeIdx === -1) activeIdx = 0;
       }
+      if (activeIdx === -1) activeIdx = 0;
       const activeWord = cue.words[activeIdx];
       if (activeWord && t - activeWord.startSec < 0.12) {
         return null;
@@ -3847,8 +3870,8 @@ async function executeServerClipRenderPipeline(
       targetFps,
       exactTimelineFrames > 0 ? exactTimelineFrames : Math.ceil(timeline.totalDurationSec * targetFps),
     );
-    const finalMp4Path = path.join(RENDERS_DIR, `${jobId}.mp4`);
-    const finalCoverPath = path.join(RENDERS_DIR, `${jobId}_cover.jpg`);
+    const finalMp4Path = resolvePathInsideDir(RENDERS_DIR, `${jobId}.mp4`);
+    const finalCoverPath = resolvePathInsideDir(RENDERS_DIR, `${jobId}_cover.jpg`);
     const phone = manifest.dealerPhone || settings.branding.phone || IS_AUTO_DEALER.phone;
     const address =
       manifest.dealerAddress || settings.branding.cityAndAddress || IS_AUTO_DEALER.address;

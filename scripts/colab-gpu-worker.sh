@@ -105,18 +105,22 @@ fi
 # Optional Zero-Copy-Paste Auto-Discovery: publish live GPU tunnel URL to `cloud-renders-vault/gpu-worker.json`
 if [ -n "${GITHUB_TOKEN:-}" ]; then
   echo "☁️ Автоматично свързване на Google Colab GPU със сайта (${REPO_SLUG})..."
-  TMP_VAULT="$(mktemp -d)"
-  if git clone --branch cloud-renders-vault --single-branch --depth 1 \
-    "https://x-access-token:${GITHUB_TOKEN}@github.com/${REPO_SLUG}.git" \
-    "$TMP_VAULT/vault" 2>/dev/null; then
-    rm -rf "$TMP_VAULT/vault/.git"
-  else
-    mkdir -p "$TMP_VAULT/vault"
-  fi
-
   GPU_NAME_DETECTED="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n 1 || echo 'Google Colab GPU')"
-  NOW_MS="$(node -p 'Date.now()')"
-  cat > "$TMP_VAULT/vault/gpu-worker.json" <<EOF
+  PUSH_URL="https://x-access-token:${GITHUB_TOKEN}@github.com/${REPO_SLUG}.git"
+  PUBLISHED_GPU=0
+  for attempt in 1 2 3; do
+    TMP_VAULT="$(mktemp -d)"
+    REMOTE_SHA=""
+    if git clone --branch cloud-renders-vault --single-branch --depth 1 \
+      "$PUSH_URL" "$TMP_VAULT/vault" 2>/dev/null; then
+      REMOTE_SHA="$(git -C "$TMP_VAULT/vault" rev-parse HEAD 2>/dev/null || true)"
+      rm -rf "$TMP_VAULT/vault/.git"
+    else
+      mkdir -p "$TMP_VAULT/vault"
+    fi
+
+    NOW_MS="$(node -p 'Date.now()')"
+    cat > "$TMP_VAULT/vault/gpu-worker.json" <<EOF
 {
   "url": "${TUNNEL_URL}",
   "gpuName": "${GPU_NAME_DETECTED}",
@@ -125,20 +129,37 @@ if [ -n "${GITHUB_TOKEN:-}" ]; then
 }
 EOF
 
-  pushd "$TMP_VAULT/vault" >/dev/null
-  git init -q
-  git checkout -q --orphan cloud-renders-vault
-  git config user.name "is-auto-colab-gpu[bot]"
-  git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-  git add -A
-  git commit -q -m "chore(colab-gpu): register live T4 GPU worker tunnel" || true
-  if git push -f "https://x-access-token:${GITHUB_TOKEN}@github.com/${REPO_SLUG}.git" cloud-renders-vault:cloud-renders-vault >/dev/null 2>&1; then
+    pushd "$TMP_VAULT/vault" >/dev/null
+    git init -q
+    git checkout -q --orphan cloud-renders-vault
+    git config user.name "is-auto-colab-gpu[bot]"
+    git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+    git add -A
+    git commit -q -m "chore(colab-gpu): register live T4 GPU worker tunnel" || true
+    if [ -n "$REMOTE_SHA" ]; then
+      if git push --force-with-lease="refs/heads/cloud-renders-vault:${REMOTE_SHA}" "$PUSH_URL" cloud-renders-vault:cloud-renders-vault >/dev/null 2>&1; then
+        PUBLISHED_GPU=1
+        popd >/dev/null
+        rm -rf "$TMP_VAULT"
+        break
+      fi
+    else
+      if git push "$PUSH_URL" cloud-renders-vault:cloud-renders-vault >/dev/null 2>&1; then
+        PUBLISHED_GPU=1
+        popd >/dev/null
+        rm -rf "$TMP_VAULT"
+        break
+      fi
+    fi
+    popd >/dev/null
+    rm -rf "$TMP_VAULT"
+    sleep 2
+  done
+  if [ "$PUBLISHED_GPU" = "1" ]; then
     echo "✅ АВТОМАТИЧНО СВЪРЗАН! Отворете сайта от iPhone — T4 GPU сървърът вече се засича автоматично!"
   else
     echo "⚠️ Автоматичната регистрация през GITHUB_TOKEN не успя — поставете линка по-долу ръчно в Настройки."
   fi
-  popd >/dev/null
-  rm -rf "$TMP_VAULT"
 fi
 
 echo ""

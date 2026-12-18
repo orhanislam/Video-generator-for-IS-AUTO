@@ -162,6 +162,9 @@ interface CachedObjectUrlEntry {
 // Keying stability by (savedAt, videoByteLength, coverByteLength) rather than JS Blob reference identity (`===`)
 // prevents IndexedDB structured-clone `getAll()` calls from revoking active `blob:` URLs still bound to React UI!
 const objectUrlCache = new Map<string, CachedObjectUrlEntry>();
+// Track cover-only Object URLs for RAM-trimmed records (`videoBlob.size === 0 && expectedVideoSize > 0`)
+// so repeated list scans reuse them and evictions/clears revoke them cleanly.
+const trimmedCoverUrlCache = new Map<string, { savedAt: number; byteLength: number; url: string }>();
 
 // Fallback in-process backing store when IndexedDB is unavailable (e.g. restricted private mode or Node tests)
 const fallbackVideosStore = new Map<string, PersistedRenderedVideoRecord>();
@@ -329,26 +332,53 @@ function resolveRecordBlobsAndUrls(raw: PersistedRenderedVideoRecord): {
     coverBlob = raw.coverBlob;
   }
 
-  let coverUrl: string | undefined = raw.posterDataUrl || undefined;
-  if (coverBlob && coverBlob.size > 0) {
-    if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
-      coverUrl = URL.createObjectURL(coverBlob);
-    } else if (!coverUrl) {
-      coverUrl = `memory://cover/${raw.id}.jpg`;
-    }
-  }
-
   // On mobile Safari, older records (>2 newest) are intentionally RAM-trimmed during list scans
   // while remaining safely on disk in IndexedDB (`expectedVideoSize > 0`, `videoBlob.size === 0`).
   // Never replace a live cached blob or cache a broken 0-byte blob URL — hydrate on demand via getPersistedRenderedVideoById!
   if (videoBlob.size === 0 && expectedVideoSize > 0) {
     if (existing && existing.videoBlob.size > 0 && existing.videoUrl) {
+      let resolvedCoverUrl = existing.coverUrl;
+      if (!resolvedCoverUrl && coverBlob && coverBlob.size > 0) {
+        resolvedCoverUrl =
+          typeof URL !== "undefined" && typeof URL.createObjectURL === "function"
+            ? URL.createObjectURL(coverBlob)
+            : `memory://cover/${raw.id}.jpg`;
+        existing.coverBlob = coverBlob;
+        existing.coverUrl = resolvedCoverUrl;
+        existing.coverByteLength = coverBlob.size;
+      }
       return {
         videoBlob: existing.videoBlob,
         coverBlob: existing.coverBlob || coverBlob,
         videoUrl: existing.videoUrl,
-        coverUrl: existing.coverUrl || coverUrl,
+        coverUrl: resolvedCoverUrl || raw.posterDataUrl || undefined,
       };
+    }
+
+    let coverUrl: string | undefined = raw.posterDataUrl || undefined;
+    if (coverBlob && coverBlob.size > 0) {
+      const cachedTrimmed = trimmedCoverUrlCache.get(raw.id);
+      if (
+        cachedTrimmed &&
+        cachedTrimmed.savedAt === (raw.savedAt || 0) &&
+        cachedTrimmed.byteLength === coverBlob.size
+      ) {
+        coverUrl = cachedTrimmed.url;
+      } else {
+        if (cachedTrimmed) {
+          scheduleSafeUrlRevoke(cachedTrimmed.url, false);
+        }
+        if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+          coverUrl = URL.createObjectURL(coverBlob);
+          trimmedCoverUrlCache.set(raw.id, {
+            savedAt: raw.savedAt || 0,
+            byteLength: coverBlob.size,
+            url: coverUrl,
+          });
+        } else if (!coverUrl) {
+          coverUrl = `memory://cover/${raw.id}.jpg`;
+        }
+      }
     }
     return {
       videoBlob,
@@ -358,9 +388,23 @@ function resolveRecordBlobsAndUrls(raw: PersistedRenderedVideoRecord): {
     };
   }
 
+  let coverUrl: string | undefined = raw.posterDataUrl || undefined;
+  if (coverBlob && coverBlob.size > 0) {
+    if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+      coverUrl = URL.createObjectURL(coverBlob);
+    } else if (!coverUrl) {
+      coverUrl = `memory://cover/${raw.id}.jpg`;
+    }
+  }
+
   if (existing) {
     scheduleSafeUrlRevoke(existing.videoUrl, false);
     scheduleSafeUrlRevoke(existing.coverUrl, false);
+  }
+  const staleTrimmedCover = trimmedCoverUrlCache.get(raw.id);
+  if (staleTrimmedCover) {
+    trimmedCoverUrlCache.delete(raw.id);
+    scheduleSafeUrlRevoke(staleTrimmedCover.url, false);
   }
 
   let videoUrl = "";
@@ -385,10 +429,25 @@ function resolveRecordBlobsAndUrls(raw: PersistedRenderedVideoRecord): {
 
 function revokeCachedObjectUrls(id: string, immediate = false): void {
   const existing = objectUrlCache.get(id);
-  if (!existing) return;
-  objectUrlCache.delete(id);
-  scheduleSafeUrlRevoke(existing.videoUrl, immediate);
-  scheduleSafeUrlRevoke(existing.coverUrl, immediate);
+  if (existing) {
+    objectUrlCache.delete(id);
+    scheduleSafeUrlRevoke(existing.videoUrl, immediate);
+    scheduleSafeUrlRevoke(existing.coverUrl, immediate);
+  }
+  const trimmedCover = trimmedCoverUrlCache.get(id);
+  if (trimmedCover) {
+    trimmedCoverUrlCache.delete(id);
+    scheduleSafeUrlRevoke(trimmedCover.url, immediate);
+  }
+}
+
+function revokeAllCachedObjectUrls(immediate = false): void {
+  for (const id of Array.from(objectUrlCache.keys())) {
+    revokeCachedObjectUrls(id, immediate);
+  }
+  for (const id of Array.from(trimmedCoverUrlCache.keys())) {
+    revokeCachedObjectUrls(id, immediate);
+  }
 }
 
 /**
@@ -906,9 +965,7 @@ export async function deletePersistedRenderedVideo(jobId: string): Promise<void>
  * checkpoints, and partial H.264 segments from both memory and IndexedDB (`isauto_rendered_videos_vault_v1`).
  */
 export async function clearAllPersistedRenderedVideosAndCheckpoints(): Promise<void> {
-  for (const id of Array.from(objectUrlCache.keys())) {
-    revokeCachedObjectUrls(id, true);
-  }
+  revokeAllCachedObjectUrls(true);
   fallbackVideosStore.clear();
   fallbackCheckpointStore.clear();
   fallbackEncodedSegmentsStore.clear();
@@ -1458,9 +1515,7 @@ export function canAutoResumeCheckpoint(cp: PendingRenderCheckpoint): boolean {
  * while optionally keeping or resetting fallback simulated storage).
  */
 export function __resetInMemoryObjectUrlCacheForTests(clearDiskFallback = false): void {
-  for (const id of Array.from(objectUrlCache.keys())) {
-    revokeCachedObjectUrls(id, true);
-  }
+  revokeAllCachedObjectUrls(true);
   if (clearDiskFallback) {
     fallbackVideosStore.clear();
     fallbackCheckpointStore.clear();

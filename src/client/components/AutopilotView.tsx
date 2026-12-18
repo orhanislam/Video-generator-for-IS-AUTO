@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   CalendarClock,
   CheckCircle2,
@@ -48,6 +48,10 @@ export const AutopilotView: React.FC<AutopilotViewProps> = ({
     null,
   );
 
+  useEffect(() => {
+    setForm(autopilot);
+  }, [autopilot]);
+
   const togglePlatform = (p: UploadPlatform) => {
     const exists = form.uploadPostPlatforms.includes(p);
     const next = exists
@@ -82,7 +86,7 @@ export const AutopilotView: React.FC<AutopilotViewProps> = ({
         text: "Настройките на Автопилота и Upload-Post API са запазени успешно!",
       });
     } catch (err: any) {
-      setNotice({ type: "error", text: err.message });
+      setNotice({ type: "error", text: err?.message || "Грешка при запазване на Автопилота." });
     } finally {
       setSaving(false);
     }
@@ -99,9 +103,42 @@ export const AutopilotView: React.FC<AutopilotViewProps> = ({
         text: "Автопилот цикълът завърши успешно! Проверете генерираното видео и статуса на качване.",
       });
     } catch (err: any) {
-      setNotice({ type: "error", text: err.message });
+      setNotice({ type: "error", text: err?.message || "Грешка при изпълнение на Автопилота." });
     } finally {
       setRunningNow(false);
+    }
+  };
+
+  const handleToggleMaster = async () => {
+    if (saving) return;
+    const prevForm = form;
+    const nextForm = { ...prevForm, enabled: !prevForm.enabled };
+    setForm(nextForm);
+    setSaving(true);
+    setNotice(null);
+    try {
+      await onSaveAutopilot(nextForm);
+    } catch (err: any) {
+      setForm(prevForm);
+      setNotice({
+        type: "error",
+        text: err?.message || "Неуспешна промяна на статуса на Автопилота.",
+      });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleUnlockCarSafe = async (carId: string) => {
+    setNotice(null);
+    try {
+      await onUnlockCar(carId);
+      setNotice({ type: "success", text: "Автомобилът е отключен за ново публикуване." });
+    } catch (err: any) {
+      setNotice({
+        type: "error",
+        text: err?.message || "Грешка при отключване на автомобила.",
+      });
     }
   };
 
@@ -116,12 +153,9 @@ export const AutopilotView: React.FC<AutopilotViewProps> = ({
             <button
               id="btn-toggle-autopilot-master"
               type="button"
+              disabled={saving}
               className={`btn ${form.enabled ? "btn-emerald" : "btn-secondary"}`}
-              onClick={async () => {
-                const nextEnabled = !form.enabled;
-                setForm({ ...form, enabled: nextEnabled });
-                await onSaveAutopilot({ ...form, enabled: nextEnabled });
-              }}
+              onClick={() => void handleToggleMaster()}
             >
               <CheckCircle2 size={16} />
               {form.enabled ? "АВТОПИЛОТ АКТИВЕН" : "АВТОПИЛОТ СПРЯН (Натисни за старт)"}
@@ -447,7 +481,7 @@ export const AutopilotView: React.FC<AutopilotViewProps> = ({
                         <button
                           type="button"
                           className="btn btn-ghost btn-sm"
-                          onClick={() => onUnlockCar(rec.carId)}
+                          onClick={() => void handleUnlockCarSafe(rec.carId)}
                           title="Отключи автомобила за ново качване"
                         >
                           <Unlock size={13} /> Отключи

@@ -298,6 +298,8 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
   const stripCardRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const rafRef = useRef<number | null>(null);
   const lastFrameWallMsRef = useRef<number>(0);
+  const playbackAnchorTimelineSecRef = useRef<number>(0);
+  const playbackAnchorWallMsRef = useRef<number>(0);
   const lastUiTimeSyncMsRef = useRef<number>(0);
 
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -1140,10 +1142,14 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
           await ctx.resume();
         } catch {}
       }
+      if (playSessionIdRef.current !== mySession) return;
 
+      const startWallMs = performance.now();
       currentTimeRef.current = startAt;
       setCurrentTime(startAt);
-      lastFrameWallMsRef.current = performance.now();
+      playbackAnchorTimelineSecRef.current = startAt;
+      playbackAnchorWallMsRef.current = startWallMs;
+      lastFrameWallMsRef.current = startWallMs;
       isPlayingRef.current = true;
       setIsPlaying(true);
       syncVideosForTime(startAt, true, false);
@@ -1162,9 +1168,12 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
   const seekFullTimeline = useCallback(
     (targetSec: number, keepPlayingState = isPlayingRef.current) => {
       const clamped = clamp(targetSec, 0, totalDuration);
+      const seekWallMs = performance.now();
       currentTimeRef.current = clamped;
       setCurrentTime(clamped);
-      lastFrameWallMsRef.current = performance.now();
+      playbackAnchorTimelineSecRef.current = clamped;
+      playbackAnchorWallMsRef.current = seekWallMs;
+      lastFrameWallMsRef.current = seekWallMs;
       if (keepPlayingState) {
         syncVideosForTime(clamped, true, true);
         scheduleAudioTracksFrom(clamped, narrationBundleRef.current);
@@ -1231,13 +1240,16 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
       return;
     }
 
-    lastFrameWallMsRef.current = performance.now();
-    lastUiTimeSyncMsRef.current = lastFrameWallMsRef.current;
+    const startWallMs = performance.now();
+    playbackAnchorTimelineSecRef.current = currentTimeRef.current;
+    playbackAnchorWallMsRef.current = startWallMs;
+    lastFrameWallMsRef.current = startWallMs;
+    lastUiTimeSyncMsRef.current = startWallMs;
     const tick = (nowMs: number) => {
-      const dt = Math.min(0.12, Math.max(0, (nowMs - lastFrameWallMsRef.current) / 1000));
       lastFrameWallMsRef.current = nowMs;
       const prevSegIdx = activeSegIdxRef.current;
-      const nextT = currentTimeRef.current + dt;
+      const elapsedSec = Math.max(0, (nowMs - playbackAnchorWallMsRef.current) / 1000);
+      const nextT = playbackAnchorTimelineSecRef.current + elapsedSec;
       if (nextT >= totalDuration) {
         currentTimeRef.current = totalDuration;
         if (playheadElRef.current) {
@@ -1679,40 +1691,48 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
           </div>
 
           <div className="full-player-header-actions">
-            {effProEdit.stabilizationMode !== "off" && segments.length > 0 && (
-              <button
-                type="button"
-                id="btn-full-player-stabilizer-preview"
-                className={`btn btn-sm ${
-                  liveStabMap.size > 0 && liveStabEnabled ? "btn-primary" : "btn-secondary"
-                }`}
-                disabled={stabAnalyzing}
-                onClick={() => {
-                  if (liveStabMap.size === 0) {
-                    void handleAnalyzeLiveStabilizer();
-                  } else {
-                    setLiveStabEnabled((v) => !v);
+            {effProEdit.stabilizationMode !== "off" && segments.length > 0 && (() => {
+              const hasMissingStabSegs = segments.some((s) => !liveStabMap.has(s.idx));
+              const fullyAnalyzed = !hasMissingStabSegs && liveStabMap.size > 0;
+              return (
+                <button
+                  type="button"
+                  id="btn-full-player-stabilizer-preview"
+                  className={`btn btn-sm ${
+                    liveStabMap.size > 0 && liveStabEnabled ? "btn-primary" : "btn-secondary"
+                  }`}
+                  disabled={stabAnalyzing}
+                  onClick={() => {
+                    if (hasMissingStabSegs) {
+                      void handleAnalyzeLiveStabilizer();
+                    } else {
+                      setLiveStabEnabled((v) => !v);
+                    }
+                  }}
+                  title={
+                    liveStabMap.size === 0
+                      ? "Анализирай кадрите и пусни Super Pro Стабилизатора в реално време"
+                      : hasMissingStabSegs
+                        ? "Доанализирай новите или променените кадри със Super Pro Стабилизатор"
+                        : "Превключи Преди / След Super Pro Стабилизатор"
                   }
-                }}
-                title={
-                  liveStabMap.size === 0
-                    ? "Анализирай кадрите и пусни Super Pro Стабилизатора в реално време"
-                    : "Превключи Преди / След Super Pro Стабилизатор"
-                }
-              >
-                {stabAnalyzing ? (
-                  <>
-                    <Loader2 size={13} className="spin" /> {stabAnalyzeText || "Анализирам..."}
-                  </>
-                ) : liveStabMap.size === 0 ? (
-                  "🏆 Тест Стабилизатор"
-                ) : liveStabEnabled ? (
-                  `🏆 Стабилизатор ВКЛ${activeStabTraj ? ` (-${activeStabTraj.telemetry.shakeReductionPct}%)` : ""}`
-                ) : (
-                  "Оригинал (Преди)"
-                )}
-              </button>
-            )}
+                >
+                  {stabAnalyzing ? (
+                    <>
+                      <Loader2 size={13} className="spin" /> {stabAnalyzeText || "Анализирам..."}
+                    </>
+                  ) : liveStabMap.size === 0 ? (
+                    "🏆 Тест Стабилизатор"
+                  ) : !fullyAnalyzed ? (
+                    `🏆 Анализирай нови (${liveStabMap.size}/${segments.length})`
+                  ) : liveStabEnabled ? (
+                    `🏆 Стабилизатор ВКЛ${activeStabTraj ? ` (-${activeStabTraj.telemetry.shakeReductionPct}%)` : ""}`
+                  ) : (
+                    "Оригинал (Преди)"
+                  )}
+                </button>
+              );
+            })()}
             {activeSeg && (onEditShotRow || onEditClip) && (
               <button
                 type="button"

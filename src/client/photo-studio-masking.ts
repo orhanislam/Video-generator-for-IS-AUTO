@@ -92,7 +92,11 @@ export interface CarPhotoSemanticMasks {
   /** Immutable snapshot of original AI car mask so manual brush strokes can be reset anytime. */
   originalCarMask: Float32Array;
   skyMask: Float32Array;
+  /** Immutable snapshot of original AI sky mask so brush edits & reset remain non-destructive. */
+  originalSkyMask?: Float32Array;
   groundMask: Float32Array;
+  /** Immutable snapshot of original AI ground mask so brush edits & reset remain non-destructive. */
+  originalGroundMask?: Float32Array;
   contactShadowMask: Float32Array;
   /** Packed RGBA (R=car, G=sky, B=ground, A=contactShadow) ready for WebGL texImage2D */
   rgbaMaskPixels: Uint8ClampedArray;
@@ -1839,7 +1843,9 @@ export function segmentCarPhotoFromRgba(
     carMask,
     originalCarMask: new Float32Array(carMask),
     skyMask,
+    originalSkyMask: new Float32Array(skyMask),
     groundMask,
+    originalGroundMask: new Float32Array(groundMask),
     contactShadowMask: contactShadow,
     rgbaMaskPixels,
     carBBox: bbox,
@@ -1906,7 +1912,8 @@ export function applyManualMaskBrushStroke(
 }
 
 /**
- * Resets any manual brush strokes back to the original AI-generated `originalCarMask`.
+ * Resets any manual brush strokes back to the original AI-generated `originalCarMask`,
+ * `originalSkyMask`, and `originalGroundMask`.
  */
 export function resetManualMaskEdits(masks: CarPhotoSemanticMasks): CarPhotoSemanticMasks {
   return rebuildDerivedMasksFromCarMask(masks, new Float32Array(masks.originalCarMask), false);
@@ -1919,19 +1926,35 @@ function rebuildDerivedMasksFromCarMask(
 ): CarPhotoSemanticMasks {
   const { width: w, height: h, shotZone } = masks;
   const n = w * h;
+  const baseSky = masks.originalSkyMask ?? masks.skyMask;
+  const baseGround = masks.originalGroundMask ?? masks.groundMask;
   const nextSky = new Float32Array(n);
   const nextGround = new Float32Array(n);
   let skySum = 0;
   let groundSum = 0;
 
-  for (let i = 0; i < n; i++) {
-    const availBg = 1 - nextCarMask[i] * (shotZone === "interior" ? 0.35 : 0.96);
-    const sm = clamp01(masks.skyMask[i] * availBg);
-    const gm = clamp01(masks.groundMask[i] * availBg * (1 - sm));
-    nextSky[i] = sm;
-    nextGround[i] = gm;
-    skySum += sm;
-    groundSum += gm;
+  if (!manuallyRefined && masks.originalSkyMask && masks.originalGroundMask) {
+    for (let i = 0; i < n; i++) {
+      const sm = baseSky[i];
+      const gm = baseGround[i];
+      nextSky[i] = sm;
+      nextGround[i] = gm;
+      skySum += sm;
+      groundSum += gm;
+    }
+  } else {
+    for (let i = 0; i < n; i++) {
+      const origCar = masks.originalCarMask[i];
+      const origAvailBg = Math.max(0.05, 1 - origCar * (shotZone === "interior" ? 0.35 : 0.96));
+      const nextAvailBg = 1 - nextCarMask[i] * (shotZone === "interior" ? 0.35 : 0.96);
+      const bgScale = nextAvailBg / origAvailBg;
+      const sm = clamp01(baseSky[i] * bgScale);
+      const gm = clamp01(baseGround[i] * bgScale * (1 - sm));
+      nextSky[i] = sm;
+      nextGround[i] = gm;
+      skySum += sm;
+      groundSum += gm;
+    }
   }
 
   const { bbox, contactShadow } = computeCarBBoxAndContactShadow(

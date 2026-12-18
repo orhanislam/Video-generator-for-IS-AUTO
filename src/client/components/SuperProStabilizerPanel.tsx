@@ -89,8 +89,13 @@ export const SuperProStabilizerPanel: React.FC<SuperProStabilizerPanelProps> = (
       )
     : 0;
 
-  // Automatically hydrate raw motion if this clip was already analyzed
+  // Automatically hydrate raw motion if this clip was already analyzed (and cancel stale analysis on clip switch)
   useEffect(() => {
+    try {
+      abortRef.current?.abort();
+    } catch {}
+    abortRef.current = null;
+    setAnalyzing(false);
     setAnalyzeErr("");
     if (!activeClip) {
       setRawMotion(null);
@@ -150,7 +155,9 @@ export const SuperProStabilizerPanel: React.FC<SuperProStabilizerPanelProps> = (
         hasHumanSpeech: activeClip.hasHumanSpeech,
         abortSignal: ctrl.signal,
         onProgress: (frac) => {
-          setAnalyzePct(Math.max(8, Math.round(frac * 100)));
+          if (!ctrl.signal.aborted) {
+            setAnalyzePct(Math.max(8, Math.round(frac * 100)));
+          }
         },
       });
       if (!ctrl.signal.aborted) {
@@ -161,11 +168,14 @@ export const SuperProStabilizerPanel: React.FC<SuperProStabilizerPanelProps> = (
         }
       }
     } catch (err: any) {
-      if (err?.message !== "RENDER_ABORTED") {
+      if (!ctrl.signal.aborted && err?.message !== "RENDER_ABORTED") {
         setAnalyzeErr("Грешка при оптичен анализ на треперенето.");
       }
     } finally {
-      setAnalyzing(false);
+      if (abortRef.current === ctrl) {
+        abortRef.current = null;
+        setAnalyzing(false);
+      }
     }
   }, [activeClip, analyzing, clipEndSec, clipStartSec, disabled, proEdit]);
 
@@ -189,24 +199,28 @@ export const SuperProStabilizerPanel: React.FC<SuperProStabilizerPanelProps> = (
     const url = URL.createObjectURL(activeClip.file);
     compareUrlRef.current = url;
     const v = compareVideoRef.current;
+    let metaApplied = false;
+    const onMeta = () => {
+      if (metaApplied || !v) return;
+      metaApplied = true;
+      try {
+        v.currentTime = clipStartSec;
+      } catch {}
+      void v.play().then(
+        () => setComparePlaying(true),
+        () => setComparePlaying(false),
+      );
+    };
     if (v) {
+      v.addEventListener("loadedmetadata", onMeta);
       v.src = url;
       v.load();
-      const onMeta = () => {
-        try {
-          v.currentTime = clipStartSec;
-        } catch {}
-        void v.play().then(
-          () => setComparePlaying(true),
-          () => setComparePlaying(false),
-        );
-      };
-      v.addEventListener("loadedmetadata", onMeta, { once: true });
       if (v.readyState >= 1) onMeta();
     }
 
     return () => {
       if (v) {
+        v.removeEventListener("loadedmetadata", onMeta);
         try {
           v.pause();
           v.removeAttribute("src");

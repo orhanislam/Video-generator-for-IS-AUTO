@@ -130,6 +130,14 @@ export function integerToBulgarianWords(n: number, gender: NumberGender = "neute
     const remStr = formatUnder1000(rem, gender);
     return remStr.includes(" и ") ? `${thStr} ${remStr}` : `${thStr} и ${remStr}`;
   }
+  if (num < 1_000_000_000) {
+    const mil = Math.floor(num / 1_000_000);
+    const rem = num % 1_000_000;
+    const milStr = mil === 1 ? "един милион" : `${formatUnder1000(mil, "masculine")} милиона`;
+    if (rem === 0) return milStr;
+    const remStr = integerToBulgarianWords(rem, gender);
+    return remStr.includes(" и ") ? `${milStr} ${remStr}` : `${milStr} и ${remStr}`;
+  }
   return String(num);
 }
 
@@ -202,9 +210,10 @@ export function normalizeBulgarianCarTextForStudioTts(rawText: string): string {
     return `${p1}, ${p2}, ${p3}`;
   });
 
-  // 2. Collapse space-separated thousands ("29 900" -> "29900", "185 000" -> "185000")
-  t = t.replace(/\b(\d{1,3})[\s\u00A0](\d{3})(?!\d)/g, "$1$2");
-  t = t.replace(/\b(\d{1,3})[\s\u00A0](\d{3})(?!\d)/g, "$1$2");
+  // 2. Collapse space-separated thousands ("29 900" -> "29900", "185 000" -> "185000", "1 250 000" -> "1250000")
+  t = t.replace(/\b(\d{1,3})((?:[\s\u00A0]\d{3})+)(?!\d)/g, (_m, head, tail) => {
+    return head + String(tail).replace(/[\s\u00A0]/g, "");
+  });
 
   // 3. Building codes ("сграда B6" / "сграда В6" / "сграда Б6" -> "сграда Бе шест")
   t = t.replace(
@@ -258,37 +267,37 @@ export function normalizeBulgarianCarTextForStudioTts(rawText: string): string {
 
   // 5. Years: "2023 г." or "2023 година" -> "две хиляди двадесет и трета година"
   t = t.replace(
-    /\b(19[89]\d|20[0-3]\d)\s*(?:г\.|година)(?=\s|$|[,.!?])/gi,
+    /\b(19[89]\d|20[0-3]\d)\s*(?:г\.|година)(?=\s|$|[,.!?);:/—–-])/gi,
     (_m, y) => `${yearToBulgarianFeminineOrdinal(Number(y))} година`,
   );
 
   // 6. Currency, horsepower, displacement, mileage, kWh, kW with proper grammatical gender
   t = t.replace(
-    /\b(\d{1,7})\s*(?:€|EUR|евро)(?=\s|$|[,.!?])/gi,
+    /\b(\d{1,7})\s*(?:€|EUR|евро)(?=\s|$|[,.!?);:/—–-])/gi,
     (_m, n) => `${integerToBulgarianWords(Number(n), "neuter")} евро`,
   );
   t = t.replace(
-    /\b(\d{1,7})\s*(?:лв\.?|лева)(?=\s|$|[,.!?])/gi,
+    /\b(\d{1,7})\s*(?:лв\.?|лева)(?=\s|$|[,.!?);:/—–-])/gi,
     (_m, n) => `${integerToBulgarianWords(Number(n), "masculine")} лева`,
   );
   t = t.replace(
-    /\b(\d{2,4})\s*(?:к\.?\s*с\.?|конски сили)(?=\s|$|[,.!?])/gi,
+    /\b(\d{2,4})\s*(?:к\.?\s*с\.?|конски сили)(?=\s|$|[,.!?);:/—–-])/gi,
     (_m, n) => `${integerToBulgarianWords(Number(n), "feminine")} конски сили`,
   );
   t = t.replace(
-    /\b(\d{3,5})\s*(?:куб\.?\s*см\.?|кубика)(?=\s|$|[,.!?])/gi,
+    /\b(\d{3,5})\s*(?:куб\.?\s*см\.?|кубика)(?=\s|$|[,.!?);:/—–-])/gi,
     (_m, n) => `${integerToBulgarianWords(Number(n), "masculine")} кубика`,
   );
   t = t.replace(
-    /\b(\d{1,7})\s*(?:км\.?|километра)(?=\s|$|[,.!?])/gi,
+    /\b(\d{1,7})\s*(?:км\.?|километра)(?=\s|$|[,.!?);:/—–-])/gi,
     (_m, n) => `${integerToBulgarianWords(Number(n), "masculine")} километра`,
   );
   t = t.replace(
-    /\b(\d{2,4})\s*kWh(?=\s|$|[,.!?])/gi,
+    /\b(\d{2,4})\s*kWh(?=\s|$|[,.!?);:/—–-])/gi,
     (_m, n) => `${integerToBulgarianWords(Number(n), "masculine")} киловатчаса`,
   );
   t = t.replace(
-    /\b(\d{2,4})\s*kW(?=\s|$|[,.!?])/gi,
+    /\b(\d{2,4})\s*kW(?=\s|$|[,.!?);:/—–-])/gi,
     (_m, n) => `${integerToBulgarianWords(Number(n), "masculine")} киловата`,
   );
   t = t.replace(/\b(\d{1,3})\s*%/g, (_m, n) => {

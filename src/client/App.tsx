@@ -358,7 +358,7 @@ export const App: React.FC = () => {
       }
       if (!finishedJob) {
         const res = await studioApi.renderVideo(
-          cp.request,
+          { ...cp.request, renderLocation: "local_device" },
           (pct, stage) => {
             setPhotoResumeProgress({
               active: true,
@@ -465,7 +465,12 @@ export const App: React.FC = () => {
       document.removeEventListener("visibilitychange", onVisChange);
       window.clearInterval(intervalId);
     };
-  }, [loading, settings?.githubCloudRenderToken, settings?.githubCloudRenderRepo]);
+  }, [
+    loading,
+    settings?.githubCloudRenderToken,
+    settings?.githubCloudRenderRepo,
+    settings?.preferCloudRender24x7,
+  ]);
 
   // Poll active server-side in-flight renders when user reopens browser mid-render in node_server mode
   const hasInFlightServerJob = useMemo(
@@ -1458,6 +1463,7 @@ export const App: React.FC = () => {
                   <PhotoStudioView
                     selectedCar={selectedCar}
                     settings={settings}
+                    isActive={activeTab === "photo_studio"}
                     onNotify={showTemporaryNotice}
                   />
                 </div>
