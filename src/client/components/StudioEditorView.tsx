@@ -90,6 +90,8 @@ import {
 } from "../github-cloud-render-client";
 import { clearPendingRenderCheckpoint } from "../rendered-videos-store";
 import { downloadMediaSafely } from "../video-download";
+import { CapCutClassicBanner, useStudioUiMode } from "./CapCutEditorShell";
+import { PhotoCapCutStudio } from "./PhotoCapCutStudio";
 import { PhotoStudioTimeline } from "./PhotoStudioTimeline";
 
 const EXTERIOR_SHOT_TAG_OPTIONS: Array<{ tag: PhotoShotTag; shortBg: string }> = (
@@ -159,6 +161,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
   onResetVideoStudio,
   onDeleteJob,
 }) => {
+  const [uiMode, setUiMode] = useStudioUiMode();
   const initialScript = car ? buildBulgarianScriptWithMeta(car, "dynamic_reel") : null;
   const [segments, setSegments] = useState<ScriptSegment[]>(() => initialScript?.segments || []);
   const [activePreset, setActivePreset] = useState<ScriptStylePreset>("dynamic_reel");
@@ -1522,8 +1525,181 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
   );
   const showRenderedVideoInMonitor = hasCompletedRenderedVideo && monitorMode === "rendered";
 
+  if (uiMode === "capcut") {
+    return (
+      <>
+        {audioPreviewUrl && (
+          <audio
+            ref={audioRef}
+            src={audioPreviewUrl}
+            style={{ display: "none" }}
+            onPlay={() => {
+              if (hasSyncedVoiceAudio) setTimelinePlaying(true);
+            }}
+            onPause={() => {
+              if (hasSyncedVoiceAudio) setTimelinePlaying(false);
+            }}
+            onEnded={() => {
+              if (hasSyncedVoiceAudio) setTimelinePlaying(false);
+            }}
+            onSeeked={(e) => {
+              if (hasSyncedVoiceAudio) {
+                const t = e.currentTarget.currentTime;
+                timelineTimeRef.current = t;
+                setTimelineTimeSec(t);
+              }
+            }}
+          />
+        )}
+        <PhotoCapCutStudio
+          car={car}
+          allCars={allCars}
+          settings={settings}
+          segments={segments}
+          slots={previewSyncSlots}
+          totalDurationSec={timelineTotalDurSec}
+          currentTimeSec={timelineTimeSec}
+          isPlaying={timelinePlaying}
+          hasSyncedVoiceAudio={hasSyncedVoiceAudio}
+          loadingVoicePreview={previewingAudioId === "full_script"}
+          selectedSlotIndex={safeActiveSlotIdx}
+          activeMonitorSlot={activeMonitorSlot}
+          activeMonitorPhotoSrc={activeMonitorPhotoSrc}
+          activeMonitorBadgeText={activeMonitorBadgeText}
+          monitorKenBurnsScale={monitorKenBurnsScale}
+          activeSubtitlePhrase={activeSubtitlePhrase}
+          aspectRatio={aspectRatio}
+          framingMode={framingMode}
+          targetFps={targetFps}
+          ttsEngine={ttsEngine}
+          geminiVoiceName={geminiVoiceName}
+          elevenLabsVoiceId={elevenLabsVoiceId}
+          branding={branding}
+          activePreset={activePreset}
+          loadingScript={loadingScript}
+          reanalyzingPhotos={reanalyzingPhotos}
+          hasAnyManualOverrides={hasAnyManualOverrides}
+          canUndo={undoStack.length > 0}
+          canRedo={redoStack.length > 0}
+          rendering={rendering}
+          renderPct={renderPct}
+          renderStatusMsg={renderStatusMsg}
+          renderLocation={renderLocation}
+          cloud24x7Ready={cloud24x7Ready}
+          cloudDetachedSafely={cloudDetachedSafely}
+          pendingCloudPhotoJobs={pendingCloudPhotoJobs}
+          checkingCloudNow={checkingCloudNow}
+          activeJob={activeJob}
+          showRenderedVideoInMonitor={showRenderedVideoInMonitor}
+          publishing={publishing}
+          feedback={feedback}
+          apiKeyDraft={apiKeyDraft}
+          editingApiKey={editingApiKey}
+          readyDownloadsCount={readyDownloadsCount}
+          getThumbSrc={getThumbSrc}
+          onSwitchToClassic={() => setUiMode("classic")}
+          onSelectCar={onSelectCar}
+          onSetMonitorMode={setMonitorMode}
+          onSeek={handleSeekTimeline}
+          onTogglePlay={handleToggleTimelinePlay}
+          onPlayWithVoice={() => void handlePlayTimelineWithVoice()}
+          onSelectSlot={handleSelectTimelineSlot}
+          onPinSlotPhoto={handlePinClausePhoto}
+          onShiftSlotBoundary={handleShiftSlotBoundary}
+          onSplitSlot={handleSplitSlot}
+          onMergeSlotWithNext={handleMergeSlotWithNext}
+          onEditSlotClauseText={handleEditSlotClauseText}
+          onRemoveSlotClause={handleRemoveSlotClause}
+          onSetSlotBadgeOverride={handleSetSlotBadgeOverride}
+          onUpdatePhotoShotTag={(ph, nextTag) => void handlePhotoShotTagChange(ph, nextTag)}
+          onSwapPhotoZone={(ph) => void handlePhotoZoneSwap(ph)}
+          onTogglePhotoExclude={(ph) => void handlePhotoExcludeToggle(ph)}
+          onReanalyzePhotosExact={() => void handleReanalyzePhotosExact()}
+          onRegenerateScript={(preset, modelOverride) =>
+            void handleRegenerateScript(preset, modelOverride)
+          }
+          onAddSegment={handleAddSegment}
+          onSegmentTextChange={handleSegmentTextChange}
+          onUndo={handleUndo}
+          onRedo={handleRedo}
+          onResetAllManualOverrides={handleResetAllManualOverrides}
+          onSetAspectRatio={setAspectRatio}
+          onSetFramingMode={setFramingMode}
+          onSetTargetFps={setTargetFps}
+          onChangeTtsEngine={(nextEngine) => {
+            setTtsEngine(nextEngine);
+            setEditingApiKey(false);
+            void studioApi
+              .saveSettings({ ttsEngine: nextEngine })
+              .then((res) => onSettingsSaved(res.settings))
+              .catch(() => {});
+          }}
+          onChangeGeminiVoice={(v) => {
+            setGeminiVoiceName(v);
+            void studioApi
+              .saveSettings({ geminiVoiceName: v })
+              .then((res) => onSettingsSaved(res.settings))
+              .catch(() => {});
+          }}
+          onChangeElevenLabsVoice={(v) => {
+            setElevenLabsVoiceId(v);
+            void studioApi
+              .saveSettings({ elevenLabsVoiceId: v })
+              .then((res) => onSettingsSaved(res.settings))
+              .catch(() => {});
+          }}
+          onSetApiKeyDraft={setApiKeyDraft}
+          onSetEditingApiKey={setEditingApiKey}
+          onSaveInlineApiKey={() => void handleSaveInlineApiKey()}
+          onUpdateBranding={updateBrandingAndPersist}
+          onPreviewHalalAudio={handlePreviewHalalAudio}
+          onSetRenderLocation={setRenderLocation}
+          onCheckCloudNow={() => void handleCheckCloudNow()}
+          onRenderVideo={() => void handleRenderVideo()}
+          onCancelRender={() => void handleCancelPhotoRender()}
+          onPublishActiveJob={() => void handlePublishActiveJob()}
+          onDeleteActiveJob={
+            onDeleteJob && activeJob
+              ? () => {
+                  const targetId = activeJob.id;
+                  void onDeleteJob(targetId)
+                    .then(() => {
+                      if (!unmountedRef.current) setActiveJob(null);
+                    })
+                    .catch(() => {});
+                }
+              : undefined
+          }
+          onResetStudio={() => {
+            if (onResetVideoStudio) {
+              void onResetVideoStudio().catch(() => {});
+            } else {
+              void handleCancelPhotoRender();
+            }
+          }}
+          onClearAllDownloads={
+            onClearAllDownloads
+              ? () => {
+                  void onClearAllDownloads()
+                    .then(() => {
+                      if (!unmountedRef.current) setActiveJob(null);
+                    })
+                    .catch(() => {});
+                }
+              : undefined
+          }
+        />
+      </>
+    );
+  }
+
   return (
-    <div className="studio-workspace">
+    <>
+      <CapCutClassicBanner
+        studioName="Снимки от обява"
+        onSwitchToCapCut={() => setUiMode("capcut")}
+      />
+      <div className="studio-workspace">
       <div className="studio-left-col">
         {feedback && <div className={`alert-banner ${feedback.type}`}>{feedback.text}</div>}
 
@@ -3414,5 +3590,6 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
         </div>
       </aside>
     </div>
+    </>
   );
 };

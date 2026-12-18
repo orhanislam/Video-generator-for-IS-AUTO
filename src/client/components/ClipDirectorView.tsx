@@ -117,6 +117,8 @@ import {
 } from "./FullTimelinePreviewPlayer";
 import { ShotPlanEditor } from "./ShotPlanEditor";
 import { SuperProStabilizerPanel } from "./SuperProStabilizerPanel";
+import { CapCutClassicBanner, useStudioUiMode } from "./CapCutEditorShell";
+import { ClipCapCutStudio } from "./ClipCapCutStudio";
 import {
   analyzeVideoAtmosphereForAudio,
   buildHalalAudioPreviewWav,
@@ -484,6 +486,11 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   onClearAllDownloads,
   onDeleteJob,
 }) => {
+  const [uiMode, setUiMode] = useStudioUiMode();
+  const capCutClipsInputRef = useRef<HTMLInputElement | null>(null);
+  const capCutEngineInputRef = useRef<HTMLInputElement | null>(null);
+  const [capCutTrimClipIdx, setCapCutTrimClipIdx] = useState<number | null>(null);
+
   // Listing picker & auto-match state
   const [listingSearch, setListingSearch] = useState("");
   const [showListingDropdown, setShowListingDropdown] = useState(false);
@@ -4594,8 +4601,250 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   const selectedCarHero =
     selectedCar?.photos.find((p) => p.zone === "exterior" && !p.excluded) || selectedCar?.photos[0];
 
+  if (uiMode === "capcut") {
+    const trimModalClip =
+      capCutTrimClipIdx !== null
+        ? clips.find((c) => c.clipIndex === capCutTrimClipIdx) || null
+        : null;
+    return (
+      <div id="inline-clip-director-anchor" className="clip-director-root">
+        <input
+          ref={capCutClipsInputRef}
+          type="file"
+          multiple
+          style={{ display: "none" }}
+          onChange={(e) => {
+            handleAddClips(e.target.files);
+            e.target.value = "";
+          }}
+        />
+        <input
+          ref={capCutEngineInputRef}
+          type="file"
+          style={{ display: "none" }}
+          onChange={(e) => {
+            handleEnqueueCarSound(e.target.files?.[0] || null);
+            e.target.value = "";
+          }}
+        />
+
+        <ClipCapCutStudio
+          selectedCar={selectedCar}
+          inventory={inventory}
+          customTitle={customTitle}
+          customPriceEur={customPriceEur}
+          clips={clips}
+          timeline={timeline}
+          shotPlan={shotPlan}
+          isShotPlanActive={isShotPlanActive}
+          colorGrade={colorGrade}
+          voiceConfig={voiceConfig}
+          voiceoverText={voiceoverText}
+          voiceAuditionState={voiceAuditionState}
+          generatingAiScript={generatingAiScript}
+          carSoundConfig={carSoundConfig}
+          carSoundRawBuffer={carSoundRawBuffer}
+          carSoundLoading={carSoundLoading}
+          carSoundNotice={carSoundNotice}
+          auditionState={auditionState}
+          proEdit={proEdit}
+          speedRampsEnabled={speedRampsEnabled}
+          brandingEnabled={brandingEnabled}
+          zoneIndicatorEnabled={zoneIndicatorEnabled}
+          subtitlesEnabled={subtitlesEnabled}
+          outroEnabled={outroEnabled}
+          targetFps={targetFps}
+          smartTrimBusy={smartTrimBusy}
+          matchingCar={matchingCar}
+          uploadQueueSnap={uploadQueueSnap}
+          rendering={rendering}
+          renderPct={renderPct}
+          renderStage={renderStage}
+          renderError={renderError}
+          isServerDetachedRender={isServerDetachedRender}
+          pipSupported={pipSupported}
+          pipActive={pipActive}
+          renderResult={renderResult}
+          socialCaption={socialCaption}
+          hashtags={hashtags}
+          copiedCaption={copiedCaption}
+          readyDownloadsCount={readyDownloadsCount}
+          embeddedInInventory={embeddedInInventory}
+          onCollapseInline={onCollapseInline}
+          onSwitchToClassic={() => setUiMode("classic")}
+          onSelectCar={onSelectCar}
+          onSetCustomTitle={setCustomTitle}
+          onSetCustomPriceEur={setCustomPriceEur}
+          onAutoIdentifyCar={() => void handleAutoIdentifyCarAndInterior()}
+          onPickClips={() => capCutClipsInputRef.current?.click()}
+          onPickCarSound={() => capCutEngineInputRef.current?.click()}
+          onSmartAutoTrimAll={() => void handleSmartAutoTrimAllClips()}
+          onSortExteriorToInterior={handleSortExteriorToInterior}
+          onClearAllClips={handleClearAllClips}
+          onToggleClipInclude={(clip) => updateClip(clip.clipIndex, { included: !clip.included })}
+          onToggleClipZone={handleToggleClipZone}
+          onChangeClipShotTag={handleChangeClipShotTag}
+          onMoveClip={moveClip}
+          onRemoveClip={removeClip}
+          onChangeClipSpeed={handleClipSpeedChange}
+          onOpenClipTrim={(clipIdx) => setCapCutTrimClipIdx(clipIdx)}
+          onUseClipAsCarSound={(clip) => void handleUseClipAsCarSound(clip)}
+          onOpenFullPlayer={() => setFullPlayerOpen(true)}
+          onBuildShotPlan={handleBuildShotPlan}
+          onAlignTextToClips={handleAlignTextToClips}
+          onOpenShotTrimModal={(rowIdx) => setShotTrimModalRowIdx(rowIdx)}
+          onSetVoiceConfig={setVoiceConfig}
+          onEditVoiceover={applyManualVoiceoverEdit}
+          onGenerateAiScript={() => void handleGenerateAiVoiceoverScript()}
+          onAuditionVoice={() => void handleAuditionNarratorVoice()}
+          onSetCarSoundConfig={setCarSoundConfig}
+          onAuditionCarSound={(m) => void handleAuditionCarSound(m)}
+          onSetColorGrade={setColorGrade}
+          onSetProEdit={setProEdit}
+          onSetSpeedRampsEnabled={setSpeedRampsEnabled}
+          onSetBrandingEnabled={setBrandingEnabled}
+          onSetZoneIndicatorEnabled={setZoneIndicatorEnabled}
+          onSetSubtitlesEnabled={setSubtitlesEnabled}
+          onSetOutroEnabled={setOutroEnabled}
+          onSetTargetFps={setTargetFps}
+          onToggleUploadPip={() => void handleToggleUploadPip()}
+          onCancelUpload={() => void handleCancelClipUpload()}
+          onStartRender={() => void handleStartRender()}
+          onCancelRender={() => void handleCancelRender()}
+          onToggleBackgroundPip={() => void handleToggleBackgroundPip()}
+          onResetStudio={() => void handleResetEntireClipStudio()}
+          onClearAllDownloads={() => void handleCancelAllDownloadsFromClipStudio()}
+          onDeleteRenderedVideo={() => void handleDeleteCurrentRenderedVideo()}
+          onCopyCaption={() => void handleCopyCaption()}
+        />
+
+        {/* Precision Clip Trim Modal opened from CapCut 'Изрежи' */}
+        {trimModalClip && (
+          <ClipTrimPlayer
+            mode="modal"
+            clip={trimModalClip}
+            colorGrade={colorGrade}
+            trimStartSec={trimModalClip.trimStartSec}
+            trimEndSec={trimModalClip.trimEndSec}
+            isManualLocked={Boolean(trimModalClip.manualTrimLocked)}
+            onTrimChange={(nextStart, nextEnd, opts) =>
+              handleClipTrimChange(trimModalClip.clipIndex, nextStart, nextEnd, opts)
+            }
+            onDurationResolved={(realDur) =>
+              updateClip(trimModalClip.clipIndex, { duration: realDur })
+            }
+            onResetAuto={() =>
+              updateClip(trimModalClip.clipIndex, {
+                manualTrimLocked: false,
+                trimStartSec: trimModalClip.optimalStartSec ?? 0,
+                trimEndSec: trimModalClip.optimalEndSec ?? trimModalClip.duration,
+              })
+            }
+            speed={trimModalClip.customSpeed}
+            onSpeedChange={(nextSpeed) =>
+              handleClipSpeedChange(trimModalClip.clipIndex, nextSpeed)
+            }
+            onOpenFullPlayer={() => {
+              setCapCutTrimClipIdx(null);
+              setFullPlayerOpen(true);
+            }}
+            onClose={() => setCapCutTrimClipIdx(null)}
+          />
+        )}
+
+        {/* Shot Plan Row Trim Modal */}
+        {shotTrimModalRowIdx !== null &&
+          shotPlan &&
+          shotPlan[shotTrimModalRowIdx] &&
+          (() => {
+            const modalRow = shotPlan[shotTrimModalRowIdx];
+            const isModalEngineIntro = isEngineIntroRow(modalRow);
+            const modalClip = clips.find((c) => c.clipId === modalRow.clipIds[0]);
+            if (!modalClip) return null;
+            const hasRowTrim =
+              typeof modalRow.trimStartSec === "number" &&
+              typeof modalRow.trimEndSec === "number" &&
+              modalRow.trimEndSec > modalRow.trimStartSec + 0.25;
+            const initialStart = hasRowTrim
+              ? modalRow.trimStartSec!
+              : modalRow.autoTrimStartSec ?? modalClip.trimStartSec;
+            const initialEnd = hasRowTrim
+              ? modalRow.trimEndSec!
+              : modalRow.autoTrimEndSec ?? modalClip.trimEndSec;
+            return (
+              <ClipTrimPlayer
+                mode="modal"
+                clip={modalClip}
+                colorGrade={colorGrade}
+                trimStartSec={initialStart}
+                trimEndSec={initialEnd}
+                isManualLocked={hasRowTrim}
+                onTrimChange={(nextStart, nextEnd, opts) =>
+                  handleShotPlanRowTrimChange(shotTrimModalRowIdx, nextStart, nextEnd, opts)
+                }
+                onDurationResolved={(realDur) =>
+                  updateClip(modalClip.clipIndex, { duration: realDur })
+                }
+                onResetAuto={() => handleShotPlanClearRowTrim(shotTrimModalRowIdx)}
+                speed={modalRow.speed}
+                onSpeedChange={(nextSpeed) =>
+                  handleShotPlanRowSpeedChange(shotTrimModalRowIdx, nextSpeed)
+                }
+                shotContext={{
+                  rowNumber: shotTrimModalRowIdx + 1,
+                  narrationText: isModalEngineIntro ? "" : modalRow.text,
+                  estimatedDurationSec: Math.max(0.5, estimateRowSpeechDurationSec(modalRow.text)),
+                  isEngineIntro: isModalEngineIntro,
+                }}
+                onClose={() => setShotTrimModalRowIdx(null)}
+              />
+            );
+          })()}
+
+        {/* Full Synchronized Preview Player Modal */}
+        {fullPlayerOpen && includedClipsCount > 0 && timeline.segments.length > 0 && (
+          <FullTimelinePreviewPlayer
+            timeline={timeline}
+            clips={clips}
+            shotPlan={isShotPlanActive ? shotPlan : null}
+            colorGrade={colorGrade}
+            voiceConfig={voiceConfig}
+            voiceoverText={voiceoverText}
+            carSoundConfig={carSoundConfig}
+            carSoundRawBuffer={carSoundRawBuffer}
+            outroEnabled={outroEnabled}
+            customTitle={customTitle}
+            customPriceEur={customPriceEur}
+            selectedCar={selectedCar}
+            zoneIndicatorEnabled={zoneIndicatorEnabled}
+            subtitlesEnabled={subtitlesEnabled}
+            brandingEnabled={brandingEnabled}
+            proEdit={proEdit}
+            initialNarrationBundle={activeSyncedNarrationBundle}
+            onLoadFullNarration={loadFullNarrationForPlayer}
+            onEditShotRow={(rowIdx) => {
+              if (shotPlan && shotPlan[rowIdx]) {
+                setFullPlayerOpen(false);
+                setShotTrimModalRowIdx(rowIdx);
+              }
+            }}
+            onEditClip={(clipIdx) => {
+              setFullPlayerOpen(false);
+              setCapCutTrimClipIdx(clipIdx);
+            }}
+            onClose={() => setFullPlayerOpen(false)}
+          />
+        )}
+      </div>
+    );
+  }
+
   return (
     <div id="inline-clip-director-anchor" className="clip-director-root">
+      <CapCutClassicBanner
+        studioName="Видео клипове"
+        onSwitchToCapCut={() => setUiMode("capcut")}
+      />
       {/* Top Unified Context Strip */}
       <div className="panel clip-hero-bar">
         <div className="clip-hero-left">

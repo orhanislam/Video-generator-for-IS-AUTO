@@ -913,8 +913,10 @@ export const App: React.FC = () => {
     ).length;
   }, [inventory, printedMap]);
 
+  const isCapCutTab = activeTab === "studio" || activeTab === "presenter";
+
   return (
-    <div className="studio-shell">
+    <div className={`studio-shell ${isCapCutTab ? "capcut-studio-active" : ""}`}>
       <header className="studio-topbar no-print">
         <div className="brand-identity">
           <div className="isauto-emblem" aria-hidden="true">
@@ -1249,6 +1251,8 @@ export const App: React.FC = () => {
             {/* Always-Visible Ready Rendered Video Quick-Access Banner (survives browser close & reopen!) */}
             {activeTab !== "archive" &&
               activeTab !== "photo_studio" &&
+              activeTab !== "studio" &&
+              activeTab !== "presenter" &&
               latestReadyVideoJob &&
               latestReadyVideoJob.id !== dismissedReadyJobId && (
                 <div
@@ -1276,8 +1280,8 @@ export const App: React.FC = () => {
                         display: "flex",
                         alignItems: "center",
                         gap: 12,
-                        minWidth: 0,
-                        flex: 1,
+                        minWidth: 240,
+                        flex: "1 1 260px",
                       }}
                     >
                       {latestReadyVideoJob.coverUrl && (
@@ -1466,17 +1470,17 @@ export const App: React.FC = () => {
               )}
 
             {activeTab === "studio" && (
-              <div className="panel studio-mode-switcher" style={{ marginBottom: 16 }}>
+              <div className="panel studio-mode-switcher compact-capcut" style={{ marginBottom: 10 }}>
                 <button
                   id="btn-studio-mode-clips"
                   type="button"
                   className={`studio-mode-btn ${studioSourceMode === "video_clips" ? "active" : ""}`}
                   onClick={() => setStudioSourceMode("video_clips")}
                 >
-                  <Film size={16} />
+                  <Film size={15} />
                   <div>
-                    <strong>Рендер с Видео Клипове (Всички клипове + Интериор AI)</strong>
-                    <span>Премиум БГ TTS по подразбиране (+ избор за видео с човек) • Звук двигател • Pro Color Grading</span>
+                    <strong>Видео Клипове</strong>
+                    <span>Премиум БГ TTS • Звук двигател • Pro Color Grading</span>
                   </div>
                 </button>
                 <button
@@ -1485,10 +1489,10 @@ export const App: React.FC = () => {
                   className={`studio-mode-btn ${studioSourceMode === "listing_photos" ? "active" : ""}`}
                   onClick={() => setStudioSourceMode("listing_photos")}
                 >
-                  <Clapperboard size={16} />
+                  <Clapperboard size={15} />
                   <div>
-                    <strong>Рендер със Снимки от Обявата</strong>
-                    <span>Синхронизация на външни и вътрешни снимки от обявата + БГ диктор</span>
+                    <strong>Снимки от Обява</strong>
+                    <span>Синхронизация на снимки от обявата + БГ диктор</span>
                   </div>
                 </button>
                 <button
@@ -1497,10 +1501,10 @@ export const App: React.FC = () => {
                   className={`studio-mode-btn ${studioSourceMode === "presenter_video" ? "active" : ""}`}
                   onClick={() => setStudioSourceMode("presenter_video")}
                 >
-                  <Mic size={16} />
+                  <Mic size={15} />
                   <div>
-                    <strong>Видео с Презентатор & Субтитри</strong>
-                    <span>AI БГ субтитри (Safe-Zone) • Умна обработка само при нужда • 100% Халал</span>
+                    <strong>Презентатор</strong>
+                    <span>AI БГ субтитри • Умна обработка • 100% Халал</span>
                   </div>
                 </button>
               </div>

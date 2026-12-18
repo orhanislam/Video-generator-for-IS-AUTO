@@ -1,0 +1,1446 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import {
+  ArrowLeftRight,
+  Car,
+  Check,
+  CheckCircle2,
+  Cloud,
+  Cpu,
+  Download,
+  Film,
+  Image as ImageIcon,
+  Link2,
+  Mic,
+  Pause,
+  Pencil,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  Scissors,
+  Send,
+  Sliders,
+  Sparkles,
+  Square,
+  Trash2,
+  Type,
+  Volume2,
+  Wind,
+} from "lucide-react";
+import type {
+  BrandingConfig,
+  GeminiTextModelChoice,
+  HalalAmbienceMode,
+  HalalAudioLevel,
+  PhotoShotTag,
+  PhotoZone,
+  RenderedVideoJob,
+  ScriptSegment,
+  StudioSettings,
+  TtsEngineType,
+  VideoAspectRatio,
+  VideoFramingMode,
+} from "../../shared/types";
+import type { ScriptStylePreset, SyncedTimelineSlot } from "../../shared/script-sync";
+import { formatShortZoneBadge, PHOTO_SHOT_LABELS_BG } from "../../shared/photo-shot-tags";
+import { calculateCarLeasingQuote } from "../../shared/leasing-calculator";
+import type { ClientCarListing, ClientCarPhoto } from "../api";
+import type { PendingLocalGitHubCloudJob } from "../github-cloud-render-client";
+import { downloadMediaSafely } from "../video-download";
+import {
+  CapCutCenterTimeline,
+  CapCutEditorShell,
+  type CapCutToolItem,
+} from "./CapCutEditorShell";
+
+const EXTERIOR_TAGS: Array<{ tag: PhotoShotTag; shortBg: string }> = (
+  Object.entries(PHOTO_SHOT_LABELS_BG) as Array<[PhotoShotTag, string]>
+)
+  .filter(([tag]) => tag.startsWith("ext_"))
+  .map(([tag, full]) => ({ tag, shortBg: full.replace(/^Екстериор\s*•\s*/i, "") }));
+
+const INTERIOR_TAGS: Array<{ tag: PhotoShotTag; shortBg: string }> = (
+  Object.entries(PHOTO_SHOT_LABELS_BG) as Array<[PhotoShotTag, string]>
+)
+  .filter(([tag]) => tag.startsWith("int_"))
+  .map(([tag, full]) => ({ tag, shortBg: full.replace(/^Интериор\s*•\s*/i, "") }));
+
+export interface PhotoCapCutStudioProps {
+  car: ClientCarListing;
+  allCars: ClientCarListing[];
+  settings: StudioSettings;
+  segments: ScriptSegment[];
+  slots: SyncedTimelineSlot[];
+  totalDurationSec: number;
+  currentTimeSec: number;
+  isPlaying: boolean;
+  hasSyncedVoiceAudio: boolean;
+  loadingVoicePreview: boolean;
+  selectedSlotIndex: number;
+  activeMonitorSlot: SyncedTimelineSlot | null;
+  activeMonitorPhotoSrc: string;
+  activeMonitorBadgeText: string;
+  monitorKenBurnsScale: number;
+  activeSubtitlePhrase: { startSec: number; endSec: number; words: Array<{ word: string; start: number; end: number }> } | null;
+  aspectRatio: VideoAspectRatio;
+  framingMode: VideoFramingMode;
+  targetFps: 30 | 60;
+  ttsEngine: TtsEngineType;
+  geminiVoiceName: string;
+  elevenLabsVoiceId: string;
+  branding: BrandingConfig;
+  activePreset: ScriptStylePreset;
+  loadingScript: boolean;
+  reanalyzingPhotos: boolean;
+  hasAnyManualOverrides: boolean;
+  canUndo: boolean;
+  canRedo: boolean;
+  rendering: boolean;
+  renderPct: number;
+  renderStatusMsg: string;
+  renderLocation: "cloud_24_7" | "local_device";
+  cloud24x7Ready: boolean;
+  cloudDetachedSafely: boolean;
+  pendingCloudPhotoJobs: PendingLocalGitHubCloudJob[];
+  checkingCloudNow: boolean;
+  activeJob: RenderedVideoJob | null;
+  showRenderedVideoInMonitor: boolean;
+  publishing: boolean;
+  feedback: { type: "success" | "error" | "info"; text: string } | null;
+  apiKeyDraft: string;
+  editingApiKey: boolean;
+  readyDownloadsCount: number;
+  getThumbSrc: (photo: ClientCarPhoto) => string;
+  onSwitchToClassic: () => void;
+  onSelectCar: (car: ClientCarListing) => void;
+  onSetMonitorMode: (mode: "timeline" | "rendered") => void;
+  onSeek: (timeSec: number) => void;
+  onTogglePlay: () => void;
+  onPlayWithVoice: () => void;
+  onSelectSlot: (slotIndex: number, seekToStart?: boolean) => void;
+  onPinSlotPhoto: (segmentId: string, pinKey: string, photoId: string | null) => void;
+  onShiftSlotBoundary: (segmentId: string, pinKey: string, nextShiftSec: number, opts?: { recordUndo?: boolean }) => void;
+  onSplitSlot: (segmentId: string, pinKey: string, wordCount: number) => void;
+  onMergeSlotWithNext: (segmentId: string, pinKey: string, parentKey?: string, nextParentKey?: string) => void;
+  onEditSlotClauseText: (segmentId: string, oldText: string, newText: string, parentKey?: string) => void;
+  onRemoveSlotClause: (segmentId: string, clauseText: string) => void;
+  onSetSlotBadgeOverride: (segmentId: string, pinKey: string, badge: string | null) => void;
+  onUpdatePhotoShotTag: (photo: ClientCarPhoto, nextTag: PhotoShotTag) => void;
+  onSwapPhotoZone: (photo: ClientCarPhoto) => void;
+  onTogglePhotoExclude: (photo: ClientCarPhoto) => void;
+  onReanalyzePhotosExact: () => void;
+  onRegenerateScript: (preset: ScriptStylePreset, modelOverride?: GeminiTextModelChoice) => void;
+  onAddSegment: (zone: PhotoZone) => void;
+  onSegmentTextChange: (segId: string, newText: string) => void;
+  onUndo: () => void;
+  onRedo: () => void;
+  onResetAllManualOverrides: () => void;
+  onSetAspectRatio: (ar: VideoAspectRatio) => void;
+  onSetFramingMode: (fm: VideoFramingMode) => void;
+  onSetTargetFps: (fps: 30 | 60) => void;
+  onChangeTtsEngine: (engine: TtsEngineType) => void;
+  onChangeGeminiVoice: (voice: string) => void;
+  onChangeElevenLabsVoice: (voiceId: string) => void;
+  onSetApiKeyDraft: (val: string) => void;
+  onSetEditingApiKey: (editing: boolean) => void;
+  onSaveInlineApiKey: () => void;
+  onUpdateBranding: (patch: Partial<BrandingConfig>) => void;
+  onPreviewHalalAudio: () => void;
+  onSetRenderLocation: (loc: "cloud_24_7" | "local_device") => void;
+  onCheckCloudNow: () => void;
+  onRenderVideo: () => void;
+  onCancelRender: () => void;
+  onPublishActiveJob: () => void;
+  onDeleteActiveJob?: () => void;
+  onResetStudio?: () => void;
+  onClearAllDownloads?: () => void;
+}
+
+type PhotoSheetId =
+  | "replace_photo"
+  | "text"
+  | "voice"
+  | "style"
+  | "car"
+  | "export"
+  | null;
+
+export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
+  const {
+    car,
+    allCars,
+    settings,
+    segments,
+    slots,
+    totalDurationSec,
+    currentTimeSec,
+    isPlaying,
+    hasSyncedVoiceAudio,
+    loadingVoicePreview,
+    selectedSlotIndex,
+    activeMonitorSlot,
+    activeMonitorPhotoSrc,
+    activeMonitorBadgeText,
+    monitorKenBurnsScale,
+    activeSubtitlePhrase,
+    aspectRatio,
+    framingMode,
+    targetFps,
+    ttsEngine,
+    geminiVoiceName,
+    elevenLabsVoiceId,
+    branding,
+    activePreset,
+    loadingScript,
+    reanalyzingPhotos,
+    hasAnyManualOverrides,
+    canUndo,
+    canRedo,
+    rendering,
+    renderPct,
+    renderStatusMsg,
+    renderLocation,
+    cloud24x7Ready,
+    cloudDetachedSafely,
+    pendingCloudPhotoJobs,
+    checkingCloudNow,
+    activeJob,
+    showRenderedVideoInMonitor,
+    publishing,
+    feedback,
+    apiKeyDraft,
+    editingApiKey,
+    readyDownloadsCount,
+    getThumbSrc,
+  } = props;
+
+  const [activeSheet, setActiveSheet] = useState<PhotoSheetId>(null);
+  const [explicitSelection, setExplicitSelection] = useState<boolean>(false);
+  const [photoFilter, setPhotoFilter] = useState<"all" | "exterior" | "interior">("all");
+  const [carSearch, setCarSearch] = useState<string>("");
+  const [clauseDraft, setClauseDraft] = useState<string>("");
+  const [badgeDraft, setBadgeDraft] = useState<string>("");
+  const [dragShiftInfo, setDragShiftInfo] = useState<{ idx: number; shiftSec: number } | null>(null);
+  const activeDragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      activeDragCleanupRef.current?.();
+    };
+  }, []);
+
+  const photoById = useMemo(
+    () => new Map<string, ClientCarPhoto>(car.photos.map((p) => [p.id, p])),
+    [car.photos],
+  );
+  const segmentById = useMemo(
+    () => new Map<string, ScriptSegment>(segments.map((s) => [s.id, s])),
+    [segments],
+  );
+
+  const safeIdx = slots.length > 0 ? Math.min(slots.length - 1, Math.max(0, selectedSlotIndex)) : -1;
+  const selectedSlot = safeIdx >= 0 ? slots[safeIdx] : null;
+  const nextSlot = safeIdx >= 0 && safeIdx + 1 < slots.length ? slots[safeIdx + 1] : null;
+  const selectedPhoto = selectedSlot ? photoById.get(selectedSlot.photoId) || null : null;
+  const selectedSegment = selectedSlot ? segmentById.get(selectedSlot.segmentId) || null : null;
+
+  useEffect(() => {
+    if (!selectedSlot) {
+      setClauseDraft("");
+      setBadgeDraft("");
+      return;
+    }
+    setClauseDraft(selectedSlot.spokenClause);
+    const shortDefault = selectedPhoto
+      ? formatShortZoneBadge(
+          selectedPhoto.zone,
+          selectedPhoto.shotTag,
+          selectedSlot.customBadgeBg || selectedPhoto.exactBadgeBg,
+        ).replace(/^(?:ЕКСТЕРИОР|ИНТЕРИОР)\s*•\s*/i, "")
+      : "";
+    setBadgeDraft(selectedSlot.customBadgeBg || shortDefault);
+  }, [
+    selectedSlot?.segmentId,
+    selectedSlot?.clausePinKey,
+    selectedSlot?.spokenClause,
+    selectedSlot?.photoId,
+    selectedSlot?.customBadgeBg,
+    selectedPhoto?.zone,
+    selectedPhoto?.shotTag,
+    selectedPhoto?.exactBadgeBg,
+  ]);
+
+  const leasingQuote = useMemo(() => calculateCarLeasingQuote(car), [car]);
+
+  const activePhotos = useMemo(() => car.photos.filter((p) => !p.excluded), [car.photos]);
+  const filteredPhotos = useMemo(() => {
+    const base =
+      photoFilter === "exterior"
+        ? activePhotos.filter((p) => p.zone === "exterior")
+        : photoFilter === "interior"
+          ? activePhotos.filter((p) => p.zone === "interior")
+          : activePhotos;
+    return base;
+  }, [activePhotos, photoFilter]);
+
+  const filteredCars = useMemo(() => {
+    const q = carSearch.trim().toLowerCase();
+    if (!q) return allCars.slice(0, 60);
+    return allCars
+      .filter((c) => `${c.title} ${c.priceText || ""} ${c.specs.year || ""}`.toLowerCase().includes(q))
+      .slice(0, 60);
+  }, [allCars, carSearch]);
+
+  const startBoundaryDrag = (
+    e: React.PointerEvent<HTMLDivElement>,
+    idx: number,
+    pxPerSec: number,
+    setDragLock: (locked: boolean) => void,
+  ) => {
+    e.stopPropagation();
+    e.preventDefault();
+    const slot = slots[idx];
+    if (!slot || !slot.clausePinKey) return;
+    const seg = segmentById.get(slot.segmentId);
+    const initialShift = seg?.clauseEndShiftSec?.[slot.clausePinKey] ?? 0;
+    const startX = e.clientX;
+    let lastShift = initialShift;
+    let recordedInitialUndo = false;
+
+    activeDragCleanupRef.current?.();
+    setDragLock(true);
+    setDragShiftInfo({ idx, shiftSec: initialShift });
+
+    const onMove = (ev: PointerEvent) => {
+      const dx = ev.clientX - startX;
+      const deltaSec = dx / Math.max(18, pxPerSec);
+      const nextShift = Number(Math.max(-3.0, Math.min(3.0, initialShift + deltaSec)).toFixed(2));
+      if (Math.abs(nextShift - lastShift) < 0.03) return;
+      lastShift = nextShift;
+      setDragShiftInfo({ idx, shiftSec: nextShift });
+      props.onShiftSlotBoundary(slot.segmentId, slot.clausePinKey!, nextShift, {
+        recordUndo: !recordedInitialUndo,
+      });
+      recordedInitialUndo = true;
+    };
+
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", cleanup);
+      window.removeEventListener("pointercancel", cleanup);
+      setDragLock(false);
+      setDragShiftInfo(null);
+      activeDragCleanupRef.current = null;
+    };
+
+    activeDragCleanupRef.current = cleanup;
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", cleanup);
+    window.addEventListener("pointercancel", cleanup);
+  };
+
+  // Primary Bottom Bar (CapCut clean 6-icon strip)
+  const primaryTools: CapCutToolItem[] = [
+    {
+      id: "replace_photo",
+      label: "Снимки",
+      icon: <ImageIcon size={19} />,
+      badge: activePhotos.length,
+    },
+    {
+      id: "text",
+      label: "Текст",
+      icon: <Type size={19} />,
+      badge: segments.length,
+    },
+    {
+      id: "voice",
+      label: "Глас",
+      icon: <Mic size={19} />,
+    },
+    {
+      id: "style",
+      label: "Стил",
+      icon: <Sliders size={19} />,
+    },
+    {
+      id: "car",
+      label: "Кола",
+      icon: <Car size={19} />,
+    },
+    {
+      id: "export",
+      label: "Експорт",
+      icon: <Download size={19} />,
+      accent: activeJob?.videoUrl ? "emerald" : "primary",
+    },
+  ];
+
+  // Contextual Bottom Bar when user taps a specific photo block on the timeline
+  const contextualTools: CapCutToolItem[] | null =
+    explicitSelection && selectedSlot
+      ? [
+          {
+            id: "ctx_replace",
+            label: "Смяна",
+            icon: <ImageIcon size={19} />,
+            accent: "primary",
+            onClick: () => setActiveSheet("replace_photo"),
+          },
+          {
+            id: "ctx_split",
+            label: "Раздели",
+            icon: <Scissors size={19} />,
+            disabled: !selectedSlot.splitEligible,
+            onClick: () =>
+              props.onSplitSlot(
+                selectedSlot.segmentId,
+                selectedSlot.clausePinKey || "",
+                selectedSlot.wordCount || 2,
+              ),
+          },
+          {
+            id: "ctx_merge",
+            label: "Слей",
+            icon: <Link2 size={19} />,
+            disabled: !selectedSlot.mergeEligible,
+            onClick: () =>
+              props.onMergeSlotWithNext(
+                selectedSlot.segmentId,
+                selectedSlot.clausePinKey || "",
+                selectedSlot.forcedSplitParentKey,
+                nextSlot?.forcedSplitParentKey,
+              ),
+          },
+          {
+            id: "ctx_text",
+            label: "Текст",
+            icon: <Pencil size={19} />,
+            onClick: () => setActiveSheet("text"),
+          },
+          {
+            id: "ctx_delete",
+            label: "Изтрий",
+            icon: <Trash2 size={19} />,
+            accent: "danger",
+            onClick: () => {
+              props.onRemoveSlotClause(selectedSlot.segmentId, selectedSlot.spokenClause);
+              setExplicitSelection(false);
+            },
+          },
+        ]
+      : null;
+
+  const sheetTitleMap: Record<Exclude<PhotoSheetId, null>, string> = {
+    replace_photo: selectedSlot ? `Снимка за кадър #${safeIdx + 1}` : "Снимки на автомобила",
+    text: selectedSlot ? `Текст за кадър #${safeIdx + 1} & Сценарий` : "Текст & Сценарий",
+    voice: "БГ Диктор & Натурално Аудио",
+    style: "Формат, Субтитри & Брандинг",
+    car: `Избери кола (${allCars.length})`,
+    export: "Експорт & 24/7 Облачен Рендер",
+  };
+
+  // Status banner (only shown when something needs attention: error, active render, ready video, or cloud pending)
+  const statusBanner = rendering ? (
+    <>
+      <span style={{ color: cloudDetachedSafely ? "#4ade80" : "#38bdf8", fontWeight: 700 }}>
+        {cloudDetachedSafely
+          ? `✅ В 24/7 Облака е (${renderPct}%) — можеш да затвориш Safari!`
+          : renderStatusMsg || `Рендиране (${renderPct}%)...`}
+      </span>
+      <button
+        type="button"
+        className="cc-pill-btn"
+        style={{ padding: "4px 9px", fontSize: 11, color: "#fecaca", borderColor: "rgba(239,68,68,0.45)" }}
+        onClick={props.onCancelRender}
+      >
+        <Square size={11} /> Спри
+      </button>
+    </>
+  ) : feedback ? (
+    <span
+      style={{
+        color:
+          feedback.type === "error"
+            ? "#fca5a5"
+            : feedback.type === "success"
+              ? "#4ade80"
+              : "#93c5fd",
+        fontWeight: 600,
+      }}
+    >
+      {feedback.text}
+    </span>
+  ) : pendingCloudPhotoJobs.length > 0 ? (
+    <>
+      <span style={{ color: "#38bdf8", fontWeight: 700 }}>
+        ☁️ 24/7 Облак рендира: {pendingCloudPhotoJobs[0].title}
+      </span>
+      <button
+        type="button"
+        className="cc-pill-btn"
+        style={{ padding: "4px 9px", fontSize: 11 }}
+        disabled={checkingCloudNow}
+        onClick={props.onCheckCloudNow}
+      >
+        <RefreshCw size={11} /> {checkingCloudNow ? "..." : "Провери"}
+      </button>
+    </>
+  ) : null;
+
+  // Live Video Preview Stage
+  const stage = (
+    <div
+      className={`cc-stage-frame ${aspectRatio === "16:9" ? "ratio-16-9" : ""}`}
+      onClick={() => {
+        if (!showRenderedVideoInMonitor) {
+          props.onTogglePlay();
+        }
+      }}
+    >
+      {showRenderedVideoInMonitor && activeJob?.videoUrl ? (
+        <video
+          key={activeJob.videoUrl}
+          src={activeJob.videoUrl}
+          poster={activeJob.coverUrl}
+          controls
+          playsInline
+          preload="auto"
+          onClick={(e) => e.stopPropagation()}
+          onLoadedMetadata={(e) => {
+            e.currentTarget.muted = false;
+            if (e.currentTarget.volume === 0) e.currentTarget.volume = 1;
+          }}
+        />
+      ) : activeMonitorSlot && activeMonitorPhotoSrc ? (
+        <div
+          className={`live-stage-monitor ${
+            aspectRatio === "9:16" && framingMode === "cinema_stage" ? "cinema-stage" : "full-bleed"
+          }`}
+        >
+          {aspectRatio === "9:16" && framingMode === "cinema_stage" && (
+            <img src={activeMonitorPhotoSrc} alt="" className="live-stage-blur-bg" aria-hidden="true" />
+          )}
+          <img
+            src={activeMonitorPhotoSrc}
+            alt={activeMonitorBadgeText}
+            className="live-stage-photo"
+            style={{ transform: `scale(${monitorKenBurnsScale.toFixed(4)})` }}
+          />
+          <div className="live-stage-vignette" />
+
+          <div className="live-stage-top-hud">
+            <div className="live-stage-brand-col">
+              <span className="live-stage-brand-pill">IS AUTO ВАРНА</span>
+              {branding.showPriceBadge && leasingQuote.priceBadgeText && (
+                <span className="live-stage-price-pill">{leasingQuote.priceBadgeText}</span>
+              )}
+            </div>
+            {branding.showZoneIndicator && activeMonitorBadgeText && (
+              <span className={`live-stage-zone-pill ${activeMonitorSlot.zone}`}>
+                {activeMonitorBadgeText}
+              </span>
+            )}
+          </div>
+
+          <div className="live-stage-bottom-hud">
+            {branding.showSubtitles && activeSubtitlePhrase && (
+              <div className="live-stage-subtitles">
+                {activeSubtitlePhrase.words.map((w, wi) => {
+                  const isSpokenNow =
+                    currentTimeSec >= w.start - 0.04 && currentTimeSec <= w.end + 0.08;
+                  return (
+                    <span
+                      key={`${w.start}_${wi}`}
+                      className={isSpokenNow ? "live-sub-word active" : "live-sub-word"}
+                    >
+                      {w.word}
+                    </span>
+                  );
+                })}
+              </div>
+            )}
+
+            {branding.showLeasingBar !== false && leasingQuote.hasPrice && (
+              <div className="live-stage-leasing-bar">
+                <span>20%: {leasingQuote.downPaymentValueText}</span>
+                <strong>• {leasingQuote.monthlyValueText}</strong>
+              </div>
+            )}
+          </div>
+
+          <div className={`cc-stage-play-hint ${!isPlaying ? "visible" : ""}`}>
+            <div className="cc-stage-play-badge">
+              {isPlaying ? <Pause size={22} /> : <Play size={22} style={{ marginLeft: 3 }} />}
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div className="cc-empty-stage">
+          <Film size={28} />
+          <h3>Готов за преглед</h3>
+          <p>Изберете снимки или генерирайте сценарий от долната лента.</p>
+        </div>
+      )}
+    </div>
+  );
+
+  // Floating stage chips (toggle between Live Edit and Ready Rendered Video)
+  const stageFloatingRight = (
+    <>
+      <button
+        type="button"
+        className="cc-stage-chip"
+        onClick={() => props.onSetAspectRatio(aspectRatio === "9:16" ? "16:9" : "9:16")}
+        title="Смени формата 9:16 / 16:9"
+      >
+        {aspectRatio}
+      </button>
+      {activeJob?.status === "completed" && activeJob.videoUrl && (
+        <button
+          type="button"
+          className={`cc-stage-chip ${showRenderedVideoInMonitor ? "active" : ""}`}
+          onClick={() =>
+            props.onSetMonitorMode(showRenderedVideoInMonitor ? "timeline" : "rendered")
+          }
+        >
+          {showRenderedVideoInMonitor ? "🎬 Редактор" : "✅ Готово видео"}
+        </button>
+      )}
+    </>
+  );
+
+  // CapCut Center-Playhead Multi-Track Timeline
+  const timeline = (
+    <CapCutCenterTimeline
+      durationSec={totalDurationSec}
+      currentTimeSec={currentTimeSec}
+      isPlaying={isPlaying}
+      onSeek={(t) => props.onSeek(t)}
+      timelineKey={car.id}
+      onEmptyTrackTap={() => setExplicitSelection(false)}
+      headerLeft={
+        <span>
+          Кадър <strong style={{ color: "#fff" }}>{safeIdx + 1}</strong>/{slots.length} • Плъзни с пръст
+        </span>
+      }
+      headerRight={
+        hasAnyManualOverrides ? (
+          <button
+            type="button"
+            className="cc-icon-mini-btn"
+            style={{ width: "auto", padding: "0 7px", fontSize: 10.5, color: "#fbbf24", gap: 3 }}
+            onClick={props.onResetAllManualOverrides}
+            title="Върни автоматичния AI синхрон"
+          >
+            <RotateCcw size={11} /> Авто
+          </button>
+        ) : null
+      }
+    >
+      {({ halfW, pxPerSec, setDragLock }) => (
+        <>
+          {/* Track 1: Photo Filmstrip with CapCut White Trim Handles */}
+          <div className="cc-track-row main-media">
+            {slots.map((slot, idx) => {
+              const ph = photoById.get(slot.photoId);
+              const thumb = ph ? getThumbSrc(ph) : "";
+              const left = halfW + slot.startSec * pxPerSec;
+              const dur = Math.max(0.25, slot.endSec - slot.startSec);
+              const width = Math.max(40, dur * pxPerSec - 2);
+              const isSelected = explicitSelection && idx === safeIdx;
+              const isActiveNow =
+                currentTimeSec >= slot.startSec &&
+                (currentTimeSec < slot.endSec || idx === slots.length - 1);
+              const shortBadge = ph
+                ? formatShortZoneBadge(
+                    ph.zone,
+                    ph.shotTag,
+                    slot.customBadgeBg || ph.exactBadgeBg,
+                  ).replace(/^(?:ЕКСТЕРИОР|ИНТЕРИОР)\s*•\s*/i, "")
+                : "Снимка";
+              const canDragRight =
+                slot.mergeEligible &&
+                idx + 1 < slots.length &&
+                slots[idx + 1].segmentId === slot.segmentId;
+
+              return (
+                <div
+                  key={`${slot.segmentId}_${idx}_${slot.photoId}`}
+                  data-capcut-interactive="true"
+                  className={[
+                    "cc-clip-block",
+                    `zone-${slot.zone}`,
+                    isActiveNow ? "is-active-now" : "",
+                    isSelected ? "is-selected" : "",
+                  ]
+                    .filter(Boolean)
+                    .join(" ")}
+                  style={{ left, width }}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setExplicitSelection(true);
+                    props.onSelectSlot(idx, true);
+                  }}
+                >
+                  <div className="cc-clip-inner">
+                    {thumb && <img src={thumb} alt={shortBadge} className="cc-clip-bg" />}
+                    <div className="cc-clip-scrim" />
+                    <div className="cc-clip-top">
+                      <span>#{idx + 1}</span>
+                      <span className="cc-clip-dur">{dur.toFixed(1)}s</span>
+                    </div>
+                    <div className="cc-clip-bottom">{shortBadge}</div>
+                  </div>
+
+                  {isSelected && canDragRight && (
+                    <div
+                      data-capcut-interactive="true"
+                      className={`cc-trim-handle right ${dragShiftInfo?.idx === idx ? "dragging" : ""}`}
+                      onPointerDown={(e) => startBoundaryDrag(e, idx, pxPerSec, setDragLock)}
+                      onClick={(e) => e.stopPropagation()}
+                      title="Плъзни за смяна на точния момент на преход"
+                    >
+                      {dragShiftInfo?.idx === idx && (
+                        <span className="cc-drag-pill">
+                          {dragShiftInfo.shiftSec >= 0 ? "+" : ""}
+                          {dragShiftInfo.shiftSec.toFixed(2)}s
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Track 2: Aligned Spoken Text / Subtitles */}
+          <div className="cc-track-row sub-track">
+            {slots.map((slot, idx) => {
+              const left = halfW + slot.startSec * pxPerSec;
+              const dur = Math.max(0.25, slot.endSec - slot.startSec);
+              const width = Math.max(40, dur * pxPerSec - 2);
+              const isSelected = explicitSelection && idx === safeIdx;
+              const isActiveNow =
+                currentTimeSec >= slot.startSec &&
+                (currentTimeSec < slot.endSec || idx === slots.length - 1);
+              return (
+                <div
+                  key={`speech_${slot.segmentId}_${idx}`}
+                  data-capcut-interactive="true"
+                  className={[
+                    "cc-sub-block",
+                    isActiveNow ? "is-active-now" : "",
+                    isSelected ? "is-selected" : "",
+                  ]
+                    .filter(Boolean)
+                    .join(" ")}
+                  style={{ left, width, top: 2, bottom: 2 }}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setExplicitSelection(true);
+                    props.onSelectSlot(idx, true);
+                  }}
+                >
+                  <span className="cc-sub-idx">Т{idx + 1}</span>
+                  <span className="cc-sub-text">{slot.spokenClause}</span>
+                </div>
+              );
+            })}
+          </div>
+        </>
+      )}
+    </CapCutCenterTimeline>
+  );
+
+  // Sheet Content (1 focused tool at a time!)
+  const renderSheetContent = () => {
+    if (activeSheet === "replace_photo") {
+      const isPinned = Boolean(
+        selectedSegment &&
+          selectedSlot?.clausePinKey &&
+          selectedSegment.clausePhotoOverrides?.[selectedSlot.clausePinKey],
+      );
+      return (
+        <>
+          <div className="cc-sheet-section">
+            <div className="cc-sheet-label">
+              <span>Избери снимка с 1 докосване</span>
+              <button
+                type="button"
+                className="cc-pill-btn"
+                style={{ padding: "4px 8px", fontSize: 11 }}
+                disabled={reanalyzingPhotos}
+                onClick={props.onReanalyzePhotosExact}
+              >
+                <Sparkles size={12} /> {reanalyzingPhotos ? "AI анализ..." : "AI Разпознай"}
+              </button>
+            </div>
+            <div className="cc-pill-row">
+              {(
+                [
+                  ["all", `Всички (${activePhotos.length})`],
+                  ["exterior", "🔴 Външни"],
+                  ["interior", "🔵 Интериор"],
+                ] as const
+              ).map(([id, lbl]) => (
+                <button
+                  key={id}
+                  type="button"
+                  className={`cc-pill-btn ${photoFilter === id ? "active" : ""}`}
+                  onClick={() => setPhotoFilter(id)}
+                >
+                  {lbl}
+                </button>
+              ))}
+              {isPinned && selectedSlot && (
+                <button
+                  type="button"
+                  className="cc-pill-btn"
+                  style={{ color: "#fbbf24" }}
+                  onClick={() =>
+                    props.onPinSlotPhoto(selectedSlot.segmentId, selectedSlot.clausePinKey || "", null)
+                  }
+                >
+                  <RotateCcw size={12} /> Авто AI
+                </button>
+              )}
+            </div>
+
+            <div className="cc-photo-grid">
+              {filteredPhotos.map((ph) => {
+                const src = getThumbSrc(ph);
+                const isCur = selectedSlot?.photoId === ph.id;
+                const lbl = formatShortZoneBadge(ph.zone, ph.shotTag, ph.exactBadgeBg).replace(
+                  /^(?:ЕКСТЕРИОР|ИНТЕРИОР)\s*•\s*/i,
+                  "",
+                );
+                return (
+                  <button
+                    key={ph.id}
+                    type="button"
+                    className={`cc-photo-tile ${isCur ? "selected" : ""}`}
+                    onClick={() => {
+                      if (selectedSlot) {
+                        props.onPinSlotPhoto(
+                          selectedSlot.segmentId,
+                          selectedSlot.clausePinKey || "",
+                          ph.id,
+                        );
+                      }
+                    }}
+                  >
+                    {src && <img src={src} alt={lbl} className="cc-photo-tile-img" />}
+                    {isCur && <span className="cc-photo-tile-tag">✓ Избрана</span>}
+                    <span className="cc-photo-tile-caption">
+                      {ph.zone === "interior" ? "🔵 " : "🔴 "}
+                      {lbl}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {selectedPhoto && (
+            <div className="cc-sheet-section">
+              <div className="cc-sheet-label">
+                <span>Тип на текущата снимка</span>
+                <button
+                  type="button"
+                  className="cc-pill-btn"
+                  style={{ padding: "4px 8px", fontSize: 11 }}
+                  onClick={() => props.onSwapPhotoZone(selectedPhoto)}
+                >
+                  <ArrowLeftRight size={11} />{" "}
+                  {selectedPhoto.zone === "interior" ? "Към Екстериор" : "Към Интериор"}
+                </button>
+              </div>
+              <select
+                className="cc-select"
+                value={
+                  selectedPhoto.shotTag ||
+                  (selectedPhoto.zone === "interior" ? "int_cockpit" : "ext_front_34")
+                }
+                onChange={(e) =>
+                  props.onUpdatePhotoShotTag(selectedPhoto, e.target.value as PhotoShotTag)
+                }
+              >
+                <optgroup label="🔴 Екстериор">
+                  {EXTERIOR_TAGS.map((opt) => (
+                    <option key={opt.tag} value={opt.tag}>
+                      Екстериор • {opt.shortBg}
+                    </option>
+                  ))}
+                </optgroup>
+                <optgroup label="🔵 Интериор">
+                  {INTERIOR_TAGS.map((opt) => (
+                    <option key={opt.tag} value={opt.tag}>
+                      Интериор • {opt.shortBg}
+                    </option>
+                  ))}
+                </optgroup>
+              </select>
+            </div>
+          )}
+        </>
+      );
+    }
+
+    if (activeSheet === "text") {
+      return (
+        <>
+          {selectedSlot && (
+            <div className="cc-sheet-section">
+              <div className="cc-sheet-label">
+                <span>Текст на кадър #{safeIdx + 1}</span>
+                <span style={{ color: "#fbbf24" }}>{selectedSlot.zone === "interior" ? "Интериор" : "Екстериор"}</span>
+              </div>
+              <textarea
+                className="cc-textarea"
+                rows={3}
+                value={clauseDraft}
+                onChange={(e) => setClauseDraft(e.target.value)}
+              />
+              <button
+                type="button"
+                className="cc-cta-btn emerald"
+                disabled={clauseDraft.trim() === selectedSlot.spokenClause.trim()}
+                onClick={() =>
+                  props.onEditSlotClauseText(
+                    selectedSlot.segmentId,
+                    selectedSlot.spokenClause,
+                    clauseDraft,
+                    selectedSlot.forcedSplitParentKey,
+                  )
+                }
+              >
+                <Check size={15} /> Запази текста на кадъра
+              </button>
+
+              <div className="cc-sheet-label" style={{ marginTop: 6 }}>
+                <span>Надпис горе вдясно (HUD)</span>
+              </div>
+              <div style={{ display: "flex", gap: 6 }}>
+                <input
+                  type="text"
+                  className="cc-input"
+                  value={badgeDraft}
+                  onChange={(e) => setBadgeDraft(e.target.value)}
+                  placeholder="напр. Панорамен покрив, 360° камера..."
+                />
+                <button
+                  type="button"
+                  className="cc-pill-btn active"
+                  onClick={() =>
+                    props.onSetSlotBadgeOverride(
+                      selectedSlot.segmentId,
+                      selectedSlot.clausePinKey || "",
+                      badgeDraft,
+                    )
+                  }
+                >
+                  Запази
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="cc-sheet-section">
+            <div className="cc-sheet-label">
+              <span>Нов AI сценарий (стил)</span>
+              {loadingScript && <span style={{ color: "#38bdf8" }}>Пише...</span>}
+            </div>
+            <div className="cc-pill-row">
+              {(
+                [
+                  ["dynamic_reel", "⚡ Динамичен"],
+                  ["luxury", "💎 Премиум"],
+                  ["tech_detail", "🔧 Технически"],
+                  ["fast_sale", "🔥 Бърза продажба"],
+                ] as Array<[ScriptStylePreset, string]>
+              ).map(([presetId, label]) => (
+                <button
+                  key={presetId}
+                  type="button"
+                  disabled={loadingScript}
+                  className={`cc-pill-btn ${activePreset === presetId ? "active" : ""}`}
+                  onClick={() => props.onRegenerateScript(presetId)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <div className="cc-pill-row">
+              <button
+                type="button"
+                className="cc-pill-btn"
+                onClick={() => props.onAddSegment("exterior")}
+              >
+                + Външна сцена
+              </button>
+              <button
+                type="button"
+                className="cc-pill-btn"
+                onClick={() => props.onAddSegment("interior")}
+              >
+                + Вътрешна сцена
+              </button>
+            </div>
+          </div>
+        </>
+      );
+    }
+
+    if (activeSheet === "voice") {
+      return (
+        <>
+          <div className="cc-sheet-section">
+            <div className="cc-sheet-label">
+              <span>Български диктор (TTS)</span>
+              <button
+                type="button"
+                className="cc-pill-btn active"
+                disabled={loadingVoicePreview}
+                onClick={props.onPlayWithVoice}
+              >
+                <Volume2 size={13} /> {loadingVoicePreview ? "Синтез..." : "Чуй гласа"}
+              </button>
+            </div>
+            <select
+              className="cc-select"
+              value={ttsEngine}
+              onChange={(e) => props.onChangeTtsEngine(e.target.value as TtsEngineType)}
+            >
+              <option value="gemini_studio">Google AI Studio — Charon (Препоръчан)</option>
+              <option value="elevenlabs">ElevenLabs v2 — Adam</option>
+              <option value="google_free">Борислав Neural (Без ключ)</option>
+              <option value="google_cloud">Google Cloud TTS</option>
+            </select>
+
+            {ttsEngine === "gemini_studio" && (
+              <select
+                className="cc-select"
+                value={geminiVoiceName}
+                onChange={(e) => props.onChangeGeminiVoice(e.target.value)}
+              >
+                <option value="Charon">Charon (Дълбок мъжки)</option>
+                <option value="Orus">Orus (Плътен рекламен)</option>
+                <option value="Fenrir">Fenrir (Енергичен)</option>
+                <option value="Puck">Puck (Динамичен)</option>
+                <option value="Kore">Kore (Женски ясен)</option>
+                <option value="Aoede">Aoede (Женски топъл)</option>
+              </select>
+            )}
+
+            {ttsEngine === "elevenlabs" && (
+              <select
+                className="cc-select"
+                value={elevenLabsVoiceId}
+                onChange={(e) => props.onChangeElevenLabsVoice(e.target.value)}
+              >
+                <option value="pNInz6obpgDQGcFmaJgB">Adam (Дълбок реалистичен)</option>
+                <option value="nPczCjzI2devNBz1zQrb">Brian (Кинематографичен)</option>
+                <option value="onwK4e9ZLuTAKqWW03F9">Daniel (Авторитетен)</option>
+              </select>
+            )}
+
+            {(ttsEngine === "gemini_studio" || ttsEngine === "elevenlabs" || ttsEngine === "google_cloud") &&
+              (!(
+                (ttsEngine === "gemini_studio" && settings.hasGeminiApiKey) ||
+                (ttsEngine === "elevenlabs" && settings.hasElevenLabsApiKey) ||
+                (ttsEngine === "google_cloud" && settings.hasGoogleCloudTtsApiKey)
+              ) ||
+                editingApiKey) && (
+                <div style={{ display: "flex", gap: 6 }}>
+                  <input
+                    type="password"
+                    className="cc-input"
+                    placeholder={ttsEngine === "elevenlabs" ? "sk_..." : "AIzaSy..."}
+                    value={apiKeyDraft}
+                    onChange={(e) => props.onSetApiKeyDraft(e.target.value)}
+                  />
+                  <button type="button" className="cc-pill-btn active" onClick={props.onSaveInlineApiKey}>
+                    Запази
+                  </button>
+                </div>
+              )}
+          </div>
+
+          <div className="cc-sheet-section">
+            <div className="cc-sheet-label">
+              <span style={{ color: "#34d399", display: "inline-flex", alignItems: "center", gap: 5 }}>
+                <Wind size={13} /> Халал натурално аудио (0% музика)
+              </span>
+              <button type="button" className="cc-pill-btn" onClick={props.onPreviewHalalAudio}>
+                <Volume2 size={12} /> Пример
+              </button>
+            </div>
+            <label className="cc-toggle-row">
+              <span>Натурални SFX (камера, врата, въздух)</span>
+              <input
+                type="checkbox"
+                checked={branding.halalSfxEnabled !== false}
+                onChange={(e) => props.onUpdateBranding({ halalSfxEnabled: e.target.checked })}
+              />
+            </label>
+            <select
+              className="cc-select"
+              value={branding.halalAmbienceMode || "outdoor_breeze"}
+              onChange={(e) =>
+                props.onUpdateBranding({ halalAmbienceMode: e.target.value as HalalAmbienceMode })
+              }
+            >
+              <option value="auto">🤖 Автоматично (Вън ↔ Салон)</option>
+              <option value="outdoor_breeze">Лек външен вятър</option>
+              <option value="gentle_rain">Тих природен дъжд</option>
+              <option value="cabin_air">Тих въздух в купето</option>
+              <option value="none">Без фонов шум</option>
+            </select>
+            <div className="cc-pill-row">
+              {(
+                [
+                  ["subtle", "Деликатно"],
+                  ["medium", "Умерено"],
+                ] as Array<[HalalAudioLevel, string]>
+              ).map(([lvl, label]) => (
+                <button
+                  key={lvl}
+                  type="button"
+                  className={`cc-pill-btn ${(branding.halalAmbienceLevel || "subtle") === lvl ? "active" : ""}`}
+                  onClick={() => props.onUpdateBranding({ halalAmbienceLevel: lvl, halalSfxLevel: lvl })}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </>
+      );
+    }
+
+    if (activeSheet === "style") {
+      return (
+        <>
+          <div className="cc-sheet-section">
+            <div className="cc-sheet-label">Формат & Кадриране</div>
+            <div className="cc-pill-row">
+              <button
+                type="button"
+                className={`cc-pill-btn ${aspectRatio === "9:16" ? "active" : ""}`}
+                onClick={() => props.onSetAspectRatio("9:16")}
+              >
+                9:16 TikTok / Reels
+              </button>
+              <button
+                type="button"
+                className={`cc-pill-btn ${aspectRatio === "16:9" ? "active" : ""}`}
+                onClick={() => props.onSetAspectRatio("16:9")}
+              >
+                16:9 YouTube
+              </button>
+            </div>
+            {aspectRatio === "9:16" && (
+              <div className="cc-pill-row">
+                <button
+                  type="button"
+                  className={`cc-pill-btn ${framingMode === "cinema_stage" ? "active" : ""}`}
+                  onClick={() => props.onSetFramingMode("cinema_stage")}
+                >
+                  Цяла кола (Cinema Stage)
+                </button>
+                <button
+                  type="button"
+                  className={`cc-pill-btn ${framingMode === "full_bleed_pan" ? "active" : ""}`}
+                  onClick={() => props.onSetFramingMode("full_bleed_pan")}
+                >
+                  Пълен екран (Pan)
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="cc-sheet-section">
+            <div className="cc-sheet-label">Елементи върху видеото</div>
+            <label className="cc-toggle-row">
+              <span>Динамични БГ субтитри</span>
+              <input
+                type="checkbox"
+                checked={branding.showSubtitles}
+                onChange={(e) => props.onUpdateBranding({ showSubtitles: e.target.checked })}
+              />
+            </label>
+            <label className="cc-toggle-row">
+              <span>Цена и ДДС бадж</span>
+              <input
+                type="checkbox"
+                checked={branding.showPriceBadge}
+                onChange={(e) => props.onUpdateBranding({ showPriceBadge: e.target.checked })}
+              />
+            </label>
+            <label className="cc-toggle-row">
+              <span>Лизинг лента (20% + месечна)</span>
+              <input
+                type="checkbox"
+                checked={branding.showLeasingBar !== false}
+                onChange={(e) => props.onUpdateBranding({ showLeasingBar: e.target.checked })}
+              />
+            </label>
+            <label className="cc-toggle-row">
+              <span>Горен индикатор (Екстериор / Интериор)</span>
+              <input
+                type="checkbox"
+                checked={branding.showZoneIndicator}
+                onChange={(e) => props.onUpdateBranding({ showZoneIndicator: e.target.checked })}
+              />
+            </label>
+          </div>
+        </>
+      );
+    }
+
+    if (activeSheet === "car") {
+      return (
+        <div className="cc-sheet-section">
+          <input
+            type="text"
+            className="cc-input"
+            placeholder="Търси автомобил (BMW, Mercedes, 2022)..."
+            value={carSearch}
+            onChange={(e) => setCarSearch(e.target.value)}
+          />
+          <div className="cc-car-list">
+            {filteredCars.map((c) => {
+              const cover = c.photos.find((p) => p.zone === "exterior" && !p.excluded) || c.photos[0];
+              return (
+                <button
+                  key={c.id}
+                  type="button"
+                  disabled={rendering}
+                  className={`cc-car-item ${c.id === car.id ? "selected" : ""}`}
+                  onClick={() => {
+                    props.onSelectCar(c);
+                    setActiveSheet(null);
+                  }}
+                >
+                  {cover && (
+                    <img
+                      src={cover.localPreviewUrl || cover.url}
+                      alt=""
+                      className="cc-car-thumb"
+                    />
+                  )}
+                  <div className="cc-car-info">
+                    <div className="cc-car-name">{c.title}</div>
+                    <div className="cc-car-price">
+                      {c.priceText} {c.specs.year ? `• ${c.specs.year} г.` : ""}
+                    </div>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      );
+    }
+
+    if (activeSheet === "export") {
+      return (
+        <>
+          <div className="cc-sheet-section">
+            <div className="cc-sheet-label">Качество & FPS</div>
+            <div className="cc-pill-row">
+              <button
+                type="button"
+                className={`cc-pill-btn ${targetFps === 60 ? "active" : ""}`}
+                disabled={rendering}
+                onClick={() => props.onSetTargetFps(60)}
+              >
+                ⚡ 60 FPS (Най-гладко)
+              </button>
+              <button
+                type="button"
+                className={`cc-pill-btn ${targetFps === 30 ? "active" : ""}`}
+                disabled={rendering}
+                onClick={() => props.onSetTargetFps(30)}
+              >
+                30 FPS Standard
+              </button>
+            </div>
+          </div>
+
+          {cloud24x7Ready && (
+            <div className="cc-sheet-section">
+              <div className="cc-sheet-label">Къде да се рендира</div>
+              <div className="cc-pill-row">
+                <button
+                  type="button"
+                  className={`cc-pill-btn ${renderLocation === "cloud_24_7" ? "active" : ""}`}
+                  disabled={rendering}
+                  onClick={() => props.onSetRenderLocation("cloud_24_7")}
+                >
+                  <Cloud size={13} /> 24/7 Облак (може да заключиш телефона)
+                </button>
+                <button
+                  type="button"
+                  className={`cc-pill-btn ${renderLocation === "local_device" ? "active" : ""}`}
+                  disabled={rendering}
+                  onClick={() => props.onSetRenderLocation("local_device")}
+                >
+                  <Cpu size={13} /> На устройството (~15s)
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="cc-sheet-section">
+            <button
+              type="button"
+              className="cc-cta-btn"
+              disabled={rendering || segments.length === 0}
+              onClick={props.onRenderVideo}
+            >
+              {renderLocation === "cloud_24_7" && cloud24x7Ready ? <Cloud size={16} /> : <Film size={16} />}
+              {rendering
+                ? `Рендиране (${renderPct}%)...`
+                : renderLocation === "cloud_24_7" && cloud24x7Ready
+                  ? `Рендирай в 24/7 Облака (${targetFps} FPS)`
+                  : `Рендирай 1080p • ${targetFps} FPS`}
+            </button>
+
+            {rendering && (
+              <button type="button" className="cc-cta-btn danger" onClick={props.onCancelRender}>
+                <Square size={14} />{" "}
+                {cloudDetachedSafely ? "Затвори изчакването (облакът продължава)" : "Спри рендирането"}
+              </button>
+            )}
+          </div>
+
+          {activeJob?.status === "completed" && activeJob.videoUrl && (
+            <div className="cc-sheet-section">
+              <div className="cc-sheet-label" style={{ color: "#4ade80" }}>
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                  <CheckCircle2 size={14} /> Готово видео ({activeJob.durationSec.toFixed(1)}s)
+                </span>
+              </div>
+              <button
+                type="button"
+                className="cc-cta-btn emerald"
+                onClick={(e) =>
+                  void downloadMediaSafely(
+                    {
+                      kind: "video",
+                      jobId: activeJob.id,
+                      url: activeJob.videoUrl,
+                      ext: activeJob.videoMimeType?.includes("webm") ? "webm" : "mp4",
+                      mimeType: activeJob.videoMimeType,
+                      fileName: `IS_AUTO_${car.title || car.id}`,
+                    },
+                    e,
+                  )
+                }
+              >
+                <Download size={15} /> Изтегли {activeJob.videoMimeType?.includes("webm") ? "WEBM" : "MP4"}
+              </button>
+              <button
+                type="button"
+                className="cc-cta-btn secondary"
+                disabled={publishing || Boolean(activeJob.uploadPostPublished)}
+                onClick={props.onPublishActiveJob}
+              >
+                <Send size={14} />{" "}
+                {activeJob.uploadPostPublished
+                  ? "Качено в социалните мрежи"
+                  : publishing
+                    ? "Качване..."
+                    : "Публикувай (Upload-Post)"}
+              </button>
+              {props.onDeleteActiveJob && (
+                <button type="button" className="cc-cta-btn danger" onClick={props.onDeleteActiveJob}>
+                  <Trash2 size={14} /> Изтрий това видео
+                </button>
+              )}
+            </div>
+          )}
+
+          <div className="cc-sheet-section">
+            <div style={{ display: "flex", gap: 6 }}>
+              {props.onResetStudio && (
+                <button
+                  type="button"
+                  className="cc-cta-btn secondary"
+                  style={{ fontSize: 12, padding: "8px 10px" }}
+                  onClick={props.onResetStudio}
+                >
+                  <RotateCcw size={13} /> Нулирай
+                </button>
+              )}
+              {props.onClearAllDownloads && readyDownloadsCount > 0 && (
+                <button
+                  type="button"
+                  className="cc-cta-btn danger"
+                  style={{ fontSize: 12, padding: "8px 10px" }}
+                  onClick={props.onClearAllDownloads}
+                >
+                  <Trash2 size={13} /> Изчисти ({readyDownloadsCount})
+                </button>
+              )}
+            </div>
+          </div>
+        </>
+      );
+    }
+
+    return null;
+  };
+
+  return (
+    <CapCutEditorShell
+      title={car.title}
+      subtitle={car.priceText}
+      onTitleClick={() => setActiveSheet(activeSheet === "car" ? null : "car")}
+      qualityPill={`1080p • ${targetFps}`}
+      onQualityClick={() => setActiveSheet("export")}
+      exportLabel={rendering ? `${renderPct}%` : "Експорт"}
+      exportBusy={rendering}
+      exportProgress={renderPct}
+      exportDisabled={segments.length === 0}
+      onExportClick={() => setActiveSheet("export")}
+      onSwitchToClassic={props.onSwitchToClassic}
+      statusBanner={statusBanner}
+      stage={stage}
+      stageFloatingRight={stageFloatingRight}
+      transport={{
+        currentTimeSec,
+        durationSec: totalDurationSec,
+        isPlaying,
+        onTogglePlay: props.onTogglePlay,
+        canUndo,
+        canRedo,
+        onUndo: props.onUndo,
+        onRedo: props.onRedo,
+        extraLeft: (
+          <button
+            type="button"
+            className="cc-stage-chip"
+            style={{ height: 26, fontSize: 11 }}
+            disabled={loadingVoicePreview}
+            onClick={props.onPlayWithVoice}
+            title="Пусни прегледа с българския диктор"
+          >
+            <Volume2 size={12} />{" "}
+            {loadingVoicePreview ? "..." : hasSyncedVoiceAudio ? "С глас" : "Глас"}
+          </button>
+        ),
+      }}
+      timeline={timeline}
+      primaryTools={primaryTools}
+      contextualTools={contextualTools}
+      selectionLabel={selectedSlot ? `Кадър #${safeIdx + 1}` : undefined}
+      onClearSelection={() => setExplicitSelection(false)}
+      activeSheetId={activeSheet}
+      activeSheetTitle={activeSheet ? sheetTitleMap[activeSheet] : undefined}
+      onSelectSheet={(id) => setActiveSheet(id as PhotoSheetId)}
+      sheetContent={renderSheetContent()}
+    />
+  );
+};

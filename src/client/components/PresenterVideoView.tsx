@@ -69,6 +69,8 @@ import {
   type PresenterRenderResult,
 } from "../presenter-video-client";
 import { downloadMediaSafely } from "../video-download";
+import { CapCutClassicBanner, useStudioUiMode } from "./CapCutEditorShell";
+import { PresenterCapCutStudio } from "./PresenterCapCutStudio";
 import { SubtitleTimelineEditor } from "./SubtitleTimelineEditor";
 
 interface PresenterVideoViewProps {
@@ -173,6 +175,7 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
   onJobCompleted,
   onNotify,
 }) => {
+  const [uiMode, setUiMode] = useStudioUiMode();
   const [runtimeMode, setRuntimeMode] = useState<"node_server" | "static_cloud">(
     detectInitialRuntimeMode,
   );
@@ -815,7 +818,7 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
     if (sourceUrl && !rendering) {
       drawOverlayAtTime(getAuthoritativePreviewTimeSec(), { force: true });
     }
-  }, [sourceUrl, cues, callouts, options, showSafeZoneGuide, rendering, drawOverlayAtTime, getAuthoritativePreviewTimeSec]);
+  }, [sourceUrl, cues, callouts, options, showSafeZoneGuide, rendering, uiMode, drawOverlayAtTime, getAuthoritativePreviewTimeSec]);
 
   // Video element lifecycle (iOS Safari load/seek recovery, rVFC frame-lock, and 60fps overlay loop)
   useEffect(() => {
@@ -999,6 +1002,7 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
   }, [
     sourceUrl,
     rendering,
+    uiMode,
     drawOverlayAtTime,
     flushVideoSeek,
     getAuthoritativePreviewTimeSec,
@@ -1762,8 +1766,125 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
 
   const dropzoneDisabled = uploading || rendering;
 
+  if (uiMode === "capcut") {
+    return (
+      <>
+        <input
+          ref={fileInputRef}
+          type="file"
+          disabled={dropzoneDisabled}
+          accept="video/mp4,video/quicktime,video/webm,video/*,.mp4,.mov,.m4v,.webm"
+          style={{ display: "none" }}
+          onChange={(e) => {
+            if (dropzoneDisabled) {
+              e.currentTarget.value = "";
+              return;
+            }
+            const f = e.target.files?.[0];
+            if (f) void handleVideoFileChosen(f);
+            e.currentTarget.value = "";
+          }}
+        />
+        <input
+          ref={srtInputRef}
+          type="file"
+          accept=".srt,text/plain"
+          style={{ display: "none" }}
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            if (f) void handleImportSrtFile(f);
+            e.currentTarget.value = "";
+          }}
+        />
+        <PresenterCapCutStudio
+          runtimeMode={runtimeMode}
+          renderLocation={renderLocation}
+          sourceUrl={sourceUrl}
+          filename={filename}
+          uploading={uploading}
+          diagnostics={activeDiagnostics}
+          inventory={inventory}
+          options={options}
+          cues={cues}
+          selectedCueId={selectedCueId}
+          activeCueId={activeCueId}
+          callouts={callouts}
+          waveformPeaks={waveformPeaks}
+          effectiveDurationSec={effectiveDurationSec}
+          currentTime={currentTime}
+          isPlaying={isPlaying}
+          showSafeZoneGuide={showSafeZoneGuide}
+          syncOffsetSec={syncOffsetSec}
+          cuesNeuralAligned={cuesNeuralAligned}
+          hasManualTimingEdits={hasManualTimingEdits}
+          hasUsableGeminiKey={hasUsableGeminiKey}
+          transcribing={transcribing}
+          transcribeStatus={transcribeStatus}
+          transcribeModel={transcribeModel}
+          aligningNeural={aligningNeural}
+          alignStatus={alignStatus}
+          rendering={rendering}
+          renderProgress={renderProgress}
+          renderStage={renderStage}
+          renderResult={renderResult}
+          activeCloudJob={activeCloudJob}
+          canPip={canPip}
+          pipActive={pipActive}
+          errorMsg={errorMsg}
+          inlineGeminiKey={inlineGeminiKey}
+          savingKey={savingKey}
+          canUndo={cueUndoStack.length > 0}
+          canRedo={cueRedoStack.length > 0}
+          outputSpecLabelBg={outputSpec.labelBg}
+          outputFps={outputSpec.fps}
+          videoRef={videoRef}
+          overlayCanvasRef={overlayCanvasRef}
+          onSwitchToClassic={() => setUiMode("classic")}
+          onPickVideoFile={() => {
+            if (!dropzoneDisabled) fileInputRef.current?.click();
+          }}
+          onPickSrtFile={() => srtInputRef.current?.click()}
+          onSelectLinkedCar={handleSelectLinkedCar}
+          onSetOptions={setOptions}
+          onSetShowSafeZoneGuide={setShowSafeZoneGuide}
+          onTogglePlay={togglePlay}
+          onSeek={handleTimelineSeek}
+          onScrubEnd={finishScrub}
+          onSelectCue={setSelectedCueId}
+          onCuesChange={handleTimelineCuesChange}
+          onCalloutsChange={setCallouts}
+          onAddCueAtTime={(t) => handleAddManualCue(t)}
+          onDeleteCue={handleDeleteCue}
+          onEditCueText={handleCueTextChange}
+          onAddCallout={handleAddCallout}
+          onUndo={handleUndoCues}
+          onRedo={handleRedoCues}
+          onAutoTranscribe={() => void handleAutoTranscribe()}
+          onNeuralAlign={() => void handleNeuralAlignCues()}
+          onApplyGlossary={handleApplyGlossaryAll}
+          onDownloadSrt={handleDownloadSrt}
+          onShiftSync={handleShiftSubtitlesSync}
+          onResetSync={handleResetSubtitlesSync}
+          onSetInlineGeminiKey={setInlineGeminiKey}
+          onSaveInlineGeminiKey={() => void handleSaveInlineGeminiKey()}
+          onSetRenderLocation={setRenderLocation}
+          onStartRender={() => void handleStartRender()}
+          onCancelRender={handleCancelRender}
+          onTogglePip={() => void handleTogglePip()}
+          onDismissCloudMonitor={handleDismissCloudMonitor}
+          onReportError={setErrorMsg}
+        />
+      </>
+    );
+  }
+
   return (
-    <div className="presenter-studio-root">
+    <>
+      <CapCutClassicBanner
+        studioName="Презентатор & Субтитри"
+        onSwitchToCapCut={() => setUiMode("capcut")}
+      />
+      <div className="presenter-studio-root">
       {/* Header Banner */}
       <div className="panel presenter-header-panel">
         <div className="presenter-header-top">
@@ -3122,5 +3243,6 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
         </div>
       )}
     </div>
+    </>
   );
 };
