@@ -189,11 +189,12 @@ async function runTests() {
   assert.equal(hdr, "RIFF");
   console.log("✔ Test 5 passed: Salafi Halal natural SFX & ambience DSP verified (aperiodic, non-musical, sample-exact, zero clipping)");
 
-  // 6. 9:16 TikTok right-sidebar safe zone: down payment ("20% ПЪРВОНАЧАЛНА") and monthly installment
-  // must stay strictly centered and clear of TikTok's Heart/Like/Comment buttons (x >= 900).
+  // 6. Strict Zoom-Aware 9:16 TikTok / Reels / Shorts Safe-Zone pixel audit:
+  // Top bar (Y < 330), Left 20:9 zoom crop (X < 132), Right TikTok buttons (X > 830 for lower HUD Y >= 900),
+  // and Bottom @username / caption / nav bar (Y > 1290) MUST have ZERO bright HUD/text pixels!
   const dummyPhotoCanvas = createCanvas(800, 600);
   const dctx = dummyPhotoCanvas.getContext("2d");
-  dctx.fillStyle = "#222732";
+  dctx.fillStyle = "#161920";
   dctx.fillRect(0, 0, 800, 600);
   const dummyImg = await loadImage(dummyPhotoCanvas.toBuffer("image/png"));
 
@@ -207,7 +208,7 @@ async function runTests() {
       ctx: fctx,
       W: 1080,
       H: 1920,
-      t: 1.0,
+      t: 1.2,
       shots: [
         {
           slide: {
@@ -234,13 +235,29 @@ async function runTests() {
           segmentLabel: "Екстериор",
         },
       ],
-      phrases: [],
+      phrases: [
+        {
+          startSec: 0,
+          endSec: 4,
+          words: [
+            { word: "Уникален", start: 0.0, end: 0.6, zone: "exterior", segmentId: "seg_1" },
+            { word: "BMW", start: 0.6, end: 1.0, zone: "exterior", segmentId: "seg_1" },
+            { word: "740d", start: 1.0, end: 1.5, zone: "exterior", segmentId: "seg_1" },
+            { word: "xDrive", start: 1.5, end: 2.0, zone: "exterior", segmentId: "seg_1" },
+            { word: "с", start: 2.0, end: 2.2, zone: "exterior", segmentId: "seg_1" },
+            { word: "гарантиран", start: 2.2, end: 2.9, zone: "exterior", segmentId: "seg_1" },
+            { word: "произход", start: 2.9, end: 3.5, zone: "exterior", segmentId: "seg_1" },
+            { word: "и", start: 3.5, end: 3.7, zone: "exterior", segmentId: "seg_1" },
+            { word: "лизинг", start: 3.7, end: 4.0, zone: "exterior", segmentId: "seg_1" },
+          ],
+        },
+      ],
       car: {
         id: "test_car",
         externalId: "test_car",
         source: "mobile_bg",
         sourceUrl: "",
-        title: "BMW 740 d/xDrive",
+        title: "BMW 740 d/xDrive M-Sport Individual",
         priceEur: testCase.priceEur,
         priceText: testCase.priceText,
         vatNote: testCase.vatNote,
@@ -280,8 +297,8 @@ async function runTests() {
         phone: "0899 266 666",
         showPriceBadge: true,
         showSpecsBar: true,
-        showZoneIndicator: false,
-        showSubtitles: false,
+        showZoneIndicator: true,
+        showSubtitles: true,
         showLeasingBar: true,
         accentColor: "#e62e3d",
       },
@@ -290,35 +307,65 @@ async function runTests() {
     });
 
     const data = fctx.getImageData(0, 0, 1080, 1920).data;
-    let maxRowAX = 0;
-    let maxRowBX = 0;
-    for (let y = 1110; y <= 1158; y++) {
-      for (let x = 100; x <= 975; x++) {
+
+    // Helper: count pixels clearly brighter than the dark ambient backdrop (lum > 75 or vivid crimson/green HUD)
+    const countBrightPixels = (x0: number, y0: number, x1: number, y1: number) => {
+      let count = 0;
+      for (let y = y0; y <= y1; y++) {
+        for (let x = x0; x <= x1; x++) {
+          const idx = (y * 1080 + x) * 4;
+          const r = data[idx];
+          const g = data[idx + 1];
+          const b = data[idx + 2];
+          const lum = (r + g + b) / 3;
+          if (lum > 75 || r > 120 || g > 120) count++;
+        }
+      }
+      return count;
+    };
+
+    // 6a. Forbidden TOP TikTok bar (Y = 0..329): ZERO HUD pixels
+    const topForbidden = countBrightPixels(0, 0, 1079, 329);
+    assert.equal(topForbidden, 0, `${testCase.label}: found ${topForbidden} bright pixels in TikTok TOP bar (Y < 330)`);
+
+    // 6b. Forbidden BOTTOM TikTok caption/menu bar (Y = 1291..1919): ZERO HUD/subtitle pixels
+    const bottomForbidden = countBrightPixels(0, 1291, 1079, 1919);
+    assert.equal(bottomForbidden, 0, `${testCase.label}: found ${bottomForbidden} bright pixels in TikTok BOTTOM zone (Y > 1290)`);
+
+    // 6c. Forbidden LEFT 20:9 zoom-crop strip (X = 0..131): ZERO HUD pixels
+    const leftForbidden = countBrightPixels(0, 0, 131, 1919);
+    assert.equal(leftForbidden, 0, `${testCase.label}: found ${leftForbidden} bright pixels in TikTok LEFT crop zone (X < 132)`);
+
+    // 6d. Forbidden RIGHT TikTok Like/Comment/Bookmark/Share column for ALL lower HUD (price, contact, leasing, subtitles: Y = 900..1290, X = 831..1079): ZERO HUD pixels
+    const rightLowerForbidden = countBrightPixels(831, 900, 1079, 1290);
+    assert.equal(
+      rightLowerForbidden,
+      0,
+      `${testCase.label}: found ${rightLowerForbidden} bright pixels in TikTok RIGHT buttons zone (X > 830, Y >= 900)`,
+    );
+
+    // 6e. Forbidden RIGHT 20:9 zoom-crop strip in header (X = 949..1079, Y = 330..899): ZERO HUD pixels
+    const rightHeaderForbidden = countBrightPixels(949, 330, 1079, 899);
+    assert.equal(
+      rightHeaderForbidden,
+      0,
+      `${testCase.label}: found ${rightHeaderForbidden} bright pixels in TikTok RIGHT header crop zone (X > 948)`,
+    );
+
+    // 6f. Positive check: confirm leasing green text AND subtitles actually rendered cleanly INSIDE the safe corridor!
+    let leasingGreenCount = 0;
+    for (let y = 1036; y <= 1094; y++) {
+      for (let x = 132; x <= 830; x++) {
         const idx = (y * 1080 + x) * 4;
-        const lum = (data[idx] + data[idx + 1] + data[idx + 2]) / 3;
-        if (lum > 110 && x > maxRowAX) maxRowAX = x;
+        if (data[idx + 1] > 150 && data[idx + 1] > data[idx] + 40) leasingGreenCount++;
       }
     }
-    for (let y = 1180; y <= 1222; y++) {
-      for (let x = 100; x <= 975; x++) {
-        const idx = (y * 1080 + x) * 4;
-        const r = data[idx];
-        const g = data[idx + 1];
-        if (g > 150 && g > r + 40 && x > maxRowBX) maxRowBX = x;
-      }
-    }
-    assert.ok(maxRowAX > 540, `${testCase.label}: expected down payment text to render past center`);
-    assert.ok(
-      maxRowAX <= 864,
-      `${testCase.label}: down payment text reached x=${maxRowAX}, overlapping TikTok Heart zone (x>=900)`,
-    );
-    assert.ok(maxRowBX > 540, `${testCase.label}: expected monthly installment text to render past center`);
-    assert.ok(
-      maxRowBX <= 864,
-      `${testCase.label}: monthly installment text reached x=${maxRowBX}, overlapping TikTok Like/Comment zone (x>=900)`,
-    );
+    assert.ok(leasingGreenCount > 200, `${testCase.label}: expected monthly installment text inside safe corridor X=132..830, Y=1036..1094`);
+
+    const subtitleBright = countBrightPixels(132, 1110, 830, 1288);
+    assert.ok(subtitleBright > 500, `${testCase.label}: expected karaoke subtitles inside safe corridor X=132..830, Y=1110..1288`);
   }
-  console.log("✔ Test 6 passed: 9:16 down payment & monthly installment HUD stays strictly clear of TikTok right-side buttons (x <= 864)");
+  console.log("✔ Test 6 passed: 9:16 Photo Slideshow HUD, Leasing & Subtitles strictly inside Zoom-Aware TikTok Safe Zone (Y=330..1290, X=132..830 lower / 132..948 top)");
 }
 
 runTests().catch((err) => {

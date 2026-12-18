@@ -506,63 +506,96 @@ function drawSubtitles(
   maxWidth: number,
   fontSize: number,
   accent: string,
+  maxBottomY?: number,
 ): void {
   ctx.save();
-  ctx.font = `900 ${fontSize}px ${FONT_STACK}`;
   ctx.textBaseline = "middle";
 
   const indexedWords = phrase.words.map((w, idx) => ({ w, idx }));
-  const lines: Array<Array<{ w: WordTiming; idx: number }>> = [];
-  let cur: Array<{ w: WordTiming; idx: number }> = [];
-  let curW = 0;
-  const spaceW = ctx.measureText(" ").width * 1.18;
 
-  for (const item of indexedWords) {
-    const ww = ctx.measureText(item.w.word).width;
-    if (cur.length > 0 && curW + spaceW + ww > maxWidth) {
-      lines.push(cur);
-      cur = [item];
-      curW = ww;
-    } else {
-      cur.push(item);
-      curW += (cur.length > 1 ? spaceW : 0) + ww;
+  const layoutAtFont = (px: number) => {
+    ctx.font = `900 ${px}px ${FONT_STACK}`;
+    const spW = ctx.measureText(" ").width * 1.18;
+    const builtLines: Array<Array<{ w: WordTiming; idx: number }>> = [];
+    let cur: Array<{ w: WordTiming; idx: number }> = [];
+    let curW = 0;
+
+    for (const item of indexedWords) {
+      const ww = ctx.measureText(item.w.word).width;
+      if (cur.length > 0 && curW + spW + ww > maxWidth) {
+        builtLines.push(cur);
+        cur = [item];
+        curW = ww;
+      } else {
+        cur.push(item);
+        curW += (cur.length > 1 ? spW : 0) + ww;
+      }
     }
-  }
-  if (cur.length > 0) lines.push(cur);
+    if (cur.length > 0) builtLines.push(cur);
 
-  const lh = fontSize * 1.32;
-  const boxH = lines.length * lh + 30;
-  let widest = 0;
-  for (const ln of lines) {
-    const lw = ln.reduce(
-      (s, it, idx) => s + ctx.measureText(it.w.word).width + (idx > 0 ? spaceW : 0),
-      0,
-    );
-    if (lw > widest) widest = lw;
-  }
-  const boxW = Math.min(maxWidth + 52, widest + 56);
+    let widest = 0;
+    for (const ln of builtLines) {
+      const lw = ln.reduce(
+        (s, it, idx) => s + ctx.measureText(it.w.word).width + (idx > 0 ? spW : 0),
+        0,
+      );
+      if (lw > widest) widest = lw;
+    }
+    const lh = px * 1.3;
+    const bh = builtLines.length * lh + 22;
+    return { lines: builtLines, spaceW: spW, widest, lh, boxH: bh };
+  };
 
-  drawRoundedRect(ctx, centerX - boxW / 2, topY, boxW, boxH, 22);
-  ctx.fillStyle = "rgba(8, 10, 15, 0.88)";
+  let curFontSize = fontSize;
+  let layout = layoutAtFont(curFontSize);
+  while (
+    curFontSize > 22 &&
+    (layout.widest > maxWidth ||
+      (maxBottomY !== undefined && topY + layout.boxH > maxBottomY))
+  ) {
+    curFontSize -= 2;
+    layout = layoutAtFont(curFontSize);
+  }
+
+  ctx.font = `900 ${curFontSize}px ${FONT_STACK}`;
+  const { lines, spaceW, widest, lh, boxH } = layout;
+  const drawTopY =
+    maxBottomY !== undefined && topY + boxH > maxBottomY
+      ? Math.max(topY - 24, maxBottomY - boxH)
+      : topY;
+  const boxW = Math.min(maxWidth + 44, widest + 44);
+
+  drawRoundedRect(ctx, centerX - boxW / 2, drawTopY, boxW, boxH, 18);
+  ctx.fillStyle = "rgba(8, 10, 15, 0.92)";
   ctx.fill();
-  ctx.strokeStyle = "rgba(255, 255, 255, 0.20)";
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.22)";
   ctx.lineWidth = 2;
   ctx.stroke();
 
-  const outlineW = Math.max(4, Math.round(fontSize * 0.14));
+  const outlineW = Math.max(3.5, Math.round(curFontSize * 0.13));
+  const maxInnerW = boxW - 24;
 
   lines.forEach((ln, lineIdx) => {
-    const lw = ln.reduce(
+    const rawLw = ln.reduce(
       (s, it, idx) => s + ctx.measureText(it.w.word).width + (idx > 0 ? spaceW : 0),
       0,
     );
-    let x = centerX - lw / 2;
-    const yMid = topY + 15 + lineIdx * lh + lh / 2;
+    const scaleX = rawLw > maxInnerW ? maxInnerW / rawLw : 1;
+    let x = centerX - (rawLw * scaleX) / 2;
+    const yMid = drawTopY + 11 + lineIdx * lh + lh / 2;
     for (const item of ln) {
-      const ww = ctx.measureText(item.w.word).width;
+      const rawWw = ctx.measureText(item.w.word).width;
+      const ww = rawWw * scaleX;
       const active = item.idx === activeWordIndex;
       if (active) {
-        drawRoundedRect(ctx, x - 9, yMid - fontSize * 0.62, ww + 18, fontSize * 1.24, 12);
+        drawRoundedRect(
+          ctx,
+          x - 8,
+          yMid - curFontSize * 0.58,
+          ww + 16,
+          curFontSize * 1.16,
+          10,
+        );
         ctx.fillStyle = accent;
         ctx.fill();
       }
@@ -570,10 +603,10 @@ function drawSubtitles(
       ctx.strokeStyle = "rgba(0, 0, 0, 0.92)";
       ctx.lineWidth = outlineW;
       ctx.lineJoin = "round";
-      ctx.strokeText(item.w.word, x, yMid);
+      ctx.strokeText(item.w.word, x, yMid, ww);
       ctx.fillStyle = "#ffffff";
-      ctx.fillText(item.w.word, x, yMid);
-      x += ww + spaceW;
+      ctx.fillText(item.w.word, x, yMid, ww);
+      x += ww + spaceW * scaleX;
     }
   });
 
@@ -638,21 +671,28 @@ function renderBrowserFrame(params: {
   const shortTitle = car.title.split("/").slice(0, 2).join(" • ").trim();
 
   if (isVertical) {
-    // 100% Symmetrically Centered Vertical Column (W = 1080 -> colLeft = 84, colRight = 996, colW = 912, centerX = 540)
-    const colLeft = 84;
-    const colRight = W - colLeft; // 996
-    const colW = colRight - colLeft; // 912
-    const colCenterX = W / 2; // 540
+    // Strict Zoom-Aware TikTok / Reels / Shorts Safe-Zone (1080×1920):
+    // - Top bar clear: Y >= 330 (clears Dynamic Island + Following/For You + Search)
+    // - Left/Right zoom-crop clear: X = 132..948 for header (Y < 640)
+    // - Right TikTok button column clear: X = 132..830 (width = 698, center = 481) for all text below Y >= 640
+    // - Bottom @username / caption / nav clear: Y <= 1290
+    const colLeft = 132;
+    const headerRight = W - colLeft; // 948
+    const headerW = headerRight - colLeft; // 816
+    const headerCenterX = W / 2; // 540
+    const lowerRight = 830;
+    const lowerW = lowerRight - colLeft; // 698
+    const lowerCenterX = Math.round((colLeft + lowerRight) / 2); // 481
 
-    const emblemWidth = drawIsAutoEmblem(ctx, colLeft, 246, 1.1, accent);
+    const emblemWidth = drawIsAutoEmblem(ctx, colLeft, 332, 0.96, accent);
 
     if (branding.showZoneIndicator) {
-      const maxBadgeW = Math.min(614, colW - emblemWidth - 14);
-      fitFontSize(ctx, zoneTagText, maxBadgeW - 34, 21, 15, 800);
+      const maxBadgeW = Math.min(548, headerW - emblemWidth - 12);
+      fitFontSize(ctx, zoneTagText, maxBadgeW - 28, 19, 14, 800);
       const measuredW = ctx.measureText(zoneTagText).width;
-      const zw = Math.min(maxBadgeW, Math.max(220, measuredW + 36));
-      const zx = colRight - zw;
-      drawRoundedRect(ctx, zx, 248, zw, 52, 14);
+      const zw = Math.min(maxBadgeW, Math.max(200, measuredW + 32));
+      const zx = headerRight - zw;
+      drawRoundedRect(ctx, zx, 334, zw, 46, 13);
       ctx.fillStyle =
         shot.zone === "interior" ? "rgba(22, 27, 40, 0.94)" : "rgba(230, 46, 61, 0.94)";
       ctx.fill();
@@ -663,33 +703,33 @@ function renderBrowserFrame(params: {
       ctx.fillStyle = "#ffffff";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(zoneTagText, zx + zw / 2, 274, zw - 22);
+      ctx.fillText(zoneTagText, zx + zw / 2, 357, zw - 20);
     }
 
-    // Large mobile-readable Car Title (centered cleanly over the main frame)
-    let titleFontPx = shortTitle.length > 34 ? 42 : 48;
+    // Large mobile-readable Car Title (centered cleanly inside X = 132..948, Y >= 388)
+    let titleFontPx = shortTitle.length > 34 ? 36 : 40;
     ctx.font = `900 ${titleFontPx}px ${FONT_STACK}`;
-    let titleLines = wrapLines(ctx, shortTitle, colW, 2);
-    while (titleFontPx > 38 && titleLines.some((ln) => ctx.measureText(ln).width > colW)) {
+    let titleLines = wrapLines(ctx, shortTitle, headerW, 2);
+    while (titleFontPx > 32 && titleLines.some((ln) => ctx.measureText(ln).width > headerW)) {
       titleFontPx -= 2;
       ctx.font = `900 ${titleFontPx}px ${FONT_STACK}`;
-      titleLines = wrapLines(ctx, shortTitle, colW, 2);
+      titleLines = wrapLines(ctx, shortTitle, headerW, 2);
     }
-    const titleStepY = titleFontPx + 6;
+    const titleStepY = titleFontPx + 5;
     ctx.textAlign = "center";
     ctx.textBaseline = "top";
     titleLines.forEach((line, idx) => {
-      const ty = 314 + idx * titleStepY;
+      const ty = 388 + idx * titleStepY;
       ctx.lineJoin = "round";
-      ctx.lineWidth = 6;
+      ctx.lineWidth = 5;
       ctx.strokeStyle = "rgba(0, 0, 0, 0.85)";
-      ctx.strokeText(line, colCenterX, ty);
+      ctx.strokeText(line, headerCenterX, ty);
       ctx.fillStyle = "#ffffff";
-      ctx.fillText(line, colCenterX, ty);
+      ctx.fillText(line, headerCenterX, ty);
     });
 
-    const afterTitleY = 314 + Math.max(1, titleLines.length) * titleStepY + 8;
-    let stageTopY = afterTitleY + 10;
+    const afterTitleY = 388 + Math.max(1, titleLines.length) * titleStepY + 6;
+    let stageTopY = afterTitleY + 8;
 
     if (branding.showSpecsBar) {
       const specItems = [
@@ -700,26 +740,26 @@ function renderBrowserFrame(params: {
       ].filter(Boolean);
       const specLine = specItems.join("  •  ");
       if (specLine) {
-        drawRoundedRect(ctx, colLeft, afterTitleY, colW, 48, 13);
+        drawRoundedRect(ctx, colLeft, afterTitleY, headerW, 40, 12);
         ctx.fillStyle = "rgba(13, 16, 24, 0.92)";
         ctx.fill();
         ctx.strokeStyle = "rgba(255,255,255,0.20)";
-        ctx.lineWidth = 1.6;
+        ctx.lineWidth = 1.5;
         ctx.stroke();
-        fitFontSize(ctx, specLine, colW - 32, 26, 18, 800);
+        fitFontSize(ctx, specLine, headerW - 28, 22, 16, 800);
         ctx.fillStyle = "#f3f4f6";
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
-        ctx.fillText(specLine, colCenterX, afterTitleY + 24, colW - 28);
-        stageTopY = afterTitleY + 58;
+        ctx.fillText(specLine, headerCenterX, afterTitleY + 20, headerW - 24);
+        stageTopY = afterTitleY + 48;
       }
     }
 
-    // 100% Uncropped Whole-Photo Cinema Stage centered symmetrically at x = 540 (x = 84..996)
+    // 100% Uncropped Whole-Photo Cinema Stage centered symmetrically at x = 540 (x = 132..948, y = stageTopY..894)
     const areaX = colLeft;
     const areaY = stageTopY;
-    const areaW = colW;
-    const areaH = Math.max(410, 996 - stageTopY);
+    const areaW = headerW;
+    const areaH = Math.max(340, 894 - stageTopY);
 
     if (isFading && prevShot) {
       drawUncroppedCinemaPhotoCard(
@@ -758,9 +798,9 @@ function renderBrowserFrame(params: {
       );
     }
 
-    // Row 1: Bold Crimson Final Price Pill (+ БЕЗ ДДС / ОСВОБОДЕН ОТ ДДС) + Phone & Full Bulgarian Address Pill (y = 1006..1084)
-    const row1Y = 1006;
-    const row1H = 78;
+    // Row 1: Bold Crimson Final Price Pill + Phone & Address Pill (y = 904..968, strictly X = 132..830 clear of TikTok right buttons!)
+    const row1Y = 904;
+    const row1H = 64;
     let curX = colLeft;
     const contactText = `${branding.phone} • ${bgAddress}`;
 
@@ -769,112 +809,105 @@ function renderBrowserFrame(params: {
       const topLabel = isExclVat ? quote.netPriceSubText : quote.hasPrice ? "КРАЙНА ЦЕНА" : "";
       const mainLabel = isExclVat ? `КРАЙНА: ${quote.finalPriceValueText}` : quote.priceBadgeText;
       const isLongPriceBadge = mainLabel.length > 18;
-      const maxPricePillW = isExclVat ? 500 : isLongPriceBadge ? 476 : 426;
+      const maxPricePillW = isExclVat ? 390 : isLongPriceBadge ? 372 : 340;
       const pricePx = fitFontSize(
         ctx,
         mainLabel,
-        maxPricePillW - 28,
-        isLongPriceBadge ? 31 : 36,
-        22,
+        maxPricePillW - 24,
+        isLongPriceBadge ? 26 : 30,
+        19,
         900,
       );
       ctx.font = `900 ${pricePx}px ${FONT_STACK}`;
       const mainW = ctx.measureText(mainLabel).width;
-      const subTargetPx = topLabel ? fitFontSize(ctx, topLabel, maxPricePillW - 28, 19, 14, 800) : 16;
+      const subTargetPx = topLabel ? fitFontSize(ctx, topLabel, maxPricePillW - 24, 16, 12, 800) : 14;
       ctx.font = `800 ${subTargetPx}px ${FONT_STACK}`;
       const topW = topLabel ? ctx.measureText(topLabel).width : 0;
-      const pw = Math.min(maxPricePillW, Math.max(250, Math.max(mainW, topW) + 36));
-      drawRoundedRect(ctx, curX, row1Y, pw, row1H, 16);
+      const pw = Math.min(maxPricePillW, Math.max(210, Math.max(mainW, topW) + 28));
+      drawRoundedRect(ctx, curX, row1Y, pw, row1H, 14);
       ctx.fillStyle = accent;
       ctx.fill();
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
       if (topLabel) {
-        const subPx = fitFontSize(ctx, topLabel, pw - 22, 19, 14, 800);
+        const subPx = fitFontSize(ctx, topLabel, pw - 18, 16, 12, 800);
         ctx.font = `800 ${subPx}px ${FONT_STACK}`;
         ctx.fillStyle = "rgba(255, 255, 255, 0.94)";
-        ctx.fillText(topLabel, curX + pw / 2, row1Y + 21);
+        ctx.fillText(topLabel, curX + pw / 2, row1Y + 18);
         ctx.font = `900 ${pricePx}px ${FONT_STACK}`;
         ctx.fillStyle = "#ffffff";
-        ctx.fillText(mainLabel, curX + pw / 2, row1Y + 54);
+        ctx.fillText(mainLabel, curX + pw / 2, row1Y + 45);
       } else {
         ctx.font = `900 ${pricePx}px ${FONT_STACK}`;
         ctx.fillStyle = "#ffffff";
         ctx.fillText(mainLabel, curX + pw / 2, row1Y + row1H / 2);
       }
-      curX += pw + 10;
+      curX += pw + 8;
     }
 
-    const contactW = colRight - curX;
-    if (contactW > 200) {
-      drawRoundedRect(ctx, curX, row1Y, contactW, row1H, 16);
+    const contactW = lowerRight - curX;
+    if (contactW > 170) {
+      drawRoundedRect(ctx, curX, row1Y, contactW, row1H, 14);
       ctx.fillStyle = "rgba(11, 14, 22, 0.92)";
       ctx.fill();
       ctx.strokeStyle = "rgba(255, 255, 255, 0.22)";
-      ctx.lineWidth = 1.6;
+      ctx.lineWidth = 1.5;
       ctx.stroke();
-      fitFontSize(ctx, contactText, contactW - 22, 23, 15, 800);
+      fitFontSize(ctx, contactText, contactW - 18, 20, 13, 800);
       ctx.fillStyle = "#fde68a";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(contactText, curX + contactW / 2, row1Y + row1H / 2);
+      ctx.fillText(contactText, curX + contactW / 2, row1Y + row1H / 2, contactW - 14);
     }
 
-    // Row 2: Large Two-Row Leasing Calculator Box (y = 1094..1246) — NEVER displays "с ДДС" next to installments.
-    // Both label+value pairs use the full TikTok-safe horizontal corridor (x = 108..856, centerX = 482, width = 748)
-    // so numbers are huge & readable while staying strictly clear of TikTok right icons (x >= 900).
+    // Row 2: Two-Row Leasing Calculator Box (y = 976..1100, strictly X = 132..830, centerX = 481)
     if (branding.showLeasingBar !== false && quote.hasPrice) {
-      const barY = 1094;
-      const barH = 152;
-      const leasingSafeLeftX = colLeft + 24; // 108
-      const leasingSafeRightX = Math.min(colRight - 140, 856); // 856
-      const leasingSafeCenterX = Math.round((leasingSafeLeftX + leasingSafeRightX) / 2); // 482
-      const leasingSafeMaxW = Math.max(520, leasingSafeRightX - leasingSafeLeftX); // 748
+      const barY = 976;
+      const barH = 124;
+      const leasingSafeMaxW = lowerW - 32; // 666 (strictly inside X = 132..830)
 
-      drawRoundedRect(ctx, colLeft, barY, colW, barH, 17);
+      drawRoundedRect(ctx, colLeft, barY, lowerW, barH, 15);
       ctx.fillStyle = "rgba(10, 13, 21, 0.94)";
       ctx.fill();
       ctx.strokeStyle = "rgba(255, 255, 255, 0.24)";
-      ctx.lineWidth = 1.8;
+      ctx.lineWidth = 1.6;
       ctx.stroke();
 
-      // Sub-Row A: 20% Down Payment (strictly clear of TikTok Like/Heart icon on the right)
       drawCenteredLeasingRow({
         ctx,
-        centerX: leasingSafeCenterX,
-        y: barY + 38,
+        centerX: lowerCenterX,
+        y: barY + 30,
         maxWidth: leasingSafeMaxW,
         label: "20% ПЪРВОНАЧАЛНА:",
         value: quote.downPaymentValueText,
         labelColor: "#e5e7eb",
         valueColor: "#ffffff",
-        labelMaxPx: 25,
-        valueMaxPx: 40,
+        labelMaxPx: 22,
+        valueMaxPx: 34,
       });
 
-      // Sub-Row B: Highlighted Monthly Installment (strictly clear of TikTok Like/Comment icons on the right)
-      drawRoundedRect(ctx, colLeft + 10, barY + 75, colW - 20, 66, 13);
+      drawRoundedRect(ctx, colLeft + 8, barY + 60, lowerW - 16, 56, 12);
       ctx.fillStyle = "rgba(16, 185, 129, 0.19)";
       ctx.fill();
       ctx.strokeStyle = "rgba(74, 222, 128, 0.56)";
-      ctx.lineWidth = 1.8;
+      ctx.lineWidth = 1.6;
       ctx.stroke();
 
       drawCenteredLeasingRow({
         ctx,
-        centerX: leasingSafeCenterX,
-        y: barY + 108,
+        centerX: lowerCenterX,
+        y: barY + 88,
         maxWidth: leasingSafeMaxW,
         label: `МЕСЕЧНА ВНОСКА (${quote.termMonths} М.):`,
         value: quote.monthlyValueText,
         labelColor: "#bbf7d0",
         valueColor: "#4ade80",
-        labelMaxPx: 25,
-        valueMaxPx: 42,
+        labelMaxPx: 22,
+        valueMaxPx: 36,
       });
     }
 
-    // Row 3: Centered Synchronized Karaoke Subtitles (y = 1258..1402, centerX = 540, clear of right-side Comment icon)
+    // Row 3: Synchronized Karaoke Subtitles strictly inside X = 132..830 and Y = 1114..1286 (<= 1290 TikTok bottom safe limit!)
     if (branding.showSubtitles) {
       const sel = selectActiveSubtitlePhraseAndWord(phrases, t);
       if (sel) {
@@ -882,11 +915,12 @@ function renderBrowserFrame(params: {
           ctx,
           sel.phrase,
           sel.activeWordIndex,
-          colCenterX,
-          1258,
-          colW - 220,
-          44,
+          lowerCenterX,
+          1114,
+          lowerW - 56,
+          36,
           accent,
+          1286,
         );
       }
     }
@@ -1031,52 +1065,53 @@ function renderBrowserCoverFrame(params: {
   ctx.fillRect(0, 0, W, H);
 
   if (isVertical) {
-    // 100% Symmetrically Centered Vertical Column (x = 84..996, colW = 912, centerX = 540)
-    const colLeft = 84;
-    const colW = W - colLeft * 2; // 912
-    const colCenterX = W / 2; // 540
+    // Strict Zoom-Aware TikTok / Reels / Shorts Safe Zone (1080×1920):
+    // Top Y >= 330, Header X = 132..948, Lower text/cards X = 132..830, Bottom Y <= 1290
+    const colLeft = 132;
+    const headerW = W - colLeft * 2; // 816
+    const headerCenterX = W / 2; // 540
+    const lowerRight = 830;
+    const lowerW = lowerRight - colLeft; // 698
+    const lowerCenterX = Math.round((colLeft + lowerRight) / 2); // 481
 
-    drawIsAutoEmblem(ctx, colLeft, 246, 1.14, accent);
+    drawIsAutoEmblem(ctx, colLeft, 332, 0.98, accent);
 
     const shortTitle = car.title.split("/").slice(0, 2).join(" • ").trim();
-    let coverTitlePx = shortTitle.length > 34 ? 44 : 50;
+    let coverTitlePx = shortTitle.length > 34 ? 36 : 42;
     ctx.font = `900 ${coverTitlePx}px ${FONT_STACK}`;
-    const lines = wrapLines(ctx, shortTitle, colW, 2);
-    const coverStepY = coverTitlePx + 6;
+    const lines = wrapLines(ctx, shortTitle, headerW, 2);
+    const coverStepY = coverTitlePx + 5;
     ctx.textAlign = "center";
     ctx.textBaseline = "top";
     lines.forEach((ln, i) => {
-      const ty = 310 + i * coverStepY;
+      const ty = 390 + i * coverStepY;
       ctx.lineJoin = "round";
-      ctx.lineWidth = 6;
+      ctx.lineWidth = 5;
       ctx.strokeStyle = "rgba(0, 0, 0, 0.85)";
-      ctx.strokeText(ln, colCenterX, ty);
+      ctx.strokeText(ln, headerCenterX, ty);
       ctx.fillStyle = "#ffffff";
-      ctx.fillText(ln, colCenterX, ty);
+      ctx.fillText(ln, headerCenterX, ty);
     });
 
-    const stageTop = 310 + Math.max(1, lines.length) * coverStepY + 12;
-    drawUncroppedCinemaPhotoCard(ctx, heroSlide.img, colLeft, stageTop, colW, 1002 - stageTop, 0.5, 0, 1, true);
+    const stageTop = 390 + Math.max(1, lines.length) * coverStepY + 10;
+    drawUncroppedCinemaPhotoCard(ctx, heroSlide.img, colLeft, stageTop, headerW, Math.max(340, 894 - stageTop), 0.5, 0, 1, true);
 
     if (quote.priceBadgeText) {
       const priceLabel = `${quote.priceBadgeText}  •  ЛИЗИНГ`;
-      fitFontSize(ctx, priceLabel, colW - 36, 42, 26, 900);
-      drawRoundedRect(ctx, colLeft, 1016, colW, 78, 18);
+      fitFontSize(ctx, priceLabel, lowerW - 28, 36, 22, 900);
+      drawRoundedRect(ctx, colLeft, 906, lowerW, 66, 16);
       ctx.fillStyle = accent;
       ctx.fill();
       ctx.fillStyle = "#ffffff";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(priceLabel, colCenterX, 1055, colW - 28);
+      ctx.fillText(priceLabel, lowerCenterX, 939, lowerW - 22);
     }
 
     if (branding.showLeasingBar !== false && quote.hasPrice) {
-      const barY = 1106;
-      const coverLeasingSafeLeftX = colLeft + 24;
-      const coverLeasingSafeRightX = Math.min(colLeft + colW - 140, 856);
-      const coverLeasingCenterX = Math.round((coverLeasingSafeLeftX + coverLeasingSafeRightX) / 2);
-      const coverLeasingMaxW = Math.max(520, coverLeasingSafeRightX - coverLeasingSafeLeftX);
-      drawRoundedRect(ctx, colLeft, barY, colW, 138, 17);
+      const barY = 982;
+      const coverLeasingMaxW = lowerW - 32; // 666 (strictly inside X = 132..830)
+      drawRoundedRect(ctx, colLeft, barY, lowerW, 124, 15);
       ctx.fillStyle = "rgba(10, 13, 21, 0.94)";
       ctx.fill();
       ctx.strokeStyle = "rgba(74, 222, 128, 0.56)";
@@ -1084,16 +1119,16 @@ function renderBrowserCoverFrame(params: {
       ctx.stroke();
 
       const coverDownText = `${quote.downPaymentShortLabel}: ${quote.downPaymentValueText}`;
-      fitFontSize(ctx, coverDownText, coverLeasingMaxW, 31, 21, 800);
+      fitFontSize(ctx, coverDownText, coverLeasingMaxW, 28, 19, 800);
       ctx.fillStyle = "#fde047";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(coverDownText, coverLeasingCenterX, barY + 40, coverLeasingMaxW);
+      ctx.fillText(coverDownText, lowerCenterX, barY + 36, coverLeasingMaxW);
 
       const coverMonthlyText = `МЕСЕЧНА ВНОСКА: ${quote.monthlyValueText}`;
-      fitFontSize(ctx, coverMonthlyText, coverLeasingMaxW, 40, 26, 900);
+      fitFontSize(ctx, coverMonthlyText, coverLeasingMaxW, 34, 22, 900);
       ctx.fillStyle = "#4ade80";
-      ctx.fillText(coverMonthlyText, coverLeasingCenterX, barY + 96, coverLeasingMaxW);
+      ctx.fillText(coverMonthlyText, lowerCenterX, barY + 86, coverLeasingMaxW);
     }
 
     const specsSummary = [
@@ -1105,19 +1140,19 @@ function renderBrowserCoverFrame(params: {
       .filter(Boolean)
       .join("  •  ");
     if (specsSummary) {
-      fitFontSize(ctx, specsSummary, colW - 24, 26, 18, 800);
+      fitFontSize(ctx, specsSummary, lowerW - 20, 24, 16, 800);
       ctx.fillStyle = "#f3f4f6";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(specsSummary, colCenterX, 1278, colW);
+      ctx.fillText(specsSummary, lowerCenterX, 1144, lowerW - 16);
     }
 
     const footerContact = `${branding.phone} • ${bgAddress}`;
-    fitFontSize(ctx, footerContact, colW - 24, 25, 18, 700);
+    fitFontSize(ctx, footerContact, lowerW - 20, 23, 16, 700);
     ctx.fillStyle = "#fde68a";
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    ctx.fillText(footerContact, colCenterX, 1326, colW);
+    ctx.fillText(footerContact, lowerCenterX, 1190, lowerW - 16);
   } else {
     drawIsAutoEmblem(ctx, 56, 38, 1.18, accent);
     drawUncroppedCinemaPhotoCard(ctx, heroSlide.img, 180, 118, W - 360, 720, 0.5, 0, 1, true);

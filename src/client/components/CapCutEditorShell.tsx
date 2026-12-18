@@ -816,3 +816,30 @@ export const CapCutClassicBanner: React.FC<{
     </button>
   </div>
 );
+
+/**
+ * Visual Zoom-Aware TikTok / Reels / Shorts Safe-Zone guide (1080×1920):
+ * - Top bar (Following/For You/Search): 0..17.2% (Y < 330px)
+ * - Right buttons (Avatar/Like/Comment/Save/Share + 20:9 zoom crop): right 23.15% below 33.3% (X > 830px, Y >= 640px)
+ * - Left 20:9 zoom-crop safety margin: left 12.2% (X < 132px)
+ * - Bottom @username / caption / audio / nav bar: bottom 32.8% (Y > 1290px)
+ */
+export const TikTokSafeZoneOverlay: React.FC = () => (
+  <div className="cc-tiktok-safe-overlay" aria-hidden="true">
+    <div className="cc-tt-zone cc-tt-top">
+      <span className="cc-tt-label">TikTok горен бар</span>
+    </div>
+    <div className="cc-tt-zone cc-tt-left" />
+    <div className="cc-tt-zone cc-tt-right">
+      <span className="cc-tt-icon">♡</span>
+      <span className="cc-tt-icon">💬</span>
+      <span className="cc-tt-icon">🔖</span>
+      <span className="cc-tt-icon">↗</span>
+    </div>
+    <div className="cc-tt-zone cc-tt-bottom">
+      <span className="cc-tt-label">TikTok описание, бутони и меню</span>
+    </div>
+    <div className="cc-tt-safe-badge">✓ TikTok Safe</div>
+  </div>
+);
+

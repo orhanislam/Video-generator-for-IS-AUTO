@@ -44,6 +44,7 @@ import { downloadMediaSafely } from "../video-download";
 import {
   CapCutCenterTimeline,
   CapCutEditorShell,
+  TikTokSafeZoneOverlay,
   formatCapCutTime,
   type CapCutToolItem,
 } from "./CapCutEditorShell";
@@ -612,6 +613,9 @@ export const PresenterCapCutStudio: React.FC<PresenterCapCutStudioProps> = (prop
             </div>
           </div>
         </>
+      )}
+      {showSafeZoneGuide && showRenderedMonitor && options.aspectRatio === "9:16" && (
+        <TikTokSafeZoneOverlay />
       )}
     </div>
   );

@@ -2962,9 +2962,11 @@ export function drawPresenterOverlayFrame(params: DrawPresenterOverlayParams): v
     const sy = height / 1920;
     ctx.save();
     ctx.fillStyle = "rgba(239, 68, 68, 0.24)";
-    ctx.fillRect(0, 0, width, 240 * sy);
+    ctx.fillRect(0, 0, width, 330 * sy);
     ctx.fillRect(0, 1290 * sy, width, (1920 - 1290) * sy);
     ctx.fillRect(830 * sx, 640 * sy, (1080 - 830) * sx, (1290 - 640) * sy);
+    ctx.fillStyle = "rgba(251, 191, 36, 0.12)";
+    ctx.fillRect(0, 330 * sy, 132 * sx, (1290 - 330) * sy);
 
     ctx.strokeStyle = "rgba(34, 197, 94, 0.75)";
     ctx.lineWidth = Math.max(2, 2.5 * sx);
@@ -2976,8 +2978,8 @@ export function drawPresenterOverlayFrame(params: DrawPresenterOverlayParams): v
     ctx.fillStyle = "rgba(255, 255, 255, 0.9)";
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    ctx.fillText("TikTok / Reels UI (ЗАБРАНЕНО)", width / 2, 120 * sy);
-    ctx.fillText("Описание / Хаштагове (ЗАБРАНЕНО)", width / 2, 1580 * sy);
+    ctx.fillText("TikTok / Reels горен бар (ЗАБРАНЕНО)", width / 2, 165 * sy);
+    ctx.fillText("Описание / Хаштагове / Меню (ЗАБРАНЕНО)", width / 2, 1580 * sy);
     ctx.restore();
   }
 

@@ -56,6 +56,7 @@ import { downloadMediaSafely } from "../video-download";
 import {
   CapCutCenterTimeline,
   CapCutEditorShell,
+  TikTokSafeZoneOverlay,
   type CapCutToolItem,
 } from "./CapCutEditorShell";
 
@@ -253,6 +254,7 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
   const [selectedSegIdx, setSelectedSegIdx] = useState<number | null>(null);
   const [carSearch, setCarSearch] = useState<string>("");
   const [showRenderedMonitor, setShowRenderedMonitor] = useState<boolean>(false);
+  const [showSafeZoneGuide, setShowSafeZoneGuide] = useState<boolean>(false);
 
   const stageVideoRef = useRef<HTMLVideoElement | null>(null);
   const activeClipUrlRef = useRef<{ clipId: string; url: string } | null>(null);
@@ -706,11 +708,22 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
             </div>
           </div>
         )}
+        {showSafeZoneGuide && <TikTokSafeZoneOverlay />}
       </div>
     );
 
   const stageFloatingRight = (
     <>
+      {includedClipsCount > 0 && (
+        <button
+          type="button"
+          className={`cc-stage-chip ${showSafeZoneGuide ? "active" : ""}`}
+          onClick={() => setShowSafeZoneGuide((v) => !v)}
+          title="Покажи TikTok / Reels бутони и безопасна зона"
+        >
+          📐 TikTok
+        </button>
+      )}
       {includedClipsCount > 0 && timeline.segments.length > 0 && (
         <button
           type="button"

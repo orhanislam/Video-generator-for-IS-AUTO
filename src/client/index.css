@@ -5386,14 +5386,14 @@ a {
 
 .full-player-hud-top {
   position: absolute;
-  top: 10px;
-  left: 10px;
-  right: 10px;
+  top: 17.2%;
+  left: 12.2%;
+  right: 12.2%;
   z-index: 5;
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 6px;
+  gap: 5px;
   pointer-events: none;
 }
 
@@ -5410,24 +5410,24 @@ a {
 
 .full-player-brand-pill {
   align-self: flex-start;
-  font-size: 10px;
+  font-size: 9px;
   font-weight: 900;
   letter-spacing: 0.08em;
-  padding: 2px 7px;
+  padding: 2px 6px;
   border-radius: 5px;
   background: rgba(220, 38, 38, 0.92);
   color: #fff;
 }
 
 .full-player-zone-pill {
-  font-size: 10px;
+  font-size: 9px;
   font-weight: 700;
-  padding: 3px 8px;
+  padding: 2px 7px;
   border-radius: 999px;
-  background: rgba(8, 10, 16, 0.72);
+  background: rgba(8, 10, 16, 0.76);
   border: 1px solid rgba(255, 255, 255, 0.22);
   color: #fff;
-  max-width: 190px;
+  max-width: 155px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -5439,9 +5439,9 @@ a {
 
 .full-player-shot-pill {
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: 9.5px;
   font-weight: 800;
-  padding: 2px 7px;
+  padding: 2px 6px;
   border-radius: 999px;
   background: rgba(8, 10, 16, 0.78);
   border: 1px solid rgba(255, 255, 255, 0.22);
@@ -5450,9 +5450,9 @@ a {
 
 .full-player-speed-hud {
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: 9.5px;
   font-weight: 800;
-  padding: 2px 7px;
+  padding: 2px 6px;
   border-radius: 999px;
   color: #fff;
 }
@@ -5467,14 +5467,14 @@ a {
 
 .full-player-subtitles {
   position: absolute;
-  left: 12px;
-  right: 12px;
-  bottom: 24px;
+  left: 12.2%;
+  right: 23.2%;
+  bottom: 33%;
   z-index: 6;
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
-  gap: 5px;
+  gap: 4px;
   pointer-events: none;
   text-align: center;
   transform: translateZ(0);
@@ -5482,11 +5482,11 @@ a {
 }
 
 .full-player-sub-word {
-  padding: 2px 6px;
-  border-radius: 6px;
-  background: rgba(7, 9, 14, 0.72);
+  padding: 2px 5px;
+  border-radius: 5px;
+  background: rgba(7, 9, 14, 0.78);
   color: #ffffff;
-  font-size: 14px;
+  font-size: 12px;
   font-weight: 900;
   letter-spacing: 0.01em;
   text-shadow: 0 2px 6px rgba(0, 0, 0, 0.9);
@@ -5496,7 +5496,7 @@ a {
 .full-player-sub-word.active {
   background: #dc2626;
   color: #fffbeb;
-  transform: scale(1.09);
+  transform: scale(1.07);
 }
 
 .full-player-center-play {
@@ -5553,8 +5553,8 @@ a {
   align-items: center;
   justify-content: center;
   text-align: center;
-  padding: 20px;
-  gap: 8px;
+  padding: 18% 23.2% 33.2% 12.2%;
+  gap: 6px;
 }
 
 .full-player-outro-brand {
@@ -7984,57 +7984,59 @@ a {
 
 .live-stage-top-hud {
   position: absolute;
-  top: 10px;
-  left: 10px;
-  right: 10px;
+  top: 17.2%;
+  left: 12.2%;
+  right: 12.2%;
   z-index: 4;
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 8px;
+  gap: 5px;
   pointer-events: none;
 }
 
 .live-stage-brand-col {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  max-width: 52%;
+  gap: 3px;
+  max-width: 50%;
 }
 
 .live-stage-brand-pill {
   display: inline-flex;
   align-self: flex-start;
-  padding: 3px 7px;
-  border-radius: 5px;
+  padding: 2px 5px;
+  border-radius: 4px;
   background: rgba(220, 38, 38, 0.92);
   color: #ffffff;
-  font-size: 9.5px;
+  font-size: 8.5px;
   font-weight: 900;
   letter-spacing: 0.04em;
+  white-space: nowrap;
 }
 
 .live-stage-price-pill {
   display: inline-flex;
   align-self: flex-start;
-  padding: 3px 7px;
-  border-radius: 5px;
-  background: rgba(9, 12, 20, 0.82);
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: rgba(9, 12, 20, 0.84);
   border: 1px solid rgba(255, 255, 255, 0.22);
   color: #ffffff;
-  font-size: 10px;
+  font-size: 8.5px;
   font-weight: 800;
+  white-space: nowrap;
 }
 
 .live-stage-zone-pill {
-  padding: 4px 8px;
-  border-radius: 6px;
-  font-size: 9.5px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  font-size: 8px;
   font-weight: 800;
   color: #ffffff;
   text-align: right;
-  max-width: 48%;
-  line-height: 1.25;
+  max-width: 50%;
+  line-height: 1.2;
   border: 1px solid rgba(255, 255, 255, 0.25);
   box-shadow: 0 3px 10px rgba(0, 0, 0, 0.45);
 }
@@ -8049,14 +8051,14 @@ a {
 
 .live-stage-bottom-hud {
   position: absolute;
-  left: 10px;
-  right: 10px;
-  bottom: 10px;
+  left: 12.2%;
+  right: 23.2%;
+  bottom: 32.8%;
   z-index: 4;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 7px;
+  gap: 4px;
   pointer-events: none;
 }
 
@@ -8064,17 +8066,17 @@ a {
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
-  gap: 4px;
-  padding: 6px 10px;
-  border-radius: 8px;
-  background: rgba(6, 9, 16, 0.78);
-  border: 1px solid rgba(255, 255, 255, 0.14);
+  gap: 3px;
+  padding: 4px 7px;
+  border-radius: 7px;
+  background: rgba(6, 9, 16, 0.84);
+  border: 1px solid rgba(255, 255, 255, 0.16);
   text-align: center;
-  max-width: 96%;
+  max-width: 100%;
 }
 
 .live-sub-word {
-  font-size: 12.5px;
+  font-size: 10.5px;
   font-weight: 800;
   color: #f8fafc;
   text-shadow: 0 1px 4px rgba(0, 0, 0, 0.95);
@@ -8091,17 +8093,43 @@ a {
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
-  gap: 6px;
-  padding: 5px 8px;
-  border-radius: 7px;
-  background: rgba(9, 12, 20, 0.85);
-  border: 1px solid hsla(154, 64%, 44%, 0.42);
-  font-size: 10.5px;
+  gap: 4px;
+  padding: 3px 6px;
+  border-radius: 6px;
+  background: rgba(9, 12, 20, 0.88);
+  border: 1px solid hsla(154, 64%, 44%, 0.44);
+  font-size: 9px;
   color: #e2e8f0;
 }
 
 .live-stage-leasing-bar strong {
   color: #4ade80;
+}
+
+/* 16:9 widescreen preview keeps classic edge margins (no TikTok vertical UI buttons) */
+.ratio-16-9 .live-stage-top-hud,
+.video-monitor-box.horizontal .live-stage-top-hud {
+  top: 10px;
+  left: 12px;
+  right: 12px;
+}
+
+.ratio-16-9 .live-stage-bottom-hud,
+.video-monitor-box.horizontal .live-stage-bottom-hud {
+  left: 12px;
+  right: 12px;
+  bottom: 10px;
+}
+
+.ratio-16-9 .live-sub-word,
+.video-monitor-box.horizontal .live-sub-word {
+  font-size: 12.5px;
+}
+
+.ratio-16-9 .live-stage-leasing-bar,
+.video-monitor-box.horizontal .live-stage-leasing-bar {
+  font-size: 10.5px;
+  padding: 5px 8px;
 }
 
 .live-stage-transport {
@@ -9741,3 +9769,106 @@ a {
     border-radius: 12px;
   }
 }
+
+/* =========================================================================
+   TikTok / Reels / Shorts Zoom-Aware Safe-Zone Visual Guide (9:16 Preview)
+   Matches 1080×1920 Safe Zone: top 17.2%, left 12.2%, right 23.15% (>=33.3%),
+   bottom 32.8% (Y = 330..1290, X = 132..830 lower / 132..948 top)
+   ========================================================================= */
+.cc-tiktok-safe-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 9;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.cc-tt-zone {
+  position: absolute;
+  background: rgba(239, 68, 68, 0.24);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+}
+
+.cc-tt-top {
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 17.2%;
+  border-bottom: 1.5px dashed rgba(248, 113, 113, 0.9);
+  align-items: flex-end;
+  padding-bottom: 3px;
+}
+
+.cc-tt-left {
+  top: 17.2%;
+  bottom: 32.8%;
+  left: 0;
+  width: 12.2%;
+  background: rgba(251, 191, 36, 0.1);
+  border-right: 1px dashed rgba(251, 191, 36, 0.55);
+}
+
+.cc-tt-right {
+  top: 33.3%;
+  right: 0;
+  bottom: 32.8%;
+  width: 23.15%;
+  border-left: 1.5px dashed rgba(248, 113, 113, 0.9);
+  border-top: 1px dashed rgba(248, 113, 113, 0.6);
+  flex-direction: column;
+  justify-content: space-evenly;
+  gap: 2px;
+}
+
+.cc-tt-bottom {
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 32.8%;
+  border-top: 1.5px dashed rgba(248, 113, 113, 0.9);
+  align-items: flex-start;
+  padding-top: 4px;
+}
+
+.cc-tt-label {
+  font-size: 8.5px;
+  font-weight: 800;
+  color: #fecaca;
+  background: rgba(127, 29, 29, 0.8);
+  padding: 1px 5px;
+  border-radius: 4px;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+}
+
+.cc-tt-icon {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid rgba(248, 113, 113, 0.7);
+  color: #fecaca;
+  font-size: 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.cc-tt-safe-badge {
+  position: absolute;
+  top: 18%;
+  left: 50%;
+  transform: translateX(-50%);
+  font-size: 8px;
+  font-weight: 900;
+  color: #bbf7d0;
+  background: rgba(6, 78, 59, 0.82);
+  border: 1px solid rgba(74, 222, 128, 0.7);
+  padding: 1px 6px;
+  border-radius: 999px;
+  letter-spacing: 0.03em;
+}
+

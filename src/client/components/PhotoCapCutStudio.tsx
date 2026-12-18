@@ -49,6 +49,7 @@ import { downloadMediaSafely } from "../video-download";
 import {
   CapCutCenterTimeline,
   CapCutEditorShell,
+  TikTokSafeZoneOverlay,
   type CapCutToolItem,
 } from "./CapCutEditorShell";
 
@@ -215,6 +216,7 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
 
   const [activeSheet, setActiveSheet] = useState<PhotoSheetId>(null);
   const [explicitSelection, setExplicitSelection] = useState<boolean>(false);
+  const [showSafeZoneGuide, setShowSafeZoneGuide] = useState<boolean>(false);
   const [photoFilter, setPhotoFilter] = useState<"all" | "exterior" | "interior">("all");
   const [carSearch, setCarSearch] = useState<string>("");
   const [clauseDraft, setClauseDraft] = useState<string>("");
@@ -581,6 +583,7 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
           <p>Изберете снимки или генерирайте сценарий от долната лента.</p>
         </div>
       )}
+      {aspectRatio === "9:16" && showSafeZoneGuide && <TikTokSafeZoneOverlay />}
     </div>
   );
 
@@ -595,6 +598,16 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
       >
         {aspectRatio}
       </button>
+      {aspectRatio === "9:16" && (
+        <button
+          type="button"
+          className={`cc-stage-chip ${showSafeZoneGuide ? "active" : ""}`}
+          onClick={() => setShowSafeZoneGuide((v) => !v)}
+          title="Покажи TikTok / Reels бутони и безопасна зона"
+        >
+          📐 TikTok
+        </button>
+      )}
       {activeJob?.status === "completed" && activeJob.videoUrl && (
         <button
           type="button"

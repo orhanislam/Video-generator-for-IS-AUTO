@@ -103,4 +103,29 @@ assert.ok(
 );
 console.log("  ✓ 6. CapCut CSS layout, preview blur/photo scoping, non-overlap math & iPhone safe-area verified");
 
+// 7. Verify Zoom-Aware TikTok Safe-Zone across renderers, live previews, and visual TikTok overlay guide
+const serverRendererSrc = readFile("src/server/video-renderer.ts");
+const browserRendererSrc = readFile("src/client/browser-video-renderer.ts");
+assert.ok(
+  serverRendererSrc.includes("const colLeft = 132;") &&
+    serverRendererSrc.includes("const lowerRight = 830;") &&
+    serverRendererSrc.includes("maxBottomY?: number") &&
+    browserRendererSrc.includes("const colLeft = 132;") &&
+    browserRendererSrc.includes("const lowerRight = 830;") &&
+    browserRendererSrc.includes("maxBottomY?: number"),
+  "Server and browser Photo Slideshow renderers must share strict Zoom-Aware TikTok Safe-Zone bounds (colLeft=132, lowerRight=830, maxBottomY)",
+);
+assert.ok(
+  cssSrc.includes(".cc-tiktok-safe-overlay") &&
+    cssSrc.includes("top: 17.2%;") &&
+    cssSrc.includes("bottom: 32.8%;") &&
+    cssSrc.includes("right: 23.2%;") &&
+    photoCcSrc.includes("TikTokSafeZoneOverlay") &&
+    clipCcSrc.includes("TikTokSafeZoneOverlay") &&
+    presenterCcSrc.includes("TikTokSafeZoneOverlay"),
+  "All 3 CapCut studios and 9:16 live previews must enforce TikTok Safe-Zone margins and provide TikTokSafeZoneOverlay",
+);
+console.log("  ✓ 7. TikTok Safe-Zone parity across server/browser renderers, live previews, and 📐 TikTok overlay verified");
+
 console.log("\n✅ ALL CAPCUT UNIFIED STUDIO UI TESTS PASSED!");
+
