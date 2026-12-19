@@ -341,6 +341,11 @@ export interface ResolvedPhotoVideoLayout {
   effectiveFramingMode: VideoFramingMode;
   safeTopY: number;
   safeBottomY: number;
+  /**
+   * Lowest Y the subtitle box may reach. Equals `safeBottomY` for the untouched default, but when the user
+   * slides subtitles manually (safe zone ON) it extends to ~1440/1920 — TikTok only covers the last ~480px.
+   */
+  subtitleBottomLimitY: number;
   titleBlock: ResolvedOverlayBlockRect;
   priceBlock: ResolvedOverlayBlockRect;
   subtitleBlock: ResolvedOverlayBlockRect;
@@ -420,6 +425,11 @@ export function resolvePhotoVideoOverlayLayout(params: {
 
     // Classic untouched fast path (pixel-identical to baseline safe-zone tests)
     const isUntouchedDefault = isDefaultOverlayLayout(cfg, DEFAULT_PHOTO_OVERLAY_LAYOUT);
+    const subtitleBottomLimitY = isUntouchedDefault
+      ? safeBottomY
+      : cfg.keepInsideSafeZone
+        ? Math.max(safeBottomY, Math.round(1440 * sy))
+        : Math.round(1864 * sy);
 
     let titleTopY: number;
     let priceTopY: number;
@@ -454,7 +464,20 @@ export function resolvePhotoVideoOverlayLayout(params: {
         else belowHeights.push({ key: "price", h: priceH });
       }
 
-      if (subH > 0) {
+      // When the user slides the subtitles manually below the car, they leave the price/photo stack so the
+      // stack can anchor to the safe bottom edge (bigger photo) while the subtitles sit even lower.
+      const subtitleSlidesFreely =
+        subH > 0 && cfg.subtitleYPct !== null && cfg.subtitlePlacement === "below" && cfg.keepInsideSafeZone;
+      const slidSubTopY = subtitleSlidesFreely
+        ? clampNum(
+            Math.round(((cfg.subtitleYPct ?? 0) / 100) * H),
+            safeTopY,
+            Math.max(safeTopY, subtitleBottomLimitY - Math.min(subH, Math.round(140 * sy))),
+          )
+        : 0;
+      const stackBottomY = subtitleSlidesFreely ? Math.min(safeBottomY, slidSubTopY - gap) : safeBottomY;
+
+      if (subH > 0 && !subtitleSlidesFreely) {
         if (cfg.subtitlePlacement === "above") aboveHeights.push({ key: "sub", h: subH });
         else belowHeights.push({ key: "sub", h: subH });
       }
@@ -478,7 +501,7 @@ export function resolvePhotoVideoOverlayLayout(params: {
       const minCarWindowH = Math.round(320 * sy);
       const naturalCarBottom = Math.max(
         topCursor + minCarWindowH,
-        safeBottomY - totalBelowH - (belowHeights.length > 0 ? gap : 0),
+        stackBottomY - totalBelowH - (belowHeights.length > 0 ? gap : 0),
       );
       let bottomCursor = naturalCarBottom + (belowHeights.length > 0 ? gap : 0);
       for (const item of belowHeights) {
@@ -505,7 +528,11 @@ export function resolvePhotoVideoOverlayLayout(params: {
           priceTopY = clampNum(priceTopY, safeTopY, Math.max(safeTopY, safeBottomY - priceH));
         }
         if (subH > 0) {
-          subTopY = clampNum(subTopY, safeTopY, Math.max(safeTopY, safeBottomY - Math.min(subH, Math.round(140 * sy))));
+          subTopY = clampNum(
+            subTopY,
+            safeTopY,
+            Math.max(safeTopY, subtitleBottomLimitY - Math.min(subH, Math.round(140 * sy))),
+          );
         }
       } else {
         titleTopY = clampNum(titleTopY, Math.round(24 * sy), H - titleH - Math.round(24 * sy));
@@ -621,6 +648,7 @@ export function resolvePhotoVideoOverlayLayout(params: {
       effectiveFramingMode,
       safeTopY,
       safeBottomY,
+      subtitleBottomLimitY,
       titleBlock,
       priceBlock,
       subtitleBlock,
@@ -676,6 +704,7 @@ export function resolvePhotoVideoOverlayLayout(params: {
     effectiveFramingMode,
     safeTopY,
     safeBottomY,
+    subtitleBottomLimitY: safeBottomY,
     titleBlock: {
       leftX: clampNum(padX + dxTitle, 16, W - 320),
       rightX: clampNum(W - padX + dxTitle, 340, W - 16),

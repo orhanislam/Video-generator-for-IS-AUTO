@@ -1004,9 +1004,9 @@ export function renderBrowserFrame(params: {
           Math.max(240, layout.subtitleBlock.width - 56),
           36,
           accent,
-          layout.safeBottomY - 2,
+          layout.subtitleBottomLimitY - 2,
           t - (sel.phrase.words[sel.activeWordIndex]?.start ?? t),
-          layout.subtitleBlock.bottomY >= layout.safeBottomY - 4,
+          layout.subtitleBlock.bottomY >= layout.subtitleBottomLimitY - 4,
         );
       }
     }

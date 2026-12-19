@@ -62,6 +62,12 @@ const phrase = {
     endSec: 4,
     motionPreset: 0,
   });
+  const brandingForCase: any = name.includes("slid")
+    ? { ...branding, overlayLayout: { subtitleYPct: 80, subtitlePlacement: "below" } }
+    : branding;
+  const phraseForCase: any = name.includes("short")
+    ? { ...phrase, words: phrase.words.slice(0, 3) }
+    : phrase;
   const shots: any[] = [mk(interior ? "interior" : "exterior")];
   if (name.includes("cover")) {
     renderBrowserCoverFrame({
@@ -69,7 +75,7 @@ const phrase = {
     } as any);
   } else {
     renderBrowserFrame({
-      ctx, W, H, t: 1.1, shots, phrases: [phrase as any], car, branding,
+      ctx, W, H, t: 1.1, shots, phrases: [phraseForCase], car, branding: brandingForCase,
       aspectRatio: vertical ? "9:16" : "16:9",
       framingMode: name.includes("bleed") ? "full_bleed_pan" : "cinema_stage",
     } as any);

@@ -109,6 +109,21 @@ function testLayoutSolversAndPresets(): void {
     "Default photo carStage must sit cleanly between titleBlock and priceBlock",
   );
 
+  // Manually sliding subtitles lower (safe zone ON) may reach ~1440px while the photo stage grows
+  const slidPhoto = resolvePhotoVideoOverlayLayout({
+    W: 1080,
+    H: 1920,
+    aspectRatio: "9:16",
+    framingMode: "cinema_stage",
+    layout: { ...DEFAULT_PHOTO_OVERLAY_LAYOUT, subtitleYPct: 90 },
+  });
+  assert.equal(defPhoto.subtitleBottomLimitY, defPhoto.safeBottomY, "Default subtitles keep the proven 1288 limit");
+  assert.ok(slidPhoto.subtitleBottomLimitY >= 1430, "Slid subtitles may use the extended TikTok-safe limit");
+  assert.ok(slidPhoto.subtitleBlock.bottomY > defPhoto.safeBottomY, "Subtitles slide below the old safe edge");
+  assert.ok(slidPhoto.subtitleBlock.bottomY <= slidPhoto.subtitleBottomLimitY, "Subtitles stay inside the extended limit");
+  assert.ok(slidPhoto.carStage.height > defPhoto.carStage.height, "Photo stage grows when subtitles slide lower");
+  assert.ok(slidPhoto.priceBlock.bottomY <= slidPhoto.subtitleBlock.topY, "Price block must not overlap slid subtitles");
+
   const defClip = resolveClipDirectorOverlayLayout(DEFAULT_CLIP_OVERLAY_LAYOUT, 1080, 1920);
   assert.equal(defClip.isUntouchedDefault, true);
   assert.equal(defClip.titleAnchor.topY, 334);
