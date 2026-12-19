@@ -521,6 +521,7 @@ function drawSubtitles(
   accent: string,
   maxBottomY?: number,
   activeElapsedSec = 1,
+  anchorBottom = false,
 ): void {
   ctx.save();
   ctx.textBaseline = "middle";
@@ -574,9 +575,11 @@ function drawSubtitles(
   ctx.font = `900 ${curFontSize}px ${FONT_STACK}`;
   const { lines, spaceW, widest, lh, boxH } = layout;
   const drawTopY =
-    maxBottomY !== undefined && topY + boxH > maxBottomY
-      ? Math.max(topY - 24, maxBottomY - boxH)
-      : topY;
+    anchorBottom && maxBottomY !== undefined
+      ? maxBottomY - boxH
+      : maxBottomY !== undefined && topY + boxH > maxBottomY
+        ? Math.max(topY - 24, maxBottomY - boxH)
+        : topY;
   const boxW = Math.min(maxWidth + 44, widest + 44);
 
   drawSubtitleBoxBackground(ctx, centerX - boxW / 2, drawTopY, boxW, boxH);
@@ -681,7 +684,7 @@ export function renderBrowserFrame(params: {
     (hasPriceBadgeRow ? 64 : 0) +
     (hasPriceBadgeRow && hasLeasingRow ? 8 : 0) +
     (hasLeasingRow ? 124 : 0);
-  const measuredSubBlockH = branding.showSubtitles ? 152 : 0;
+  const measuredSubBlockH = branding.showSubtitles ? 124 : 0;
 
   const layout = resolvePhotoVideoOverlayLayout({
     W,
@@ -1003,6 +1006,7 @@ export function renderBrowserFrame(params: {
           accent,
           layout.safeBottomY - 2,
           t - (sel.phrase.words[sel.activeWordIndex]?.start ?? t),
+          layout.subtitleBlock.bottomY >= layout.safeBottomY - 4,
         );
       }
     }

@@ -414,7 +414,7 @@ export function resolvePhotoVideoOverlayLayout(params: {
     );
     const subH = Math.max(
       0,
-      Math.round(params.subtitleBlockHeightPx ?? 152 * sy),
+      Math.round(params.subtitleBlockHeightPx ?? 124 * sy),
     );
     const gap = Math.round(10 * sy);
 
@@ -430,8 +430,15 @@ export function resolvePhotoVideoOverlayLayout(params: {
     if (isUntouchedDefault) {
       titleTopY = Math.round(332 * sy);
       autoCarTopY = titleTopY + titleH + Math.round(8 * sy);
-      priceTopY = Math.round(904 * sy);
-      subTopY = priceH > 0 ? priceTopY + priceH + Math.round(14 * sy) : Math.round(1114 * sy);
+      // Bottom-anchored stack: subtitles hug the bottom safe edge, price block sits right above them,
+      // and the photo stage inherits all the remaining height (bigger photo, lower subtitles).
+      if (subH > 0) {
+        subTopY = safeBottomY - subH;
+        priceTopY = priceH > 0 ? subTopY - Math.round(14 * sy) - priceH : Math.round(904 * sy);
+      } else {
+        subTopY = Math.round(1114 * sy);
+        priceTopY = priceH > 0 ? safeBottomY - priceH : Math.round(904 * sy);
+      }
       autoCarBottomY = priceH > 0 ? priceTopY - Math.round(10 * sy) : subH > 0 ? subTopY - Math.round(12 * sy) : safeBottomY;
     } else {
       // Group blocks into ABOVE car vs BELOW car
@@ -585,14 +592,22 @@ export function resolvePhotoVideoOverlayLayout(params: {
       scaledCarH * 0.5 + Math.round(40 * sy),
       H - scaledCarH * 0.5 - Math.round(40 * sy),
     );
-    const carLeftX = Math.round((W - scaledCarW) * 0.5);
     const carTopY = Math.round(shiftedCarCenterY - scaledCarH * 0.5);
+    // Lower-half rows must stay clear of the TikTok/Reels right-hand action buttons (X > 830),
+    // so a tall stage that reaches the lower zone is centred inside the same 132..830 column as the price block.
+    const stageReachesLowerZone = cfg.keepInsideSafeZone && carTopY + scaledCarH > lowerZoneStartY;
+    const lowerColLeft = Math.round(132 * sx);
+    const lowerColW = Math.round(830 * sx) - lowerColLeft;
+    const stageW = stageReachesLowerZone ? Math.min(scaledCarW, lowerColW) : scaledCarW;
+    const carLeftX = stageReachesLowerZone
+      ? Math.round(lowerColLeft + (lowerColW - stageW) * 0.5)
+      : Math.round((W - scaledCarW) * 0.5);
 
     const carStage: ResolvedOverlayBlockRect = {
       leftX: carLeftX,
-      rightX: carLeftX + scaledCarW,
-      width: scaledCarW,
-      centerX: Math.round(W / 2),
+      rightX: carLeftX + stageW,
+      width: stageW,
+      centerX: Math.round(carLeftX + stageW / 2),
       topY: carTopY,
       height: scaledCarH,
       bottomY: carTopY + scaledCarH,

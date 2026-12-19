@@ -100,7 +100,9 @@ function testLayoutSolversAndPresets(): void {
     layout: DEFAULT_PHOTO_OVERLAY_LAYOUT,
   });
   assert.equal(defPhoto.titleBlock.topY, 332);
-  assert.equal(defPhoto.priceBlock.topY, 904);
+  assert.equal(defPhoto.priceBlock.topY, 954);
+  assert.equal(defPhoto.subtitleBlock.bottomY, defPhoto.safeBottomY, "Subtitles must hug the bottom safe edge");
+  assert.ok(defPhoto.carStage.height >= 440, "Default photo stage must be large (>=440px)");
   assert.ok(
     defPhoto.carStage.topY >= defPhoto.titleBlock.bottomY &&
       defPhoto.carStage.bottomY <= defPhoto.priceBlock.topY,
