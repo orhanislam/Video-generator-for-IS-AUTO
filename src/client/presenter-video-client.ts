@@ -458,10 +458,13 @@ export async function diagnosePresenterFileInBrowser(
         )
       : 30;
 
+  const normW = demuxInfo?.displayWidth && demuxInfo.displayWidth > 0 ? demuxInfo.displayWidth : width;
+  const normH = demuxInfo?.displayHeight && demuxInfo.displayHeight > 0 ? demuxInfo.displayHeight : height;
+
   const diagnostics = evaluatePresenterDiagnostics(
     {
-      width,
-      height,
+      width: normW,
+      height: normH,
       rotation: 0,
       fps: detectedFps,
       durationSec: Number(durationSec.toFixed(3)),
@@ -2070,7 +2073,27 @@ async function tryRenderPresenterWebCodecsMp4(params: {
     currentFrameIdx: number,
   ): Promise<number> => {
     encoderRecoveryCount++;
-    const resumeFrame = Math.max(0, Math.min(currentFrameIdx, collectedVideoChunks.length));
+    // Ensure all retained chunks form a 100% contiguous presentation frame sequence 0 .. k-1
+    // (handles out-of-order Main/High profile B-frames where PTS=2 arrived before PTS=1 was dropped)
+    const presentFrameSet = new Set<number>();
+    for (const ch of collectedVideoChunks) {
+      const ptsUs = ch.rawPresentationTimestampUs ?? ch.timestampUs;
+      presentFrameSet.add(Math.max(0, Math.round((ptsUs * activeFps) / 1_000_000)));
+    }
+    let contiguousFrames = 0;
+    while (contiguousFrames < currentFrameIdx && presentFrameSet.has(contiguousFrames)) {
+      contiguousFrames++;
+    }
+    if (contiguousFrames < collectedVideoChunks.length) {
+      const kept = collectedVideoChunks.filter((ch) => {
+        const ptsUs = ch.rawPresentationTimestampUs ?? ch.timestampUs;
+        const fIdx = Math.max(0, Math.round((ptsUs * activeFps) / 1_000_000));
+        return fIdx < contiguousFrames;
+      });
+      collectedVideoChunks.length = 0;
+      collectedVideoChunks.push(...kept);
+    }
+    const resumeFrame = Math.max(0, Math.min(currentFrameIdx, contiguousFrames));
     const pct = Math.min(95, 16 + Math.round((resumeFrame / totalFrames) * 78));
     emitProgress(
       pct,
@@ -2932,15 +2955,15 @@ export async function renderPresenterVideo(params: {
   }
 
   const jobId = `pres_local_${Date.now()}`;
-  const videoUrl = URL.createObjectURL(rendered.blob);
-  const coverUrl = rendered.coverBlob ? URL.createObjectURL(rendered.coverBlob) : undefined;
+  let videoUrl = URL.createObjectURL(rendered.blob);
+  let coverUrl = rendered.coverBlob ? URL.createObjectURL(rendered.coverBlob) : undefined;
   const srtText = formatPresenterCuesToSrt(activeCues);
   const srtUrl = URL.createObjectURL(new Blob([srtText], { type: "text/plain;charset=utf-8" }));
   const carTitle = (params.options.carTitle || "IS AUTO Презентация").trim();
   const outW = outputSpec.width;
   const outH = outputSpec.height;
 
-  const renderedJob: RenderedVideoJob = {
+  let renderedJob: RenderedVideoJob = {
     id: jobId,
     carId: `presenter_${params.sessionId}`,
     carTitle: `🎤 ${carTitle}`,
@@ -2974,12 +2997,28 @@ export async function renderPresenterVideo(params: {
     isAutopilot: false,
   };
 
-  await saveRenderedVideoToVault({
+  const saved = await saveRenderedVideoToVault({
     source: "clip_director",
     job: renderedJob,
     videoBlob: rendered.blob,
     coverBlob: rendered.coverBlob || undefined,
-  }).catch(() => {});
+  }).catch(() => null);
+
+  if (saved) {
+    if (saved.videoUrl && saved.videoUrl !== videoUrl) {
+      try {
+        URL.revokeObjectURL(videoUrl);
+      } catch {}
+      videoUrl = saved.videoUrl;
+    }
+    if (saved.coverUrl && coverUrl && saved.coverUrl !== coverUrl) {
+      try {
+        URL.revokeObjectURL(coverUrl);
+      } catch {}
+      coverUrl = saved.coverUrl;
+    }
+    renderedJob = { ...renderedJob, videoUrl, coverUrl };
+  }
 
   return {
     jobId,

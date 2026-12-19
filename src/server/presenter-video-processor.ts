@@ -1607,8 +1607,9 @@ export async function renderStandaloneServerPresenterJob(params: {
               idx < keeps.length - 1
                 ? `,afade=t=out:st=${Math.max(0, segDur - 0.015).toFixed(3)}:d=0.015`
                 : "";
+            const padDur = Math.max(diag.durationSec, k.srcEnd + 0.05).toFixed(3);
             fcParts.push(
-              `[0:a]atrim=start=${k.srcStart.toFixed(3)}:end=${k.srcEnd.toFixed(3)},asetpts=PTS-STARTPTS${fadeIn}${fadeOut}[a${idx}]`,
+              `[0:a]apad=whole_dur=${padDur},atrim=start=${k.srcStart.toFixed(3)}:end=${k.srcEnd.toFixed(3)},asetpts=PTS-STARTPTS${fadeIn}${fadeOut}[a${idx}]`,
             );
             aLabels.push(`[a${idx}]`);
           }

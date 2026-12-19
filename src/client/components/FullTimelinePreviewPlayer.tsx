@@ -1376,21 +1376,22 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
   // Keyboard shortcuts (Escape = close, Space = play/pause, ←/→ = prev/next shot)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable) return;
       if (e.key === "Escape") {
         e.preventDefault();
         pauseFullPlayback();
         onClose();
-      } else if (e.code === "Space") {
+      } else if (e.code === "Space" && !e.metaKey && !e.ctrlKey && !e.altKey) {
         e.preventDefault();
         if (narrationLoadingRef.current || segments.length === 0) return;
         if (isPlayingRef.current) pauseFullPlayback();
         else void startFullPlayback();
-      } else if (e.key === "ArrowLeft") {
+      } else if (e.key === "ArrowLeft" && !e.altKey && !e.metaKey && !e.ctrlKey) {
         e.preventDefault();
         jumpToSegment(Math.max(0, activeSegIdxRef.current - 1));
-      } else if (e.key === "ArrowRight") {
+      } else if (e.key === "ArrowRight" && !e.altKey && !e.metaKey && !e.ctrlKey) {
         e.preventDefault();
         jumpToSegment(activeSegIdxRef.current + 1);
       }

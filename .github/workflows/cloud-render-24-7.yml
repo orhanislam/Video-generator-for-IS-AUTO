@@ -174,7 +174,7 @@ jobs:
                                       urllib.request.Request(att_url, headers={"User-Agent": "is-auto-precheck"}),
                                       timeout=10,
                                   ) as ar:
-                                      env = json.loads(ar.read(2 * 1024 * 1024).decode("utf-8", errors="replace"))
+                                      env = json.loads(ar.read(32 * 1024 * 1024).decode("utf-8", errors="replace"))
                           if isinstance(env, dict) and env.get("k") in ("p256", "p256ref") and env.get("id"):
                               jid = str(env["id"])
                               if jid not in processed and jid not in pending_ids:

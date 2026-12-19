@@ -1177,13 +1177,30 @@ export function remapCalloutsAfterJumpCuts(
   keeps: ReadonlyArray<SmartKeepInterval>,
 ): PresenterCallout[] {
   if (keeps.length === 0) return [...callouts];
-  return callouts
-    .map((c) => {
-      const startSec = mapOriginalTimeToEditedTime(c.startSec, keeps);
-      const endSec = Math.max(startSec + 1.0, mapOriginalTimeToEditedTime(c.endSec, keeps));
-      return { ...c, startSec, endSec: Number(endSec.toFixed(3)) };
-    })
-    .filter((c) => c.endSec > c.startSec);
+  const maxEditedEnd = keeps[keeps.length - 1].outEnd;
+  const result: PresenterCallout[] = [];
+  for (const c of callouts) {
+    // Check whether the callout actually overlaps at least 0.2s of kept footage
+    let keptOverlap = 0;
+    for (const k of keeps) {
+      const ovStart = Math.max(c.startSec, k.srcStart);
+      const ovEnd = Math.min(c.endSec, k.srcEnd);
+      if (ovEnd > ovStart) keptOverlap += ovEnd - ovStart;
+    }
+    if (keptOverlap < 0.2) continue;
+    const rawStart = mapOriginalTimeToEditedTime(c.startSec, keeps);
+    const rawEnd = mapOriginalTimeToEditedTime(c.endSec, keeps);
+    const startSec = Math.max(0, Math.min(maxEditedEnd, rawStart));
+    const endSec = Math.min(maxEditedEnd, Math.max(startSec + 0.8, rawEnd));
+    if (endSec - startSec >= 0.2) {
+      result.push({
+        ...c,
+        startSec: Number(startSec.toFixed(3)),
+        endSec: Number(endSec.toFixed(3)),
+      });
+    }
+  }
+  return result;
 }
 
 // ---------------------------------------------------------------------------

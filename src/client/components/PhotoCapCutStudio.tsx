@@ -230,10 +230,14 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
   const [badgeDraft, setBadgeDraft] = useState<string>("");
   const [dragShiftInfo, setDragShiftInfo] = useState<{ idx: number; shiftSec: number } | null>(null);
   const activeDragCleanupRef = useRef<(() => void) | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     return () => {
       activeDragCleanupRef.current?.();
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
     };
   }, []);
 
@@ -325,12 +329,34 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
     return lines.join("\n");
   }, [shortPreviewTitle, specsPreviewLine, leasingQuote, branding.phone, bgAddress, car.specs.make]);
 
-  const handleCopyTikTokCaption = () => {
+  const handleCopyTikTokCaption = async () => {
+    let copied = false;
     try {
-      void navigator.clipboard?.writeText(tiktokCaptionText);
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(tiktokCaptionText);
+        copied = true;
+      }
     } catch {}
-    setCopiedCaption(true);
-    window.setTimeout(() => setCopiedCaption(false), 2000);
+    if (!copied) {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = tiktokCaptionText;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        copied = document.execCommand("copy");
+        document.body.removeChild(ta);
+      } catch {}
+    }
+    if (copied) {
+      setCopiedCaption(true);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopiedCaption(false);
+      }, 2000);
+    }
   };
 
   const activePhotos = useMemo(() => car.photos.filter((p) => !p.excluded), [car.photos]);
@@ -604,7 +630,7 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
                 </span>
               )}
             </div>
-            {aspectRatio === "9:16" && shortPreviewTitle && (
+            {shortPreviewTitle && (
               <div className="live-stage-car-title">{shortPreviewTitle}</div>
             )}
             {aspectRatio === "9:16" && branding.showSpecsBar && specsPreviewLine && (
@@ -646,6 +672,14 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
                     </span>
                   );
                 })}
+              </div>
+            )}
+
+            {aspectRatio === "16:9" && (
+              <div className="live-stage-specs-pill">
+                {[branding.showSpecsBar ? specsPreviewLine : "", `${branding.phone} • ${bgAddress}`]
+                  .filter(Boolean)
+                  .join("  |  ")}
               </div>
             )}
           </div>
@@ -1017,6 +1051,22 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
 
               <div className="cc-sheet-label" style={{ marginTop: 6 }}>
                 <span>Надпис горе вдясно (HUD)</span>
+                {selectedSlot.customBadgeBg && (
+                  <button
+                    type="button"
+                    className="cc-pill-btn"
+                    style={{ padding: "2px 7px", fontSize: 10.5, color: "#fbbf24" }}
+                    onClick={() =>
+                      props.onSetSlotBadgeOverride(
+                        selectedSlot.segmentId,
+                        selectedSlot.clausePinKey || "",
+                        null,
+                      )
+                    }
+                  >
+                    <RotateCcw size={10} /> Авто
+                  </button>
+                )}
               </div>
               <div style={{ display: "flex", gap: 6 }}>
                 <input
@@ -1033,7 +1083,7 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
                     props.onSetSlotBadgeOverride(
                       selectedSlot.segmentId,
                       selectedSlot.clausePinKey || "",
-                      badgeDraft,
+                      badgeDraft.trim() || null,
                     )
                   }
                 >
@@ -1051,11 +1101,10 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
             <div className="cc-pill-row">
               {(
                 [
-                  ["dynamic_reel", "⚡ Динамичен"],
-                  ["luxury", "💎 Премиум"],
-                  ["tech_detail", "🔧 Технически"],
-                  ["fast_sale", "🔥 Бърза продажба"],
-                ] as Array<[ScriptStylePreset, string]>
+                  ["dynamic_reel", "⚡ Динамичен TikTok"],
+                  ["luxury_review", "💎 Луксозно ревю"],
+                  ["leasing_offer", "💳 Лизинг оферта"],
+                ] satisfies ReadonlyArray<[ScriptStylePreset, string]>
               ).map(([presetId, label]) => (
                 <button
                   key={presetId}
@@ -1289,6 +1338,14 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
                 type="checkbox"
                 checked={branding.showZoneIndicator}
                 onChange={(e) => props.onUpdateBranding({ showZoneIndicator: e.target.checked })}
+              />
+            </label>
+            <label className="cc-toggle-row">
+              <span>Лента с характеристики (година, к.с., гориво)</span>
+              <input
+                type="checkbox"
+                checked={branding.showSpecsBar !== false}
+                onChange={(e) => props.onUpdateBranding({ showSpecsBar: e.target.checked })}
               />
             </label>
           </div>

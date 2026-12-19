@@ -242,6 +242,51 @@ export function drawFramedCanvas(
   return { outWidth: geom.outWidth, outHeight: geom.outHeight };
 }
 
+/**
+ * Exact inverse of `drawFramedCanvas`: maps normalized stage pointer coordinates `(stageNormX, stageNormY)`
+ * on the cropped/rotated/zoomed/panned preview canvas back to `[0..1]` source image coordinates for AI mask brushing.
+ */
+export function mapFramedStageNormToSourceNorm(
+  stageNormX: number,
+  stageNormY: number,
+  sourceWidth: number,
+  sourceHeight: number,
+  framing: PhotoFramingConfig,
+  maxLongEdge = 4096,
+): { normX: number; normY: number; radiusScale: number } {
+  const safeSrcW = Math.max(16, sourceWidth || 1280);
+  const safeSrcH = Math.max(16, sourceHeight || 960);
+  const geom = computeFramedOutputGeometry(safeSrcW, safeSrcH, framing, maxLongEdge);
+  const drawW = safeSrcW * geom.effectiveScale;
+  const drawH = safeSrcH * geom.effectiveScale;
+  const cosR = Math.cos(geom.rotationRad);
+  const sinR = Math.sin(geom.rotationRad);
+  const absCos = Math.abs(cosR);
+  const absSin = Math.abs(sinR);
+  const needHalfW = (geom.outWidth * absCos + geom.outHeight * absSin) * 0.5;
+  const needHalfH = (geom.outWidth * absSin + geom.outHeight * absCos) * 0.5;
+  const slackLocalX = Math.max(0, drawW * 0.5 - needHalfW) * 0.98;
+  const slackLocalY = Math.max(0, drawH * 0.5 - needHalfH) * 0.98;
+  const localPanX = clamp(framing.panX || 0, -1, 1) * slackLocalX;
+  const localPanY = clamp(framing.panY || 0, -1, 1) * slackLocalY;
+  const panOffsetX = localPanX * cosR - localPanY * sinR;
+  const panOffsetY = localPanX * sinR + localPanY * cosR;
+
+  const dx = stageNormX * geom.outWidth - (geom.outWidth * 0.5 + panOffsetX);
+  const dy = stageNormY * geom.outHeight - (geom.outHeight * 0.5 + panOffsetY);
+  const localX = dx * cosR + dy * sinR;
+  const localY = -dx * sinR + dy * cosR;
+
+  const normX = clamp(0.5 + localX / Math.max(1, drawW), 0, 1);
+  const normY = clamp(0.5 + localY / Math.max(1, drawH), 0, 1);
+  const radiusScale = clamp(
+    Math.max(geom.outWidth, geom.outHeight) / Math.max(1, Math.max(drawW, drawH)),
+    0.15,
+    2.5,
+  );
+  return { normX, normY, radiusScale };
+}
+
 function drawRoundedRectPath(
   ctx: CanvasRenderingContext2D,
   x: number,

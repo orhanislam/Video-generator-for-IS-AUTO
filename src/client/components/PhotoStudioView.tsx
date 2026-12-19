@@ -70,6 +70,7 @@ import {
   computeRgbaHistogram,
   createDefaultCompositionExtras,
   createDefaultPhotoFraming,
+  mapFramedStageNormToSourceNorm,
   PHOTO_CROP_ASPECT_SPECS,
   type LicensePlateStyleId,
   type PhotoHistogramData,
@@ -1664,10 +1665,17 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
       setItems((prev) =>
         prev.map((it) => {
           if (it.id !== targetId || !it.masks) return it;
+          const mapped = mapFramedStageNormToSourceNorm(
+            pt.normX,
+            pt.normY,
+            it.naturalWidth,
+            it.naturalHeight,
+            it.extras.framing,
+          );
           const nextMasks = applyManualMaskBrushStroke(it.masks, {
-            normX: pt.normX,
-            normY: pt.normY,
-            radiusNorm: brushSize,
+            normX: mapped.normX,
+            normY: mapped.normY,
+            radiusNorm: brushSize * mapped.radiusScale,
             mode,
             hardness: 0.62,
             strength: 0.85,
@@ -1715,8 +1723,9 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
   useEffect(() => {
     if (!isActive) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable) return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") {
         e.preventDefault();
         if (e.shiftKey) handleRedo();
@@ -1728,7 +1737,7 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
         handleRedo();
         return;
       }
-      if (items.length <= 1) return;
+      if (items.length <= 1 || e.altKey || e.metaKey || e.ctrlKey) return;
       if (e.key === "ArrowLeft" && activeIndex > 0) {
         setActiveId(items[activeIndex - 1].id);
       } else if (e.key === "ArrowRight" && activeIndex >= 0 && activeIndex < items.length - 1) {
@@ -2175,15 +2184,20 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
                   className="photo-studio-viewport"
                   id="photo-studio-viewport"
                   onPointerDown={(e) => {
+                    const safeCapture = () => {
+                      try {
+                        (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
+                      } catch {}
+                    };
                     if (brushTool !== "off") {
                       brushPaintingRef.current = true;
-                      (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
+                      safeCapture();
                       applyBrushAtPointer(e.clientX, e.clientY);
                       return;
                     }
                     if (viewMode === "split") {
                       splitDraggingRef.current = true;
-                      (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
+                      safeCapture();
                       updateSplitFromPointer(e.clientX);
                       return;
                     }
@@ -2194,25 +2208,33 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
                         origX: stagePan.x,
                         origY: stagePan.y,
                       };
-                      (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
+                      safeCapture();
                       return;
                     }
                     if (activeItem.extras.licensePlate.enabled) {
                       const pt = getNormalizedCanvasPointer(e.clientX, e.clientY);
+                      const lp = activeItem.extras.licensePlate;
                       if (pt) {
-                        plateDraggingRef.current = true;
-                        (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
-                        updateActiveExtras(
-                          (prev) => ({
-                            ...prev,
-                            licensePlate: {
-                              ...prev.licensePlate,
-                              centerX: pt.normX,
-                              centerY: pt.normY,
-                            },
-                          }),
-                          true,
-                        );
+                        const hitHalfW = Math.max(0.14, (lp.width || 0.22) * 0.85);
+                        const hitHalfH = Math.max(0.08, (lp.width || 0.22) * 0.42);
+                        if (
+                          Math.abs(pt.normX - lp.centerX) <= hitHalfW &&
+                          Math.abs(pt.normY - lp.centerY) <= hitHalfH
+                        ) {
+                          plateDraggingRef.current = true;
+                          safeCapture();
+                          updateActiveExtras(
+                            (prev) => ({
+                              ...prev,
+                              licensePlate: {
+                                ...prev.licensePlate,
+                                centerX: pt.normX,
+                                centerY: pt.normY,
+                              },
+                            }),
+                            true,
+                          );
+                        }
                       }
                     }
                   }}

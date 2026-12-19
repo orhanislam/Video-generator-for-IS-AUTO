@@ -873,7 +873,7 @@ export const serverlessStudioApi = {
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({
                 ...reqWithFps,
-                carSnapshot: rawCar,
+                carSnapshot: car,
               }),
             },
             180_000,

@@ -336,6 +336,7 @@ export const PresenterCapCutStudio: React.FC<PresenterCapCutStudioProps> = (prop
     const snapSec = snapEnabled ? Math.min(0.28, Math.max(0.06, 12 / Math.max(18, pxPerSec))) : 0;
 
     setDragLock(true);
+    const wasAlreadySelected = selectedCueId === cue.id;
     props.onSelectCue(cue.id);
 
     const onMove = (ev: PointerEvent) => {
@@ -405,6 +406,11 @@ export const PresenterCapCutStudio: React.FC<PresenterCapCutStudioProps> = (prop
       if (moved && latestCues) {
         const sorted = [...latestCues].sort((a, b) => a.startSec - b.startSec);
         props.onCuesChange(sorted, { recordUndoFrom: origCues });
+      } else if (!moved && kind === "move") {
+        props.onSeek(Math.min(effectiveDurationSec, origStart + 0.03));
+        if (wasAlreadySelected) {
+          setActiveSheet("edit_cue");
+        }
       }
     };
 
@@ -554,7 +560,16 @@ export const PresenterCapCutStudio: React.FC<PresenterCapCutStudioProps> = (prop
     </>
   ) : null;
 
-  // Stage (empty picker OR live video + 60fps canvas overlay)
+  useEffect(() => {
+    if (showRenderedMonitor && renderResult) {
+      try {
+        videoRef.current?.pause();
+      } catch {}
+    }
+  }, [showRenderedMonitor, renderResult, videoRef]);
+
+  // Stage (empty picker OR live video + 60fps canvas overlay — kept mounted across monitor toggle!)
+  const showingRendered = Boolean(showRenderedMonitor && renderResult?.videoUrl);
   const stage = !sourceUrl ? (
     <div className="cc-empty-stage">
       <Upload size={32} style={{ color: "#e62e3d" }} />
@@ -585,10 +600,10 @@ export const PresenterCapCutStudio: React.FC<PresenterCapCutStudioProps> = (prop
     <div
       className={`cc-stage-frame ${options.aspectRatio === "16:9" ? "ratio-16-9" : ""}`}
       onClick={() => {
-        if (!showRenderedMonitor) props.onTogglePlay();
+        if (!showingRendered) props.onTogglePlay();
       }}
     >
-      {showRenderedMonitor && renderResult ? (
+      {showingRendered && renderResult && (
         <video
           key={renderResult.videoUrl}
           src={renderResult.videoUrl}
@@ -597,24 +612,28 @@ export const PresenterCapCutStudio: React.FC<PresenterCapCutStudioProps> = (prop
           playsInline
           onClick={(e) => e.stopPropagation()}
         />
-      ) : (
-        <>
-          <video
-            ref={videoRef}
-            src={sourceUrl}
-            playsInline
-            preload="auto"
-            className="presenter-stage-video"
-          />
-          <canvas ref={overlayCanvasRef} className="presenter-stage-overlay" />
-          <div className={`cc-stage-play-hint ${!isPlaying ? "visible" : ""}`}>
-            <div className="cc-stage-play-badge">
-              {isPlaying ? <Pause size={22} /> : <Play size={22} style={{ marginLeft: 3 }} />}
-            </div>
-          </div>
-        </>
       )}
-      {showSafeZoneGuide && showRenderedMonitor && options.aspectRatio === "9:16" && (
+      <video
+        ref={videoRef}
+        src={sourceUrl}
+        playsInline
+        preload="auto"
+        className="presenter-stage-video"
+        style={showingRendered ? { display: "none" } : undefined}
+      />
+      <canvas
+        ref={overlayCanvasRef}
+        className="presenter-stage-overlay"
+        style={showingRendered ? { display: "none" } : undefined}
+      />
+      {!showingRendered && (
+        <div className={`cc-stage-play-hint ${!isPlaying ? "visible" : ""}`}>
+          <div className="cc-stage-play-badge">
+            {isPlaying ? <Pause size={22} /> : <Play size={22} style={{ marginLeft: 3 }} />}
+          </div>
+        </div>
+      )}
+      {showSafeZoneGuide && showingRendered && options.aspectRatio === "9:16" && (
         <TikTokSafeZoneOverlay />
       )}
     </div>
@@ -1426,7 +1445,8 @@ export const PresenterCapCutStudio: React.FC<PresenterCapCutStudioProps> = (prop
                   });
                 }}
               >
-                <Download size={15} /> Изтегли 1080p MP4
+                <Download size={15} /> Изтегли{" "}
+                {renderResult.videoMimeType?.includes("webm") ? "WEBM" : "1080p MP4"}
               </button>
               <button
                 type="button"

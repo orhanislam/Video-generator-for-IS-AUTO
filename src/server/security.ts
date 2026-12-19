@@ -179,7 +179,7 @@ export function escapeFfmpegFilterPathValue(filePath: string): string {
   return filePath
     .replace(/\\/g, "\\\\")
     .replace(/:/g, "\\:")
-    .replace(/'/g, "\\\\'")
+    .replace(/'/g, "'\\\\\\''")
     .replace(/,/g, "\\,")
     .replace(/;/g, "\\;")
     .replace(/\[/g, "\\[")

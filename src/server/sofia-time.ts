@@ -104,9 +104,9 @@ export function getNextSofiaSlotInfo(
     }
   }
 
-  // Next slot is tomorrow's first slot
-  const tomorrow = new Date(now.getTime() + 24 * 60 * 60 * 1000);
-  const sofiaTomorrow = getSofiaTime(tomorrow);
+  // Next slot is tomorrow's first slot (use calendar date arithmetic so 25h DST fallback nights never stay on today)
+  const tomorrowUtc = new Date(Date.UTC(sofia.year, sofia.month - 1, sofia.day + 1, 12, 0, 0));
+  const tomorrowYmd = `${tomorrowUtc.getUTCFullYear()}-${String(tomorrowUtc.getUTCMonth() + 1).padStart(2, "0")}-${String(tomorrowUtc.getUTCDate()).padStart(2, "0")}`;
   const firstSlot = slots[0];
   const [hh, mm] = firstSlot.split(":").map(Number);
   const diff = 24 * 60 - nowMinutes + (hh * 60 + mm);
@@ -115,7 +115,7 @@ export function getNextSofiaSlotInfo(
 
   return {
     slotHm: firstSlot,
-    slotKey: `${sofiaTomorrow.dateYmd}@${firstSlot}`,
+    slotKey: `${tomorrowYmd}@${firstSlot}`,
     minutesUntil: diff,
     formattedText: `Утре в ${firstSlot} ч. (след ${hrs} ч. и ${mins} мин.)`,
   };

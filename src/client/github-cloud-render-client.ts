@@ -1769,9 +1769,11 @@ export async function publishEncryptedEnvelopeTo24x7CloudQueue(params: {
       if (getRes.ok) {
         readExistingOk = true;
         const txt = (await getRes.text()).trim();
-        if (txt.startsWith("{")) {
+        if (txt.startsWith("{") || txt.startsWith("[")) {
           const parsed = JSON.parse(txt);
-          if (Array.isArray(parsed?.items)) {
+          if (Array.isArray(parsed)) {
+            existingItems = parsed;
+          } else if (Array.isArray(parsed?.items)) {
             existingItems = parsed.items;
           }
         }
@@ -1818,10 +1820,32 @@ export async function publishEncryptedEnvelopeTo24x7CloudQueue(params: {
         abortSignal,
       );
       if (postRes.ok) {
-        textdbOk = true;
-        break;
+        // Read-after-write verification against concurrent browser tab clobbering (skip when keepalive page-unload)
+        let clobbered = false;
+        if (!params.keepalive && attempt < 2) {
+          try {
+            const verifyRes = await fetchWithTimeout(
+              `${textdbUrl}?v=${Date.now()}`,
+              { method: "GET", cache: "no-store" },
+              6_000,
+              abortSignal,
+            );
+            if (verifyRes.ok) {
+              const verifyTxt = await verifyRes.text();
+              if (verifyTxt.trim().startsWith("{") && !verifyTxt.includes(wireEntry.id)) {
+                clobbered = true;
+              }
+            }
+          } catch {}
+        }
+        if (!clobbered) {
+          textdbOk = true;
+          break;
+        }
+        textdbErr = "textdb concurrent write conflict";
+      } else {
+        textdbErr = `textdb HTTP ${postRes.status}`;
       }
-      textdbErr = `textdb HTTP ${postRes.status}`;
     } catch (err: any) {
       if (err?.message === "RENDER_ABORTED") throw err;
       textdbErr = err?.message || String(err);
@@ -1831,7 +1855,7 @@ export async function publishEncryptedEnvelopeTo24x7CloudQueue(params: {
 
   // Channel 2 (Redundant backup): Origin-free GET /send on ntfy.sh (never sends Origin header -> zero 40399 CORS block!)
   let ntfyVerified = false;
-  if (wireJson.length <= 2400) {
+  if (wireJson.length <= 3800) {
     try {
       const sendUrl = `https://ntfy.sh/${CLOUD_QUEUE_NTFY_TOPIC}/send?message=${encodeURIComponent(wireJson)}`;
       await fetchWithTimeout(

@@ -266,16 +266,16 @@ function getOrCreateCachedBlurredBackdrop(
   W: number,
   H: number,
 ): HTMLCanvasElement | null {
+  const scale = 0.25;
+  const cw = Math.max(135, Math.round(W * scale));
+  const ch = Math.max(240, Math.round(H * scale));
   const existing = blurredBackdropCache.get(img);
-  if (existing && existing.width > 0 && existing.height > 0) {
+  if (existing && existing.width === cw && existing.height === ch) {
     return existing;
   }
   if (typeof document === "undefined") return null;
 
   // Render blur once at 1/4 resolution (`270x480`, blur(6px) === blur(24px) at 1080x1920) — ~1000x faster on 60 FPS loops!
-  const scale = 0.25;
-  const cw = Math.max(135, Math.round(W * scale));
-  const ch = Math.max(240, Math.round(H * scale));
   const off = document.createElement("canvas");
   off.width = cw;
   off.height = ch;
@@ -331,6 +331,36 @@ function drawBlurredAmbientBackdrop(
   ctx.globalAlpha = alpha;
   ctx.filter = "blur(24px) brightness(0.55) saturate(1.15)";
   ctx.drawImage(img, bx, by, bw, bh);
+  ctx.restore();
+}
+
+function drawFullBleedPanPhoto(
+  ctx: CanvasRenderingContext2D,
+  img: HTMLImageElement,
+  W: number,
+  H: number,
+  progress: number,
+  preset: number,
+  alpha = 1,
+): void {
+  const ease = 0.5 - 0.5 * Math.cos(Math.PI * Math.max(0, Math.min(1, progress)));
+  const iw = img.naturalWidth || 1280;
+  const ih = img.naturalHeight || 960;
+  const zoom = 1.02 + 0.045 * ease;
+  const coverScale = Math.max(W / iw, H / ih) * zoom;
+  const drawW = iw * coverScale;
+  const drawH = ih * coverScale;
+  const slackX = Math.max(0, drawW - W);
+  const panDir = preset % 2 === 0 ? 1 : -1;
+  const panFrac = 0.5 + panDir * (ease - 0.5) * 0.55;
+  const dx = -slackX * Math.max(0, Math.min(1, panFrac));
+  const dy = (H - drawH) * 0.5;
+
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(img, dx, dy, drawW, drawH);
   ctx.restore();
 }
 
@@ -625,8 +655,9 @@ function renderBrowserFrame(params: {
   aspectRatio: VideoAspectRatio;
   framingMode: VideoFramingMode;
 }): void {
-  const { ctx, W, H, t, shots, phrases, car, branding, aspectRatio } = params;
+  const { ctx, W, H, t, shots, phrases, car, branding, aspectRatio, framingMode } = params;
   const isVertical = aspectRatio === "9:16";
+  const isFullBleedVertical = isVertical && framingMode === "full_bleed_pan";
   const accent = branding.accentColor || "#e62e3d";
   const quote = calculateCarLeasingQuote(car);
   const bgAddress = formatBulgarianVideoAddress(branding.cityAndAddress);
@@ -647,21 +678,37 @@ function renderBrowserFrame(params: {
   ctx.fillStyle = "#090b10";
   ctx.fillRect(0, 0, W, H);
 
-  // 1. Blurred ambient backdrop
-  if (isFading && prevShot) {
-    drawBlurredAmbientBackdrop(ctx, prevShot.slide.img, W, H, 1);
-    drawBlurredAmbientBackdrop(ctx, shot.slide.img, W, H, fadeAlpha);
+  if (isFullBleedVertical) {
+    if (isFading && prevShot) {
+      drawFullBleedPanPhoto(ctx, prevShot.slide.img, W, H, 1, prevShot.motionPreset, 1);
+      drawFullBleedPanPhoto(ctx, shot.slide.img, W, H, shotProgress, shot.motionPreset, fadeAlpha);
+    } else {
+      drawFullBleedPanPhoto(ctx, shot.slide.img, W, H, shotProgress, shot.motionPreset, 1);
+    }
+    const fbGrad = ctx.createLinearGradient(0, 0, 0, H);
+    fbGrad.addColorStop(0, "rgba(7, 9, 14, 0.76)");
+    fbGrad.addColorStop(0.28, "rgba(7, 9, 14, 0.14)");
+    fbGrad.addColorStop(0.46, "rgba(7, 9, 14, 0.22)");
+    fbGrad.addColorStop(1, "rgba(7, 9, 14, 0.88)");
+    ctx.fillStyle = fbGrad;
+    ctx.fillRect(0, 0, W, H);
   } else {
-    drawBlurredAmbientBackdrop(ctx, shot.slide.img, W, H, 1);
-  }
+    // 1. Blurred ambient backdrop
+    if (isFading && prevShot) {
+      drawBlurredAmbientBackdrop(ctx, prevShot.slide.img, W, H, 1);
+      drawBlurredAmbientBackdrop(ctx, shot.slide.img, W, H, fadeAlpha);
+    } else {
+      drawBlurredAmbientBackdrop(ctx, shot.slide.img, W, H, 1);
+    }
 
-  const bgGrad = ctx.createLinearGradient(0, 0, 0, H);
-  bgGrad.addColorStop(0, "rgba(7, 9, 14, 0.88)");
-  bgGrad.addColorStop(0.2, "rgba(7, 9, 14, 0.48)");
-  bgGrad.addColorStop(0.68, "rgba(7, 9, 14, 0.58)");
-  bgGrad.addColorStop(1, "rgba(7, 9, 14, 0.94)");
-  ctx.fillStyle = bgGrad;
-  ctx.fillRect(0, 0, W, H);
+    const bgGrad = ctx.createLinearGradient(0, 0, 0, H);
+    bgGrad.addColorStop(0, "rgba(7, 9, 14, 0.88)");
+    bgGrad.addColorStop(0.2, "rgba(7, 9, 14, 0.48)");
+    bgGrad.addColorStop(0.68, "rgba(7, 9, 14, 0.58)");
+    bgGrad.addColorStop(1, "rgba(7, 9, 14, 0.94)");
+    ctx.fillStyle = bgGrad;
+    ctx.fillRect(0, 0, W, H);
+  }
 
   const zoneTagText = formatShortZoneBadge(
     shot.zone,
@@ -755,47 +802,49 @@ function renderBrowserFrame(params: {
       }
     }
 
-    // 100% Uncropped Whole-Photo Cinema Stage centered symmetrically at x = 540 (x = 132..948, y = stageTopY..894)
-    const areaX = colLeft;
-    const areaY = stageTopY;
-    const areaW = headerW;
-    const areaH = Math.max(336, 894 - stageTopY);
+    if (!isFullBleedVertical) {
+      // 100% Uncropped Whole-Photo Cinema Stage centered symmetrically at x = 540 (x = 132..948, y = stageTopY..894)
+      const areaX = colLeft;
+      const areaY = stageTopY;
+      const areaW = headerW;
+      const areaH = Math.max(336, 894 - stageTopY);
 
-    if (isFading && prevShot) {
-      drawUncroppedCinemaPhotoCard(
-        ctx,
-        prevShot.slide.img,
-        areaX,
-        areaY,
-        areaW,
-        areaH,
-        1,
-        prevShot.motionPreset,
-        1 - fadeAlpha * 0.65,
-      );
-      drawUncroppedCinemaPhotoCard(
-        ctx,
-        shot.slide.img,
-        areaX,
-        areaY,
-        areaW,
-        areaH,
-        shotProgress,
-        shot.motionPreset,
-        fadeAlpha,
-      );
-    } else {
-      drawUncroppedCinemaPhotoCard(
-        ctx,
-        shot.slide.img,
-        areaX,
-        areaY,
-        areaW,
-        areaH,
-        shotProgress,
-        shot.motionPreset,
-        1,
-      );
+      if (isFading && prevShot) {
+        drawUncroppedCinemaPhotoCard(
+          ctx,
+          prevShot.slide.img,
+          areaX,
+          areaY,
+          areaW,
+          areaH,
+          1,
+          prevShot.motionPreset,
+          1 - fadeAlpha * 0.65,
+        );
+        drawUncroppedCinemaPhotoCard(
+          ctx,
+          shot.slide.img,
+          areaX,
+          areaY,
+          areaW,
+          areaH,
+          shotProgress,
+          shot.motionPreset,
+          fadeAlpha,
+        );
+      } else {
+        drawUncroppedCinemaPhotoCard(
+          ctx,
+          shot.slide.img,
+          areaX,
+          areaY,
+          areaW,
+          areaH,
+          shotProgress,
+          shot.motionPreset,
+          1,
+        );
+      }
     }
 
     // Row 1: Bold Crimson Final Price Pill + 2-line Stacked Phone & Address Pill (y = 904..968, strictly X = 132..830 clear of TikTok right buttons!)

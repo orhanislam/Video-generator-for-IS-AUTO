@@ -977,7 +977,37 @@ app.post("/api/render", async (req, res) => {
             : [],
         }
       : undefined;
-    const car = invCar || sanitizedSnapshot;
+    const car: CarListing | undefined =
+      invCar && sanitizedSnapshot
+        ? {
+            ...invCar,
+            title: sanitizedSnapshot.title || invCar.title,
+            priceText: sanitizedSnapshot.priceText || invCar.priceText,
+            priceEur: sanitizedSnapshot.priceEur || invCar.priceEur,
+            vatNote: sanitizedSnapshot.vatNote ?? invCar.vatNote,
+            photos: invCar.photos.map((serverPhoto) => {
+              const snapPhoto = sanitizedSnapshot.photos.find((sp) => sp.id === serverPhoto.id);
+              if (!snapPhoto) return serverPhoto;
+              return {
+                ...serverPhoto,
+                zone: snapPhoto.zone ?? serverPhoto.zone,
+                shotTag: snapPhoto.shotTag ?? serverPhoto.shotTag,
+                secondaryShotTags: snapPhoto.secondaryShotTags ?? serverPhoto.secondaryShotTags,
+                visibleFeaturesBg: snapPhoto.visibleFeaturesBg ?? serverPhoto.visibleFeaturesBg,
+                exactBadgeBg:
+                  snapPhoto.exactBadgeBg !== undefined
+                    ? snapPhoto.exactBadgeBg
+                    : serverPhoto.exactBadgeBg,
+                excluded:
+                  snapPhoto.excluded !== undefined ? snapPhoto.excluded : serverPhoto.excluded,
+                manualOverride:
+                  snapPhoto.manualOverride !== undefined
+                    ? snapPhoto.manualOverride
+                    : serverPhoto.manualOverride,
+              };
+            }),
+          }
+        : invCar || sanitizedSnapshot;
     if (!car) {
       res.status(404).json({ ok: false, error: "Избраният автомобил не е намерен." });
       return;

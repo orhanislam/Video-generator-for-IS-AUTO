@@ -198,15 +198,23 @@ export function parseListingPriceEur(rawText: string): number {
   const hasBgn = /(?:лв\.?|bgn)/i.test(clean);
   const isBgn = hasBgn && !hasEur;
 
+  // Bounded 1-to-7 digit or thousands-grouped price token so preceding model/year digits
+  // (e.g. "Mercedes S 500 2021 74 900 €" or "BMW 530 125 900 €") never concatenate into the price.
+  const priceTokenPat =
+    "(?<![\\d.,])([1-9][ \\t.]\\d{3}[ \\t.]\\d{3}(?:[.,]\\d{1,2})?|\\d{1,3}[ \\t.]\\d{3}(?:[.,]\\d{1,2})?|\\d{1,7}(?:[.,]\\d{1,2})?)(?!\\d)";
+
   let rawNum: string | null = null;
-  if (hasEur && hasBgn) {
-    // Dual-currency listing (e.g. "97 596 лв. / 49 900 €" or "€ 49 900 / 97 596 лв."): extract EUR directly
-    const eurAfter = clean.match(/(\d[\d\s.,]*\d|\d)\s*(?:€|eur|евро)/i);
-    const eurBefore = clean.match(/(?:€|eur|евро)\s*(\d[\d\s.,]*\d|\d)/i);
-    rawNum = eurAfter?.[1] ?? eurBefore?.[1] ?? null;
+  if (hasEur) {
+    const eurAfterAll = [...clean.matchAll(new RegExp(`${priceTokenPat}\\s*(?:€|eur|евро)`, "gi"))];
+    const eurBeforeAll = [...clean.matchAll(new RegExp(`(?:€|eur|евро)\\s*${priceTokenPat}`, "gi"))];
+    rawNum = eurAfterAll[0]?.[1] ?? eurBeforeAll[0]?.[1] ?? null;
+  } else if (hasBgn) {
+    const bgnAfterAll = [...clean.matchAll(new RegExp(`${priceTokenPat}\\s*(?:лв\\.?|bgn)`, "gi"))];
+    const bgnBeforeAll = [...clean.matchAll(new RegExp(`(?:лв\\.?|bgn)\\s*${priceTokenPat}`, "gi"))];
+    rawNum = bgnAfterAll[0]?.[1] ?? bgnBeforeAll[0]?.[1] ?? null;
   }
   if (!rawNum) {
-    const numMatch = clean.match(/(\d[\d\s.,]*\d|\d)/);
+    const numMatch = clean.match(new RegExp(priceTokenPat));
     rawNum = numMatch?.[1] ?? null;
   }
   if (!rawNum) return 0;

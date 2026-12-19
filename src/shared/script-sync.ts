@@ -3522,7 +3522,33 @@ export function buildBulgarianScriptWithMeta(
     : `${intOpeningFn(intListPhrase)}${extraDescNote}`.trim();
 
   const engineBits: string[] = [];
-  if (specs.fuel) engineBits.push(`${specs.fuel.toLowerCase()} двигател`);
+  if (specs.fuel) {
+    const fLow = specs.fuel.trim().toLowerCase();
+    const fuelPhrase = /двигател/u.test(fLow)
+      ? fLow
+      : /(?:plug[\s-]*in|плъг[\s-]*ин).*хибрид/u.test(fLow)
+        ? "плъгин хибриден двигател"
+        : /хибрид/u.test(fLow) && /дизел/u.test(fLow)
+          ? "дизелов хибриден двигател"
+          : /хибрид/u.test(fLow)
+            ? "хибриден двигател"
+            : /електр/u.test(fLow)
+              ? "електрически двигател"
+              : /газ/u.test(fLow) && /бензин/u.test(fLow)
+                ? "двигател на газ и бензин"
+                : /метан/u.test(fLow) && /бензин/u.test(fLow)
+                  ? "двигател на метан и бензин"
+                  : /^газ$/u.test(fLow)
+                    ? "двигател на газ"
+                    : /^метан$/u.test(fLow)
+                      ? "двигател на метан"
+                      : /дизел/u.test(fLow)
+                        ? "дизелов двигател"
+                        : /бензин/u.test(fLow)
+                          ? "бензинов двигател"
+                          : `${fLow} двигател`;
+    engineBits.push(fuelPhrase);
+  }
   if (specs.powerHp > 0) engineBits.push(`${specs.powerHp} конски сили`);
   if (specs.transmission) engineBits.push(`${specs.transmission.toLowerCase()} скоростна кутия`);
   if (specs.year > 0) engineBits.push(`${specs.year} година`);

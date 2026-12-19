@@ -262,8 +262,11 @@ function expandDisplayTokenToSpoken(
     if (/^(?:€|eur|евро)[.,;:!?…]*$/i.test(nextNoPunct)) {
       return `${integerToBulgarianWords(numVal, "neuter")}${punct}`;
     }
-    // Check preceding "Audio" / model context or fallback integer words
-    if (numVal === 360) {
+    // Check camera/panorama/view context for standalone 360 ("камера 360" / "360 изглед"), else plain integer words
+    const prevWordClean = prevClean.replace(/^[.,;:!?…"«»()]+|[.,;:!?…"«»()]+$/g, "");
+    const nextWordClean = nextNoPunct.replace(/^[.,;:!?…"«»()]+|[.,;:!?…"«»()]+$/g, "");
+    const cam360CtxRx = /^(?:камер\p{L}*|изглед\p{L}*|панорам\p{L}*|паркинг|обзор|view|camera)$/iu;
+    if (numVal === 360 && (cam360CtxRx.test(prevWordClean) || cam360CtxRx.test(nextWordClean))) {
       return `триста и шестдесет градуса${punct}`;
     }
     return `${integerToBulgarianWords(numVal, "neuter")}${punct}`;
@@ -287,8 +290,8 @@ function expandDisplayTokenToSpoken(
   if (/^к\.?\s*с\.?$/i.test(core)) return `конски сили${punct}`;
   if (/^куб\.?\s*см\.?$/i.test(core)) return `кубика${punct}`;
   if (/^км\.?$/i.test(core)) return `километра${punct}`;
-  if (/^[dD]$/i.test(core) && prevClean && /^(?:[1-8]\d{2}|[2-6]0)$/.test(prevClean)) {
-    return `Де${punct}`;
+  if (/^(?:de|d)$/i.test(core) && prevClean && /^(?:[1-8]\d{2}|[1-6]\d)$/.test(prevClean)) {
+    return `${/^de$/i.test(core) ? "Де Е" : "Де"}${punct}`;
   }
 
   // 4. Context-aware multi-word automotive terms split across whitespace

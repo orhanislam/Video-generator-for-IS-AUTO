@@ -1514,11 +1514,9 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
   const monitorKenBurnsScale = 1 + activeSlotProgress * 0.065;
   const activeSubtitlePhrase =
     previewSubtitlePhrases.find(
-      (ph) => timelineTimeSec >= ph.startSec - 0.05 && timelineTimeSec <= ph.endSec + 0.12,
+      (ph) => timelineTimeSec >= ph.startSec - 0.05 && timelineTimeSec <= ph.endSec + 0.15,
     ) ||
-    previewSubtitlePhrases.find((ph) => ph.startSec >= timelineTimeSec) ||
-    previewSubtitlePhrases[previewSubtitlePhrases.length - 1] ||
-    null;
+    (!timelinePlaying && timelineTimeSec <= 0.06 ? previewSubtitlePhrases[0] || null : null);
   const monitorLeasingQuote = calculateCarLeasingQuote(car);
   const hasCompletedRenderedVideo = Boolean(
     !rendering && activeJob && activeJob.status === "completed" && activeJob.videoUrl,
@@ -3160,7 +3158,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                 <input
                   type="checkbox"
                   checked={branding.showSubtitles}
-                  onChange={(e) => setBranding({ ...branding, showSubtitles: e.target.checked })}
+                  onChange={(e) => updateBrandingAndPersist({ showSubtitles: e.target.checked })}
                 />
                 <span>Динамични български субтитри (караоке акцент)</span>
               </label>
@@ -3168,7 +3166,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                 <input
                   type="checkbox"
                   checked={branding.showPriceBadge}
-                  onChange={(e) => setBranding({ ...branding, showPriceBadge: e.target.checked })}
+                  onChange={(e) => updateBrandingAndPersist({ showPriceBadge: e.target.checked })}
                 />
                 <span>Показвай цена и ДДС статус (Освободен / Без / С ДДС)</span>
               </label>
@@ -3177,7 +3175,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                   type="checkbox"
                   checked={branding.showLeasingBar !== false}
                   onChange={(e) =>
-                    setBranding({ ...branding, showLeasingBar: e.target.checked })
+                    updateBrandingAndPersist({ showLeasingBar: e.target.checked })
                   }
                 />
                 <span>Лизинг лента: 20% първоначална + месечна вноска (60 мес.)</span>
@@ -3187,7 +3185,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                   type="checkbox"
                   checked={branding.showZoneIndicator}
                   onChange={(e) =>
-                    setBranding({ ...branding, showZoneIndicator: e.target.checked })
+                    updateBrandingAndPersist({ showZoneIndicator: e.target.checked })
                   }
                 />
                 <span>Точен индикатор ЕКСТЕРИОР / ИНТЕРИОР горе вдясно</span>

@@ -137,12 +137,16 @@ export const CapCutCenterTimeline: React.FC<CapCutCenterTimelineProps> = ({
   const [scrubbingSec, setScrubbingSec] = useState<number | null>(null);
 
   const isUserScrollingRef = useRef<boolean>(false);
+  const userInteractionActiveRef = useRef<boolean>(false);
   const dragLockRef = useRef<boolean>(false);
   const lastProgrammaticAtRef = useRef<number>(0);
+  const lastProgrammaticScrollLeftRef = useRef<number | null>(null);
+  const prevCurrentTimeRef = useRef<number>(currentTimeSec);
   const scrollSettleTimerRef = useRef<number | null>(null);
   const scrollSeekRafRef = useRef<number>(0);
   const pendingSeekSecRef = useRef<number | null>(null);
   const pinchRef = useRef<{ dist: number; startPps: number; anchorTime: number } | null>(null);
+  const touchTapRef = useRef<{ startX: number; startY: number; moved: boolean; onRuler: boolean } | null>(null);
   const mousePanCleanupRef = useRef<(() => void) | null>(null);
 
   const currentTimeRef = useRef(currentTimeSec);
@@ -177,6 +181,7 @@ export const CapCutCenterTimeline: React.FC<CapCutCenterTimelineProps> = ({
     const vp = viewportRef.current;
     if (vp) {
       lastProgrammaticAtRef.current = performance.now();
+      lastProgrammaticScrollLeftRef.current = 0;
       vp.scrollLeft = 0;
     }
   }, [timelineKey]);
@@ -201,21 +206,29 @@ export const CapCutCenterTimeline: React.FC<CapCutCenterTimelineProps> = ({
     dragLockRef.current = locked;
     if (locked) {
       isUserScrollingRef.current = false;
+      userInteractionActiveRef.current = false;
       setScrubbingSec(null);
     }
   }, []);
 
   // Keep fixed center playhead aligned with currentTimeSec whenever playing or externally sought
   useEffect(() => {
+    const prevT = prevCurrentTimeRef.current;
+    prevCurrentTimeRef.current = currentTimeSec;
     const vp = viewportRef.current;
     if (!vp) return;
-    if (isUserScrollingRef.current || dragLockRef.current) return;
+    // If paused and an explicit jump occurred (e.g. Jump Prev/Next Cut within 170ms of a scroll), unlock immediately
+    if (!isPlaying && !userInteractionActiveRef.current && Math.abs(currentTimeSec - prevT) > 0.12) {
+      isUserScrollingRef.current = false;
+    }
+    if (isUserScrollingRef.current || userInteractionActiveRef.current || dragLockRef.current) return;
     const targetLeft = Math.max(
       0,
       Math.min(contentWidthPx, Math.round(Math.max(0, Math.min(safeDuration, currentTimeSec)) * pxPerSec)),
     );
     if (Math.abs(vp.scrollLeft - targetLeft) > 1.5) {
       lastProgrammaticAtRef.current = performance.now();
+      lastProgrammaticScrollLeftRef.current = targetLeft;
       vp.scrollLeft = targetLeft;
     }
   }, [currentTimeSec, pxPerSec, halfW, contentWidthPx, safeDuration, isPlaying]);
@@ -233,9 +246,18 @@ export const CapCutCenterTimeline: React.FC<CapCutCenterTimelineProps> = ({
     const vp = viewportRef.current;
     if (!vp) return;
     if (dragLockRef.current) return;
-    if (performance.now() - lastProgrammaticAtRef.current < 48) return;
+    if (!userInteractionActiveRef.current) {
+      if (
+        lastProgrammaticScrollLeftRef.current !== null &&
+        Math.abs(vp.scrollLeft - lastProgrammaticScrollLeftRef.current) <= 2.5
+      ) {
+        return;
+      }
+      if (performance.now() - lastProgrammaticAtRef.current < 90) return;
+    }
 
     isUserScrollingRef.current = true;
+    lastProgrammaticScrollLeftRef.current = null;
     const nextSec = Math.max(
       0,
       Math.min(safeDurationRef.current, vp.scrollLeft / Math.max(1, pxPerSecRef.current)),
@@ -250,9 +272,11 @@ export const CapCutCenterTimeline: React.FC<CapCutCenterTimelineProps> = ({
     }
     scrollSettleTimerRef.current = window.setTimeout(() => {
       scrollSettleTimerRef.current = null;
-      isUserScrollingRef.current = false;
-      setScrubbingSec(null);
-      onScrubEndRef.current?.();
+      if (!userInteractionActiveRef.current) {
+        isUserScrollingRef.current = false;
+        setScrubbingSec(null);
+        onScrubEndRef.current?.();
+      }
     }, 170);
   }, [flushScheduledSeek]);
 
@@ -264,8 +288,10 @@ export const CapCutCenterTimeline: React.FC<CapCutCenterTimelineProps> = ({
       window.requestAnimationFrame(() => {
         const vp = viewportRef.current;
         if (!vp) return;
+        const target = Math.round(Math.max(0, Math.min(safeDurationRef.current, anchorTime)) * clamped);
         lastProgrammaticAtRef.current = performance.now();
-        vp.scrollLeft = Math.round(Math.max(0, Math.min(safeDurationRef.current, anchorTime)) * clamped);
+        lastProgrammaticScrollLeftRef.current = target;
+        vp.scrollLeft = target;
       });
     },
     [minPxPerSec, maxPxPerSec],
@@ -276,28 +302,40 @@ export const CapCutCenterTimeline: React.FC<CapCutCenterTimelineProps> = ({
     applyZoom(usable / safeDurationRef.current);
   }, [viewportWidth, applyZoom]);
 
-  const handleWheel = useCallback(
-    (e: React.WheelEvent<HTMLDivElement>) => {
+  // Attach wheel listener with { passive: false } so Ctrl/Cmd+Wheel timeline zoom can preventDefault cleanly
+  useEffect(() => {
+    const vp = viewportRef.current;
+    if (!vp) return;
+    const onNativeWheel = (e: WheelEvent) => {
       if (e.ctrlKey || e.metaKey) {
         e.preventDefault();
         const factor = e.deltaY < 0 ? 1.18 : 0.85;
         applyZoom(pxPerSecRef.current * factor);
         return;
       }
-      // Allow vertical mouse wheel on desktop to scrub horizontally effortlessly
-      if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && viewportRef.current) {
-        const vp = viewportRef.current;
-        const nextLeft = Math.max(0, Math.min(contentWidthPx, vp.scrollLeft + e.deltaY * 0.75));
+      if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+        const maxScroll = Math.ceil(safeDurationRef.current * pxPerSecRef.current);
+        const nextLeft = Math.max(0, Math.min(maxScroll, vp.scrollLeft + e.deltaY * 0.75));
         if (nextLeft !== vp.scrollLeft) {
+          e.preventDefault();
+          userInteractionActiveRef.current = true;
+          isUserScrollingRef.current = true;
+          lastProgrammaticScrollLeftRef.current = null;
           vp.scrollLeft = nextLeft;
+          window.setTimeout(() => {
+            userInteractionActiveRef.current = false;
+          }, 120);
         }
       }
-    },
-    [applyZoom, contentWidthPx],
-  );
+    };
+    vp.addEventListener("wheel", onNativeWheel, { passive: false });
+    return () => vp.removeEventListener("wheel", onNativeWheel);
+  }, [applyZoom]);
 
   const handleTouchStart = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
     if (e.touches.length === 2) {
+      touchTapRef.current = null;
+      userInteractionActiveRef.current = true;
       const dx = e.touches[0].clientX - e.touches[1].clientX;
       const dy = e.touches[0].clientY - e.touches[1].clientY;
       pinchRef.current = {
@@ -305,12 +343,29 @@ export const CapCutCenterTimeline: React.FC<CapCutCenterTimelineProps> = ({
         startPps: pxPerSecRef.current,
         anchorTime: currentTimeRef.current,
       };
+      return;
+    }
+    if (e.touches.length === 1) {
+      const target = e.target as HTMLElement | null;
+      const isInteractive = Boolean(target?.closest('[data-capcut-interactive="true"]'));
+      if (!isInteractive) {
+        userInteractionActiveRef.current = true;
+        touchTapRef.current = {
+          startX: e.touches[0].clientX,
+          startY: e.touches[0].clientY,
+          moved: false,
+          onRuler: Boolean(target?.closest(".cc-tl-ruler")),
+        };
+      } else {
+        touchTapRef.current = null;
+      }
     }
   }, []);
 
   const handleTouchMove = useCallback(
     (e: React.TouchEvent<HTMLDivElement>) => {
       if (e.touches.length === 2 && pinchRef.current) {
+        touchTapRef.current = null;
         const dx = e.touches[0].clientX - e.touches[1].clientX;
         const dy = e.touches[0].clientY - e.touches[1].clientY;
         const dist = Math.max(10, Math.hypot(dx, dy));
@@ -320,20 +375,65 @@ export const CapCutCenterTimeline: React.FC<CapCutCenterTimelineProps> = ({
           setPxPerSec(next);
           const vp = viewportRef.current;
           if (vp) {
+            const target = Math.round(pinchRef.current.anchorTime * next);
             lastProgrammaticAtRef.current = performance.now();
-            vp.scrollLeft = Math.round(pinchRef.current.anchorTime * next);
+            lastProgrammaticScrollLeftRef.current = target;
+            vp.scrollLeft = target;
           }
+        }
+        return;
+      }
+      if (e.touches.length === 1 && touchTapRef.current) {
+        const dx = e.touches[0].clientX - touchTapRef.current.startX;
+        const dy = e.touches[0].clientY - touchTapRef.current.startY;
+        if (Math.hypot(dx, dy) > 7) {
+          touchTapRef.current.moved = true;
+          isUserScrollingRef.current = true;
         }
       }
     },
     [minPxPerSec, maxPxPerSec],
   );
 
-  const handleTouchEnd = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
-    if (e.touches.length < 2) {
-      pinchRef.current = null;
-    }
-  }, []);
+  const handleTouchEnd = useCallback(
+    (e: React.TouchEvent<HTMLDivElement>) => {
+      if (e.touches.length < 2) {
+        pinchRef.current = null;
+      }
+      if (e.touches.length === 0) {
+        const tap = touchTapRef.current;
+        touchTapRef.current = null;
+        userInteractionActiveRef.current = false;
+        if (tap && !tap.moved) {
+          const vp = viewportRef.current;
+          if (tap.onRuler && vp) {
+            const rect = vp.getBoundingClientRect();
+            const canvasX = tap.startX - rect.left + vp.scrollLeft;
+            const clickedSec = Math.max(
+              0,
+              Math.min(safeDurationRef.current, (canvasX - halfW) / Math.max(1, pxPerSecRef.current)),
+            );
+            onSeekRef.current(clickedSec, { fromScrub: false });
+          } else {
+            onEmptyTrackTap?.();
+          }
+        } else if (isUserScrollingRef.current) {
+          if (scrollSettleTimerRef.current !== null) {
+            window.clearTimeout(scrollSettleTimerRef.current);
+          }
+          scrollSettleTimerRef.current = window.setTimeout(() => {
+            scrollSettleTimerRef.current = null;
+            if (!userInteractionActiveRef.current) {
+              isUserScrollingRef.current = false;
+              setScrubbingSec(null);
+              onScrubEndRef.current?.();
+            }
+          }, 180);
+        }
+      }
+    },
+    [halfW, onEmptyTrackTap],
+  );
 
   // Desktop mouse drag-to-scrub on ruler / empty track space (just like finger-dragging on phone!)
   const handleViewportPointerDown = useCallback(
@@ -354,6 +454,7 @@ export const CapCutCenterTimeline: React.FC<CapCutCenterTimelineProps> = ({
         const dx = ev.clientX - startX;
         if (!moved && Math.abs(dx) > 3) {
           moved = true;
+          userInteractionActiveRef.current = true;
         }
         if (!moved) return;
         isUserScrollingRef.current = true;
@@ -362,6 +463,7 @@ export const CapCutCenterTimeline: React.FC<CapCutCenterTimelineProps> = ({
           Math.min(safeDurationRef.current * pxPerSecRef.current, startScrollLeft - dx),
         );
         lastProgrammaticAtRef.current = performance.now();
+        lastProgrammaticScrollLeftRef.current = nextLeft;
         vp.scrollLeft = nextLeft;
         const nextSec = nextLeft / Math.max(1, pxPerSecRef.current);
         setScrubbingSec(nextSec);
@@ -372,6 +474,7 @@ export const CapCutCenterTimeline: React.FC<CapCutCenterTimelineProps> = ({
         window.removeEventListener("pointermove", onMove);
         window.removeEventListener("pointerup", onUp);
         window.removeEventListener("pointercancel", onUp);
+        userInteractionActiveRef.current = false;
         mousePanCleanupRef.current = null;
       };
 
@@ -492,11 +595,11 @@ export const CapCutCenterTimeline: React.FC<CapCutCenterTimelineProps> = ({
           ref={viewportRef}
           className="cc-tl-scroll"
           onScroll={handleViewportScroll}
-          onWheel={handleWheel}
           onPointerDown={handleViewportPointerDown}
           onTouchStart={handleTouchStart}
           onTouchMove={handleTouchMove}
           onTouchEnd={handleTouchEnd}
+          onTouchCancel={handleTouchEnd}
         >
           <div className="cc-tl-canvas" style={{ width: totalCanvasWidthPx }}>
             {/* Time Ruler */}
@@ -524,6 +627,18 @@ export const CapCutCenterTimeline: React.FC<CapCutCenterTimelineProps> = ({
     </div>
   );
 };
+
+export function isEditableKeyboardTarget(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null;
+  if (!el) return false;
+  const tag = (el.tagName || "").toUpperCase();
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (el.isContentEditable) return true;
+  if (typeof el.closest === "function" && el.closest('input, textarea, select, [contenteditable="true"]')) {
+    return true;
+  }
+  return false;
+}
 
 export interface CapCutEditorShellProps {
   title: string;
@@ -596,6 +711,7 @@ export const CapCutEditorShell: React.FC<CapCutEditorShellProps> = ({
   onSelectSheet,
   sheetContent,
 }) => {
+  const shellRef = useRef<HTMLDivElement | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const showContextual = Boolean(contextualTools && contextualTools.length > 0 && !activeSheetId);
   const activeTools = showContextual ? contextualTools! : primaryTools;
@@ -604,14 +720,14 @@ export const CapCutEditorShell: React.FC<CapCutEditorShellProps> = ({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT" ||
-          target.isContentEditable)
-      ) {
+      if (e.defaultPrevented) return;
+      const shellEl = shellRef.current;
+      // Never intercept shortcuts when this studio tab is hidden (`display: none`)!
+      if (!shellEl || shellEl.getClientRects().length === 0) return;
+      // Never intercept shortcuts underneath an open modal dialog (e.g. FullTimelinePreviewPlayer / ClipTrimPlayer)!
+      const openModal = document.querySelector('[role="dialog"][aria-modal="true"]');
+      if (openModal && !shellEl.contains(openModal)) return;
+      if (isEditableKeyboardTarget(e.target)) {
         return;
       }
       const tr = transportRef.current;
@@ -622,12 +738,28 @@ export const CapCutEditorShell: React.FC<CapCutEditorShellProps> = ({
         }
         return;
       }
-      if (e.key === "ArrowLeft" && !e.metaKey && !e.ctrlKey && !e.altKey && tr.onJumpPrevCut) {
+      if (
+        e.key === "ArrowLeft" &&
+        !e.shiftKey &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        tr.onJumpPrevCut &&
+        tr.canJumpPrev !== false
+      ) {
         e.preventDefault();
         tr.onJumpPrevCut();
         return;
       }
-      if (e.key === "ArrowRight" && !e.metaKey && !e.ctrlKey && !e.altKey && tr.onJumpNextCut) {
+      if (
+        e.key === "ArrowRight" &&
+        !e.shiftKey &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        tr.onJumpNextCut &&
+        tr.canJumpNext !== false
+      ) {
         e.preventDefault();
         tr.onJumpNextCut();
         return;
@@ -667,6 +799,7 @@ export const CapCutEditorShell: React.FC<CapCutEditorShellProps> = ({
 
   return (
     <div
+      ref={shellRef}
       className={[
         "cc-shell",
         activeSheetId ? "has-sheet-open" : "",

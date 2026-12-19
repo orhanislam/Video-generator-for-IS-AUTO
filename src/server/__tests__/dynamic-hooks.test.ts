@@ -11,9 +11,105 @@ import {
   buildSingleTextDisplayToSpokenMap,
 } from "../../shared/acoustic-subtitle-aligner.js";
 
+function loadOrCreateTestInventory(): CarListing[] {
+  let loaded: CarListing[] = [];
+  if (fs.existsSync("data/inventory.json")) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync("data/inventory.json", "utf-8"));
+      if (Array.isArray(parsed)) loaded = parsed;
+    } catch {}
+  }
+  if (loaded.length >= 14) return loaded;
+
+  const fixtureSpecs: Array<[string, string, string, string, number, string, number, string]> = [
+    ["fix_101", "Mercedes-Benz CLE 300 4MATIC AMG Line", "Mercedes-Benz", "CLE 300", 49900, "Бензин", 258, "Син"],
+    ["fix_102", "Audi RS6 Avant 4.0 TFSI quattro", "Audi", "RS6 Avant", 79900, "Бензин", 600, "Черен"],
+    ["fix_103", "Porsche Cayenne Coupe 3.0 V6", "Porsche", "Cayenne", 89900, "Бензин", 340, "Сив"],
+    ["fix_104", "BMW X5 40d xDrive M Sport", "BMW", "X5 40d", 69900, "Дизел", 340, "Бял"],
+    ["fix_105", "Mercedes-Benz S 500 4MATIC Long", "Mercedes-Benz", "S 500", 84900, "Бензин", 435, "Черен"],
+    ["fix_106", "Audi Q8 50 TDI quattro S-Line", "Audi", "Q8 50 TDI", 64900, "Дизел", 286, "Сив"],
+    ["fix_107", "BMW M4 Competition xDrive", "BMW", "M4", 78900, "Бензин", 510, "Зелен"],
+    ["fix_108", "Volkswagen Touareg 3.0 V6 TDI R-Line", "Volkswagen", "Touareg", 54900, "Дизел", 286, "Черен"],
+    ["fix_109", "Land Rover Range Rover Sport 3.0d", "Land Rover", "Range Rover", 72900, "Дизел", 300, "Бял"],
+    ["fix_110", "Volvo XC90 B5 AWD Inscription", "Volvo", "XC90", 52900, "Хибрид", 235, "Син"],
+    ["fix_111", "Porsche Panamera 4S E-Hybrid Sport", "Porsche", "Panamera 4S", 96900, "Хибрид", 560, "Черен"],
+    ["fix_112", "Mercedes-AMG G 63 V8 BiTurbo", "Mercedes-Benz", "G 63 AMG", 149900, "Бензин", 585, "Матов"],
+    ["fix_113", "BMW 740d xDrive Individual Executive", "BMW", "740d", 88900, "Дизел", 300, "Тъмносин"],
+    ["fix_114", "Audi e-tron GT quattro 93kWh", "Audi", "e-tron GT", 74900, "Електричество", 530, "Сив"],
+  ];
+
+  const existingIds = new Set(loaded.map((c) => c.id));
+  const out = [...loaded];
+  for (const [id, title, make, model, priceEur, fuel, powerHp, color] of fixtureSpecs) {
+    if (out.length >= 14) break;
+    if (existingIds.has(id)) continue;
+    out.push({
+      id,
+      externalId: id,
+      source: "isauto_official_sync",
+      sourceUrl: `https://isautovarna.mobile.bg/${id}`,
+      title,
+      priceText: `${priceEur.toString().replace(/\B(?=(\d{3})+(?!\d))/g, " ")} €`,
+      priceEur,
+      vatNote: "С ДДС",
+      specs: {
+        make,
+        model,
+        year: 2023,
+        fuel,
+        powerHp,
+        displacementCc: 2998,
+        transmission: "Автоматична",
+        bodyType: "Джип / SUV",
+        mileageKm: 34000,
+        color,
+        euroStandard: "Euro 6d",
+        city: "Варна",
+      },
+      extras: ["LED фарове", "Алуминиеви джанти", "Панорамен покрив", "Кожен салон", "Камера 360", "Навигация"],
+      exteriorExtras: ["LED фарове", "Алуминиеви джанти", "Панорамен покрив"],
+      interiorExtras: ["Кожен салон", "Камера 360", "Навигация"],
+      description: `${title} — наличен в IS AUTO Варна.`,
+      dealerName: "IS AUTO Варна",
+      dealerCity: "Варна",
+      dealerAddress: "гр. Варна, Бизнес Парк, сграда Б6",
+      dealerPhone: "0899 266 666",
+      photos: [
+        {
+          id: `${id}_p1`,
+          url: `https://isautovarna.mobile.bg/${id}_1.jpg`,
+          index: 0,
+          zone: "exterior",
+          zoneConfidence: 0.95,
+          zoneReason: "fixture",
+          shotTag: "ext_front_34",
+          environment: "outdoor_daylight",
+          outdoorScore: 0.95,
+          environmentReason: "fixture",
+        },
+        {
+          id: `${id}_p2`,
+          url: `https://isautovarna.mobile.bg/${id}_2.jpg`,
+          index: 1,
+          zone: "interior",
+          zoneConfidence: 0.95,
+          zoneReason: "fixture",
+          shotTag: "int_cockpit",
+          environment: "outdoor_daylight",
+          outdoorScore: 0.95,
+          environmentReason: "fixture",
+        },
+      ],
+      isOutdoorDaylight: true,
+      outdoorConfidence: 0.95,
+    } as CarListing);
+  }
+  return out;
+}
+
 function main() {
   console.log("=== Testing Dynamic Unique Bulgarian Hook & Script Engine ===");
-  const cars: CarListing[] = JSON.parse(fs.readFileSync("data/inventory.json", "utf-8"));
+  const cars: CarListing[] = loadOrCreateTestInventory();
   assert.ok(cars.length >= 10, `Expected >= 10 cars in inventory, got ${cars.length}`);
 
   // 1. Consecutive clicks on the SAME car must produce 10 completely different hooks in a row!

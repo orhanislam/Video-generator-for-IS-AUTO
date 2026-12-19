@@ -985,10 +985,42 @@ async function pollAndRenderE2eeQueue(vaultDir: string): Promise<number> {
       }
       renderedCount++;
     } catch (jobErr: any) {
-      console.error(
-        `[24/7-cloud-render] Пропускам неуспешна E2EE задача ${safeEncId}:`,
-        jobErr?.message || jobErr,
-      );
+      const errMsg = jobErr?.message || String(jobErr);
+      console.error(`[24/7-cloud-render] Пропускам неуспешна E2EE задача ${safeEncId}:`, errMsg);
+      try {
+        const failPath = resolvePathInsideDir(path.join(vaultDir, "jobs"), safeEncId, "job.json");
+        if (!fsSync.existsSync(failPath)) {
+          const failedRecord: CloudVaultJobRecord = {
+            job: {
+              id: safeEncId,
+              carId: "cloud_error",
+              carTitle: "IS AUTO Варна",
+              carPriceText: "",
+              carSignature: `sig_err_${safeEncId}`,
+              sourceUrl: "https://isautovarna.mobile.bg",
+              aspectRatio: "9:16",
+              framingMode: "cinema_stage",
+              fps: 60,
+              ttsEngineUsed: "24/7 Облачен Рендер",
+              status: "failed",
+              progress: 0,
+              stageMessage: `Грешка в облачната опашка: ${errMsg}`,
+              error: errMsg,
+              segments: [],
+              wordTimings: [],
+              durationSec: 0,
+              caption: "",
+              createdAt: Date.now(),
+              isAutopilot: false,
+              cloudProvider: "github_actions",
+            },
+            videoPartPaths: [],
+            publishedAt: Date.now(),
+          };
+          await fs.mkdir(path.dirname(failPath), { recursive: true });
+          await fs.writeFile(failPath, JSON.stringify(failedRecord, null, 2), "utf-8");
+        }
+      } catch {}
       await recordProcessedQueueId(vaultDir, safeEncId);
     }
   }

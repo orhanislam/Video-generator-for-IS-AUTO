@@ -966,15 +966,26 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
 
     const renderLoop = (nowMs: number) => {
       try {
-        const t = getAuthoritativePreviewTimeSec();
-        if (!isScrubbingRef.current && pendingSeekSecRef.current === null && !vid.paused) {
-          displayTimeRef.current = t;
-          if (nowMs - lastUiTimeSyncMsRef.current >= 65) {
-            lastUiTimeSyncMsRef.current = nowMs;
-            setCurrentTime(t);
+        const isVisible = (overlayCanvasRef.current?.getClientRects().length ?? 0) > 0;
+        if (!isVisible) {
+          if (!vid.paused) {
+            try {
+              vid.pause();
+            } catch {}
+          }
+        } else {
+          const t = getAuthoritativePreviewTimeSec();
+          if (!isScrubbingRef.current && pendingSeekSecRef.current === null && !vid.paused) {
+            displayTimeRef.current = t;
+            if (nowMs - lastUiTimeSyncMsRef.current >= 65) {
+              lastUiTimeSyncMsRef.current = nowMs;
+              setCurrentTime(t);
+            }
+          }
+          if (!vid.paused || isScrubbingRef.current || pendingSeekSecRef.current !== null) {
+            drawOverlayAtTime(t);
           }
         }
-        drawOverlayAtTime(t);
       } catch {
         // Never allow an exception to terminate the preview rAF loop
       }

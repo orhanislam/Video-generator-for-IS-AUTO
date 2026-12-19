@@ -653,26 +653,44 @@ export async function parseMobileBgDetailHtml(
 
   const fullText = $.root().text().replace(/\s+/g, " ");
 
-  // Extract price (EUR and/or BGN)
-  const priceRaw =
-    $(".Price, .price, div[class*='price'], span[class*='Price']")
-      .first()
-      .text()
-      .replace(/\s+/g, " ")
-      .trim() || fullText;
+  // Extract price (EUR and/or BGN) from prioritized price elements (never fall back priceRaw to fullText)
+  const priceSelectors = [
+    ".Price",
+    ".price",
+    ".cena",
+    "div[class*='Price']",
+    "span[class*='Price']",
+    "div[class*='price']",
+    "span[class*='price']",
+  ];
+  let priceRaw = "";
+  for (const sel of priceSelectors) {
+    let matchedText = "";
+    $(sel).each((_, el) => {
+      if (matchedText) return;
+      const txt = $(el).text().replace(/\s+/g, " ").trim();
+      if (txt && txt.length <= 160 && parseListingPriceEur(txt) > 0) {
+        matchedText = txt;
+      }
+    });
+    if (matchedText) {
+      priceRaw = matchedText;
+      break;
+    }
+  }
 
-  let priceEur = 0;
+  let priceEur = priceRaw ? parseListingPriceEur(priceRaw) : 0;
   let priceBgn: number | undefined;
   let priceText = "По договаряне";
 
   const eurMatch =
-    priceRaw.match(/([\d\s.,]{3,14})\s*(?:€|EUR|евро)/i) ||
+    (priceRaw && priceRaw.match(/([\d\s.,]{3,14})\s*(?:€|EUR|евро)/i)) ||
     fullText.match(/Цена[:\s]*([\d\s.,]{3,14})\s*(?:€|EUR|евро)/i);
   const bgnMatch =
-    priceRaw.match(/([\d\s.,]{3,14})\s*лв\.?/i) ||
+    (priceRaw && priceRaw.match(/([\d\s.,]{3,14})\s*лв\.?/i)) ||
     fullText.match(/Цена[:\s]*([\d\s.,]{3,14})\s*лв\.?/i);
 
-  if (eurMatch) {
+  if (!priceEur && eurMatch) {
     priceEur = parseListingPriceEur(`${eurMatch[1]} €`);
   }
   if (bgnMatch) {
@@ -681,13 +699,50 @@ export async function parseMobileBgDetailHtml(
       priceEur = Math.round(priceBgn / 1.95583);
     }
   }
+
+  // Structured Schema.org JSON-LD fallback (supports both single Offer and Offer[] arrays)
+  if (!priceEur) {
+    $("script[type='application/ld+json']").each((_, el) => {
+      if (priceEur > 0) return;
+      try {
+        const parsed = JSON.parse($(el).text() || "{}");
+        const nodes = Array.isArray(parsed) ? parsed : [parsed];
+        for (const node of nodes) {
+          const rawOffers = node?.offers;
+          const offerList = Array.isArray(rawOffers)
+            ? rawOffers
+            : rawOffers && typeof rawOffers === "object"
+              ? [rawOffers]
+              : [];
+          const eurOffer = offerList.find(
+            (o: any) => String(o?.priceCurrency || "").toUpperCase() === "EUR" && Number(o?.price) > 0,
+          );
+          const bgnOffer = offerList.find(
+            (o: any) => String(o?.priceCurrency || "").toUpperCase() === "BGN" && Number(o?.price) > 0,
+          );
+          if (eurOffer) {
+            priceEur = Math.round(Number(eurOffer.price));
+            break;
+          } else if (bgnOffer) {
+            priceBgn = Math.round(Number(bgnOffer.price));
+            priceEur = Math.round(priceBgn / 1.95583);
+            break;
+          }
+        }
+      } catch {}
+    });
+  }
+
   if (priceEur > 0) {
     priceText = `${priceEur.toLocaleString("bg-BG").replace(/,/g, " ")} €`;
   } else if (priceBgn && priceBgn > 0) {
     priceText = `${priceBgn.toLocaleString("bg-BG").replace(/,/g, " ")} лв.`;
   }
 
-  const vatContext = `${priceRaw} ${$(".price-vat-type-content, .priceInfo, .cena, [class*='vat'], [class*='dds']").text()} ${fullText.slice(0, 1200)}`;
+  // Restrict VAT context strictly to price & VAT elements — never scan fullText header filters!
+  const vatContext = `${priceRaw} ${$(".price-vat-type-content, .priceInfo, .cena, [class*='vat'], [class*='dds']").text()}`
+    .replace(/\s+/g, " ")
+    .trim();
   const vatNote = /без\s*ддс|\+\s*ддс/i.test(vatContext)
     ? "Без ДДС"
     : /не\s+се\s+начислява\s*ддс|освободен\s+от\s*ддс/i.test(vatContext)
@@ -707,9 +762,25 @@ export async function parseMobileBgDetailHtml(
     }
   });
 
-  const parts = title.split(/\s+/);
-  const make = parts[0] || "Автомобил";
-  const model = parts.slice(1, 3).join(" ") || "";
+  const cleanHeadlineTitle = title.split("/")[0].trim() || title;
+  const multiWordBrandMatch = cleanHeadlineTitle.match(
+    /^(Land\s+Rover|Alfa\s+Romeo|Aston\s+Martin|Rolls[\s-]+Royce|Mercedes[\s-]+Benz|Mercedes[\s-]+AMG|Great\s+Wall)\b/i,
+  );
+  let make = "Автомобил";
+  let model = "";
+  if (multiWordBrandMatch) {
+    make = multiWordBrandMatch[1].replace(/\s+/g, " ").trim();
+    const restParts = cleanHeadlineTitle
+      .slice(multiWordBrandMatch[0].length)
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean);
+    model = restParts.slice(0, 2).join(" ");
+  } else {
+    const parts = cleanHeadlineTitle.split(/\s+/).filter(Boolean);
+    make = parts[0] || "Автомобил";
+    model = parts.slice(1, 3).join(" ") || "";
+  }
 
   const yearStr = specMap["дата на производство"] || specMap["година"] || fullText;
   const yearM = yearStr.match(/\b(19[89]\d|20[0-3]\d)\b/);
@@ -733,19 +804,57 @@ export async function parseMobileBgDetailHtml(
   const kmM = kmStr.match(/([\d\s]{3,9})\s*км/i) || (specMap["пробег"] || "").match(/([\d\s]{3,9})/);
   const mileageKm = kmM ? Number(kmM[1].replace(/\s+/g, "")) || 0 : 0;
 
-  const fuelRaw = (specMap["двигател"] || specMap["гориво"] || fullText).toLowerCase();
-  const fuel = fuelRaw.includes("дизел")
-    ? "Дизелов"
-    : fuelRaw.includes("хибрид")
-      ? "Хибриден"
-      : fuelRaw.includes("електр")
-        ? "Електрически"
-        : fuelRaw.includes("газ")
-          ? "Газ / Бензин"
-          : "Бензинов";
+  const explicitFuelRaw = (specMap["двигател"] || specMap["гориво"] || "").toLowerCase();
+  const fallbackFuelText = `${title} ${fullText}`.toLowerCase();
+  const detectFuel = (src: string, strictAnchors: boolean): string | null => {
+    if (strictAnchors) {
+      if (
+        /(?:двигател|гориво)[:\s]*дизел|\b(?:bitdi|tdi|cdi|hdi|dci|bluetec)\b|\b(?:[1-6][.,]\d\s*d|\d{2,3}d)\b/iu.test(
+          src,
+        )
+      )
+        return "Дизелов";
+      if (/(?:двигател|гориво)[:\s]*хибрид|\bхибрид(?:ен)?\b|\bhybrid\b/iu.test(src)) return "Хибриден";
+      if (/(?:двигател|гориво)[:\s]*електр|\b\d{2,3}\s*kwh\b|\be-tron\b|\bелектрически\b/iu.test(src)) return "Електрически";
+      if (/(?:двигател|гориво)[:\s]*газ|\bгазов\s+инжекцион\b|\blpg\b/iu.test(src)) return "Газ / Бензин";
+      if (/(?:двигател|гориво)[:\s]*бензин|\b(?:tfsi|tsi|fsi|cgi)\b/iu.test(src)) return "Бензинов";
+      return null;
+    }
+    if (src.includes("дизел")) return "Дизелов";
+    if (src.includes("хибрид")) return "Хибриден";
+    if (src.includes("електр")) return "Електрически";
+    if (src.includes("газ")) return "Газ / Бензин";
+    if (src.includes("бензин")) return "Бензинов";
+    return null;
+  };
+  const fuel =
+    (explicitFuelRaw ? detectFuel(explicitFuelRaw, false) : null) ||
+    detectFuel(fallbackFuelText, true) ||
+    "Бензинов";
 
-  const transRaw = (specMap["скоростна кутия"] || fullText).toLowerCase();
-  const transmission = transRaw.includes("ръчн") ? "Ръчна" : "Автоматична";
+  const explicitTransRaw = (specMap["скоростна кутия"] || "").toLowerCase();
+  let transmission = "Автоматична";
+  if (explicitTransRaw) {
+    transmission =
+      explicitTransRaw.includes("ръчн") && !explicitTransRaw.includes("автомат")
+        ? "Ръчна"
+        : "Автоматична";
+  } else {
+    // Strip brake/mode false positives ("ел. ръчна спирачка", "ръчен режим") before checking fallback text
+    const sanitizedTransFallback = fullText
+      .toLowerCase()
+      .replace(/ръчн\p{L}*\s+(?:спирачк|режим)\p{L}*/gu, " ");
+    if (
+      !/автоматичн|автоматик|tiptronic|steptronic|stronic|s-tronic|7g-tronic|9g-tronic|\bdsg\b|\bpdk\b/iu.test(
+        sanitizedTransFallback,
+      ) &&
+      /(?:скоростна\s+кутия[:\s]*ръчна|\bръчна\s+скоростна\s+кутия\b|\bръчни\s+скорости\b)/iu.test(
+        sanitizedTransFallback,
+      )
+    ) {
+      transmission = "Ръчна";
+    }
+  }
 
   const bodyType = specMap["категория"] || (/джип|suv|q7|sq7|x5|x6|gl|gle|gls|evoque|f-pace/i.test(title) ? "Джип / SUV" : "Седан");
   const color = specMap["цвят"] || "";

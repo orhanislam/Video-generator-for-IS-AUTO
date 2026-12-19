@@ -195,6 +195,33 @@ export function normalizeBulgarianCarTextForStudioTts(rawText: string): string {
     )
     .replace(/\[(?:tts|глас|тон|пауза|инструкци[^\]]*)\]/giu, " ");
 
+  // 0. Repair accidental Latin keyboard-layout homoglyphs typed directly inside Cyrillic words
+  // (e.g. "Cалон" -> "Салон", "Aвтоматик" -> "Автоматик", "Mеталик" -> "Металик")
+  const latinToCyrMap: Record<string, string> = {
+    A: "А",
+    B: "В",
+    C: "С",
+    E: "Е",
+    H: "Н",
+    K: "К",
+    M: "М",
+    O: "О",
+    P: "Р",
+    T: "Т",
+    X: "Х",
+    a: "а",
+    c: "с",
+    e: "е",
+    o: "о",
+    p: "р",
+    x: "х",
+    y: "у",
+  };
+  t = t.replace(
+    /(?<=\p{Script=Cyrillic})[ABCEHKMOPTXaceopxy]|[ABCEHKMOPTXaceopxy](?=\p{Script=Cyrillic})/gu,
+    (ch) => latinToCyrMap[ch] || ch,
+  );
+
   // 1. Phone numbers FIRST (before collapsing space-separated thousands!):
   // "0899 266 666" -> natural 3-group spoken Bulgarian digits
   t = t.replace(/\b(08\d{2})[\s\-]?(\d{3})[\s\-]?(\d{3})\b/g, (_m, g1, g2, g3) => {
@@ -224,29 +251,52 @@ export function normalizeBulgarianCarTextForStudioTts(rawText: string): string {
   // 3b. Expand truncated "мет." -> "металик"
   t = t.replace(/(?<!\p{L})мет\.(?!\p{L})/giu, "металик");
 
+  // 3b2. Split glued model prefixes ("C220d" -> "C 220d", "GLE400d" -> "GLE 400d", "XC90" -> "XC 90", "RAV4" -> "RAV 4")
+  t = t.replace(
+    /\b(GL[ABCEKS]|CL[AES]|SL[CK]?|ML|XC|RAV|[CEGS])(\d{1,3}(?:de|[dDiIeE])?)\b/g,
+    "$1 $2",
+  );
+
   // 3c. Split glued displacement + engine badges ("2.0TDI" -> "2.0 TDI", "4.2TDI" -> "4.2 TDI", "2.5i" -> "2.5 И", "3.0d" -> "3.0 Де")
   t = t.replace(
-    /\b([1-6][\.,][0-9])(TDI|TSI|TFSI|CDI|HDI|BiTurbo|[dDiI])\b/g,
+    /\b([1-6][\.,][0-9])(TDI|TSI|TFSI|CDI|HDI|BiTurbo|de|[dDiIeE])\b/gi,
     (_m, disp, suffix) => {
+      if (/^de$/i.test(suffix)) return `${disp} Де Е`;
       if (/^d$/i.test(suffix)) return `${disp} Де`;
       if (/^i$/i.test(suffix)) return `${disp} И`;
+      if (/^e$/i.test(suffix)) return `${disp} Е`;
       return `${disp} ${suffix}`;
     },
   );
 
-  // 3d. BMW / Mercedes M-performance & diesel/petrol model suffixes ("M60I" -> "Ем 60 И", "M50d" -> "Ем 50 Де", "740d" / "740 d" -> "740 Де", "30d" -> "30 Де", "330i" -> "330 И")
-  t = t.replace(/\bM(\d{2,3})([iIdD])\b/g, (_m, num, lettr) => {
-    const spokenLet = /d/i.test(lettr) ? "Де" : "И";
+  // 3d. BMW / Mercedes M-performance & diesel/petrol/hybrid model suffixes ("M60I" -> "Ем 60 И", "M50d" -> "Ем 50 Де", "330e" -> "330 Е", "35d" -> "35 Де", "300de" -> "300 Де Е")
+  t = t.replace(/\bM(\d{2,3})(de|[iIdDeE])\b/g, (_m, num, lettr) => {
+    const spokenLet = /^de$/i.test(lettr)
+      ? "Де Е"
+      : /^d$/i.test(lettr)
+        ? "Де"
+        : /^e$/i.test(lettr)
+          ? "Е"
+          : "И";
     return `Ем ${integerToBulgarianWords(Number(num), "neuter")} ${spokenLet}`;
   });
   t = t.replace(
-    /\b([1-8]\d{2}|[2-6]0)([dDiI])\b/g,
-    (_m, num, lettr) =>
-      `${integerToBulgarianWords(Number(num), "neuter")} ${/d/i.test(lettr) ? "Де" : "И"}`,
+    /\b([1-8]\d{2}|[1-6]\d)(de|[dDiIeE])\b/g,
+    (_m, num, lettr) => {
+      const spokenLet = /^de$/i.test(lettr)
+        ? "Де Е"
+        : /^d$/i.test(lettr)
+          ? "Де"
+          : /^e$/i.test(lettr)
+            ? "Е"
+            : "И";
+      return `${integerToBulgarianWords(Number(num), "neuter")} ${spokenLet}`;
+    },
   );
   t = t.replace(
-    /\b([1-8]\d{2}|[2-6]0)\s+([dD])\b/g,
-    (_m, num) => `${integerToBulgarianWords(Number(num), "neuter")} Де`,
+    /\b([1-8]\d{2}|[1-6]\d)\s+(de|[dD])\b/g,
+    (_m, num, sfx) =>
+      `${integerToBulgarianWords(Number(num), "neuter")} ${/^de$/i.test(sfx) ? "Де Е" : "Де"}`,
   );
 
   // 3e. Rim sizes ("20-цолови" -> "двадесет цолови", "21-цолови" -> "двадесет и един цолови")
@@ -556,6 +606,20 @@ export function normalizeBulgarianCarTextForStudioTts(rawText: string): string {
     [/\bNissan\b/gi, "Нисан"],
     [/\bMazda\b/gi, "Мазда"],
     [/\bVolvo\b/gi, "Волво"],
+    [/\bXC\b/g, "Екс Си"],
+    [/\bRAV\b/gi, "Рав"],
+    [/\bLexus\b/gi, "Лексус"],
+    [/\bFord\b/gi, "Форд"],
+    [/\bTesla\b/gi, "Тесла"],
+    [/\bKia\b/gi, "Киа"],
+    [/\bJeep\b/gi, "Джип"],
+    [/\bAlfa\b/gi, "Алфа"],
+    [/\bRomeo\b/gi, "Ромео"],
+    [/\bAston\b/gi, "Астън"],
+    [/\bMartin\b/gi, "Мартин"],
+    [/\bRolls\b/gi, "Ролс"],
+    [/\bRoyce\b/gi, "Ройс"],
+    [/\bClass\b/gi, "класа"],
     [/\bExclusive\b/gi, "Ексклузив"],
     [/\bProfessional\b/gi, "Профешънъл"],
     [/\bExecutive\b/gi, "Екзекютив"],
@@ -631,16 +695,20 @@ export function normalizeBulgarianCarTextForStudioTts(rawText: string): string {
     [/\bV10\b/gi, "Ве десет"],
     [/\bV12\b/gi, "Ве дванадесет"],
     [/\bamp\b/gi, "и"],
-    [/\bM\b/g, "Ем"],
-    [/\bS\b/g, "Ес"],
-    [/\bC\b/g, "Це"],
-    [/\bE\b/g, "Е"],
-    [/\bG\b/g, "Ге"],
-    [/\bV\b/g, "Ве"],
-    [/\bA\b/g, "А"],
+    [/(?<![\p{L}\p{N}])M(?![\p{L}\p{N}])/gu, "Ем"],
+    [/(?<![\p{L}\p{N}])S(?![\p{L}\p{N}])/gu, "Ес"],
+    [/(?<![\p{L}\p{N}])C(?![\p{L}\p{N}])/gu, "Це"],
+    [/(?<![\p{L}\p{N}])E(?![\p{L}\p{N}])/gu, "Е"],
+    [/(?<![\p{L}\p{N}])G(?![\p{L}\p{N}])/gu, "Ге"],
+    [/(?<![\p{L}\p{N}])V(?![\p{L}\p{N}])/gu, "Ве"],
+    [/(?<![\p{L}\p{N}])A(?![\p{L}\p{N}])/gu, "А"],
+    [/(?<![\p{L}\p{N}])B(?![\p{L}\p{N}])/gu, "Бе"],
     [/\b360\s*°?\s*[\-\s]?\s*(градусов\p{L}*)/giu, "триста и шестдесет $1"],
     [/\b360\s*°/g, "триста и шестдесет градуса"],
-    [/\b360\b/g, "триста и шестдесет градуса"],
+    [
+      /(?<=(?:камер\p{L}*|изглед\p{L}*|панорам\p{L}*|паркинг|обзор|view|camera)\s+)360\b|\b360(?=\s+(?:камер\p{L}*|изглед\p{L}*|панорам\p{L}*|паркинг|обзор|view|camera)\b)/giu,
+      "триста и шестдесет градуса",
+    ],
   ];
 
   for (const [rx, rep] of brandPhonetics) {

@@ -663,7 +663,9 @@ export const PhotoStudioTimeline: React.FC<PhotoStudioTimelineProps> = ({
                 const thumbSrc = ph ? getThumbSrc(ph) : "";
                 const left = 12 + slot.startSec * pxPerSec;
                 const dur = Math.max(0.25, slot.endSec - slot.startSec);
-                const width = Math.max(36, dur * pxPerSec - 2);
+                const nextStartSec = idx + 1 < slots.length ? slots[idx + 1].startSec : slot.endSec;
+                const maxAvailPx = Math.max(10, (nextStartSec - slot.startSec) * pxPerSec - 2);
+                const width = Math.min(maxAvailPx, Math.max(14, dur * pxPerSec - 2));
                 const isSelected = idx === safeSelectedIdx;
                 const isActiveAtPlayhead =
                   currentTimeSec >= slot.startSec &&
@@ -736,7 +738,9 @@ export const PhotoStudioTimeline: React.FC<PhotoStudioTimelineProps> = ({
               {slots.map((slot, idx) => {
                 const left = 12 + slot.startSec * pxPerSec;
                 const dur = Math.max(0.25, slot.endSec - slot.startSec);
-                const width = Math.max(36, dur * pxPerSec - 2);
+                const nextStartSec = idx + 1 < slots.length ? slots[idx + 1].startSec : slot.endSec;
+                const maxAvailPx = Math.max(10, (nextStartSec - slot.startSec) * pxPerSec - 2);
+                const width = Math.min(maxAvailPx, Math.max(14, dur * pxPerSec - 2));
                 const isSelected = idx === safeSelectedIdx;
                 const isActiveAtPlayhead =
                   currentTimeSec >= slot.startSec &&

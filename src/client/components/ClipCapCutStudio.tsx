@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeftRight,
   Car,
@@ -29,7 +29,9 @@ import {
 import type { PhotoShotTag } from "../../shared/types";
 import {
   COLOR_GRADE_PRESETS,
+  IS_AUTO_DEALER,
   buildPreviewCssGradeFilter,
+  evaluateCinemaSpeedRamp,
   type CarSoundConfig,
   type CarSoundPresetId,
   type ColorGradeConfig,
@@ -259,10 +261,21 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
 
   const stageVideoRef = useRef<HTMLVideoElement | null>(null);
   const activeClipUrlRef = useRef<{ clipId: string; url: string } | null>(null);
+  const playheadRef = useRef<number>(0);
+  const isPlayingRef = useRef<boolean>(false);
+  playheadRef.current = playheadSec;
+  isPlayingRef.current = isPlaying;
   const [activeClipVideoUrl, setActiveClipVideoUrl] = useState<string>("");
 
   const includedClipsCount = useMemo(() => clips.filter((c) => c.included).length, [clips]);
   const totalDurSec = Math.max(0.5, timeline.totalDurationSec || 0.5);
+  const bodyDurSec = Math.max(0.2, timeline.bodyDurationSec || totalDurSec);
+  const isOutroAtPlayhead = Boolean(
+    outroEnabled &&
+      timeline.outroDurationSec > 0.05 &&
+      timeline.segments.length > 0 &&
+      playheadSec >= bodyDurSec - 0.02,
+  );
 
   useEffect(() => {
     if (!renderResult) setShowRenderedMonitor(false);
@@ -270,6 +283,7 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
 
   useEffect(() => {
     if (playheadSec > totalDurSec) {
+      playheadRef.current = 0;
       setPlayheadSec(0);
     }
   }, [totalDurSec, playheadSec]);
@@ -277,13 +291,14 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
   // Active segment under the center white playhead
   const activeSegIndex = useMemo(() => {
     if (timeline.segments.length === 0) return -1;
+    if (isOutroAtPlayhead) return timeline.segments.length - 1;
     const found = timeline.segments.findIndex(
       (s, i) =>
         playheadSec >= s.outStart &&
         (playheadSec < s.outEnd || i === timeline.segments.length - 1),
     );
     return found >= 0 ? found : 0;
-  }, [timeline.segments, playheadSec]);
+  }, [timeline.segments, playheadSec, isOutroAtPlayhead]);
 
   const activeSeg = activeSegIndex >= 0 ? timeline.segments[activeSegIndex] : null;
   const activeClip = useMemo(
@@ -334,29 +349,46 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
     };
   }, []);
 
-  // Seek lightweight preview <video> to match playhead within active segment
-  useEffect(() => {
-    const vid = stageVideoRef.current;
-    if (!vid || !activeSeg || !activeClipVideoUrl || showRenderedMonitor) return;
-    const localElapsed = Math.max(0, playheadSec - activeSeg.outStart);
-    const speed = Math.max(0.25, activeSeg.speed || 1);
-    const targetSrcSec = Math.max(
-      activeSeg.startSec,
-      Math.min(activeSeg.endSec, activeSeg.startSec + localElapsed * speed),
-    );
-    if (vid.readyState >= 1) {
-      if (Math.abs(vid.currentTime - targetSrcSec) > (isPlaying ? 0.32 : 0.06)) {
+  const syncStageVideoToTime = useCallback(
+    (forceSeek = false) => {
+      const vid = stageVideoRef.current;
+      if (!vid || !activeSeg || !activeClipVideoUrl || showRenderedMonitor || isOutroAtPlayhead) return;
+      const localElapsed = Math.max(0, playheadRef.current - activeSeg.outStart);
+      const ramp = speedRampsEnabled
+        ? evaluateCinemaSpeedRamp(activeSeg, localElapsed)
+        : {
+            srcT: Math.max(
+              activeSeg.startSec,
+              Math.min(activeSeg.endSec, activeSeg.startSec + localElapsed * Math.max(0.25, activeSeg.speed || 1)),
+            ),
+            instantaneousVelocity: Math.max(0.25, activeSeg.speed || 1),
+          };
+      const targetSrcSec = Math.max(activeSeg.startSec, Math.min(activeSeg.endSec, ramp.srcT));
+      if (vid.readyState >= 1) {
+        const drift = Math.abs(vid.currentTime - targetSrcSec);
+        if (forceSeek || drift > (isPlayingRef.current ? 0.28 : 0.05)) {
+          try {
+            vid.currentTime = targetSrcSec;
+          } catch {}
+        }
         try {
-          vid.currentTime = targetSrcSec;
+          vid.playbackRate = Math.max(0.25, Math.min(3.0, ramp.instantaneousVelocity));
         } catch {}
       }
-      try {
-        vid.playbackRate = Math.max(0.5, Math.min(2.0, speed));
-      } catch {}
-    }
-  }, [playheadSec, activeSeg, activeClipVideoUrl, isPlaying, showRenderedMonitor]);
+      vid.muted = !activeSeg.hasHumanSpeech;
+      if (isPlayingRef.current && vid.paused) {
+        void vid.play().catch(() => {});
+      }
+    },
+    [activeSeg, activeClipVideoUrl, showRenderedMonitor, isOutroAtPlayhead, speedRampsEnabled],
+  );
 
-  // Smooth rAF playback across all timeline segments
+  // Seek lightweight preview <video> to match playhead within active segment
+  useEffect(() => {
+    syncStageVideoToTime(false);
+  }, [playheadSec, syncStageVideoToTime]);
+
+  // Smooth rAF playback across all timeline segments (auto-resuming across clip transitions!)
   useEffect(() => {
     const vid = stageVideoRef.current;
     if (!isPlaying || timeline.segments.length === 0 || showRenderedMonitor) {
@@ -365,23 +397,43 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
       } catch {}
       return;
     }
-    if (vid) {
+    if (vid && isOutroAtPlayhead) {
+      try {
+        vid.pause();
+      } catch {}
+    } else if (vid && activeClipVideoUrl) {
       vid.muted = !activeSeg?.hasHumanSpeech;
       void vid.play().catch(() => {});
     }
     let rafId = 0;
     let lastTs = performance.now();
+    let lastCommitTs = lastTs;
+    let currentOutEnd = activeSeg?.outEnd ?? totalDurSec;
     const tick = (now: number) => {
-      const dt = Math.min(0.1, Math.max(0, (now - lastTs) / 1000));
+      // Auto-pause if studio tab was hidden with display:none
+      if (vid && vid.getClientRects().length === 0 && !isOutroAtPlayhead) {
+        setIsPlaying(false);
+        return;
+      }
+      const dt = Math.min(0.08, Math.max(0, (now - lastTs) / 1000));
       lastTs = now;
-      setPlayheadSec((prev) => {
-        const next = prev + dt;
-        if (next >= totalDurSec) {
-          setIsPlaying(false);
-          return totalDurSec;
+      const next = playheadRef.current + dt;
+      if (next >= totalDurSec) {
+        playheadRef.current = totalDurSec;
+        setPlayheadSec(totalDurSec);
+        setIsPlaying(false);
+        return;
+      }
+      playheadRef.current = next;
+      const crossedBoundary = next >= currentOutEnd;
+      if (crossedBoundary || now - lastCommitTs >= 40) {
+        lastCommitTs = now;
+        setPlayheadSec(next);
+        if (crossedBoundary) {
+          const nextSeg = timeline.segments.find((s) => next >= s.outStart && next < s.outEnd);
+          currentOutEnd = nextSeg ? nextSeg.outEnd : totalDurSec;
         }
-        return next;
-      });
+      }
       rafId = window.requestAnimationFrame(tick);
     };
     rafId = window.requestAnimationFrame(tick);
@@ -391,11 +443,66 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
         stageVideoRef.current?.pause();
       } catch {}
     };
-  }, [isPlaying, timeline.segments.length, totalDurSec, showRenderedMonitor, activeSeg?.hasHumanSpeech]);
+  }, [
+    isPlaying,
+    timeline.segments,
+    totalDurSec,
+    showRenderedMonitor,
+    activeClipVideoUrl,
+    activeSegIndex,
+    activeSeg?.hasHumanSpeech,
+    isOutroAtPlayhead,
+  ]);
+
+  // Synchronized 4-word karaoke subtitle chunk for live stage preview (matches exported 9:16 MP4)
+  const liveSubtitleChunk = useMemo((): { words: string[]; activeIdx: number } | null => {
+    if (!subtitlesEnabled || isOutroAtPlayhead || activeSeg?.isEngineIntroCover) return null;
+    if (voiceConfig.mode === "human_only") return null;
+
+    // 1. Prefer segment-locked narrationText when shot plan / timeline locked text per shot
+    if (activeSeg?.narrationText && activeSeg.narrationText.trim()) {
+      const segWords = activeSeg.narrationText.trim().split(/\s+/).filter(Boolean);
+      if (segWords.length === 0) return null;
+      const segDur = Math.max(0.2, activeSeg.outEnd - activeSeg.outStart);
+      const frac = Math.max(0, Math.min(0.999, (playheadSec - activeSeg.outStart) / segDur));
+      const wordPos = Math.min(segWords.length - 1, Math.floor(frac * segWords.length));
+      const chunkStart = Math.floor(wordPos / 4) * 4;
+      return {
+        words: segWords.slice(chunkStart, chunkStart + 4),
+        activeIdx: wordPos - chunkStart,
+      };
+    }
+
+    // 2. Fallback to proportional words across [narratorStartSec, bodyDurationSec]
+    const fullText = voiceoverText.trim();
+    if (!fullText || timeline.narratorStartSec === null) return null;
+    const startAt = Math.max(0, timeline.narratorStartSec);
+    if (playheadSec < startAt - 0.05 || playheadSec > bodyDurSec + 0.05) return null;
+    const allWords = fullText.split(/\s+/).filter(Boolean);
+    if (allWords.length === 0) return null;
+    const span = Math.max(0.5, bodyDurSec - startAt);
+    const frac = Math.max(0, Math.min(0.999, (playheadSec - startAt) / span));
+    const wordPos = Math.min(allWords.length - 1, Math.floor(frac * allWords.length));
+    const chunkStart = Math.floor(wordPos / 4) * 4;
+    return {
+      words: allWords.slice(chunkStart, chunkStart + 4),
+      activeIdx: wordPos - chunkStart,
+    };
+  }, [
+    subtitlesEnabled,
+    isOutroAtPlayhead,
+    activeSeg,
+    voiceConfig.mode,
+    voiceoverText,
+    timeline.narratorStartSec,
+    bodyDurSec,
+    playheadSec,
+  ]);
 
   const handleTogglePlay = () => {
     if (timeline.segments.length === 0) return;
     if (!isPlaying && playheadSec >= totalDurSec - 0.12) {
+      playheadRef.current = 0;
       setPlayheadSec(0);
     }
     setIsPlaying((v) => !v);
@@ -637,21 +744,36 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
             onClick={(e) => e.stopPropagation()}
           />
         ) : (
-          <div className="live-stage-monitor full-bleed" style={{ width: "100%", height: "100%" }}>
+          <div
+            className={`live-stage-monitor ${activeSeg?.framing === "blur_bg" ? "cinema-stage" : "full-bleed"}`}
+            style={{ width: "100%", height: "100%" }}
+          >
+            {activeSeg?.framing === "blur_bg" && activeClip?.thumbDataUrl && !isOutroAtPlayhead && (
+              <img
+                src={activeClip.thumbDataUrl}
+                alt=""
+                className="live-stage-blur-bg"
+                aria-hidden="true"
+                style={{ filter: `blur(18px) brightness(0.52) ${cssGrade.filter}` }}
+              />
+            )}
             {activeClipVideoUrl ? (
               <video
                 ref={stageVideoRef}
-                key={activeClipVideoUrl}
                 src={activeClipVideoUrl}
                 poster={activeClip?.thumbDataUrl}
                 playsInline
                 muted={!activeSeg?.hasHumanSpeech}
                 preload="auto"
+                onLoadedMetadata={() => syncStageVideoToTime(true)}
+                onCanPlay={() => syncStageVideoToTime(false)}
                 style={{
                   width: "100%",
                   height: "100%",
-                  objectFit: "cover",
+                  objectFit: activeSeg?.framing === "blur_bg" ? "contain" : "cover",
+                  objectPosition: `${((activeSeg?.cropXRatio ?? 0.5) * 100).toFixed(1)}% ${((activeSeg?.cropYRatio ?? 0.52) * 100).toFixed(1)}%`,
                   filter: cssGrade.filter,
+                  opacity: isOutroAtPlayhead ? 0.18 : 1,
                 }}
               />
             ) : activeClip?.thumbDataUrl ? (
@@ -659,48 +781,100 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
                 src={activeClip.thumbDataUrl}
                 alt=""
                 className="live-stage-photo"
-                style={{ filter: cssGrade.filter }}
+                style={{
+                  filter: cssGrade.filter,
+                  opacity: isOutroAtPlayhead ? 0.18 : 1,
+                }}
               />
             ) : null}
 
             <div className="live-stage-vignette" />
 
-            {brandingEnabled && (
-              <div className="live-stage-top-hud">
-                <div className="live-stage-brand-col">
-                  <span className="live-stage-brand-pill">IS AUTO ВАРНА</span>
-                  {leasingQuote?.priceBadgeText && (
-                    <span className="live-stage-price-pill">{leasingQuote.priceBadgeText}</span>
-                  )}
-                </div>
-                {zoneIndicatorEnabled && activeClip && (
-                  <span className={`live-stage-zone-pill ${activeClip.zone || "exterior"}`}>
-                    {formatShortZoneBadge(
-                      activeClip.zone || "exterior",
-                      activeClip.shotTag,
-                      activeClip.exactBadgeBg,
-                    )}
+            {isOutroAtPlayhead ? (
+              <div
+                style={{
+                  position: "absolute",
+                  inset: "18% 12% 33%",
+                  zIndex: 6,
+                  display: "flex",
+                  flexDirection: "column",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: 6,
+                  padding: "12px 10px",
+                  borderRadius: 14,
+                  background: "rgba(9, 11, 18, 0.92)",
+                  border: "1.5px solid rgba(230, 46, 61, 0.65)",
+                  textAlign: "center",
+                  pointerEvents: "none",
+                }}
+              >
+                <span className="live-stage-brand-pill" style={{ fontSize: 10 }}>
+                  IS AUTO ВАРНА
+                </span>
+                <strong style={{ color: "#fff", fontSize: 11.5, lineHeight: 1.2 }}>
+                  {customTitle || selectedCar?.title || IS_AUTO_DEALER.name}
+                </strong>
+                {leasingQuote?.priceBadgeText && (
+                  <span className="live-stage-crimson-price" style={{ flex: "0 0 auto", padding: "3px 8px" }}>
+                    {leasingQuote.priceBadgeText}
                   </span>
                 )}
+                <span style={{ color: "#fde68a", fontSize: 10, fontWeight: 800 }}>
+                  {IS_AUTO_DEALER.phone}
+                </span>
+                <span style={{ color: "#cbd5e1", fontSize: 8.5 }}>
+                  {IS_AUTO_DEALER.address}
+                </span>
               </div>
-            )}
+            ) : (
+              <>
+                {(brandingEnabled || zoneIndicatorEnabled) && (
+                  <div className="live-stage-top-hud">
+                    <div className="live-stage-brand-col">
+                      {brandingEnabled && (
+                        <>
+                          <span className="live-stage-brand-pill">IS AUTO ВАРНА</span>
+                          {leasingQuote?.priceBadgeText && (
+                            <span className="live-stage-price-pill">{leasingQuote.priceBadgeText}</span>
+                          )}
+                        </>
+                      )}
+                    </div>
+                    {zoneIndicatorEnabled && activeClip && (
+                      <span className={`live-stage-zone-pill ${activeClip.zone || "exterior"}`}>
+                        {formatShortZoneBadge(
+                          activeClip.zone || "exterior",
+                          activeClip.shotTag,
+                          activeClip.exactBadgeBg,
+                        )}
+                      </span>
+                    )}
+                  </div>
+                )}
 
-            <div className="live-stage-bottom-hud">
-              {subtitlesEnabled && voiceoverText.trim() && (
-                <div className="live-stage-subtitles">
-                  <span className="live-sub-word active" style={{ fontSize: 11.5 }}>
-                    {activeClip?.zone === "interior" ? "🛋️ Интериор" : "✨ IS AUTO Варна"} •{" "}
-                    {customTitle || selectedCar?.title || "Видео преглед"}
-                  </span>
+                <div className="live-stage-bottom-hud">
+                  {liveSubtitleChunk && (
+                    <div className="live-stage-subtitles">
+                      {liveSubtitleChunk.words.map((word, wIdx) => (
+                        <span
+                          key={`${activeSegIndex}_${wIdx}_${word}`}
+                          className={wIdx === liveSubtitleChunk.activeIdx ? "live-sub-word active" : "live-sub-word"}
+                        >
+                          {word}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  {brandingEnabled && leasingQuote?.hasPrice && (
+                    <div className="live-stage-leasing-bar">
+                      <span>20%: {leasingQuote.downPaymentValueText}</span>
+                      <strong>• {leasingQuote.monthlyValueText}</strong>
+                    </div>
+                  )}
                 </div>
-              )}
-              {brandingEnabled && leasingQuote?.hasPrice && (
-                <div className="live-stage-leasing-bar">
-                  <span>20%: {leasingQuote.downPaymentValueText}</span>
-                  <strong>• {leasingQuote.monthlyValueText}</strong>
-                </div>
-              )}
-            </div>
+              </>
+            )}
 
             <div className={`cc-stage-play-hint ${!isPlaying ? "visible" : ""}`}>
               <div className="cc-stage-play-badge">
@@ -756,6 +930,7 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
         isPlaying={isPlaying}
         onSeek={(t) => {
           setIsPlaying(false);
+          playheadRef.current = t;
           setPlayheadSec(t);
         }}
         timelineKey={`clips_${clips.length}`}
@@ -782,7 +957,7 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
       >
         {({ halfW, pxPerSec }) => (
           <>
-            {/* Track 1: Video Clip Filmstrip + CapCut '+' Tile */}
+            {/* Track 1: Video Clip Filmstrip + Optional Outro Block + CapCut '+' Tile */}
             <div className="cc-track-row main-media">
               {timeline.segments.map((seg, idx) => {
                 const clip = clips.find((c) => c.clipIndex === seg.clipIndex);
@@ -793,7 +968,7 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
                 const maxNonOverlapPx = Math.max(10, (nextStart - seg.outStart) * pxPerSec - 2);
                 const width = Math.min(maxNonOverlapPx, Math.max(10, dur * pxPerSec - 2));
                 const isSelected = selectedSegIdx === idx;
-                const isActiveNow = activeSegIndex === idx;
+                const isActiveNow = !isOutroAtPlayhead && activeSegIndex === idx;
                 const shortLbl = clip
                   ? formatShortZoneBadge(clip.zone || "exterior", clip.shotTag, clip.exactBadgeBg).replace(
                       /^(?:ЕКСТЕРИОР|ИНТЕРИОР)\s*•\s*/i,
@@ -819,7 +994,9 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
                       e.stopPropagation();
                       setIsPlaying(false);
                       setSelectedSegIdx(idx);
-                      setPlayheadSec(seg.outStart + 0.04);
+                      const nextT = seg.outStart + 0.04;
+                      playheadRef.current = nextT;
+                      setPlayheadSec(nextT);
                     }}
                   >
                     <div className="cc-clip-inner">
@@ -844,6 +1021,34 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
                   </div>
                 );
               })}
+
+              {outroEnabled && timeline.outroDurationSec > 0.05 && (
+                <div
+                  data-capcut-interactive="true"
+                  className={`cc-clip-block zone-exterior ${isOutroAtPlayhead ? "is-active-now" : ""}`}
+                  style={{
+                    left: halfW + bodyDurSec * pxPerSec,
+                    width: Math.max(24, timeline.outroDurationSec * pxPerSec - 2),
+                  }}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setIsPlaying(false);
+                    setSelectedSegIdx(null);
+                    const nextT = Math.min(totalDurSec, bodyDurSec + 0.05);
+                    playheadRef.current = nextT;
+                    setPlayheadSec(nextT);
+                  }}
+                  title="Финална карта IS AUTO Варна"
+                >
+                  <div className="cc-clip-inner">
+                    <div className="cc-clip-scrim" />
+                    <div className="cc-clip-top">
+                      <span>🏁 Outro</span>
+                    </div>
+                    <div className="cc-clip-bottom">IS AUTO Варна</div>
+                  </div>
+                </div>
+              )}
 
               {/* CapCut '+' Add Clips Tile */}
               <button
@@ -1584,14 +1789,31 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
         onTogglePlay: handleTogglePlay,
         playDisabled: timeline.segments.length === 0,
         onJumpPrevCut:
-          timeline.segments.length > 1
+          timeline.segments.length > 0
             ? () => {
                 setIsPlaying(false);
-                const targetIdx = Math.max(0, activeSegIndex - 1);
+                if (isOutroAtPlayhead) {
+                  const lastIdx = timeline.segments.length - 1;
+                  const seg = timeline.segments[lastIdx];
+                  if (seg) {
+                    setSelectedSegIdx(lastIdx);
+                    const nextT = seg.outStart + 0.02;
+                    playheadRef.current = nextT;
+                    setPlayheadSec(nextT);
+                  }
+                  return;
+                }
+                const curSeg = activeSeg;
+                const targetIdx =
+                  curSeg && playheadSec - curSeg.outStart > 0.4
+                    ? activeSegIndex
+                    : Math.max(0, activeSegIndex - 1);
                 const seg = timeline.segments[targetIdx];
                 if (seg) {
                   setSelectedSegIdx(targetIdx);
-                  setPlayheadSec(seg.outStart + 0.02);
+                  const nextT = seg.outStart + 0.02;
+                  playheadRef.current = nextT;
+                  setPlayheadSec(nextT);
                 }
               }
             : undefined,
@@ -1603,12 +1825,14 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
                 const seg = timeline.segments[targetIdx];
                 if (seg) {
                   setSelectedSegIdx(targetIdx);
-                  setPlayheadSec(seg.outStart + 0.02);
+                  const nextT = seg.outStart + 0.02;
+                  playheadRef.current = nextT;
+                  setPlayheadSec(nextT);
                 }
               }
             : undefined,
-        canJumpPrev: activeSegIndex > 0,
-        canJumpNext: activeSegIndex >= 0 && activeSegIndex < timeline.segments.length - 1,
+        canJumpPrev: isOutroAtPlayhead || activeSegIndex > 0 || (activeSeg ? playheadSec - activeSeg.outStart > 0.4 : false),
+        canJumpNext: !isOutroAtPlayhead && activeSegIndex >= 0 && activeSegIndex < timeline.segments.length - 1,
         extraLeft:
           voiceoverText.trim() && voiceConfig.mode !== "human_only" ? (
             <button

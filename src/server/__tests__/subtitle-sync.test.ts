@@ -496,10 +496,13 @@ async function main() {
         `Display token '${tok.word}' error >= 15ms ([${tok.start}, ${tok.end}] vs [${calStart}, ${calEnd}])`,
       );
     }
-    const priceTok = nativeProjected.wordTimings.find((w) => w.word === "49 900");
-    assert.ok(priceTok, "Projected timings must include display token '49 900'");
+    const expectedPriceDisplay = Math.round(mercedes.priceEur)
+      .toString()
+      .replace(/\B(?=(\d{3})+(?!\d))/g, " ");
+    const priceTok = nativeProjected.wordTimings.find((w) => w.word === expectedPriceDisplay);
+    assert.ok(priceTok, `Projected timings must include display token '${expectedPriceDisplay}'`);
     console.log(
-      `   ✔ Calibrated WordBoundary Display Projection ('49 900' -> [${priceTok.start}s, ${priceTok.end}s], trim tail=${tailGap.toFixed(3)}s, err < 15ms).`,
+      `   ✔ Calibrated WordBoundary Display Projection ('${expectedPriceDisplay}' -> [${priceTok.start}s, ${priceTok.end}s], trim tail=${tailGap.toFixed(3)}s, err < 15ms).`,
     );
 
     // 2c. Verify 1ms Zero-Lag / Zero-Flicker Phrase Switcher & Clean Exit <= 0.15s after final word

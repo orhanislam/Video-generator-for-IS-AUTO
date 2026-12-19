@@ -213,6 +213,34 @@ function drawUncroppedCinemaPhotoCard(
   ctx.restore();
 }
 
+function drawFullBleedPanServerPhoto(
+  ctx: SKRSContext2D,
+  img: { width: number; height: number },
+  W: number,
+  H: number,
+  progress: number,
+  preset: number,
+  alpha = 1,
+): void {
+  const ease = 0.5 - 0.5 * Math.cos(Math.PI * Math.max(0, Math.min(1, progress)));
+  const iw = img.width || 1280;
+  const ih = img.height || 960;
+  const zoom = 1.02 + 0.045 * ease;
+  const coverScale = Math.max(W / iw, H / ih) * zoom;
+  const drawW = iw * coverScale;
+  const drawH = ih * coverScale;
+  const slackX = Math.max(0, drawW - W);
+  const panDir = preset % 2 === 0 ? 1 : -1;
+  const panFrac = 0.5 + panDir * (ease - 0.5) * 0.55;
+  const dx = -slackX * Math.max(0, Math.min(1, panFrac));
+  const dy = (H - drawH) * 0.5;
+
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.drawImage(img as any, dx, dy, drawW, drawH);
+  ctx.restore();
+}
+
 function fitFontSize(
   ctx: SKRSContext2D,
   text: string,
@@ -340,8 +368,9 @@ export function renderVideoFrame(params: {
   aspectRatio: VideoAspectRatio;
   framingMode: VideoFramingMode;
 }): void {
-  const { ctx, W, H, t, shots, phrases, car, branding, aspectRatio } = params;
+  const { ctx, W, H, t, shots, phrases, car, branding, aspectRatio, framingMode } = params;
   const isVertical = aspectRatio === "9:16";
+  const isFullBleedVertical = isVertical && framingMode === "full_bleed_pan";
   const accent = branding.accentColor || "#e62e3d";
   const quote = calculateCarLeasingQuote(car);
   const bgAddress = formatBulgarianVideoAddress(branding.cityAndAddress);
@@ -365,25 +394,49 @@ export function renderVideoFrame(params: {
   ctx.fillStyle = "#090b10";
   ctx.fillRect(0, 0, W, H);
 
-  // 1. Atmospheric color-matched blurred full-screen backdrop
-  if (isFadingIn && prevShot) {
-    ctx.drawImage(prevShot.slide.blurredBgImg, 0, 0, W, H);
-    ctx.save();
-    ctx.globalAlpha = fadeAlpha;
-    ctx.drawImage(shot.slide.blurredBgImg, 0, 0, W, H);
-    ctx.restore();
+  if (isFullBleedVertical) {
+    if (isFadingIn && prevShot) {
+      drawFullBleedPanServerPhoto(ctx, prevShot.slide.sharpImg, W, H, 1, prevShot.motionPreset, 1);
+      drawFullBleedPanServerPhoto(
+        ctx,
+        shot.slide.sharpImg,
+        W,
+        H,
+        shotProgress,
+        shot.motionPreset,
+        fadeAlpha,
+      );
+    } else {
+      drawFullBleedPanServerPhoto(ctx, shot.slide.sharpImg, W, H, shotProgress, shot.motionPreset, 1);
+    }
+    const fbGrad = ctx.createLinearGradient(0, 0, 0, H);
+    fbGrad.addColorStop(0, "rgba(7, 9, 14, 0.76)");
+    fbGrad.addColorStop(0.28, "rgba(7, 9, 14, 0.14)");
+    fbGrad.addColorStop(0.46, "rgba(7, 9, 14, 0.22)");
+    fbGrad.addColorStop(1, "rgba(7, 9, 14, 0.88)");
+    ctx.fillStyle = fbGrad;
+    ctx.fillRect(0, 0, W, H);
   } else {
-    ctx.drawImage(shot.slide.blurredBgImg, 0, 0, W, H);
-  }
+    // 1. Atmospheric color-matched blurred full-screen backdrop
+    if (isFadingIn && prevShot) {
+      ctx.drawImage(prevShot.slide.blurredBgImg, 0, 0, W, H);
+      ctx.save();
+      ctx.globalAlpha = fadeAlpha;
+      ctx.drawImage(shot.slide.blurredBgImg, 0, 0, W, H);
+      ctx.restore();
+    } else {
+      ctx.drawImage(shot.slide.blurredBgImg, 0, 0, W, H);
+    }
 
-  // Dark cinema vignette wash for sharp HUD & subtitles
-  const bgGrad = ctx.createLinearGradient(0, 0, 0, H);
-  bgGrad.addColorStop(0, "rgba(7, 9, 14, 0.88)");
-  bgGrad.addColorStop(0.2, "rgba(7, 9, 14, 0.48)");
-  bgGrad.addColorStop(0.68, "rgba(7, 9, 14, 0.58)");
-  bgGrad.addColorStop(1, "rgba(7, 9, 14, 0.94)");
-  ctx.fillStyle = bgGrad;
-  ctx.fillRect(0, 0, W, H);
+    // Dark cinema vignette wash for sharp HUD & subtitles
+    const bgGrad = ctx.createLinearGradient(0, 0, 0, H);
+    bgGrad.addColorStop(0, "rgba(7, 9, 14, 0.88)");
+    bgGrad.addColorStop(0.2, "rgba(7, 9, 14, 0.48)");
+    bgGrad.addColorStop(0.68, "rgba(7, 9, 14, 0.58)");
+    bgGrad.addColorStop(1, "rgba(7, 9, 14, 0.94)");
+    ctx.fillStyle = bgGrad;
+    ctx.fillRect(0, 0, W, H);
+  }
 
   const zoneTagText = formatShortZoneBadge(
     shot.zone,
@@ -477,47 +530,49 @@ export function renderVideoFrame(params: {
       }
     }
 
-    // 100% Uncropped Whole-Photo Cinema Stage centered symmetrically at x = 540 (x = 132..948, y = stageTopY..894)
-    const areaX = colLeft;
-    const areaY = stageTopY;
-    const areaW = headerW;
-    const areaH = Math.max(336, 894 - stageTopY);
+    if (!isFullBleedVertical) {
+      // 100% Uncropped Whole-Photo Cinema Stage centered symmetrically at x = 540 (x = 132..948, y = stageTopY..894)
+      const areaX = colLeft;
+      const areaY = stageTopY;
+      const areaW = headerW;
+      const areaH = Math.max(336, 894 - stageTopY);
 
-    if (isFadingIn && prevShot) {
-      drawUncroppedCinemaPhotoCard(
-        ctx,
-        prevShot.slide.sharpImg,
-        areaX,
-        areaY,
-        areaW,
-        areaH,
-        1,
-        prevShot.motionPreset,
-        1 - fadeAlpha * 0.65,
-      );
-      drawUncroppedCinemaPhotoCard(
-        ctx,
-        shot.slide.sharpImg,
-        areaX,
-        areaY,
-        areaW,
-        areaH,
-        shotProgress,
-        shot.motionPreset,
-        fadeAlpha,
-      );
-    } else {
-      drawUncroppedCinemaPhotoCard(
-        ctx,
-        shot.slide.sharpImg,
-        areaX,
-        areaY,
-        areaW,
-        areaH,
-        shotProgress,
-        shot.motionPreset,
-        1,
-      );
+      if (isFadingIn && prevShot) {
+        drawUncroppedCinemaPhotoCard(
+          ctx,
+          prevShot.slide.sharpImg,
+          areaX,
+          areaY,
+          areaW,
+          areaH,
+          1,
+          prevShot.motionPreset,
+          1 - fadeAlpha * 0.65,
+        );
+        drawUncroppedCinemaPhotoCard(
+          ctx,
+          shot.slide.sharpImg,
+          areaX,
+          areaY,
+          areaW,
+          areaH,
+          shotProgress,
+          shot.motionPreset,
+          fadeAlpha,
+        );
+      } else {
+        drawUncroppedCinemaPhotoCard(
+          ctx,
+          shot.slide.sharpImg,
+          areaX,
+          areaY,
+          areaW,
+          areaH,
+          shotProgress,
+          shot.motionPreset,
+          1,
+        );
+      }
     }
 
     // Row 1: Bold Crimson Price Pill + 2-line Stacked Phone & Address Pill (y = 904..968, strictly X = 132..830 clear of TikTok right buttons!)
