@@ -1,0 +1,647 @@
+{
+  "job": {
+    "id": "job_gh_bazar_56382664_1797620082957",
+    "carId": "bazar_56382664",
+    "carTitle": "Mercedes-Benz AMG GT 43/4Matic/Burmester/Камера 360/Панорама/Амбиент",
+    "carPriceText": "59 900 €",
+    "carSignature": "sig_2899a731afab8ee4",
+    "sourceUrl": "https://bazar.bg/obiava-56382664/mercedes-benz-amg-gt-43-4matic-burmester-kamera-360-panorama-ambient",
+    "aspectRatio": "9:16",
+    "framingMode": "cinema_stage",
+    "fps": 60,
+    "ttsEngineUsed": "Google AI Studio TTS (gemini-3.8-flash-tts • Charon)",
+    "status": "completed",
+    "progress": 100,
+    "stageMessage": "Видеото и корицата са готови!",
+    "segments": [
+      {
+        "id": "seg_1_1797620018366",
+        "order": 0,
+        "label": "Външна визия и Hook",
+        "zone": "exterior",
+        "zoneAutoDetected": true,
+        "text": "367 конски сили и чист адреналин – пред вас е Mercedes-Benz AMG GT 43 в цвят черен мат! Забележете агресивния V8 екстериорен пакет, задвижване 4Matic и 20-цолови AMG джанти.",
+        "assignedPhotoIds": [
+          "photo_5_0cb5181e",
+          "photo_1_34b841e4",
+          "photo_3_e7a185c3"
+        ],
+        "startSec": 0,
+        "endSec": 15.54,
+        "durationSec": 15.54
+      },
+      {
+        "id": "seg_2_1797620018366",
+        "order": 1,
+        "label": "Интериор и екстри вътре",
+        "zone": "interior",
+        "zoneAutoDetected": true,
+        "text": "В интериора впечатляват спортен волан, 360-градусови камери, конзола с охлаждащи поставки за чаши, премиум озвучаване Burmester и панорамен стъклен покрив.",
+        "assignedPhotoIds": [
+          "photo_7_c0ac6ace",
+          "photo_10_f1f0bfa6",
+          "photo_11_44532e9d",
+          "photo_12_f6185ec5",
+          "photo_14_fbe56de0"
+        ],
+        "startSec": 15.54,
+        "endSec": 27.01,
+        "durationSec": 11.47
+      },
+      {
+        "id": "seg_3_1797620018366",
+        "order": 2,
+        "label": "Двигател, лизинг и ИС АУТО Варна",
+        "zone": "exterior",
+        "zoneAutoDetected": true,
+        "text": "Бензиновият модел е освободен от ДДС. Цена: 59 900 евро — с 20% първоначална вноска от 11 980 евро и месечна вноска само 1 140 евро. Заповядайте в Автокъща ИС АУТО Варна, Бизнес Парк, сграда Б 6!",
+        "assignedPhotoIds": [
+          "photo_2_8ebeb1ff",
+          "photo_1_34b841e4",
+          "photo_3_e7a185c3",
+          "photo_4_d9bb7df2"
+        ],
+        "startSec": 27.01,
+        "endSec": 46.383,
+        "durationSec": 19.373
+      }
+    ],
+    "wordTimings": [
+      {
+        "word": "367",
+        "start": 0.015,
+        "end": 1.224,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797620018366"
+      },
+      {
+        "word": "конски",
+        "start": 1.235,
+        "end": 1.604,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797620018366"
+      },
+      {
+        "word": "сили",
+        "start": 1.635,
+        "end": 1.955,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797620018366"
+      },
+      {
+        "word": "и",
+        "start": 2.135,
+        "end": 2.235,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797620018366"
+      },
+      {
+        "word": "чист",
+        "start": 2.335,
+        "end": 2.615,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797620018366"
+      },
+      {
+        "word": "адреналин —",
+        "start": 2.615,
+        "end": 3.125,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797620018366"
+      },
+      {
+        "word": "пред",
+        "start": 3.515,
+        "end": 3.724,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797620018366"
+      },
+      {
+        "word": "вас",
+        "start": 3.735,
+        "end": 3.964,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797620018366"
+      },
+      {
+        "word": "е",
+        "start": 3.995,
+        "end": 4.095,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797620018366"
+      },
+      {
+        "word": "Mercedes-Benz",
+        "start": 4.285,
+        "end": 4.91,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797620018366"
+      },
+      {
+        "word": "AMG",
+        "start": 5.005,
+        "end": 5.504,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797620018366"
+      },
+      {
+        "word": "GT",
+        "start": 5.585,
+        "end": 5.944,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797620018366"
+      },
+      {
+        "word": "43",
+        "start": 5.975,
+        "end": 6.775,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797620018366"
+      },
+      {
+        "word": "в",
+        "start": 7.015,
+        "end": 7.084,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797620018366"
+      },
+      {
+        "word": "цвят",
+        "start": 7.115,
+        "end": 7.385,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797620018366"
+      },
+      {
+        "word": "черен",
+        "start": 7.555,
+        "end": 7.924,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797620018366"
+      },
+      {
+        "word": "мат!",
+        "start": 7.935,
+        "end": 8.145,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797620018366"
+      },
+      {
+        "word": "Забележете",
+        "start": 8.755,
+        "end": 9.344,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797620018366"
+      },
+      {
+        "word": "агресивния",
+        "start": 9.375,
+        "end": 10.015,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797620018366"
+      },
+      {
+        "word": "V8",
+        "start": 10.115,
+        "end": 10.624,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797620018366"
+      },
+      {
+        "word": "екстериорен",
+        "start": 10.655,
+        "end": 11.264,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797620018366"
+      },
+      {
+        "word": "пакет,",
+        "start": 11.295,
+        "end": 11.625,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797620018366"
+      },
+      {
+        "word": "задвижване",
+        "start": 11.97,
+        "end": 12.584,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797620018366"
+      },
+      {
+        "word": "4Matic",
+        "start": 12.615,
+        "end": 13.145,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797620018366"
+      },
+      {
+        "word": "и",
+        "start": 13.315,
+        "end": 13.384,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797620018366"
+      },
+      {
+        "word": "20-цолови",
+        "start": 13.465,
+        "end": 14.455,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797620018366"
+      },
+      {
+        "word": "AMG",
+        "start": 14.625,
+        "end": 15.024,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797620018366"
+      },
+      {
+        "word": "джанти.",
+        "start": 15.055,
+        "end": 15.404,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797620018366"
+      },
+      {
+        "word": "В",
+        "start": 15.675,
+        "end": 15.735,
+        "zone": "interior",
+        "segmentId": "seg_2_1797620018366"
+      },
+      {
+        "word": "интериора",
+        "start": 15.735,
+        "end": 16.244,
+        "zone": "interior",
+        "segmentId": "seg_2_1797620018366"
+      },
+      {
+        "word": "впечатляват",
+        "start": 16.275,
+        "end": 16.924,
+        "zone": "interior",
+        "segmentId": "seg_2_1797620018366"
+      },
+      {
+        "word": "спортен",
+        "start": 17.025,
+        "end": 17.484,
+        "zone": "interior",
+        "segmentId": "seg_2_1797620018366"
+      },
+      {
+        "word": "волан,",
+        "start": 17.495,
+        "end": 17.895,
+        "zone": "interior",
+        "segmentId": "seg_2_1797620018366"
+      },
+      {
+        "word": "360-градусови",
+        "start": 18.195,
+        "end": 19.464,
+        "zone": "interior",
+        "segmentId": "seg_2_1797620018366"
+      },
+      {
+        "word": "камери,",
+        "start": 19.495,
+        "end": 19.935,
+        "zone": "interior",
+        "segmentId": "seg_2_1797620018366"
+      },
+      {
+        "word": "конзола",
+        "start": 20.315,
+        "end": 20.844,
+        "zone": "interior",
+        "segmentId": "seg_2_1797620018366"
+      },
+      {
+        "word": "с",
+        "start": 20.855,
+        "end": 20.924,
+        "zone": "interior",
+        "segmentId": "seg_2_1797620018366"
+      },
+      {
+        "word": "охлаждащи",
+        "start": 20.955,
+        "end": 21.544,
+        "zone": "interior",
+        "segmentId": "seg_2_1797620018366"
+      },
+      {
+        "word": "поставки",
+        "start": 21.595,
+        "end": 22.044,
+        "zone": "interior",
+        "segmentId": "seg_2_1797620018366"
+      },
+      {
+        "word": "за",
+        "start": 22.075,
+        "end": 22.204,
+        "zone": "interior",
+        "segmentId": "seg_2_1797620018366"
+      },
+      {
+        "word": "чаши,",
+        "start": 22.215,
+        "end": 22.575,
+        "zone": "interior",
+        "segmentId": "seg_2_1797620018366"
+      },
+      {
+        "word": "премиум",
+        "start": 22.935,
+        "end": 23.384,
+        "zone": "interior",
+        "segmentId": "seg_2_1797620018366"
+      },
+      {
+        "word": "озвучаване",
+        "start": 23.395,
+        "end": 24.064,
+        "zone": "interior",
+        "segmentId": "seg_2_1797620018366"
+      },
+      {
+        "word": "Burmester",
+        "start": 24.135,
+        "end": 24.735,
+        "zone": "interior",
+        "segmentId": "seg_2_1797620018366"
+      },
+      {
+        "word": "и",
+        "start": 25.075,
+        "end": 25.144,
+        "zone": "interior",
+        "segmentId": "seg_2_1797620018366"
+      },
+      {
+        "word": "панорамен",
+        "start": 25.255,
+        "end": 25.864,
+        "zone": "interior",
+        "segmentId": "seg_2_1797620018366"
+      },
+      {
+        "word": "стъклен",
+        "start": 25.95,
+        "end": 26.404,
+        "zone": "interior",
+        "segmentId": "seg_2_1797620018366"
+      },
+      {
+        "word": "покрив.",
+        "start": 26.435,
+        "end": 26.824,
+        "zone": "interior",
+        "segmentId": "seg_2_1797620018366"
+      },
+      {
+        "word": "Бензиновият",
+        "start": 27.195,
+        "end": 27.844,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797620018366"
+      },
+      {
+        "word": "модел",
+        "start": 27.855,
+        "end": 28.235,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797620018366"
+      },
+      {
+        "word": "е",
+        "start": 28.355,
+        "end": 28.424,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797620018366"
+      },
+      {
+        "word": "освободен",
+        "start": 28.455,
+        "end": 29.015,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797620018366"
+      },
+      {
+        "word": "от",
+        "start": 29.015,
+        "end": 29.124,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797620018366"
+      },
+      {
+        "word": "ДДС.",
+        "start": 29.135,
+        "end": 29.595,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797620018366"
+      },
+      {
+        "word": "Цена:",
+        "start": 30.035,
+        "end": 30.335,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797620018366"
+      },
+      {
+        "word": "59 900",
+        "start": 30.455,
+        "end": 32.424,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797620018366"
+      },
+      {
+        "word": "евро —",
+        "start": 32.455,
+        "end": 32.695,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797620018366"
+      },
+      {
+        "word": "с",
+        "start": 32.98,
+        "end": 33.064,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797620018366"
+      },
+      {
+        "word": "20%",
+        "start": 33.075,
+        "end": 33.904,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797620018366"
+      },
+      {
+        "word": "първоначална",
+        "start": 33.935,
+        "end": 34.595,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797620018366"
+      },
+      {
+        "word": "вноска",
+        "start": 34.595,
+        "end": 34.984,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797620018366"
+      },
+      {
+        "word": "от",
+        "start": 34.995,
+        "end": 35.085,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797620018366"
+      },
+      {
+        "word": "11 980",
+        "start": 35.235,
+        "end": 37.564,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797620018366"
+      },
+      {
+        "word": "евро",
+        "start": 37.615,
+        "end": 37.845,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797620018366"
+      },
+      {
+        "word": "и",
+        "start": 38.095,
+        "end": 38.164,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797620018366"
+      },
+      {
+        "word": "месечна",
+        "start": 38.215,
+        "end": 38.644,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797620018366"
+      },
+      {
+        "word": "вноска",
+        "start": 38.655,
+        "end": 39.09,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797620018366"
+      },
+      {
+        "word": "само",
+        "start": 39.245,
+        "end": 39.524,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797620018366"
+      },
+      {
+        "word": "1 140",
+        "start": 39.595,
+        "end": 40.944,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797620018366"
+      },
+      {
+        "word": "евро.",
+        "start": 40.975,
+        "end": 41.184,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797620018366"
+      },
+      {
+        "word": "Заповядайте",
+        "start": 41.435,
+        "end": 42.064,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797620018366"
+      },
+      {
+        "word": "в",
+        "start": 42.095,
+        "end": 42.164,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797620018366"
+      },
+      {
+        "word": "Автокъща",
+        "start": 42.175,
+        "end": 42.795,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797620018366"
+      },
+      {
+        "word": "ИС",
+        "start": 42.95,
+        "end": 43.264,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797620018366"
+      },
+      {
+        "word": "АУТО",
+        "start": 43.295,
+        "end": 43.555,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797620018366"
+      },
+      {
+        "word": "Варна,",
+        "start": 43.555,
+        "end": 43.865,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797620018366"
+      },
+      {
+        "word": "Бизнес",
+        "start": 44.305,
+        "end": 44.704,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797620018366"
+      },
+      {
+        "word": "Парк,",
+        "start": 44.715,
+        "end": 44.945,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797620018366"
+      },
+      {
+        "word": "сграда",
+        "start": 45.135,
+        "end": 45.524,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797620018366"
+      },
+      {
+        "word": "Б 6!",
+        "start": 45.585,
+        "end": 46.085,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797620018366"
+      }
+    ],
+    "durationSec": 46.38,
+    "caption": "🔥 Mercedes-Benz AMG GT 43/4Matic/Burmester/Камера 360/Панорама/Амбиент\n💶 Цена: 59 900 € ОСВОБОДЕН ОТ ДДС\n💳 Лизинг (60 мес.): 20% първоначална вноска 11 980 € • Месечна вноска 1 140 € / мес.\n📅 2019 г. | ⛽ Бензинов | ⚡ 367 к.с. | ⚙️ Автоматична | 🛣️ 163 500 км\n✨ Топ екстри: Burmester • Камера 360 • Амбиент • поставки за чаши с функция за охлаждане/отопление • 4Matic • Панорама • резервоар за гориво: 80 литра\n📍 Автокъща IS AUTO Варна — Варна, Бизнес парк сграда Б6\n📞 За оглед и тест драйв: 0899 266 666\n#mercedesbenz #isauto #isautovarna #варна #автокъща #автомобили #лизинг #коливарна #mobilebg #продава",
+    "createdAt": 1797620259794,
+    "isAutopilot": false,
+    "videoSha256": "a56cdaff89d1b6429785226c46293b866474d26bf635fb55ebb4c2ed0fed8d67",
+    "completedAt": 1797620375186,
+    "videoParts": [
+      "jobs/job_gh_bazar_56382664_1797620082957/video.mp4"
+    ],
+    "cloudProvider": "github_actions"
+  },
+  "videoPartPaths": [
+    "jobs/job_gh_bazar_56382664_1797620082957/video.mp4"
+  ],
+  "coverPath": "jobs/job_gh_bazar_56382664_1797620082957/cover.jpg",
+  "publishedAt": 1797620375313
+}

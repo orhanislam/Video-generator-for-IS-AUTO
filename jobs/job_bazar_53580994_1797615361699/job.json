@@ -1,0 +1,705 @@
+{
+  "job": {
+    "id": "job_bazar_53580994_1797615361699",
+    "carId": "bazar_53580994",
+    "carTitle": "Audi E-Tron 55 95kWh/Quattro/Камера 360/Обдухване/Bang&Olufsen",
+    "carPriceText": "31 900 €",
+    "carSignature": "sig_e36be6e85f5e8945",
+    "sourceUrl": "https://bazar.bg/obiava-53580994/audi-e-tron-55-95kwh-quattro-kamera-360-obduhvane-bang-olufsen",
+    "aspectRatio": "9:16",
+    "framingMode": "cinema_stage",
+    "fps": 60,
+    "ttsEngineUsed": "Google AI Studio TTS (gemini-3.8-flash-tts • Charon)",
+    "status": "completed",
+    "progress": 100,
+    "stageMessage": "Видеото и корицата са готови!",
+    "segments": [
+      {
+        "id": "seg_1_1797615361618",
+        "order": 0,
+        "label": "Външна визия и Hook",
+        "zone": "exterior",
+        "zoneAutoDetected": true,
+        "text": "408 конски сили чист адреналин! Това е изцяло електрическият Audi E-Tron 55 Quattro в стилен бежов металик, оборудван с матрични LED фарове и 19-цолови алуминиеви джанти.",
+        "assignedPhotoIds": [
+          "photo_3_bd48af6a",
+          "photo_1_a3e79c44",
+          "photo_4_e464f5e7",
+          "photo_2_3595e86a"
+        ],
+        "startSec": 0,
+        "endSec": 14.489,
+        "durationSec": 14.489
+      },
+      {
+        "id": "seg_2_1797615361628",
+        "order": 1,
+        "label": "Интериор и екстри вътре",
+        "zone": "interior",
+        "zoneAutoDetected": true,
+        "text": "Влизаме вътре в салона, където ви очаква волан с електрическо регулиране, и модерен дигитален километраж. Разполагате с 360-градусови камери, интелигентен четиризонов климатроник и ексклузивни детайли от естествен орех.",
+        "assignedPhotoIds": [
+          "photo_7_72e53557",
+          "photo_13_00863fea",
+          "photo_10_6b6c79b6",
+          "photo_12_6263af5b",
+          "photo_11_cdf3a77a"
+        ],
+        "startSec": 14.489,
+        "endSec": 31.295,
+        "durationSec": 16.806
+      },
+      {
+        "id": "seg_3_1797615361629",
+        "order": 2,
+        "label": "Двигател, лизинг и ИС АУТО Варна",
+        "zone": "exterior",
+        "zoneAutoDetected": true,
+        "text": "Този електрически SUV е освободен от ДДС. Цена: 31 900 евро — с 20% първоначална вноска от 6 380 евро и месечна вноска само 607 евро. Очакваме ви в Автокъща ИС АУТО Варна, Бизнес Парк, сграда Б 6!",
+        "assignedPhotoIds": [
+          "photo_1_a3e79c44",
+          "photo_3_bd48af6a",
+          "photo_2_3595e86a",
+          "photo_6_2ed6b5ec"
+        ],
+        "startSec": 31.295,
+        "endSec": 50.183,
+        "durationSec": 18.888
+      }
+    ],
+    "wordTimings": [
+      {
+        "word": "408",
+        "start": 0.055,
+        "end": 1.204,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797615361618"
+      },
+      {
+        "word": "конски",
+        "start": 1.255,
+        "end": 1.604,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797615361618"
+      },
+      {
+        "word": "сили",
+        "start": 1.635,
+        "end": 1.935,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797615361618"
+      },
+      {
+        "word": "чист",
+        "start": 2.075,
+        "end": 2.404,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797615361618"
+      },
+      {
+        "word": "адреналин!",
+        "start": 2.415,
+        "end": 3.045,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797615361618"
+      },
+      {
+        "word": "Това",
+        "start": 3.515,
+        "end": 3.724,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797615361618"
+      },
+      {
+        "word": "е",
+        "start": 3.775,
+        "end": 3.844,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797615361618"
+      },
+      {
+        "word": "изцяло",
+        "start": 3.945,
+        "end": 4.464,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797615361618"
+      },
+      {
+        "word": "електрическият",
+        "start": 4.515,
+        "end": 5.385,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797615361618"
+      },
+      {
+        "word": "Audi",
+        "start": 5.645,
+        "end": 6.015,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797615361618"
+      },
+      {
+        "word": "E-Tron",
+        "start": 6.13,
+        "end": 6.555,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797615361618"
+      },
+      {
+        "word": "55",
+        "start": 6.675,
+        "end": 7.444,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797615361618"
+      },
+      {
+        "word": "Quattro",
+        "start": 7.555,
+        "end": 7.97,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797615361618"
+      },
+      {
+        "word": "в",
+        "start": 8.335,
+        "end": 8.404,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797615361618"
+      },
+      {
+        "word": "стилен",
+        "start": 8.435,
+        "end": 8.864,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797615361618"
+      },
+      {
+        "word": "бежов",
+        "start": 8.965,
+        "end": 9.364,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797615361618"
+      },
+      {
+        "word": "металик,",
+        "start": 9.375,
+        "end": 9.835,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797615361618"
+      },
+      {
+        "word": "оборудван",
+        "start": 10.035,
+        "end": 10.564,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797615361618"
+      },
+      {
+        "word": "с",
+        "start": 10.615,
+        "end": 10.684,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797615361618"
+      },
+      {
+        "word": "матрични",
+        "start": 10.695,
+        "end": 11.224,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797615361618"
+      },
+      {
+        "word": "LED",
+        "start": 11.275,
+        "end": 11.464,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797615361618"
+      },
+      {
+        "word": "фарове",
+        "start": 11.475,
+        "end": 11.895,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797615361618"
+      },
+      {
+        "word": "и",
+        "start": 12.075,
+        "end": 12.144,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797615361618"
+      },
+      {
+        "word": "19-цолови",
+        "start": 12.175,
+        "end": 13.224,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797615361618"
+      },
+      {
+        "word": "алуминиеви",
+        "start": 13.315,
+        "end": 13.955,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797615361618"
+      },
+      {
+        "word": "джанти.",
+        "start": 13.955,
+        "end": 14.324,
+        "zone": "exterior",
+        "segmentId": "seg_1_1797615361618"
+      },
+      {
+        "word": "Влизаме",
+        "start": 14.655,
+        "end": 15.084,
+        "zone": "interior",
+        "segmentId": "seg_2_1797615361628"
+      },
+      {
+        "word": "вътре",
+        "start": 15.155,
+        "end": 15.435,
+        "zone": "interior",
+        "segmentId": "seg_2_1797615361628"
+      },
+      {
+        "word": "в",
+        "start": 15.435,
+        "end": 15.504,
+        "zone": "interior",
+        "segmentId": "seg_2_1797615361628"
+      },
+      {
+        "word": "салона,",
+        "start": 15.535,
+        "end": 16.015,
+        "zone": "interior",
+        "segmentId": "seg_2_1797615361628"
+      },
+      {
+        "word": "където",
+        "start": 16.295,
+        "end": 16.635,
+        "zone": "interior",
+        "segmentId": "seg_2_1797615361628"
+      },
+      {
+        "word": "ви",
+        "start": 16.635,
+        "end": 16.744,
+        "zone": "interior",
+        "segmentId": "seg_2_1797615361628"
+      },
+      {
+        "word": "очаква",
+        "start": 16.775,
+        "end": 17.215,
+        "zone": "interior",
+        "segmentId": "seg_2_1797615361628"
+      },
+      {
+        "word": "волан",
+        "start": 17.385,
+        "end": 17.824,
+        "zone": "interior",
+        "segmentId": "seg_2_1797615361628"
+      },
+      {
+        "word": "с",
+        "start": 17.895,
+        "end": 17.964,
+        "zone": "interior",
+        "segmentId": "seg_2_1797615361628"
+      },
+      {
+        "word": "електрическо",
+        "start": 18.015,
+        "end": 18.664,
+        "zone": "interior",
+        "segmentId": "seg_2_1797615361628"
+      },
+      {
+        "word": "регулиране,",
+        "start": 18.695,
+        "end": 19.315,
+        "zone": "interior",
+        "segmentId": "seg_2_1797615361628"
+      },
+      {
+        "word": "и",
+        "start": 19.615,
+        "end": 19.715,
+        "zone": "interior",
+        "segmentId": "seg_2_1797615361628"
+      },
+      {
+        "word": "модерен",
+        "start": 19.805,
+        "end": 20.424,
+        "zone": "interior",
+        "segmentId": "seg_2_1797615361628"
+      },
+      {
+        "word": "дигитален",
+        "start": 20.53,
+        "end": 21.144,
+        "zone": "interior",
+        "segmentId": "seg_2_1797615361628"
+      },
+      {
+        "word": "километраж.",
+        "start": 21.175,
+        "end": 21.795,
+        "zone": "interior",
+        "segmentId": "seg_2_1797615361628"
+      },
+      {
+        "word": "Разполагате",
+        "start": 22.285,
+        "end": 22.924,
+        "zone": "interior",
+        "segmentId": "seg_2_1797615361628"
+      },
+      {
+        "word": "с",
+        "start": 22.995,
+        "end": 23.095,
+        "zone": "interior",
+        "segmentId": "seg_2_1797615361628"
+      },
+      {
+        "word": "360-градусови",
+        "start": 23.235,
+        "end": 24.464,
+        "zone": "interior",
+        "segmentId": "seg_2_1797615361628"
+      },
+      {
+        "word": "камери,",
+        "start": 24.515,
+        "end": 24.935,
+        "zone": "interior",
+        "segmentId": "seg_2_1797615361628"
+      },
+      {
+        "word": "интелигентен",
+        "start": 25.335,
+        "end": 26.144,
+        "zone": "interior",
+        "segmentId": "seg_2_1797615361628"
+      },
+      {
+        "word": "четиризонов",
+        "start": 26.255,
+        "end": 26.944,
+        "zone": "interior",
+        "segmentId": "seg_2_1797615361628"
+      },
+      {
+        "word": "климатроник",
+        "start": 26.955,
+        "end": 27.625,
+        "zone": "interior",
+        "segmentId": "seg_2_1797615361628"
+      },
+      {
+        "word": "и",
+        "start": 27.975,
+        "end": 28.075,
+        "zone": "interior",
+        "segmentId": "seg_2_1797615361628"
+      },
+      {
+        "word": "ексклузивни",
+        "start": 28.235,
+        "end": 29.064,
+        "zone": "interior",
+        "segmentId": "seg_2_1797615361628"
+      },
+      {
+        "word": "детайли",
+        "start": 29.115,
+        "end": 29.635,
+        "zone": "interior",
+        "segmentId": "seg_2_1797615361628"
+      },
+      {
+        "word": "от",
+        "start": 29.755,
+        "end": 29.904,
+        "zone": "interior",
+        "segmentId": "seg_2_1797615361628"
+      },
+      {
+        "word": "естествен",
+        "start": 29.955,
+        "end": 30.645,
+        "zone": "interior",
+        "segmentId": "seg_2_1797615361628"
+      },
+      {
+        "word": "орех.",
+        "start": 30.745,
+        "end": 31.095,
+        "zone": "interior",
+        "segmentId": "seg_2_1797615361628"
+      },
+      {
+        "word": "Този",
+        "start": 31.495,
+        "end": 31.684,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797615361629"
+      },
+      {
+        "word": "електрически",
+        "start": 31.755,
+        "end": 32.384,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797615361629"
+      },
+      {
+        "word": "SUV",
+        "start": 32.415,
+        "end": 32.645,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797615361629"
+      },
+      {
+        "word": "е",
+        "start": 32.795,
+        "end": 32.864,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797615361629"
+      },
+      {
+        "word": "освободен",
+        "start": 32.935,
+        "end": 33.564,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797615361629"
+      },
+      {
+        "word": "от",
+        "start": 33.675,
+        "end": 33.804,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797615361629"
+      },
+      {
+        "word": "ДДС.",
+        "start": 33.815,
+        "end": 34.275,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797615361629"
+      },
+      {
+        "word": "Цена:",
+        "start": 34.695,
+        "end": 35.015,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797615361629"
+      },
+      {
+        "word": "31 900",
+        "start": 35.275,
+        "end": 37.084,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797615361629"
+      },
+      {
+        "word": "евро —",
+        "start": 37.115,
+        "end": 37.375,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797615361629"
+      },
+      {
+        "word": "с",
+        "start": 37.545,
+        "end": 37.675,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797615361629"
+      },
+      {
+        "word": "20%",
+        "start": 37.815,
+        "end": 38.744,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797615361629"
+      },
+      {
+        "word": "първоначална",
+        "start": 38.775,
+        "end": 39.424,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797615361629"
+      },
+      {
+        "word": "вноска",
+        "start": 39.435,
+        "end": 39.875,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797615361629"
+      },
+      {
+        "word": "от",
+        "start": 40.03,
+        "end": 40.164,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797615361629"
+      },
+      {
+        "word": "6 380",
+        "start": 40.235,
+        "end": 41.824,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797615361629"
+      },
+      {
+        "word": "евро",
+        "start": 41.895,
+        "end": 42.105,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797615361629"
+      },
+      {
+        "word": "и",
+        "start": 42.415,
+        "end": 42.484,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797615361629"
+      },
+      {
+        "word": "месечна",
+        "start": 42.535,
+        "end": 42.975,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797615361629"
+      },
+      {
+        "word": "вноска",
+        "start": 42.975,
+        "end": 43.384,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797615361629"
+      },
+      {
+        "word": "само",
+        "start": 43.465,
+        "end": 43.815,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797615361629"
+      },
+      {
+        "word": "607",
+        "start": 43.905,
+        "end": 44.964,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797615361629"
+      },
+      {
+        "word": "евро.",
+        "start": 45.015,
+        "end": 45.204,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797615361629"
+      },
+      {
+        "word": "Очакваме",
+        "start": 45.425,
+        "end": 45.934,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797615361629"
+      },
+      {
+        "word": "ви",
+        "start": 45.965,
+        "end": 46.074,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797615361629"
+      },
+      {
+        "word": "в",
+        "start": 46.085,
+        "end": 46.154,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797615361629"
+      },
+      {
+        "word": "Автокъща",
+        "start": 46.205,
+        "end": 46.825,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797615361629"
+      },
+      {
+        "word": "ИС",
+        "start": 46.915,
+        "end": 47.234,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797615361629"
+      },
+      {
+        "word": "АУТО",
+        "start": 47.305,
+        "end": 47.594,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797615361629"
+      },
+      {
+        "word": "Варна,",
+        "start": 47.625,
+        "end": 48.045,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797615361629"
+      },
+      {
+        "word": "Бизнес",
+        "start": 48.195,
+        "end": 48.574,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797615361629"
+      },
+      {
+        "word": "Парк,",
+        "start": 48.585,
+        "end": 48.815,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797615361629"
+      },
+      {
+        "word": "сграда",
+        "start": 49.005,
+        "end": 49.394,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797615361629"
+      },
+      {
+        "word": "Б 6!",
+        "start": 49.405,
+        "end": 49.875,
+        "zone": "exterior",
+        "segmentId": "seg_3_1797615361629"
+      }
+    ],
+    "durationSec": 50.18,
+    "caption": "🔥 Audi E-Tron 55 95kWh/Quattro/Камера 360/Обдухване/Bang&Olufsen\n💶 Цена: 31 900 € ОСВОБОДЕН ОТ ДДС\n💳 Лизинг (60 мес.): 20% първоначална вноска 6 380 € • Месечна вноска 607 € / мес.\n📅 2019 г. | ⛽ Електрически | ⚡ 408 к.с. | ⚙️ Автоматична | 🛣️ 96 500 км\n✨ Топ екстри: Камера 360 • Обдухване • Bang&Olufsen • горна част на таблото и долни интериорни елементи от кожа • Quattro • подготовка за теглич • включително разширен алуминиев вид\n📍 Автокъща IS AUTO Варна — Варна, Бизнес парк сграда Б6\n📞 За оглед и тест драйв: 0899 266 666\n#audi #isauto #isautovarna #варна #автокъща #автомобили #лизинг #коливарна #mobilebg #продава",
+    "createdAt": 1797615361714,
+    "isAutopilot": true,
+    "scheduleSlotKey": "manual_2026-12-18_19:32",
+    "videoSha256": "d393dd78694341e0d3366446d45077399aa87148a999a0960edeec706b857c40",
+    "completedAt": 1797615483563,
+    "videoParts": [
+      "jobs/job_bazar_53580994_1797615361699/video.mp4"
+    ],
+    "cloudProvider": "github_actions"
+  },
+  "videoPartPaths": [
+    "jobs/job_bazar_53580994_1797615361699/video.mp4"
+  ],
+  "coverPath": "jobs/job_bazar_53580994_1797615361699/cover.jpg",
+  "publishedAt": 1797615483596
+}
