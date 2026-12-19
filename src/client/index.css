@@ -8000,6 +8000,7 @@ a {
   flex-direction: column;
   gap: 3px;
   max-width: 50%;
+  min-width: 0;
 }
 
 .live-stage-brand-pill {
@@ -8009,7 +8010,7 @@ a {
   border-radius: 4px;
   background: rgba(220, 38, 38, 0.92);
   color: #ffffff;
-  font-size: 8.5px;
+  font-size: 8px;
   font-weight: 900;
   letter-spacing: 0.04em;
   white-space: nowrap;
@@ -8018,14 +8019,17 @@ a {
 .live-stage-price-pill {
   display: inline-flex;
   align-self: flex-start;
+  max-width: 100%;
   padding: 2px 5px;
   border-radius: 4px;
-  background: rgba(9, 12, 20, 0.84);
+  background: rgba(9, 12, 20, 0.86);
   border: 1px solid rgba(255, 255, 255, 0.22);
   color: #ffffff;
-  font-size: 8.5px;
+  font-size: 7.5px;
   font-weight: 800;
-  white-space: nowrap;
+  line-height: 1.15;
+  white-space: normal;
+  word-break: break-word;
 }
 
 .live-stage-zone-pill {
@@ -8621,6 +8625,7 @@ a {
   align-items: center;
   gap: 8px;
   min-width: 0;
+  overflow: hidden;
 }
 
 .cc-transport-right {
@@ -8628,6 +8633,8 @@ a {
   align-items: center;
   justify-content: flex-end;
   gap: 4px;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .cc-timecode {
@@ -9770,6 +9777,39 @@ a {
   }
 }
 
+@media (max-width: 560px) {
+  .cc-topbar {
+    padding: 0 8px;
+    gap: 5px;
+  }
+
+  .cc-quality-pill {
+    display: none;
+  }
+
+  .cc-project-title {
+    max-width: 175px;
+  }
+
+  .cc-transport {
+    padding: 0 8px;
+    gap: 6px;
+  }
+
+  .cc-transport-left {
+    gap: 5px;
+  }
+
+  .cc-timecode {
+    font-size: 10.5px;
+  }
+
+  .cc-timecode-sep,
+  .cc-timecode-dur {
+    display: none;
+  }
+}
+
 /* =========================================================================
    TikTok / Reels / Shorts Zoom-Aware Safe-Zone Visual Guide (9:16 Preview)
    Matches 1080×1920 Safe Zone: top 17.2%, left 12.2%, right 23.15% (>=33.3%),
@@ -9859,16 +9899,18 @@ a {
 
 .cc-tt-safe-badge {
   position: absolute;
-  top: 18%;
+  top: 4px;
   left: 50%;
   transform: translateX(-50%);
-  font-size: 8px;
+  font-size: 7.5px;
   font-weight: 900;
   color: #bbf7d0;
-  background: rgba(6, 78, 59, 0.82);
-  border: 1px solid rgba(74, 222, 128, 0.7);
+  background: rgba(6, 78, 59, 0.9);
+  border: 1px solid rgba(74, 222, 128, 0.75);
   padding: 1px 6px;
   border-radius: 999px;
   letter-spacing: 0.03em;
+  white-space: nowrap;
 }
+
 

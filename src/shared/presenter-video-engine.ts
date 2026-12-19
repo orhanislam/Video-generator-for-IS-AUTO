@@ -3083,6 +3083,9 @@ export function drawPresenterOverlayFrame(params: DrawPresenterOverlayParams): v
   ctx.rect(safeLeft, clipTop, maxOuterW, safeBottom - clipTop);
   ctx.clip();
 
+  const subtitleBottomLimitY = safeBottom - Math.round(14 * scale);
+  const maxBoxH = Math.max(Math.round(80 * scale), subtitleBottomLimitY - clipTop - Math.round(8 * scale));
+
   let baseFontPx = Math.round(
     (captionStyle === "capcut_pro" ? 46 : captionStyle === "minimal_editorial" ? 42 : 44) * scale,
   );
@@ -3093,37 +3096,52 @@ export function drawPresenterOverlayFrame(params: DrawPresenterOverlayParams): v
       label,
       maxInnerW - Math.round(14 * scale),
       baseFontPx,
-      Math.round(24 * scale),
+      Math.round(22 * scale),
       fontStack,
       900,
     );
     if (px < baseFontPx) baseFontPx = px;
   }
-  ctx.font = `900 ${baseFontPx}px ${fontStack}`;
   ctx.textBaseline = "middle";
   ctx.textAlign = "left";
 
-  const spaceW = ctx.measureText(" ").width * 1.18;
-  const items = cue.words.map((wt, idx) => {
-    const label = formatSubtitleWordLabel(wt, options.subtitleCase);
-    return { wt, idx, label, width: ctx.measureText(label).width };
-  });
+  const minFontPx = Math.max(14, Math.round(20 * scale));
+  const boxPadY = Math.round(26 * scale);
+  const boxPadX = Math.round(52 * scale);
 
-  // Wrap into max 2 crisp lines
-  const lines: Array<typeof items> = [];
-  let curLine: typeof items = [];
-  let curLineW = 0;
-  for (const it of items) {
-    if (curLine.length > 0 && curLineW + spaceW + it.width > maxInnerW) {
-      lines.push(curLine);
-      curLine = [it];
-      curLineW = it.width;
-    } else {
-      curLine.push(it);
-      curLineW += (curLine.length > 1 ? spaceW : 0) + it.width;
+  const buildWrappedLayout = (px: number) => {
+    ctx.font = `900 ${px}px ${fontStack}`;
+    const spW = ctx.measureText(" ").width * 1.18;
+    const mapped = cue.words.map((wt, idx) => {
+      const label = formatSubtitleWordLabel(wt, options.subtitleCase);
+      return { wt, idx, label, width: ctx.measureText(label).width };
+    });
+    const builtLines: Array<typeof mapped> = [];
+    let cLine: typeof mapped = [];
+    let cLineW = 0;
+    for (const it of mapped) {
+      if (cLine.length > 0 && cLineW + spW + it.width > maxInnerW) {
+        builtLines.push(cLine);
+        cLine = [it];
+        cLineW = it.width;
+      } else {
+        cLine.push(it);
+        cLineW += (cLine.length > 1 ? spW : 0) + it.width;
+      }
     }
+    if (cLine.length > 0) builtLines.push(cLine);
+    const lh = Math.round(px * 1.24);
+    const bh = builtLines.length * lh + boxPadY;
+    return { spaceW: spW, items: mapped, lines: builtLines, lineH: lh, boxH: bh };
+  };
+
+  let layout = buildWrappedLayout(baseFontPx);
+  while (baseFontPx > minFontPx && layout.boxH > maxBoxH) {
+    baseFontPx = Math.max(minFontPx, baseFontPx - Math.max(2, Math.round(2 * scale)));
+    layout = buildWrappedLayout(baseFontPx);
   }
-  if (curLine.length > 0) lines.push(curLine);
+  ctx.font = `900 ${baseFontPx}px ${fontStack}`;
+  const { spaceW, items, lines, lineH, boxH } = layout;
 
   const activeItem = items[activeIdx];
   const wordAge = isPausedPreviewFallback
@@ -3137,10 +3155,6 @@ export function drawPresenterOverlayFrame(params: DrawPresenterOverlayParams): v
       ? 1 + 0.04 * Math.sin(Math.PI * wordPopP)
       : 1.04 + 0.095 * Math.sin(Math.PI * wordPopP) * (1 - 0.35 * wordPopP);
 
-  const lineH = Math.round(baseFontPx * 1.28);
-  const boxPadY = Math.round(28 * scale);
-  const boxPadX = Math.round(52 * scale);
-  const boxH = lines.length * lineH + boxPadY;
   let widestLine = 0;
   for (const ln of lines) {
     const lw =
@@ -3148,13 +3162,14 @@ export function drawPresenterOverlayFrame(params: DrawPresenterOverlayParams): v
     if (lw > widestLine) widestLine = lw;
   }
   const boxW = Math.min(maxOuterW, Math.round(widestLine + boxPadX));
-  const subtitleBottomLimitY = safeBottom - Math.round(16 * scale);
   const preferredPortraitY = options.faceProtectionShift
     ? Math.round(1218 * sy)
     : Math.round(1186 * sy);
+  const minCenterY = Math.round(clipTop + boxH / 2 + 4 * scale);
+  const maxCenterY = Math.round(subtitleBottomLimitY - boxH / 2);
   const anchorCenterY = isPortrait
-    ? Math.min(preferredPortraitY, Math.round(subtitleBottomLimitY - boxH / 2))
-    : Math.round(subtitleBottomLimitY - boxH / 2);
+    ? Math.max(minCenterY, Math.min(preferredPortraitY, maxCenterY))
+    : Math.max(minCenterY, maxCenterY);
 
   const clampedCenterX = Math.max(
     safeLeft + boxW / 2,

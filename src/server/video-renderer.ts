@@ -441,7 +441,7 @@ export function renderVideoFrame(params: {
     ctx.textAlign = "center";
     ctx.textBaseline = "top";
     titleLines.forEach((line, idx) => {
-      const ty = 388 + idx * titleStepY;
+      const ty = 392 + idx * titleStepY;
       ctx.lineJoin = "round";
       ctx.lineWidth = 5;
       ctx.strokeStyle = "rgba(0, 0, 0, 0.85)";
@@ -450,7 +450,7 @@ export function renderVideoFrame(params: {
       ctx.fillText(line, headerCenterX, ty);
     });
 
-    const afterTitleY = 388 + Math.max(1, titleLines.length) * titleStepY + 6;
+    const afterTitleY = 392 + Math.max(1, titleLines.length) * titleStepY + 6;
     let stageTopY = afterTitleY + 8;
 
     if (branding.showSpecsBar) {
@@ -481,7 +481,7 @@ export function renderVideoFrame(params: {
     const areaX = colLeft;
     const areaY = stageTopY;
     const areaW = headerW;
-    const areaH = Math.max(340, 894 - stageTopY);
+    const areaH = Math.max(336, 894 - stageTopY);
 
     if (isFadingIn && prevShot) {
       drawUncroppedCinemaPhotoCard(
@@ -520,11 +520,10 @@ export function renderVideoFrame(params: {
       );
     }
 
-    // Row 1: Bold Crimson Price Pill + Phone & Address Pill (y = 904..968, strictly X = 132..830 clear of TikTok right buttons!)
+    // Row 1: Bold Crimson Price Pill + 2-line Stacked Phone & Address Pill (y = 904..968, strictly X = 132..830 clear of TikTok right buttons!)
     const row1Y = 904;
     const row1H = 64;
     let curX = colLeft;
-    const contactText = `${branding.phone} • ${bgAddress}`;
 
     if (branding.showPriceBadge && quote.priceBadgeText) {
       const isExclVat = quote.vatMode === "excl_vat" && quote.hasPrice;
@@ -575,11 +574,15 @@ export function renderVideoFrame(params: {
       ctx.strokeStyle = "rgba(255, 255, 255, 0.22)";
       ctx.lineWidth = 1.5;
       ctx.stroke();
-      fitFontSize(ctx, contactText, contactW - 18, 20, 13, 800);
-      ctx.fillStyle = "#fde68a";
+      const contactMidX = curX + contactW / 2;
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(contactText, curX + contactW / 2, row1Y + row1H / 2, contactW - 14);
+      fitFontSize(ctx, branding.phone, contactW - 20, 23, 16, 900);
+      ctx.fillStyle = "#fde68a";
+      ctx.fillText(branding.phone, contactMidX, row1Y + 21, contactW - 16);
+      fitFontSize(ctx, bgAddress, contactW - 18, 15, 11, 700);
+      ctx.fillStyle = "#e2e8f0";
+      ctx.fillText(bgAddress, contactMidX, row1Y + 46, contactW - 14);
     }
 
     // Row 2: Two-Row Leasing Calculator Card (y = 976..1100, strictly X = 132..830, centerX = 481)

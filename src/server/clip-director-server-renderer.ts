@@ -1180,15 +1180,14 @@ function drawServerHudFrame(params: {
     ctx.fillText("АВТОКЪЩА  •  ВАРНА", headerCenterX, 545);
 
     const upperTitle = title.toUpperCase();
-    let outroTitlePx = upperTitle.length > 28 ? 46 : 54;
+    const maxTitleW = lowerMaxW - 24;
+    let outroTitlePx = upperTitle.length > 28 ? 44 : 52;
     let carLines: string[] = [];
-    while (outroTitlePx >= 32) {
+    while (outroTitlePx >= 24) {
       ctx.font = `900 ${outroTitlePx}px ${FONT_STACK}`;
-      const wrapped = wrapLines(ctx, upperTitle, lowerMaxW - 8);
-      const widestWord = upperTitle
-        .split(/\s+/)
-        .reduce((mx, w) => Math.max(mx, ctx.measureText(w).width), 0);
-      if (wrapped.length <= 2 && widestWord <= lowerMaxW - 8) {
+      const wrapped = wrapLines(ctx, upperTitle, maxTitleW);
+      const widestLine = wrapped.reduce((mx, ln) => Math.max(mx, ctx.measureText(ln).width), 0);
+      if (wrapped.length <= 2 && widestLine <= maxTitleW) {
         carLines = wrapped;
         break;
       }
@@ -1196,21 +1195,21 @@ function drawServerHudFrame(params: {
     }
     if (carLines.length === 0) {
       ctx.font = `900 ${outroTitlePx}px ${FONT_STACK}`;
-      carLines = wrapLines(ctx, upperTitle, lowerMaxW - 8).slice(0, 2);
+      carLines = wrapLines(ctx, upperTitle, maxTitleW).slice(0, 2);
     }
 
     ctx.fillStyle = "#ffffff";
     ctx.font = `900 ${outroTitlePx}px ${FONT_STACK}`;
     let y = 628;
     for (const line of carLines) {
-      ctx.fillText(line, lowerCenterX, y);
+      ctx.fillText(line, lowerCenterX, y, maxTitleW);
       y += Math.round(outroTitlePx * 1.18);
     }
 
     if (quote.hasPrice) {
       y = y - Math.round(outroTitlePx * 1.18) + 30;
-      const cardW = lowerMaxW;
-      const cardX = TIKTOK_SAFE_ZONE.leftSafeX;
+      const cardX = TIKTOK_SAFE_ZONE.leftSafeX + 4;
+      const cardW = lowerMaxW - 8;
       const hasNetSub = Boolean(quote.netPriceSubText);
       const cardH = hasNetSub ? 270 : 230;
 
@@ -1324,8 +1323,8 @@ function drawServerHudFrame(params: {
     : { zone: "exterior" as PhotoZone, exactBadgeBg: "ЕКСТЕРИОР" };
 
   if (params.brandingEnabled) {
-    const x0 = TIKTOK_SAFE_ZONE.leftSafeX;
-    const rightMaxX = TIKTOK_SAFE_ZONE.headerRightSafeX;
+    const x0 = TIKTOK_SAFE_ZONE.leftSafeX + 2;
+    const rightMaxX = TIKTOK_SAFE_ZONE.headerRightSafeX - 2;
     const maxColW = rightMaxX - x0;
     const entranceEase = 1 - Math.pow(1 - Math.max(0, Math.min(1, t / 0.42)), 3);
     let heroReveal = 1.0;
