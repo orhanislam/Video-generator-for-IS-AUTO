@@ -127,5 +127,26 @@ assert.ok(
 );
 console.log("  ✓ 7. TikTok Safe-Zone parity across server/browser renderers, live previews, and 📐 TikTok overlay verified");
 
+// 8. Verify Pro CapCut enhancements (scrub timecode bubble, Prev/Next cut jump, keyboard shortcuts,
+//    persistent TikTok Safe toggle, 1:1 WYSIWYG Photo preview, TikTok caption copy & Full Player overlay)
+const fullPlayerSrc = readFile("src/client/components/FullTimelinePreviewPlayer.tsx");
+assert.ok(
+  shellSrc.includes("cc-tl-scrub-bubble") &&
+    shellSrc.includes("useTikTokSafeZoneGuide") &&
+    shellSrc.includes("onJumpPrevCut") &&
+    shellSrc.includes("onJumpNextCut") &&
+    shellSrc.includes('e.code === "Space"') &&
+    photoCcSrc.includes("live-stage-car-title") &&
+    photoCcSrc.includes("live-stage-offer-row") &&
+    photoCcSrc.includes("tiktokCaptionText") &&
+    photoCcSrc.includes("onJumpPrevCut") &&
+    clipCcSrc.includes("onJumpPrevCut") &&
+    presenterCcSrc.includes("onJumpPrevCut") &&
+    fullPlayerSrc.includes("TikTokSafeZoneOverlay"),
+  "CapCut pro enhancements (scrub bubble, cut-jump, keyboard shortcuts, WYSIWYG preview, TikTok caption copy & Full Player guide) must all be wired",
+);
+console.log("  ✓ 8. Pro CapCut UX (scrub bubble, Prev/Next cut jump, keyboard shortcuts, WYSIWYG preview & TikTok caption copy) verified");
+
 console.log("\n✅ ALL CAPCUT UNIFIED STUDIO UI TESTS PASSED!");
+
 

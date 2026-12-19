@@ -9913,4 +9913,194 @@ a {
   white-space: nowrap;
 }
 
+/* Live CapCut Scrub Timecode Pill above Center Playhead */
+.cc-tl-scrub-bubble {
+  position: absolute;
+  top: -19px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: #ffffff;
+  color: #090a0d;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 9.5px;
+  font-weight: 900;
+  line-height: 1.1;
+  white-space: nowrap;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.55);
+  pointer-events: none;
+  z-index: 25;
+}
+
+/* Prev / Play / Next Cluster in Transport Bar */
+.cc-play-cluster {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+.cc-step-btn {
+  width: 26px;
+  height: 26px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.06);
+  color: #e2e8f0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.14s ease, transform 0.1s ease, color 0.14s ease;
+}
+
+.cc-step-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+
+.cc-step-btn:active:not(:disabled) {
+  transform: scale(0.92);
+}
+
+.cc-step-btn:disabled {
+  opacity: 0.28;
+  cursor: not-allowed;
+}
+
+/* 1:1 WYSIWYG 9:16 Photo Slideshow Live Preview HUD */
+.live-stage-top-hud.is-wysiwyg {
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  gap: 2px;
+}
+
+.live-stage-top-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 4px;
+  width: 100%;
+}
+
+.live-stage-top-hud.is-wysiwyg .live-stage-brand-pill {
+  font-size: 7px;
+  padding: 1.5px 4px;
+}
+
+.live-stage-top-hud.is-wysiwyg .live-stage-zone-pill {
+  font-size: 6.5px;
+  padding: 1.5px 4px;
+  line-height: 1.1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 56%;
+}
+
+.live-stage-car-title {
+  text-align: center;
+  font-size: 8.5px;
+  font-weight: 900;
+  color: #ffffff;
+  line-height: 1.15;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.95);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.live-stage-specs-pill {
+  text-align: center;
+  font-size: 6.5px;
+  font-weight: 800;
+  color: #f1f5f9;
+  padding: 1.5px 4px;
+  border-radius: 4px;
+  background: rgba(13, 16, 24, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.live-stage-offer-row {
+  width: 100%;
+  display: flex;
+  align-items: stretch;
+  gap: 3px;
+}
+
+.live-stage-crimson-price {
+  flex: 1 1 52%;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 2px 4px;
+  border-radius: 5px;
+  background: rgba(230, 46, 61, 0.95);
+  color: #ffffff;
+  font-size: 7px;
+  font-weight: 900;
+  line-height: 1.12;
+}
+
+.live-stage-contact-pill {
+  flex: 1 1 48%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 2px 4px;
+  border-radius: 5px;
+  background: rgba(11, 14, 22, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  line-height: 1.1;
+  overflow: hidden;
+}
+
+.live-stage-contact-pill strong {
+  color: #fde68a;
+  font-size: 7px;
+  font-weight: 900;
+  white-space: nowrap;
+}
+
+.live-stage-contact-pill span {
+  color: #e2e8f0;
+  font-size: 5.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+@media (max-width: 960px) {
+  .cc-shell.has-sheet-open .live-stage-top-hud,
+  .cc-shell.has-sheet-open .live-stage-offer-row,
+  .cc-shell.has-sheet-open .live-stage-leasing-bar {
+    display: none;
+  }
+}
+
+@media (max-width: 560px) {
+  .cc-play-cluster {
+    gap: 4px;
+  }
+
+  .cc-step-btn {
+    width: 24px;
+    height: 24px;
+  }
+}
+
+
+
 

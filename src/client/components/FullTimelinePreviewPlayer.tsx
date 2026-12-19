@@ -56,6 +56,7 @@ import {
   solveSegmentStabilizationFromRaw,
   type ClipStabilizationTrajectory,
 } from "../video-stabilizer-client";
+import { TikTokSafeZoneOverlay, useTikTokSafeZoneGuide } from "./CapCutEditorShell";
 
 export interface FullNarrationBundle {
   audioBuffer: AudioBuffer;
@@ -257,6 +258,7 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
   const [liveStabEnabled, setLiveStabEnabled] = useState(
     () => normalizeProEditConfig(proEdit).stabilizationMode !== "off",
   );
+  const [showSafeZoneGuide, setShowSafeZoneGuide] = useTikTokSafeZoneGuide();
   const [stabAnalyzing, setStabAnalyzing] = useState(false);
   const [stabAnalyzeText, setStabAnalyzeText] = useState("");
   const [liveStabMap, setLiveStabMap] = useState<Map<number, ClipStabilizationTrajectory>>(
@@ -1839,6 +1841,14 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
             )}
             <button
               type="button"
+              className={`btn btn-sm ${showSafeZoneGuide ? "btn-primary" : "btn-secondary"}`}
+              onClick={() => setShowSafeZoneGuide((v) => !v)}
+              title="Покажи TikTok / Reels бутони и безопасна зона"
+            >
+              📐 TikTok
+            </button>
+            <button
+              type="button"
               id="btn-close-full-player"
               className="btn btn-ghost btn-sm"
               onClick={() => {
@@ -2025,6 +2035,8 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
                   <Loader2 size={15} className="spin" /> Синтезирам гласа на диктора...
                 </div>
               )}
+
+              {showSafeZoneGuide && <TikTokSafeZoneOverlay />}
             </div>
           </div>
 

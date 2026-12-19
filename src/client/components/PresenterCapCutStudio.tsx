@@ -1475,6 +1475,30 @@ export const PresenterCapCutStudio: React.FC<PresenterCapCutStudioProps> = (prop
         isPlaying,
         onTogglePlay: props.onTogglePlay,
         playDisabled: !sourceUrl,
+        onJumpPrevCut:
+          sourceUrl && cues.length > 0
+            ? () => {
+                const prevCue = [...cues].reverse().find((c) => c.startSec < currentTime - 0.15);
+                if (prevCue) {
+                  props.onSelectCue(prevCue.id);
+                  props.onSeek(prevCue.startSec + 0.02);
+                } else {
+                  props.onSeek(0);
+                }
+              }
+            : undefined,
+        onJumpNextCut:
+          sourceUrl && cues.length > 0
+            ? () => {
+                const nextCue = cues.find((c) => c.startSec > currentTime + 0.15);
+                if (nextCue) {
+                  props.onSelectCue(nextCue.id);
+                  props.onSeek(nextCue.startSec + 0.02);
+                }
+              }
+            : undefined,
+        canJumpPrev: currentTime > 0.08,
+        canJumpNext: cues.some((c) => c.startSec > currentTime + 0.15),
         canUndo,
         canRedo,
         onUndo: props.onUndo,

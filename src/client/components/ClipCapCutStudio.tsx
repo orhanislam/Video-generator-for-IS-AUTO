@@ -57,6 +57,7 @@ import {
   CapCutCenterTimeline,
   CapCutEditorShell,
   TikTokSafeZoneOverlay,
+  useTikTokSafeZoneGuide,
   type CapCutToolItem,
 } from "./CapCutEditorShell";
 
@@ -254,7 +255,7 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
   const [selectedSegIdx, setSelectedSegIdx] = useState<number | null>(null);
   const [carSearch, setCarSearch] = useState<string>("");
   const [showRenderedMonitor, setShowRenderedMonitor] = useState<boolean>(false);
-  const [showSafeZoneGuide, setShowSafeZoneGuide] = useState<boolean>(false);
+  const [showSafeZoneGuide, setShowSafeZoneGuide] = useTikTokSafeZoneGuide();
 
   const stageVideoRef = useRef<HTMLVideoElement | null>(null);
   const activeClipUrlRef = useRef<{ clipId: string; url: string } | null>(null);
@@ -1582,6 +1583,32 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
         isPlaying,
         onTogglePlay: handleTogglePlay,
         playDisabled: timeline.segments.length === 0,
+        onJumpPrevCut:
+          timeline.segments.length > 1
+            ? () => {
+                setIsPlaying(false);
+                const targetIdx = Math.max(0, activeSegIndex - 1);
+                const seg = timeline.segments[targetIdx];
+                if (seg) {
+                  setSelectedSegIdx(targetIdx);
+                  setPlayheadSec(seg.outStart + 0.02);
+                }
+              }
+            : undefined,
+        onJumpNextCut:
+          timeline.segments.length > 1
+            ? () => {
+                setIsPlaying(false);
+                const targetIdx = Math.min(timeline.segments.length - 1, activeSegIndex + 1);
+                const seg = timeline.segments[targetIdx];
+                if (seg) {
+                  setSelectedSegIdx(targetIdx);
+                  setPlayheadSec(seg.outStart + 0.02);
+                }
+              }
+            : undefined,
+        canJumpPrev: activeSegIndex > 0,
+        canJumpNext: activeSegIndex >= 0 && activeSegIndex < timeline.segments.length - 1,
         extraLeft:
           voiceoverText.trim() && voiceConfig.mode !== "human_only" ? (
             <button

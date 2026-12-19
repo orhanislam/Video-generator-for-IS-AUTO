@@ -10,6 +10,8 @@ import {
   Pause,
   Play,
   Redo2,
+  SkipBack,
+  SkipForward,
   SlidersHorizontal,
   Undo2,
   Upload,
@@ -20,6 +22,7 @@ import {
 export type StudioUiMode = "capcut" | "classic";
 
 const LS_STUDIO_UI_MODE = "isauto_studio_ui_mode_v1";
+const LS_TIKTOK_SAFE_GUIDE = "isauto_tiktok_safe_guide_v1";
 
 export function useStudioUiMode(): [StudioUiMode, (next: StudioUiMode) => void] {
   const [mode, setModeState] = useState<StudioUiMode>(() => {
@@ -38,6 +41,28 @@ export function useStudioUiMode(): [StudioUiMode, (next: StudioUiMode) => void] 
   }, []);
 
   return [mode, setMode];
+}
+
+export function useTikTokSafeZoneGuide(): [boolean, (next: boolean | ((prev: boolean) => boolean)) => void] {
+  const [enabled, setEnabledState] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(LS_TIKTOK_SAFE_GUIDE) === "1";
+    } catch {
+      return false;
+    }
+  });
+
+  const setEnabled = useCallback((next: boolean | ((prev: boolean) => boolean)) => {
+    setEnabledState((prev) => {
+      const resolved = typeof next === "function" ? next(prev) : next;
+      try {
+        localStorage.setItem(LS_TIKTOK_SAFE_GUIDE, resolved ? "1" : "0");
+      } catch {}
+      return resolved;
+    });
+  }, []);
+
+  return [enabled, setEnabled];
 }
 
 export function formatCapCutTime(sec: number, showTenths = true): string {
@@ -109,6 +134,7 @@ export const CapCutCenterTimeline: React.FC<CapCutCenterTimelineProps> = ({
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const [viewportWidth, setViewportWidth] = useState<number>(390);
   const [pxPerSec, setPxPerSec] = useState<number>(initialPxPerSec);
+  const [scrubbingSec, setScrubbingSec] = useState<number | null>(null);
 
   const isUserScrollingRef = useRef<boolean>(false);
   const dragLockRef = useRef<boolean>(false);
@@ -175,6 +201,7 @@ export const CapCutCenterTimeline: React.FC<CapCutCenterTimelineProps> = ({
     dragLockRef.current = locked;
     if (locked) {
       isUserScrollingRef.current = false;
+      setScrubbingSec(null);
     }
   }, []);
 
@@ -198,6 +225,7 @@ export const CapCutCenterTimeline: React.FC<CapCutCenterTimelineProps> = ({
     const nextSec = pendingSeekSecRef.current;
     if (nextSec === null) return;
     pendingSeekSecRef.current = null;
+    setScrubbingSec(nextSec);
     onSeekRef.current(nextSec, { fromScrub: true });
   }, []);
 
@@ -223,8 +251,9 @@ export const CapCutCenterTimeline: React.FC<CapCutCenterTimelineProps> = ({
     scrollSettleTimerRef.current = window.setTimeout(() => {
       scrollSettleTimerRef.current = null;
       isUserScrollingRef.current = false;
+      setScrubbingSec(null);
       onScrubEndRef.current?.();
-    }, 150);
+    }, 170);
   }, [flushScheduledSeek]);
 
   const applyZoom = useCallback(
@@ -334,7 +363,9 @@ export const CapCutCenterTimeline: React.FC<CapCutCenterTimelineProps> = ({
         );
         lastProgrammaticAtRef.current = performance.now();
         vp.scrollLeft = nextLeft;
-        onSeekRef.current(nextLeft / Math.max(1, pxPerSecRef.current), { fromScrub: true });
+        const nextSec = nextLeft / Math.max(1, pxPerSecRef.current);
+        setScrubbingSec(nextSec);
+        onSeekRef.current(nextSec, { fromScrub: true });
       };
 
       const cleanup = () => {
@@ -348,6 +379,7 @@ export const CapCutCenterTimeline: React.FC<CapCutCenterTimelineProps> = ({
         cleanup();
         if (moved) {
           isUserScrollingRef.current = false;
+          setScrubbingSec(null);
           onScrubEndRef.current?.();
         } else if (startedOnRuler) {
           const rect = vp.getBoundingClientRect();
@@ -447,8 +479,11 @@ export const CapCutCenterTimeline: React.FC<CapCutCenterTimelineProps> = ({
       )}
 
       <div className="cc-tl-viewport-frame">
-        {/* Signature Fixed White Center Playhead Needle (just like CapCut!) */}
+        {/* Signature Fixed White Center Playhead Needle + Live Scrub Bubble */}
         <div className="cc-tl-center-needle" aria-hidden="true">
+          {scrubbingSec !== null && (
+            <div className="cc-tl-scrub-bubble">{formatCapCutTime(scrubbingSec)}</div>
+          )}
           <div className="cc-tl-center-needle-head" />
           <div className="cc-tl-center-needle-line" />
         </div>
@@ -512,6 +547,10 @@ export interface CapCutEditorShellProps {
     isPlaying: boolean;
     onTogglePlay: () => void;
     playDisabled?: boolean;
+    onJumpPrevCut?: () => void;
+    onJumpNextCut?: () => void;
+    canJumpPrev?: boolean;
+    canJumpNext?: boolean;
     canUndo?: boolean;
     canRedo?: boolean;
     onUndo?: () => void;
@@ -560,6 +599,57 @@ export const CapCutEditorShell: React.FC<CapCutEditorShellProps> = ({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const showContextual = Boolean(contextualTools && contextualTools.length > 0 && !activeSheetId);
   const activeTools = showContextual ? contextualTools! : primaryTools;
+  const transportRef = useRef(transport);
+  transportRef.current = transport;
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const tr = transportRef.current;
+      if (e.code === "Space" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        if (!tr.playDisabled) {
+          e.preventDefault();
+          tr.onTogglePlay();
+        }
+        return;
+      }
+      if (e.key === "ArrowLeft" && !e.metaKey && !e.ctrlKey && !e.altKey && tr.onJumpPrevCut) {
+        e.preventDefault();
+        tr.onJumpPrevCut();
+        return;
+      }
+      if (e.key === "ArrowRight" && !e.metaKey && !e.ctrlKey && !e.altKey && tr.onJumpNextCut) {
+        e.preventDefault();
+        tr.onJumpNextCut();
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && !e.altKey) {
+        const lower = e.key.toLowerCase();
+        if (lower === "z" && !e.shiftKey && tr.onUndo && tr.canUndo) {
+          e.preventDefault();
+          tr.onUndo();
+        } else if (
+          ((lower === "z" && e.shiftKey) || lower === "y") &&
+          tr.onRedo &&
+          tr.canRedo
+        ) {
+          e.preventDefault();
+          tr.onRedo();
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   useEffect(() => {
     if (!isFullscreen) return;
@@ -702,16 +792,42 @@ export const CapCutEditorShell: React.FC<CapCutEditorShellProps> = ({
           {transport.extraLeft}
         </div>
 
-        <button
-          type="button"
-          className="cc-play-circle"
-          disabled={transport.playDisabled}
-          onClick={transport.onTogglePlay}
-          aria-label={transport.isPlaying ? "Пауза" : "Пусни"}
-          title={transport.isPlaying ? "Пауза (Space)" : "Пусни (Space)"}
-        >
-          {transport.isPlaying ? <Pause size={18} /> : <Play size={18} style={{ marginLeft: 2 }} />}
-        </button>
+        <div className="cc-play-cluster">
+          {transport.onJumpPrevCut && (
+            <button
+              type="button"
+              className="cc-step-btn"
+              disabled={transport.canJumpPrev === false}
+              onClick={transport.onJumpPrevCut}
+              aria-label="Предишен кадър"
+              title="Предишен кадър (←)"
+            >
+              <SkipBack size={13} />
+            </button>
+          )}
+          <button
+            type="button"
+            className="cc-play-circle"
+            disabled={transport.playDisabled}
+            onClick={transport.onTogglePlay}
+            aria-label={transport.isPlaying ? "Пауза" : "Пусни"}
+            title={transport.isPlaying ? "Пауза (Space)" : "Пусни (Space)"}
+          >
+            {transport.isPlaying ? <Pause size={18} /> : <Play size={18} style={{ marginLeft: 2 }} />}
+          </button>
+          {transport.onJumpNextCut && (
+            <button
+              type="button"
+              className="cc-step-btn"
+              disabled={transport.canJumpNext === false}
+              onClick={transport.onJumpNextCut}
+              aria-label="Следващ кадър"
+              title="Следващ кадър (→)"
+            >
+              <SkipForward size={13} />
+            </button>
+          )}
+        </div>
 
         <div className="cc-transport-right">
           {transport.extraRight}

@@ -5,6 +5,7 @@ import {
   Check,
   CheckCircle2,
   Cloud,
+  Copy,
   Cpu,
   Download,
   Film,
@@ -41,7 +42,11 @@ import type {
   VideoFramingMode,
 } from "../../shared/types";
 import type { ScriptStylePreset, SyncedTimelineSlot } from "../../shared/script-sync";
-import { formatShortZoneBadge, PHOTO_SHOT_LABELS_BG } from "../../shared/photo-shot-tags";
+import {
+  formatBulgarianVideoAddress,
+  formatShortZoneBadge,
+  PHOTO_SHOT_LABELS_BG,
+} from "../../shared/photo-shot-tags";
 import { calculateCarLeasingQuote } from "../../shared/leasing-calculator";
 import type { ClientCarListing, ClientCarPhoto } from "../api";
 import type { PendingLocalGitHubCloudJob } from "../github-cloud-render-client";
@@ -50,6 +55,7 @@ import {
   CapCutCenterTimeline,
   CapCutEditorShell,
   TikTokSafeZoneOverlay,
+  useTikTokSafeZoneGuide,
   type CapCutToolItem,
 } from "./CapCutEditorShell";
 
@@ -216,7 +222,8 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
 
   const [activeSheet, setActiveSheet] = useState<PhotoSheetId>(null);
   const [explicitSelection, setExplicitSelection] = useState<boolean>(false);
-  const [showSafeZoneGuide, setShowSafeZoneGuide] = useState<boolean>(false);
+  const [showSafeZoneGuide, setShowSafeZoneGuide] = useTikTokSafeZoneGuide();
+  const [copiedCaption, setCopiedCaption] = useState<boolean>(false);
   const [photoFilter, setPhotoFilter] = useState<"all" | "exterior" | "interior">("all");
   const [carSearch, setCarSearch] = useState<string>("");
   const [clauseDraft, setClauseDraft] = useState<string>("");
@@ -272,6 +279,59 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
   ]);
 
   const leasingQuote = useMemo(() => calculateCarLeasingQuote(car), [car]);
+  const shortPreviewTitle = useMemo(
+    () => car.title.split("/").slice(0, 2).join(" • ").trim(),
+    [car.title],
+  );
+  const specsPreviewLine = useMemo(
+    () =>
+      [
+        car.specs.year ? `${car.specs.year} г.` : "",
+        car.specs.powerHp ? `${car.specs.powerHp} к.с.` : "",
+        car.specs.fuel || "",
+        car.specs.transmission === "Автоматична" ? "Автоматик" : car.specs.transmission,
+      ]
+        .filter(Boolean)
+        .join(" • "),
+    [car.specs.year, car.specs.powerHp, car.specs.fuel, car.specs.transmission],
+  );
+  const bgAddress = useMemo(
+    () => formatBulgarianVideoAddress(branding.cityAndAddress),
+    [branding.cityAndAddress],
+  );
+  const tiktokCaptionText = useMemo(() => {
+    const lines: string[] = [`🔥 ${shortPreviewTitle}`];
+    if (specsPreviewLine) lines.push(`🚘 ${specsPreviewLine}`);
+    if (leasingQuote.priceBadgeText) lines.push(`💶 Цена: ${leasingQuote.priceBadgeText}`);
+    if (leasingQuote.hasPrice) {
+      lines.push(
+        `✅ Лизинг 20% (${leasingQuote.downPaymentValueText}) • Месечна вноска: ${leasingQuote.monthlyValueText}`,
+      );
+    }
+    lines.push(`📞 ${branding.phone} • 📍 ${bgAddress}`);
+    const makeTag = (car.specs.make || "")
+      .toLowerCase()
+      .replace(/[^a-zа-я0-9]+/gi, "");
+    const tags = [
+      "#isauto",
+      "#varna",
+      "#avtokashta",
+      "#avtomobili",
+      "#lizing",
+      "#carsbg",
+      makeTag ? `#${makeTag}` : "",
+    ].filter(Boolean);
+    lines.push(tags.join(" "));
+    return lines.join("\n");
+  }, [shortPreviewTitle, specsPreviewLine, leasingQuote, branding.phone, bgAddress, car.specs.make]);
+
+  const handleCopyTikTokCaption = () => {
+    try {
+      void navigator.clipboard?.writeText(tiktokCaptionText);
+    } catch {}
+    setCopiedCaption(true);
+    window.setTimeout(() => setCopiedCaption(false), 2000);
+  };
 
   const activePhotos = useMemo(() => car.photos.filter((p) => !p.excluded), [car.photos]);
   const filteredPhotos = useMemo(() => {
@@ -530,21 +590,48 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
           />
           <div className="live-stage-vignette" />
 
-          <div className="live-stage-top-hud">
-            <div className="live-stage-brand-col">
-              <span className="live-stage-brand-pill">IS AUTO ВАРНА</span>
-              {branding.showPriceBadge && leasingQuote.priceBadgeText && (
-                <span className="live-stage-price-pill">{leasingQuote.priceBadgeText}</span>
+          <div className="live-stage-top-hud is-wysiwyg">
+            <div className="live-stage-top-row">
+              <div className="live-stage-brand-col">
+                <span className="live-stage-brand-pill">IS AUTO ВАРНА</span>
+                {aspectRatio === "16:9" && branding.showPriceBadge && leasingQuote.priceBadgeText && (
+                  <span className="live-stage-price-pill">{leasingQuote.priceBadgeText}</span>
+                )}
+              </div>
+              {branding.showZoneIndicator && activeMonitorBadgeText && (
+                <span className={`live-stage-zone-pill ${activeMonitorSlot.zone}`}>
+                  {activeMonitorBadgeText}
+                </span>
               )}
             </div>
-            {branding.showZoneIndicator && activeMonitorBadgeText && (
-              <span className={`live-stage-zone-pill ${activeMonitorSlot.zone}`}>
-                {activeMonitorBadgeText}
-              </span>
+            {aspectRatio === "9:16" && shortPreviewTitle && (
+              <div className="live-stage-car-title">{shortPreviewTitle}</div>
+            )}
+            {aspectRatio === "9:16" && branding.showSpecsBar && specsPreviewLine && (
+              <div className="live-stage-specs-pill">{specsPreviewLine}</div>
             )}
           </div>
 
           <div className="live-stage-bottom-hud">
+            {aspectRatio === "9:16" && (
+              <div className="live-stage-offer-row">
+                {branding.showPriceBadge && leasingQuote.priceBadgeText && (
+                  <span className="live-stage-crimson-price">{leasingQuote.priceBadgeText}</span>
+                )}
+                <span className="live-stage-contact-pill">
+                  <strong>{branding.phone}</strong>
+                  <span>{bgAddress}</span>
+                </span>
+              </div>
+            )}
+
+            {branding.showLeasingBar !== false && leasingQuote.hasPrice && (
+              <div className="live-stage-leasing-bar">
+                <span>20%: {leasingQuote.downPaymentValueText}</span>
+                <strong>• {leasingQuote.monthlyValueText}</strong>
+              </div>
+            )}
+
             {branding.showSubtitles && activeSubtitlePhrase && (
               <div className="live-stage-subtitles">
                 {activeSubtitlePhrase.words.map((w, wi) => {
@@ -559,13 +646,6 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
                     </span>
                   );
                 })}
-              </div>
-            )}
-
-            {branding.showLeasingBar !== false && leasingQuote.hasPrice && (
-              <div className="live-stage-leasing-bar">
-                <span>20%: {leasingQuote.downPaymentValueText}</span>
-                <strong>• {leasingQuote.monthlyValueText}</strong>
               </div>
             )}
           </div>
@@ -1381,6 +1461,26 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
           )}
 
           <div className="cc-sheet-section">
+            <div className="cc-sheet-label">Описание и хаштагове за TikTok / Reels</div>
+            <textarea
+              className="cc-textarea"
+              readOnly
+              rows={5}
+              value={tiktokCaptionText}
+              style={{ fontSize: 11.5, lineHeight: 1.4, opacity: 0.92 }}
+            />
+            <button
+              type="button"
+              className="cc-cta-btn secondary"
+              style={{ fontSize: 12.5, padding: "8px 12px" }}
+              onClick={handleCopyTikTokCaption}
+            >
+              {copiedCaption ? <Check size={14} /> : <Copy size={14} />}
+              {copiedCaption ? "Копирано за TikTok!" : "Копирай описание за TikTok"}
+            </button>
+          </div>
+
+          <div className="cc-sheet-section">
             <div style={{ display: "flex", gap: 6 }}>
               {props.onResetStudio && (
                 <button
@@ -1432,6 +1532,22 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
         durationSec: totalDurationSec,
         isPlaying,
         onTogglePlay: props.onTogglePlay,
+        onJumpPrevCut:
+          slots.length > 1
+            ? () => {
+                const target = Math.max(0, safeIdx - 1);
+                props.onSelectSlot(target, true);
+              }
+            : undefined,
+        onJumpNextCut:
+          slots.length > 1
+            ? () => {
+                const target = Math.min(slots.length - 1, safeIdx + 1);
+                props.onSelectSlot(target, true);
+              }
+            : undefined,
+        canJumpPrev: safeIdx > 0,
+        canJumpNext: safeIdx >= 0 && safeIdx < slots.length - 1,
         canUndo,
         canRedo,
         onUndo: props.onUndo,
