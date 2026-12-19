@@ -9,6 +9,7 @@ import type {
 } from "./types.js";
 import { resolveGeminiTextModelsForChoice } from "./gemini-model-resolver.js";
 import { calculateCarLeasingQuote } from "./leasing-calculator.js";
+import { researchModelArticlesBg } from "./model-research.js";
 import { DETAIL_CLOSEUP_SHOT_TAGS, PHOTO_SHOT_LABELS_BG } from "./photo-shot-tags.js";
 import {
   buildAnalyzedClipsSignature,
@@ -228,17 +229,30 @@ export function categorizeExtrasFromListing(
   car: Partial<Pick<CarListing, "description" | "extras" | "exteriorExtras" | "interiorExtras" | "title">> & {
     specs?: Partial<CarListing["specs"]>;
   },
+  options?: {
+    /**
+     * Video clips are visual proof of what the car really has, so when clips drive the script the
+     * structured equipment list may add extras (description extras still come first). Without clips
+     * the narration stays strictly description-only.
+     */
+    allowStructuredWhenClipsShowThem?: boolean;
+  },
 ): { exteriorExtras: string[]; interiorExtras: string[] } {
   const brandWords = [car.specs?.make || "", String(car.title || "").split(/[\s/]+/)[0] || ""];
-  const fromDescription = categorizeExtras(extractExtrasFromDescription(car.description, 60, brandWords));
-  if (fromDescription.exteriorExtras.length + fromDescription.interiorExtras.length > 0) {
-    return fromDescription;
-  }
-  return categorizeExtras([
+  const descriptionItems = extractExtrasFromDescription(car.description, 60, brandWords);
+  const structured = [
     ...(car.exteriorExtras || []),
     ...(car.interiorExtras || []),
     ...(car.extras || []),
-  ]);
+  ];
+  if (options?.allowStructuredWhenClipsShowThem) {
+    return categorizeExtras([...descriptionItems, ...structured]);
+  }
+  const fromDescription = categorizeExtras(descriptionItems);
+  if (fromDescription.exteriorExtras.length + fromDescription.interiorExtras.length > 0) {
+    return fromDescription;
+  }
+  return categorizeExtras(structured);
 }
 
 export function detectZoneFromBulgarianText(
@@ -3346,7 +3360,9 @@ export function buildBulgarianScriptWithMeta(
 
   const rng = makeSeededRng(seed);
   // Defensively re-categorize both exterior & interior arrays so zero leaks happen even on older cached data
-  const cleanCat = categorizeExtrasFromListing(car);
+  const cleanCat = categorizeExtrasFromListing(car, {
+    allowStructuredWhenClipsShowThem: Boolean(analyzedClips && analyzedClips.length > 0),
+  });
 
   const clipGrounded = analyzedClips
     ? resolveClipGroundedFeaturesForScript(
@@ -3739,6 +3755,7 @@ export function buildGeminiBulgarianScriptPrompt(
   extraRecognizedInteriorFeaturesBg?: ReadonlyArray<string>,
   recognizedClipShotsBg?: ReadonlyArray<string>,
   analyzedClips?: ReadonlyArray<AnalyzedClipForScript>,
+  articleFactsBg?: ReadonlyArray<string>,
 ): string {
   const quote = calculateCarLeasingQuote(car);
   const listingFacts = extractListingFacts(car.description, 8);
@@ -3752,7 +3769,9 @@ export function buildGeminiBulgarianScriptPrompt(
         ? analyzedClips!.map((c) => c.shotLabelBg).join(" → ")
         : "";
   const uniqueNonce = Math.random().toString(36).slice(2, 8).toUpperCase();
-  const cleanCat = categorizeExtrasFromListing(car);
+  const cleanCat = categorizeExtrasFromListing(car, {
+    allowStructuredWhenClipsShowThem: hasAnalyzedClips,
+  });
   const exactColor = resolveExactSpokenCarColorBg(car);
 
   const clipGrounded = hasAnalyzedClips
@@ -3901,6 +3920,15 @@ ${clipManifest}
         : `3) Сцена 1 (zone: "interior"): силен TikTok/Reels hook директно от салона + точния модел, точния цвят и всички ключови интериорни детайли от анализираните клипове в техния ред (БЕЗ да описваш външния екстериор).
 4) Сцена 2 (zone: "interior"): спомени двигателя и конските сили, 1-2 факта от обявата, точната цена и лизинг (20% първоначална вноска ${quote.downPaymentValueText} и месечна вноска ${quote.monthlyValueText}) и покани на оглед и тест драйв в Автокъща ИС АУТО Варна, Бизнес Парк, сграда Б 6!`;
 
+  const articleFacts = (articleFactsBg || []).map((f) => String(f).trim()).filter(Boolean).slice(0, 5);
+  const articleBlock = articleFacts.length
+    ? `СТАТИИ ЗА МОДЕЛА (проверени факти от ревюта и статии в интернет — ВТОРИЧЕН източник):
+${articleFacts.map((f) => `- ${f}`).join("\n")}
+Как да ги ползваш: вмъкни най-много 1-2 от тези факти, преразказани естествено като общо знание за МОДЕЛА или двигателя („този модел е известен с…“). Фактите от описанието на обявата остават главни. НЕ твърди нищо от статиите за състоянието, пробега или екстрите на ТАЗИ кола, не ги изброявай като екстри и не противоречи на обявата.
+
+`
+    : "";
+
   return `Ти си главен автомобилен водещ, режисьор и копирайтър за вирусни видео реклами (TikTok/Reels/Shorts) на Автокъща ИС АУТО Варна.
 Напиши МАКС ПРО рекламен сценарий — кратък, естествен, продаващ и въздействащ, на чист книжовен говорим български език (${targetLengthBg}) САМО по реалните данни на автомобила и анализираните видео клипове:
 Автомобил: ${cleanBrandModel} (пълно заглавие: ${car.title})
@@ -3926,10 +3954,10 @@ ${jsonSchemaBlock}${clipDirectorRulesBlock}
 0в) Използвай 3-4 различни факта от описанието (ако има толкова), разпределени по сцените, и ги преразкажи точно: НЕ прехвърляй факт върху друг елемент (напр. „нови гуми“ не е свойство на джантите, „нов ангренаж“ не е екстра на салона).
 0г) Имената на марките и моделите пиши така, както са в заглавието (BMW, Mercedes-Benz, Audi) — НЕ ги транскрибирай на кирилица („БМВ“, „Мерцедес“ са забранени).
 0б) НЕ измисляй факти, които не са в данните или описанието. Не използвай шаблонни фрази, общи за всички коли; всяко изречение трябва да носи информация за конкретния автомобил.
-УНИКАЛНОСТ НА АВТОМОБИЛА (НАЙ-ВАЖНОТО ПРАВИЛО):
+${articleBlock}УНИКАЛНОСТ НА АВТОМОБИЛА (НАЙ-ВАЖНОТО ПРАВИЛО):
 - ВСЯКА информация (екстри, оборудване, история, състояние, сервиз, собственик, ремонти) се взима САМО от „Пълно описание от обявата“ по-горе. Не използвай нищо друго и не добавяй „типични“ екстри за модела или марката.
 - Изборът на екстри: първо назови УНИКАЛНИТЕ и редките за ТАЗИ кола (напр. Burmester, Head-Up, панорама, керамични спирачки, 4Matic, пакети, специфични джанти), чак след това обичайните. Не губи време за стандартни неща като климатик, ABS, ESP, ел. стъкла, централно заключване.
-- Ако нещо не е написано в описанието — не го споменавай, дори да е стандартно за модела.
+- Ако нещо не е написано в описанието — не го споменавай, дори да е стандартно за модела (единственото изключение са проверените факти от блока „СТАТИИ ЗА МОДЕЛА“, ако има такъв).
 
 МАКС ПРО КОПИРАЙТИНГ (ЗАДЪЛЖИТЕЛНО КАЧЕСТВО НА ТЕКСТА):
 А) ХУК В ПЪРВИТЕ 2 СЕКУНДИ: първото изречение е кратко (до ~12 думи), спира скрола с любопитство, емоция или конкретна изгода — без „Здравейте“, „Представяме ви“ и подобни встъпления.
@@ -3976,6 +4004,10 @@ export async function generateBulgarianScriptWithGeminiChoice(params: {
   recognizedClipShotsBg?: ReadonlyArray<string>;
   /** Rich per-clip visual & audio analysis manifest from uploaded clips (preferred when available). */
   analyzedClips?: ReadonlyArray<AnalyzedClipForScript>;
+  /** Search the web for articles/reviews about the model and use verified facts as secondary material. */
+  researchArticles?: boolean;
+  /** Pre-fetched article facts (skips the web search when provided). */
+  articleFactsBg?: ReadonlyArray<string>;
   throwOnError?: boolean;
 }): Promise<{
   segments: ScriptSegment[];
@@ -4022,6 +4054,15 @@ export async function generateBulgarianScriptWithGeminiChoice(params: {
             ),
           ).slice(0, 18);
 
+  let articleFactsBg: ReadonlyArray<string> | undefined = params.articleFactsBg;
+  if (!articleFactsBg && params.researchArticles) {
+    try {
+      articleFactsBg = (await researchModelArticlesBg({ car: params.car, apiKey: cleanKey })).facts;
+    } catch {
+      articleFactsBg = undefined;
+    }
+  }
+
   const prompt = buildGeminiBulgarianScriptPrompt(
     params.car,
     preset,
@@ -4030,6 +4071,7 @@ export async function generateBulgarianScriptWithGeminiChoice(params: {
     params.recognizedInteriorFeaturesBg,
     clipShotLabelsForPrompt,
     params.analyzedClips,
+    articleFactsBg,
   );
 
   const models = await resolveGeminiTextModelsForChoice(cleanKey, pref);

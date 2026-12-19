@@ -192,6 +192,7 @@ export async function runAutopilotCycle(options?: {
         preset: "dynamic_reel",
         geminiApiKey: settings.geminiApiKey,
         randomize: true,
+        researchArticles: true,
       });
 
       const job = await renderCarCommercialVideo(car, {

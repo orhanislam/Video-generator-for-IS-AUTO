@@ -50,6 +50,8 @@ export async function generateSynchronizedBulgarianScriptWithMeta(
     clipShotTags?: PhotoShotTag[];
     analyzedClips?: AnalyzedClipForScript[];
     recognizedInteriorFeaturesBg?: string[];
+    /** Search the web for model articles/reviews and use them as secondary material. */
+    researchArticles?: boolean;
   },
 ): Promise<{
   segments: ScriptSegment[];
@@ -80,6 +82,7 @@ export async function generateSynchronizedBulgarianScriptWithMeta(
             ? shotTagsToLabelsBg(options.clipShotTags)
             : undefined,
         analyzedClips: options?.analyzedClips?.length ? options.analyzedClips : undefined,
+        researchArticles: options?.researchArticles,
       });
       if (llmRes && llmRes.segments.length >= 2) {
         rememberServerHookId(llmRes.hookMeta.hookId);
@@ -122,6 +125,8 @@ export async function generateSynchronizedBulgarianScript(
     clipShotTags?: PhotoShotTag[];
     analyzedClips?: AnalyzedClipForScript[];
     recognizedInteriorFeaturesBg?: string[];
+    /** Search the web for model articles/reviews and use them as secondary material. */
+    researchArticles?: boolean;
   },
 ): Promise<ScriptSegment[]> {
   const res = await generateSynchronizedBulgarianScriptWithMeta(car, options);

@@ -6626,7 +6626,9 @@ export function buildListingAutoScript(
 
   // Collect visual interior features recognized in the videos + interior extras from the listing
   const visualInteriorFeatures = Array.from(visualInteriorSet);
-  const categorized = categorizeExtrasFromListing(car || {});
+  const categorized = categorizeExtrasFromListing(car || {}, {
+    allowStructuredWhenClipsShowThem: analyzedClips.length > 0,
+  });
   const extExtras = categorized.exteriorExtras
     .map((e) => cleanShortExtra(e))
     .filter((e) => e.length >= 3 && e.length <= 44 && !FORBIDDEN_SPOKEN_PAINT_JARGON_RX.test(e))

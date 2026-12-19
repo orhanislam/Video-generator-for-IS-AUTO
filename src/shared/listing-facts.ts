@@ -150,7 +150,10 @@ export function extractExtrasFromDescription(
         "",
       );
     if (!l || BOILERPLATE_RX.test(l)) continue;
-    for (const part of l.split(/\s*[,;•·|+]\s*|\s+и\s+(?=[\p{L}\d]{3,}\s)/u)) {
+    const parts = l.split(/\s*[,;•·|+]\s*/u);
+    // Running prose without any list separators is not an equipment list — leave it to extractListingFacts.
+    if (parts.length === 1 && l.split(/\s+/).length > 5) continue;
+    for (const part of parts) {
       let item = part
         .replace(/^[\s\-–—*•·.:;,!?)]+/u, "")
         .replace(/[\s\-–—:;,.!?]+$/u, "")
@@ -162,6 +165,8 @@ export function extractExtrasFromDescription(
       if (BOILERPLATE_RX.test(item)) continue;
       const lowered = item.toLowerCase();
       if (brands.some((b) => lowered.startsWith(b))) continue; // model name, not an extra
+      // History / condition / maintenance statements are narrated as facts (extractListingFacts), not as extras.
+      if (HISTORY_FACT_RX.test(item) || CONDITION_FACT_RX.test(item) || /^нов(?:[аио]|и)?\s/iu.test(item)) continue;
       if (/^\d+$/.test(item) || /^[\d\s.,/-]+$/.test(item)) continue;
       const letters = item.replace(/[^\p{L}]/gu, "");
       if (letters.length < 3) continue;
