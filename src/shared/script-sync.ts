@@ -16,6 +16,7 @@ import {
   buildClipSignature,
   cleanDescriptionForPrompt,
   ensureSentenceEnd,
+  extractExtrasFromDescription,
   extractListingFacts,
   formatAnalyzedClipsManifestForPromptBg,
   getAnalyzedClipsZoneSummary,
@@ -146,7 +147,7 @@ const EXPLICIT_EXTERIOR_GLASS_MIRROR_RX =
   /външн[ио]\s+огледал|сгъваеми.*огледал|огледал\w*\s+в\s+цвета|задно\s+стъкло|предното\s+стъкло|предно\s+стъкло|странични\s+стъкла|задна\s+чистачка|чистачк|измиване\s+на\s+предното|измиване\s+на\s+фаров|автоматично\s+(?:включване|активиране|регулиране)[^,]*фаров|капак\s+на\s+багажното|тониран[иа]|ламиниран[иа]\s+стъкл|топлоотразяващ/i;
 
 const EXPLICIT_INTERIOR_RX =
-  /интериор|\binterior\b|салон|кожа|кожен|leather|алкантар|alkantar|велур|velours|стелки|floor\s*mats|седалк|\bseat|лумбал|lumbar|подгрев|отопляем|обдухван|вентилац|масаж|памет|\bmemory\b|isofix|изофикс|подлакът|поставки\s+за\s+чаш|cup\s*hold|педали|волан|мултиволан|steering|табло|арматурн|бордови\s*компют|тахометър|virtual|head[\-\s]?up|\bhud\b|хед[\-\s]?ъп|навигац|\bnavi\b|мултимеди|екран|дисплей|carplay|android|app[\-\s]?connect|bluetooth|usb|aux|cd\/dvd|твърд\s+диск|радио|dab\+|аудио|\baudio\b|озвуч|infinity|bose|burmester|harman|bowers|meridian|bang|гласово\s+управлени|климатик|климатроник|air\s+condition|зонов|йонизатор|амбиент|ambient|вътрешно\s+огледало|огледало\s+за\s+обратно|mirror\s+with\s+automatic|fine[\-\s]?wood|махагон|таван|щора|sun[\-\s]?blind|багажното\s+отделение|съхранение|скоростна\s+кутия|скоростна|gearbox|автомат|automatic|\bdsg\b|tiptronic|\bf1\b|камера|camera|surround\s+view|дистроник|distronic|пътни\s+ленти|lane\s+assist|side\s+ass|blind\s+spot|мъртва\s+зона|безключов|keyless|start\s*\/\s*stop|старт[\s\/]*стоп|\beco\b|въздушн[аи]\s+възглавниц|airbag|аварийно\s+спиране|remote\s+control|прагове|смартфон|индуктивн|пожарогасител/i;
+  /интериор|\binterior\b|салон|кожа|кожен|leather|алкантар|alkantar|велур|velours|стелки|floor\s*mats|седалк|\bseat|лумбал|lumbar|подгрев|отопляем|обдухван|вентилац|масаж|памет|\bmemory\b|isofix|изофикс|подлакът|поставки\s+за\s+чаш|cup\s*hold|педали|волан|мултиволан|steering|табло|арматурн|бордови\s*компют|тахометър|virtual|head[\-\s]?up|\bhud\b|хед[\-\s]?ъп|навигац|\bnavi\b|мултимеди|екран|дисплей|carplay|android|app[\-\s]?connect|bluetooth|usb|aux|cd\/dvd|твърд\s+диск|радио|dab\+|аудио|\baudio\b|озвуч|infinity|bose|burmester|harman|bowers|meridian|bang|гласово\s+управлени|климатик|климатроник|air\s+condition|зонов|йонизатор|амбиент|ambient|вътрешно\s+огледало|огледало\s+за\s+обратно|mirror\s+with\s+automatic|fine[\-\s]?wood|махагон|таван|щора|sun[\-\s]?blind|багажното\s+отделение|съхранение|скоростна\s+кутия|скоростна|gearbox|автомат|automatic|\bdsg\b|tiptronic|\bf1\b|камер[аи]|camera|surround\s+view|дистроник|distronic|пътни\s+ленти|lane\s+assist|side\s+ass|blind\s+spot|мъртва\s+зона|безключов|keyless|start\s*\/\s*stop|старт[\s\/]*стоп|\beco\b|въздушн[аи]\s+възглавниц|airbag|аварийно\s+спиране|remote\s+control|прагове|смартфон|индуктивн|пожарогасител/i;
 
 const EXPLICIT_EXTERIOR_RX =
   /фаров|\bled\b|matrix|ксенон|xenon|биксенон|лазер|laser|стоп|дневни\s+светлини|leaving\s+home|coming\s+home|светлини\s+при\s+изход|джант|алуминиев|гуми|tyres|runflat|спирач|керамич|керамик|pccb|brembo|панорам|шибедах|спойлер|теглич|ремарке|парктроник|\bpdc\b|сензори\s+за\s+паркиран|4x4|4matic|xdrive|quattro|4motion|awd|\bamg\b|m[\s\-]*pack|mpack|m[\s\-]*sport|opc|s[\-\s]?line|competition|нощен\s+пакет|окачван|suspension|airmatic|pasm|металик|метален|перлен|боя|shadow\s+line|преден\s+капак|резервоар|цифрово\s+осветление/i;
@@ -216,6 +217,28 @@ export function categorizeExtras(allExtras: string[]): {
     exteriorExtras: exteriorExtras.slice(0, 18),
     interiorExtras: interiorExtras.slice(0, 22),
   };
+}
+
+/**
+ * Single source of truth for which extras a narration may speak about: ONLY the extras that are
+ * written in the ad description. Structured/scraped extras lists are used solely as a last-resort
+ * fallback when the description contains no recognizable equipment at all.
+ */
+export function categorizeExtrasFromListing(
+  car: Partial<Pick<CarListing, "description" | "extras" | "exteriorExtras" | "interiorExtras" | "title">> & {
+    specs?: Partial<CarListing["specs"]>;
+  },
+): { exteriorExtras: string[]; interiorExtras: string[] } {
+  const brandWords = [car.specs?.make || "", String(car.title || "").split(/[\s/]+/)[0] || ""];
+  const fromDescription = categorizeExtras(extractExtrasFromDescription(car.description, 60, brandWords));
+  if (fromDescription.exteriorExtras.length + fromDescription.interiorExtras.length > 0) {
+    return fromDescription;
+  }
+  return categorizeExtras([
+    ...(car.exteriorExtras || []),
+    ...(car.interiorExtras || []),
+    ...(car.extras || []),
+  ]);
 }
 
 export function detectZoneFromBulgarianText(
@@ -2563,6 +2586,10 @@ export function cleanShortExtra(extra: string): string {
   return clean;
 }
 
+/** Everyday equipment every car has — spoken only after the car's distinctive extras. */
+const COMMON_EXTRA_RX =
+  /^(?:abs|esp|asr|bas|ebd|eds|климатик|клима|ел\.?\s*стъкла|електрически\s+стъкла|електрически\s+огледала|централно\s+заключване|ц\.?\s*з\.?|круиз\s+контрол|сервоуправление|bluetooth|usb|aux|радио|cd|мултиволан|борд\w*\s+компютър|ел\.?\s*огледала|isofix|airbag|въздушни\s+възглавници)$/i;
+
 function selectSpokenHighlights(
   items: string[],
   maxLen: number,
@@ -2570,7 +2597,12 @@ function selectSpokenHighlights(
   preferredShotTags?: Set<PhotoShotTag>,
   zone: PhotoZone = "exterior",
 ): string[] {
-  const candidates: Array<{ clean: string; hasPhotoMatch: boolean; order: number }> = [];
+  const candidates: Array<{
+    clean: string;
+    hasPhotoMatch: boolean;
+    isCommon: boolean;
+    order: number;
+  }> = [];
   const seenConcepts = new Set<string>();
   for (let i = 0; i < items.length; i++) {
     const rawItem = String(items[i] || "").trim();
@@ -2589,11 +2621,17 @@ function selectSpokenHighlights(
         feat.featureKey !== null &&
         preferredShotTags.has(feat.preferredTags[0]);
     }
-    candidates.push({ clean, hasPhotoMatch, order: candidates.length });
+    candidates.push({
+      clean,
+      hasPhotoMatch,
+      isCommon: COMMON_EXTRA_RX.test(clean),
+      order: candidates.length,
+    });
   }
 
   candidates.sort((a, b) => {
     if (a.hasPhotoMatch !== b.hasPhotoMatch) return a.hasPhotoMatch ? -1 : 1;
+    if (a.isCommon !== b.isCommon) return a.isCommon ? 1 : -1;
     return a.order - b.order;
   });
 
@@ -3308,10 +3346,7 @@ export function buildBulgarianScriptWithMeta(
 
   const rng = makeSeededRng(seed);
   // Defensively re-categorize both exterior & interior arrays so zero leaks happen even on older cached data
-  const cleanCat = categorizeExtras([
-    ...(car.exteriorExtras || []),
-    ...(car.interiorExtras || []),
-  ]);
+  const cleanCat = categorizeExtrasFromListing(car);
 
   const clipGrounded = analyzedClips
     ? resolveClipGroundedFeaturesForScript(
@@ -3717,11 +3752,7 @@ export function buildGeminiBulgarianScriptPrompt(
         ? analyzedClips!.map((c) => c.shotLabelBg).join(" → ")
         : "";
   const uniqueNonce = Math.random().toString(36).slice(2, 8).toUpperCase();
-  const cleanCat = categorizeExtras([
-    ...(car.exteriorExtras || []),
-    ...(car.interiorExtras || []),
-    ...(car.extras || []),
-  ]);
+  const cleanCat = categorizeExtrasFromListing(car);
   const exactColor = resolveExactSpokenCarColorBg(car);
 
   const clipGrounded = hasAnalyzedClips
@@ -3808,15 +3839,15 @@ export function buildGeminiBulgarianScriptPrompt(
 
   const extFeaturesPromptLine = clipGrounded
     ? hasExteriorScene
-      ? `Външни екстри от обявата и клиповете, КОИТО РЕАЛНО СЕ ВИЖДАТ В АНАЛИЗИРАНИТЕ КЛИПОВЕ (екстериор): ${cleanExtFeatures.join(", ") || "външната визия и силуетът на автомобила"}`
+      ? `Външни екстри ОТ ОПИСАНИЕТО на обявата, КОИТО РЕАЛНО СЕ ВИЖДАТ В АНАЛИЗИРАНИТЕ КЛИПОВЕ (екстериор): ${cleanExtFeatures.join(", ") || "външната визия и силуетът на автомобила"}`
       : `Външни екстри (екстериор): НЯМА качени външни клипове — НЕ описвай екстериора, джантите или фаровете!`
-    : `Ключови външни екстри (екстериор — подредени с приоритет на сниманите детайли): ${cleanExtFeatures.join(", ") || "спортен силует и оригинални джанти"}`;
+    : `Ключови външни екстри ОТ ОПИСАНИЕТО (екстериор — подредени с приоритет на сниманите детайли): ${cleanExtFeatures.join(", ") || "в описанието няма изброени външни екстри — НЕ измисляй такива"}`;
 
   const intFeaturesPromptLine = clipGrounded
     ? hasInteriorScene
-      ? `Вътрешни екстри от обявата и клиповете, КОИТО РЕАЛНО СЕ ВИЖДАТ В АНАЛИЗИРАНИТЕ КЛИПОВЕ (интериор): ${cleanIntFeatures.join(", ") || "комфортният салон и таблото"}`
+      ? `Вътрешни екстри ОТ ОПИСАНИЕТО на обявата, КОИТО РЕАЛНО СЕ ВИЖДАТ В АНАЛИЗИРАНИТЕ КЛИПОВЕ (интериор): ${cleanIntFeatures.join(", ") || "комфортният салон и таблото"}`
       : `Вътрешни екстри (интериор): НЯМА качени интериорни клипове — НЕ пиши сцена за интериора и НЕ казвай „Влизаме вътре в салона“!`
-    : `Ключови вътрешни екстри (интериор — подредени с приоритет на сниманите детайли): ${cleanIntFeatures.join(", ") || "комфортен салон, мултиволан и мултимедия"}`;
+    : `Ключови вътрешни екстри ОТ ОПИСАНИЕТО (интериор — подредени с приоритет на сниманите детайли): ${cleanIntFeatures.join(", ") || "в описанието няма изброени вътрешни екстри — НЕ измисляй такива"}`;
 
   const analyzedClipsSection = hasAnalyzedClips
     ? `АНАЛИЗИРАНИ КЛИПОВЕ В ТОЧЕН РЕД НА ПОКАЗВАНЕ (${analyzedClips!.length} клипа, ~${clipGrounded!.summary.totalVisualDurationSec} сек. видео — ГЕНЕРИРАЙ СЦЕНАРИЯ СТРОГО ПО ТЯХ):
@@ -3895,6 +3926,11 @@ ${jsonSchemaBlock}${clipDirectorRulesBlock}
 0в) Използвай 3-4 различни факта от описанието (ако има толкова), разпределени по сцените, и ги преразкажи точно: НЕ прехвърляй факт върху друг елемент (напр. „нови гуми“ не е свойство на джантите, „нов ангренаж“ не е екстра на салона).
 0г) Имената на марките и моделите пиши така, както са в заглавието (BMW, Mercedes-Benz, Audi) — НЕ ги транскрибирай на кирилица („БМВ“, „Мерцедес“ са забранени).
 0б) НЕ измисляй факти, които не са в данните или описанието. Не използвай шаблонни фрази, общи за всички коли; всяко изречение трябва да носи информация за конкретния автомобил.
+УНИКАЛНОСТ НА АВТОМОБИЛА (НАЙ-ВАЖНОТО ПРАВИЛО):
+- ВСЯКА информация (екстри, оборудване, история, състояние, сервиз, собственик, ремонти) се взима САМО от „Пълно описание от обявата“ по-горе. Не използвай нищо друго и не добавяй „типични“ екстри за модела или марката.
+- Изборът на екстри: първо назови УНИКАЛНИТЕ и редките за ТАЗИ кола (напр. Burmester, Head-Up, панорама, керамични спирачки, 4Matic, пакети, специфични джанти), чак след това обичайните. Не губи време за стандартни неща като климатик, ABS, ESP, ел. стъкла, централно заключване.
+- Ако нещо не е написано в описанието — не го споменавай, дори да е стандартно за модела.
+
 МАКС ПРО КОПИРАЙТИНГ (ЗАДЪЛЖИТЕЛНО КАЧЕСТВО НА ТЕКСТА):
 А) ХУК В ПЪРВИТЕ 2 СЕКУНДИ: първото изречение е кратко (до ~12 думи), спира скрола с любопитство, емоция или конкретна изгода — без „Здравейте“, „Представяме ви“ и подобни встъпления.
 Б) РИТЪМ: смесвай къси и средни изречения; никога три дълги изречения подред. Говори като уверен жив водещ, не като каталог — звучи човешки, не четено от списък.

@@ -13,6 +13,7 @@ import {
 import {
   buildBulgarianScriptWithMeta,
   categorizeExtras,
+  categorizeExtrasFromListing,
   cleanShortExtra,
   detectVisualFeatureFromText,
   detectZoneFromBulgarianText,
@@ -6625,7 +6626,7 @@ export function buildListingAutoScript(
 
   // Collect visual interior features recognized in the videos + interior extras from the listing
   const visualInteriorFeatures = Array.from(visualInteriorSet);
-  const categorized = categorizeExtras(car?.extras || []);
+  const categorized = categorizeExtrasFromListing(car || {});
   const extExtras = categorized.exteriorExtras
     .map((e) => cleanShortExtra(e))
     .filter((e) => e.length >= 3 && e.length <= 44 && !FORBIDDEN_SPOKEN_PAINT_JARGON_RX.test(e))

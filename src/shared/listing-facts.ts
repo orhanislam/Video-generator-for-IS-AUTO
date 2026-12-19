@@ -126,6 +126,56 @@ export function extractListingFacts(
   return facts;
 }
 
+/**
+ * Pulls the car's equipment/extras ONLY from the free-text ad description (never from scraped
+ * structured lists). Splits equipment dumps ("Burmester, Head-Up, 360 камери; панорама") into
+ * short items and drops contact info, prices, sales boilerplate and full sentences.
+ */
+export function extractExtrasFromDescription(
+  description: string | undefined | null,
+  maxItems = 40,
+  brandWords: ReadonlyArray<string> = [],
+): string[] {
+  const brands = brandWords.map((b) => b.trim().toLowerCase()).filter((b) => b.length >= 2);
+  const cleaned = stripNoise(String(description || ""));
+  if (cleaned.trim().length < 6) return [];
+  const items: string[] = [];
+  const seen = new Set<string>();
+  const lines = cleaned.split(/\n+|(?<=[.!?])\s+|\s[-–—*•]\s|\s\|\s/u);
+  for (const line of lines) {
+    const l = line
+      .trim()
+      .replace(
+        /^(?:допълнително\s+оборудване|допълнителни\s+екстри|оборудване|екстри|комплектация|extras?)\s*[:\-–]\s*/iu,
+        "",
+      );
+    if (!l || BOILERPLATE_RX.test(l)) continue;
+    for (const part of l.split(/\s*[,;•·|+]\s*|\s+и\s+(?=[\p{L}\d]{3,}\s)/u)) {
+      let item = part
+        .replace(/^[\s\-–—*•·.:;,!?)]+/u, "")
+        .replace(/[\s\-–—:;,.!?]+$/u, "")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (item.length < 3 || item.length > 58) continue;
+      const words = item.split(/\s+/).length;
+      if (words > 7) continue; // full sentences are handled by extractListingFacts
+      if (BOILERPLATE_RX.test(item)) continue;
+      const lowered = item.toLowerCase();
+      if (brands.some((b) => lowered.startsWith(b))) continue; // model name, not an extra
+      if (/^\d+$/.test(item) || /^[\d\s.,/-]+$/.test(item)) continue;
+      const letters = item.replace(/[^\p{L}]/gu, "");
+      if (letters.length < 3) continue;
+      if (letters.length >= 8 && letters === letters.toUpperCase()) item = item.toLowerCase();
+      const key = item.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      items.push(item);
+      if (items.length >= maxItems) return items;
+    }
+  }
+  return items;
+}
+
 const FACT_CONNECTORS_BG = [
   "Важна подробност: ",
   "Особено ценно: ",
