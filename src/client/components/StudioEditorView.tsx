@@ -91,8 +91,19 @@ import {
 import { clearPendingRenderCheckpoint } from "../rendered-videos-store";
 import { downloadMediaSafely } from "../video-download";
 import { CapCutClassicBanner, useStudioUiMode } from "./CapCutEditorShell";
+import {
+  OverlayLayoutControls,
+  StageOverlayDragLayer,
+  type StageDragHandleItem,
+} from "./OverlayLayoutControls";
 import { PhotoCapCutStudio } from "./PhotoCapCutStudio";
 import { PhotoStudioTimeline } from "./PhotoStudioTimeline";
+import {
+  DEFAULT_PHOTO_OVERLAY_LAYOUT,
+  normalizeVideoOverlayLayout,
+  resolvePhotoVideoOverlayLayout,
+  type VideoOverlayLayoutConfig,
+} from "../../shared/video-overlay-layout";
 
 const EXTERIOR_SHOT_TAG_OPTIONS: Array<{ tag: PhotoShotTag; shortBg: string }> = (
   Object.entries(PHOTO_SHOT_LABELS_BG) as Array<[PhotoShotTag, string]>
@@ -198,6 +209,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     settings.elevenLabsVoiceId || "pNInz6obpgDQGcFmaJgB",
   );
   const [branding, setBranding] = useState<BrandingConfig>(settings.branding);
+  const [classicDragLayoutMode, setClassicDragLayoutMode] = useState(false);
 
   const [apiKeyDraft, setApiKeyDraft] = useState("");
   const [editingApiKey, setEditingApiKey] = useState(false);
@@ -1691,6 +1703,114 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     );
   }
 
+  const classicShortTitle = car.title.split("/").slice(0, 2).join(" • ").trim();
+  const classicSpecsLine = [
+    car.specs.year ? `${car.specs.year} г.` : "",
+    car.specs.powerHp ? `${car.specs.powerHp} к.с.` : "",
+    car.specs.fuel || "",
+    car.specs.transmission === "Автоматична" ? "Автоматик" : car.specs.transmission || "",
+  ]
+    .filter(Boolean)
+    .join(" • ");
+  const classicBgAddress = (branding.cityAndAddress || "").replace(/Varna/gi, "Варна");
+  const classicStageW = aspectRatio === "9:16" ? 1080 : 1920;
+  const classicStageH = aspectRatio === "9:16" ? 1920 : 1080;
+  const classicNormOverlay = normalizeVideoOverlayLayout(
+    branding.overlayLayout,
+    DEFAULT_PHOTO_OVERLAY_LAYOUT,
+  );
+  const classicHasPriceRow = Boolean(
+    (branding.showPriceBadge && monitorLeasingQuote.priceBadgeText) || branding.phone,
+  );
+  const classicHasLeaseRow = Boolean(
+    branding.showLeasingBar !== false && monitorLeasingQuote.hasPrice,
+  );
+  const classicPriceEstH =
+    (classicHasPriceRow ? 64 : 0) +
+    (classicHasPriceRow && classicHasLeaseRow ? 8 : 0) +
+    (classicHasLeaseRow ? 124 : 0);
+  const classicTitleEstH =
+    60 +
+    (classicShortTitle.length > 26 ? 90 : 45) +
+    (branding.showSpecsBar && classicSpecsLine ? 46 : 6);
+  const classicResolvedLayout = resolvePhotoVideoOverlayLayout({
+    W: classicStageW,
+    H: classicStageH,
+    aspectRatio,
+    framingMode,
+    layout: branding.overlayLayout,
+    titleBlockHeightPx: aspectRatio === "9:16" ? classicTitleEstH : undefined,
+    priceBlockHeightPx: aspectRatio === "9:16" ? classicPriceEstH : undefined,
+    subtitleBlockHeightPx: branding.showSubtitles ? 152 : 0,
+  });
+  const classicEffCinemaStage =
+    aspectRatio === "16:9" || classicResolvedLayout.effectiveFramingMode === "cinema_stage";
+  const classicUpdateOverlayLayout = (patch: Partial<VideoOverlayLayoutConfig>) => {
+    const merged = normalizeVideoOverlayLayout(
+      { ...(branding.overlayLayout || {}), ...patch },
+      DEFAULT_PHOTO_OVERLAY_LAYOUT,
+    );
+    updateBrandingAndPersist({ overlayLayout: merged });
+    if (patch.carVisibilityMode === "car_stage") {
+      setFramingMode("cinema_stage");
+    } else if (patch.carVisibilityMode === "full_bleed") {
+      setFramingMode("full_bleed_pan");
+    }
+  };
+  const classicDragHandles: StageDragHandleItem[] = [
+    {
+      id: "title",
+      label: "Писания / Заглавие",
+      yPct: (classicResolvedLayout.titleBlock.topY / classicStageH) * 100,
+      centerXPct: (classicResolvedLayout.titleBlock.centerX / classicStageW) * 100,
+      offsetXPct: classicNormOverlay.titleOffsetXPct,
+      widthPct: Math.min(84, (classicResolvedLayout.titleBlock.width / classicStageW) * 100),
+      heightPct: Math.max(7, (classicResolvedLayout.titleBlock.height / classicStageH) * 100),
+      color: "#3b82f6",
+    },
+    {
+      id: "car",
+      label: "Кола (Нагоре/Надолу)",
+      yPct:
+        ((classicResolvedLayout.carStage.topY + classicResolvedLayout.carStage.height * 0.36) /
+          classicStageH) *
+        100,
+      centerXPct: 50,
+      offsetXPct: 0,
+      widthPct: 50,
+      heightPct: 11,
+      color: "#0ea5e9",
+    },
+    ...(branding.showPriceBadge || branding.showLeasingBar !== false
+      ? [
+          {
+            id: "price" as const,
+            label: "Цени & Лизинг",
+            yPct: (classicResolvedLayout.priceBlock.topY / classicStageH) * 100,
+            centerXPct: (classicResolvedLayout.priceBlock.centerX / classicStageW) * 100,
+            offsetXPct: classicNormOverlay.priceOffsetXPct,
+            widthPct: Math.min(78, (classicResolvedLayout.priceBlock.width / classicStageW) * 100),
+            heightPct: Math.max(7.5, (classicResolvedLayout.priceBlock.height / classicStageH) * 100),
+            color: "#e62e3d",
+          },
+        ]
+      : []),
+    ...(branding.showSubtitles
+      ? [
+          {
+            id: "subtitle" as const,
+            label: "Субтитри",
+            yPct: (classicResolvedLayout.subtitleBlock.topY / classicStageH) * 100,
+            centerXPct: (classicResolvedLayout.subtitleBlock.centerX / classicStageW) * 100,
+            offsetXPct: classicNormOverlay.subtitleOffsetXPct,
+            widthPct: Math.min(74, (classicResolvedLayout.subtitleBlock.width / classicStageW) * 100),
+            heightPct: 7.5,
+            color: "#eab308",
+          },
+        ]
+      : []),
+  ];
+
   return (
     <>
       <CapCutClassicBanner
@@ -2664,65 +2784,107 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
               ) : activeMonitorSlot && activeMonitorPhotoSrc ? (
                 <div
                   className={`live-stage-monitor ${
-                    aspectRatio === "9:16" && framingMode === "cinema_stage"
-                      ? "cinema-stage"
-                      : "full-bleed"
+                    classicEffCinemaStage ? "cinema-stage" : "full-bleed"
                   }`}
                 >
-                  {aspectRatio === "9:16" && framingMode === "cinema_stage" && (
+                  {classicEffCinemaStage ? (
+                    <>
+                      <img
+                        src={activeMonitorPhotoSrc}
+                        alt=""
+                        className="live-stage-blur-bg"
+                        aria-hidden="true"
+                      />
+                      <div
+                        className="live-stage-car-window with-frame"
+                        style={{
+                          left: `${((classicResolvedLayout.carStage.leftX / classicStageW) * 100).toFixed(2)}%`,
+                          top: `${((classicResolvedLayout.carStage.topY / classicStageH) * 100).toFixed(2)}%`,
+                          width: `${((classicResolvedLayout.carStage.width / classicStageW) * 100).toFixed(2)}%`,
+                          height: `${((classicResolvedLayout.carStage.height / classicStageH) * 100).toFixed(2)}%`,
+                        }}
+                      >
+                        <img
+                          src={activeMonitorPhotoSrc}
+                          alt={activeMonitorBadgeText}
+                          style={{
+                            transform: `scale(${monitorKenBurnsScale.toFixed(4)})`,
+                          }}
+                        />
+                      </div>
+                    </>
+                  ) : (
                     <img
                       src={activeMonitorPhotoSrc}
-                      alt=""
-                      className="live-stage-blur-bg"
-                      aria-hidden="true"
+                      alt={activeMonitorBadgeText}
+                      className="live-stage-photo"
+                      style={{
+                        transform: `translateY(${classicNormOverlay.carOffsetYPct.toFixed(1)}%) scale(${(
+                          monitorKenBurnsScale * Math.max(1, classicNormOverlay.carScale)
+                        ).toFixed(4)})`,
+                      }}
                     />
                   )}
-                  <img
-                    src={activeMonitorPhotoSrc}
-                    alt={activeMonitorBadgeText}
-                    className="live-stage-photo"
-                    style={{
-                      transform: `scale(${monitorKenBurnsScale.toFixed(4)})`,
-                    }}
-                  />
                   <div className="live-stage-vignette" />
 
-                  {/* Top HUD Row: Brand/Price (left) & Exact Zone/Detail Badge (right) */}
-                  <div className="live-stage-top-hud">
-                    <div className="live-stage-brand-col">
-                      <span className="live-stage-brand-pill">IS AUTO ВАРНА</span>
-                      {branding.showPriceBadge && monitorLeasingQuote.priceBadgeText && (
-                        <span className="live-stage-price-pill">
-                          {monitorLeasingQuote.priceBadgeText}
+                  {/* Writings / Title & Specs Block (positioned 1:1 with classicResolvedLayout.titleBlock) */}
+                  <div
+                    className="live-stage-top-hud is-wysiwyg"
+                    style={{
+                      top: `${((classicResolvedLayout.titleBlock.topY / classicStageH) * 100).toFixed(2)}%`,
+                      left: `${((classicResolvedLayout.titleBlock.leftX / classicStageW) * 100).toFixed(2)}%`,
+                      right: `${(((classicStageW - classicResolvedLayout.titleBlock.rightX) / classicStageW) * 100).toFixed(2)}%`,
+                    }}
+                  >
+                    <div className="live-stage-top-row">
+                      <div className="live-stage-brand-col">
+                        <span className="live-stage-brand-pill">IS AUTO ВАРНА</span>
+                        {aspectRatio === "16:9" &&
+                          branding.showPriceBadge &&
+                          monitorLeasingQuote.priceBadgeText && (
+                            <span className="live-stage-price-pill">
+                              {monitorLeasingQuote.priceBadgeText}
+                            </span>
+                          )}
+                      </div>
+                      {branding.showZoneIndicator && activeMonitorBadgeText && (
+                        <span
+                          className={`live-stage-zone-pill ${activeMonitorSlot.zone}`}
+                          title="Точен индикатор горе вдясно (променете от таймлайна)"
+                        >
+                          {activeMonitorBadgeText}
                         </span>
                       )}
                     </div>
-                    {branding.showZoneIndicator && activeMonitorBadgeText && (
-                      <span
-                        className={`live-stage-zone-pill ${activeMonitorSlot.zone}`}
-                        title="Точен индикатор горе вдясно (променете от таймлайна)"
-                      >
-                        {activeMonitorBadgeText}
-                      </span>
+                    {classicShortTitle && (
+                      <div className="live-stage-car-title">{classicShortTitle}</div>
+                    )}
+                    {aspectRatio === "9:16" && branding.showSpecsBar && classicSpecsLine && (
+                      <div className="live-stage-specs-pill">{classicSpecsLine}</div>
                     )}
                   </div>
 
-                  {/* Bottom HUD: Dynamic Karaoke Subtitles + Leasing Strip */}
-                  <div className="live-stage-bottom-hud">
-                    {branding.showSubtitles && activeSubtitlePhrase && (
-                      <div className="live-stage-subtitles">
-                        {activeSubtitlePhrase.words.map((w, wi) => {
-                          const isSpokenNow =
-                            timelineTimeSec >= w.start - 0.04 && timelineTimeSec <= w.end + 0.08;
-                          return (
-                            <span
-                              key={`${w.start}_${wi}`}
-                              className={isSpokenNow ? "live-sub-word active" : "live-sub-word"}
-                            >
-                              {w.word}
-                            </span>
-                          );
-                        })}
+                  {/* Price, Contact & Leasing Block (positioned Above or Below Car) */}
+                  <div
+                    className="live-stage-bottom-hud"
+                    style={{
+                      top: `${((classicResolvedLayout.priceBlock.topY / classicStageH) * 100).toFixed(2)}%`,
+                      bottom: "auto",
+                      left: `${((classicResolvedLayout.priceBlock.leftX / classicStageW) * 100).toFixed(2)}%`,
+                      right: `${(((classicStageW - classicResolvedLayout.priceBlock.rightX) / classicStageW) * 100).toFixed(2)}%`,
+                    }}
+                  >
+                    {aspectRatio === "9:16" && (
+                      <div className="live-stage-offer-row">
+                        {branding.showPriceBadge && monitorLeasingQuote.priceBadgeText && (
+                          <span className="live-stage-crimson-price">
+                            {monitorLeasingQuote.priceBadgeText}
+                          </span>
+                        )}
+                        <span className="live-stage-contact-pill">
+                          <strong>{branding.phone}</strong>
+                          <span>{classicBgAddress}</span>
+                        </span>
                       </div>
                     )}
 
@@ -2732,7 +2894,64 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                         <strong>• {monitorLeasingQuote.monthlyValueText}</strong>
                       </div>
                     )}
+
+                    {aspectRatio === "16:9" && (
+                      <div className="live-stage-specs-pill">
+                        {[
+                          branding.showSpecsBar ? classicSpecsLine : "",
+                          `${branding.phone} • ${classicBgAddress}`,
+                        ]
+                          .filter(Boolean)
+                          .join("  |  ")}
+                      </div>
+                    )}
                   </div>
+
+                  {/* Dynamic Karaoke Subtitles Block (positioned Above or Below Car) */}
+                  {branding.showSubtitles && (activeSubtitlePhrase || classicDragLayoutMode) && (
+                    <div
+                      style={{
+                        position: "absolute",
+                        zIndex: 5,
+                        pointerEvents: "none",
+                        top: `${((classicResolvedLayout.subtitleBlock.topY / classicStageH) * 100).toFixed(2)}%`,
+                        left: `${((classicResolvedLayout.subtitleBlock.leftX / classicStageW) * 100).toFixed(2)}%`,
+                        width: `${((classicResolvedLayout.subtitleBlock.width / classicStageW) * 100).toFixed(2)}%`,
+                        display: "flex",
+                        justifyContent: "center",
+                      }}
+                    >
+                      <div className="live-stage-subtitles">
+                        {activeSubtitlePhrase ? (
+                          activeSubtitlePhrase.words.map((w, wi) => {
+                            const isSpokenNow =
+                              timelineTimeSec >= w.start - 0.04 && timelineTimeSec <= w.end + 0.08;
+                            return (
+                              <span
+                                key={`${w.start}_${wi}`}
+                                className={isSpokenNow ? "live-sub-word active" : "live-sub-word"}
+                              >
+                                {w.word}
+                              </span>
+                            );
+                          })
+                        ) : (
+                          <>
+                            <span className="live-sub-word active">ПОЗИЦИЯ</span>
+                            <span className="live-sub-word">НА</span>
+                            <span className="live-sub-word">СУБТИТРИТЕ</span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  <StageOverlayDragLayer
+                    active={classicDragLayoutMode}
+                    handles={classicDragHandles}
+                    carOffsetYPct={classicNormOverlay.carOffsetYPct}
+                    onUpdateLayout={classicUpdateOverlayLayout}
+                  />
                 </div>
               ) : (
                 <div style={{ padding: 24, textAlign: "center", color: "var(--text-muted)" }}>
@@ -2756,6 +2975,14 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                 >
                   {timelinePlaying ? <Pause size={13} /> : <Play size={13} />}
                   {timelinePlaying ? "Пауза" : "Пусни"}
+                </button>
+                <button
+                  type="button"
+                  className={`btn ${classicDragLayoutMode ? "btn-primary" : "btn-secondary"} btn-sm`}
+                  onClick={() => setClassicDragLayoutMode((v) => !v)}
+                  title="Мести с пръст или мишка писанията, цените, субтитрите и колата директно върху екрана"
+                >
+                  ✋ {classicDragLayoutMode ? "Готово" : "Позиции"}
                 </button>
                 <div style={{ display: "inline-flex", gap: 4, alignItems: "center" }}>
                   <button
@@ -3191,6 +3418,16 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                 <span>Точен индикатор ЕКСТЕРИОР / ИНТЕРИОР горе вдясно</span>
               </label>
             </div>
+
+            <OverlayLayoutControls
+              value={branding.overlayLayout}
+              defaultLayout={DEFAULT_PHOTO_OVERLAY_LAYOUT}
+              onChange={classicUpdateOverlayLayout}
+              onReset={() => classicUpdateOverlayLayout({ ...DEFAULT_PHOTO_OVERLAY_LAYOUT })}
+              dragModeActive={classicDragLayoutMode}
+              onToggleDragMode={() => setClassicDragLayoutMode((v) => !v)}
+              compact
+            />
 
             {/* Salafi Halal Natural SFX & Natural Ambience Controls (100% Zero Music) */}
             <div

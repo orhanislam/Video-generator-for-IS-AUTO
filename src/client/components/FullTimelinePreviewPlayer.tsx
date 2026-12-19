@@ -56,7 +56,18 @@ import {
   solveSegmentStabilizationFromRaw,
   type ClipStabilizationTrajectory,
 } from "../video-stabilizer-client";
+import { calculateCarLeasingQuote } from "../../shared/leasing-calculator";
+import {
+  DEFAULT_CLIP_OVERLAY_LAYOUT,
+  normalizeVideoOverlayLayout,
+  resolveClipDirectorOverlayLayout,
+  type VideoOverlayLayoutConfig,
+} from "../../shared/video-overlay-layout";
 import { TikTokSafeZoneOverlay, useTikTokSafeZoneGuide } from "./CapCutEditorShell";
+import {
+  StageOverlayDragLayer,
+  type StageDragHandleItem,
+} from "./OverlayLayoutControls";
 
 export interface FullNarrationBundle {
   audioBuffer: AudioBuffer;
@@ -82,6 +93,7 @@ export interface FullTimelinePreviewPlayerProps {
   subtitlesEnabled: boolean;
   brandingEnabled: boolean;
   proEdit?: Partial<ProEditConfig> | null;
+  onUpdateProEdit?: React.Dispatch<React.SetStateAction<ProEditConfig>>;
   /** Pre-synthesized narration bundle if already cached (avoids 0ms wait and keeps timeline 1:1 with TTS). */
   initialNarrationBundle?: FullNarrationBundle | null;
   onLoadFullNarration: () => Promise<FullNarrationBundle | null>;
@@ -248,6 +260,7 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
   subtitlesEnabled,
   brandingEnabled,
   proEdit,
+  onUpdateProEdit,
   initialNarrationBundle = null,
   onLoadFullNarration,
   onEditShotRow,
@@ -255,6 +268,30 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
   onClose,
 }) => {
   const effProEdit = useMemo(() => normalizeProEditConfig(proEdit), [proEdit]);
+  const [dragLayoutMode, setDragLayoutMode] = useState(false);
+  const normOverlayLayout = useMemo(
+    () => normalizeVideoOverlayLayout(effProEdit.overlayLayout, DEFAULT_CLIP_OVERLAY_LAYOUT),
+    [effProEdit.overlayLayout],
+  );
+  const resolvedClipLayout = useMemo(
+    () => resolveClipDirectorOverlayLayout(effProEdit.overlayLayout, 1080, 1920),
+    [effProEdit.overlayLayout],
+  );
+  const updateOverlayLayout = useCallback(
+    (patch: Partial<VideoOverlayLayoutConfig>) => {
+      if (!onUpdateProEdit) return;
+      onUpdateProEdit((prev) =>
+        normalizeProEditConfig({
+          ...prev,
+          overlayLayout: {
+            ...(prev.overlayLayout || DEFAULT_CLIP_OVERLAY_LAYOUT),
+            ...patch,
+          },
+        }),
+      );
+    },
+    [onUpdateProEdit],
+  );
   const [liveStabEnabled, setLiveStabEnabled] = useState(
     () => normalizeProEditConfig(proEdit).stabilizationMode !== "off",
   );
@@ -1673,8 +1710,98 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
   }, [applyLiveVideoTransformToDom, currentTime]);
 
   const videoObjectPos = activeSeg
-    ? `${Math.round(clamp(activeSeg.cropXRatio ?? 0.5, 0.1, 0.9) * 100)}% ${Math.round(clamp(activeSeg.cropYRatio ?? 0.52, 0.2, 0.8) * 100)}%`
+    ? `${Math.round(clamp(activeSeg.cropXRatio ?? 0.5, 0.1, 0.9) * 100)}% ${Math.round(
+        clamp((activeSeg.cropYRatio ?? 0.52) - normOverlayLayout.carOffsetYPct / 100, 0.08, 0.92) *
+          100,
+      )}%`
     : "50% 50%";
+
+  const effCarStageMode =
+    normOverlayLayout.carVisibilityMode === "car_stage" ||
+    (normOverlayLayout.carVisibilityMode === "auto" && activeSeg?.framing === "blur_bg");
+  const isVerticalSourceClip = activeSeg?.framing !== "blur_bg";
+  const videoFitMode: React.CSSProperties["objectFit"] = effCarStageMode
+    ? normOverlayLayout.carVisibilityMode === "car_stage" && isVerticalSourceClip
+      ? "cover"
+      : "contain"
+    : "cover";
+
+  const leasingQuote = useMemo(() => {
+    if (customPriceEur > 0) {
+      return calculateCarLeasingQuote({
+        ...(selectedCar || ({} as CarListing)),
+        priceEur: customPriceEur,
+        priceText: `${Math.round(customPriceEur).toLocaleString("bg-BG")} €`,
+      } as CarListing);
+    }
+    return selectedCar ? calculateCarLeasingQuote(selectedCar) : null;
+  }, [customPriceEur, selectedCar]);
+
+  const playerDragHandles = useMemo<StageDragHandleItem[]>(() => {
+    const items: StageDragHandleItem[] = [
+      {
+        id: "car",
+        label: "Кола (Нагоре/Надолу)",
+        yPct:
+          ((resolvedClipLayout.carStage.topY + resolvedClipLayout.carStage.height * 0.38) / 1920) *
+          100,
+        centerXPct: 50,
+        offsetXPct: 0,
+        widthPct: 50,
+        heightPct: 11,
+        color: "#0ea5e9",
+      },
+    ];
+    if (brandingEnabled || zoneIndicatorEnabled) {
+      items.push({
+        id: "title",
+        label: "Писания / Заглавие",
+        yPct: (resolvedClipLayout.titleAnchor.topY / 1920) * 100,
+        centerXPct:
+          ((resolvedClipLayout.titleAnchor.leftX + resolvedClipLayout.titleAnchor.maxWidth * 0.5) /
+            1080) *
+          100,
+        offsetXPct: normOverlayLayout.titleOffsetXPct,
+        widthPct: Math.min(82, (resolvedClipLayout.titleAnchor.maxWidth / 1080) * 100),
+        heightPct: 7.5,
+        color: "#3b82f6",
+      });
+    }
+    if (brandingEnabled) {
+      items.push({
+        id: "price",
+        label: "Цени & Лизинг",
+        yPct: (resolvedClipLayout.priceAnchor.topY / 1920) * 100,
+        centerXPct:
+          ((resolvedClipLayout.priceAnchor.leftX + resolvedClipLayout.priceAnchor.maxWidth * 0.5) /
+            1080) *
+          100,
+        offsetXPct: normOverlayLayout.priceOffsetXPct,
+        widthPct: Math.min(76, (resolvedClipLayout.priceAnchor.maxWidth / 1080) * 100),
+        heightPct: 8,
+        color: "#e62e3d",
+      });
+    }
+    if (subtitlesEnabled) {
+      items.push({
+        id: "subtitle",
+        label: "Субтитри",
+        yPct: Math.max(4, ((resolvedClipLayout.subtitleAnchor.anchorCenterY - 56) / 1920) * 100),
+        centerXPct: (resolvedClipLayout.subtitleAnchor.centerX / 1080) * 100,
+        offsetXPct: normOverlayLayout.subtitleOffsetXPct,
+        widthPct: Math.min(72, (resolvedClipLayout.subtitleAnchor.maxOuterW / 1080) * 100),
+        heightPct: 7.5,
+        color: "#eab308",
+      });
+    }
+    return items;
+  }, [
+    resolvedClipLayout,
+    normOverlayLayout,
+    brandingEnabled,
+    zoneIndicatorEnabled,
+    subtitlesEnabled,
+  ]);
 
   const playheadPct = clamp((currentTime / totalDuration) * 100, 0, 100);
   const totalShotCount = segments.length + (outroEnabled && timeline.outroDurationSec > 0 ? 1 : 0);
@@ -1840,6 +1967,16 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
                   : `Редактирай кадър #${activeDisplayNum ?? activeSeg.idx + 1}`}
               </button>
             )}
+            {onUpdateProEdit && (
+              <button
+                type="button"
+                className={`btn btn-sm ${dragLayoutMode ? "btn-primary" : "btn-secondary"}`}
+                onClick={() => setDragLayoutMode((v) => !v)}
+                title="Мести с пръст или мишка колата, писанията, цените и субтитрите"
+              >
+                ✋ {dragLayoutMode ? "Готово" : "Позиции"}
+              </button>
+            )}
             <button
               type="button"
               className={`btn btn-sm ${showSafeZoneGuide ? "btn-primary" : "btn-secondary"}`}
@@ -1869,17 +2006,56 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
             <div
               className="full-player-viewport"
               onClick={() => {
-                if (narrationLoadingRef.current || segments.length === 0) return;
+                if (dragLayoutMode || narrationLoadingRef.current || segments.length === 0) return;
                 if (isPlaying) pauseFullPlayback();
                 else void startFullPlayback();
               }}
             >
+              {/* Blurred stage backdrop when car_stage / blur_bg framing is active */}
+              {effCarStageMode && activeClip?.thumbDataUrl && !isOutroActive && (
+                <img
+                  src={activeClip.thumbDataUrl}
+                  alt=""
+                  aria-hidden="true"
+                  className="live-stage-blur-bg"
+                  style={{ filter: `blur(18px) brightness(0.52) ${cssGrade.filter}` }}
+                />
+              )}
+
               {/* Static Color-Grade Wrapper: keeps CSS filter off transforming <video> layers so GPU never re-rasterizes 4K filters during zoom/stabilization! */}
               <div
                 className="full-player-grade-layer"
                 style={{
                   filter: cssGrade.filter,
                   opacity: isOutroActive ? 0 : 1,
+                  ...(effCarStageMode
+                    ? {
+                        inset: "auto",
+                        position: "absolute",
+                        left: `${((resolvedClipLayout.carStage.leftX / 1080) * 100).toFixed(2)}%`,
+                        top: `${((resolvedClipLayout.carStage.topY / 1920) * 100).toFixed(2)}%`,
+                        width: `${((resolvedClipLayout.carStage.width / 1080) * 100).toFixed(2)}%`,
+                        height: `${((resolvedClipLayout.carStage.height / 1920) * 100).toFixed(2)}%`,
+                        borderRadius:
+                          normOverlayLayout.carVisibilityMode === "car_stage" &&
+                          isVerticalSourceClip
+                            ? 10
+                            : 0,
+                        overflow: "hidden",
+                        boxShadow:
+                          normOverlayLayout.carVisibilityMode === "car_stage" &&
+                          isVerticalSourceClip
+                            ? "0 8px 22px rgba(0,0,0,0.58)"
+                            : undefined,
+                        border:
+                          normOverlayLayout.carVisibilityMode === "car_stage" &&
+                          isVerticalSourceClip
+                            ? "1px solid rgba(255,255,255,0.2)"
+                            : undefined,
+                      }
+                    : normOverlayLayout.carScale > 1.005
+                      ? { transform: `scale(${normOverlayLayout.carScale.toFixed(3)})` }
+                      : {}),
                 }}
               >
                 {/* Instant clip thumbnail backdrop prevents any black frame while a cold 4K clip seeks */}
@@ -1892,6 +2068,7 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
                     style={{
                       zIndex: 0,
                       opacity: 1,
+                      objectFit: videoFitMode,
                       objectPosition: videoObjectPos,
                     }}
                   />
@@ -1905,6 +2082,7 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
                   style={{
                     opacity: activeSlot === 0 ? 1 : 0,
                     zIndex: activeSlot === 0 ? 2 : 1,
+                    objectFit: videoFitMode,
                     objectPosition: videoObjectPos,
                   }}
                 />
@@ -1916,6 +2094,7 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
                   style={{
                     opacity: activeSlot === 1 ? 1 : 0,
                     zIndex: activeSlot === 1 ? 2 : 1,
+                    objectFit: videoFitMode,
                     objectPosition: videoObjectPos,
                   }}
                 />
@@ -1929,6 +2108,7 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
                     visibility: "hidden",
                     zIndex: 3,
                     pointerEvents: "none",
+                    objectFit: videoFitMode,
                     objectPosition: videoObjectPos,
                   }}
                 />
@@ -1956,68 +2136,150 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
                 </div>
               )}
 
-              {/* Top HUD inside 9:16 frame */}
+              {/* Title / Brand / Zone HUD inside 9:16 frame (positioned 1:1 with resolvedClipLayout.titleAnchor) */}
               {!isOutroActive && activeSeg && (
-                <div className="full-player-hud-top">
-                  <div className="full-player-hud-left">
-                    {brandingEnabled && (
-                      <span className="full-player-brand-pill">IS AUTO</span>
-                    )}
-                    {zoneIndicatorEnabled && (
-                      <span className={`full-player-zone-pill ${activeZone}`}>
-                        {activeZone === "interior" ? "🛋️" : "☀"}{" "}
-                        {activeVision?.exactBadgeBg ||
-                          formatShortZoneBadge(activeZone, activeSeg.shotTag)}
+                <div
+                  className="full-player-hud-top"
+                  style={{
+                    top: `${((resolvedClipLayout.titleAnchor.topY / 1920) * 100).toFixed(2)}%`,
+                    left: `${((resolvedClipLayout.titleAnchor.leftX / 1080) * 100).toFixed(2)}%`,
+                    right: `${(((1080 - resolvedClipLayout.titleAnchor.rightX) / 1080) * 100).toFixed(2)}%`,
+                    flexDirection: "column",
+                    alignItems: "stretch",
+                    gap: 4,
+                  }}
+                >
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+                    <div className="full-player-hud-left">
+                      {brandingEnabled && (
+                        <span className="full-player-brand-pill">IS AUTO</span>
+                      )}
+                      {brandingEnabled &&
+                        !resolvedClipLayout.priceAnchor.separateFromTitle &&
+                        (leasingQuote?.priceBadgeText || displayPrice) && (
+                          <span className="live-stage-price-pill">
+                            {leasingQuote?.priceBadgeText || displayPrice}
+                          </span>
+                        )}
+                      {zoneIndicatorEnabled && (
+                        <span className={`full-player-zone-pill ${activeZone}`}>
+                          {activeZone === "interior" ? "🛋️" : "☀"}{" "}
+                          {activeVision?.exactBadgeBg ||
+                            formatShortZoneBadge(activeZone, activeSeg.shotTag)}
+                        </span>
+                      )}
+                    </div>
+                    <div className="full-player-hud-right">
+                      <span className="full-player-shot-pill">
+                        {activeSeg.isEngineIntroCover
+                          ? planIncludesEngineIntro
+                            ? `🔥 1/${segments.length}`
+                            : "🔥 Интро"
+                          : `${activeDisplayNum ?? activeSegIdx + 1}/${
+                              planIncludesEngineIntro
+                                ? segments.length
+                                : engineIntroCount > 0
+                                  ? regularShotCount
+                                  : segments.length
+                            }`}
                       </span>
-                    )}
-                  </div>
-                  <div className="full-player-hud-right">
-                    <span className="full-player-shot-pill">
-                      {activeSeg.isEngineIntroCover
-                        ? planIncludesEngineIntro
-                          ? `🔥 1/${segments.length}`
-                          : "🔥 Интро"
-                        : `${activeDisplayNum ?? activeSegIdx + 1}/${
-                            planIncludesEngineIntro
-                              ? segments.length
-                              : engineIntroCount > 0
-                                ? regularShotCount
-                                : segments.length
+                      {activeRamp && Math.abs(activeRamp.instantaneousVelocity - 1.0) >= 0.08 && (
+                        <span
+                          className={`full-player-speed-hud ${
+                            activeRamp.instantaneousVelocity < 0.95 ? "slow" : "fast"
                           }`}
-                    </span>
-                    {activeRamp && Math.abs(activeRamp.instantaneousVelocity - 1.0) >= 0.08 && (
-                      <span
-                        className={`full-player-speed-hud ${
-                          activeRamp.instantaneousVelocity < 0.95 ? "slow" : "fast"
-                        }`}
-                      >
-                        {formatSpeedLabelBg(activeRamp.instantaneousVelocity)}
-                      </span>
-                    )}
+                        >
+                          {formatSpeedLabelBg(activeRamp.instantaneousVelocity)}
+                        </span>
+                      )}
+                    </div>
                   </div>
+                  {brandingEnabled && displayTitle && (
+                    <div className="live-stage-car-title">{displayTitle.slice(0, 44)}</div>
+                  )}
+                  {brandingEnabled &&
+                    !resolvedClipLayout.priceAnchor.separateFromTitle &&
+                    leasingQuote?.hasPrice && (
+                      <div className="live-stage-leasing-bar">
+                        <span>20%: {leasingQuote.downPaymentValueText}</span>
+                        <strong>• {leasingQuote.monthlyValueText}</strong>
+                      </div>
+                    )}
                 </div>
               )}
 
-              {/* Live Animated Reels Subtitles */}
-              {activeSubtitleChunk && (
-                <div className="full-player-subtitles" aria-live="polite">
-                  {activeSubtitleChunk.words.map((w, wi) => (
-                    <span
-                      key={`${w}-${wi}`}
-                      className={
-                        wi === activeSubtitleChunk.activeWordIdx
-                          ? "full-player-sub-word active"
-                          : "full-player-sub-word"
-                      }
-                    >
-                      {w}
-                    </span>
-                  ))}
+              {/* Separate Price & Leasing HUD when placed below/independently of Title */}
+              {!isOutroActive &&
+                brandingEnabled &&
+                resolvedClipLayout.priceAnchor.separateFromTitle && (
+                  <div
+                    className="live-stage-bottom-hud"
+                    style={{
+                      zIndex: 6,
+                      top: `${((resolvedClipLayout.priceAnchor.topY / 1920) * 100).toFixed(2)}%`,
+                      bottom: "auto",
+                      left: `${((resolvedClipLayout.priceAnchor.leftX / 1080) * 100).toFixed(2)}%`,
+                      right: `${(((1080 - resolvedClipLayout.priceAnchor.rightX) / 1080) * 100).toFixed(2)}%`,
+                    }}
+                  >
+                    <div className="live-stage-offer-row">
+                      {(leasingQuote?.priceBadgeText || displayPrice) && (
+                        <span className="live-stage-crimson-price">
+                          {leasingQuote?.priceBadgeText || displayPrice}
+                        </span>
+                      )}
+                      <span className="live-stage-contact-pill">
+                        <strong>{IS_AUTO_DEALER.phone}</strong>
+                        <span>{IS_AUTO_DEALER.address}</span>
+                      </span>
+                    </div>
+                    {leasingQuote?.hasPrice && (
+                      <div className="live-stage-leasing-bar">
+                        <span>20%: {leasingQuote.downPaymentValueText}</span>
+                        <strong>• {leasingQuote.monthlyValueText}</strong>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+              {/* Live Animated Reels Subtitles (positioned 1:1 with resolvedClipLayout.subtitleAnchor) */}
+              {subtitlesEnabled && (activeSubtitleChunk || dragLayoutMode) && (
+                <div
+                  className="full-player-subtitles"
+                  aria-live="polite"
+                  style={{
+                    top: `${((resolvedClipLayout.subtitleAnchor.anchorCenterY / 1920) * 100).toFixed(2)}%`,
+                    bottom: "auto",
+                    left: `${((resolvedClipLayout.subtitleAnchor.safeLeft / 1080) * 100).toFixed(2)}%`,
+                    right: `${(((1080 - resolvedClipLayout.subtitleAnchor.safeRight) / 1080) * 100).toFixed(2)}%`,
+                    transform: "translateY(-50%)",
+                  }}
+                >
+                  {activeSubtitleChunk ? (
+                    activeSubtitleChunk.words.map((w, wi) => (
+                      <span
+                        key={`${w}-${wi}`}
+                        className={
+                          wi === activeSubtitleChunk.activeWordIdx
+                            ? "full-player-sub-word active"
+                            : "full-player-sub-word"
+                        }
+                      >
+                        {w}
+                      </span>
+                    ))
+                  ) : (
+                    <>
+                      <span className="full-player-sub-word active">ПОЗИЦИЯ</span>
+                      <span className="full-player-sub-word">НА</span>
+                      <span className="full-player-sub-word">СУБТИТРИТЕ</span>
+                    </>
+                  )}
                 </div>
               )}
 
               {/* Center Play / Loading Overlay */}
-              {!isPlaying && !narrationLoading && (
+              {!isPlaying && !narrationLoading && !dragLayoutMode && (
                 <button
                   type="button"
                   className="full-player-center-play"
@@ -2037,7 +2299,15 @@ export const FullTimelinePreviewPlayer: React.FC<FullTimelinePreviewPlayerProps>
                 </div>
               )}
 
-              {showSafeZoneGuide && <TikTokSafeZoneOverlay />}
+              {(showSafeZoneGuide || dragLayoutMode) && <TikTokSafeZoneOverlay />}
+              {onUpdateProEdit && (
+                <StageOverlayDragLayer
+                  active={dragLayoutMode && !isOutroActive}
+                  handles={playerDragHandles}
+                  carOffsetYPct={normOverlayLayout.carOffsetYPct}
+                  onUpdateLayout={updateOverlayLayout}
+                />
+              )}
             </div>
           </div>
 

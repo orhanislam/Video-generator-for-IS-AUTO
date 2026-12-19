@@ -48,6 +48,12 @@ import {
   PHOTO_SHOT_LABELS_BG,
 } from "../../shared/photo-shot-tags";
 import { calculateCarLeasingQuote } from "../../shared/leasing-calculator";
+import {
+  DEFAULT_PHOTO_OVERLAY_LAYOUT,
+  normalizeVideoOverlayLayout,
+  resolvePhotoVideoOverlayLayout,
+  type VideoOverlayLayoutConfig,
+} from "../../shared/video-overlay-layout";
 import type { ClientCarListing, ClientCarPhoto } from "../api";
 import type { PendingLocalGitHubCloudJob } from "../github-cloud-render-client";
 import { downloadMediaSafely } from "../video-download";
@@ -58,6 +64,11 @@ import {
   useTikTokSafeZoneGuide,
   type CapCutToolItem,
 } from "./CapCutEditorShell";
+import {
+  OverlayLayoutControls,
+  StageOverlayDragLayer,
+  type StageDragHandleItem,
+} from "./OverlayLayoutControls";
 
 const EXTERIOR_TAGS: Array<{ tag: PhotoShotTag; shortBg: string }> = (
   Object.entries(PHOTO_SHOT_LABELS_BG) as Array<[PhotoShotTag, string]>
@@ -223,6 +234,7 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
   const [activeSheet, setActiveSheet] = useState<PhotoSheetId>(null);
   const [explicitSelection, setExplicitSelection] = useState<boolean>(false);
   const [showSafeZoneGuide, setShowSafeZoneGuide] = useTikTokSafeZoneGuide();
+  const [dragLayoutMode, setDragLayoutMode] = useState<boolean>(false);
   const [copiedCaption, setCopiedCaption] = useState<boolean>(false);
   const [photoFilter, setPhotoFilter] = useState<"all" | "exterior" | "interior">("all");
   const [carSearch, setCarSearch] = useState<string>("");
@@ -575,12 +587,111 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
     </>
   ) : null;
 
+  const updateOverlayLayout = (patch: Partial<VideoOverlayLayoutConfig>) => {
+    const merged = normalizeVideoOverlayLayout(
+      { ...(branding.overlayLayout || {}), ...patch },
+      DEFAULT_PHOTO_OVERLAY_LAYOUT,
+    );
+    props.onUpdateBranding({ overlayLayout: merged });
+    if (patch.carVisibilityMode === "car_stage") {
+      props.onSetFramingMode("cinema_stage");
+    } else if (patch.carVisibilityMode === "full_bleed") {
+      props.onSetFramingMode("full_bleed_pan");
+    }
+  };
+
+  const normOverlayLayout = useMemo(
+    () => normalizeVideoOverlayLayout(branding.overlayLayout, DEFAULT_PHOTO_OVERLAY_LAYOUT),
+    [branding.overlayLayout],
+  );
+
+  const stageW = aspectRatio === "9:16" ? 1080 : 1920;
+  const stageH = aspectRatio === "9:16" ? 1920 : 1080;
+  const resolvedPhotoLayout = useMemo(() => {
+    const hasPriceRow = Boolean((branding.showPriceBadge && leasingQuote.priceBadgeText) || branding.phone);
+    const hasLeaseRow = Boolean(branding.showLeasingBar !== false && leasingQuote.hasPrice);
+    const priceH = (hasPriceRow ? 64 : 0) + (hasPriceRow && hasLeaseRow ? 8 : 0) + (hasLeaseRow ? 124 : 0);
+    const titleEstH = 60 + (shortPreviewTitle.length > 26 ? 90 : 45) + (branding.showSpecsBar && specsPreviewLine ? 46 : 6);
+    return resolvePhotoVideoOverlayLayout({
+      W: stageW,
+      H: stageH,
+      aspectRatio,
+      framingMode,
+      layout: branding.overlayLayout,
+      titleBlockHeightPx: aspectRatio === "9:16" ? titleEstH : undefined,
+      priceBlockHeightPx: aspectRatio === "9:16" ? priceH : undefined,
+      subtitleBlockHeightPx: branding.showSubtitles ? 152 : 0,
+    });
+  }, [
+    stageW,
+    stageH,
+    aspectRatio,
+    framingMode,
+    branding,
+    leasingQuote,
+    shortPreviewTitle,
+    specsPreviewLine,
+  ]);
+
+  const effCinemaStage =
+    aspectRatio === "16:9" || resolvedPhotoLayout.effectiveFramingMode === "cinema_stage";
+
+  const dragHandles = useMemo<StageDragHandleItem[]>(() => {
+    const items: StageDragHandleItem[] = [
+      {
+        id: "title",
+        label: "Писания / Заглавие",
+        yPct: (resolvedPhotoLayout.titleBlock.topY / stageH) * 100,
+        centerXPct: (resolvedPhotoLayout.titleBlock.centerX / stageW) * 100,
+        offsetXPct: normOverlayLayout.titleOffsetXPct,
+        widthPct: Math.min(84, (resolvedPhotoLayout.titleBlock.width / stageW) * 100),
+        heightPct: Math.max(7, (resolvedPhotoLayout.titleBlock.height / stageH) * 100),
+        color: "#3b82f6",
+      },
+      {
+        id: "car",
+        label: "Кола (Нагоре/Надолу)",
+        yPct: ((resolvedPhotoLayout.carStage.topY + resolvedPhotoLayout.carStage.height * 0.36) / stageH) * 100,
+        centerXPct: 50,
+        offsetXPct: 0,
+        widthPct: 50,
+        heightPct: 11,
+        color: "#0ea5e9",
+      },
+    ];
+    if (branding.showPriceBadge || branding.showLeasingBar !== false) {
+      items.push({
+        id: "price",
+        label: "Цени & Лизинг",
+        yPct: (resolvedPhotoLayout.priceBlock.topY / stageH) * 100,
+        centerXPct: (resolvedPhotoLayout.priceBlock.centerX / stageW) * 100,
+        offsetXPct: normOverlayLayout.priceOffsetXPct,
+        widthPct: Math.min(78, (resolvedPhotoLayout.priceBlock.width / stageW) * 100),
+        heightPct: Math.max(7.5, (resolvedPhotoLayout.priceBlock.height / stageH) * 100),
+        color: "#e62e3d",
+      });
+    }
+    if (branding.showSubtitles) {
+      items.push({
+        id: "subtitle",
+        label: "Субтитри",
+        yPct: (resolvedPhotoLayout.subtitleBlock.topY / stageH) * 100,
+        centerXPct: (resolvedPhotoLayout.subtitleBlock.centerX / stageW) * 100,
+        offsetXPct: normOverlayLayout.subtitleOffsetXPct,
+        widthPct: Math.min(74, (resolvedPhotoLayout.subtitleBlock.width / stageW) * 100),
+        heightPct: 7.5,
+        color: "#eab308",
+      });
+    }
+    return items;
+  }, [resolvedPhotoLayout, stageW, stageH, normOverlayLayout, branding.showPriceBadge, branding.showLeasingBar, branding.showSubtitles]);
+
   // Live Video Preview Stage
   const stage = (
     <div
       className={`cc-stage-frame ${aspectRatio === "16:9" ? "ratio-16-9" : ""}`}
       onClick={() => {
-        if (!showRenderedVideoInMonitor) {
+        if (!showRenderedVideoInMonitor && !dragLayoutMode) {
           props.onTogglePlay();
         }
       }}
@@ -601,22 +712,52 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
         />
       ) : activeMonitorSlot && activeMonitorPhotoSrc ? (
         <div
-          className={`live-stage-monitor ${
-            aspectRatio === "9:16" && framingMode === "cinema_stage" ? "cinema-stage" : "full-bleed"
+          className={`live-stage-monitor ${effCinemaStage ? "cinema-stage" : "full-bleed"} ${
+            activeSheet === "style" || dragLayoutMode ? "layout-preview-visible" : ""
           }`}
         >
-          {aspectRatio === "9:16" && framingMode === "cinema_stage" && (
-            <img src={activeMonitorPhotoSrc} alt="" className="live-stage-blur-bg" aria-hidden="true" />
+          {effCinemaStage ? (
+            <>
+              <img src={activeMonitorPhotoSrc} alt="" className="live-stage-blur-bg" aria-hidden="true" />
+              <div
+                className="live-stage-car-window with-frame"
+                style={{
+                  left: `${((resolvedPhotoLayout.carStage.leftX / stageW) * 100).toFixed(2)}%`,
+                  top: `${((resolvedPhotoLayout.carStage.topY / stageH) * 100).toFixed(2)}%`,
+                  width: `${((resolvedPhotoLayout.carStage.width / stageW) * 100).toFixed(2)}%`,
+                  height: `${((resolvedPhotoLayout.carStage.height / stageH) * 100).toFixed(2)}%`,
+                }}
+              >
+                <img
+                  src={activeMonitorPhotoSrc}
+                  alt={activeMonitorBadgeText}
+                  style={{ transform: `scale(${monitorKenBurnsScale.toFixed(4)})` }}
+                />
+              </div>
+            </>
+          ) : (
+            <img
+              src={activeMonitorPhotoSrc}
+              alt={activeMonitorBadgeText}
+              className="live-stage-photo"
+              style={{
+                transform: `translateY(${normOverlayLayout.carOffsetYPct.toFixed(1)}%) scale(${(
+                  monitorKenBurnsScale * Math.max(1, normOverlayLayout.carScale)
+                ).toFixed(4)})`,
+              }}
+            />
           )}
-          <img
-            src={activeMonitorPhotoSrc}
-            alt={activeMonitorBadgeText}
-            className="live-stage-photo"
-            style={{ transform: `scale(${monitorKenBurnsScale.toFixed(4)})` }}
-          />
           <div className="live-stage-vignette" />
 
-          <div className="live-stage-top-hud is-wysiwyg">
+          {/* Writings / Title & Specs Block (positioned 1:1 with resolvedPhotoLayout.titleBlock) */}
+          <div
+            className="live-stage-top-hud is-wysiwyg"
+            style={{
+              top: `${((resolvedPhotoLayout.titleBlock.topY / stageH) * 100).toFixed(2)}%`,
+              left: `${((resolvedPhotoLayout.titleBlock.leftX / stageW) * 100).toFixed(2)}%`,
+              right: `${(((stageW - resolvedPhotoLayout.titleBlock.rightX) / stageW) * 100).toFixed(2)}%`,
+            }}
+          >
             <div className="live-stage-top-row">
               <div className="live-stage-brand-col">
                 <span className="live-stage-brand-pill">IS AUTO ВАРНА</span>
@@ -638,7 +779,16 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
             )}
           </div>
 
-          <div className="live-stage-bottom-hud">
+          {/* Price, Contact & Leasing Block (positioned independently Above or Below Car) */}
+          <div
+            className="live-stage-bottom-hud"
+            style={{
+              top: `${((resolvedPhotoLayout.priceBlock.topY / stageH) * 100).toFixed(2)}%`,
+              bottom: "auto",
+              left: `${((resolvedPhotoLayout.priceBlock.leftX / stageW) * 100).toFixed(2)}%`,
+              right: `${(((stageW - resolvedPhotoLayout.priceBlock.rightX) / stageW) * 100).toFixed(2)}%`,
+            }}
+          >
             {aspectRatio === "9:16" && (
               <div className="live-stage-offer-row">
                 {branding.showPriceBadge && leasingQuote.priceBadgeText && (
@@ -658,23 +808,6 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
               </div>
             )}
 
-            {branding.showSubtitles && activeSubtitlePhrase && (
-              <div className="live-stage-subtitles">
-                {activeSubtitlePhrase.words.map((w, wi) => {
-                  const isSpokenNow =
-                    currentTimeSec >= w.start - 0.04 && currentTimeSec <= w.end + 0.08;
-                  return (
-                    <span
-                      key={`${w.start}_${wi}`}
-                      className={isSpokenNow ? "live-sub-word active" : "live-sub-word"}
-                    >
-                      {w.word}
-                    </span>
-                  );
-                })}
-              </div>
-            )}
-
             {aspectRatio === "16:9" && (
               <div className="live-stage-specs-pill">
                 {[branding.showSpecsBar ? specsPreviewLine : "", `${branding.phone} • ${bgAddress}`]
@@ -684,11 +817,52 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
             )}
           </div>
 
-          <div className={`cc-stage-play-hint ${!isPlaying ? "visible" : ""}`}>
-            <div className="cc-stage-play-badge">
-              {isPlaying ? <Pause size={22} /> : <Play size={22} style={{ marginLeft: 3 }} />}
+          {/* Subtitles Block (positioned independently Above or Below Car) */}
+          {branding.showSubtitles && (activeSubtitlePhrase || dragLayoutMode || activeSheet === "style") && (
+            <div
+              style={{
+                position: "absolute",
+                zIndex: 5,
+                pointerEvents: "none",
+                top: `${((resolvedPhotoLayout.subtitleBlock.topY / stageH) * 100).toFixed(2)}%`,
+                left: `${((resolvedPhotoLayout.subtitleBlock.leftX / stageW) * 100).toFixed(2)}%`,
+                width: `${((resolvedPhotoLayout.subtitleBlock.width / stageW) * 100).toFixed(2)}%`,
+                display: "flex",
+                justifyContent: "center",
+              }}
+            >
+              <div className="live-stage-subtitles">
+                {activeSubtitlePhrase ? (
+                  activeSubtitlePhrase.words.map((w, wi) => {
+                    const isSpokenNow =
+                      currentTimeSec >= w.start - 0.04 && currentTimeSec <= w.end + 0.08;
+                    return (
+                      <span
+                        key={`${w.start}_${wi}`}
+                        className={isSpokenNow ? "live-sub-word active" : "live-sub-word"}
+                      >
+                        {w.word}
+                      </span>
+                    );
+                  })
+                ) : (
+                  <>
+                    <span className="live-sub-word active">ПОЗИЦИЯ</span>
+                    <span className="live-sub-word">НА</span>
+                    <span className="live-sub-word">СУБТИТРИТЕ</span>
+                  </>
+                )}
+              </div>
             </div>
-          </div>
+          )}
+
+          {!dragLayoutMode && (
+            <div className={`cc-stage-play-hint ${!isPlaying ? "visible" : ""}`}>
+              <div className="cc-stage-play-badge">
+                {isPlaying ? <Pause size={22} /> : <Play size={22} style={{ marginLeft: 3 }} />}
+              </div>
+            </div>
+          )}
         </div>
       ) : (
         <div className="cc-empty-stage">
@@ -697,11 +871,17 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
           <p>Изберете снимки или генерирайте сценарий от долната лента.</p>
         </div>
       )}
-      {aspectRatio === "9:16" && showSafeZoneGuide && <TikTokSafeZoneOverlay />}
+      {aspectRatio === "9:16" && (showSafeZoneGuide || dragLayoutMode) && <TikTokSafeZoneOverlay />}
+      <StageOverlayDragLayer
+        active={dragLayoutMode && !showRenderedVideoInMonitor && Boolean(activeMonitorSlot)}
+        handles={dragHandles}
+        carOffsetYPct={normOverlayLayout.carOffsetYPct}
+        onUpdateLayout={updateOverlayLayout}
+      />
     </div>
   );
 
-  // Floating stage chips (toggle between Live Edit and Ready Rendered Video)
+  // Floating stage chips (toggle between Live Edit, Interactive Drag Mode, Safe-Zone, and Ready Video)
   const stageFloatingRight = (
     <>
       <button
@@ -712,6 +892,16 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
       >
         {aspectRatio}
       </button>
+      {!showRenderedVideoInMonitor && activeMonitorSlot && (
+        <button
+          type="button"
+          className={`cc-stage-chip ${dragLayoutMode ? "active" : ""}`}
+          onClick={() => setDragLayoutMode((v) => !v)}
+          title="Мести с пръст или мишка заглавието, цената, субтитрите и колата"
+        >
+          ✋ Позиции
+        </button>
+      )}
       {aspectRatio === "9:16" && (
         <button
           type="button"
@@ -1348,6 +1538,21 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
                 onChange={(e) => props.onUpdateBranding({ showSpecsBar: e.target.checked })}
               />
             </label>
+          </div>
+
+          <div className="cc-sheet-section">
+            <OverlayLayoutControls
+              value={branding.overlayLayout}
+              defaultLayout={DEFAULT_PHOTO_OVERLAY_LAYOUT}
+              onChange={updateOverlayLayout}
+              onReset={() => {
+                props.onUpdateBranding({ overlayLayout: { ...DEFAULT_PHOTO_OVERLAY_LAYOUT } });
+                props.onSetFramingMode("cinema_stage");
+              }}
+              dragModeActive={dragLayoutMode}
+              onToggleDragMode={() => setDragLayoutMode((v) => !v)}
+              compact
+            />
           </div>
         </>
       );

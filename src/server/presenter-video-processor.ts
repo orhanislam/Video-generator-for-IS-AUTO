@@ -1692,12 +1692,37 @@ export async function renderStandaloneServerPresenterJob(params: {
     // Step 2: Build targeted Video Filter Chain (HDR→SDR, Stabilization, Color, Framing)
     // Always normalize PTS to 0 so trimmed iPhone/WhatsApp clips with non-zero start_time stay locked to subtitles!
     const videoFilters: string[] = ["setpts=PTS-STARTPTS"];
+    const presCarVis = effectiveOptions.overlayLayout?.carVisibilityMode || "auto";
+    const presCarOffYPct = Number.isFinite(Number(effectiveOptions.overlayLayout?.carOffsetYPct))
+      ? Number(effectiveOptions.overlayLayout?.carOffsetYPct)
+      : 0;
 
-    // Scale & smart crop to exact target resolution (cover mode, centered)
-    videoFilters.push(
-      `scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos`,
-      `crop=${outW}:${outH}`,
-    );
+    if (presCarVis === "car_stage") {
+      const { resolvePresenterOverlayLayout } = await import("../shared/video-overlay-layout.js");
+      const presLayout = resolvePresenterOverlayLayout({
+        width: outW,
+        height: outH,
+        faceProtectionShift: effectiveOptions.faceProtectionShift,
+        layout: effectiveOptions.overlayLayout,
+      });
+      const stg = presLayout.carStage;
+      const cw = Math.max(240, Math.min(outW, stg.width - (stg.width % 2)));
+      const ch = Math.max(240, Math.min(outH, stg.height - (stg.height % 2)));
+      const ox = Math.max(0, Math.min(outW - cw, stg.leftX - (stg.leftX % 2)));
+      const oy = Math.max(0, Math.min(outH - ch, stg.topY - (stg.topY % 2)));
+      videoFilters.push(
+        `split=2[pbg][pfg];` +
+          `[pbg]scale=${outW}:${outH}:force_original_aspect_ratio=increase,crop=${outW}:${outH},boxblur=22:2,eq=brightness=-0.20[pbgb];` +
+          `[pfg]scale=${cw}:${ch}:force_original_aspect_ratio=decrease:flags=lanczos[pfgs];` +
+          `[pbgb][pfgs]overlay=${ox}+(${cw}-w)/2:${oy}+(${ch}-h)/2`,
+      );
+    } else {
+      const cropCy = Math.max(0.05, Math.min(0.95, 0.5 - presCarOffYPct / 100));
+      videoFilters.push(
+        `scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos`,
+        `crop=${outW}:${outH}:(in_w-${outW})*0.5:(in_h-${outH})*${cropCy.toFixed(3)}`,
+      );
+    }
 
     // HDR -> SDR BT.709 Tonemapping ONLY if HDR
     if (effective.hdrTonemap) {

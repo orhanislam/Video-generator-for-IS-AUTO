@@ -38,6 +38,12 @@ import {
   type PresenterTimeRange,
   type PresenterVideoDiagnostics,
 } from "../../shared/presenter-video-engine";
+import {
+  DEFAULT_PRESENTER_OVERLAY_LAYOUT,
+  normalizeVideoOverlayLayout,
+  resolvePresenterOverlayLayout,
+  type VideoOverlayLayoutConfig,
+} from "../../shared/video-overlay-layout";
 import type { ClientCarListing } from "../api";
 import type { PresenterRenderResult } from "../presenter-video-client";
 import { downloadMediaSafely } from "../video-download";
@@ -48,6 +54,11 @@ import {
   formatCapCutTime,
   type CapCutToolItem,
 } from "./CapCutEditorShell";
+import {
+  OverlayLayoutControls,
+  StageOverlayDragLayer,
+  type StageDragHandleItem,
+} from "./OverlayLayoutControls";
 
 export interface PresenterCapCutStudioProps {
   runtimeMode: "node_server" | "static_cloud";
@@ -568,8 +579,125 @@ export const PresenterCapCutStudio: React.FC<PresenterCapCutStudioProps> = (prop
     }
   }, [showRenderedMonitor, renderResult, videoRef]);
 
+  const [dragLayoutMode, setDragLayoutMode] = useState(false);
+
+  const stageW = options.aspectRatio === "16:9" ? 1920 : 1080;
+  const stageH = options.aspectRatio === "16:9" ? 1080 : 1920;
+
+  const normOverlayLayout = useMemo(
+    () => normalizeVideoOverlayLayout(options.overlayLayout, DEFAULT_PRESENTER_OVERLAY_LAYOUT),
+    [options.overlayLayout],
+  );
+
+  const resolvedPresenterLayout = useMemo(
+    () =>
+      resolvePresenterOverlayLayout({
+        width: stageW,
+        height: stageH,
+        faceProtectionShift: options.faceProtectionShift,
+        layout: options.overlayLayout,
+      }),
+    [stageW, stageH, options.faceProtectionShift, options.overlayLayout],
+  );
+
+  const updateOverlayLayout = (patch: Partial<VideoOverlayLayoutConfig>) => {
+    props.onSetOptions((prev) => {
+      const merged = normalizeVideoOverlayLayout(
+        { ...(prev.overlayLayout || {}), ...patch },
+        DEFAULT_PRESENTER_OVERLAY_LAYOUT,
+      );
+      const enableBadge =
+        patch.titlePlacement !== undefined ||
+        patch.titleYPct !== undefined ||
+        patch.titleOffsetXPct !== undefined;
+      return {
+        ...prev,
+        ...(enableBadge && !prev.showTopBrandBadge ? { showTopBrandBadge: true } : {}),
+        overlayLayout: merged,
+      };
+    });
+  };
+
+  const presenterDragHandles = useMemo<StageDragHandleItem[]>(() => {
+    const items: StageDragHandleItem[] = [
+      {
+        id: "car",
+        label: "Видео / Кола (Нагоре/Надолу)",
+        yPct:
+          ((resolvedPresenterLayout.carStage.topY + resolvedPresenterLayout.carStage.height * 0.4) /
+            stageH) *
+          100,
+        centerXPct: 50,
+        offsetXPct: 0,
+        widthPct: 50,
+        heightPct: 11,
+        color: "#0ea5e9",
+      },
+      {
+        id: "title",
+        label: "Бадж IS AUTO / Цена",
+        yPct: (resolvedPresenterLayout.brandBadgeTopY / stageH) * 100,
+        centerXPct: (resolvedPresenterLayout.brandBadgeCenterX / stageW) * 100,
+        offsetXPct: normOverlayLayout.titleOffsetXPct,
+        widthPct: 68,
+        heightPct: 6.5,
+        color: "#3b82f6",
+      },
+      {
+        id: "price",
+        label: "Инфо-табелки (Callouts)",
+        yPct: (resolvedPresenterLayout.calloutTopY / stageH) * 100,
+        centerXPct: (resolvedPresenterLayout.calloutCenterX / stageW) * 100,
+        offsetXPct: normOverlayLayout.priceOffsetXPct,
+        widthPct: 64,
+        heightPct: 6.5,
+        color: "#e62e3d",
+      },
+    ];
+    if (options.subtitlesEnabled) {
+      items.push({
+        id: "subtitle",
+        label: "Субтитри",
+        yPct: Math.max(4, ((resolvedPresenterLayout.subtitleCenterY - 52) / stageH) * 100),
+        centerXPct: (resolvedPresenterLayout.subtitleCenterX / stageW) * 100,
+        offsetXPct: normOverlayLayout.subtitleOffsetXPct,
+        widthPct: 72,
+        heightPct: 7.5,
+        color: "#eab308",
+      });
+    }
+    return items;
+  }, [resolvedPresenterLayout, stageW, stageH, normOverlayLayout, options.subtitlesEnabled]);
+
   // Stage (empty picker OR live video + 60fps canvas overlay — kept mounted across monitor toggle!)
   const showingRendered = Boolean(showRenderedMonitor && renderResult?.videoUrl);
+
+  const presenterVideoStyle = useMemo<React.CSSProperties | undefined>(() => {
+    if (showingRendered) return { display: "none" };
+    if (normOverlayLayout.carVisibilityMode === "car_stage") {
+      return {
+        position: "absolute",
+        left: `${((resolvedPresenterLayout.carStage.leftX / stageW) * 100).toFixed(2)}%`,
+        top: `${((resolvedPresenterLayout.carStage.topY / stageH) * 100).toFixed(2)}%`,
+        width: `${((resolvedPresenterLayout.carStage.width / stageW) * 100).toFixed(2)}%`,
+        height: `${((resolvedPresenterLayout.carStage.height / stageH) * 100).toFixed(2)}%`,
+        objectFit: "contain",
+      };
+    }
+    if (
+      Math.abs(normOverlayLayout.carOffsetYPct) >= 0.2 ||
+      Math.abs(normOverlayLayout.carScale - 1) >= 0.01
+    ) {
+      return {
+        transform: `translateY(${normOverlayLayout.carOffsetYPct.toFixed(1)}%) scale(${Math.max(
+          1,
+          normOverlayLayout.carScale,
+        ).toFixed(3)})`,
+      };
+    }
+    return undefined;
+  }, [showingRendered, normOverlayLayout, resolvedPresenterLayout.carStage, stageW, stageH]);
+
   const stage = !sourceUrl ? (
     <div className="cc-empty-stage">
       <Upload size={32} style={{ color: "#e62e3d" }} />
@@ -600,7 +728,7 @@ export const PresenterCapCutStudio: React.FC<PresenterCapCutStudioProps> = (prop
     <div
       className={`cc-stage-frame ${options.aspectRatio === "16:9" ? "ratio-16-9" : ""}`}
       onClick={() => {
-        if (!showingRendered) props.onTogglePlay();
+        if (!showingRendered && !dragLayoutMode) props.onTogglePlay();
       }}
     >
       {showingRendered && renderResult && (
@@ -619,14 +747,14 @@ export const PresenterCapCutStudio: React.FC<PresenterCapCutStudioProps> = (prop
         playsInline
         preload="auto"
         className="presenter-stage-video"
-        style={showingRendered ? { display: "none" } : undefined}
+        style={presenterVideoStyle}
       />
       <canvas
         ref={overlayCanvasRef}
         className="presenter-stage-overlay"
         style={showingRendered ? { display: "none" } : undefined}
       />
-      {!showingRendered && (
+      {!showingRendered && !dragLayoutMode && (
         <div className={`cc-stage-play-hint ${!isPlaying ? "visible" : ""}`}>
           <div className="cc-stage-play-badge">
             {isPlaying ? <Pause size={22} /> : <Play size={22} style={{ marginLeft: 3 }} />}
@@ -636,11 +764,27 @@ export const PresenterCapCutStudio: React.FC<PresenterCapCutStudioProps> = (prop
       {showSafeZoneGuide && showingRendered && options.aspectRatio === "9:16" && (
         <TikTokSafeZoneOverlay />
       )}
+      <StageOverlayDragLayer
+        active={dragLayoutMode && !showingRendered && Boolean(sourceUrl)}
+        handles={presenterDragHandles}
+        carOffsetYPct={normOverlayLayout.carOffsetYPct}
+        onUpdateLayout={updateOverlayLayout}
+      />
     </div>
   );
 
   const stageFloatingRight = sourceUrl ? (
     <>
+      {!showingRendered && (
+        <button
+          type="button"
+          className={`cc-stage-chip ${dragLayoutMode ? "active" : ""}`}
+          onClick={() => setDragLayoutMode((v) => !v)}
+          title="Мести с пръст или мишка баджа, табелките, субтитрите и колата"
+        >
+          ✋ {dragLayoutMode ? "Готово" : "Позиции"}
+        </button>
+      )}
       <button
         type="button"
         className="cc-stage-chip"
@@ -1165,6 +1309,23 @@ export const PresenterCapCutStudio: React.FC<PresenterCapCutStudioProps> = (prop
                 />
               </div>
             )}
+          </div>
+
+          <div className="cc-sheet-section">
+            <OverlayLayoutControls
+              value={options.overlayLayout}
+              defaultLayout={DEFAULT_PRESENTER_OVERLAY_LAYOUT}
+              onChange={updateOverlayLayout}
+              onReset={() => updateOverlayLayout({ ...DEFAULT_PRESENTER_OVERLAY_LAYOUT })}
+              titleSectionLabel="🏷️ Бадж (IS AUTO • Модел & Цена)"
+              priceSectionLabel="📌 Инфо-табелки (Callouts)"
+              subtitleSectionLabel="💬 Субтитри"
+              dragModeActive={dragLayoutMode}
+              onToggleDragMode={() => {
+                setDragLayoutMode((v) => !v);
+                setActiveSheet(null);
+              }}
+            />
           </div>
         </>
       );

@@ -38,6 +38,12 @@ export type VideoMotionBlurMode =
   | "cinema_180"
   | "silky_270";
 
+import {
+  DEFAULT_CLIP_OVERLAY_LAYOUT,
+  normalizeVideoOverlayLayout,
+  type VideoOverlayLayoutConfig,
+} from "./video-overlay-layout.js";
+
 export type TikTokCaptionStyleId = "capcut_pro" | "luxury_glass" | "minimal_editorial";
 
 export interface ProEditConfig {
@@ -61,6 +67,8 @@ export interface ProEditConfig {
   rifeSlowMoEnabled: boolean;
   captionStyle: TikTokCaptionStyleId;
   dynamicCameraMotion: boolean;
+  /** User-controlled positioning of car stage, writings, prices/leasing, and subtitles. */
+  overlayLayout: VideoOverlayLayoutConfig;
 }
 
 export const DEFAULT_PRO_EDIT_CONFIG: ProEditConfig = {
@@ -77,6 +85,7 @@ export const DEFAULT_PRO_EDIT_CONFIG: ProEditConfig = {
   rifeSlowMoEnabled: true,
   captionStyle: "capcut_pro",
   dynamicCameraMotion: true,
+  overlayLayout: { ...DEFAULT_CLIP_OVERLAY_LAYOUT },
 };
 
 export function normalizeProEditConfig(
@@ -168,6 +177,10 @@ export function normalizeProEditConfig(
       typeof raw?.dynamicCameraMotion === "boolean"
         ? raw.dynamicCameraMotion
         : DEFAULT_PRO_EDIT_CONFIG.dynamicCameraMotion,
+    overlayLayout: normalizeVideoOverlayLayout(
+      raw?.overlayLayout,
+      DEFAULT_CLIP_OVERLAY_LAYOUT,
+    ),
   };
 }
 

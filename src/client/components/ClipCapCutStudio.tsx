@@ -40,6 +40,7 @@ import {
   type VoiceMixConfig,
 } from "../../shared/clip-director-engine";
 import {
+  normalizeProEditConfig,
   PRO_TRANSITION_PACK_SPECS,
   TIKTOK_CAPTION_STYLE_SPECS,
   VIDEO_STABILIZATION_SPECS,
@@ -51,6 +52,12 @@ import {
 import { calculateCarLeasingQuote } from "../../shared/leasing-calculator";
 import { formatShortZoneBadge, PHOTO_SHOT_LABELS_BG } from "../../shared/photo-shot-tags";
 import type { ShotPlanRow } from "../../shared/shot-plan";
+import {
+  DEFAULT_CLIP_OVERLAY_LAYOUT,
+  normalizeVideoOverlayLayout,
+  resolveClipDirectorOverlayLayout,
+  type VideoOverlayLayoutConfig,
+} from "../../shared/video-overlay-layout";
 import type { ClientCarListing } from "../api";
 import type { LoadedDirectorClip } from "../clip-analyzer";
 import type { ClipUploadQueueSnapshot } from "../background-clip-upload-queue";
@@ -62,6 +69,11 @@ import {
   useTikTokSafeZoneGuide,
   type CapCutToolItem,
 } from "./CapCutEditorShell";
+import {
+  OverlayLayoutControls,
+  StageOverlayDragLayer,
+  type StageDragHandleItem,
+} from "./OverlayLayoutControls";
 
 const PRESET_LIST: ColorGradePresetId[] = [
   "natural_vivid_clear",
@@ -705,6 +717,109 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
     <span style={{ color: "#4ade80", fontWeight: 600 }}>{carSoundNotice}</span>
   ) : null;
 
+  const [dragLayoutMode, setDragLayoutMode] = useState(false);
+
+  const updateOverlayLayout = useCallback(
+    (patch: Partial<VideoOverlayLayoutConfig>) => {
+      props.onSetProEdit((prev) =>
+        normalizeProEditConfig({
+          ...prev,
+          overlayLayout: {
+            ...(prev.overlayLayout || DEFAULT_CLIP_OVERLAY_LAYOUT),
+            ...patch,
+          },
+        }),
+      );
+    },
+    [props.onSetProEdit],
+  );
+
+  const normClipOverlayLayout = useMemo(
+    () => normalizeVideoOverlayLayout(proEdit.overlayLayout, DEFAULT_CLIP_OVERLAY_LAYOUT),
+    [proEdit.overlayLayout],
+  );
+
+  const resolvedClipLayout = useMemo(
+    () => resolveClipDirectorOverlayLayout(proEdit.overlayLayout, 1080, 1920),
+    [proEdit.overlayLayout],
+  );
+
+  const shortClipTitle = useMemo(() => {
+    const raw = (customTitle || selectedCar?.title || "").replace(/\s+/g, " ").trim();
+    return raw.slice(0, 44);
+  }, [customTitle, selectedCar?.title]);
+
+  const effCarStageMode =
+    normClipOverlayLayout.carVisibilityMode === "car_stage" ||
+    (normClipOverlayLayout.carVisibilityMode === "auto" && activeSeg?.framing === "blur_bg");
+  const isVerticalSourceClip = activeSeg?.framing !== "blur_bg";
+
+  const clipDragHandles = useMemo<StageDragHandleItem[]>(() => {
+    const items: StageDragHandleItem[] = [
+      {
+        id: "car",
+        label: "Кола (Нагоре/Надолу)",
+        yPct:
+          ((resolvedClipLayout.carStage.topY + resolvedClipLayout.carStage.height * 0.38) / 1920) *
+          100,
+        centerXPct: 50,
+        offsetXPct: 0,
+        widthPct: 50,
+        heightPct: 11,
+        color: "#0ea5e9",
+      },
+    ];
+    if (brandingEnabled || zoneIndicatorEnabled) {
+      items.push({
+        id: "title",
+        label: "Писания / Заглавие",
+        yPct: (resolvedClipLayout.titleAnchor.topY / 1920) * 100,
+        centerXPct:
+          ((resolvedClipLayout.titleAnchor.leftX + resolvedClipLayout.titleAnchor.maxWidth * 0.5) /
+            1080) *
+          100,
+        offsetXPct: normClipOverlayLayout.titleOffsetXPct,
+        widthPct: Math.min(82, (resolvedClipLayout.titleAnchor.maxWidth / 1080) * 100),
+        heightPct: 7.5,
+        color: "#3b82f6",
+      });
+    }
+    if (brandingEnabled) {
+      items.push({
+        id: "price",
+        label: "Цени & Лизинг",
+        yPct: (resolvedClipLayout.priceAnchor.topY / 1920) * 100,
+        centerXPct:
+          ((resolvedClipLayout.priceAnchor.leftX + resolvedClipLayout.priceAnchor.maxWidth * 0.5) /
+            1080) *
+          100,
+        offsetXPct: normClipOverlayLayout.priceOffsetXPct,
+        widthPct: Math.min(76, (resolvedClipLayout.priceAnchor.maxWidth / 1080) * 100),
+        heightPct: 8,
+        color: "#e62e3d",
+      });
+    }
+    if (subtitlesEnabled) {
+      items.push({
+        id: "subtitle",
+        label: "Субтитри",
+        yPct: Math.max(4, ((resolvedClipLayout.subtitleAnchor.anchorCenterY - 56) / 1920) * 100),
+        centerXPct: (resolvedClipLayout.subtitleAnchor.centerX / 1080) * 100,
+        offsetXPct: normClipOverlayLayout.subtitleOffsetXPct,
+        widthPct: Math.min(72, (resolvedClipLayout.subtitleAnchor.maxOuterW / 1080) * 100),
+        heightPct: 7.5,
+        color: "#eab308",
+      });
+    }
+    return items;
+  }, [
+    resolvedClipLayout,
+    normClipOverlayLayout,
+    brandingEnabled,
+    zoneIndicatorEnabled,
+    subtitlesEnabled,
+  ]);
+
   // Always-visible Live Video Preview Stage
   const stage =
     clips.length === 0 ? (
@@ -731,7 +846,7 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
       <div
         className="cc-stage-frame"
         onClick={() => {
-          if (!showRenderedMonitor) handleTogglePlay();
+          if (!showRenderedMonitor && !dragLayoutMode) handleTogglePlay();
         }}
       >
         {showRenderedMonitor && renderResult ? (
@@ -745,10 +860,12 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
           />
         ) : (
           <div
-            className={`live-stage-monitor ${activeSeg?.framing === "blur_bg" ? "cinema-stage" : "full-bleed"}`}
+            className={`live-stage-monitor ${effCarStageMode ? "cinema-stage" : "full-bleed"} ${
+              activeSheet === "style" || dragLayoutMode ? "layout-preview-visible" : ""
+            }`}
             style={{ width: "100%", height: "100%" }}
           >
-            {activeSeg?.framing === "blur_bg" && activeClip?.thumbDataUrl && !isOutroAtPlayhead && (
+            {effCarStageMode && activeClip?.thumbDataUrl && !isOutroAtPlayhead && (
               <img
                 src={activeClip.thumbDataUrl}
                 alt=""
@@ -757,7 +874,62 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
                 style={{ filter: `blur(18px) brightness(0.52) ${cssGrade.filter}` }}
               />
             )}
-            {activeClipVideoUrl ? (
+            {effCarStageMode ? (
+              <div
+                className={`live-stage-car-window ${
+                  normClipOverlayLayout.carVisibilityMode === "car_stage" && isVerticalSourceClip
+                    ? "with-frame"
+                    : ""
+                }`}
+                style={{
+                  left: `${((resolvedClipLayout.carStage.leftX / 1080) * 100).toFixed(2)}%`,
+                  top: `${((resolvedClipLayout.carStage.topY / 1920) * 100).toFixed(2)}%`,
+                  width: `${((resolvedClipLayout.carStage.width / 1080) * 100).toFixed(2)}%`,
+                  height: `${((resolvedClipLayout.carStage.height / 1920) * 100).toFixed(2)}%`,
+                }}
+              >
+                {activeClipVideoUrl ? (
+                  <video
+                    ref={stageVideoRef}
+                    src={activeClipVideoUrl}
+                    poster={activeClip?.thumbDataUrl}
+                    playsInline
+                    muted={!activeSeg?.hasHumanSpeech}
+                    preload="auto"
+                    onLoadedMetadata={() => syncStageVideoToTime(true)}
+                    onCanPlay={() => syncStageVideoToTime(false)}
+                    style={{
+                      width: "100%",
+                      height: "100%",
+                      objectFit:
+                        normClipOverlayLayout.carVisibilityMode === "car_stage" &&
+                        isVerticalSourceClip
+                          ? "cover"
+                          : "contain",
+                      objectPosition: `${((activeSeg?.cropXRatio ?? 0.5) * 100).toFixed(1)}% ${((activeSeg?.cropYRatio ?? 0.52) * 100).toFixed(1)}%`,
+                      filter: cssGrade.filter,
+                      opacity: isOutroAtPlayhead ? 0.18 : 1,
+                    }}
+                  />
+                ) : activeClip?.thumbDataUrl ? (
+                  <img
+                    src={activeClip.thumbDataUrl}
+                    alt=""
+                    style={{
+                      width: "100%",
+                      height: "100%",
+                      objectFit:
+                        normClipOverlayLayout.carVisibilityMode === "car_stage" &&
+                        isVerticalSourceClip
+                          ? "cover"
+                          : "contain",
+                      filter: cssGrade.filter,
+                      opacity: isOutroAtPlayhead ? 0.18 : 1,
+                    }}
+                  />
+                ) : null}
+              </div>
+            ) : activeClipVideoUrl ? (
               <video
                 ref={stageVideoRef}
                 src={activeClipVideoUrl}
@@ -770,8 +942,21 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
                 style={{
                   width: "100%",
                   height: "100%",
-                  objectFit: activeSeg?.framing === "blur_bg" ? "contain" : "cover",
-                  objectPosition: `${((activeSeg?.cropXRatio ?? 0.5) * 100).toFixed(1)}% ${((activeSeg?.cropYRatio ?? 0.52) * 100).toFixed(1)}%`,
+                  objectFit: "cover",
+                  objectPosition: `${((activeSeg?.cropXRatio ?? 0.5) * 100).toFixed(1)}% ${(
+                    Math.max(
+                      0.08,
+                      Math.min(
+                        0.92,
+                        (activeSeg?.cropYRatio ?? 0.52) -
+                          normClipOverlayLayout.carOffsetYPct / 100,
+                      ),
+                    ) * 100
+                  ).toFixed(1)}%`,
+                  transform:
+                    normClipOverlayLayout.carScale > 1.005
+                      ? `scale(${normClipOverlayLayout.carScale.toFixed(3)})`
+                      : undefined,
                   filter: cssGrade.filter,
                   opacity: isOutroAtPlayhead ? 0.18 : 1,
                 }}
@@ -782,6 +967,10 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
                 alt=""
                 className="live-stage-photo"
                 style={{
+                  transform: `translateY(${normClipOverlayLayout.carOffsetYPct.toFixed(1)}%) scale(${Math.max(
+                    1,
+                    normClipOverlayLayout.carScale,
+                  ).toFixed(3)})`,
                   filter: cssGrade.filter,
                   opacity: isOutroAtPlayhead ? 0.18 : 1,
                 }}
@@ -830,65 +1019,153 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
             ) : (
               <>
                 {(brandingEnabled || zoneIndicatorEnabled) && (
-                  <div className="live-stage-top-hud">
-                    <div className="live-stage-brand-col">
-                      {brandingEnabled && (
-                        <>
-                          <span className="live-stage-brand-pill">IS AUTO ВАРНА</span>
-                          {leasingQuote?.priceBadgeText && (
-                            <span className="live-stage-price-pill">{leasingQuote.priceBadgeText}</span>
+                  <div
+                    className="live-stage-top-hud is-wysiwyg"
+                    style={{
+                      top: `${((resolvedClipLayout.titleAnchor.topY / 1920) * 100).toFixed(2)}%`,
+                      left: `${((resolvedClipLayout.titleAnchor.leftX / 1080) * 100).toFixed(2)}%`,
+                      right: `${(((1080 - resolvedClipLayout.titleAnchor.rightX) / 1080) * 100).toFixed(2)}%`,
+                    }}
+                  >
+                    <div className="live-stage-top-row">
+                      <div className="live-stage-brand-col">
+                        {brandingEnabled && (
+                          <>
+                            <span className="live-stage-brand-pill">IS AUTO ВАРНА</span>
+                            {!resolvedClipLayout.priceAnchor.separateFromTitle &&
+                              leasingQuote?.priceBadgeText && (
+                                <span className="live-stage-price-pill">
+                                  {leasingQuote.priceBadgeText}
+                                </span>
+                              )}
+                          </>
+                        )}
+                      </div>
+                      {zoneIndicatorEnabled && activeClip && (
+                        <span className={`live-stage-zone-pill ${activeClip.zone || "exterior"}`}>
+                          {formatShortZoneBadge(
+                            activeClip.zone || "exterior",
+                            activeClip.shotTag,
+                            activeClip.exactBadgeBg,
                           )}
-                        </>
+                        </span>
                       )}
                     </div>
-                    {zoneIndicatorEnabled && activeClip && (
-                      <span className={`live-stage-zone-pill ${activeClip.zone || "exterior"}`}>
-                        {formatShortZoneBadge(
-                          activeClip.zone || "exterior",
-                          activeClip.shotTag,
-                          activeClip.exactBadgeBg,
-                        )}
+                    {brandingEnabled && shortClipTitle && (
+                      <div className="live-stage-car-title">{shortClipTitle}</div>
+                    )}
+                    {brandingEnabled &&
+                      !resolvedClipLayout.priceAnchor.separateFromTitle &&
+                      leasingQuote?.hasPrice && (
+                        <div className="live-stage-leasing-bar">
+                          <span>20%: {leasingQuote.downPaymentValueText}</span>
+                          <strong>• {leasingQuote.monthlyValueText}</strong>
+                        </div>
+                      )}
+                  </div>
+                )}
+
+                {brandingEnabled && resolvedClipLayout.priceAnchor.separateFromTitle && (
+                  <div
+                    className="live-stage-bottom-hud"
+                    style={{
+                      top: `${((resolvedClipLayout.priceAnchor.topY / 1920) * 100).toFixed(2)}%`,
+                      bottom: "auto",
+                      left: `${((resolvedClipLayout.priceAnchor.leftX / 1080) * 100).toFixed(2)}%`,
+                      right: `${(((1080 - resolvedClipLayout.priceAnchor.rightX) / 1080) * 100).toFixed(2)}%`,
+                    }}
+                  >
+                    <div className="live-stage-offer-row">
+                      {leasingQuote?.priceBadgeText && (
+                        <span className="live-stage-crimson-price">{leasingQuote.priceBadgeText}</span>
+                      )}
+                      <span className="live-stage-contact-pill">
+                        <strong>{IS_AUTO_DEALER.phone}</strong>
+                        <span>{IS_AUTO_DEALER.address}</span>
                       </span>
+                    </div>
+                    {leasingQuote?.hasPrice && (
+                      <div className="live-stage-leasing-bar">
+                        <span>20%: {leasingQuote.downPaymentValueText}</span>
+                        <strong>• {leasingQuote.monthlyValueText}</strong>
+                      </div>
                     )}
                   </div>
                 )}
 
-                <div className="live-stage-bottom-hud">
-                  {liveSubtitleChunk && (
-                    <div className="live-stage-subtitles">
-                      {liveSubtitleChunk.words.map((word, wIdx) => (
-                        <span
-                          key={`${activeSegIndex}_${wIdx}_${word}`}
-                          className={wIdx === liveSubtitleChunk.activeIdx ? "live-sub-word active" : "live-sub-word"}
-                        >
-                          {word}
-                        </span>
-                      ))}
+                {subtitlesEnabled &&
+                  (liveSubtitleChunk || dragLayoutMode || activeSheet === "style") && (
+                    <div
+                      style={{
+                        position: "absolute",
+                        zIndex: 5,
+                        pointerEvents: "none",
+                        top: `${((resolvedClipLayout.subtitleAnchor.anchorCenterY / 1920) * 100).toFixed(2)}%`,
+                        left: `${((resolvedClipLayout.subtitleAnchor.safeLeft / 1080) * 100).toFixed(2)}%`,
+                        width: `${((resolvedClipLayout.subtitleAnchor.maxOuterW / 1080) * 100).toFixed(2)}%`,
+                        transform: "translateY(-50%)",
+                        display: "flex",
+                        justifyContent: "center",
+                      }}
+                    >
+                      <div className="live-stage-subtitles">
+                        {liveSubtitleChunk ? (
+                          liveSubtitleChunk.words.map((word, wIdx) => (
+                            <span
+                              key={`${activeSegIndex}_${wIdx}_${word}`}
+                              className={
+                                wIdx === liveSubtitleChunk.activeIdx
+                                  ? "live-sub-word active"
+                                  : "live-sub-word"
+                              }
+                            >
+                              {word}
+                            </span>
+                          ))
+                        ) : (
+                          <>
+                            <span className="live-sub-word active">ПОЗИЦИЯ</span>
+                            <span className="live-sub-word">НА</span>
+                            <span className="live-sub-word">СУБТИТРИТЕ</span>
+                          </>
+                        )}
+                      </div>
                     </div>
                   )}
-                  {brandingEnabled && leasingQuote?.hasPrice && (
-                    <div className="live-stage-leasing-bar">
-                      <span>20%: {leasingQuote.downPaymentValueText}</span>
-                      <strong>• {leasingQuote.monthlyValueText}</strong>
-                    </div>
-                  )}
-                </div>
               </>
             )}
 
-            <div className={`cc-stage-play-hint ${!isPlaying ? "visible" : ""}`}>
-              <div className="cc-stage-play-badge">
-                {isPlaying ? <Pause size={22} /> : <Play size={22} style={{ marginLeft: 3 }} />}
+            {!dragLayoutMode && (
+              <div className={`cc-stage-play-hint ${!isPlaying ? "visible" : ""}`}>
+                <div className="cc-stage-play-badge">
+                  {isPlaying ? <Pause size={22} /> : <Play size={22} style={{ marginLeft: 3 }} />}
+                </div>
               </div>
-            </div>
+            )}
           </div>
         )}
-        {showSafeZoneGuide && <TikTokSafeZoneOverlay />}
+        {(showSafeZoneGuide || dragLayoutMode) && <TikTokSafeZoneOverlay />}
+        <StageOverlayDragLayer
+          active={dragLayoutMode && !showRenderedMonitor && clips.length > 0 && !isOutroAtPlayhead}
+          handles={clipDragHandles}
+          carOffsetYPct={normClipOverlayLayout.carOffsetYPct}
+          onUpdateLayout={updateOverlayLayout}
+        />
       </div>
     );
 
   const stageFloatingRight = (
     <>
+      {includedClipsCount > 0 && !showRenderedMonitor && (
+        <button
+          type="button"
+          className={`cc-stage-chip ${dragLayoutMode ? "active" : ""}`}
+          onClick={() => setDragLayoutMode((v) => !v)}
+          title="Мести с пръст или мишка колата, писанията, цените и субтитрите"
+        >
+          ✋ {dragLayoutMode ? "Готово" : "Позиции"}
+        </button>
+      )}
       {includedClipsCount > 0 && (
         <button
           type="button"
@@ -1569,6 +1846,20 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
                 onChange={(e) => props.onSetOutroEnabled(e.target.checked)}
               />
             </label>
+          </div>
+
+          <div className="cc-sheet-section">
+            <OverlayLayoutControls
+              value={proEdit.overlayLayout}
+              defaultLayout={DEFAULT_CLIP_OVERLAY_LAYOUT}
+              onChange={updateOverlayLayout}
+              onReset={() => updateOverlayLayout({ ...DEFAULT_CLIP_OVERLAY_LAYOUT })}
+              dragModeActive={dragLayoutMode}
+              onToggleDragMode={() => {
+                setDragLayoutMode((v) => !v);
+                setActiveSheet(null);
+              }}
+            />
           </div>
         </>
       );

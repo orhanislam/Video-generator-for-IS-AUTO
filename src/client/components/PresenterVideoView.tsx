@@ -70,8 +70,20 @@ import {
 } from "../presenter-video-client";
 import { downloadMediaSafely } from "../video-download";
 import { CapCutClassicBanner, useStudioUiMode } from "./CapCutEditorShell";
+import {
+  OverlayLayoutControls,
+  StageOverlayDragLayer,
+  type StageDragHandleItem,
+} from "./OverlayLayoutControls";
 import { PresenterCapCutStudio } from "./PresenterCapCutStudio";
 import { SubtitleTimelineEditor } from "./SubtitleTimelineEditor";
+import {
+  DEFAULT_PRESENTER_OVERLAY_LAYOUT,
+  isDefaultOverlayLayout,
+  normalizeVideoOverlayLayout,
+  resolvePresenterOverlayLayout,
+  type VideoOverlayLayoutConfig,
+} from "../../shared/video-overlay-layout";
 
 interface PresenterVideoViewProps {
   selectedCar: ClientCarListing | null;
@@ -206,6 +218,24 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
   const [aligningNeural, setAligningNeural] = useState<boolean>(false);
   const [alignStatus, setAlignStatus] = useState<string>("");
   const [showSafeZoneGuide, setShowSafeZoneGuide] = useState(false);
+  const [classicDragLayoutMode, setClassicDragLayoutMode] = useState(false);
+  const updatePresenterOverlayLayout = useCallback((patch: Partial<VideoOverlayLayoutConfig>) => {
+    setOptions((prev) => {
+      const merged = normalizeVideoOverlayLayout(
+        { ...(prev.overlayLayout || {}), ...patch },
+        DEFAULT_PRESENTER_OVERLAY_LAYOUT,
+      );
+      const enableBadge =
+        patch.titlePlacement !== undefined ||
+        patch.titleYPct !== undefined ||
+        patch.titleOffsetXPct !== undefined;
+      return {
+        ...prev,
+        ...(enableBadge && !prev.showTopBrandBadge ? { showTopBrandBadge: true } : {}),
+        overlayLayout: merged,
+      };
+    });
+  }, []);
   const activeSessionIdRef = useRef<string | null>(null);
   const cuesMutationSeqRef = useRef<number>(0);
   const cueUndoStackRef = useRef<PresenterSubtitleCue[][]>([]);
@@ -529,9 +559,30 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
       const previewFallback =
         opts?.previewWhenPaused ?? (!isScrubbingRef.current && (vid ? vid.paused : true));
 
+      const effectivePreviewCues: ReadonlyArray<PresenterSubtitleCue> =
+        cuesNow.length > 0
+          ? cuesNow
+          : optionsNow.subtitlesEnabled &&
+              previewFallback &&
+              !isDefaultOverlayLayout(optionsNow.overlayLayout, DEFAULT_PRESENTER_OVERLAY_LAYOUT)
+            ? [
+                {
+                  id: "__layout_preview__",
+                  startSec: 0,
+                  endSec: 99999,
+                  text: "ПОЗИЦИЯ НА СУБТИТРИТЕ",
+                  words: [
+                    { text: "ПОЗИЦИЯ", startSec: 0, endSec: 0.5, isHighlight: true },
+                    { text: "НА", startSec: 0.5, endSec: 0.8 },
+                    { text: "СУБТИТРИТЕ", startSec: 0.8, endSec: 1.4 },
+                  ],
+                },
+              ]
+            : cuesNow;
+
       const sel =
-        optionsNow.subtitlesEnabled && cuesNow.length > 0
-          ? selectActivePresenterCueAndWord(cuesNow, safeT, {
+        optionsNow.subtitlesEnabled && effectivePreviewCues.length > 0
+          ? selectActivePresenterCueAndWord(effectivePreviewCues, safeT, {
               previewFirstWhenPaused: previewFallback,
             })
           : null;
@@ -569,7 +620,7 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
           width: targetW,
           height: targetH,
           timeSec: safeT,
-          cues: cuesNow,
+          cues: effectivePreviewCues,
           callouts: calloutsNow,
           options: optionsNow,
           showSafeZoneGuide: showGuideNow,
@@ -1889,6 +1940,90 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
     );
   }
 
+  const classicStageW = options.aspectRatio === "16:9" ? 1920 : 1080;
+  const classicStageH = options.aspectRatio === "16:9" ? 1080 : 1920;
+  const classicNormOverlay = normalizeVideoOverlayLayout(
+    options.overlayLayout,
+    DEFAULT_PRESENTER_OVERLAY_LAYOUT,
+  );
+  const classicResolvedLayout = resolvePresenterOverlayLayout({
+    width: classicStageW,
+    height: classicStageH,
+    faceProtectionShift: options.faceProtectionShift,
+    layout: options.overlayLayout,
+  });
+  const classicVideoStyle: React.CSSProperties | undefined =
+    classicNormOverlay.carVisibilityMode === "car_stage"
+      ? {
+          position: "absolute",
+          left: `${((classicResolvedLayout.carStage.leftX / classicStageW) * 100).toFixed(2)}%`,
+          top: `${((classicResolvedLayout.carStage.topY / classicStageH) * 100).toFixed(2)}%`,
+          width: `${((classicResolvedLayout.carStage.width / classicStageW) * 100).toFixed(2)}%`,
+          height: `${((classicResolvedLayout.carStage.height / classicStageH) * 100).toFixed(2)}%`,
+          objectFit: "contain",
+        }
+      : Math.abs(classicNormOverlay.carOffsetYPct) >= 0.2 ||
+          Math.abs(classicNormOverlay.carScale - 1) >= 0.01
+        ? {
+            transform: `translateY(${classicNormOverlay.carOffsetYPct.toFixed(1)}%) scale(${Math.max(
+              1,
+              classicNormOverlay.carScale,
+            ).toFixed(3)})`,
+          }
+        : undefined;
+  const classicDragHandles: StageDragHandleItem[] = [
+    {
+      id: "car",
+      label: "Видео / Кола (Нагоре/Надолу)",
+      yPct:
+        ((classicResolvedLayout.carStage.topY + classicResolvedLayout.carStage.height * 0.4) /
+          classicStageH) *
+        100,
+      centerXPct: 50,
+      offsetXPct: 0,
+      widthPct: 50,
+      heightPct: 11,
+      color: "#0ea5e9",
+    },
+    {
+      id: "title",
+      label: "Бадж IS AUTO / Цена",
+      yPct: (classicResolvedLayout.brandBadgeTopY / classicStageH) * 100,
+      centerXPct: (classicResolvedLayout.brandBadgeCenterX / classicStageW) * 100,
+      offsetXPct: classicNormOverlay.titleOffsetXPct,
+      widthPct: 68,
+      heightPct: 6.5,
+      color: "#3b82f6",
+    },
+    {
+      id: "price",
+      label: "Инфо-табелки (Callouts)",
+      yPct: (classicResolvedLayout.calloutTopY / classicStageH) * 100,
+      centerXPct: (classicResolvedLayout.calloutCenterX / classicStageW) * 100,
+      offsetXPct: classicNormOverlay.priceOffsetXPct,
+      widthPct: 64,
+      heightPct: 6.5,
+      color: "#e62e3d",
+    },
+    ...(options.subtitlesEnabled
+      ? [
+          {
+            id: "subtitle" as const,
+            label: "Субтитри",
+            yPct: Math.max(
+              4,
+              ((classicResolvedLayout.subtitleCenterY - 52) / classicStageH) * 100,
+            ),
+            centerXPct: (classicResolvedLayout.subtitleCenterX / classicStageW) * 100,
+            offsetXPct: classicNormOverlay.subtitleOffsetXPct,
+            widthPct: 72,
+            heightPct: 7.5,
+            color: "#eab308",
+          },
+        ]
+      : []),
+  ];
+
   return (
     <>
       <CapCutClassicBanner
@@ -2162,6 +2297,14 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
                   </button>
                   <button
                     type="button"
+                    className={`btn btn-sm ${classicDragLayoutMode ? "btn-primary" : "btn-secondary"}`}
+                    onClick={() => setClassicDragLayoutMode((v) => !v)}
+                    title="Мести с пръст или мишка баджа, табелките, субтитрите и колата"
+                  >
+                    ✋ {classicDragLayoutMode ? "Готово" : "Позиции"}
+                  </button>
+                  <button
+                    type="button"
                     className={`btn btn-sm ${showSafeZoneGuide ? "btn-primary" : "btn-secondary"}`}
                     onClick={() => setShowSafeZoneGuide((v) => !v)}
                     title="Покажи червените TikTok / Reels UI забранени зони"
@@ -2173,7 +2316,9 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
 
               <div
                 className={`presenter-stage ${options.aspectRatio === "16:9" ? "ratio-16-9" : "ratio-9-16"}`}
-                onClick={togglePlay}
+                onClick={() => {
+                  if (!classicDragLayoutMode) togglePlay();
+                }}
               >
                 <video
                   ref={videoRef}
@@ -2181,8 +2326,15 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
                   playsInline
                   preload="auto"
                   className="presenter-stage-video"
+                  style={classicVideoStyle}
                 />
                 <canvas ref={overlayCanvasRef} className="presenter-stage-overlay" />
+                <StageOverlayDragLayer
+                  active={classicDragLayoutMode}
+                  handles={classicDragHandles}
+                  carOffsetYPct={classicNormOverlay.carOffsetYPct}
+                  onUpdateLayout={updatePresenterOverlayLayout}
+                />
               </div>
 
               {/* Playback Controls */}
@@ -2926,6 +3078,23 @@ export const PresenterVideoView: React.FC<PresenterVideoViewProps> = ({
                   />
                 </div>
               )}
+
+              <div style={{ margin: "10px 0 14px" }}>
+                <OverlayLayoutControls
+                  value={options.overlayLayout}
+                  defaultLayout={DEFAULT_PRESENTER_OVERLAY_LAYOUT}
+                  onChange={updatePresenterOverlayLayout}
+                  onReset={() =>
+                    updatePresenterOverlayLayout({ ...DEFAULT_PRESENTER_OVERLAY_LAYOUT })
+                  }
+                  titleSectionLabel="🏷️ Бадж (IS AUTO • Модел & Цена)"
+                  priceSectionLabel="📌 Инфо-табелки (Callouts)"
+                  subtitleSectionLabel="💬 Субтитри"
+                  dragModeActive={classicDragLayoutMode}
+                  onToggleDragMode={() => setClassicDragLayoutMode((v) => !v)}
+                  compact
+                />
+              </div>
 
               {/* Interactive Subtitle Cue List */}
               <div className="presenter-cue-header">

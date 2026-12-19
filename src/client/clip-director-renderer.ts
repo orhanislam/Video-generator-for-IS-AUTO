@@ -45,6 +45,10 @@ import {
   WebCodecsSegmentVideoReader,
 } from "../shared/mp4-video-demuxer";
 import { calculateCarLeasingQuote } from "../shared/leasing-calculator";
+import {
+  resolveClipDirectorOverlayLayout,
+  type VideoOverlayLayoutConfig,
+} from "../shared/video-overlay-layout";
 import { buildShotLockedNarratorSchedule } from "../shared/shot-plan";
 import type { PhotoZone, ScriptSegment, TtsEngineType, WordTiming } from "../shared/types";
 import {
@@ -557,10 +561,12 @@ export function drawBrandingOverlay(
   t = 1.0,
   bodyDurationSec = 20.0,
   drawAtmosphericGradients = true,
+  overlayLayout?: Partial<VideoOverlayLayoutConfig> | null,
 ): void {
-  const x0 = TIKTOK_SAFE_ZONE.leftSafeX + 2; // 134 (keeps card strokes strictly >= 132)
-  const rightMaxX = TIKTOK_SAFE_ZONE.headerRightSafeX - 2; // 946 (keeps strokes strictly <= 948)
-  const maxColW = rightMaxX - x0; // 812
+  const resolvedLayout = resolveClipDirectorOverlayLayout(overlayLayout, W, H);
+  const x0 = resolvedLayout.titleAnchor.leftX;
+  const rightMaxX = resolvedLayout.titleAnchor.rightX;
+  const maxColW = resolvedLayout.titleAnchor.maxWidth;
 
   const entranceEase = 1 - Math.pow(1 - Math.max(0, Math.min(1, t / 0.42)), 3);
   let heroReveal = 1.0;
@@ -602,7 +608,94 @@ export function drawBrandingOverlay(
       });
 
   const slideOffsetPx = Math.round((1 - entranceEase) * 18);
-  const baseTopY = TIKTOK_SAFE_ZONE.topSafeY + 4 + slideOffsetPx; // >= 252px
+  const baseTopY = resolvedLayout.titleAnchor.topY + slideOffsetPx;
+  const separatePrice = resolvedLayout.priceAnchor.separateFromTitle;
+
+  const drawFullPriceAndLeasingCard = (
+    px0: number,
+    pRightMax: number,
+    pTopY: number,
+    alphaMul: number,
+  ) => {
+    if (!quote.hasPrice || alphaMul <= 0.01) return;
+    ctx.save();
+    ctx.globalAlpha = entranceEase * alphaMul;
+    const finalPriceTxt = quote.finalPriceBadgeText;
+    const netTagTxt = quote.netPriceSubText;
+    const pricePillH = 66;
+    const keepSafe = overlayLayout?.keepInsideSafeZone !== false;
+    const priceRowRightX = keepSafe
+      ? Math.min(pRightMax, tiktokSafeRightXForBox(pTopY, pricePillH))
+      : pRightMax;
+    const priceRowMaxW = Math.max(280, priceRowRightX - px0);
+
+    const maxFinalPillW = netTagTxt ? Math.round(priceRowMaxW * 0.69) : priceRowMaxW;
+    const fpPx = fitSingleLineFontPx(ctx, finalPriceTxt, maxFinalPillW - 40, 40, 22, 900);
+    ctx.font = `900 ${fpPx}px ${FONT_STACK}`;
+    const pw = Math.min(maxFinalPillW, Math.round(ctx.measureText(finalPriceTxt).width + 42));
+
+    drawRoundedRect(ctx, px0, pTopY, pw, pricePillH, 15);
+    ctx.fillStyle = "#e62e3d";
+    ctx.fill();
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.28)";
+    ctx.lineWidth = 1.8;
+    ctx.stroke();
+
+    ctx.textBaseline = "middle";
+    ctx.textAlign = "left";
+    drawCrispOutlinedText(ctx, finalPriceTxt, px0 + 21, pTopY + pricePillH / 2 + 1, "#ffffff", 3.4);
+
+    if (netTagTxt) {
+      const nx = px0 + pw + 10;
+      const availNetW = priceRowRightX - nx;
+      if (availNetW >= 150) {
+        const nPx = fitSingleLineFontPx(ctx, netTagTxt, availNetW - 28, 26, 16, 800);
+        ctx.font = `800 ${nPx}px ${FONT_STACK}`;
+        const nw = Math.min(availNetW, Math.round(ctx.measureText(netTagTxt).width + 30));
+        drawRoundedRect(ctx, nx, pTopY + 3, nw, pricePillH - 6, 14);
+        ctx.fillStyle = "rgba(9, 12, 19, 0.92)";
+        ctx.fill();
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.28)";
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+        drawCrispOutlinedText(ctx, netTagTxt, nx + 15, pTopY + pricePillH / 2 + 1, "#f1f5f9", 2.8);
+      }
+    }
+
+    const leaseY = pTopY + pricePillH + 10;
+    const leaseCardH = 104;
+    const leaseRightX = keepSafe
+      ? Math.min(pRightMax, tiktokSafeRightXForBox(leaseY, leaseCardH))
+      : pRightMax;
+    const leaseMaxW = Math.max(280, leaseRightX - px0);
+    const leaseLine1 = `ЛИЗИНГ 20%: ${quote.downPaymentValueText}`;
+    const leaseLine2 = `МЕСЕЧНА ВНОСКА: ${quote.monthlyValueText}`;
+    const l1Px = fitSingleLineFontPx(ctx, leaseLine1, leaseMaxW - 46, 34, 20, 900);
+    ctx.font = `900 ${l1Px}px ${FONT_STACK}`;
+    const l1W = ctx.measureText(leaseLine1).width;
+
+    const l2Px = fitSingleLineFontPx(ctx, leaseLine2, leaseMaxW - 46, 36, 20, 900);
+    ctx.font = `900 ${l2Px}px ${FONT_STACK}`;
+    const l2W = ctx.measureText(leaseLine2).width;
+
+    const lw = Math.min(leaseMaxW, Math.round(Math.max(l1W, l2W) + 46));
+
+    drawRoundedRect(ctx, px0, leaseY, lw, leaseCardH, 16);
+    ctx.fillStyle = "rgba(9, 12, 19, 0.93)";
+    ctx.fill();
+    ctx.strokeStyle = "rgba(250, 204, 21, 0.66)";
+    ctx.lineWidth = 2.0;
+    ctx.stroke();
+
+    ctx.textBaseline = "middle";
+    ctx.textAlign = "left";
+    ctx.font = `900 ${l1Px}px ${FONT_STACK}`;
+    drawCrispOutlinedText(ctx, leaseLine1, px0 + 23, leaseY + 30, "#fde047", 3.4);
+
+    ctx.font = `900 ${l2Px}px ${FONT_STACK}`;
+    drawCrispOutlinedText(ctx, leaseLine2, px0 + 23, leaseY + 75, "#4ade80", 3.6);
+    ctx.restore();
+  };
 
   ctx.save();
   ctx.globalAlpha = Math.max(0.05, entranceEase);
@@ -638,12 +731,11 @@ export function drawBrandingOverlay(
     rightReservedW = zw + 12;
   }
 
-  // Compact 2-Row Cinema Floating Header during middle B-roll (`Y = 252 .. 380px`)
-  // Large mobile-readable Car Name (Row 1) + Bold Crimson Final Price & Leasing/Monthly (Row 2)!
+  // Compact 2-Row Cinema Floating Header during middle B-roll
   if (compactReveal > 0.01) {
     ctx.save();
     ctx.globalAlpha = entranceEase * compactReveal;
-    const availCompactW = Math.max(340, maxColW - rightReservedW);
+    const availCompactW = Math.max(300, maxColW - rightReservedW);
     const compactRow1Text = compactModelTitle || "IS AUTO ВАРНА";
     const cPx = fitSingleLineFontPx(ctx, compactRow1Text, availCompactW - 42, 34, 21, 900);
     ctx.font = `900 ${cPx}px ${FONT_STACK}`;
@@ -664,8 +756,8 @@ export function drawBrandingOverlay(
     ctx.textAlign = "left";
     drawCrispOutlinedText(ctx, compactRow1Text, x0 + 22, baseTopY + 29, "#ffffff", 3.4);
 
-    // Compact Row 2 (`Y = baseTopY + 64 .. baseTopY + 126`): Large Crimson Price Pill + Gold/Green Leasing Pill!
-    if (quote.hasPrice) {
+    // When price shares the default attached block with title, draw compact Row 2 underneath
+    if (quote.hasPrice && !separatePrice) {
       const row2Y = baseTopY + 64;
       const row2H = 60;
       const compactPriceTxt = quote.vatMode === "excl_vat"
@@ -717,7 +809,7 @@ export function drawBrandingOverlay(
     ctx.restore();
   }
 
-  // Full Editorial Hero Card (Opening Hook & Closing Pricing Climax — 100% below TikTok Search Bar!)
+  // Full Editorial Hero Card (Opening Hook & Closing Pricing Climax)
   if (heroReveal > 0.01) {
     ctx.save();
     ctx.globalAlpha = entranceEase * heroReveal;
@@ -725,7 +817,10 @@ export function drawBrandingOverlay(
     let yCur = baseTopY;
     ctx.font = `800 25px ${FONT_STACK}`;
     const brandTxt = "IS AUTO  •  ВАРНА";
-    const bw = Math.min(maxColW - rightReservedW, Math.round(ctx.measureText(brandTxt).width + 48));
+    const bw = Math.min(
+      Math.max(240, maxColW - rightReservedW),
+      Math.round(ctx.measureText(brandTxt).width + 48),
+    );
 
     drawRoundedRect(ctx, x0, yCur, bw, 50, 14);
     ctx.fillStyle = "rgba(9, 12, 19, 0.92)";
@@ -742,13 +837,12 @@ export function drawBrandingOverlay(
     ctx.textAlign = "left";
     drawCrispOutlinedText(ctx, brandTxt, x0 + 24, yCur + 26, "#ffffff", 3.2);
 
-    yCur += 60; // Y = 312px
+    yCur += 60;
 
-    // Large High-Contrast Hero Car Title (`AUDI RS6 AVANT 4.0 TFSI`) with dark glass card + bold outline
     let titleFontPx = cleanUpperTitle.length > 30 ? 46 : cleanUpperTitle.length > 20 ? 52 : 58;
-    const titleInnerMaxW = maxColW - 44;
+    const titleInnerMaxW = Math.max(240, maxColW - 44);
     let titleLines: string[] = [];
-    while (titleFontPx >= 36) {
+    while (titleFontPx >= 32) {
       ctx.font = `900 ${titleFontPx}px ${FONT_STACK}`;
       const wrapped = wrapLines(ctx, cleanUpperTitle, titleInnerMaxW);
       const widestWord = cleanUpperTitle
@@ -801,79 +895,21 @@ export function drawBrandingOverlay(
     }
     yCur += titleBoxH + 10;
 
-    // Dedicated Large Crimson Final Price Row + Spacious 2-Line Leasing & Monthly Installment Card
-    if (quote.hasPrice) {
-      const finalPriceTxt = quote.finalPriceBadgeText; // e.g. "КРАЙНА ЦЕНА: 59 880 € С ДДС"
-      const netTagTxt = quote.netPriceSubText; // e.g. "49 900 € БЕЗ ДДС" when excl_vat
-      const pricePillH = 66;
-      const priceRowRightX = tiktokSafeRightXForBox(yCur, pricePillH);
-      const priceRowMaxW = priceRowRightX - x0;
-
-      const maxFinalPillW = netTagTxt ? Math.round(priceRowMaxW * 0.69) : priceRowMaxW;
-      const fpPx = fitSingleLineFontPx(ctx, finalPriceTxt, maxFinalPillW - 40, 40, 24, 900);
-      ctx.font = `900 ${fpPx}px ${FONT_STACK}`;
-      const pw = Math.min(maxFinalPillW, Math.round(ctx.measureText(finalPriceTxt).width + 42));
-
-      drawRoundedRect(ctx, x0, yCur, pw, pricePillH, 15);
-      ctx.fillStyle = "#e62e3d";
-      ctx.fill();
-      ctx.strokeStyle = "rgba(255, 255, 255, 0.28)";
-      ctx.lineWidth = 1.8;
-      ctx.stroke();
-
-      ctx.textBaseline = "middle";
-      ctx.textAlign = "left";
-      drawCrispOutlinedText(ctx, finalPriceTxt, x0 + 21, yCur + pricePillH / 2 + 1, "#ffffff", 3.4);
-
-      if (netTagTxt) {
-        const nx = x0 + pw + 10;
-        const availNetW = priceRowRightX - nx;
-        if (availNetW >= 160) {
-          const nPx = fitSingleLineFontPx(ctx, netTagTxt, availNetW - 28, 26, 17, 800);
-          ctx.font = `800 ${nPx}px ${FONT_STACK}`;
-          const nw = Math.min(availNetW, Math.round(ctx.measureText(netTagTxt).width + 30));
-          drawRoundedRect(ctx, nx, yCur + 3, nw, pricePillH - 6, 14);
-          ctx.fillStyle = "rgba(9, 12, 19, 0.92)";
-          ctx.fill();
-          ctx.strokeStyle = "rgba(255, 255, 255, 0.28)";
-          ctx.lineWidth = 1.6;
-          ctx.stroke();
-          drawCrispOutlinedText(ctx, netTagTxt, nx + 15, yCur + pricePillH / 2 + 1, "#f1f5f9", 2.8);
-        }
-      }
-
-      // Dedicated 2-Line High-Visibility Leasing 20% + Monthly Installment Card (HUGE mobile-readable numbers!)
-      const leaseY = yCur + pricePillH + 10;
-      const leaseCardH = 104;
-      const leaseMaxW = tiktokSafeRightXForBox(leaseY, leaseCardH) - x0;
-      const leaseLine1 = `ЛИЗИНГ 20%: ${quote.downPaymentValueText}`;
-      const leaseLine2 = `МЕСЕЧНА ВНОСКА: ${quote.monthlyValueText}`;
-      const l1Px = fitSingleLineFontPx(ctx, leaseLine1, leaseMaxW - 46, 34, 22, 900);
-      ctx.font = `900 ${l1Px}px ${FONT_STACK}`;
-      const l1W = ctx.measureText(leaseLine1).width;
-
-      const l2Px = fitSingleLineFontPx(ctx, leaseLine2, leaseMaxW - 46, 36, 22, 900);
-      ctx.font = `900 ${l2Px}px ${FONT_STACK}`;
-      const l2W = ctx.measureText(leaseLine2).width;
-
-      const lw = Math.min(leaseMaxW, Math.round(Math.max(l1W, l2W) + 46));
-
-      drawRoundedRect(ctx, x0, leaseY, lw, leaseCardH, 16);
-      ctx.fillStyle = "rgba(9, 12, 19, 0.93)";
-      ctx.fill();
-      ctx.strokeStyle = "rgba(250, 204, 21, 0.66)";
-      ctx.lineWidth = 2.0;
-      ctx.stroke();
-
-      ctx.textBaseline = "middle";
-      ctx.textAlign = "left";
-      ctx.font = `900 ${l1Px}px ${FONT_STACK}`;
-      drawCrispOutlinedText(ctx, leaseLine1, x0 + 23, leaseY + 30, "#fde047", 3.4);
-
-      ctx.font = `900 ${l2Px}px ${FONT_STACK}`;
-      drawCrispOutlinedText(ctx, leaseLine2, x0 + 23, leaseY + 75, "#4ade80", 3.6);
+    if (quote.hasPrice && !separatePrice) {
+      drawFullPriceAndLeasingCard(x0, rightMaxX, yCur, heroReveal);
     }
     ctx.restore();
+  }
+
+  // When Price & Leasing is positioned independently (e.g. Под колата / custom Y% / car_stage),
+  // render it steadily in its dedicated user-selected anchor throughout the video!
+  if (separatePrice && quote.hasPrice) {
+    drawFullPriceAndLeasingCard(
+      resolvedLayout.priceAnchor.leftX,
+      resolvedLayout.priceAnchor.rightX,
+      resolvedLayout.priceAnchor.topY + slideOffsetPx,
+      1.0,
+    );
   }
 
   ctx.restore();
@@ -963,8 +999,7 @@ function resolveActiveEngineBadgeOverlay(
 
 /**
  * Live Engine Startup / Throttle Rev Equalizer Pill positioned strictly inside TikTok's ZOOM-AWARE lower safe
- * zone (`Y = 1010 .. 1068`, `X = 132 .. 830`), clear of the right-side TikTok action buttons, the bottom
- * caption/search bar, and above the subtitles.
+ * zone (or user-adjusted subtitle neighborhood).
  */
 export const ENGINE_BADGE_TOP_Y = 1010;
 export const ENGINE_BADGE_H = 58;
@@ -974,12 +1009,14 @@ export function drawEngineSoundBadge(
   alpha: number,
   badgeText = "ЗВУК НА ДВИГАТЕЛЯ",
   isGasPhase = true,
+  overlayLayout?: Partial<VideoOverlayLayoutConfig> | null,
 ): void {
   if (alpha <= 0.02) return;
-  const safeLeft = TIKTOK_SAFE_ZONE.leftSafeX;
-  const safeRight = TIKTOK_SAFE_ZONE.lowerRightSafeX;
-  const maxSafeW = safeRight - safeLeft; // 698
-  const centerX = TIKTOK_SAFE_ZONE.lowerCenterX; // 481
+  const resolved = resolveClipDirectorOverlayLayout(overlayLayout, W, H);
+  const safeLeft = resolved.subtitleAnchor.safeLeft;
+  const safeRight = resolved.subtitleAnchor.safeRight;
+  const maxSafeW = safeRight - safeLeft;
+  const centerX = resolved.subtitleAnchor.centerX;
 
   ctx.save();
   ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
@@ -989,7 +1026,7 @@ export function drawEngineSoundBadge(
   const pillW = Math.min(maxSafeW, Math.max(380, Math.round(txtW + 124)));
   const pillH = ENGINE_BADGE_H;
   const x = Math.max(safeLeft, Math.min(safeRight - pillW, Math.round(centerX - pillW / 2)));
-  const y = ENGINE_BADGE_TOP_Y;
+  const y = resolved.engineBadgeTopY;
 
   const accent = isGasPhase ? "#e62e3d" : "#38bdf8";
   drawRoundedRect(ctx, x, y, pillW, pillH, 29);
@@ -1020,7 +1057,7 @@ export function drawEngineSoundBadge(
 /**
  * CapCut-Pro / Cinema Kinetic Spring-Pop Subtitles:
  * - Sample-locked to DSP Acoustic Viterbi word timings
- * - Positioned inside TikTok's ZOOM-AWARE bottom & right safe zone (`Y = 1080 .. 1272 < 1290`, `X = 132 .. 830`)
+ * - Positioned inside TikTok's safe zone OR at the user's exact Above/Below/Dragged coordinates!
  * - Zero horizontal letter squishing: dynamically fits font size when a long word appears!
  */
 export function drawSubtitleAtTime(
@@ -1028,24 +1065,26 @@ export function drawSubtitleAtTime(
   cues: SubtitleCueGroup[],
   t: number,
   captionStyle: TikTokCaptionStyleId = "capcut_pro",
+  overlayLayout?: Partial<VideoOverlayLayoutConfig> | null,
 ): void {
   const cue = cues.find((c) => t >= c.start && t <= c.end);
   if (!cue || cue.words.length === 0) return;
 
-  const safeLeft = TIKTOK_SAFE_ZONE.leftSafeX; // 132
-  const safeRight = TIKTOK_SAFE_ZONE.lowerRightSafeX; // 830
-  const maxOuterW = safeRight - safeLeft; // 698
-  const maxInnerW = maxOuterW - 56; // 642
-  const centerX = TIKTOK_SAFE_ZONE.lowerCenterX; // 481
+  const resolvedLayout = resolveClipDirectorOverlayLayout(overlayLayout, W, H);
+  const sAnchor = resolvedLayout.subtitleAnchor;
+  const safeLeft = sAnchor.safeLeft;
+  const safeRight = sAnchor.safeRight;
+  const maxOuterW = sAnchor.maxOuterW;
+  const maxInnerW = maxOuterW - 56;
+  const centerX = sAnchor.centerX;
 
   const age = Math.max(0, t - cue.start);
   const popProgress = Math.min(1, age / 0.085);
   const popScale = 0.94 + 0.06 * (1 - Math.pow(1 - popProgress, 3));
 
   ctx.save();
-  // Hard clip inside TikTok Zoom-Aware Safe Zone so glow/shadow pixels never enter button column or engine badge
   ctx.beginPath();
-  ctx.rect(safeLeft, 1072, maxOuterW, TIKTOK_SAFE_ZONE.bottomSafeY - 1072);
+  ctx.rect(safeLeft, sAnchor.clipTopY, maxOuterW, Math.max(60, sAnchor.clipBottomY - sAnchor.clipTopY));
   ctx.clip();
 
   let baseFontPx =
@@ -1112,9 +1151,16 @@ export function drawSubtitleAtTime(
     if (lw > widestLine) widestLine = lw;
   }
   const boxW = Math.min(maxOuterW, Math.round(widestLine + 56));
-  const subtitleBottomLimitY = TIKTOK_SAFE_ZONE.bottomSafeY - 16;
-  const anchorCenterY =
-    lines.length > 1 ? Math.min(1182, Math.round(subtitleBottomLimitY - boxH / 2)) : 1192;
+  const subtitleBottomLimitY = sAnchor.clipBottomY - 14;
+  const subtitleTopLimitY = sAnchor.clipTopY + 10;
+  const anchorCenterY = resolvedLayout.isUntouchedDefault
+    ? lines.length > 1
+      ? Math.min(1182, Math.round(subtitleBottomLimitY - boxH / 2))
+      : 1192
+    : Math.max(
+        Math.round(subtitleTopLimitY + boxH / 2),
+        Math.min(sAnchor.anchorCenterY, Math.round(subtitleBottomLimitY - boxH / 2)),
+      );
   const clampedCenterX = Math.max(
     safeLeft + boxW / 2,
     Math.min(safeRight - boxW / 2, centerX),
@@ -2821,6 +2867,7 @@ function drawSourceInto1080x1920Stage(
   cropY: number,
   zoomFactor: number,
   stabilization?: StabilizedKeyframeTransform | null,
+  overlayLayout?: Partial<VideoOverlayLayoutConfig> | null,
 ): void {
   targetCtx.save();
   targetCtx.fillStyle = "#07090e";
@@ -2836,8 +2883,19 @@ function drawSourceInto1080x1920Stage(
         stabilization.zoom > 1.0005),
   );
 
-  if (framing === "blur_bg" && vw > vh) {
-    // High-definition 270x480 glass backdrop (only when user explicitly chose blur_bg framing)
+  const carVisMode = overlayLayout?.carVisibilityMode || "auto";
+  const carOffsetYPct = Number.isFinite(Number(overlayLayout?.carOffsetYPct))
+    ? Number(overlayLayout?.carOffsetYPct)
+    : 0;
+  const carScale = Number.isFinite(Number(overlayLayout?.carScale))
+    ? Math.max(0.72, Math.min(1.28, Number(overlayLayout?.carScale)))
+    : 1;
+
+  const useExplicitCarStage = carVisMode === "car_stage";
+  const useAutoBlurBg = carVisMode === "auto" && framing === "blur_bg" && vw > vh;
+
+  if (useExplicitCarStage || useAutoBlurBg) {
+    // High-definition 270x480 glass backdrop
     const blur = getFastAmbientBlurCanvas();
     const bw = blur.canvas.width;
     const bh = blur.canvas.height;
@@ -2846,53 +2904,100 @@ function drawSourceInto1080x1920Stage(
     blur.ctx.filter = "blur(9px)";
     blur.ctx.drawImage(source, bgCrop.sx, bgCrop.sy, bgCrop.sw, bgCrop.sh, -12, -12, bw + 24, bh + 24);
     blur.ctx.filter = "none";
-    blur.ctx.fillStyle = "rgba(6, 8, 14, 0.42)";
+    blur.ctx.fillStyle = "rgba(6, 8, 14, 0.46)";
     blur.ctx.fillRect(0, 0, bw, bh);
 
     targetCtx.drawImage(blur.canvas, 0, 0, W, H);
 
-    const fgScale = Math.min(W / vw, 1380 / vh) * zoomFactor;
-    const fw = vw * fgScale;
-    const fh = vh * fgScale;
-    const fx = (W - fw) / 2;
-    const fy = (H - fh) / 2;
+    const resolved = useExplicitCarStage
+      ? resolveClipDirectorOverlayLayout(overlayLayout, W, H)
+      : null;
 
-    targetCtx.save();
-    targetCtx.shadowColor = "rgba(0, 0, 0, 0.65)";
-    targetCtx.shadowBlur = 32;
-    if (hasStab && stabilization) {
-      // Clip to foreground frame rect and apply exact scale -> rotate -> translate stabilization inside it
-      targetCtx.beginPath();
-      targetCtx.rect(fx, fy, fw, fh);
-      targetCtx.clip();
-      const halfFw = fw * 0.5;
-      const halfFh = fh * 0.5;
-      const sTx = Math.max(-halfFw * 0.45, Math.min(halfFw * 0.45, stabilization.txNorm * fw));
-      const sTy = Math.max(-halfFh * 0.45, Math.min(halfFh * 0.45, stabilization.tyNorm * fh));
-      const absCos = Math.abs(Math.cos(stabilization.angleRad));
-      const absSin = Math.abs(Math.sin(stabilization.angleRad));
-      const availHalfFw = Math.max(1, halfFw - Math.abs(sTx));
-      const availHalfFh = Math.max(1, halfFh - Math.abs(sTy));
-      const rotHalfFw = halfFw * absCos + halfFh * absSin;
-      const rotHalfFh = halfFw * absSin + halfFh * absCos;
-      const reqZoom = Math.max(1.0, stabilization.zoom, rotHalfFw / availHalfFw, rotHalfFh / availHalfFh);
-      const effZ = reqZoom * 1.003;
-      targetCtx.translate(fx + halfFw, fy + halfFh);
-      targetCtx.scale(effZ, effZ);
-      if (Math.abs(stabilization.angleRad) > 1e-5) {
-        targetCtx.rotate(stabilization.angleRad);
+    if (useExplicitCarStage && resolved && vw <= vh) {
+      // Vertical clip inside dedicated unobstructed Car Stage window: extract subject-centered aspect-matched window!
+      const stg = resolved.carStage;
+      const targetAspect = stg.width / Math.max(1, stg.height);
+      const srcAspect = vw / Math.max(1, vh);
+      let sw = vw;
+      let sh = vh;
+      if (srcAspect > targetAspect) {
+        sw = Math.max(16, vh * targetAspect);
+      } else {
+        sh = Math.max(16, vw / targetAspect);
       }
-      targetCtx.translate(sTx, sTy);
-      targetCtx.drawImage(source, 0, 0, vw, vh, -halfFw, -halfFh, fw, fh);
+      const zDiv = Math.max(1, zoomFactor);
+      sw /= zDiv;
+      sh /= zDiv;
+      const sx = Math.max(0, Math.min(vw - sw, cropX * vw - sw * 0.5));
+      const sy = Math.max(0, Math.min(vh - sh, cropY * vh - sh * 0.5));
+
+      targetCtx.save();
+      targetCtx.shadowColor = "rgba(0, 0, 0, 0.65)";
+      targetCtx.shadowBlur = 28;
+      drawRoundedRect(targetCtx, stg.leftX, stg.topY, stg.width, stg.height, 24);
+      targetCtx.fillStyle = "#090b10";
+      targetCtx.fill();
+      targetCtx.shadowBlur = 0;
+
+      targetCtx.save();
+      drawRoundedRect(targetCtx, stg.leftX, stg.topY, stg.width, stg.height, 24);
+      targetCtx.clip();
+      targetCtx.drawImage(source, sx, sy, sw, sh, stg.leftX, stg.topY, stg.width, stg.height);
+      targetCtx.restore();
+
+      drawRoundedRect(targetCtx, stg.leftX, stg.topY, stg.width, stg.height, 24);
+      targetCtx.lineWidth = 2;
+      targetCtx.strokeStyle = "rgba(255, 255, 255, 0.22)";
+      targetCtx.stroke();
+      targetCtx.restore();
     } else {
-      targetCtx.drawImage(source, 0, 0, vw, vh, fx, fy, fw, fh);
+      const boxW = resolved ? resolved.carStage.width : W * carScale;
+      const boxH = resolved ? resolved.carStage.height : 1380 * carScale;
+      const fgScale = Math.min(boxW / vw, boxH / vh) * zoomFactor;
+      const fw = vw * fgScale;
+      const fh = vh * fgScale;
+      const fx = resolved
+        ? resolved.carStage.leftX + (resolved.carStage.width - fw) / 2
+        : (W - fw) / 2;
+      const fy = resolved
+        ? resolved.carStage.topY + (resolved.carStage.height - fh) / 2
+        : Math.max(40, Math.min(H - fh - 40, (H - fh) / 2 + (carOffsetYPct / 100) * H));
+
+      targetCtx.save();
+      targetCtx.shadowColor = "rgba(0, 0, 0, 0.65)";
+      targetCtx.shadowBlur = 32;
+      if (hasStab && stabilization) {
+        targetCtx.beginPath();
+        targetCtx.rect(fx, fy, fw, fh);
+        targetCtx.clip();
+        const halfFw = fw * 0.5;
+        const halfFh = fh * 0.5;
+        const sTx = Math.max(-halfFw * 0.45, Math.min(halfFw * 0.45, stabilization.txNorm * fw));
+        const sTy = Math.max(-halfFh * 0.45, Math.min(halfFh * 0.45, stabilization.tyNorm * fh));
+        const absCos = Math.abs(Math.cos(stabilization.angleRad));
+        const absSin = Math.abs(Math.sin(stabilization.angleRad));
+        const availHalfFw = Math.max(1, halfFw - Math.abs(sTx));
+        const availHalfFh = Math.max(1, halfFh - Math.abs(sTy));
+        const rotHalfFw = halfFw * absCos + halfFh * absSin;
+        const rotHalfFh = halfFw * absSin + halfFh * absCos;
+        const reqZoom = Math.max(1.0, stabilization.zoom, rotHalfFw / availHalfFw, rotHalfFh / availHalfFh);
+        const effZ = reqZoom * 1.003;
+        targetCtx.translate(fx + halfFw, fy + halfFh);
+        targetCtx.scale(effZ, effZ);
+        if (Math.abs(stabilization.angleRad) > 1e-5) {
+          targetCtx.rotate(stabilization.angleRad);
+        }
+        targetCtx.translate(sTx, sTy);
+        targetCtx.drawImage(source, 0, 0, vw, vh, -halfFw, -halfFh, fw, fh);
+      } else {
+        targetCtx.drawImage(source, 0, 0, vw, vh, fx, fy, fw, fh);
+      }
+      targetCtx.restore();
     }
-    targetCtx.restore();
   } else if (hasStab && stabilization) {
-    // Direct 1:1 native 4K/1080p 9:16 optical crop + exact scale -> rotate -> translate 4-DOF Super Pro warp!
-    // Anchoring in source pixels ensures 100.00% shake cancellation regardless of zoom factor and uses
-    // free 16:9 horizontal margins automatically with mathematically guaranteed 0% black borders!
-    const baseCrop = computeNative9x16SourceCropRect(vw, vh, cropX, cropY, zoomFactor);
+    const effCropY = Math.max(0.08, Math.min(0.92, cropY - carOffsetYPct / 100));
+    const effZoom = zoomFactor * Math.max(1.0, carScale);
+    const baseCrop = computeNative9x16SourceCropRect(vw, vh, cropX, effCropY, effZoom);
     const baseCx = baseCrop.sx + baseCrop.sw * 0.5;
     const baseCy = baseCrop.sy + baseCrop.sh * 0.5;
     const baseScale = W / Math.max(1, baseCrop.sw);
@@ -2909,7 +3014,6 @@ function drawSourceInto1080x1920Stage(
     const topRoom = Math.max(1, anchorY);
     const bottomRoom = Math.max(1, vh - anchorY);
 
-    // Exact 4-corner inverse check around shifted source anchor guarantees ZERO uncovered pixels!
     let neededMul = 1.0;
     const halfW = W * 0.5;
     const halfH = H * 0.5;
@@ -2936,8 +3040,9 @@ function drawSourceInto1080x1920Stage(
     }
     targetCtx.drawImage(source, -anchorX, -anchorY, vw, vh);
   } else {
-    // Direct 1:1 native 4K/1080p 9:16 optical crop onto 1080x1920 — zero intermediate downscale-then-upscale!
-    const crop = computeNative9x16SourceCropRect(vw, vh, cropX, cropY, zoomFactor);
+    const effCropY = Math.max(0.08, Math.min(0.92, cropY - carOffsetYPct / 100));
+    const effZoom = zoomFactor * Math.max(1.0, carScale);
+    const crop = computeNative9x16SourceCropRect(vw, vh, cropX, effCropY, effZoom);
     targetCtx.drawImage(source, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, W, H);
   }
 
@@ -3147,6 +3252,7 @@ async function captureAndDrawGradedVideoFrame(params: {
   isNewSegmentBoundary?: boolean;
   alreadyWokenThisFrame?: boolean;
   abortSignal?: AbortSignal;
+  overlayLayout?: Partial<VideoOverlayLayoutConfig> | null;
 }): Promise<void> {
   const {
     ctx,
@@ -3168,6 +3274,7 @@ async function captureAndDrawGradedVideoFrame(params: {
     decodedFrameCanvas = null,
     isNewSegmentBoundary = false,
     abortSignal,
+    overlayLayout,
   } = params;
 
   // Capture same-clip continuity BEFORE updating activeClipLastGoodIndex (guarantees 0% cross-cut ghosting!)
@@ -3245,6 +3352,7 @@ async function captureAndDrawGradedVideoFrame(params: {
         cropY,
         zoomFactor,
         stabilization,
+        overlayLayout,
       );
       hasPixels =
         (usedTier1WebCodecs || !shouldProbePixelsThisFrame) && !verifyGpuOutput
@@ -3279,6 +3387,7 @@ async function captureAndDrawGradedVideoFrame(params: {
         cropY,
         zoomFactor,
         stabilization,
+        overlayLayout,
       );
     }
   }
@@ -4451,6 +4560,7 @@ export async function tryRenderWebCodecsMp4(
           isNewSegmentBoundary: isCutBoundary && seg.idx > 0 && f > startFrame,
           alreadyWokenThisFrame: wokeNewDecoderThisFrame,
           abortSignal: input.abortSignal,
+          overlayLayout: proEdit.overlayLayout,
         });
 
         // Pro Automotive Cut Transition (Whip-Pan, Zoom-Punch, Flash Bloom, Optical Blur, Dissolve)
@@ -4472,6 +4582,8 @@ export async function tryRenderWebCodecsMp4(
             input.zoneIndicatorEnabled !== false ? activeVision : null,
             t,
             timeline.bodyDurationSec,
+            true,
+            proEdit.overlayLayout,
           );
         }
 
@@ -4490,11 +4602,12 @@ export async function tryRenderWebCodecsMp4(
             activeEngineBadge.alpha,
             activeEngineBadge.text,
             activeEngineBadge.isGasPhase,
+            proEdit.overlayLayout,
           );
         }
 
         if (input.subtitlesEnabled && cues.length > 0) {
-          drawSubtitleAtTime(ctx, cues, t, proEdit.captionStyle);
+          drawSubtitleAtTime(ctx, cues, t, proEdit.captionStyle, proEdit.overlayLayout);
         }
       }
 
@@ -5151,6 +5264,7 @@ export async function renderFallbackMediaRecorder(
         isNewSegmentBoundary: isCutBoundary && seg.idx > 0,
         alreadyWokenThisFrame: wokeNewDecoderThisFrame,
         abortSignal: input.abortSignal,
+        overlayLayout: proEdit.overlayLayout,
       });
 
       const inBoundary = seg.idx > 0 ? clientTransitionSchedule.boundaries[seg.idx - 1] : null;
@@ -5171,6 +5285,8 @@ export async function renderFallbackMediaRecorder(
           input.zoneIndicatorEnabled !== false ? activeVision : null,
           t,
           timeline.bodyDurationSec,
+          true,
+          proEdit.overlayLayout,
         );
       }
       const activeEngineBadge = resolveActiveEngineBadgeOverlay(
@@ -5187,10 +5303,11 @@ export async function renderFallbackMediaRecorder(
           activeEngineBadge.alpha,
           activeEngineBadge.text,
           activeEngineBadge.isGasPhase,
+          proEdit.overlayLayout,
         );
       }
       if (input.subtitlesEnabled && cues.length > 0) {
-        drawSubtitleAtTime(backCtx, cues, t, proEdit.captionStyle);
+        drawSubtitleAtTime(backCtx, cues, t, proEdit.captionStyle, proEdit.overlayLayout);
       }
     };
 

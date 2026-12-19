@@ -5,6 +5,11 @@ import {
 } from "./acoustic-subtitle-aligner.js";
 import type { TikTokCaptionStyleId } from "./cinema-pro-fx.js";
 import type { VideoAspectRatio } from "./types.js";
+import {
+  DEFAULT_PRESENTER_OVERLAY_LAYOUT,
+  resolvePresenterOverlayLayout,
+  type VideoOverlayLayoutConfig,
+} from "./video-overlay-layout.js";
 
 /**
  * IS AUTO Varna — Car Presenter Video Subtitles & Intelligent Diagnostic-First Editing Engine
@@ -144,6 +149,8 @@ export interface PresenterEditOptions {
   carPriceText: string;
   showOutro: boolean;
   protectedEngineRanges: Array<{ startSec: number; endSec: number }>;
+  /** User-controlled positioning of brand/price badge, callouts, subtitles, and car framing. */
+  overlayLayout?: Partial<VideoOverlayLayoutConfig>;
 }
 
 export const DEFAULT_PRESENTER_EDIT_OPTIONS: PresenterEditOptions = {
@@ -165,6 +172,7 @@ export const DEFAULT_PRESENTER_EDIT_OPTIONS: PresenterEditOptions = {
   carPriceText: "",
   showOutro: false,
   protectedEngineRanges: [],
+  overlayLayout: { ...DEFAULT_PRESENTER_OVERLAY_LAYOUT },
 };
 
 export function resolvePresenterOutputSpec(
@@ -2945,6 +2953,7 @@ export interface DrawPresenterOverlayParams {
     | "showTopBrandBadge"
     | "carTitle"
     | "carPriceText"
+    | "overlayLayout"
   >;
   fontStack?: string;
   showSafeZoneGuide?: boolean;
@@ -2972,6 +2981,12 @@ export function drawPresenterOverlayFrame(params: DrawPresenterOverlayParams): v
     params.fontStack ||
     '"StudioSansBold", "Montserrat", "Inter", "Roboto", "StudioFallbackBold", "DejaVu Sans", sans-serif';
   const isPortrait = height >= width;
+  const resolvedLayout = resolvePresenterOverlayLayout({
+    width,
+    height,
+    faceProtectionShift: options.faceProtectionShift,
+    layout: options.overlayLayout,
+  });
 
   // 1. Optional Visual TikTok / Reels Safe-Zone Guide (Preview QA Mode)
   if (showSafeZoneGuide && isPortrait) {
@@ -2988,7 +3003,12 @@ export function drawPresenterOverlayFrame(params: DrawPresenterOverlayParams): v
     ctx.strokeStyle = "rgba(34, 197, 94, 0.75)";
     ctx.lineWidth = Math.max(2, 2.5 * sx);
     ctx.beginPath();
-    ctx.rect(132 * sx, 1072 * sy, (830 - 132) * sx, (1290 - 1072) * sy);
+    ctx.rect(
+      resolvedLayout.subtitleSafeLeft,
+      resolvedLayout.subtitleClipTop,
+      resolvedLayout.subtitleSafeRight - resolvedLayout.subtitleSafeLeft,
+      Math.max(40, resolvedLayout.subtitleClipBottom - resolvedLayout.subtitleClipTop),
+    );
     ctx.stroke();
 
     ctx.font = `800 ${Math.round(24 * sx)}px ${fontStack}`;
@@ -3000,21 +3020,31 @@ export function drawPresenterOverlayFrame(params: DrawPresenterOverlayParams): v
     ctx.restore();
   }
 
-  // 2. Optional Discrete Top HUD Brand Badge (strictly inside top safe zone Y: 330..410)
+  // 2. Optional Discrete Brand & Price Badge (Above or Below car, or user-dragged position!)
   if (options.showTopBrandBadge) {
     const scale = isPortrait ? width / 1080 : height / 1080;
     ctx.save();
     const badgeLabel = options.carTitle
       ? `IS AUTO • ${options.carTitle}${options.carPriceText ? ` • ${options.carPriceText}` : ""}`
       : "IS AUTO • ВАРНА";
-    const maxW = isPortrait ? Math.round(780 * scale) : Math.round(920 * scale);
+    const maxW = isPortrait
+      ? resolvedLayout.brandBadgeTopY > 620 * (height / 1920)
+        ? Math.round(680 * scale)
+        : Math.round(780 * scale)
+      : Math.round(920 * scale);
     const fontPx = fitFontPx(ctx, badgeLabel.toUpperCase(), maxW - Math.round(44 * scale), Math.round(26 * scale), Math.round(16 * scale), fontStack, 800);
     ctx.font = `800 ${fontPx}px ${fontStack}`;
     const txtW = ctx.measureText(badgeLabel.toUpperCase()).width;
     const pillW = Math.min(maxW, Math.round(txtW + 46 * scale));
     const pillH = Math.round(52 * scale);
-    const pillX = isPortrait ? Math.round((width - pillW) / 2) : Math.round(56 * scale);
-    const pillY = isPortrait ? Math.round(332 * (height / 1920)) : Math.round(44 * scale);
+    const pillX =
+      isPortrait || !resolvedLayout.isUntouchedDefault
+        ? Math.max(
+            Math.round(24 * scale),
+            Math.min(width - pillW - Math.round(24 * scale), Math.round(resolvedLayout.brandBadgeCenterX - pillW / 2)),
+          )
+        : Math.round(56 * scale);
+    const pillY = resolvedLayout.brandBadgeTopY;
 
     drawRoundedRect(ctx, pillX, pillY, pillW, pillH, Math.round(14 * scale));
     ctx.fillStyle = "rgba(8, 11, 18, 0.78)";
@@ -3030,7 +3060,7 @@ export function drawPresenterOverlayFrame(params: DrawPresenterOverlayParams): v
     ctx.restore();
   }
 
-  // 3. Optional Fact Callout Pill (above subtitle box, never overlapping UI)
+  // 3. Optional Fact / Price Callout Pill (Above or Below car, or user-dragged position!)
   const activeCallout = callouts.find((c) => t >= c.startSec && t <= c.endSec && c.text.trim());
   if (activeCallout) {
     const scale = isPortrait ? width / 1080 : height / 1080;
@@ -3045,11 +3075,12 @@ export function drawPresenterOverlayFrame(params: DrawPresenterOverlayParams): v
     ctx.font = `900 ${fontPx}px ${fontStack}`;
     const pillW = Math.min(maxW, Math.round(ctx.measureText(label).width + 44 * scale));
     const pillH = Math.round(54 * scale);
-    const centerX = isPortrait ? Math.round(481 * (width / 1080)) : Math.round(width / 2);
-    const pillX = Math.round(centerX - pillW / 2);
-    const pillY = isPortrait
-      ? Math.round(996 * (height / 1920) + slideY)
-      : Math.round(height - 235 * scale + slideY);
+    const centerX = resolvedLayout.calloutCenterX;
+    const pillX = Math.max(
+      Math.round(24 * scale),
+      Math.min(width - pillW - Math.round(24 * scale), Math.round(centerX - pillW / 2)),
+    );
+    const pillY = Math.round(resolvedLayout.calloutTopY + slideY);
 
     drawRoundedRect(ctx, pillX, pillY, pillW, pillH, Math.round(14 * scale));
     const grad = ctx.createLinearGradient(pillX, pillY, pillX + pillW, pillY + pillH);
@@ -3068,7 +3099,7 @@ export function drawPresenterOverlayFrame(params: DrawPresenterOverlayParams): v
     ctx.restore();
   }
 
-  // 4. Kinetic IS AUTO Subtitles (strictly inside Safe-Zone)
+  // 4. Kinetic IS AUTO Subtitles (Above or Below car, or user-dragged position!)
   if (!options.subtitlesEnabled || cues.length === 0) return;
   const activeSelection = selectActivePresenterCueAndWord(cues, t, {
     previewFirstWhenPaused,
@@ -3083,13 +3114,13 @@ export function drawPresenterOverlayFrame(params: DrawPresenterOverlayParams): v
   const sy = isPortrait ? height / 1920 : height / 1080;
   const scale = Math.min(sx, sy);
 
-  const safeLeft = isPortrait ? Math.round(132 * sx) : Math.round(220 * sx);
-  const safeRight = isPortrait ? Math.round(830 * sx) : Math.round(1700 * sx);
-  const safeBottom = isPortrait ? Math.round(1290 * sy) : Math.round(1015 * sy);
-  const clipTop = isPortrait ? Math.round(1060 * sy) : Math.round(780 * sy);
+  const safeLeft = resolvedLayout.subtitleSafeLeft;
+  const safeRight = resolvedLayout.subtitleSafeRight;
+  const safeBottom = resolvedLayout.subtitleClipBottom;
+  const clipTop = resolvedLayout.subtitleClipTop;
   const maxOuterW = safeRight - safeLeft;
   const maxInnerW = maxOuterW - Math.round(52 * scale);
-  const centerX = isPortrait ? Math.round(481 * sx) : Math.round(width / 2);
+  const centerX = resolvedLayout.subtitleCenterX;
 
   const age = isPausedPreviewFallback ? 1 : Math.max(0, effectiveT - cue.startSec);
   const popProgress = Math.min(1, age / 0.085);
@@ -3097,7 +3128,7 @@ export function drawPresenterOverlayFrame(params: DrawPresenterOverlayParams): v
 
   ctx.save();
   ctx.beginPath();
-  ctx.rect(safeLeft, clipTop, maxOuterW, safeBottom - clipTop);
+  ctx.rect(safeLeft, clipTop, maxOuterW, Math.max(60, safeBottom - clipTop));
   ctx.clip();
 
   const subtitleBottomLimitY = safeBottom - Math.round(14 * scale);
@@ -3179,14 +3210,13 @@ export function drawPresenterOverlayFrame(params: DrawPresenterOverlayParams): v
     if (lw > widestLine) widestLine = lw;
   }
   const boxW = Math.min(maxOuterW, Math.round(widestLine + boxPadX));
-  const preferredPortraitY = options.faceProtectionShift
-    ? Math.round(1218 * sy)
-    : Math.round(1186 * sy);
+  const preferredCenterY = resolvedLayout.subtitleCenterY;
   const minCenterY = Math.round(clipTop + boxH / 2 + 4 * scale);
   const maxCenterY = Math.round(subtitleBottomLimitY - boxH / 2);
-  const anchorCenterY = isPortrait
-    ? Math.max(minCenterY, Math.min(preferredPortraitY, maxCenterY))
-    : Math.max(minCenterY, maxCenterY);
+  const anchorCenterY =
+    isPortrait || !resolvedLayout.isUntouchedDefault
+      ? Math.max(minCenterY, Math.min(preferredCenterY, maxCenterY))
+      : Math.max(minCenterY, maxCenterY);
 
   const clampedCenterX = Math.max(
     safeLeft + boxW / 2,

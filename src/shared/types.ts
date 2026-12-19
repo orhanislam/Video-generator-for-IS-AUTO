@@ -168,6 +168,8 @@ export type HalalAmbienceMode = "auto" | "outdoor_breeze" | "gentle_rain" | "cab
 
 export type HalalAudioLevel = "subtle" | "medium";
 
+import type { VideoOverlayLayoutConfig } from "./video-overlay-layout.js";
+
 export interface BrandingConfig {
   dealerTitle: string;
   dealerSubtitle: string;
@@ -183,6 +185,8 @@ export interface BrandingConfig {
   halalSfxLevel?: HalalAudioLevel;
   halalAmbienceMode?: HalalAmbienceMode;
   halalAmbienceLevel?: HalalAudioLevel;
+  /** User-controlled positioning of car stage, writings, prices/leasing, and subtitles (above/below car + fine Y/X). */
+  overlayLayout?: Partial<VideoOverlayLayoutConfig>;
 }
 
 export interface RenderRequest {

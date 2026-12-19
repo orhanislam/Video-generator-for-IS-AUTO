@@ -13,6 +13,7 @@ import {
   alignDisplayWordsWithNeuralCtc,
   isLowMemoryMobileBrowser,
 } from "../shared/neural-ctc-forced-aligner";
+import { resolvePresenterOverlayLayout } from "../shared/video-overlay-layout";
 import {
   alignPresenterWordsToAudioPcm,
   buildPresenterSubtitleCues,
@@ -1520,9 +1521,16 @@ function createPresenterOverlayCache(params: {
     };
   }
 
-  // On 1080×1920 portrait without top badge, all callouts (Y: 996..1070) & subtitles (Y: 1060..1290)
+  const resolvedOverlayLayout = resolvePresenterOverlayLayout({
+    width: outW,
+    height: outH,
+    faceProtectionShift: options.faceProtectionShift,
+    layout: options.overlayLayout,
+  });
+
+  // On 1080×1920 portrait without top badge and with default lower placement, all callouts & subtitles
   // live inside a compact 350px horizontal strip -> 5.5× fewer GPU pixels blitted per frame!
-  const usePortraitLowerStrip = isPortrait && !hasBrand;
+  const usePortraitLowerStrip = isPortrait && !hasBrand && resolvedOverlayLayout.isUntouchedDefault;
   const stripY = Math.max(0, Math.floor((960 / 1920) * outH));
   const stripBottom = Math.min(outH, Math.ceil((1310 / 1920) * outH));
   const stripH = Math.max(1, stripBottom - stripY);
@@ -1649,19 +1657,62 @@ function paintPresenterSourceOntoCanvas(params: {
   } = params;
   const safeW = Math.max(1, srcW);
   const safeH = Math.max(1, srcH);
+  const carVis = options.overlayLayout?.carVisibilityMode || "auto";
+  const carOffYPct = Number.isFinite(Number(options.overlayLayout?.carOffsetYPct))
+    ? Number(options.overlayLayout?.carOffsetYPct)
+    : 0;
+  const carScale = Number.isFinite(Number(options.overlayLayout?.carScale))
+    ? Math.max(0.72, Math.min(1.28, Number(options.overlayLayout?.carScale)))
+    : 1;
 
-  // Fast zero-resample 1:1 GPU blit when source already matches target 1080p dimensions & needs no CSS filter
-  if (safeW === outW && safeH === outH && !colorBoost) {
+  if (carVis === "car_stage") {
+    const resolved = resolvePresenterOverlayLayout({
+      width: outW,
+      height: outH,
+      faceProtectionShift: options.faceProtectionShift,
+      layout: options.overlayLayout,
+    });
+    const bgScale = Math.max((outW + 64) / safeW, (outH + 64) / safeH);
+    const bw = safeW * bgScale;
+    const bh = safeH * bgScale;
+    ctx.save();
+    ctx.fillStyle = "#07090e";
+    ctx.fillRect(0, 0, outW, outH);
+    ctx.filter = "blur(22px) brightness(0.52)";
+    ctx.drawImage(source, (outW - bw) / 2, (outH - bh) / 2, bw, bh);
+    ctx.filter = colorBoost ? "contrast(1.04) brightness(1.03) saturate(1.06)" : "none";
+    const stg = resolved.carStage;
+    const fitS = Math.min(stg.width / safeW, stg.height / safeH);
+    const fw = safeW * fitS;
+    const fh = safeH * fitS;
+    const fx = stg.leftX + (stg.width - fw) / 2;
+    const fy = stg.topY + (stg.height - fh) / 2;
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(source, fx, fy, fw, fh);
+    ctx.restore();
+  } else if (
+    safeW === outW &&
+    safeH === outH &&
+    !colorBoost &&
+    Math.abs(carOffYPct) < 0.05 &&
+    Math.abs(carScale - 1) < 0.01
+  ) {
+    // Fast zero-resample 1:1 GPU blit when source already matches target 1080p dimensions & needs no CSS filter
     ctx.imageSmoothingEnabled = false;
     ctx.drawImage(source, 0, 0);
   } else {
-    const scale = Math.max(outW / safeW, outH / safeH);
+    const scale = Math.max(outW / safeW, outH / safeH) * Math.max(1, carScale);
     const dw = safeW * scale;
     const dh = safeH * scale;
     const dx = (outW - dw) / 2;
-    const dy = (outH - dh) / 2;
+    const slackY = Math.max(0, dh - outH);
+    const rawDy = (outH - dh) / 2 + (carOffYPct / 100) * outH;
+    const dy = slackY > 0 ? Math.max(-slackY, Math.min(0, rawDy)) : rawDy;
 
     ctx.save();
+    ctx.fillStyle = "#07090e";
+    ctx.fillRect(0, 0, outW, outH);
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = "high";
     if (colorBoost) {

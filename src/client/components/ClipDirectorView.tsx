@@ -119,6 +119,8 @@ import { ShotPlanEditor } from "./ShotPlanEditor";
 import { SuperProStabilizerPanel } from "./SuperProStabilizerPanel";
 import { CapCutClassicBanner, useStudioUiMode } from "./CapCutEditorShell";
 import { ClipCapCutStudio } from "./ClipCapCutStudio";
+import { OverlayLayoutControls } from "./OverlayLayoutControls";
+import { DEFAULT_CLIP_OVERLAY_LAYOUT } from "../../shared/video-overlay-layout";
 import {
   analyzeVideoAtmosphereForAudio,
   buildHalalAudioPreviewWav,
@@ -4963,6 +4965,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
             subtitlesEnabled={subtitlesEnabled}
             brandingEnabled={brandingEnabled}
             proEdit={proEdit}
+            onUpdateProEdit={setProEdit}
             initialNarrationBundle={activeSyncedNarrationBundle}
             onLoadFullNarration={loadFullNarrationForPlayer}
             onEditShotRow={(rowIdx) => {
@@ -8251,6 +8254,31 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                 </label>
               </div>
 
+              <OverlayLayoutControls
+                value={proEdit.overlayLayout}
+                defaultLayout={DEFAULT_CLIP_OVERLAY_LAYOUT}
+                onChange={(patch) =>
+                  setProEdit((prev) =>
+                    normalizeProEditConfig({
+                      ...prev,
+                      overlayLayout: {
+                        ...(prev.overlayLayout || DEFAULT_CLIP_OVERLAY_LAYOUT),
+                        ...patch,
+                      },
+                    }),
+                  )
+                }
+                onReset={() =>
+                  setProEdit((prev) =>
+                    normalizeProEditConfig({
+                      ...prev,
+                      overlayLayout: { ...DEFAULT_CLIP_OVERLAY_LAYOUT },
+                    }),
+                  )
+                }
+                compact
+              />
+
               {/* 60 FPS Smoothness Selector + 24/7 Cloud & Google Colab NVIDIA T4 GPU Card */}
               <div
                 style={{
@@ -8767,6 +8795,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
                   subtitlesEnabled={subtitlesEnabled}
                   brandingEnabled={brandingEnabled}
                   proEdit={proEdit}
+                  onUpdateProEdit={setProEdit}
                   initialNarrationBundle={activeSyncedNarrationBundle}
                   onLoadFullNarration={loadFullNarrationForPlayer}
                   onEditShotRow={(rowIdx) => {

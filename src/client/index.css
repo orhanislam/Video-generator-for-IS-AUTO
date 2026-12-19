@@ -10083,9 +10083,9 @@ a {
 }
 
 @media (max-width: 960px) {
-  .cc-shell.has-sheet-open .live-stage-top-hud,
-  .cc-shell.has-sheet-open .live-stage-offer-row,
-  .cc-shell.has-sheet-open .live-stage-leasing-bar {
+  .cc-shell.has-sheet-open .live-stage-monitor:not(.layout-preview-visible) .live-stage-top-hud,
+  .cc-shell.has-sheet-open .live-stage-monitor:not(.layout-preview-visible) .live-stage-offer-row,
+  .cc-shell.has-sheet-open .live-stage-monitor:not(.layout-preview-visible) .live-stage-leasing-bar {
     display: none;
   }
 }
@@ -10101,6 +10101,306 @@ a {
   }
 }
 
+/* ============================================================================
+   Car Stage & Overlay Position Controls + Interactive Touch/Mouse Drag Layer
+   ============================================================================ */
+.ov-layout-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 11px;
+  border-radius: 13px;
+  background: rgba(15, 19, 29, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+}
 
+.ov-layout-panel.is-compact {
+  padding: 9px;
+  gap: 8px;
+}
 
+.ov-layout-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ov-layout-header-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 800;
+  color: #f8fafc;
+}
+
+.ov-layout-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.ov-drag-toggle-btn,
+.ov-reset-all-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(24, 30, 44, 0.9);
+  color: #e2e8f0;
+  transition: all 0.15s ease;
+}
+
+.ov-drag-toggle-btn.active {
+  background: rgba(230, 46, 61, 0.92);
+  border-color: rgba(255, 255, 255, 0.4);
+  color: #ffffff;
+  box-shadow: 0 0 12px rgba(230, 46, 61, 0.4);
+}
+
+.ov-preset-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.ov-preset-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 6px 8px;
+  border-radius: 9px;
+  font-size: 11.2px;
+  font-weight: 700;
+  cursor: pointer;
+  background: rgba(20, 25, 37, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: #cbd5e1;
+  transition: all 0.14s ease;
+}
+
+.ov-preset-btn:hover {
+  border-color: rgba(255, 255, 255, 0.28);
+  color: #ffffff;
+}
+
+.ov-preset-btn.active {
+  background: linear-gradient(135deg, rgba(230, 46, 61, 0.28), rgba(230, 46, 61, 0.14));
+  border-color: rgba(230, 46, 61, 0.85);
+  color: #ffffff;
+}
+
+.ov-layout-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 9px;
+  border-radius: 10px;
+  background: rgba(9, 12, 19, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.ov-layout-card.car-card {
+  border-color: rgba(56, 189, 248, 0.26);
+  background: rgba(11, 17, 28, 0.82);
+}
+
+.ov-layout-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.ov-layout-card-title {
+  font-size: 11.5px;
+  font-weight: 800;
+  color: #f1f5f9;
+}
+
+.ov-layout-zone-pills,
+.ov-car-mode-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.ov-zone-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  font-size: 10.8px;
+  font-weight: 700;
+  cursor: pointer;
+  background: rgba(24, 30, 44, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  color: #cbd5e1;
+  transition: all 0.13s ease;
+}
+
+.ov-zone-btn.semi-active {
+  border-color: rgba(230, 46, 61, 0.55);
+  color: #f8fafc;
+}
+
+.ov-zone-btn.active {
+  background: #e62e3d;
+  border-color: rgba(255, 255, 255, 0.32);
+  color: #ffffff;
+}
+
+.ov-layout-sliders {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ov-slider-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.ov-slider-lbl {
+  flex: 0 0 128px;
+  font-size: 10.8px;
+  color: #94a3b8;
+  white-space: nowrap;
+}
+
+.ov-slider-lbl strong {
+  color: #f8fafc;
+}
+
+.ov-slider-row input[type="range"] {
+  flex: 1 1 auto;
+  min-width: 70px;
+  accent-color: #e62e3d;
+  cursor: pointer;
+}
+
+.ov-mini-reset {
+  flex: 0 0 auto;
+  padding: 2px 6px;
+  border-radius: 5px;
+  font-size: 10px;
+  font-weight: 700;
+  background: rgba(30, 41, 59, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: #93c5fd;
+  cursor: pointer;
+}
+
+.ov-safezone-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 9px;
+  background: rgba(16, 185, 129, 0.08);
+  border: 1px solid rgba(74, 222, 128, 0.24);
+  font-size: 11.2px;
+  font-weight: 600;
+  color: #e2e8f0;
+  cursor: pointer;
+}
+
+/* Interactive On-Screen Drag Layer over 9:16 / 16:9 Stage */
+.ov-stage-drag-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 18;
+  pointer-events: auto;
+  touch-action: none;
+  user-select: none;
+}
+
+.ov-stage-drag-banner {
+  position: absolute;
+  top: 6px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(9, 12, 20, 0.92);
+  border: 1px solid rgba(230, 46, 61, 0.7);
+  color: #f8fafc;
+  font-size: 9.5px;
+  font-weight: 800;
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
+}
+
+.ov-stage-drag-handle {
+  position: absolute;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  border: 1.8px dashed rgba(255, 255, 255, 0.78);
+  border-radius: 9px;
+  background: rgba(15, 23, 42, 0.22);
+  cursor: grab;
+  touch-action: none;
+  transition: box-shadow 0.12s ease, background 0.12s ease;
+}
+
+.ov-stage-drag-handle:hover,
+.ov-stage-drag-handle.is-dragging {
+  background: rgba(230, 46, 61, 0.18);
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.32), 0 6px 18px rgba(0, 0, 0, 0.55);
+  cursor: grabbing;
+}
+
+.ov-stage-drag-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-top: -9px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  color: #ffffff;
+  font-size: 8.5px;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.65);
+}
+
+/* Unobstructed Car Stage Card inside Live Preview Monitor */
+.live-stage-car-window {
+  position: absolute;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border-radius: 10px;
+  pointer-events: none;
+}
+
+.live-stage-car-window.with-frame {
+  background: rgba(9, 11, 16, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.45);
+}
+
+.live-stage-car-window img,
+.live-stage-car-window video {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
 
