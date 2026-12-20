@@ -173,9 +173,9 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
   onDeleteJob,
 }) => {
   const [uiMode, setUiMode] = useStudioUiMode();
-  const initialScript = car ? buildBulgarianScriptWithMeta(car, "dynamic_reel") : null;
+  const initialScript = car ? buildBulgarianScriptWithMeta(car, "luxury_review") : null;
   const [segments, setSegments] = useState<ScriptSegment[]>(() => initialScript?.segments || []);
-  const [activePreset, setActivePreset] = useState<ScriptStylePreset>("dynamic_reel");
+  const [activePreset, setActivePreset] = useState<ScriptStylePreset>("luxury_review");
   const [activeHookMeta, setActiveHookMeta] = useState<ScriptHookMeta | null>(
     () => initialScript?.hookMeta || null,
   );
@@ -321,8 +321,8 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     setRenderStatusMsg("");
     setAudioPreviewUrl(null);
     if (car) {
-      const built = buildBulgarianScriptWithMeta(car, "dynamic_reel");
-      setActivePreset("dynamic_reel");
+      const built = buildBulgarianScriptWithMeta(car, "luxury_review");
+      setActivePreset("luxury_review");
       setSegments(built.segments);
       setActiveHookMeta(built.hookMeta);
     }
@@ -528,8 +528,8 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     setSelectedTimelineSlotIdx(0);
     setMonitorMode("timeline");
     // 1. Instant 0ms car-unique Bulgarian script & photo sync (each car gets its own distinct hook!)
-    const built = buildBulgarianScriptWithMeta(car, "dynamic_reel");
-    setActivePreset("dynamic_reel");
+    const built = buildBulgarianScriptWithMeta(car, "luxury_review");
+    setActivePreset("luxury_review");
     setSegments(built.segments);
     setActiveHookMeta(built.hookMeta);
     saveRecentHookId(built.hookMeta.hookId);

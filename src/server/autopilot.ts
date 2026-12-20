@@ -189,7 +189,7 @@ export async function runAutopilotCycle(options?: {
 
       options?.onEvent?.(`Генериране на сценарий и 1080p видео за ${car.title}...`);
       const segments = await generateSynchronizedBulgarianScript(car, {
-        preset: "dynamic_reel",
+        preset: "luxury_review",
         geminiApiKey: settings.geminiApiKey,
         randomize: true,
         researchArticles: true,

@@ -669,7 +669,7 @@ export const serverlessStudioApi = {
     const car = boot.inventory.find((c) => c.id === carId);
     if (!car) throw new Error("Колата не е намерена");
 
-    const style = preset || "dynamic_reel";
+    const style = preset || "luxury_review";
     const storedRecent = readLs<string[]>(LS_RECENT_HOOKS, []);
     const mergedAvoid = Array.from(
       new Set([...storedRecent, ...(options?.avoidHookIds || [])]),
@@ -1461,7 +1461,7 @@ export const serverlessStudioApi = {
       throw new Error("Всички налични Outdoor коли вече са публикувани (Защитата от дублиране е активна).");
     }
 
-    const scriptRes = await this.generateScript(nextCar.id, "dynamic_reel", { randomize: true });
+    const scriptRes = await this.generateScript(nextCar.id, "luxury_review", { randomize: true });
     const segments = scriptRes.segments;
     const renderRes = await this.renderVideo({
       carId: nextCar.id,

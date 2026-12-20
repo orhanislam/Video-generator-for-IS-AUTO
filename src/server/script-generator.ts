@@ -58,7 +58,7 @@ export async function generateSynchronizedBulgarianScriptWithMeta(
   hookMeta: ScriptHookMeta & { modelUsed?: string };
   usedGemini: boolean;
 }> {
-  const preset = options?.preset || "dynamic_reel";
+  const preset = options?.preset || "luxury_review";
   const mergedAvoid = Array.from(
     new Set([...(options?.avoidHookIds || []), ...recentServerHookIds]),
   ).slice(-10);

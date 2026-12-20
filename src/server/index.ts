@@ -867,7 +867,7 @@ app.post("/api/script/generate", async (req, res) => {
     }
     const settings = await readSettings();
     const generated = await generateSynchronizedBulgarianScriptWithMeta(car, {
-      preset: preset || "dynamic_reel",
+      preset: preset || "luxury_review",
       geminiApiKey: settings.geminiApiKey,
       geminiTextModel: geminiTextModel || settings.geminiTextModel || "auto_pro",
       variantSeed,

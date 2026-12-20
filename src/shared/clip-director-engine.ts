@@ -6529,7 +6529,7 @@ export function buildListingAutoScript(
       >
   >,
   prebundledTtsKeys?: ReadonlyArray<string>,
-  preset: ScriptStylePreset = "dynamic_reel",
+  preset: ScriptStylePreset = "luxury_review",
 ): {
   onScreenTitle: string;
   onScreenSubtitle: string;

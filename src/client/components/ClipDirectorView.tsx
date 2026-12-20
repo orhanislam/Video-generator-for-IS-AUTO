@@ -560,7 +560,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
       setGeminiTextModel(settings.geminiTextModel);
     }
   }, [settings.geminiTextModel]);
-  const [aiScriptStyle, setAiScriptStyle] = useState<ScriptStylePreset>("dynamic_reel");
+  const [aiScriptStyle, setAiScriptStyle] = useState<ScriptStylePreset>("luxury_review");
   const [generatingAiScript, setGeneratingAiScript] = useState(false);
   const [aiScriptNotice, setAiScriptNotice] = useState<{ ok: boolean; text: string } | null>(null);
   const autoScriptGenReqIdRef = useRef(0);

@@ -225,6 +225,19 @@ export function categorizeExtras(allExtras: string[]): {
  * written in the ad description. Structured/scraped extras lists are used solely as a last-resort
  * fallback when the description contains no recognizable equipment at all.
  */
+/**
+ * Plain "automatic"/"manual" is obvious for a luxury car and is never spoken; only named or
+ * otherwise distinctive gearboxes (DSG, ZF 8HP, PDK, 9G-Tronic, 7-степенна…) are returned.
+ */
+export function distinctiveTransmissionBg(raw: string | undefined | null): string {
+  const t = String(raw || "").trim();
+  if (!t) return "";
+  if (/dsg|s[\s-]?tronic|tiptronic|steptronic|multitronic|powershift|pdk|\bzf\b|8hp|9g|7g|g[\s-]?tronic|speedshift|dct|cvt|f1|sequential|\d+\s*[-–]?\s*степенн|\d+\s*[-–]?\s*speed|двуспойк|робот/i.test(t)) {
+    return t;
+  }
+  return "";
+}
+
 export function categorizeExtrasFromListing(
   car: Partial<Pick<CarListing, "description" | "extras" | "exteriorExtras" | "interiorExtras" | "title">> & {
     specs?: Partial<CarListing["specs"]>;
@@ -2697,16 +2710,16 @@ export interface ScriptVariationOptions {
 }
 
 export const CREATIVE_HOOK_ANGLES_BG = [
-  "Спри скрола (любопитство — нещо специално паркира пред ИС АУТО Варна)",
-  "Шок от месечната вноска (подчертай колко достъпна е месечната вноска на лизинг)",
-  "Мощност и адреналин (започни с конските сили и динамиката)",
-  "Интерактивен въпрос / оценка от 1 до 10 към зрителя",
-  "Ново горещо попълнение (подчертай, че няма да се задържи дълго)",
-  "POV мечта (представи си да стартираш всяка сутрин с този автомобил)",
-  "Контраст срещу скучните обяви (истински екземпляр без компромиси)",
-  "Премиум класа от пръв поглед (изтънчен тон и престиж)",
-  "Директен въпрос към купувач във Варна",
-  "Готов за тест драйв още днес (усещане за наличност и реална кола)",
+  "Престиж и първо впечатление (изтънчен тон — присъствието на автомобила още от пръв поглед)",
+  "Инженерство и характер (започни с най-впечатляващата техническа особеност на модела от статиите)",
+  "Най-необичайната екстра (отвори с най-редкото оборудване от описанието на ТАЗИ кола)",
+  "Двигателят и усещането (конските сили и характерът на агрегата като преживяване, не като цифра)",
+  "Комфорт и шумоизолация (усещането от дългия път и спокойствието в салона)",
+  "История и произход (първи собственик, сервизна история, състояние — доверие и автентичност)",
+  "Дизайнерски език (линиите, пропорциите и детайлите, които отличават модела)",
+  "Рядкост и наличност (спокойно, без насилие — автомобил, който заслужава внимание)",
+  "Автомобилно ревю (започни като водещ на престижно списание: „Според автомобилните ревюта…“)",
+  "За ценителя (за какъв шофьор е създаден този автомобил — само по реалните данни)",
 ] as const;
 
 function hashStringToUint32(input: string): number {
@@ -2883,6 +2896,51 @@ const HOOK_TEMPLATES: HookTemplateDef[] = [
       `Изтънчен характер, прецизен дизайн и премиум излъчване — представяме ви ${c.cleanBrandModel}${c.colorPhrase}.`,
   },
 
+  {
+    id: "lux_engineering",
+    labelBg: "Инженерство",
+    presets: ["luxury_review"],
+    render: (c) =>
+      `Зад всеки детайл на този ${c.cleanBrandModel}${c.colorPhrase} стои прецизно инженерство — нека го разгледаме внимателно.`,
+  },
+  {
+    id: "lux_power_calm",
+    labelBg: "Мощност със самообладание",
+    presets: ["luxury_review"],
+    eligible: (c) => c.powerHp >= 150,
+    render: (c) =>
+      `${c.powerHp} конски сили, поднесени със самообладание — така звучи ${c.cleanBrandModel}${c.colorPhrase}.`,
+  },
+  {
+    id: "lux_year_character",
+    labelBg: "Характер на поколението",
+    presets: ["luxury_review"],
+    eligible: (c) => c.year >= 2005,
+    render: (c) =>
+      `${c.year} година, характерен дизайн и автентично усещане — запознайте се с ${c.cleanBrandModel}${c.colorPhrase}.`,
+  },
+  {
+    id: "lux_presence",
+    labelBg: "Присъствие",
+    presets: ["luxury_review"],
+    render: (c) =>
+      `Присъствие, което не се налага да бъде обяснявано — ${c.cleanBrandModel}${c.colorPhrase}, представен от ИС АУТО Варна.`,
+  },
+  {
+    id: "lux_detail",
+    labelBg: "Вниманието към детайла",
+    presets: ["luxury_review"],
+    render: (c) =>
+      `Истинската класа се крие в детайла — и този ${c.cleanBrandModel}${c.colorPhrase} има какво да покаже.`,
+  },
+  {
+    id: "lux_choice",
+    labelBg: "Изборът на ценителя",
+    presets: ["luxury_review"],
+    render: (c) =>
+      `Изборът на ценителя в ИС АУТО Варна: ${c.cleanBrandModel}${c.colorPhrase}.`,
+  },
+
   // --- Leasing Offer Hooks (6 distinct angles) ---
   {
     id: "lease_verified",
@@ -2932,8 +2990,8 @@ const HOOK_TEMPLATES: HookTemplateDef[] = [
 const EXTERIOR_BRIDGE_TEMPLATES: Array<(extList: string) => string> = [
   (ext) => ` Отвън впечатлява с ${ext}.`,
   (ext) => ` Външната визия изпъква с ${ext}.`,
-  (ext) => ` Екстериорът веднага хваща окото с ${ext}.`,
-  (ext) => ` Само погледнете външните детайли — ${ext}.`,
+  (ext) => ` Екстериорът привлича погледа с ${ext}.`,
+  (ext) => ` Вниманието привличат външните детайли — ${ext}.`,
   (ext) => ` Отвън автомобилът е оборудван с ${ext}.`,
   (ext) => ` Линиите на купето се допълват отлично от ${ext}.`,
 ];
@@ -3332,7 +3390,7 @@ export function buildBulgarianScriptWithMeta(
     | "description"
     | "photos"
   > & { id?: string; extras?: string[] },
-  preset: ScriptStylePreset = "dynamic_reel",
+  preset: ScriptStylePreset = "luxury_review",
   options?: ScriptVariationOptions,
 ): { segments: ScriptSegment[]; hookMeta: ScriptHookMeta } {
   const { specs } = car;
@@ -3604,7 +3662,10 @@ export function buildBulgarianScriptWithMeta(
     engineBits.push(fuelPhrase);
   }
   if (specs.powerHp > 0) engineBits.push(`${specs.powerHp} конски сили`);
-  if (specs.transmission) engineBits.push(`${specs.transmission.toLowerCase()} скоростна кутия`);
+  {
+    const gearbox = distinctiveTransmissionBg(specs.transmission);
+    if (gearbox) engineBits.push(`${/[A-Z]{2,}/.test(gearbox) ? gearbox : gearbox.toLowerCase()} скоростна кутия`);
+  }
   if (specs.year > 0) engineBits.push(`${specs.year} година`);
   if (specs.mileageKm > 0) engineBits.push(`реален пробег ${specs.mileageKm} километра`);
 
@@ -3700,7 +3761,7 @@ export function buildDeterministicBulgarianScript(
     | "description"
     | "photos"
   > & { id?: string; extras?: string[] },
-  preset: ScriptStylePreset = "dynamic_reel",
+  preset: ScriptStylePreset = "luxury_review",
   options?: ScriptVariationOptions,
 ): ScriptSegment[] {
   return buildBulgarianScriptWithMeta(car, preset, options).segments;
@@ -3932,37 +3993,44 @@ ${clipManifest}
   const varietyBlock = `РАЗНООБРАЗИЕ (всяко видео трябва да звучи различно от предишните):
 - СТРУКТУРА НА РАЗКАЗА ЗА ТОЗИ ВАРИАНТ: ${narrativeStructure}
 - ФИНАЛ: ${ctaStyle}; адресът ИС АУТО Варна, Бизнес Парк, сграда Б 6 е задължителен, но формулировката е твоя.
-- ЗАБРАНЕНИ ИЗТЪРКАНИ ФРАЗИ: „Ново горещо попълнение“, „Влизаме вътре в салона“, „Заповядайте в Автокъща ИС АУТО Варна“, „Само погледнете“, „не се задържа дълго“, „класата се усеща веднага“.${recentClause}
+- ЗАБРАНЕНИ ИЗТЪРКАНИ ФРАЗИ: „Забравете скучните обяви“, „Търсиш“, „Ела“, „Ново горещо попълнение“, „Оценете от едно до десет“, „Спрете да скролвате“, „Влизаме вътре в салона“, „Заповядайте в Автокъща ИС АУТО Варна“, „Само погледнете“, „не се задържа дълго“, „класата се усеща веднага“.${recentClause}
 
 `;
 
   const sceneRulesBlock =
     hasExteriorScene && hasInteriorScene
-      ? `3) Сцена 1 (zone: "exterior"): силен TikTok/Reels hook + точния модел, точния цвят и само външните детайли от анализираните външни кадри в техния ред.
+      ? `3) Сцена 1 (zone: "exterior"): изискан, но силен хук (без евтин кликбейт) + точния модел, точния цвят и само външните детайли от анализираните външни кадри в техния ред.
 4) Сцена 2 (zone: "interior"): започни с „Влизаме вътре в салона“ или „В интериора“ и представи ясно само вътрешните екстри и кадри от анализираните интериорни кадри в техния ред.
 5) Сцена 3 (zone: "exterior"): спомени двигателя и конските сили, 1-2 факта от обявата, точната цена и лизинг (20% първоначална вноска ${quote.downPaymentValueText} и месечна вноска ${quote.monthlyValueText}) и покани на оглед и тест драйв в Автокъща ИС АУТО Варна, Бизнес Парк, сграда Б 6!`
       : hasExteriorScene
-        ? `3) Сцена 1 (zone: "exterior"): силен TikTok/Reels hook + точния модел, точния цвят и всички ключови външни детайли от анализираните клипове в техния ред (БЕЗ да споменаваш интериора, тъй като няма интериорни клипове).
+        ? `3) Сцена 1 (zone: "exterior"): изискан, но силен хук (без евтин кликбейт) + точния модел, точния цвят и всички ключови външни детайли от анализираните клипове в техния ред (БЕЗ да споменаваш интериора, тъй като няма интериорни клипове).
 4) Сцена 2 (zone: "exterior"): спомени двигателя и конските сили, 1-2 факта от обявата, точната цена и лизинг (20% първоначална вноска ${quote.downPaymentValueText} и месечна вноска ${quote.monthlyValueText}) и покани на оглед и тест драйв в Автокъща ИС АУТО Варна, Бизнес Парк, сграда Б 6!`
-        : `3) Сцена 1 (zone: "interior"): силен TikTok/Reels hook директно от салона + точния модел, точния цвят и всички ключови интериорни детайли от анализираните клипове в техния ред (БЕЗ да описваш външния екстериор).
+        : `3) Сцена 1 (zone: "interior"): изискан, но силен хук (без евтин кликбейт) директно от салона + точния модел, точния цвят и всички ключови интериорни детайли от анализираните клипове в техния ред (БЕЗ да описваш външния екстериор).
 4) Сцена 2 (zone: "interior"): спомени двигателя и конските сили, 1-2 факта от обявата, точната цена и лизинг (20% първоначална вноска ${quote.downPaymentValueText} и месечна вноска ${quote.monthlyValueText}) и покани на оглед и тест драйв в Автокъща ИС АУТО Варна, Бизнес Парк, сграда Б 6!`;
 
-  const articleFacts = (articleFactsBg || []).map((f) => String(f).trim()).filter(Boolean).slice(0, 5);
+  const articleFacts = (articleFactsBg || []).map((f) => String(f).trim()).filter(Boolean).slice(0, 6);
+  const ENGINE_FACT_RX = /двигател|мотор|агрегат|трансмисия|скоростн|кутия|задвижван|турбо|\bк\.?с\b|конски|въртящ|4matic|quattro|xdrive/i;
+  const engineFacts = articleFacts.filter((f) => ENGINE_FACT_RX.test(f));
+  const characterFacts = articleFacts.filter((f) => !ENGINE_FACT_RX.test(f));
+  const factForEarlyScene = characterFacts[0] || articleFacts[0];
+  const factForEngineScene = engineFacts[0] || articleFacts.find((f) => f !== factForEarlyScene);
   const articleBlock = articleFacts.length
-    ? `СТАТИИ ЗА МОДЕЛА (проверени факти от ревюта и статии в интернет — ВТОРИЧЕН източник):
-${articleFacts.map((f) => `- ${f}`).join("\n")}
-Как да ги ползваш: вмъкни най-много 1-2 от тези факти, преразказани естествено като общо знание за МОДЕЛА или двигателя („този модел е известен с…“). Фактите от описанието на обявата остават главни. НЕ твърди нищо от статиите за състоянието, пробега или екстрите на ТАЗИ кола, не ги изброявай като екстри и не противоречи на обявата.
+    ? `СТАТИИ И РЕВЮТА ЗА МОДЕЛА (проверени факти от интернет — те придават авторитет на сценария):
+${articleFacts.map((f, idx) => `${idx + 1}. ${f}`).join("\n")}
+ЗАДЪЛЖИТЕЛНО ПЪЛНЕНЕ: сценарият ТРЯБВА да съдържа най-малко ${factForEngineScene && factForEngineScene !== factForEarlyScene ? "двата" : "този"} факта, преразказани със собствени думи и естествено вплетени:
+- В средната сцена (или в първата, ако сцените са две) — по смисъл: „${factForEarlyScene}“
+${factForEngineScene && factForEngineScene !== factForEarlyScene ? `- В сцената с двигателя и цената — по смисъл: „${factForEngineScene}“\n` : ""}Фактите от описанието на обявата остават главни. Фактите от статиите са за МОДЕЛА и поколението (не за състоянието, пробега или екстрите на ТАЗИ кола), не противоречат на обявата и не се изреждат като списък. Можеш да започнеш с „Според автомобилните ревюта…“ или „Този модел е познат с…“.
 
 `
     : "";
 
-  return `Ти си главен автомобилен водещ, режисьор и копирайтър за вирусни видео реклами (TikTok/Reels/Shorts) на Автокъща ИС АУТО Варна.
-Напиши МАКС ПРО рекламен сценарий — кратък, естествен, продаващ и въздействащ, на чист книжовен говорим български език (${targetLengthBg}) САМО по реалните данни на автомобила и анализираните видео клипове:
+  return `Ти си водещ копирайтър и разказвач за луксозни автомобили в Автокъща ИС АУТО Варна — премиум дилър, чиято публика са взискателни клиенти. Пишеш като автомобилен журналист от престижно списание: изискано, уверено, компетентно, с усет за детайла.
+Напиши ПРОФЕСИОНАЛЕН люксов рекламен сценарий за кратко видео — стегнат, елегантен и убедителен, на чист книжовен говорим български език (${targetLengthBg}) САМО по реалните данни на автомобила и анализираните видео клипове:
 Автомобил: ${cleanBrandModel} (пълно заглавие: ${car.title})
 Точен цвят: ${exactColor || car.specs.color || "не е посочен"}
 Цена: ${quote.priceBadgeText} (${quote.vatStatusLabel})
 Цена и лизинг (IS AUTO калкулатор, 60 мес.) — ЗАДЪЛЖИТЕЛНО запази ТОЧНО тези числа и ДДС статуса, но НЕ копирай изречението дословно, а го преразкажи със свои думи (${priceStyle}). Примерна формулировка: ${priceExample}
-Година: ${car.specs.year || ""}, Гориво: ${car.specs.fuel}, Мощност: ${car.specs.powerHp || ""} конски сили, Скоростна кутия: ${car.specs.transmission}, Пробег: ${car.specs.mileageKm || ""} километра
+Година: ${car.specs.year || ""}, Гориво: ${car.specs.fuel}, Мощност: ${car.specs.powerHp || ""} конски сили, Скоростна кутия: ${distinctiveTransmissionBg(car.specs.transmission) || "стандартна (НЕ я споменавай)"}, Пробег: ${car.specs.mileageKm || ""} километра
 ${extFeaturesPromptLine}
 ${intFeaturesPromptLine}
 Пълно описание от обявата (ИЗТОЧНИК НА УНИКАЛНИ ФАКТИ):
@@ -3986,6 +4054,15 @@ ${articleBlock}УНИКАЛНОСТ НА АВТОМОБИЛА (НАЙ-ВАЖНО
 - Изборът на екстри: първо назови УНИКАЛНИТЕ и редките за ТАЗИ кола (напр. Burmester, Head-Up, панорама, керамични спирачки, 4Matic, пакети, специфични джанти), чак след това обичайните. Не губи време за стандартни неща като климатик, ABS, ESP, ел. стъкла, централно заключване.
 - Ако нещо не е написано в описанието — не го споменавай, дори да е стандартно за модела (единственото изключение са проверените факти от блока „СТАТИИ ЗА МОДЕЛА“, ако има такъв).
 
+ТОН И ПРОФЕСИОНАЛИЗЪМ (ЛУКСОВ ПРЕМИУМ СЕГМЕНТ):
+- Обръщай се на „Вие“ (никога „ти“, „ела“, „взимаш“, „забравете скучните обяви“). Без жаргон, без викане, без повече от един удивителен знак във всичкия текст.
+- НЕ споменавай очевидни и стандартни неща, които всеки купувач на такъв автомобил знае: че е с автоматична скоростна кутия, че има климатик, ABS, ESP, ел. стъкла, централно заключване. Скоростната кутия се споменава САМО ако е отличителна и е посочена по име или тип (напр. DSG, ZF 8HP, PDK, 9G-Tronic, 7-степенна двуспойкова).
+- Говори за характера, инженерството, усещането и качеството. Конските сили, обемът и типът двигател са добре дошли, но поднесени като впечатление, не като таблица.
+- Цитирай само това, което е вярно за ТАЗИ кола. Никакви суперлативи без факт зад тях.
+- Пиши от името на автокъщата в трето лице или безлично — НИКОГА от първо лице единствено число („усещам“, „виждам“, „пред мен“, „аз“).
+- Забранени думи и обрати: „невероятен“, „перфектен“, „кристален“, „шедьовър“, „еталон“ (освен ако е цитат от статията), „ударен старт“, „приковават“, „доминира“, „данък добавена стойност“ (казвай „ДДС“).
+- Използвай професионален автомобилен речник: агрегат, шаси, окачване, трансмисия, шумоизолация, ергономия, материали, дизайнерски език.
+
 ${varietyBlock}МАКС ПРО КОПИРАЙТИНГ (ЗАДЪЛЖИТЕЛНО КАЧЕСТВО НА ТЕКСТА):
 А) ХУК В ПЪРВИТЕ 2 СЕКУНДИ: първото изречение е кратко (до ~12 думи), спира скрола с любопитство, емоция или конкретна изгода — без „Здравейте“, „Представяме ви“ и подобни встъпления.
 Б) РИТЪМ: смесвай къси и средни изречения; никога три дълги изречения подред. Говори като уверен жив водещ, не като каталог — звучи човешки, не четено от списък.
@@ -4007,9 +4084,9 @@ ${sceneRulesBlock}`;
 const NARRATIVE_STRUCTURES_BG: string[] = [
   "РАЗКАЗ ОТ ПЪРВО ЛИЦЕ: говори като шофьор, който току-що е седнал зад волана — сцените следват усещанията, не списъка с екстри.",
   "НАЧАЛО С НАЙ-СИЛНИЯ ФАКТ: отвори с най-необичайния факт или екстра от описанието на ТАЗИ кола и построй останалото около него.",
-  "ВЪПРОС И ОТГОВОР: започни с интригуващ въпрос, на който сценарият отговаря сцена по сцена.",
+  "РЕТОРИЧЕН ВЪПРОС: започни с изискан въпрос към зрителя, на който сценарият отговаря сцена по сцена.",
   "СРАВНЕНИЕ С ОЧАКВАНЕТО: „обикновено за тази цена получавате… а тук…“ — но само с факти от описанието, без неверни твърдения за други коли.",
-  "ТЕМПО НА РЕПОРТАЖ: къси, отсечени изречения, като коментатор на живо; без дълги описания.",
+  "ТЕМПО НА РЕВЮ: стегнати, уверени изречения като в автомобилно списание; без излишни думи.",
   "СПОКОЕН ПРЕМИУМ ТОН: бавен, уверен, елегантен ритъм, като в автомобилно ревю; малко възклицания.",
   "ИСТОРИЯ НА КОЛАТА: започни със собственика, сервиза или състоянието от описанието и стигни до екстрите като награда.",
   "ПРЕДИ И ЗА КОГО Е: опиши за какъв шофьор е подходяща колата (семейство, дълги пътища, град) само според реалните данни и екстри.",
@@ -4090,7 +4167,7 @@ export async function generateBulgarianScriptWithGeminiChoice(params: {
   recognizedClipShotsBg?: ReadonlyArray<string>;
   /** Rich per-clip visual & audio analysis manifest from uploaded clips (preferred when available). */
   analyzedClips?: ReadonlyArray<AnalyzedClipForScript>;
-  /** Search the web for articles/reviews about the model and use verified facts as secondary material. */
+  /** Search the web for articles/reviews about the model and use verified facts. On by default; pass false to disable. */
   researchArticles?: boolean;
   /** Pre-fetched article facts (skips the web search when provided). */
   articleFactsBg?: ReadonlyArray<string>;
@@ -4115,7 +4192,7 @@ export async function generateBulgarianScriptWithGeminiChoice(params: {
     return null;
   }
 
-  const preset = params.preset || "dynamic_reel";
+  const preset = params.preset || "luxury_review";
   const angleIdx = sharedAngleCursor % CREATIVE_HOOK_ANGLES_BG.length;
   sharedAngleCursor++;
   const angleBg = CREATIVE_HOOK_ANGLES_BG[angleIdx];
@@ -4141,7 +4218,7 @@ export async function generateBulgarianScriptWithGeminiChoice(params: {
           ).slice(0, 18);
 
   let articleFactsBg: ReadonlyArray<string> | undefined = params.articleFactsBg;
-  if (!articleFactsBg && params.researchArticles) {
+  if (!articleFactsBg && params.researchArticles !== false) {
     try {
       articleFactsBg = (await researchModelArticlesBg({ car: params.car, apiKey: cleanKey })).facts;
     } catch {
@@ -4165,7 +4242,7 @@ export async function generateBulgarianScriptWithGeminiChoice(params: {
 
   for (const model of models.slice(0, 3)) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 28_000);
+    const timer = setTimeout(() => controller.abort(), 75_000);
     try {
       const res = await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(cleanKey)}`,

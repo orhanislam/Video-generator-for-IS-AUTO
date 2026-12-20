@@ -41,7 +41,7 @@ export function buildModelResearchPrompt(car: CarForResearch): string {
     .filter(Boolean)
     .join(", ");
   return `Потърси в интернет статии, ревюта и тестове за автомобила: ${name}${details ? ` (${details})` : ""}.
-Върни 3 до 5 кратки, проверени факта на български за МОДЕЛА, поколението и двигателя/скоростната кутия (характер на каране, силни страни, репутация, интересна история на модела).
+Върни 4 до 6 кратки, проверени факта на български за МОДЕЛА, поколението и двигателя/скоростната кутия: технически особености (кодове на двигатели, тип кутия, задвижване), характер на каране според ревюта, награди и репутация, история на модела и какво го отличава от конкурентите.
 ПРАВИЛА:
 - Само факти, потвърдени от поне един надежден източник в резултатите от търсенето. Не си измисляй.
 - Без цени, без лизинг, без списъци с екстри и без нищо за конкретен екземпляр, пробег или състояние.
@@ -93,6 +93,9 @@ export async function researchModelArticlesBg(params: {
   } catch {
     models = [];
   }
+  // Research only needs fast, search-capable "flash" models — Pro/thinking models are far slower.
+  const fast = models.filter((x) => /flash/i.test(x) && !/lite/i.test(x));
+  models = [...fast, ...models.filter((x) => !fast.includes(x))];
   if (models.length === 0) models = ["gemini-flash-latest"];
   for (const model of models.slice(0, 4)) {
     const controller = new AbortController();
