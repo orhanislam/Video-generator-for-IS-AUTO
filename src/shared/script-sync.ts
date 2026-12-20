@@ -148,13 +148,13 @@ const EXPLICIT_EXTERIOR_GLASS_MIRROR_RX =
   /външн[ио]\s+огледал|сгъваеми.*огледал|огледал\w*\s+в\s+цвета|задно\s+стъкло|предното\s+стъкло|предно\s+стъкло|странични\s+стъкла|задна\s+чистачка|чистачк|измиване\s+на\s+предното|измиване\s+на\s+фаров|автоматично\s+(?:включване|активиране|регулиране)[^,]*фаров|капак\s+на\s+багажното|тониран[иа]|ламиниран[иа]\s+стъкл|топлоотразяващ/i;
 
 const EXPLICIT_INTERIOR_RX =
-  /интериор|\binterior\b|салон|кожа|кожен|leather|алкантар|alkantar|велур|velours|стелки|floor\s*mats|седалк|\bseat|лумбал|lumbar|подгрев|отопляем|обдухван|вентилац|масаж|памет|\bmemory\b|isofix|изофикс|подлакът|поставки\s+за\s+чаш|cup\s*hold|педали|волан|мултиволан|steering|табло|арматурн|бордови\s*компют|тахометър|virtual|head[\-\s]?up|\bhud\b|хед[\-\s]?ъп|навигац|\bnavi\b|мултимеди|екран|дисплей|carplay|android|app[\-\s]?connect|bluetooth|usb|aux|cd\/dvd|твърд\s+диск|радио|dab\+|аудио|\baudio\b|озвуч|infinity|bose|burmester|harman|bowers|meridian|bang|гласово\s+управлени|климатик|климатроник|air\s+condition|зонов|йонизатор|амбиент|ambient|вътрешно\s+огледало|огледало\s+за\s+обратно|mirror\s+with\s+automatic|fine[\-\s]?wood|махагон|таван|щора|sun[\-\s]?blind|багажното\s+отделение|съхранение|скоростна\s+кутия|скоростна|gearbox|автомат|automatic|\bdsg\b|tiptronic|\bf1\b|камер[аи]|camera|surround\s+view|дистроник|distronic|пътни\s+ленти|lane\s+assist|side\s+ass|blind\s+spot|мъртва\s+зона|безключов|keyless|start\s*\/\s*stop|старт[\s\/]*стоп|\beco\b|въздушн[аи]\s+възглавниц|airbag|аварийно\s+спиране|remote\s+control|прагове|смартфон|индуктивн|пожарогасител/i;
+  /интериор|\binterior\b|салон|кожа|кожен|leather|nappa|merino|veganza|алкантар|alkantar|dinamica|designo|manufaktur|велур|velours|стелки|floor\s*mats|седалк|\bseat|лумбал|lumbar|мултиконтурн|multicontour|chauffeur|energizing|warmth\s+comfort|air\s+balance|пречистване\s+на\s+въздуха|подгрев|отопляем|обдухван|вентилац|масаж|памет|\bmemory\b|isofix|изофикс|подлакът|поставки\s+за\s+чаш|cup\s*hold|педали|волан|мултиволан|steering\s+wheel|табло|арматурн|бордови\s*компют|тахометър|virtual|head[\-\s]?up|\bhud\b|хед[\-\s]?ъп|mbux|hyperscreen|hyper\s*screen|natural\s+interaction|live\s+operating|навигац|\bnavi\b|мултимеди|екран|дисплей|carplay|android|app[\-\s]?connect|bluetooth|usb|aux|cd\/dvd|твърд\s+диск|радио|dab\+|аудио|\baudio\b|озвуч|infinity|bose|burmester|harman|bowers|meridian|bang|гласово\s+управлени|климатик|климатроник|air\s+condition|зонов|йонизатор|амбиент|ambient|вътрешно\s+огледало|огледало\s+за\s+обратно|mirror\s+with\s+automatic|fine[\-\s]?wood|fineline|махагон|таван|щора|sun[\-\s]?blind|багажното\s+отделение|съхранение|скоростна\s+кутия|скоростна|gearbox|автомат|automatic|\bdsg\b|tiptronic|\bf1\b|камер[аи]|camera|surround\s+view|parkassist|parking\s+assistant|дистанционно\s+паркиране|дистроник|distronic|driving\s+assistant|active\s+guard|pre[\-\s]?safe|пътни\s+ленти|lane\s+assist|side\s+ass|blind\s+spot|мъртва\s+зона|безключов|keyless|вакуум|soft\s*close|start\s*\/\s*stop|старт[\s\/]*стоп|\beco\b|въздушн[аи]\s+възглавниц|airbag|аварийно\s+спиране|remote\s+control|прагове|смартфон|индуктивн|пожарогасител|парково\s+отопление|допълнително\s+отопление|sport\s+chrono|chrono|облегалки\s+за\s+глава|задни\s+забавления|rse\b|innovation\s+package|night\s+vision|нощно\s+виждане/i;
 
 const EXPLICIT_EXTERIOR_RX =
-  /фаров|\bled\b|matrix|ксенон|xenon|биксенон|лазер|laser|стоп|дневни\s+светлини|leaving\s+home|coming\s+home|светлини\s+при\s+изход|джант|алуминиев|гуми|tyres|runflat|спирач|керамич|керамик|pccb|brembo|панорам|шибедах|спойлер|теглич|ремарке|парктроник|\bpdc\b|сензори\s+за\s+паркиран|4x4|4matic|xdrive|quattro|4motion|awd|\bamg\b|m[\s\-]*pack|mpack|m[\s\-]*sport|opc|s[\-\s]?line|competition|нощен\s+пакет|окачван|suspension|airmatic|pasm|металик|метален|перлен|боя|shadow\s+line|преден\s+капак|резервоар|цифрово\s+осветление/i;
+  /фаров|\bled\b|matrix|multibeam|digital\s+light|ксенон|xenon|биксенон|лазер|laser|стоп|дневни\s+светлини|leaving\s+home|coming\s+home|светлини\s+при\s+изход|светлини\s+за\s+влизане|джант|алуминиев|гуми|tyres|runflat|спирач|керамич|керамик|pccb|brembo|панорам|шибедах|спойлер|теглич|ремарке|парктроник|\bpdc\b|сензори\s+за\s+паркиран|4x4|4matic|xdrive|quattro|4motion|awd|\bamg\b|m[\s\-]*pack|mpack|m[\s\-]*sport|opc|s[\-\s]?line|competition|нощен\s+пакет|окачван|амортисьори|suspension|airmatic|pasm|integral\s+active|завиващ\s+заден|металик|метален|перлен|боя|shadow\s+line|преден\s+капак|резервоар|цифрово\s+осветление|magic\s+vision\s+control|карбон|carbon/i;
 
 const FRAGMENT_OR_NOISE_EXTRA_RX =
-  /^(?:bluetooth\)|port|порт|двуцветен|боядисани в черно|електрически регулируеми|мигачи|leaving home|пакет видимост|пакет за видимост|пакет за съхранение)$/i;
+  /^(?:bluetooth\)|port|порт|двуцветен|боядисани в черно|електрически регулируеми|мигачи|leaving home|пакет видимост|пакет за видимост|пакет за съхранение|активно|стандартна)$/i;
 
 /**
  * Cleanly separates real automotive extras into Exterior vs Interior without ever
@@ -215,16 +215,49 @@ export function categorizeExtras(allExtras: string[]): {
   }
 
   return {
-    exteriorExtras: exteriorExtras.slice(0, 18),
-    interiorExtras: interiorExtras.slice(0, 22),
+    exteriorExtras: exteriorExtras.slice(0, 40),
+    interiorExtras: interiorExtras.slice(0, 56),
   };
 }
 
 /**
- * Single source of truth for which extras a narration may speak about: ONLY the extras that are
- * written in the ad description. Structured/scraped extras lists are used solely as a last-resort
- * fallback when the description contains no recognizable equipment at all.
+ * Resolves a complete, natural luxury model name (e.g. "Mercedes-Benz EQS 53 AMG", "BMW 740d",
+ * "Mercedes-Benz G 63 AMG Stronger Than Time", "Porsche Macan") without dropping key trim/edition
+ * tokens from the title or leaking extra acronyms like "BOSE" or "HuD".
  */
+export function resolveSpokenBrandModelBg(
+  car: Pick<CarListing, "title"> & { specs?: Partial<CarListing["specs"]> },
+): string {
+  const make = String(car.specs?.make || "").trim();
+  const model = String(car.specs?.model || "").trim();
+  const rawHead = String(car.title || "")
+    .split("/")[0]
+    .replace(/\s+/g, " ")
+    .trim();
+
+  // Strip trailing feature tags sometimes glued before the first "/" (e.g. "Porsche Macan BOSE")
+  const cleanedHead = rawHead
+    .replace(
+      /\s+(?:bose|burmester|burm\.?|harman|bowers|bang|meridian|hud|head[\-\s]?up|панорама|пано\.?|камера|дистроник|обдухване|подгрев|алкантар\w*|шибедах|ambient|амбиент|rse|hyper\s*screen|chrono|вакуум|керамика|navi)\b.*$/iu,
+      "",
+    )
+    .replace(/\b(\d{3})\s+([diex])\b/g, "$1$2")
+    .trim();
+
+  if (make && model) {
+    const base = `${make} ${model}`.replace(/\b(\d{3})\s+([diex])\b/g, "$1$2").trim();
+    if (
+      cleanedHead.length > base.length &&
+      cleanedHead.length <= base.length + 28 &&
+      cleanedHead.toLowerCase().startsWith(base.toLowerCase())
+    ) {
+      return cleanedHead;
+    }
+    return base;
+  }
+  return cleanedHead || rawHead;
+}
+
 /**
  * Plain "automatic"/"manual" is obvious for a luxury car and is never spoken; only named or
  * otherwise distinctive gearboxes (DSG, ZF 8HP, PDK, 9G-Tronic, 7-степенна…) are returned.
@@ -238,6 +271,11 @@ export function distinctiveTransmissionBg(raw: string | undefined | null): strin
   return "";
 }
 
+/**
+ * Single source of truth for which extras a narration may speak about: ONLY the extras that are
+ * written in the ad description. Structured/scraped extras lists are used solely as a last-resort
+ * fallback when the description contains no recognizable equipment at all.
+ */
 export function categorizeExtrasFromListing(
   car: Partial<Pick<CarListing, "description" | "extras" | "exteriorExtras" | "interiorExtras" | "title">> & {
     specs?: Partial<CarListing["specs"]>;
@@ -251,8 +289,12 @@ export function categorizeExtrasFromListing(
     allowStructuredWhenClipsShowThem?: boolean;
   },
 ): { exteriorExtras: string[]; interiorExtras: string[] } {
-  const brandWords = [car.specs?.make || "", String(car.title || "").split(/[\s/]+/)[0] || ""];
-  const descriptionItems = extractExtrasFromDescription(car.description, 60, brandWords);
+  const brandWords = [
+    car.specs?.make || "",
+    String(car.specs?.make || "").split(/[\s-]+/)[0] || "",
+    String(car.title || "").split(/[\s/]+/)[0] || "",
+  ];
+  const descriptionItems = extractExtrasFromDescription(car.description, 80, brandWords);
   const structured = [
     ...(car.exteriorExtras || []),
     ...(car.interiorExtras || []),
@@ -262,7 +304,10 @@ export function categorizeExtrasFromListing(
     return categorizeExtras([...descriptionItems, ...structured]);
   }
   const fromDescription = categorizeExtras(descriptionItems);
-  if (fromDescription.exteriorExtras.length + fromDescription.interiorExtras.length > 0) {
+  const hasRealDescExtras =
+    fromDescription.exteriorExtras.some((e) => !MUNDANE_EXTRA_FILTER_RX.test(e)) ||
+    fromDescription.interiorExtras.some((e) => !MUNDANE_EXTRA_FILTER_RX.test(e));
+  if (hasRealDescExtras) {
     return fromDescription;
   }
   return categorizeExtras(structured);
@@ -2355,7 +2400,7 @@ export function assignSynchronizedPhotosToSegments(
 }
 
 export const FORBIDDEN_SPOKEN_PAINT_JARGON_RX =
-  /метал(?:ическ[аои]|ик|н[аои])\s+боя|плътно\s+боядис|боядисване\s*-\s*защита|боя\s+с\s+(?:метален|перлен|минерален)|специалн[ао]\s+боя(?:дисване)?|боядисана\s+ре\s*ar/iu;
+  /метал(?:ическ[аои]|ик|н[аои])\s+боя|плътно\s+боядис|боядисване\s*-\s*защита|боя\s+с\s+(?:метален|перлен|минерален)|специалн[ао]\s+боя(?:дисване)?|боядисана\s+ре\s*ar|^боядисване$|^боя$/iu;
 
 const ENGLISH_TO_BG_EXTRA_MAP: Array<[RegExp, string]> = [
   [/^adaptive\s+suspension$/i, "адаптивно окачване"],
@@ -2419,10 +2464,45 @@ const ENGLISH_TO_BG_EXTRA_MAP: Array<[RegExp, string]> = [
   [/^pdc$/i, "парктроник сензори"],
   [/^multibeam\s+led$/i, "матрични Multibeam LED фарове"],
   [/^пакет\s+airmatic\s+agility$/iu, "въздушно окачване Airmatic"],
+  [/^integral\s+active\s+front\s+steering$/i, "завиващ заден мост Integral Active Steering"],
+  [/^bmw\s+natural\s+interaction$/i, "управление с жестове BMW Natural Interaction"],
+  [/^bmw\s+live\s+operating\s+area\s+professional$/i, "дигитален кокпит BMW Live Cockpit Professional"],
+  [/^driving\s+assistant\s+professional$/i, "асистент за шофиране Driving Assistant Professional"],
+  [/^parking\s+assistant\s+professional$/i, "автоматично паркиране Parking Assistant Professional"],
+  [/^active\s+guard\s+professional$/i, "система за безопасност Active Guard Professional"],
+  [/^innovation\s+package$/i, "пакет Innovation"],
+  [/^m\s+sports?\s+package$/i, "оригинален M Sport пакет"],
+  [/^m\s+sport\s+(?:interior\s+equipment|exterieurumfaenge)$/i, "оригинален M Sport пакет"],
+  [/^high\s+gloss\s+shadow\s+line$/i, "пакет Shadow Line в черен гланц"],
+  [/^fine\s+wood\s+fineline.*$/i, "интериорни детайли от фино дърво Fineline"],
+  [/^multifunction\s+seat.*$/i, "мултифункционални комфортни седалки"],
+  [/^leather\s+veganza.*$/i, "кожен салон Veganza"],
+  [/^адаптивна\s+система\s+за\s+чистачки.*magic\s+vision\s+control.*$/iu, "интелигентни чистачки Magic Vision Control с подгрев"],
+  [/^пакет\s+активни\s+мултиконтурни\s+седалки$/iu, "активни мултиконтурни седалки с масаж"],
+  [/^пакет\s+оборудване\s+energizing.*$/iu, "пакет Energizing за релакс на предните седалки"],
+  [/^преден\s+енергизиращ\s+пакет$/iu, "пакет Energizing за релакс в салона"],
+  [/^пакет\s+warmth\s+comfort$/iu, "пакет Warmth Comfort с подгрев на волана и подлакътниците"],
+  [/^пакет\s+air\s+balance$/iu, "пакет Air Balance с йонизация и ароматизатор"],
+  [/^пакет\s+chauffeur$/iu, "пакет Chauffeur за бизнес комфорт отзад"],
+  [/^система\s+pre[\-\s]?safe\s+impulse$/iu, "система за активна защита PRE-SAFE Impulse"],
+  [/^amg\s+track\s+пакет$/iu, "пакет AMG Track"],
+  [/^amg\s+пакет\s+за\s+водача$/iu, "пакет AMG Driver's с повишена максимална скорост"],
+  [/^g\s+manufaktur\s+interior\s+plus\s+designo\s+dinamica\s+таван$/iu, "таван G Manufaktur designo Dinamica от алкантара"],
+  [/^светлини\s+за\s+влизане\s+с\s+led\s+проектор\s+и\s+лого\s+на\s+porsche$/iu, "LED проекция с логото на Porsche при отваряне на вратите"],
+  [/^система\s+за\s+амортисьори\s+на\s+окачването.*$/iu, "адаптивно окачване с режими Comfort и Sport"],
+  [/^система\s+за\s+подпомагане\s+на\s+водача:\s*parkassist.*surround\s+view$/iu, "ParkAssist и 360-градусови камери Surround View"],
+  [/^система\s+за\s+подпомагане\s+на\s+водача:\s*parkassist.*$/iu, "система за паркиране ParkAssist отпред и отзад"],
+  [/^включително\s+камера\s+за\s+заден\s+ход\s+и\s+surround\s+view$/iu, "360-градусови камери Surround View"],
+  [/^включително\s+14-посочно\s+регулиране\s+на\s+седалките\s+и\s+пакет\s+memory$/iu, "14-посочни електрически седалки с памет"],
+  [/^пакет\s+черен\s+кожен\s+салон\s+с\s+контрастни\s+шевове$/iu, "черен кожен салон с контрастни шевове"],
+  [/^отопляем\s+волан\s*\(gt\s*sport.*$/iu, "спортен отопляем волан GT Sport"],
+  [/^облегалки\s+за\s+глава.*емблемата\s+на\s+porsche$/iu, "облегалки за глава с релефната емблема на Porsche"],
+  [/^допълнително\s+отопление\s*\(парково\s+отопление\)$/iu, "автономно парково отопление"],
+  [/^пакет\s+за\s+дистанционно\s+паркиране$/iu, "дистанционно паркиране през смартфон"],
 ];
 
 const MUNDANE_EXTRA_FILTER_RX =
-  /^(?:външни\s+огледала|електрически\s+външни\s+огледала|задна\s+чистачка|пожарогасител|бордови\s+компютър|led\s+мигачи(?:\s+с\s+последователно\s+осветление)?|адаптивн[аи]\s+стоп\s+светлин[аи])$|външн[ио]\s+огледал\p{L}*\s+в\s+цв(?:ета|ят)|(?:асферично|изпъкнало)\s+външно\s+огледало|активен\s+преден\s+капак|резервоар\s+за\s+гориво|комплект\s+за\s+ремонт\s+на\s+гуми|integrated\s+universal\s+remote|деактивиране\s+на|въздушн[аи]\s+възглавниц|покривало\/ролетна\s+щора|програма\s+за\s+стабилизиране\s+на\s+ремарке|подготовка\s+за\s+(?:теглич|навигаци)|магазин\s+за\s+приложения|isofix\s+крепежни|поставки\s+за\s+предпазни\s+колани|метал(?:ическ[аои]|ик|н[аои])\s+боя|^металик$|перлен[ао]?\s*(?:боя|ефект|лак|покритие)|боя\s+с\s+(?:метален|перлен|минерален)|специалн[ао]\s+боя(?:дисване)?|боя\s+manufaktur|плътно\s+боядис|контрастно\s+боядис|боядисване\s*(?:-|в\s+цвят)|^цвят\s*:|боядисан[аио]?\s+(?:външни|решетки|надпис|ре\s*ar|в\s+)|интериорна\s+облицовка:\s*метална\s+конструкция|слонова\s+слонова|\b0[0-9a-z]{3}\b/iu;
+  /^(?:външни\s+огледала|електрически\s+външни\s+огледала|задна\s+чистачка|пожарогасител|бордови\s+компютър|led\s+мигачи(?:\s+с\s+последователно\s+осветление)?|адаптивн[аи]\s+стоп\s+светлин[аи]|двуцветно\s+табло|поставки\s+за\s+чаши|велурени\s+стелки|електрическа\s+ръчна\s+спирачка|електрически\s+стъкла(?:\s+отпред\s+и\s+отзад)?|автоматично\s+активиране\s+на\s+фаровете|отопляемо\s+задно\s+стъкло|хромирани\s+външни\s+огледала|безрамково\s+вътрешно\s+огледало|пакет\s+за\s+пушачи|пакет\s+за\s+съхранение|отделение\s+за\s+смартфон|заключване\s+на\s+колелата|резервна\s+гума.*|двойни\s+сенници.*|слушалки.*|кабел\s+за\s+зареждане.*|мултифункционална\s+телефония|пакет\s+оборудване\s+usb\s+plus|пакет\s+против\s+кражба.*|дизайнерски\s+катарами.*|кожени\s+дръжки.*|осветени\s+лайсни.*|боядисани\s+спирачни\s+апарати|функция\s+за\s+офис.*|dab\s+тунер.*|цифрово\s+радио.*|homelink.*|предавател\s+за\s+отваряне\s+на\s+гаражна\s+врата.*|система\s+за\s+отопление\s+на\s+предното\s+стъкло|тонирани\s+задни.*|предно\s+стъкло\s+с\s+горно\s+тониране|черна\s+облицовка\s+на\s+прозорците|цветни\s+капаци\s+на\s+главините.*|настройка\s+на\s+автомобила.*|наблюдение\s+на\s+автомобила.*|контрол\s+на\s+сцеплението.*|подготовка\s+за\s+покривни.*|интегрирани\s+мигачи.*|чистачка\s+на.*|двойни\s+поставки\s+за\s+чаши.*|тапицерия\s+в\s+цвета\s+на\s+каросерията|комфортни\s+предни\s+облегалки\s+за\s+глава.*|sport\s+automatic\s+gearbox|headlining\s+anthracite|roller\s+sun\s+visor.*|connected\s+package\s+professional|dab\s+tuner|porsche\s+car\s+connect|connect\s+plus.*|система\s+за\s+гласово\s+управление|led\s+задни\s+светлини|интериор:\s*стандартна.*)$|външн[ио]\s+огледал\p{L}*\s+(?:в\s+цв(?:ета|ят)|с\s+амбиентно|с\s+асистент)|(?:електрически\s+(?:регулируеми|сгъваеми)\s+)?външни\s+огледала|външни\/вътрешни\s+огледала\s+с\s+автоматично|(?:асферично|изпъкнало)\s+външно\s+огледало|активен\s+преден\s+капак|резервоар\s+за\s+гориво|комплект\s+за\s+ремонт\s+на\s+гуми|integrated\s+universal\s+remote|деактивиране\s+на|въздушн[аи]\s+възглавниц|покривало\/ролетна\s+щора|програма\s+за\s+стабилизиране\s+на\s+ремарке|подготовка\s+за\s+(?:теглич|навигаци)|магазин\s+за\s+приложения|isofix\s+крепежни|поставки\s+за\s+предпазни\s+колани|спирачка\s+за\s+многократна|live\s+traffic|защита\s+при\s+преобръщане|диференциал\s*\(abd\)|метал(?:ическ[аои]|ик|н[аои])\s+боя|^металик$|перлен[ао]?\s*(?:боя|ефект|лак|покритие)|боя\s+с\s+(?:метален|перлен|минерален)|специалн[ао]\s+боя(?:дисване)?|боя\s+manufaktur|плътно\s+боядис|контрастно\s+боядис|боядисване\s*(?:-|в\s+цвят)|^цвят\s*:|боядисан[аио]?\s+(?:външни|решетки|надпис|ре\s*ar|в\s+)|интериорна\s+облицовка:\s*метална\s+конструкция|слонова\s+слонова|\b0[0-9a-z]{3}\b/iu;
 
 const BASE_BG_COLOR_STEMS: Array<[RegExp, string]> = [
   [/тъмно\s*син/iu, "тъмносин"],
@@ -2589,6 +2669,12 @@ export function cleanShortExtra(extra: string): string {
       : `оригинални${brandTag} алуминиеви джанти`;
   }
 
+  for (const [rx, bg] of ENGLISH_TO_BG_EXTRA_MAP) {
+    if (rx.test(raw)) {
+      return bg;
+    }
+  }
+
   let clean = raw
     // Strip closed (...) AND unclosed trailing "(" fragments from truncated VIN scrapes
     .replace(/\([^)]*\)/g, "")
@@ -2615,7 +2701,27 @@ export function cleanShortExtra(extra: string): string {
 
 /** Everyday equipment every car has — spoken only after the car's distinctive extras. */
 const COMMON_EXTRA_RX =
-  /^(?:abs|esp|asr|bas|ebd|eds|климатик|клима|ел\.?\s*стъкла|електрически\s+стъкла|електрически\s+огледала|централно\s+заключване|ц\.?\s*з\.?|круиз\s+контрол|сервоуправление|bluetooth|usb|aux|радио|cd|мултиволан|борд\w*\s+компютър|ел\.?\s*огледала|isofix|airbag|въздушни\s+възглавници)$/i;
+  /^(?:abs|esp|asr|bas|ebd|eds|климатик|клима|ел\.?\s*стъкла|електрически\s+стъкла|електрически\s+огледала|централно\s+заключване|ц\.?\s*з\.?|круиз\s+контрол|сервоуправление|bluetooth|usb|aux|радио|cd|мултиволан|мултифункционален\s+волан|борд\w*\s+компютър|ел\.?\s*огледала|isofix|airbag|въздушни\s+възглавници|парктроник\s+сензори|навигационна\s+система|камера\s+за\s+заден\s+ход|автоматичен\s+климатроник|цифрово\s+радио\s+dab)$/iu;
+
+/**
+ * Flagship signature luxury features (tier 3) vs strong premium features (tier 2) vs ordinary items.
+ * Ensures rare/distinctive equipment (Burmester, Bowers & Wilkins, Hyperscreen, Magic Vision Control,
+ * Chauffeur, Energizing, Air Balance, Sport Chrono, Ceramic Brakes, Integral Active Steering,
+ * MANUFAKTUR/designo Dinamica/Nappa, Rear-Seat Entertainment, Airmatic, Massage, AR Head-Up, etc.)
+ * always headlines the narration instead of generic everyday features.
+ */
+const FLAGSHIP_LUXURY_EXTRA_RX =
+  /burmester|bowers\s*&\s*wilkins|bang\s*&\s*olufsen|bose|harman\s*kardon|meridian|naim|focal|hyperscreen|hyper\s*screen|augmented\s+reality|добавена\s+реалност|head[\-\s]?up|хед[\-\s]?ъп|задни\s+забавления|екрани\s+за\s+задните|масаж|мултиконтурн|chauffeur|energizing|air\s+balance|magic\s+vision|pre[\-\s]?safe\s+impulse|sport\s+chrono|керамичн\w*\s+спирач|pccb|airmatic|въздушно\s+окачване|адаптивно\s+окачване|integral\s+active|завиващ\s+заден|natural\s+interaction|нощно\s+виждане|night\s+vision|вакуум\s+на\s+вратите|soft\s*close|manufaktur|designo|dinamica|nappa|merino|алкантар|amg\s+track|amg\s+driver|stronger\s+than\s+time|digital\s+light|лазерн\w*\s+фаров|матричн\w*|multibeam|панорам\w*\s+(?:стъклен\s+)?(?:покрив|люк)|2[0-3]-цолови|карбон|carbon/iu;
+
+const STRONG_PREMIUM_EXTRA_RX =
+  /360-градусов|surround\s+view|дистроник|distronic|driving\s+assistant\s+professional|parking\s+assistant\s+professional|дистанционно\s+паркиране|warmth\s+comfort|обдухване|вентилиран|14-посочн|с\s+памет|амбиентн\w*|m\s+sport|amg\s+line|s-?line|shadow\s+line|фино\s+дърво|fineline|парково\s+отопление|led\s+проекция|gt\s+sport|емблемата\s+на\s+porsche|live\s+cockpit|дигитално\s+табло|4matic|quattro|xdrive|шибедах|кожен\s+салон|подгрев\s+на\s+седалките|отопляем\s+волан/iu;
+
+function scoreLuxurySignatureExtra(clean: string): number {
+  if (COMMON_EXTRA_RX.test(clean)) return 0;
+  if (FLAGSHIP_LUXURY_EXTRA_RX.test(clean)) return 3;
+  if (STRONG_PREMIUM_EXTRA_RX.test(clean)) return 2;
+  return 1;
+}
 
 function selectSpokenHighlights(
   items: string[],
@@ -2627,6 +2733,7 @@ function selectSpokenHighlights(
   const candidates: Array<{
     clean: string;
     hasPhotoMatch: boolean;
+    luxuryTier: number;
     isCommon: boolean;
     order: number;
   }> = [];
@@ -2648,17 +2755,22 @@ function selectSpokenHighlights(
         feat.featureKey !== null &&
         preferredShotTags.has(feat.preferredTags[0]);
     }
+    const luxuryTier = scoreLuxurySignatureExtra(clean);
     candidates.push({
       clean,
       hasPhotoMatch,
-      isCommon: COMMON_EXTRA_RX.test(clean),
+      luxuryTier,
+      isCommon: luxuryTier === 0,
       order: candidates.length,
     });
   }
 
   candidates.sort((a, b) => {
-    if (a.hasPhotoMatch !== b.hasPhotoMatch) return a.hasPhotoMatch ? -1 : 1;
+    // Flagship luxury signature features always outrank generic/ordinary features;
+    // within the same quality tier, prefer features that actually have a matching photo.
     if (a.isCommon !== b.isCommon) return a.isCommon ? 1 : -1;
+    if (a.luxuryTier !== b.luxuryTier) return b.luxuryTier - a.luxuryTier;
+    if (a.hasPhotoMatch !== b.hasPhotoMatch) return a.hasPhotoMatch ? -1 : 1;
     return a.order - b.order;
   });
 
@@ -2686,6 +2798,8 @@ export interface ScriptHookMeta {
   preset: ScriptStylePreset;
   seed: number;
   usedGemini?: boolean;
+  articleSources?: Array<{ title: string; url: string }>;
+  articleFacts?: string[];
 }
 
 export interface ScriptVariationOptions {
@@ -2715,7 +2829,7 @@ export const CREATIVE_HOOK_ANGLES_BG = [
   "Най-необичайната екстра (отвори с най-редкото оборудване от описанието на ТАЗИ кола)",
   "Двигателят и усещането (конските сили и характерът на агрегата като преживяване, не като цифра)",
   "Комфорт и шумоизолация (усещането от дългия път и спокойствието в салона)",
-  "История и произход (първи собственик, сервизна история, състояние — доверие и автентичност)",
+  "Произход и репутация на модела (поколението, марката и проверените факти от статиите и описанието — без да споменаваш сервизна история или собственик, ако не са написани в описанието)",
   "Дизайнерски език (линиите, пропорциите и детайлите, които отличават модела)",
   "Рядкост и наличност (спокойно, без насилие — автомобил, който заслужава внимание)",
   "Автомобилно ревю (започни като водещ на престижно списание: „Според автомобилните ревюта…“)",
@@ -2997,56 +3111,58 @@ const EXTERIOR_BRIDGE_TEMPLATES: Array<(extList: string) => string> = [
 ];
 
 const EXTERIOR_FALLBACK_TEMPLATES: string[] = [
-  " Външната визия съчетава спортен силует, прецизни линии и безупречно присъствие на пътя.",
-  " Отвън силуетът и пропорциите подчертават уверения и динамичен характер на автомобила.",
-  " Екстериорът впечатлява с чисти линии, отлично запазена боя и стилно излъчване на пътя.",
+  " Външната визия съчетава изчистени пропорции, прецизни линии и уверено присъствие на пътя.",
+  " Силуетът и детайлите по купето подчертават премерения и разпознаваем характер на модела.",
+  " Екстериорът излъчва сдържана елегантност и ясно заявен премиум статус.",
 ];
 
 const INTERIOR_OPENING_TEMPLATES: Array<(intList: string) => string> = [
   (intList) =>
-    `Влизаме вътре в интериора, където комфортът е на първо място — разполагате с ${intList}.`,
+    `Интериорът поставя акцента върху прецизните материали и детайла — оборудването включва ${intList}.`,
   (intList) =>
-    `Отваряме вратата към салона и веднага се усеща класата — тук ви очакват ${intList}.`,
+    `В салона фокусът е върху спокойствието и технологиите — на разположение са ${intList}.`,
   (intList) =>
-    `Вътре в кабината всичко е създадено за удоволствие от шофирането — имате ${intList}.`,
-  (intList) => `Погледнете интериора отвътре: удобен салон с ${intList}.`,
+    `Кабината посреща с изтънчена ергономия и специално подбрани екстри: ${intList}.`,
   (intList) =>
-    `А вътре в салона обстановката е още по-впечатляваща — получавате ${intList}.`,
-  (intList) => `Настанете се удобно в интериора, където ви посрещат ${intList}.`,
+    `Отвътре атмосферата е изцяло в духа на високия клас — с ${intList}.`,
   (intList) =>
-    `Салонът е отлично запазен и богато оборудван — на разположение са ${intList}.`,
-  (intList) => `Отвътре автомобилът предлага истински уют и технологии: ${intList}.`,
+    `Зад волана и на задните места впечатление правят ${intList}.`,
+  (intList) =>
+    `В интериора са обединени комфорт от висок клас и модерни решения: ${intList}.`,
+  (intList) =>
+    `Вътрешното пространство се отличава с подбрани опции: ${intList}.`,
 ];
 
 const SPECS_INTRO_TEMPLATES: Array<(specsList: string) => string> = [
-  (s) => `Под капака и на пътя получавате ${s}.`,
-  (s) => `Техническите данни говорят сами за себе си: ${s}.`,
-  (s) => `За динамиката се грижат ${s}.`,
-  (s) => `На пътя разчитате на ${s}.`,
-  (s) => `Автомобилът съчетава ${s}.`,
-  (s) => `Ето и фактите под капака: ${s}.`,
+  (s) => `Задвижването обединява ${s}.`,
+  (s) => `Техническата конфигурация включва ${s}.`,
+  (s) => `Динамиката и увереността на пътя се дължат на ${s}.`,
+  (s) => `Под капака работи ${s}.`,
+  (s) => `Спецификацията на този екземпляр включва ${s}.`,
+];
+
+const EV_SPECS_INTRO_TEMPLATES: Array<(specsList: string) => string> = [
+  (s) => `Електрическото задвижване осигурява ${s}.`,
+  (s) => `Техническата конфигурация включва ${s}.`,
+  (s) => `Моменталната тяга и тишината на пътя идват от ${s}.`,
 ];
 
 const CTA_TEMPLATES: string[] = [
-  "Очакваме ви в Автокъща ИС АУТО Варна, Бизнес Парк, сграда Б 6!",
-  "Елате за оглед и тест драйв в Автокъща ИС АУТО Варна, Бизнес Парк, сграда Б 6!",
-  "Обадете се още днес или заповядайте в ИС АУТО Варна, Бизнес Парк, сграда Б 6!",
-  "Този автомобил ви очаква на живо в ИС АУТО Варна — Бизнес Парк, сграда Б 6!",
-  "Свържете се с екипа на ИС АУТО Варна и запазете своя тест драйв в Бизнес Парк, сграда Б 6!",
-  "Не чакайте някой друг да го вземе — заповядайте в ИС АУТО Варна, Бизнес Парк, сграда Б 6!",
-  "Проверете го на място в Автокъща ИС АУТО Варна, Бизнес Парк, сграда Б 6 — ключовете ви чакат!",
-  "Запазете час за огледа си в ИС АУТО Варна, Бизнес Парк, сграда Б 6, и го усетете зад волана!",
-  "Минете през ИС АУТО Варна в Бизнес Парк, сграда Б 6 — тест драйвът е на ваше разположение!",
-  "Видеото е едно, а усещането на живо е друго — ИС АУТО Варна, Бизнес Парк, сграда Б 6!",
+  "Очакваме Ви за оглед и тест драйв в ИС АУТО Варна, Бизнес Парк, сграда Б 6.",
+  "Заповядайте на индивидуален оглед в ИС АУТО Варна, Бизнес Парк, сграда Б 6.",
+  "Този автомобил Ви очаква на живо в ИС АУТО Варна, Бизнес Парк, сграда Б 6.",
+  "Свържете се с екипа на ИС АУТО Варна и запазете своя тест драйв в Бизнес Парк, сграда Б 6.",
+  "Запазете час за оглед в ИС АУТО Варна, Бизнес Парк, сграда Б 6, и го усетете зад волана.",
+  "Открийте автомобила на живо в ИС АУТО Варна, Бизнес Парк, сграда Б 6.",
 ];
 
 const INTERIOR_ONLY_HOOK_TEMPLATES: Array<(ctx: HookTemplateContext) => string> = [
   (c) =>
-    `Настанете се вътре в този ${c.cleanBrandModel}${c.colorPhrase} — само вижте как изглежда салонът в ИС АУТО Варна!`,
+    `Интериорът на този ${c.cleanBrandModel}${c.colorPhrase} в ИС АУТО Варна впечатлява с внимание към всеки детайл.`,
   (c) =>
-    `Отваряме вратата към салона на този ${c.cleanBrandModel}${c.colorPhrase} — класа, която се усеща веднага!`,
+    `Кабината на ${c.cleanBrandModel}${c.colorPhrase} съчетава изискана ергономия и висок клас оборудване.`,
   (c) =>
-    `Погледнете отблизо интериора на този ${c.cleanBrandModel}${c.colorPhrase}, наличен в ИС АУТО Варна!`,
+    `Разгледайте отблизо салона на този ${c.cleanBrandModel}${c.colorPhrase}, наличен в ИС АУТО Варна.`,
 ];
 
 const WIDE_EXTERIOR_CLIP_TAGS = new Set<PhotoShotTag>([
@@ -3394,10 +3510,7 @@ export function buildBulgarianScriptWithMeta(
   options?: ScriptVariationOptions,
 ): { segments: ScriptSegment[]; hookMeta: ScriptHookMeta } {
   const { specs } = car;
-  const cleanBrandModel =
-    specs.make && specs.model
-      ? `${specs.make} ${specs.model}`
-      : car.title.split("/")[0].trim();
+  const cleanBrandModel = resolveSpokenBrandModelBg(car);
 
   const quote = calculateCarLeasingQuote(car);
   const analyzedClips = options?.analyzedClips && options.analyzedClips.length > 0
@@ -3502,7 +3615,7 @@ export function buildBulgarianScriptWithMeta(
 
     let extRaw = selectSpokenHighlights(
       cleanCat.exteriorExtras,
-      42,
+      66,
       5,
       availableTags,
       "exterior",
@@ -3515,7 +3628,7 @@ export function buildBulgarianScriptWithMeta(
     }
     const intHighlightsRaw = selectSpokenHighlights(
       cleanCat.interiorExtras,
-      46,
+      68,
       6,
       availableTags,
       "interior",
@@ -3603,7 +3716,7 @@ export function buildBulgarianScriptWithMeta(
   }`;
 
   const defaultIntFallback =
-    "комфортен салон, мултифункционален волан, климатроник и богата мултимедийна система";
+    "прецизно изработен салон и индивидуално подбрано оборудване";
   const maxIntInScene = clipGrounded ? 6 : 4;
   const intListPhrase =
     intHighlights.length > 0
@@ -3669,11 +3782,13 @@ export function buildBulgarianScriptWithMeta(
   if (specs.year > 0) engineBits.push(`${specs.year} година`);
   if (specs.mileageKm > 0) engineBits.push(`реален пробег ${specs.mileageKm} километра`);
 
-  const specsIntroFn = SPECS_INTRO_TEMPLATES[Math.floor(rng() * SPECS_INTRO_TEMPLATES.length)];
+  const isElectric = /електр/u.test(specs.fuel || "");
+  const specsPool = isElectric ? EV_SPECS_INTRO_TEMPLATES : SPECS_INTRO_TEMPLATES;
+  const specsIntroFn = specsPool[Math.floor(rng() * specsPool.length)];
   const specsSentence =
     engineBits.length > 0
       ? specsIntroFn(engineBits.join(", "))
-      : `Автомобилът предлага отлична динамика, сигурност и безупречно техническо състояние.`;
+      : `Автомобилът предлага уверена динамика и безупречна техническа кондиция.`;
 
   const priceVariants = quote.spokenOfferVariants?.length ? quote.spokenOfferVariants : [quote.spokenOfferSentence];
   const priceSentence = priceVariants[Math.floor(rng() * priceVariants.length)];
@@ -3824,7 +3939,7 @@ export function buildGeminiBulgarianScriptPrompt(
 ): string {
   const quote = calculateCarLeasingQuote(car);
   const listingFacts = extractListingFacts(car.description, 8);
-  const cleanDescription = cleanDescriptionForPrompt(car.description, 1400);
+  const cleanDescription = cleanDescriptionForPrompt(car.description, 2600);
   const hasAnalyzedClips = Boolean(analyzedClips && analyzedClips.length > 0);
   const clipManifest = hasAnalyzedClips ? formatAnalyzedClipsManifestForPromptBg(analyzedClips!) : "";
   const clipShotsLine =
@@ -3894,20 +4009,17 @@ export function buildGeminiBulgarianScriptPrompt(
 
   const cleanExtFeatures = clipGrounded
     ? clipGrounded.exteriorHighlights
-    : selectSpokenHighlights(cleanCat.exteriorExtras, 54, 6, photoTagArg, "exterior");
+    : selectSpokenHighlights(cleanCat.exteriorExtras, 68, 6, photoTagArg, "exterior");
   const cleanIntFeatures = clipGrounded
     ? clipGrounded.interiorHighlights
     : Array.from(
         new Set([
           ...(extraRecognizedInteriorFeaturesBg || []).map((x) => cleanShortExtra(x)).filter(Boolean),
-          ...selectSpokenHighlights(cleanCat.interiorExtras, 56, 7, photoTagArg, "interior"),
+          ...selectSpokenHighlights(cleanCat.interiorExtras, 72, 7, photoTagArg, "interior"),
         ]),
       );
 
-  const cleanBrandModel =
-    car.specs.make && car.specs.model
-      ? `${car.specs.make} ${car.specs.model}`
-      : car.title.split("/")[0].trim();
+  const cleanBrandModel = resolveSpokenBrandModelBg(car);
 
   const avoidClause = previousHookText?.trim()
     ? `\nЗАБРАНА ЗА ПОВТОРЕНИЕ: Предишният вариант започваше с „${previousHookText.trim().slice(0, 140)}“. Напиши ИЗЦЯЛО НОВ, свеж и различен начален Hook с различно първо изречение!`
@@ -3919,25 +4031,25 @@ export function buildGeminiBulgarianScriptPrompt(
       : clipGrounded.summary.totalVisualDurationSec <= 22
         ? "общо 60-85 думи, около 24-32 секунди"
         : "общо 75-105 думи, около 28-40 секунди"
-    : "общо 65-90 думи, около 24-30 секунди";
+    : "общо 65-95 думи, около 24-32 секунди";
 
   const extFeaturesPromptLine = clipGrounded
     ? hasExteriorScene
       ? `Външни екстри ОТ ОПИСАНИЕТО на обявата, КОИТО РЕАЛНО СЕ ВИЖДАТ В АНАЛИЗИРАНИТЕ КЛИПОВЕ (екстериор): ${cleanExtFeatures.join(", ") || "външната визия и силуетът на автомобила"}`
       : `Външни екстри (екстериор): НЯМА качени външни клипове — НЕ описвай екстериора, джантите или фаровете!`
-    : `Ключови външни екстри ОТ ОПИСАНИЕТО (екстериор — подредени с приоритет на сниманите детайли): ${cleanExtFeatures.join(", ") || "в описанието няма изброени външни екстри — НЕ измисляй такива"}`;
+    : `УНИКАЛНИ външни екстри ОТ ОПИСАНИЕТО (екстериор — подредени от най-специалните): ${cleanExtFeatures.join(", ") || "в описанието няма изброени отличителни външни екстри — НЕ измисляй такива и НЕ споменавай огледала, стъкла или стандартни елементи"}`;
 
   const intFeaturesPromptLine = clipGrounded
     ? hasInteriorScene
       ? `Вътрешни екстри ОТ ОПИСАНИЕТО на обявата, КОИТО РЕАЛНО СЕ ВИЖДАТ В АНАЛИЗИРАНИТЕ КЛИПОВЕ (интериор): ${cleanIntFeatures.join(", ") || "комфортният салон и таблото"}`
       : `Вътрешни екстри (интериор): НЯМА качени интериорни клипове — НЕ пиши сцена за интериора и НЕ казвай „Влизаме вътре в салона“!`
-    : `Ключови вътрешни екстри ОТ ОПИСАНИЕТО (интериор — подредени с приоритет на сниманите детайли): ${cleanIntFeatures.join(", ") || "в описанието няма изброени вътрешни екстри — НЕ измисляй такива"}`;
+    : `УНИКАЛНИ вътрешни екстри ОТ ОПИСАНИЕТО (интериор — подредени от най-специалните): ${cleanIntFeatures.join(", ") || "в описанието няма изброени отличителни вътрешни екстри — НЕ измисляй такива"}`;
 
   const analyzedClipsSection = hasAnalyzedClips
     ? `АНАЛИЗИРАНИ КЛИПОВЕ В ТОЧЕН РЕД НА ПОКАЗВАНЕ (${analyzedClips!.length} клипа, ~${clipGrounded!.summary.totalVisualDurationSec} сек. видео — ГЕНЕРИРАЙ СЦЕНАРИЯ СТРОГО ПО ТЯХ):
 ${clipManifest}
 Последователност на кадрите: ${clipShotsLine}`
-    : `Налични снимки от обявата (за всеки споменат детайл монтажът автоматично превключва 1:1 към точната му снимка — отделяй всеки детайл чисто със запетая или „и“): ${clipShotsLine || "не са разпознати — следвай външна визия → интериор → двигател и цена"}`;
+    : `Налични снимки от обявата (за всеки споменат детайл монтажът автоматично превключва 1:1 към точната му снимка — отделяй всеки детайл чисто със запетая или „и“): ${clipShotsLine || "не са разпознати — следвай външна визия → интериор → задвижване и оферта"}`;
 
   const jsonSchemaBlock =
     hasExteriorScene && hasInteriorScene
@@ -3972,7 +4084,7 @@ ${clipManifest}
       }`
     : `
 ПРАВИЛА ЗА СИНХРОН СЪС СНИМКИТЕ ОТ ОБЯВАТА:
-- Приоритизирай детайлите и екстрите, за които има реална снимка в списъка „Налични снимки от обявата“, и отделяй всеки конкретен детайл ясно със запетая или „и“, за да се покаже точната му снимка точно докато дикторът го произнася.`;
+- Приоритизирай УНИКАЛНИТЕ луксозни детайли и екстри от описанието (особено тези, за които има реална снимка в списъка „Налични снимки от обявата“) и отделяй всеки конкретен детайл ясно със запетая или „и“, за да се покаже точната му снимка точно докато дикторът го произнася.`;
 
   const priceVariants = quote.spokenOfferVariants?.length ? quote.spokenOfferVariants : [quote.spokenOfferSentence];
   const priceExample = pickRandom(priceVariants);
@@ -3993,20 +4105,25 @@ ${clipManifest}
   const varietyBlock = `РАЗНООБРАЗИЕ (всяко видео трябва да звучи различно от предишните):
 - СТРУКТУРА НА РАЗКАЗА ЗА ТОЗИ ВАРИАНТ: ${narrativeStructure}
 - ФИНАЛ: ${ctaStyle}; адресът ИС АУТО Варна, Бизнес Парк, сграда Б 6 е задължителен, но формулировката е твоя.
-- ЗАБРАНЕНИ ИЗТЪРКАНИ ФРАЗИ: „Забравете скучните обяви“, „Търсиш“, „Ела“, „Ново горещо попълнение“, „Оценете от едно до десет“, „Спрете да скролвате“, „Влизаме вътре в салона“, „Заповядайте в Автокъща ИС АУТО Варна“, „Само погледнете“, „не се задържа дълго“, „класата се усеща веднага“.${recentClause}
+- ЗАБРАНЕНИ ИЗТЪРКАНИ ФРАЗИ: „Забравете скучните обяви“, „Търсиш“, „Ела“, „Ново горещо попълнение“, „Оценете от едно до десет“, „Спрете да скролвате“, „Влизаме вътре в салона“, „Влизаме вътре в интериора“, „Заповядайте в Автокъща ИС АУТО Варна“, „Само погледнете“, „не се задържа дълго“, „класата се усеща веднага“.${recentClause}
 
 `;
 
+  const isElectricCar = /електр/u.test(car.specs.fuel || "");
+  const powertrainHint = isElectricCar
+    ? "електрическото задвижване и мощността (НИКОГА не казвай „под капака“ за електромобил!)"
+    : "двигателя, конските сили и характера на задвижването (БЕЗ да споменаваш обикновена автоматична скоростна кутия)";
+
   const sceneRulesBlock =
     hasExteriorScene && hasInteriorScene
-      ? `3) Сцена 1 (zone: "exterior"): изискан, но силен хук (без евтин кликбейт) + точния модел, точния цвят и само външните детайли от анализираните външни кадри в техния ред.
-4) Сцена 2 (zone: "interior"): започни с „Влизаме вътре в салона“ или „В интериора“ и представи ясно само вътрешните екстри и кадри от анализираните интериорни кадри в техния ред.
-5) Сцена 3 (zone: "exterior"): спомени двигателя и конските сили, 1-2 факта от обявата, точната цена и лизинг (20% първоначална вноска ${quote.downPaymentValueText} и месечна вноска ${quote.monthlyValueText}) и покани на оглед и тест драйв в Автокъща ИС АУТО Варна, Бизнес Парк, сграда Б 6!`
+      ? `3) Сцена 1 (zone: "exterior"): изискан, но силен хук (без евтин кликбейт) + точния модел (${cleanBrandModel}), точния цвят и само най-уникалните външни детайли от описанието/кадрите.
+4) Сцена 2 (zone: "interior"): ${scene2Opener}. НЕ започвай с „Влизаме вътре в салона“ или „В интериора“. Представи ясно само най-отличителните вътрешни луксозни екстри от описанието (напр. аудио система, масаж, Chauffeur, Energizing, HUD, Hyperscreen, Nappa, Dinamica) — БЕЗ очевидни и банални елементи.
+5) Сцена 3 (zone: "exterior"): спомени ${powertrainHint}, вплети проверен факт от статиите за модела и/или факт от обявата, точната цена и лизинг (20% първоначална вноска ${quote.downPaymentValueText} и месечна вноска ${quote.monthlyValueText}, преразказани в стил „${priceStyle}“), и завърши в стил „${ctaStyle}“ с ИС АУТО Варна, Бизнес Парк, сграда Б 6.`
       : hasExteriorScene
-        ? `3) Сцена 1 (zone: "exterior"): изискан, но силен хук (без евтин кликбейт) + точния модел, точния цвят и всички ключови външни детайли от анализираните клипове в техния ред (БЕЗ да споменаваш интериора, тъй като няма интериорни клипове).
-4) Сцена 2 (zone: "exterior"): спомени двигателя и конските сили, 1-2 факта от обявата, точната цена и лизинг (20% първоначална вноска ${quote.downPaymentValueText} и месечна вноска ${quote.monthlyValueText}) и покани на оглед и тест драйв в Автокъща ИС АУТО Варна, Бизнес Парк, сграда Б 6!`
-        : `3) Сцена 1 (zone: "interior"): изискан, но силен хук (без евтин кликбейт) директно от салона + точния модел, точния цвят и всички ключови интериорни детайли от анализираните клипове в техния ред (БЕЗ да описваш външния екстериор).
-4) Сцена 2 (zone: "interior"): спомени двигателя и конските сили, 1-2 факта от обявата, точната цена и лизинг (20% първоначална вноска ${quote.downPaymentValueText} и месечна вноска ${quote.monthlyValueText}) и покани на оглед и тест драйв в Автокъща ИС АУТО Варна, Бизнес Парк, сграда Б 6!`;
+        ? `3) Сцена 1 (zone: "exterior"): изискан, но силен хук (без евтин кликбейт) + точния модел (${cleanBrandModel}), точния цвят и всички ключови уникални външни детайли от описанието/клиповете (БЕЗ да споменаваш интериора, тъй като няма интериорни клипове).
+4) Сцена 2 (zone: "exterior"): спомени ${powertrainHint}, проверен факт от статиите и/или обявата, точната цена и лизинг (20% първоначална вноска ${quote.downPaymentValueText} и месечна вноска ${quote.monthlyValueText}), и завърши в стил „${ctaStyle}“ с ИС АУТО Варна, Бизнес Парк, сграда Б 6.`
+        : `3) Сцена 1 (zone: "interior"): изискан, но силен хук (без евтин кликбейт) директно от салона + точния модел (${cleanBrandModel}), точния цвят и най-уникалните интериорни детайли от описанието/клиповете (БЕЗ да описваш външния екстериор).
+4) Сцена 2 (zone: "interior"): спомени ${powertrainHint}, проверен факт от статиите и/или обявата, точната цена и лизинг (20% първоначална вноска ${quote.downPaymentValueText} и месечна вноска ${quote.monthlyValueText}), и завърши в стил „${ctaStyle}“ с ИС АУТО Варна, Бизнес Парк, сграда Б 6.`;
 
   const articleFacts = (articleFactsBg || []).map((f) => String(f).trim()).filter(Boolean).slice(0, 6);
   const ENGINE_FACT_RX = /двигател|мотор|агрегат|трансмисия|скоростн|кутия|задвижван|турбо|\bк\.?с\b|конски|въртящ|4matic|quattro|xdrive/i;
@@ -4218,11 +4335,15 @@ export async function generateBulgarianScriptWithGeminiChoice(params: {
           ).slice(0, 18);
 
   let articleFactsBg: ReadonlyArray<string> | undefined = params.articleFactsBg;
+  let articleSources: Array<{ title: string; url: string }> = [];
   if (!articleFactsBg && params.researchArticles !== false) {
     try {
-      articleFactsBg = (await researchModelArticlesBg({ car: params.car, apiKey: cleanKey })).facts;
+      const research = await researchModelArticlesBg({ car: params.car, apiKey: cleanKey });
+      articleFactsBg = research.facts;
+      articleSources = research.sources;
     } catch {
       articleFactsBg = undefined;
+      articleSources = [];
     }
   }
 
@@ -4372,6 +4493,8 @@ export async function generateBulgarianScriptWithGeminiChoice(params: {
           seed: Date.now() >>> 0,
           usedGemini: true,
           modelUsed: model,
+          ...(articleSources.length > 0 ? { articleSources } : {}),
+          ...(articleFactsBg && articleFactsBg.length > 0 ? { articleFacts: [...articleFactsBg] } : {}),
         },
       };
     } catch (err: any) {

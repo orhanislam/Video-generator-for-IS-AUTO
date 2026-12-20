@@ -21,31 +21,59 @@ type CarForResearch = Partial<Pick<CarListing, "title">> & {
   specs?: Partial<CarListing["specs"]>;
 };
 
+function resolveResearchModelName(car: CarForResearch): string {
+  const s = car.specs || {};
+  const make = String(s.make || "").trim();
+  const model = String(s.model || "").trim();
+  const rawHead = String(car.title || "")
+    .split("/")[0]
+    .replace(/\s+/g, " ")
+    .trim();
+  const cleanedHead = rawHead
+    .replace(
+      /\s+(?:bose|burmester|burm\.?|harman|bowers|bang|meridian|hud|head[\-\s]?up|панорама|пано\.?|камера|дистроник|обдухване|подгрев|алкантар\w*|шибедах|ambient|амбиент|rse|hyper\s*screen|chrono|вакуум|керамика|navi)\b.*$/iu,
+      "",
+    )
+    .replace(/\b(\d{3})\s+([diex])\b/g, "$1$2")
+    .trim();
+  if (make && model) {
+    const base = `${make} ${model}`.replace(/\b(\d{3})\s+([diex])\b/g, "$1$2").trim();
+    if (
+      cleanedHead.length > base.length &&
+      cleanedHead.length <= base.length + 32 &&
+      cleanedHead.toLowerCase().startsWith(base.toLowerCase())
+    ) {
+      return cleanedHead;
+    }
+    return base;
+  }
+  return cleanedHead || rawHead;
+}
+
 export function buildModelResearchKey(car: CarForResearch): string {
   const s = car.specs || {};
-  return [s.make, s.model, s.year, s.fuel, s.powerHp, s.displacementCc]
+  return [resolveResearchModelName(car), s.year, s.fuel, s.powerHp, s.displacementCc]
     .map((x) => String(x ?? "").trim().toLowerCase())
     .join("|");
 }
 
 export function buildModelResearchPrompt(car: CarForResearch): string {
   const s = car.specs || {};
-  const name = [s.make, s.model].filter(Boolean).join(" ") || String(car.title || "").trim();
+  const name = resolveResearchModelName(car);
   const details = [
     s.year ? `${s.year} г.` : "",
     s.fuel || "",
     s.powerHp ? `${s.powerHp} к.с.` : "",
     s.displacementCc ? `${s.displacementCc} куб.см` : "",
-    s.transmission || "",
   ]
     .filter(Boolean)
     .join(", ");
-  return `Потърси в интернет статии, ревюта и тестове за автомобила: ${name}${details ? ` (${details})` : ""}.
-Върни 4 до 6 кратки, проверени факта на български за МОДЕЛА, поколението и двигателя/скоростната кутия: технически особености (кодове на двигатели, тип кутия, задвижване), характер на каране според ревюта, награди и репутация, история на модела и какво го отличава от конкурентите.
+  return `Потърси в интернет истински автомобилни статии, ревюта и тестове (напр. Top Gear, Car and Driver, Auto Bild, Autocar, Motor1, What Car) за луксозния автомобил: ${name}${details ? ` (${details})` : ""}.
+Върни 4 до 6 кратки, проверени факта на български за МОДЕЛА, поколението, специалната серия (ако има) и задвижването: инженерни и технически акценти (код на двигателя/поколението, ускорение 0-100, въртящ момент, архитектура на задвижването или специфична кутия), характер и впечатления от независими ревюта, награди, репутация и какво го отличава от преките конкуренти.
 ПРАВИЛА:
 - Само факти, потвърдени от поне един надежден източник в резултатите от търсенето. Не си измисляй.
-- Без цени, без лизинг, без списъци с екстри и без нищо за конкретен екземпляр, пробег или състояние.
-- Всеки факт е едно кратко изречение (до 22 думи), на естествен български, без емотикони и без скоби.
+- Без цени, без лизинг, без общи списъци с екстри и без нищо за конкретен екземпляр, пробег или състояние.
+- Всеки факт е едно кратко изречение (до 24 думи), на изискан български, без емотикони и без скоби.
 - Формат: по един факт на ред, започващ с „- “. Без друг текст.
 - Ако не намериш надеждна информация, върни само думата NONE.`;
 }
@@ -63,16 +91,26 @@ export function parseModelResearchFacts(raw: string): string[] {
       .replace(/\*\*/g, "")
       .replace(/\s+/g, " ")
       .trim();
-    if (fact.length < 15 || fact.length > 220) continue;
+    if (fact.length < 15 || fact.length > 240) continue;
     if (/(?:€|\beur\b|лв\b|лева|евро|цена)/i.test(fact)) continue;
     if ((fact.match(/[\u0400-\u04FF]/g) || []).length < fact.length * 0.4) continue;
     const key = fact.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
     out.push(fact);
-    if (out.length >= 5) break;
+    if (out.length >= 6) break;
   }
   return out;
+}
+
+function buildFastResearchGenerationConfig(model: string): Record<string, unknown> {
+  if (/gemini-(?:3|4)/i.test(model)) {
+    return { temperature: 0.2, thinkingConfig: { thinkingLevel: "minimal" } };
+  }
+  if (/gemini-(?:2\.5|flash-latest)/i.test(model)) {
+    return { temperature: 0.2, thinkingConfig: { thinkingBudget: 0 } };
+  }
+  return { temperature: 0.2 };
 }
 
 export async function researchModelArticlesBg(params: {
@@ -81,7 +119,8 @@ export async function researchModelArticlesBg(params: {
   timeoutMs?: number;
 }): Promise<ModelResearchResult> {
   const key = String(params.apiKey || "").trim();
-  if (key.length < 12 || !params.car.specs?.make) return EMPTY;
+  const modelName = resolveResearchModelName(params.car);
+  if (key.length < 12 || !modelName) return EMPTY;
   const cacheKey = buildModelResearchKey(params.car);
   const hit = cache.get(cacheKey);
   if (hit && Date.now() - hit.at < CACHE_TTL_MS) return hit.value;
@@ -97,11 +136,12 @@ export async function researchModelArticlesBg(params: {
   const fast = models.filter((x) => /flash/i.test(x) && !/lite/i.test(x));
   models = [...fast, ...models.filter((x) => !fast.includes(x))];
   if (models.length === 0) models = ["gemini-flash-latest"];
-  for (const model of models.slice(0, 4)) {
+
+  const callSearch = async (model: string, genCfg: Record<string, unknown>) => {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), params.timeoutMs ?? 25_000);
+    const timer = setTimeout(() => controller.abort(), params.timeoutMs ?? 22_000);
     try {
-      const res = await fetch(
+      return await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(key)}`,
         {
           method: "POST",
@@ -109,11 +149,23 @@ export async function researchModelArticlesBg(params: {
           body: JSON.stringify({
             contents: [{ parts: [{ text: prompt }] }],
             tools: [{ google_search: {} }],
-            generationConfig: { temperature: 0.2 },
+            generationConfig: genCfg,
           }),
           signal: controller.signal,
         },
       );
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  for (const model of models.slice(0, 4)) {
+    try {
+      const genCfg = buildFastResearchGenerationConfig(model);
+      let res = await callSearch(model, genCfg);
+      if (res.status === 400 && "thinkingConfig" in genCfg) {
+        res = await callSearch(model, { temperature: 0.2 });
+      }
       if (!res.ok) {
         continue;
       }
@@ -131,13 +183,13 @@ export async function researchModelArticlesBg(params: {
         }
       }
       // A fact is only trusted when Google Search actually grounded it on at least one page.
-      const value: ModelResearchResult = sources.length > 0 ? { facts, sources: sources.slice(0, 6) } : EMPTY;
-      cache.set(cacheKey, { at: Date.now(), value });
-      return value;
+      if (sources.length > 0 && facts.length > 0) {
+        const value: ModelResearchResult = { facts, sources: sources.slice(0, 6) };
+        cache.set(cacheKey, { at: Date.now(), value });
+        return value;
+      }
     } catch {
       // try next model
-    } finally {
-      clearTimeout(timer);
     }
   }
   return EMPTY;

@@ -25,7 +25,13 @@ export interface ListingFact {
 const EMOJI_RX = /[\p{Extended_Pictographic}\uFE0F\u200D]/gu;
 const URL_RX = /(?:https?:\/\/|www\.)\S+|\b[\w.-]+\.(?:bg|com|net|eu)\b\S*/giu;
 const PHONE_RX = /(?:\+?359|\b0)[\s\-./()]*\d(?:[\s\-./()]*\d){7,9}/g;
-const EMAIL_RX = /\S+@\S+\.\S+/g;
+const EMAIL_RX = /\S+@\S+\.\s*\S+/g;
+const DEALER_TAIL_RX =
+  /(?:лизинг\s*!?\s*)?(?:за\s+повече\s+информаци[\s\S]*|данни\s+за\s+контакт[\s\S]*|e-?mail\s*:[\s\S]*)$/iu;
+const SECTION_HEADER_RX =
+  /(?:наличен\s+[^\n:]{2,60}?)?(?:допълнително\s+оборудване|допълнителни\s+екстри|серийно\s+оборудване|оборудване|екстри|комплектация|extras?)\s*[:\-–]\s*/giu;
+const FACTORY_ADMIN_CODE_ITEM_RX =
+  /^(?:co2\s+equipment|exhaust\s+emission|locking\s+wheel\s+bolt|tyre\s+pressure|kilometre\s+speedo|language\s+version|german\s+version|on-?board\s+literature|oil\s+service\s+interval|refrigerant\b|warning\s+triangle|first\s+aid\s+kit|eu-?specific\s+additional|statutory\s+emergency\s+call|teleservices|connected\s+drive\s+services|\d+\s*ah\s+agm\s+battery|recuperation\s+system|winter\s+instead\s+of\s+summer|active\s+pedestrian\s+protection|alarm\s+system|personal\s+esim|storage\s+tray\s+wireless\s+charging|through-?loading\s+system)/i;
 
 /** Sales boilerplate / contact / price chatter that must never be narrated as a "fact". */
 const BOILERPLATE_RX =
@@ -128,54 +134,85 @@ export function extractListingFacts(
 
 /**
  * Pulls the car's equipment/extras ONLY from the free-text ad description (never from scraped
- * structured lists). Splits equipment dumps ("Burmester, Head-Up, 360 камери; панорама") into
- * short items and drops contact info, prices, sales boilerplate and full sentences.
+ * structured lists). Handles both Bulgarian comma/semicolon equipment dumps ("Наличен Mercedes ...
+ * Допълнително оборудване: Burmester, Head-Up, Пакет Chauffeur, ...") and factory BMW/German
+ * 4-character VIN option dumps ("02VH Integral active front steering 06U7 BMW Natural Interaction").
  */
 export function extractExtrasFromDescription(
   description: string | undefined | null,
-  maxItems = 40,
+  maxItems = 80,
   brandWords: ReadonlyArray<string> = [],
 ): string[] {
   const brands = brandWords.map((b) => b.trim().toLowerCase()).filter((b) => b.length >= 2);
-  const cleaned = stripNoise(String(description || ""));
+  let cleaned = stripNoise(String(description || ""))
+    .replace(DEALER_TAIL_RX, "")
+    .replace(/\be-?mail\s*:/giu, " ")
+    .replace(/добавяне\s+стойност/giu, "\n")
+    .replace(SECTION_HEADER_RX, "\n");
   if (cleaned.trim().length < 6) return [];
+
   const items: string[] = [];
   const seen = new Set<string>();
+  const pushItem = (rawPart: string): boolean => {
+    let item = rawPart
+      .replace(/^[\s\-–—*•·.:;,!?)]+/u, "")
+      .replace(/[\s\-–—:;,.!?]+$/u, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    // Strip leading "Наличен <Brand Model>" preamble if it survived on the first chunk
+    item = item.replace(/^наличен\s+/iu, "").trim();
+    if (item.length < 3 || item.length > 82) return false;
+    const words = item.split(/\s+/).length;
+    if (words > 11) return false;
+    if (BOILERPLATE_RX.test(item)) return false;
+    if (FACTORY_ADMIN_CODE_ITEM_RX.test(item)) return false;
+    const lowered = item.toLowerCase();
+    // Drop pure car-model header ("Mercedes S580 AMG", "BMW 740d"), while keeping brand-named features
+    // like "BMW Natural Interaction", "BMW Live operating area", "Porsche Car Connect", "AMG Track пакет"
+    if (
+      brands.some((b) => lowered.startsWith(b)) &&
+      !/interaction|live|connect|track|driver|manufaktur|logo|емблем|пакет|джант|волан|седалк|спирач|окачван/iu.test(
+        lowered,
+      )
+    ) {
+      return false;
+    }
+    // History / condition / maintenance statements are narrated as facts (extractListingFacts), not as extras.
+    if (HISTORY_FACT_RX.test(item) || CONDITION_FACT_RX.test(item) || /^нов(?:[аио]|и)?\s/iu.test(item)) {
+      return false;
+    }
+    if (/^\d+$/.test(item) || /^[\d\s.,/-]+$/.test(item)) return false;
+    const letters = item.replace(/[^\p{L}]/gu, "");
+    if (letters.length < 3) return false;
+    if (letters.length >= 12 && letters === letters.toUpperCase()) item = item.toLowerCase();
+    const key = item.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+    if (!key || seen.has(key)) return false;
+    seen.add(key);
+    items.push(item);
+    return items.length >= maxItems;
+  };
+
+  // Detect BMW/German factory VIN option code dumps ("02VH Integral active front steering 0337 M Sports package...")
+  const vinCodeMatches = cleaned.match(/\b(?:0[0-9A-Z]{3}|A0\d{2}|KV[A-Z0-9]{2})\s+[A-Z]/g) || [];
+  if (vinCodeMatches.length >= 3) {
+    const vinChunks = cleaned.split(/\s+(?=(?:0[0-9A-Z]{3}|A0\d{2}|KV[A-Z0-9]{2})\s+[A-Z])/);
+    for (const chunk of vinChunks) {
+      const stripped = chunk.replace(/^(?:0[0-9A-Z]{3}|A0\d{2}|KV[A-Z0-9]{2})\s+/, "").trim();
+      if (!stripped) continue;
+      if (pushItem(stripped)) return items;
+    }
+    if (items.length > 0) return items;
+  }
+
   const lines = cleaned.split(/\n+|(?<=[.!?])\s+|\s[-–—*•]\s|\s\|\s/u);
   for (const line of lines) {
-    const l = line
-      .trim()
-      .replace(
-        /^(?:допълнително\s+оборудване|допълнителни\s+екстри|оборудване|екстри|комплектация|extras?)\s*[:\-–]\s*/iu,
-        "",
-      );
-    if (!l || BOILERPLATE_RX.test(l)) continue;
+    const l = line.trim();
+    if (!l) continue;
     const parts = l.split(/\s*[,;•·|+]\s*/u);
     // Running prose without any list separators is not an equipment list — leave it to extractListingFacts.
-    if (parts.length === 1 && l.split(/\s+/).length > 5) continue;
+    if (parts.length === 1 && l.split(/\s+/).length > 6) continue;
     for (const part of parts) {
-      let item = part
-        .replace(/^[\s\-–—*•·.:;,!?)]+/u, "")
-        .replace(/[\s\-–—:;,.!?]+$/u, "")
-        .replace(/\s+/g, " ")
-        .trim();
-      if (item.length < 3 || item.length > 58) continue;
-      const words = item.split(/\s+/).length;
-      if (words > 7) continue; // full sentences are handled by extractListingFacts
-      if (BOILERPLATE_RX.test(item)) continue;
-      const lowered = item.toLowerCase();
-      if (brands.some((b) => lowered.startsWith(b))) continue; // model name, not an extra
-      // History / condition / maintenance statements are narrated as facts (extractListingFacts), not as extras.
-      if (HISTORY_FACT_RX.test(item) || CONDITION_FACT_RX.test(item) || /^нов(?:[аио]|и)?\s/iu.test(item)) continue;
-      if (/^\d+$/.test(item) || /^[\d\s.,/-]+$/.test(item)) continue;
-      const letters = item.replace(/[^\p{L}]/gu, "");
-      if (letters.length < 3) continue;
-      if (letters.length >= 8 && letters === letters.toUpperCase()) item = item.toLowerCase();
-      const key = item.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
-      if (!key || seen.has(key)) continue;
-      seen.add(key);
-      items.push(item);
-      if (items.length >= maxItems) return items;
+      if (pushItem(part)) return items;
     }
   }
   return items;
@@ -725,9 +762,11 @@ export function formatAnalyzedClipsManifestForPromptBg(
     .join("\n");
 }
 
-/** Cleaned description for LLM prompts (no phones/links/emojis), capped. */
-export function cleanDescriptionForPrompt(description: string | undefined | null, maxLen = 1400): string {
+/** Cleaned description for LLM prompts (no phones/links/emojis/dealer footer), capped. */
+export function cleanDescriptionForPrompt(description: string | undefined | null, maxLen = 2600): string {
   return stripNoise(String(description || ""))
+    .replace(DEALER_TAIL_RX, "")
+    .replace(/\be-?mail\s*:/giu, " ")
     .replace(/[ \t]+/g, " ")
     .replace(/\n{2,}/g, "\n")
     .trim()

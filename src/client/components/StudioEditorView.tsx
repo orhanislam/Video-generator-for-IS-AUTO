@@ -243,6 +243,18 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
   const reanalyzeReqIdRef = useRef(0);
   const scriptReqIdRef = useRef(0);
   const previewReqIdRef = useRef(0);
+  const userEditedCarIdRef = useRef<string | null>(null);
+  const aiScriptCacheRef = useRef<
+    Map<
+      string,
+      {
+        segments: ScriptSegment[];
+        hookMeta: ScriptHookMeta & { modelUsed?: string };
+        preset: ScriptStylePreset;
+        modelUsed?: string;
+      }
+    >
+  >(new Map());
   const photoUpdateQueueRef = useRef<Promise<void>>(Promise.resolve());
   useEffect(() => {
     unmountedRef.current = false;
@@ -514,8 +526,12 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     };
   }, [timelinePlaying, hasSyncedVoiceAudio, previewSyncSlots, timelineTotalDurSec]);
 
+  const hasConfiguredGeminiKey =
+    settings.hasGeminiApiKey || (settings.geminiApiKey || "").trim().length >= 12;
+
   useEffect(() => {
     if (!car) return;
+    userEditedCarIdRef.current = null;
     setFeedback(null);
     setAudioPreviewUrl(null);
     setSyncedAudioScriptKey("");
@@ -527,15 +543,78 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     setTimelineTimeSec(0);
     setSelectedTimelineSlotIdx(0);
     setMonitorMode("timeline");
-    // 1. Instant 0ms car-unique Bulgarian script & photo sync (each car gets its own distinct hook!)
-    const built = buildBulgarianScriptWithMeta(car, "luxury_review");
-    setActivePreset("luxury_review");
-    setSegments(built.segments);
-    setActiveHookMeta(built.hookMeta);
-    saveRecentHookId(built.hookMeta.hookId);
 
-    // 2. Load all thumbnails in 1 single batch request (eliminates burst image requests)
     let cancelled = false;
+    const reqCarId = car.id;
+    const cachedAi = aiScriptCacheRef.current.get(reqCarId);
+    if (cachedAi && cachedAi.segments.length > 0) {
+      setActivePreset(cachedAi.preset);
+      setSegments(assignSynchronizedPhotosToSegments(car, stripRenderedSegmentTimings(cachedAi.segments)));
+      setActiveHookMeta(cachedAi.hookMeta);
+      setLastAiTextModelUsed(cachedAi.modelUsed || cachedAi.hookMeta?.modelUsed || "");
+    } else {
+      // 1. Instant 0ms car-unique luxury Bulgarian baseline while AI researches web articles
+      const built = buildBulgarianScriptWithMeta(car, "luxury_review");
+      setActivePreset("luxury_review");
+      setSegments(built.segments);
+      setActiveHookMeta(built.hookMeta);
+      setLastAiTextModelUsed(geminiTextModel === "template_bg" ? "template_bg" : "");
+      saveRecentHookId(built.hookMeta.hookId);
+
+      // 2. Automatically generate professional luxury AI script + real internet articles for this model
+      if (hasConfiguredGeminiKey && geminiTextModel !== "template_bg") {
+        const myScriptReqId = ++scriptReqIdRef.current;
+        setLoadingScript(true);
+        const avoidHookIds = loadRecentHookIds();
+        void studioApi
+          .generateScript(reqCarId, "luxury_review", {
+            randomize: true,
+            avoidHookIds,
+            geminiTextModel,
+          })
+          .then((res) => {
+            if (
+              cancelled ||
+              unmountedRef.current ||
+              activeCarIdRef.current !== reqCarId ||
+              scriptReqIdRef.current !== myScriptReqId ||
+              userEditedCarIdRef.current === reqCarId
+            ) {
+              return;
+            }
+            if (res.segments?.length > 0 && res.usedGemini) {
+              const synced = assignSynchronizedPhotosToSegments(
+                car,
+                stripRenderedSegmentTimings(res.segments),
+              );
+              setSegments(synced);
+              if (res.hookMeta) {
+                setActiveHookMeta(res.hookMeta);
+                saveRecentHookId(res.hookMeta.hookId);
+                if (res.hookMeta.modelUsed) {
+                  setLastAiTextModelUsed(res.hookMeta.modelUsed);
+                }
+                aiScriptCacheRef.current.set(reqCarId, {
+                  segments: synced,
+                  hookMeta: res.hookMeta,
+                  preset: "luxury_review",
+                  modelUsed: res.hookMeta.modelUsed,
+                });
+              }
+            }
+          })
+          .catch(() => {
+            // Keep the clean 0ms luxury baseline if offline or rate-limited
+          })
+          .finally(() => {
+            if (!unmountedRef.current && scriptReqIdRef.current === myScriptReqId) {
+              setLoadingScript(false);
+            }
+          });
+      }
+    }
+
+    // 3. Load all thumbnails in 1 single batch request (eliminates burst image requests)
     setThumbsReadyCarId(null);
     studioApi
       .getCarThumbnails(car.id)
@@ -552,7 +631,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [car?.id]);
+  }, [car?.id, hasConfiguredGeminiKey]);
 
   if (!car) {
     return (
@@ -720,6 +799,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     updater: (prev: ScriptSegment[]) => ScriptSegment[],
     options?: { recordUndo?: boolean },
   ) => {
+    userEditedCarIdRef.current = car.id;
     const shouldRecord = options?.recordUndo !== false;
     if (shouldRecord) {
       const snapshot = segments;
@@ -1027,6 +1107,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     overrideModelChoice?: GeminiTextModelChoice,
   ) => {
     const reqCarId = car.id;
+    userEditedCarIdRef.current = null;
     const myScriptReqId = ++scriptReqIdRef.current;
     const chosenModel = overrideModelChoice || geminiTextModel;
     const previousHookText = segments[0]?.text || "";
@@ -1054,7 +1135,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     setLastAiTextModelUsed(chosenModel === "template_bg" ? "template_bg" : "");
     saveRecentHookId(freshBuilt.hookMeta.hookId);
 
-    // 2. Gemini AI Pro/Flash creative Bulgarian copy when API key is configured and model !== template_bg
+    // 2. Gemini AI Pro/Flash luxury copy + real internet articles when API key is configured and model !== template_bg
     const hasGemKey =
       settings.hasGeminiApiKey || (settings.geminiApiKey || "").trim().length >= 12;
     if (hasGemKey && chosenModel !== "template_bg") {
@@ -1072,17 +1153,34 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
           scriptReqIdRef.current === myScriptReqId &&
           res.segments?.length > 0
         ) {
-          setSegments(stripRenderedSegmentTimings(res.segments));
+          const synced = assignSynchronizedPhotosToSegments(
+            car,
+            stripRenderedSegmentTimings(res.segments),
+          );
+          setSegments(synced);
           if (res.hookMeta?.modelUsed) {
             setLastAiTextModelUsed(res.hookMeta.modelUsed);
           }
           if (res.hookMeta) {
             setActiveHookMeta(res.hookMeta);
             saveRecentHookId(res.hookMeta.hookId);
+            if (res.usedGemini) {
+              aiScriptCacheRef.current.set(reqCarId, {
+                segments: synced,
+                hookMeta: res.hookMeta,
+                preset,
+                modelUsed: res.hookMeta.modelUsed,
+              });
+            }
           }
         }
-      } catch {
-        // Keep the fresh 0ms randomized script
+      } catch (err: any) {
+        if (!unmountedRef.current && scriptReqIdRef.current === myScriptReqId) {
+          setFeedback({
+            type: "info",
+            text: `AI сценарият временно не отговори (${err?.message || "грешка"}) — показан е резервен луксозен вариант.`,
+          });
+        }
       } finally {
         if (!unmountedRef.current && scriptReqIdRef.current === myScriptReqId) {
           setLoadingScript(false);
@@ -1092,6 +1190,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
   };
 
   const handleSegmentTextChange = (segId: string, newText: string) => {
+    userEditedCarIdRef.current = car.id;
     const updated = segments.map((s) => {
       if (s.id !== segId) return s;
       const nextZone = autoDetectZones ? detectZoneFromBulgarianText(newText, s.zone) : s.zone;
@@ -1586,6 +1685,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
           elevenLabsVoiceId={elevenLabsVoiceId}
           branding={branding}
           activePreset={activePreset}
+          activeHookMeta={activeHookMeta}
           loadingScript={loadingScript}
           reanalyzingPhotos={reanalyzingPhotos}
           hasAnyManualOverrides={hasAnyManualOverrides}
@@ -2280,32 +2380,32 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                 title="Генерира изцяло различен начален Hook и нов вариант на сценария при всяко натискане"
               >
                 <Shuffle size={14} />
-                {loadingScript ? "Пише нов Hook..." : "Нов Hook / Сценарий"}
-              </button>
-              <button
-                type="button"
-                className={`btn btn-sm ${activePreset === "dynamic_reel" ? "btn-secondary" : "btn-ghost"}`}
-                disabled={loadingScript}
-                onClick={() => handleRegenerateScript("dynamic_reel")}
-                title="Нов вирусен TikTok/Reels Hook"
-              >
-                <Sparkles size={14} /> TikTok Hook
+                {loadingScript ? "Търси статии & пише..." : "Нов Луксозен Сценарий"}
               </button>
               <button
                 type="button"
                 className={`btn btn-sm ${activePreset === "luxury_review" ? "btn-secondary" : "btn-ghost"}`}
                 disabled={loadingScript}
                 onClick={() => handleRegenerateScript("luxury_review")}
-                title="Нов Премиум Ревю Hook"
+                title="Луксозно ревю с уникални екстри и реални статии за модела"
               >
-                Премиум Ревю
+                <Sparkles size={14} /> Премиум Ревю
+              </button>
+              <button
+                type="button"
+                className={`btn btn-sm ${activePreset === "dynamic_reel" ? "btn-secondary" : "btn-ghost"}`}
+                disabled={loadingScript}
+                onClick={() => handleRegenerateScript("dynamic_reel")}
+                title="Динамичен премиум ритъм за Reels/TikTok"
+              >
+                Динамичен Reel
               </button>
               <button
                 type="button"
                 className={`btn btn-sm ${activePreset === "leasing_offer" ? "btn-secondary" : "btn-ghost"}`}
                 disabled={loadingScript}
                 onClick={() => handleRegenerateScript("leasing_offer")}
-                title="Нов Лизинг Оферта Hook"
+                title="Нов Лизинг Оферта сценарий"
               >
                 Лизинг Оферта
               </button>
@@ -2331,7 +2431,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                   htmlFor="photo-studio-text-model"
                   style={{ fontSize: 12, fontWeight: 700, color: "var(--text-primary)" }}
                 >
-                  🧠 AI Модел за рекламния текст (Точен цвят + Обяснение кое кое е)
+                  🧠 AI Модел за сценария (Уникални екстри от описанието + Статии от интернет)
                 </label>
                 <select
                   id="photo-studio-text-model"
@@ -2362,10 +2462,10 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                 >
                   <Sparkles size={13} />
                   {loadingScript
-                    ? "Пише с AI..."
+                    ? "Търси статии & пише с AI..."
                     : geminiTextModel === "template_bg"
                       ? "Обнови с БГ шаблон"
-                      : "✨ Напиши с избрания AI модел"}
+                      : "✨ Напиши луксозен сценарий с AI + Статии"}
                 </button>
                 {lastAiTextModelUsed && (
                   <span className="tag-badge" style={{ fontSize: 11 }}>
@@ -2380,10 +2480,8 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                 id="active-hook-badge"
                 style={{
                   display: "flex",
-                  flexWrap: "wrap",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 8,
+                  flexDirection: "column",
+                  gap: 6,
                   padding: "8px 12px",
                   borderRadius: "var(--radius-sm)",
                   background: "hsla(154, 64%, 20%, 0.16)",
@@ -2391,21 +2489,64 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                   fontSize: 12.5,
                 }}
               >
-                <span>
-                  <strong style={{ color: "var(--status-emerald)" }}>Активен Hook:</strong>{" "}
-                  <strong>{activeHookMeta.hookLabelBg}</strong>
-                </span>
-                <span style={{ color: "var(--text-secondary)", fontSize: 12 }}>
-                  🎯 Синхрон по детайли:{" "}
-                  <strong style={{ color: "var(--status-emerald)" }}>
-                    {
-                      previewSyncSlots.filter(
-                        (s) => s.matchQuality === "exact" || s.matchQuality === "manual",
-                      ).length
-                    }
-                  </strong>{" "}
-                  точни / <strong>{previewSyncSlots.length}</strong> общо кадри
-                </span>
+                <div
+                  style={{
+                    display: "flex",
+                    flexWrap: "wrap",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                  }}
+                >
+                  <span>
+                    <strong style={{ color: "var(--status-emerald)" }}>Активен Hook:</strong>{" "}
+                    <strong>{activeHookMeta.hookLabelBg}</strong>
+                  </span>
+                  <span style={{ color: "var(--text-secondary)", fontSize: 12 }}>
+                    🎯 Синхрон по детайли:{" "}
+                    <strong style={{ color: "var(--status-emerald)" }}>
+                      {
+                        previewSyncSlots.filter(
+                          (s) => s.matchQuality === "exact" || s.matchQuality === "manual",
+                        ).length
+                      }
+                    </strong>{" "}
+                    точни / <strong>{previewSyncSlots.length}</strong> общо кадри
+                  </span>
+                </div>
+                {activeHookMeta.articleSources && activeHookMeta.articleSources.length > 0 && (
+                  <div
+                    style={{
+                      display: "flex",
+                      flexWrap: "wrap",
+                      alignItems: "center",
+                      gap: 6,
+                      fontSize: 11.5,
+                      color: "var(--text-secondary)",
+                    }}
+                  >
+                    <strong style={{ color: "#38bdf8" }}>
+                      📰 Източници от интернет ({activeHookMeta.articleSources.length}):
+                    </strong>
+                    {activeHookMeta.articleSources.slice(0, 5).map((src, idx) => (
+                      <a
+                        key={`${src.url}_${idx}`}
+                        href={src.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="tag-badge"
+                        style={{
+                          fontSize: 11,
+                          textDecoration: "none",
+                          color: "#7dd3fc",
+                          borderColor: "rgba(56, 189, 248, 0.35)",
+                        }}
+                      >
+                        {src.title}
+                      </a>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
             <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 10 }}>

@@ -41,7 +41,7 @@ import type {
   VideoAspectRatio,
   VideoFramingMode,
 } from "../../shared/types";
-import type { ScriptStylePreset, SyncedTimelineSlot } from "../../shared/script-sync";
+import type { ScriptHookMeta, ScriptStylePreset, SyncedTimelineSlot } from "../../shared/script-sync";
 import {
   formatBulgarianVideoAddress,
   formatShortZoneBadge,
@@ -107,6 +107,7 @@ export interface PhotoCapCutStudioProps {
   elevenLabsVoiceId: string;
   branding: BrandingConfig;
   activePreset: ScriptStylePreset;
+  activeHookMeta?: ScriptHookMeta | null;
   loadingScript: boolean;
   reanalyzingPhotos: boolean;
   hasAnyManualOverrides: boolean;
@@ -208,6 +209,7 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
     elevenLabsVoiceId,
     branding,
     activePreset,
+    activeHookMeta,
     loadingScript,
     reanalyzingPhotos,
     hasAnyManualOverrides,
@@ -1285,14 +1287,14 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
 
           <div className="cc-sheet-section">
             <div className="cc-sheet-label">
-              <span>Нов AI сценарий (стил)</span>
-              {loadingScript && <span style={{ color: "#38bdf8" }}>Пише...</span>}
+              <span>Нов AI сценарий (уникални екстри + статии)</span>
+              {loadingScript && <span style={{ color: "#38bdf8" }}>Търси статии & пише...</span>}
             </div>
             <div className="cc-pill-row">
               {(
                 [
-                  ["dynamic_reel", "⚡ Динамичен TikTok"],
                   ["luxury_review", "💎 Луксозно ревю"],
+                  ["dynamic_reel", "⚡ Динамичен Reel"],
                   ["leasing_offer", "💳 Лизинг оферта"],
                 ] satisfies ReadonlyArray<[ScriptStylePreset, string]>
               ).map(([presetId, label]) => (
@@ -1307,6 +1309,41 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
                 </button>
               ))}
             </div>
+            {activeHookMeta?.articleSources && activeHookMeta.articleSources.length > 0 && (
+              <div
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  gap: 6,
+                  marginTop: 6,
+                  fontSize: 11,
+                  color: "#94a3b8",
+                }}
+              >
+                <span style={{ color: "#38bdf8", fontWeight: 600 }}>
+                  📰 Статии ({activeHookMeta.articleSources.length}):
+                </span>
+                {activeHookMeta.articleSources.slice(0, 4).map((src, idx) => (
+                  <a
+                    key={`${src.url}_${idx}`}
+                    href={src.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    style={{
+                      padding: "2px 7px",
+                      borderRadius: 999,
+                      border: "1px solid rgba(56, 189, 248, 0.35)",
+                      color: "#7dd3fc",
+                      textDecoration: "none",
+                      fontSize: 10.5,
+                    }}
+                  >
+                    {src.title}
+                  </a>
+                ))}
+              </div>
+            )}
             <div className="cc-pill-row">
               <button
                 type="button"
