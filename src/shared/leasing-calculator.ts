@@ -35,6 +35,8 @@ export interface CarLeasingQuote {
   downPaymentValueText: string;
   monthlyValueText: string;
   spokenOfferSentence: string;
+  /** Equivalent spoken price+leasing sentences (same numbers, different wording) so videos don't all sound alike. */
+  spokenOfferVariants?: string[];
 }
 
 export const DEFAULT_IS_AUTO_LEASING_PARAMS: LeasingCalculatorParams = {
@@ -214,6 +216,16 @@ export function calculateCarLeasingQuote(
     spokenOfferSentence = `Цена: ${rawPriceStr} евро — с ${pctInt}% първоначална вноска от ${downStr} евро и месечна вноска само ${monthlyStr} евро.`;
   }
 
+  const vatWord = vatMode === "excl_vat" ? " без ДДС" : vatMode === "incl_vat" ? " с ДДС" : "";
+  const spokenOfferVariants: string[] = [
+    spokenOfferSentence,
+    `Цената е ${rawPriceStr} евро${vatWord}. С ${pctInt}% първоначална вноска от ${downStr} евро плащате по ${monthlyStr} евро на месец.`,
+    `${downStr} евро първоначална вноска и ${monthlyStr} евро месечно — толкова ви дели от този автомобил на цена ${rawPriceStr} евро${vatWord}.`,
+    `Само ${monthlyStr} евро на месец при ${pctInt}% първоначална вноска от ${downStr} евро. Цената на автомобила е ${rawPriceStr} евро${vatWord}.`,
+    `Купувате го за ${rawPriceStr} евро${vatWord}, а с лизинг — ${downStr} евро отначало и ${monthlyStr} евро всеки месец.`,
+    `Лизингът е лесен: ${pctInt}% първоначална вноска, тоест ${downStr} евро, и ${monthlyStr} евро месечна вноска. Цената е ${rawPriceStr} евро${vatWord}.`,
+  ];
+
   return {
     hasPrice: true,
     vatMode,
@@ -239,5 +251,6 @@ export function calculateCarLeasingQuote(
     downPaymentValueText,
     monthlyValueText,
     spokenOfferSentence,
+    spokenOfferVariants,
   };
 }

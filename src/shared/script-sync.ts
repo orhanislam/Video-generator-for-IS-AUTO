@@ -2977,6 +2977,9 @@ const CTA_TEMPLATES: string[] = [
   "Свържете се с екипа на ИС АУТО Варна и запазете своя тест драйв в Бизнес Парк, сграда Б 6!",
   "Не чакайте някой друг да го вземе — заповядайте в ИС АУТО Варна, Бизнес Парк, сграда Б 6!",
   "Проверете го на място в Автокъща ИС АУТО Варна, Бизнес Парк, сграда Б 6 — ключовете ви чакат!",
+  "Запазете час за огледа си в ИС АУТО Варна, Бизнес Парк, сграда Б 6, и го усетете зад волана!",
+  "Минете през ИС АУТО Варна в Бизнес Парк, сграда Б 6 — тест драйвът е на ваше разположение!",
+  "Видеото е едно, а усещането на живо е друго — ИС АУТО Варна, Бизнес Парк, сграда Б 6!",
 ];
 
 const INTERIOR_ONLY_HOOK_TEMPLATES: Array<(ctx: HookTemplateContext) => string> = [
@@ -3611,7 +3614,8 @@ export function buildBulgarianScriptWithMeta(
       ? specsIntroFn(engineBits.join(", "))
       : `Автомобилът предлага отлична динамика, сигурност и безупречно техническо състояние.`;
 
-  const priceSentence = quote.spokenOfferSentence;
+  const priceVariants = quote.spokenOfferVariants?.length ? quote.spokenOfferVariants : [quote.spokenOfferSentence];
+  const priceSentence = priceVariants[Math.floor(rng() * priceVariants.length)];
   const ctaSentence = CTA_TEMPLATES[Math.floor(rng() * CTA_TEMPLATES.length)];
 
   const closingFactsPhrase = pickedFacts.closing
@@ -3909,6 +3913,29 @@ ${clipManifest}
 ПРАВИЛА ЗА СИНХРОН СЪС СНИМКИТЕ ОТ ОБЯВАТА:
 - Приоритизирай детайлите и екстрите, за които има реална снимка в списъка „Налични снимки от обявата“, и отделяй всеки конкретен детайл ясно със запетая или „и“, за да се покаже точната му снимка точно докато дикторът го произнася.`;
 
+  const priceVariants = quote.spokenOfferVariants?.length ? quote.spokenOfferVariants : [quote.spokenOfferSentence];
+  const priceExample = pickRandom(priceVariants);
+  const priceStyle = pickRandom(PRICE_STYLES_BG);
+  const scene2Opener = pickRandom(SCENE2_OPENERS_BG);
+  const ctaStyle = pickRandom(CTA_STYLES_BG);
+  const narrativeStructure = pickRandom(NARRATIVE_STRUCTURES_BG);
+  const recentClause =
+    recentScriptOpeners.hook.length || recentScriptOpeners.closing.length
+      ? `\nЗАБРАНА ЗА ПОВТОРЕНИЕ НА ФРАЗИ ОТ ПОСЛЕДНИТЕ ВИДЕА (измисли съвсем различни думи и конструкции):${
+          recentScriptOpeners.hook.length ? `\n- Начала: ${recentScriptOpeners.hook.map((x) => `„${x}…“`).join("; ")}` : ""
+        }${
+          recentScriptOpeners.scene2.length ? `\n- Начала на сцена 2: ${recentScriptOpeners.scene2.map((x) => `„${x}…“`).join("; ")}` : ""
+        }${
+          recentScriptOpeners.closing.length ? `\n- Финали: ${recentScriptOpeners.closing.map((x) => `„${x}…“`).join("; ")}` : ""
+        }`
+      : "";
+  const varietyBlock = `РАЗНООБРАЗИЕ (всяко видео трябва да звучи различно от предишните):
+- СТРУКТУРА НА РАЗКАЗА ЗА ТОЗИ ВАРИАНТ: ${narrativeStructure}
+- ФИНАЛ: ${ctaStyle}; адресът ИС АУТО Варна, Бизнес Парк, сграда Б 6 е задължителен, но формулировката е твоя.
+- ЗАБРАНЕНИ ИЗТЪРКАНИ ФРАЗИ: „Ново горещо попълнение“, „Влизаме вътре в салона“, „Заповядайте в Автокъща ИС АУТО Варна“, „Само погледнете“, „не се задържа дълго“, „класата се усеща веднага“.${recentClause}
+
+`;
+
   const sceneRulesBlock =
     hasExteriorScene && hasInteriorScene
       ? `3) Сцена 1 (zone: "exterior"): силен TikTok/Reels hook + точния модел, точния цвят и само външните детайли от анализираните външни кадри в техния ред.
@@ -3934,7 +3961,7 @@ ${articleFacts.map((f) => `- ${f}`).join("\n")}
 Автомобил: ${cleanBrandModel} (пълно заглавие: ${car.title})
 Точен цвят: ${exactColor || car.specs.color || "не е посочен"}
 Цена: ${quote.priceBadgeText} (${quote.vatStatusLabel})
-Точно изречение за цена и лизинг (IS AUTO калкулатор, 60 мес.): ${quote.spokenOfferSentence}
+Цена и лизинг (IS AUTO калкулатор, 60 мес.) — ЗАДЪЛЖИТЕЛНО запази ТОЧНО тези числа и ДДС статуса, но НЕ копирай изречението дословно, а го преразкажи със свои думи (${priceStyle}). Примерна формулировка: ${priceExample}
 Година: ${car.specs.year || ""}, Гориво: ${car.specs.fuel}, Мощност: ${car.specs.powerHp || ""} конски сили, Скоростна кутия: ${car.specs.transmission}, Пробег: ${car.specs.mileageKm || ""} километра
 ${extFeaturesPromptLine}
 ${intFeaturesPromptLine}
@@ -3959,7 +3986,7 @@ ${articleBlock}УНИКАЛНОСТ НА АВТОМОБИЛА (НАЙ-ВАЖНО
 - Изборът на екстри: първо назови УНИКАЛНИТЕ и редките за ТАЗИ кола (напр. Burmester, Head-Up, панорама, керамични спирачки, 4Matic, пакети, специфични джанти), чак след това обичайните. Не губи време за стандартни неща като климатик, ABS, ESP, ел. стъкла, централно заключване.
 - Ако нещо не е написано в описанието — не го споменавай, дори да е стандартно за модела (единственото изключение са проверените факти от блока „СТАТИИ ЗА МОДЕЛА“, ако има такъв).
 
-МАКС ПРО КОПИРАЙТИНГ (ЗАДЪЛЖИТЕЛНО КАЧЕСТВО НА ТЕКСТА):
+${varietyBlock}МАКС ПРО КОПИРАЙТИНГ (ЗАДЪЛЖИТЕЛНО КАЧЕСТВО НА ТЕКСТА):
 А) ХУК В ПЪРВИТЕ 2 СЕКУНДИ: първото изречение е кратко (до ~12 думи), спира скрола с любопитство, емоция или конкретна изгода — без „Здравейте“, „Представяме ви“ и подобни встъпления.
 Б) РИТЪМ: смесвай къси и средни изречения; никога три дълги изречения подред. Говори като уверен жив водещ, не като каталог — звучи човешки, не четено от списък.
 В) ИЗГОДА ВМЕСТО СПЕЦИФИКАЦИЯ: превеждай всяка екстра на усещане или полза за шофьора (напр. не само „подгрев на седалките“, а как е в студена сутрин), но само когато екстрата реално е в данните.
@@ -3973,6 +4000,65 @@ ${articleBlock}УНИКАЛНОСТ НА АВТОМОБИЛА (НАЙ-ВАЖНО
 1) ЧИСТ БЪЛГАРСКИ БЕЗ РУСИЗМИ: Пиши САМО на автентичен съвременен български език! КАТЕГОРИЧНА ЗАБРАНА за руски думи и русизми („металическа боя“, „металик боя“, „плътно боядисване“, „подогрев“, „сидения“, „комплектация“, „коробка передач“, „диски“, мек знак „ь“), сурови кодове или съкращения като „мет.“, „HuD“, „Dist.“, „Пано.“, „Обдух.“. Казвай директно ТОЧНИЯ ЦВЯТ естествено (напр. „в ${exactColor || "черен металик"}“).
 2) ОБЯСНЯВАЙ ЯСНО КОЕ КОЕ Е: Не изреждай сухи съкращения едно до друго — назовавай ясно всяка екстра на естествен български (напр. „премиум озвучаване Burmester“, „дистроник адаптивен автопилот“, „Head-Up дисплей на предното стъкло“, „360-градусови камери“, „обдухване и подгрев на седалките“, „задвижване 4Matic на четирите колела“, „оригинален M пакет“).
 ${sceneRulesBlock}`;
+}
+
+
+/** Different storytelling angles so consecutive videos do not share one skeleton. */
+const NARRATIVE_STRUCTURES_BG: string[] = [
+  "РАЗКАЗ ОТ ПЪРВО ЛИЦЕ: говори като шофьор, който току-що е седнал зад волана — сцените следват усещанията, не списъка с екстри.",
+  "НАЧАЛО С НАЙ-СИЛНИЯ ФАКТ: отвори с най-необичайния факт или екстра от описанието на ТАЗИ кола и построй останалото около него.",
+  "ВЪПРОС И ОТГОВОР: започни с интригуващ въпрос, на който сценарият отговаря сцена по сцена.",
+  "СРАВНЕНИЕ С ОЧАКВАНЕТО: „обикновено за тази цена получавате… а тук…“ — но само с факти от описанието, без неверни твърдения за други коли.",
+  "ТЕМПО НА РЕПОРТАЖ: къси, отсечени изречения, като коментатор на живо; без дълги описания.",
+  "СПОКОЕН ПРЕМИУМ ТОН: бавен, уверен, елегантен ритъм, като в автомобилно ревю; малко възклицания.",
+  "ИСТОРИЯ НА КОЛАТА: започни със собственика, сервиза или състоянието от описанието и стигни до екстрите като награда.",
+  "ПРЕДИ И ЗА КОГО Е: опиши за какъв шофьор е подходяща колата (семейство, дълги пътища, град) само според реалните данни и екстри.",
+];
+
+const SCENE2_OPENERS_BG: string[] = [
+  "преход през действие, напр. „Сядаме зад волана…“",
+  "преход през усещане, напр. „Вътре те посреща…“",
+  "преход през детайл, като започнеш директно с най-интересната вътрешна екстра",
+  "преход през въпрос към зрителя",
+  "преход през контраст между външния вид и салона",
+  "без преход — директно в първата вътрешна екстра",
+];
+
+const CTA_STYLES_BG: string[] = [
+  "покана за тест драйв с конкретна причина да дойде днес",
+  "кратка и уверена покана без възклицателен знак повече от един път",
+  "покана във формата „Елате и го видете на живо“ със собствени думи",
+  "финал с намигване към зрителя и адреса",
+  "финал, който връща към най-силния факт от началото и после казва къде да дойде",
+  "кратко обобщение на ползата и адреса",
+];
+
+const PRICE_STYLES_BG: string[] = [
+  "цената и лизингът в едно плавно изречение",
+  "първо месечната вноска като новина, после общата цена",
+  "първо цената, после лизингът като улеснение",
+  "две къси изречения — едно за цената, едно за лизинга",
+];
+
+const recentScriptOpeners: { hook: string[]; scene2: string[]; closing: string[] } = {
+  hook: [],
+  scene2: [],
+  closing: [],
+};
+
+function rememberRecent(list: string[], value: string, max = 5): void {
+  const v = value.trim();
+  if (!v) return;
+  list.push(v);
+  if (list.length > max) list.splice(0, list.length - max);
+}
+
+function firstWords(text: string, n: number): string {
+  return String(text || "").trim().split(/\s+/).slice(0, n).join(" ");
+}
+
+function pickRandom<T>(arr: ReadonlyArray<T>): T {
+  return arr[Math.floor(Math.random() * arr.length)];
 }
 
 let sharedAngleCursor = Math.floor(Math.random() * CREATIVE_HOOK_ANGLES_BG.length);
@@ -4188,6 +4274,16 @@ export async function generateBulgarianScriptWithGeminiChoice(params: {
         Array.isArray(params.car.photos) && params.car.photos.length > 0
           ? assignSynchronizedPhotosToSegments({ photos: params.car.photos }, rawSegments)
           : rawSegments;
+
+      rememberRecent(recentScriptOpeners.hook, firstWords(assigned[0]?.text || "", 6));
+      if (assigned.length >= 3) {
+        rememberRecent(recentScriptOpeners.scene2, firstWords(assigned[1]?.text || "", 5));
+      }
+      {
+        const lastText = assigned[assigned.length - 1]?.text || "";
+        const sentences = lastText.split(/(?<=[.!?])\s+/).filter(Boolean);
+        rememberRecent(recentScriptOpeners.closing, firstWords(sentences[sentences.length - 1] || "", 8));
+      }
 
       return {
         segments: assigned,
