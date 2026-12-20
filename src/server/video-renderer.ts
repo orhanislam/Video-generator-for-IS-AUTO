@@ -971,16 +971,21 @@ async function renderCoverImageJpg(params: {
   drawCinemaWash(ctx, W, H, accent, null);
 
   if (isVertical) {
-    // Strict Zoom-Aware TikTok / Reels / Shorts Safe Zone (1080×1920):
-    // Top Y >= 330, Header X = 132..948, Lower text/cards X = 132..830, Bottom Y <= 1290
+    // Single column centered on the canvas (X center = W / 2) and the whole content block
+    // (emblem at Y=332 .. footer contact at ~Y=1202) is shifted so it is vertically centered too.
     const colLeft = 132;
     const headerW = W - colLeft * 2; // 816
     const headerCenterX = W / 2; // 540
-    const lowerRight = 830;
-    const lowerW = lowerRight - colLeft; // 698
-    const lowerCenterX = Math.round((colLeft + lowerRight) / 2); // 481
+    const lowerW = 698;
+    const lowerLeft = Math.round((W - lowerW) / 2); // 191
+    const lowerCenterX = headerCenterX; // 540
+    const contentTopY = 332;
+    const contentBottomY = 1202;
+    ctx.save();
+    ctx.translate(0, Math.round(H / 2 - (contentTopY + contentBottomY) / 2));
 
-    drawIsAutoBrandEmblem(ctx, colLeft, 332, 0.98, accent);
+    const emblemScale = 0.98;
+    drawIsAutoBrandEmblem(ctx, Math.round((W - 248 * emblemScale) / 2), contentTopY, emblemScale, accent);
 
     const shortTitle = car.title.split("/").slice(0, 2).join(" • ").trim();
     let coverTitlePx = shortTitle.length > 34 ? 36 : 42;
@@ -1000,7 +1005,7 @@ async function renderCoverImageJpg(params: {
     if (quote.priceBadgeText) {
       const priceLabel = `${quote.priceBadgeText}  •  ЛИЗИНГ`;
       fitFontSize(ctx, priceLabel, lowerW - 28, 36, 22, 900);
-      drawAccentPill(ctx, colLeft, 906, lowerW, 66, 16, accent);
+      drawAccentPill(ctx, lowerLeft, 906, lowerW, 66, 16, accent);
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
       drawHaloText(ctx, priceLabel, lowerCenterX, 939, { maxWidth: lowerW - 22, halo: 0.4 });
@@ -1008,8 +1013,8 @@ async function renderCoverImageJpg(params: {
 
     if (branding.showLeasingBar !== false && quote.hasPrice) {
       const barY = 982;
-      const coverLeasingMaxW = lowerW - 32; // 666 (strictly inside X = 132..830)
-      drawLeasingPill(ctx, colLeft, barY, lowerW, 124, 15);
+      const coverLeasingMaxW = lowerW - 32; // 666
+      drawLeasingPill(ctx, lowerLeft, barY, lowerW, 124, 15);
 
       const coverDownText = `${quote.downPaymentShortLabel}: ${quote.downPaymentValueText}`;
       fitFontSize(ctx, coverDownText, coverLeasingMaxW, 28, 19, 800);
@@ -1047,6 +1052,7 @@ async function renderCoverImageJpg(params: {
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
     ctx.fillText(footerContact, lowerCenterX, 1190, lowerW - 16);
+    ctx.restore();
   } else {
     drawIsAutoBrandEmblem(ctx, 56, 38, 1.18, accent);
     drawUncroppedCinemaPhotoCard(ctx, heroSlide.sharpImg, 180, 118, W - 360, 720, 0.5, 0, 1, true);
