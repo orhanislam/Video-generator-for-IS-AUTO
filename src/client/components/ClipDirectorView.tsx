@@ -119,6 +119,7 @@ import { ShotPlanEditor } from "./ShotPlanEditor";
 import { SuperProStabilizerPanel } from "./SuperProStabilizerPanel";
 import { CapCutClassicBanner, useStudioUiMode } from "./CapCutEditorShell";
 import { ClipCapCutStudio } from "./ClipCapCutStudio";
+import { reorderTimelineItems } from "../../shared/pro-timeline-utils";
 import { OverlayLayoutControls } from "./OverlayLayoutControls";
 import { DEFAULT_CLIP_OVERLAY_LAYOUT } from "../../shared/video-overlay-layout";
 import {
@@ -2924,17 +2925,85 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     return clips.filter((c) => c.included && !inPlan.has(c.clipId)).length;
   }, [shotPlan, clips]);
 
-  const moveClip = (idx: number, dir: -1 | 1) => {
-    const currentClips = clipsRef.current;
-    const target = idx + dir;
-    if (target < 0 || target >= currentClips.length) return;
-    const next = [...currentClips];
-    const tmp = next[idx];
-    next[idx] = next[target];
-    next[target] = tmp;
-    const reindexed = next.map((c, i) => ({ ...c, clipIndex: i }));
+  // Pro NLE Timeline Undo/Redo Stack (up to 25 snapshots for trim, split, reorder, speed, delete)
+  type ClipTimelineHistoryEntry = {
+    clips: LoadedDirectorClip[];
+    carSoundConfig: CarSoundConfig;
+    shotPlan: ShotPlanRow[] | null;
+  };
+  const clipUndoStackRef = useRef<ClipTimelineHistoryEntry[]>([]);
+  const clipRedoStackRef = useRef<ClipTimelineHistoryEntry[]>([]);
+  const [, setClipHistoryTick] = useState(0);
+
+  const pushClipUndoSnapshot = () => {
+    const snap: ClipTimelineHistoryEntry = {
+      clips: clipsRef.current.map((c) => ({ ...c })),
+      carSoundConfig: { ...latestStateRef.current.carSoundConfig },
+      shotPlan: shotPlanRef.current ? shotPlanRef.current.map((r) => ({ ...r, clipIds: [...r.clipIds] })) : null,
+    };
+    clipUndoStackRef.current = [...clipUndoStackRef.current.slice(-24), snap];
+    clipRedoStackRef.current = [];
+    setClipHistoryTick((n) => n + 1);
+  };
+
+  const handleUndoClipTimeline = () => {
+    if (clipUndoStackRef.current.length === 0) return;
+    const prev = clipUndoStackRef.current[clipUndoStackRef.current.length - 1];
+    clipUndoStackRef.current = clipUndoStackRef.current.slice(0, -1);
+    clipRedoStackRef.current = [
+      ...clipRedoStackRef.current.slice(-24),
+      {
+        clips: clipsRef.current.map((c) => ({ ...c })),
+        carSoundConfig: { ...latestStateRef.current.carSoundConfig },
+        shotPlan: shotPlanRef.current ? shotPlanRef.current.map((r) => ({ ...r, clipIds: [...r.clipIds] })) : null,
+      },
+    ];
+    const reindexed = prev.clips.map((c, i) => ({ ...c, clipIndex: i }));
     clipsRef.current = reindexed;
     setClips(reindexed);
+    latestStateRef.current.carSoundConfig = prev.carSoundConfig;
+    setCarSoundConfig(prev.carSoundConfig);
+    setShotPlan(prev.shotPlan);
+    setClipHistoryTick((n) => n + 1);
+  };
+
+  const handleRedoClipTimeline = () => {
+    if (clipRedoStackRef.current.length === 0) return;
+    const next = clipRedoStackRef.current[clipRedoStackRef.current.length - 1];
+    clipRedoStackRef.current = clipRedoStackRef.current.slice(0, -1);
+    clipUndoStackRef.current = [
+      ...clipUndoStackRef.current.slice(-24),
+      {
+        clips: clipsRef.current.map((c) => ({ ...c })),
+        carSoundConfig: { ...latestStateRef.current.carSoundConfig },
+        shotPlan: shotPlanRef.current ? shotPlanRef.current.map((r) => ({ ...r, clipIds: [...r.clipIds] })) : null,
+      },
+    ];
+    const reindexed = next.clips.map((c, i) => ({ ...c, clipIndex: i }));
+    clipsRef.current = reindexed;
+    setClips(reindexed);
+    latestStateRef.current.carSoundConfig = next.carSoundConfig;
+    setCarSoundConfig(next.carSoundConfig);
+    setShotPlan(next.shotPlan);
+    setClipHistoryTick((n) => n + 1);
+  };
+
+  const isUrlStillReferenced = (url: string, remainingClips: LoadedDirectorClip[]) => {
+    if (!url) return false;
+    if (remainingClips.some((c) => c.objectUrl === url)) return true;
+    for (const h of clipUndoStackRef.current) {
+      if (h.clips.some((c) => c.objectUrl === url)) return true;
+    }
+    for (const h of clipRedoStackRef.current) {
+      if (h.clips.some((c) => c.objectUrl === url)) return true;
+    }
+    return false;
+  };
+
+  const remapCarSoundSourceClip = (
+    currentClips: LoadedDirectorClip[],
+    reindexed: LoadedDirectorClip[],
+  ) => {
     const curCarSound = latestStateRef.current.carSoundConfig;
     if (curCarSound.sourceMode === "from_clip" && curCarSound.sourceClipIndex !== null) {
       const movedClipId = currentClips[curCarSound.sourceClipIndex]?.clipId;
@@ -2951,12 +3020,179 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     }
   };
 
+  const reorderClip = (fromIdx: number, toIdx: number) => {
+    const currentClips = clipsRef.current;
+    if (
+      fromIdx === toIdx ||
+      fromIdx < 0 ||
+      toIdx < 0 ||
+      fromIdx >= currentClips.length ||
+      toIdx >= currentClips.length
+    ) {
+      return;
+    }
+    pushClipUndoSnapshot();
+    const reindexed = reorderTimelineItems(currentClips, fromIdx, toIdx).map((c, i) => ({
+      ...c,
+      clipIndex: i,
+    }));
+    clipsRef.current = reindexed;
+    setClips(reindexed);
+    remapCarSoundSourceClip(currentClips, reindexed);
+  };
+
+  const splitClipAtSourceTime = (clipIndex: number, splitSrcSec: number) => {
+    const currentClips = clipsRef.current;
+    const arrIdx = currentClips.findIndex((c) => c.clipIndex === clipIndex);
+    if (arrIdx < 0) return;
+    const orig = currentClips[arrIdx];
+    const startSec = Math.max(0, orig.trimStartSec ?? 0);
+    const endSec = Math.min(orig.duration, orig.trimEndSec > startSec ? orig.trimEndSec : orig.duration);
+    if (splitSrcSec - startSec < 0.35 || endSec - splitSrcSec < 0.35) return;
+
+    pushClipUndoSnapshot();
+    const splitRounded = Number(splitSrcSec.toFixed(2));
+    const leftClip: LoadedDirectorClip = {
+      ...orig,
+      trimStartSec: startSec,
+      trimEndSec: splitRounded,
+      manualTrimLocked: true,
+      autoTrimApplied: false,
+    };
+    const rightClip: LoadedDirectorClip = {
+      ...orig,
+      clipId: `${orig.clipId}_sp_${Date.now().toString(36)}`,
+      trimStartSec: splitRounded,
+      trimEndSec: endSec,
+      manualTrimLocked: true,
+      autoTrimApplied: false,
+    };
+    const next = [...currentClips];
+    next.splice(arrIdx, 1, leftClip, rightClip);
+    const reindexed = next.map((c, i) => ({ ...c, clipIndex: i }));
+    clipsRef.current = reindexed;
+    setClips(reindexed);
+    remapCarSoundSourceClip(currentClips, reindexed);
+
+    // Keep active Shot Plan synchronized so the newly split right clip is immediately visible!
+    if (shotPlanRef.current && shotPlanRef.current.length > 0) {
+      setShotPlan((prev) => {
+        if (!prev) return prev;
+        const rowIdx = prev.findIndex((r) => !isEngineIntroRow(r) && r.clipIds.includes(orig.clipId));
+        if (rowIdx < 0) return prev;
+        const origRow = prev[rowIdx];
+        const nextRows = [...prev];
+        nextRows[rowIdx] = { ...origRow, trimStartSec: startSec, trimEndSec: splitRounded };
+        nextRows.splice(rowIdx + 1, 0, {
+          ...origRow,
+          id: `${origRow.id}_sp_${Date.now().toString(36)}`,
+          clipIds: [rightClip.clipId],
+          trimStartSec: splitRounded,
+          trimEndSec: endSec,
+        });
+        return nextRows;
+      });
+    }
+  };
+
+  const handleDirectTimelineTrimClip = (
+    clipIdx: number,
+    nextStartSec: number,
+    nextEndSec: number,
+    opts?: { recordUndo?: boolean },
+  ) => {
+    if (opts?.recordUndo) {
+      pushClipUndoSnapshot();
+    }
+    handleClipTrimChange(clipIdx, nextStartSec, nextEndSec, {
+      manualLocked: true,
+      autoTrimApplied: false,
+    });
+  };
+
+  const duplicateClip = (clipIndex: number) => {
+    const currentClips = clipsRef.current;
+    const arrIdx = currentClips.findIndex((c) => c.clipIndex === clipIndex);
+    if (arrIdx < 0) return;
+    pushClipUndoSnapshot();
+    const orig = currentClips[arrIdx];
+    const copy: LoadedDirectorClip = {
+      ...orig,
+      clipId: `${orig.clipId}_dup_${Date.now().toString(36)}`,
+      manualTrimLocked: true,
+    };
+    const next = [...currentClips];
+    next.splice(arrIdx + 1, 0, copy);
+    const reindexed = next.map((c, i) => ({ ...c, clipIndex: i }));
+    clipsRef.current = reindexed;
+    setClips(reindexed);
+    remapCarSoundSourceClip(currentClips, reindexed);
+
+    // Keep active Shot Plan synchronized so the duplicated clip appears immediately!
+    if (shotPlanRef.current && shotPlanRef.current.length > 0) {
+      setShotPlan((prev) => {
+        if (!prev) return prev;
+        const rowIdx = prev.findIndex((r) => !isEngineIntroRow(r) && r.clipIds.includes(orig.clipId));
+        if (rowIdx < 0) return prev;
+        const origRow = prev[rowIdx];
+        const nextRows = [...prev];
+        nextRows.splice(rowIdx + 1, 0, {
+          ...origRow,
+          id: `${origRow.id}_dup_${Date.now().toString(36)}`,
+          clipIds: [copy.clipId],
+        });
+        return nextRows;
+      });
+    }
+  };
+
+  const handleUpdateClipGradeOverride = (
+    clipIndex: number,
+    override: LoadedDirectorClip["customGradeOverride"],
+  ) => {
+    updateClip(clipIndex, { customGradeOverride: override });
+  };
+
+  const handleApplyClipGradeToAll = (clipIndex: number) => {
+    const target = clipsRef.current.find((c) => c.clipIndex === clipIndex);
+    if (!target) return;
+    pushClipUndoSnapshot();
+    const ov = target.customGradeOverride ? { ...target.customGradeOverride } : undefined;
+    const next = clipsRef.current.map((c) => ({ ...c, customGradeOverride: ov ? { ...ov } : undefined }));
+    clipsRef.current = next;
+    setClips(next);
+  };
+
+  const handleUpdateClipManualCrop = (
+    clipIndex: number,
+    cropX: number | undefined,
+    cropY: number | undefined,
+  ) => {
+    updateClip(clipIndex, {
+      manualCropXRatio: cropX,
+      manualCropYRatio: cropY,
+    });
+  };
+
+  const moveClip = (idx: number, dir: -1 | 1) => {
+    const currentClips = clipsRef.current;
+    const target = idx + dir;
+    if (target < 0 || target >= currentClips.length) return;
+    pushClipUndoSnapshot();
+    const next = [...currentClips];
+    const tmp = next[idx];
+    next[idx] = next[target];
+    next[target] = tmp;
+    const reindexed = next.map((c, i) => ({ ...c, clipIndex: i }));
+    clipsRef.current = reindexed;
+    setClips(reindexed);
+    remapCarSoundSourceClip(currentClips, reindexed);
+  };
+
   const removeClip = (clipIndex: number) => {
     const currentClips = clipsRef.current;
     const target = currentClips.find((c) => c.clipIndex === clipIndex);
-    if (target) {
-      releaseVideoElementDecoder(target.videoEl, target.objectUrl);
-    }
+    pushClipUndoSnapshot();
     const curCarSound = latestStateRef.current.carSoundConfig;
     const prevSourceClipId =
       curCarSound.sourceMode === "from_clip" && curCarSound.sourceClipIndex !== null
@@ -2965,6 +3201,9 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     const next = currentClips
       .filter((c) => c.clipIndex !== clipIndex)
       .map((c, i) => ({ ...c, clipIndex: i }));
+    if (target && !isUrlStillReferenced(target.objectUrl, next)) {
+      releaseVideoElementDecoder(target.videoEl, target.objectUrl);
+    }
     clipsRef.current = next;
     analysisAbortGenRef.current += 1;
     autoScriptGenReqIdRef.current += 1;
@@ -3001,9 +3240,18 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     cancelAllAuditions();
     setAuditionState("idle");
     setVoiceAuditionState("idle");
-    for (const c of clipsRef.current) {
+    const releasedUrls = new Set<string>();
+    const releaseOnce = (c: LoadedDirectorClip) => {
+      if (c.objectUrl && releasedUrls.has(c.objectUrl)) return;
+      if (c.objectUrl) releasedUrls.add(c.objectUrl);
       releaseVideoElementDecoder(c.videoEl, c.objectUrl);
-    }
+    };
+    for (const c of clipsRef.current) releaseOnce(c);
+    for (const h of clipUndoStackRef.current) h.clips.forEach(releaseOnce);
+    for (const h of clipRedoStackRef.current) h.clips.forEach(releaseOnce);
+    clipUndoStackRef.current = [];
+    clipRedoStackRef.current = [];
+    setClipHistoryTick((n) => n + 1);
     clipsRef.current = [];
     setClips([]);
     setPreviewClipIdx(0);
@@ -4739,6 +4987,17 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
           onToggleClipZone={handleToggleClipZone}
           onChangeClipShotTag={handleChangeClipShotTag}
           onMoveClip={moveClip}
+          onReorderClip={reorderClip}
+          onTrimClip={handleDirectTimelineTrimClip}
+          onSplitClipAtTime={splitClipAtSourceTime}
+          onDuplicateClip={duplicateClip}
+          onUpdateClipGradeOverride={handleUpdateClipGradeOverride}
+          onApplyClipGradeToAll={handleApplyClipGradeToAll}
+          onUpdateClipManualCrop={handleUpdateClipManualCrop}
+          canUndo={clipUndoStackRef.current.length > 0}
+          canRedo={clipRedoStackRef.current.length > 0}
+          onUndo={handleUndoClipTimeline}
+          onRedo={handleRedoClipTimeline}
           onRemoveClip={removeClip}
           onChangeClipSpeed={handleClipSpeedChange}
           onOpenClipTrim={(clipIdx) => setCapCutTrimClipIdx(clipIdx)}

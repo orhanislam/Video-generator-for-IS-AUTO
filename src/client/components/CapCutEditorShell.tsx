@@ -1,15 +1,22 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
+  Bookmark,
   Check,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   Download,
+  Keyboard,
   LayoutGrid,
+  Magnet,
   Maximize2,
   Minimize2,
   Pause,
   Play,
   Redo2,
+  Repeat,
+  Scissors,
   SkipBack,
   SkipForward,
   SlidersHorizontal,
@@ -18,11 +25,29 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
+import {
+  TIMELINE_MARKER_COLORS,
+  buildProRulerTicks,
+  formatProTimecode,
+  normalizeLoopRange,
+  type TimelineLoopRange,
+  type TimelineMarker,
+  type TimelineTimecodeMode,
+} from "../../shared/pro-timeline-utils";
+import {
+  ProTimelineMinimap,
+  ProTrackHeaderRail,
+  type ProMinimapSegment,
+  type ProTimelineTrackDef,
+} from "./ProTimelineWidgets";
+import { ProShortcutsModal } from "./ProEditorPanels";
 
 export type StudioUiMode = "capcut" | "classic";
 
 const LS_STUDIO_UI_MODE = "isauto_studio_ui_mode_v1";
 const LS_TIKTOK_SAFE_GUIDE = "isauto_tiktok_safe_guide_v1";
+const LS_TIMECODE_MODE = "isauto_pro_tc_mode_v1";
+const LS_COMP_GRID_GUIDE = "isauto_pro_grid_guide_v1";
 
 export function useStudioUiMode(): [StudioUiMode, (next: StudioUiMode) => void] {
   const [mode, setModeState] = useState<StudioUiMode>(() => {
@@ -65,6 +90,28 @@ export function useTikTokSafeZoneGuide(): [boolean, (next: boolean | ((prev: boo
   return [enabled, setEnabled];
 }
 
+export function useCompositionGridGuide(): [boolean, (next: boolean | ((prev: boolean) => boolean)) => void] {
+  const [enabled, setEnabledState] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(LS_COMP_GRID_GUIDE) === "1";
+    } catch {
+      return false;
+    }
+  });
+
+  const setEnabled = useCallback((next: boolean | ((prev: boolean) => boolean)) => {
+    setEnabledState((prev) => {
+      const resolved = typeof next === "function" ? next(prev) : next;
+      try {
+        localStorage.setItem(LS_COMP_GRID_GUIDE, resolved ? "1" : "0");
+      } catch {}
+      return resolved;
+    });
+  }, []);
+
+  return [enabled, setEnabled];
+}
+
 export function formatCapCutTime(sec: number, showTenths = true): string {
   const safe = Math.max(0, Number.isFinite(sec) ? sec : 0);
   const mins = Math.floor(safe / 60);
@@ -88,12 +135,21 @@ export interface CapCutToolItem {
   onClick?: () => void;
 }
 
+export interface TimelineSnapGuideState {
+  sec: number;
+  label?: string | null;
+}
+
 export interface CapCutTimelineRenderContext {
   halfW: number;
   pxPerSec: number;
   durationSec: number;
   viewportWidth: number;
+  fps: number;
+  snapEnabled: boolean;
+  markers: TimelineMarker[];
   setDragLock: (locked: boolean) => void;
+  setSnapGuide: (guide: TimelineSnapGuideState | null) => void;
   timeToX: (sec: number) => number;
   xToTime: (clientX: number) => number;
 }
@@ -102,13 +158,26 @@ export interface CapCutCenterTimelineProps {
   durationSec: number;
   currentTimeSec: number;
   isPlaying: boolean;
-  onSeek: (timeSec: number, opts?: { fromScrub?: boolean }) => void;
+  onSeek: (timeSec: number, opts?: { fromScrub?: boolean; keepPlaying?: boolean }) => void;
   onScrubEnd?: () => void;
   initialPxPerSec?: number;
   minPxPerSec?: number;
   maxPxPerSec?: number;
+  fps?: number;
   timelineKey?: string;
   trackLabels?: Array<{ label: string; heightPx: number; icon?: React.ReactNode }>;
+  tracks?: ProTimelineTrackDef[];
+  minimapSegments?: ProMinimapSegment[];
+  snapEnabled?: boolean;
+  onToggleSnap?: () => void;
+  showSnapToggle?: boolean;
+  onSplitAtPlayhead?: () => void;
+  canSplitAtPlayhead?: boolean;
+  splitTitle?: string;
+  markers?: TimelineMarker[];
+  onMarkersChange?: (next: TimelineMarker[]) => void;
+  loopRange?: TimelineLoopRange | null;
+  onLoopRangeChange?: (next: TimelineLoopRange | null) => void;
   headerLeft?: React.ReactNode;
   headerRight?: React.ReactNode;
   onEmptyTrackTap?: () => void;
@@ -121,20 +190,72 @@ export const CapCutCenterTimeline: React.FC<CapCutCenterTimelineProps> = ({
   isPlaying,
   onSeek,
   onScrubEnd,
-  initialPxPerSec = 58,
-  minPxPerSec = 22,
-  maxPxPerSec = 210,
+  initialPxPerSec = 68,
+  minPxPerSec = 20,
+  maxPxPerSec = 360,
+  fps = 30,
   timelineKey,
+  tracks,
+  minimapSegments,
+  snapEnabled: controlledSnapEnabled,
+  onToggleSnap,
+  showSnapToggle = true,
+  onSplitAtPlayhead,
+  canSplitAtPlayhead = false,
+  splitTitle = "Раздели точно на иглата (S)",
+  markers: controlledMarkers,
+  onMarkersChange,
+  loopRange: controlledLoopRange,
+  onLoopRangeChange,
   headerLeft,
   headerRight,
   onEmptyTrackTap,
   children,
 }) => {
   const safeDuration = Math.max(0.5, Number.isFinite(durationSec) ? durationSec : 1);
+  const rootRef = useRef<HTMLDivElement | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const [viewportWidth, setViewportWidth] = useState<number>(390);
   const [pxPerSec, setPxPerSec] = useState<number>(initialPxPerSec);
   const [scrubbingSec, setScrubbingSec] = useState<number | null>(null);
+  const [hoverSec, setHoverSec] = useState<number | null>(null);
+  const [snapGuide, setSnapGuideState] = useState<TimelineSnapGuideState | null>(null);
+
+  const [internalSnapEnabled, setInternalSnapEnabled] = useState<boolean>(true);
+  const [internalMarkers, setInternalMarkers] = useState<TimelineMarker[]>([]);
+  const [internalLoopRange, setInternalLoopRange] = useState<TimelineLoopRange | null>(null);
+
+  const snapEnabled =
+    typeof controlledSnapEnabled === "boolean" ? controlledSnapEnabled : internalSnapEnabled;
+  const markers = controlledMarkers ?? internalMarkers;
+  const rawLoopRange = controlledLoopRange !== undefined ? controlledLoopRange : internalLoopRange;
+  const loopRange = useMemo(
+    () => normalizeLoopRange(rawLoopRange, safeDuration),
+    [rawLoopRange, safeDuration],
+  );
+
+  const setMarkers = useCallback(
+    (next: TimelineMarker[] | ((prev: TimelineMarker[]) => TimelineMarker[])) => {
+      const resolved = typeof next === "function" ? next(markers) : next;
+      if (onMarkersChange) onMarkersChange(resolved);
+      else setInternalMarkers(resolved);
+    },
+    [markers, onMarkersChange],
+  );
+
+  const setLoopRange = useCallback(
+    (next: TimelineLoopRange | null) => {
+      const normalized = normalizeLoopRange(next, safeDuration);
+      if (onLoopRangeChange) onLoopRangeChange(normalized);
+      else setInternalLoopRange(normalized);
+    },
+    [safeDuration, onLoopRangeChange],
+  );
+
+  const handleToggleSnap = useCallback(() => {
+    if (onToggleSnap) onToggleSnap();
+    else setInternalSnapEnabled((v) => !v);
+  }, [onToggleSnap]);
 
   const isUserScrollingRef = useRef<boolean>(false);
   const userInteractionActiveRef = useRef<boolean>(false);
@@ -184,7 +305,23 @@ export const CapCutCenterTimeline: React.FC<CapCutCenterTimelineProps> = ({
       lastProgrammaticScrollLeftRef.current = 0;
       vp.scrollLeft = 0;
     }
+    setInternalMarkers([]);
+    setInternalLoopRange(null);
+    setSnapGuideState(null);
   }, [timelineKey]);
+
+  const lastLoopWrapAtRef = useRef<number>(0);
+
+  // Automatic Loop In / Out playback wrap-around (keeps playing seamlessly!)
+  useEffect(() => {
+    if (!isPlaying || !loopRange || !loopRange.enabled) return;
+    if (currentTimeSec >= loopRange.outSec - 0.04) {
+      const now = performance.now();
+      if (now - lastLoopWrapAtRef.current < 150) return;
+      lastLoopWrapAtRef.current = now;
+      onSeekRef.current(loopRange.inSec, { fromScrub: false, keepPlaying: true });
+    }
+  }, [isPlaying, currentTimeSec, loopRange]);
 
   useEffect(() => {
     return () => {
@@ -198,7 +335,7 @@ export const CapCutCenterTimeline: React.FC<CapCutCenterTimelineProps> = ({
     };
   }, []);
 
-  const halfW = Math.max(100, Math.floor(viewportWidth / 2));
+  const halfW = Math.max(90, Math.floor(viewportWidth / 2));
   const contentWidthPx = Math.ceil(safeDuration * pxPerSec);
   const totalCanvasWidthPx = contentWidthPx + halfW * 2;
 
@@ -208,8 +345,74 @@ export const CapCutCenterTimeline: React.FC<CapCutCenterTimelineProps> = ({
       isUserScrollingRef.current = false;
       userInteractionActiveRef.current = false;
       setScrubbingSec(null);
+    } else {
+      setSnapGuideState(null);
     }
   }, []);
+
+  const setSnapGuide = useCallback((guide: TimelineSnapGuideState | null) => {
+    setSnapGuideState((prev) => {
+      if (!guide && !prev) return prev;
+      if (guide && prev && Math.abs(guide.sec - prev.sec) < 0.002 && guide.label === prev.label) {
+        return prev;
+      }
+      return guide;
+    });
+  }, []);
+
+  const handleToggleMarkerAtPlayhead = useCallback(() => {
+    const now = Number(Math.max(0, Math.min(safeDurationRef.current, currentTimeRef.current)).toFixed(2));
+    const existing = markers.find((m) => Math.abs(m.sec - now) < 0.25);
+    if (existing) {
+      setMarkers(markers.filter((m) => m.id !== existing.id));
+      return;
+    }
+    const color = TIMELINE_MARKER_COLORS[markers.length % TIMELINE_MARKER_COLORS.length];
+    const nextMarker: TimelineMarker = {
+      id: `mk_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      sec: now,
+      label: `М${markers.length + 1}`,
+      color,
+    };
+    setMarkers([...markers, nextMarker].sort((a, b) => a.sec - b.sec));
+  }, [markers, setMarkers]);
+
+  const handleSetLoopPoint = useCallback(
+    (edge: "in" | "out" | "toggle" | "clear") => {
+      const dur = safeDurationRef.current;
+      const now = Number(Math.max(0, Math.min(dur, currentTimeRef.current)).toFixed(2));
+      if (edge === "clear") {
+        setLoopRange(null);
+        return;
+      }
+      if (edge === "toggle") {
+        if (loopRange?.enabled) {
+          setLoopRange({ ...loopRange, enabled: false });
+        } else if (loopRange) {
+          setLoopRange({ ...loopRange, enabled: true });
+        } else {
+          const inSec = Math.max(0, now);
+          const outSec = Math.min(dur, Math.max(inSec + 1.5, Math.min(dur, inSec + 4)));
+          setLoopRange({ inSec, outSec, enabled: true });
+        }
+        return;
+      }
+      if (edge === "in") {
+        const outSec =
+          loopRange && loopRange.outSec > now + 0.3
+            ? loopRange.outSec
+            : Math.min(dur, Math.max(now + 1.5, dur));
+        setLoopRange({ inSec: now, outSec, enabled: true });
+      } else {
+        const inSec =
+          loopRange && loopRange.inSec < now - 0.3
+            ? loopRange.inSec
+            : Math.max(0, now - 3);
+        setLoopRange({ inSec, outSec: Math.max(inSec + 0.3, now), enabled: true });
+      }
+    },
+    [loopRange, setLoopRange],
+  );
 
   // Keep fixed center playhead aligned with currentTimeSec whenever playing or externally sought
   useEffect(() => {
@@ -217,7 +420,6 @@ export const CapCutCenterTimeline: React.FC<CapCutCenterTimelineProps> = ({
     prevCurrentTimeRef.current = currentTimeSec;
     const vp = viewportRef.current;
     if (!vp) return;
-    // If paused and an explicit jump occurred (e.g. Jump Prev/Next Cut within 170ms of a scroll), unlock immediately
     if (!isPlaying && !userInteractionActiveRef.current && Math.abs(currentTimeSec - prevT) > 0.12) {
       isUserScrollingRef.current = false;
     }
@@ -301,6 +503,27 @@ export const CapCutCenterTimeline: React.FC<CapCutCenterTimelineProps> = ({
     const usable = Math.max(180, viewportWidth - 48);
     applyZoom(usable / safeDurationRef.current);
   }, [viewportWidth, applyZoom]);
+
+  // Listen for NLE keyboard events dispatched from CapCutEditorShell (zoom, marker, loop, snap)
+  useEffect(() => {
+    const rootEl = rootRef.current;
+    if (!rootEl) return;
+    const shellEl = rootEl.closest(".cc-shell") || rootEl;
+    const onShellCmd = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ cmd: string }>).detail;
+      if (!detail) return;
+      if (detail.cmd === "zoom-in") applyZoom(pxPerSecRef.current * 1.28);
+      else if (detail.cmd === "zoom-out") applyZoom(pxPerSecRef.current * 0.78);
+      else if (detail.cmd === "zoom-fit") handleFitZoom();
+      else if (detail.cmd === "toggle-snap") handleToggleSnap();
+      else if (detail.cmd === "toggle-marker") handleToggleMarkerAtPlayhead();
+      else if (detail.cmd === "loop-in") handleSetLoopPoint("in");
+      else if (detail.cmd === "loop-out") handleSetLoopPoint("out");
+      else if (detail.cmd === "loop-clear") handleSetLoopPoint("clear");
+    };
+    shellEl.addEventListener("cc-pro-timeline-cmd", onShellCmd);
+    return () => shellEl.removeEventListener("cc-pro-timeline-cmd", onShellCmd);
+  }, [applyZoom, handleFitZoom, handleToggleSnap, handleToggleMarkerAtPlayhead, handleSetLoopPoint]);
 
   // Attach wheel listener with { passive: false } so Ctrl/Cmd+Wheel timeline zoom can preventDefault cleanly
   useEffect(() => {
@@ -435,7 +658,7 @@ export const CapCutCenterTimeline: React.FC<CapCutCenterTimelineProps> = ({
     [halfW, onEmptyTrackTap],
   );
 
-  // Desktop mouse drag-to-scrub on ruler / empty track space (just like finger-dragging on phone!)
+  // Desktop mouse drag-to-scrub on ruler / empty track space
   const handleViewportPointerDown = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
       if (e.pointerType !== "mouse" || e.button !== 0) return;
@@ -505,16 +728,59 @@ export const CapCutCenterTimeline: React.FC<CapCutCenterTimelineProps> = ({
     [halfW, onEmptyTrackTap],
   );
 
-  const rulerTicks = useMemo(() => {
-    const majorStep = pxPerSec >= 115 ? 1 : pxPerSec >= 52 ? 2 : pxPerSec >= 28 ? 5 : 10;
-    const minorStep = majorStep === 1 ? 0.5 : majorStep === 2 ? 1 : majorStep === 5 ? 1 : 2;
-    const ticks: Array<{ sec: number; major: boolean }> = [];
-    for (let t = 0; t <= safeDuration + 0.001; t = Number((t + minorStep).toFixed(3))) {
-      const isMajor = Math.abs(t / majorStep - Math.round(t / majorStep)) < 0.015;
-      ticks.push({ sec: t, major: isMajor });
-    }
-    return ticks;
-  }, [safeDuration, pxPerSec]);
+  const handleRulerPointerMove = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.pointerType !== "mouse" || dragLockRef.current) return;
+      const vp = viewportRef.current;
+      if (!vp) return;
+      const rect = vp.getBoundingClientRect();
+      const canvasX = e.clientX - rect.left + vp.scrollLeft;
+      const sec = (canvasX - halfW) / Math.max(1, pxPerSecRef.current);
+      if (sec >= 0 && sec <= safeDurationRef.current) {
+        setHoverSec(sec);
+      } else {
+        setHoverSec(null);
+      }
+    },
+    [halfW],
+  );
+
+  const startLoopHandleDrag = (e: React.PointerEvent<HTMLDivElement>, edge: "in" | "out") => {
+    if (!loopRange) return;
+    e.stopPropagation();
+    e.preventDefault();
+    const startX = e.clientX;
+    const origIn = loopRange.inSec;
+    const origOut = loopRange.outSec;
+    setDragLock(true);
+
+    const onMove = (ev: PointerEvent) => {
+      const dt = (ev.clientX - startX) / Math.max(12, pxPerSecRef.current);
+      if (edge === "in") {
+        setLoopRange({ inSec: Math.min(origOut - 0.3, Math.max(0, origIn + dt)), outSec: origOut, enabled: true });
+      } else {
+        setLoopRange({
+          inSec: origIn,
+          outSec: Math.max(origIn + 0.3, Math.min(safeDurationRef.current, origOut + dt)),
+          enabled: true,
+        });
+      }
+    };
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", cleanup);
+      window.removeEventListener("pointercancel", cleanup);
+      setDragLock(false);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", cleanup);
+    window.addEventListener("pointercancel", cleanup);
+  };
+
+  const rulerTicks = useMemo(
+    () => buildProRulerTicks(safeDuration, pxPerSec),
+    [safeDuration, pxPerSec],
+  );
 
   const timeToX = useCallback((sec: number) => halfW + sec * pxPerSec, [halfW, pxPerSec]);
   const xToTime = useCallback(
@@ -534,96 +800,283 @@ export const CapCutCenterTimeline: React.FC<CapCutCenterTimelineProps> = ({
       pxPerSec,
       durationSec: safeDuration,
       viewportWidth,
+      fps,
+      snapEnabled,
+      markers,
       setDragLock,
+      setSnapGuide,
       timeToX,
       xToTime,
     }),
-    [halfW, pxPerSec, safeDuration, viewportWidth, setDragLock, timeToX, xToTime],
+    [
+      halfW,
+      pxPerSec,
+      safeDuration,
+      viewportWidth,
+      fps,
+      snapEnabled,
+      markers,
+      setDragLock,
+      setSnapGuide,
+      timeToX,
+      xToTime,
+    ],
   );
 
+  const hasTrackRail = Boolean(tracks && tracks.length > 0);
+  const zoomPct = Math.round(((pxPerSec - minPxPerSec) / Math.max(1, maxPxPerSec - minPxPerSec)) * 100);
+
   return (
-    <div className="cc-timeline-wrap">
-      {(headerLeft || headerRight) && (
-        <div className="cc-tl-subbar">
-          <div className="cc-tl-subbar-left">{headerLeft}</div>
-          <div className="cc-tl-subbar-right">
-            {headerRight}
-            <div className="cc-tl-zoom-pills">
+    <div ref={rootRef} className="cc-timeline-wrap">
+      <div className="cc-tl-subbar">
+        <div className="cc-tl-subbar-left">
+          {headerLeft}
+          <div className="cc-pro-tl-tools">
+            {onSplitAtPlayhead && (
               <button
                 type="button"
-                className="cc-icon-mini-btn"
-                onClick={() => applyZoom(pxPerSec * 0.78)}
-                title="Намали мащаба"
-                aria-label="Намали мащаба"
+                className={`cc-pro-tool-pill ${canSplitAtPlayhead ? "is-ready" : ""}`}
+                disabled={!canSplitAtPlayhead}
+                onClick={onSplitAtPlayhead}
+                title={splitTitle}
               >
-                <ZoomOut size={13} />
+                <Scissors size={11} />
+                <span className="cc-pro-hide-xs">Раздели</span>
               </button>
+            )}
+            {showSnapToggle && (
               <button
                 type="button"
-                className="cc-icon-mini-btn"
-                onClick={handleFitZoom}
-                title="Помести целия таймлайн"
-                aria-label="Помести целия таймлайн"
+                className={`cc-pro-tool-pill ${snapEnabled ? "is-active-cyan" : ""}`}
+                onClick={handleToggleSnap}
+                title={snapEnabled ? "Магнитно прилепване: ВКЛ (N)" : "Магнитно прилепване: ИЗКЛ (N)"}
               >
-                <Maximize2 size={12} />
+                <Magnet size={11} />
+                <span className="cc-pro-hide-sm">Магнит</span>
               </button>
-              <button
-                type="button"
-                className="cc-icon-mini-btn"
-                onClick={() => applyZoom(pxPerSec * 1.28)}
-                title="Увеличи мащаба"
-                aria-label="Увеличи мащаба"
-              >
-                <ZoomIn size={13} />
-              </button>
-            </div>
+            )}
+            <button
+              type="button"
+              className={`cc-pro-tool-pill ${markers.length > 0 ? "is-active-amber" : ""}`}
+              onClick={handleToggleMarkerAtPlayhead}
+              title="Добави или премахни маркер на иглата (M)"
+            >
+              <Bookmark size={11} />
+              <span className="cc-pro-hide-sm">
+                {markers.length > 0 ? `M (${markers.length})` : "Маркер"}
+              </span>
+            </button>
+            <button
+              type="button"
+              className={`cc-pro-tool-pill ${loopRange?.enabled ? "is-active-emerald" : ""}`}
+              onClick={() => handleSetLoopPoint("toggle")}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                handleSetLoopPoint("clear");
+              }}
+              title="Цикличен Loop диапазон (I = начало, O = край, десен клик = изчисти)"
+            >
+              <Repeat size={11} />
+              <span className="cc-pro-hide-sm">
+                {loopRange?.enabled
+                  ? `${formatCapCutTime(loopRange.inSec, false)}–${formatCapCutTime(loopRange.outSec, false)}`
+                  : "Loop"}
+              </span>
+            </button>
           </div>
         </div>
-      )}
 
-      <div className="cc-tl-viewport-frame">
-        {/* Signature Fixed White Center Playhead Needle + Live Scrub Bubble */}
-        <div className="cc-tl-center-needle" aria-hidden="true">
-          {scrubbingSec !== null && (
-            <div className="cc-tl-scrub-bubble">{formatCapCutTime(scrubbingSec)}</div>
-          )}
-          <div className="cc-tl-center-needle-head" />
-          <div className="cc-tl-center-needle-line" />
-        </div>
-
-        <div
-          ref={viewportRef}
-          className="cc-tl-scroll"
-          onScroll={handleViewportScroll}
-          onPointerDown={handleViewportPointerDown}
-          onTouchStart={handleTouchStart}
-          onTouchMove={handleTouchMove}
-          onTouchEnd={handleTouchEnd}
-          onTouchCancel={handleTouchEnd}
-        >
-          <div className="cc-tl-canvas" style={{ width: totalCanvasWidthPx }}>
-            {/* Time Ruler */}
-            <div className="cc-tl-ruler">
-              {rulerTicks.map((tk) => (
-                <div
-                  key={tk.sec}
-                  className={`cc-tl-tick ${tk.major ? "major" : "minor"}`}
-                  style={{ left: halfW + tk.sec * pxPerSec }}
-                >
-                  {tk.major ? (
-                    <span className="cc-tl-tick-label">{formatCapCutTime(tk.sec, false)}</span>
-                  ) : (
-                    <span className="cc-tl-tick-dot" />
-                  )}
-                </div>
-              ))}
-            </div>
-
-            {/* Studio-specific Tracks */}
-            <div className="cc-tl-tracks-stack">{children(renderCtx)}</div>
+        <div className="cc-tl-subbar-right">
+          {headerRight}
+          <div className="cc-tl-zoom-pills">
+            <button
+              type="button"
+              className="cc-icon-mini-btn"
+              onClick={() => applyZoom(pxPerSec * 0.78)}
+              title="Намали мащаба (-)"
+              aria-label="Намали мащаба"
+            >
+              <ZoomOut size={13} />
+            </button>
+            <input
+              type="range"
+              className="cc-pro-zoom-slider"
+              min={minPxPerSec}
+              max={maxPxPerSec}
+              step={2}
+              value={pxPerSec}
+              onChange={(e) => applyZoom(Number(e.target.value))}
+              aria-label="Мащаб на таймлайна"
+              title={`Мащаб: ${zoomPct}% (${pxPerSec} px/s)`}
+            />
+            <button
+              type="button"
+              className="cc-icon-mini-btn"
+              onClick={handleFitZoom}
+              title="Помести целия таймлайн (0)"
+              aria-label="Помести целия таймлайн"
+            >
+              <Maximize2 size={12} />
+            </button>
+            <button
+              type="button"
+              className="cc-icon-mini-btn"
+              onClick={() => applyZoom(pxPerSec * 1.28)}
+              title="Увеличи мащаба (+)"
+              aria-label="Увеличи мащаба"
+            >
+              <ZoomIn size={13} />
+            </button>
           </div>
         </div>
       </div>
+
+      <div className={`cc-pro-tl-body ${hasTrackRail ? "has-rail" : ""}`}>
+        {hasTrackRail && tracks && <ProTrackHeaderRail tracks={tracks} rulerHeightPx={26} />}
+
+        <div className="cc-tl-viewport-frame">
+          {/* Signature Fixed White Center Playhead Needle + Live Scrub Bubble */}
+          <div className="cc-tl-center-needle" aria-hidden="true">
+            {scrubbingSec !== null && (
+              <div className="cc-tl-scrub-bubble">{formatProTimecode(scrubbingSec, "tenths", fps)}</div>
+            )}
+            <div className="cc-tl-center-needle-head" />
+            <div className="cc-tl-center-needle-line" />
+          </div>
+
+          <div
+            ref={viewportRef}
+            className="cc-tl-scroll"
+            onScroll={handleViewportScroll}
+            onPointerDown={handleViewportPointerDown}
+            onTouchStart={handleTouchStart}
+            onTouchMove={handleTouchMove}
+            onTouchEnd={handleTouchEnd}
+            onTouchCancel={handleTouchEnd}
+            onPointerLeave={() => setHoverSec(null)}
+          >
+            <div className="cc-tl-canvas" style={{ width: totalCanvasWidthPx }}>
+              {/* Precision Adaptive Time Ruler */}
+              <div
+                className="cc-tl-ruler"
+                onPointerMove={handleRulerPointerMove}
+                onPointerLeave={() => setHoverSec(null)}
+              >
+                {/* Loop In/Out Range Overlay */}
+                {loopRange && (
+                  <div
+                    data-capcut-interactive="true"
+                    className={`cc-pro-loop-band ${loopRange.enabled ? "is-enabled" : ""}`}
+                    style={{
+                      left: halfW + loopRange.inSec * pxPerSec,
+                      width: Math.max(12, (loopRange.outSec - loopRange.inSec) * pxPerSec),
+                    }}
+                    title={`Loop: ${formatCapCutTime(loopRange.inSec)} → ${formatCapCutTime(loopRange.outSec)}`}
+                  >
+                    <div
+                      data-capcut-interactive="true"
+                      className="cc-pro-loop-handle left"
+                      onPointerDown={(e) => startLoopHandleDrag(e, "in")}
+                    />
+                    <div
+                      data-capcut-interactive="true"
+                      className="cc-pro-loop-handle right"
+                      onPointerDown={(e) => startLoopHandleDrag(e, "out")}
+                    />
+                  </div>
+                )}
+
+                {rulerTicks.map((tk) => (
+                  <div
+                    key={tk.sec}
+                    className={`cc-tl-tick ${tk.level === "major" ? "major" : tk.level === "medium" ? "medium" : "minor"}`}
+                    style={{ left: halfW + tk.sec * pxPerSec }}
+                  >
+                    {tk.level === "major" ? (
+                      <>
+                        <span className="cc-tl-tick-label">{tk.label}</span>
+                        <span className="cc-tl-tick-stem major" />
+                      </>
+                    ) : tk.level === "medium" ? (
+                      <span className="cc-tl-tick-stem medium" />
+                    ) : (
+                      <span className="cc-tl-tick-dot" />
+                    )}
+                  </div>
+                ))}
+
+                {/* Clickable Timeline Markers */}
+                {markers.map((mk) => (
+                  <button
+                    key={mk.id}
+                    type="button"
+                    data-capcut-interactive="true"
+                    className="cc-pro-marker-flag"
+                    style={{
+                      left: halfW + mk.sec * pxPerSec,
+                      ["--mk-color" as string]: mk.color,
+                    }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onSeekRef.current(mk.sec, { fromScrub: false });
+                    }}
+                    onDoubleClick={(e) => {
+                      e.stopPropagation();
+                      setMarkers(markers.filter((m) => m.id !== mk.id));
+                    }}
+                    title={`Маркер ${mk.label} (${formatCapCutTime(mk.sec)}) • Клик = скок • Двоен клик = изтрий`}
+                  >
+                    <span className="cc-pro-marker-head" />
+                  </button>
+                ))}
+              </div>
+
+              {/* Desktop Hover Ghost Playhead */}
+              {hoverSec !== null && scrubbingSec === null && (
+                <div
+                  className="cc-pro-hover-needle"
+                  style={{ left: halfW + hoverSec * pxPerSec }}
+                  aria-hidden="true"
+                >
+                  <span className="cc-pro-hover-tc">{formatProTimecode(hoverSec, "tenths", fps)}</span>
+                </div>
+              )}
+
+              {/* Global Vertical Magnetic Snap Laser Line */}
+              {snapGuide && (
+                <div
+                  className="cc-pro-snap-laser"
+                  style={{ left: halfW + snapGuide.sec * pxPerSec }}
+                  aria-hidden="true"
+                >
+                  {snapGuide.label && (
+                    <span className="cc-pro-snap-tag">
+                      🧲 {snapGuide.label} {formatCapCutTime(snapGuide.sec)}
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {/* Studio-specific Tracks */}
+              <div className="cc-tl-tracks-stack">{children(renderCtx)}</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Sequence Overview Minimap Scrubber */}
+      {minimapSegments && minimapSegments.length > 0 && (
+        <ProTimelineMinimap
+          durationSec={safeDuration}
+          currentTimeSec={currentTimeSec}
+          viewportWidthPx={viewportWidth}
+          pxPerSec={pxPerSec}
+          segments={minimapSegments}
+          markers={markers}
+          loopRange={loopRange}
+          onSeek={(sec) => onSeekRef.current(sec, { fromScrub: false })}
+        />
+      )}
     </div>
   );
 };
@@ -662,10 +1115,18 @@ export interface CapCutEditorShellProps {
     isPlaying: boolean;
     onTogglePlay: () => void;
     playDisabled?: boolean;
+    fps?: number;
+    onStepFrame?: (dir: -1 | 1) => void;
     onJumpPrevCut?: () => void;
     onJumpNextCut?: () => void;
     canJumpPrev?: boolean;
     canJumpNext?: boolean;
+    onSplitAtPlayhead?: () => void;
+    canSplitAtPlayhead?: boolean;
+    onDeleteSelected?: () => void;
+    canDeleteSelected?: boolean;
+    playbackRate?: number;
+    onCyclePlaybackRate?: () => void;
     canUndo?: boolean;
     canRedo?: boolean;
     onUndo?: () => void;
@@ -713,10 +1174,34 @@ export const CapCutEditorShell: React.FC<CapCutEditorShellProps> = ({
 }) => {
   const shellRef = useRef<HTMLDivElement | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [timecodeMode, setTimecodeMode] = useState<TimelineTimecodeMode>(() => {
+    try {
+      return localStorage.getItem(LS_TIMECODE_MODE) === "smpte" ? "smpte" : "tenths";
+    } catch {
+      return "tenths";
+    }
+  });
+
+  const toggleTimecodeMode = useCallback(() => {
+    setTimecodeMode((prev) => {
+      const next: TimelineTimecodeMode = prev === "smpte" ? "tenths" : "smpte";
+      try {
+        localStorage.setItem(LS_TIMECODE_MODE, next);
+      } catch {}
+      return next;
+    });
+  }, []);
+
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const shortcutsOpenRef = useRef(false);
+  shortcutsOpenRef.current = shortcutsOpen;
+
   const showContextual = Boolean(contextualTools && contextualTools.length > 0 && !activeSheetId);
   const activeTools = showContextual ? contextualTools! : primaryTools;
   const transportRef = useRef(transport);
   transportRef.current = transport;
+  const onClearSelectionRef = useRef(onClearSelection);
+  onClearSelectionRef.current = onClearSelection;
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -724,6 +1209,14 @@ export const CapCutEditorShell: React.FC<CapCutEditorShellProps> = ({
       const shellEl = shellRef.current;
       // Never intercept shortcuts when this studio tab is hidden (`display: none`)!
       if (!shellEl || shellEl.getClientRects().length === 0) return;
+      // While the Shortcuts Modal is open, block all underlying NLE shortcuts (Escape closes ONLY the modal)
+      if (shortcutsOpenRef.current) {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          setShortcutsOpen(false);
+        }
+        return;
+      }
       // Never intercept shortcuts underneath an open modal dialog (e.g. FullTimelinePreviewPlayer / ClipTrimPlayer)!
       const openModal = document.querySelector('[role="dialog"][aria-modal="true"]');
       if (openModal && !shellEl.contains(openModal)) return;
@@ -731,19 +1224,65 @@ export const CapCutEditorShell: React.FC<CapCutEditorShellProps> = ({
         return;
       }
       const tr = transportRef.current;
-      if (e.code === "Space" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      const noMods = !e.metaKey && !e.ctrlKey && !e.altKey;
+      const lower = e.key.toLowerCase();
+
+      if (e.key === "?" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        setShortcutsOpen((v) => !v);
+        return;
+      }
+
+      const dispatchTimelineCmd = (cmd: string) => {
+        shellEl.dispatchEvent(new CustomEvent("cc-pro-timeline-cmd", { detail: { cmd } }));
+      };
+
+      if ((e.code === "Space" || (lower === "k" && !e.shiftKey)) && noMods) {
         if (!tr.playDisabled) {
           e.preventDefault();
           tr.onTogglePlay();
         }
         return;
       }
+      if (lower === "j" && noMods && !e.shiftKey && tr.onStepFrame) {
+        e.preventDefault();
+        tr.onStepFrame(-1);
+        return;
+      }
+      if (lower === "l" && noMods && !e.shiftKey) {
+        if (tr.isPlaying && tr.onCyclePlaybackRate) {
+          e.preventDefault();
+          tr.onCyclePlaybackRate();
+          return;
+        }
+        if (!tr.isPlaying && !tr.playDisabled) {
+          e.preventDefault();
+          tr.onTogglePlay();
+          return;
+        }
+      }
+      if (
+        ((e.key === "," && !e.shiftKey) || (e.key === "ArrowLeft" && e.shiftKey)) &&
+        noMods &&
+        tr.onStepFrame
+      ) {
+        e.preventDefault();
+        tr.onStepFrame(-1);
+        return;
+      }
+      if (
+        ((e.key === "." && !e.shiftKey) || (e.key === "ArrowRight" && e.shiftKey)) &&
+        noMods &&
+        tr.onStepFrame
+      ) {
+        e.preventDefault();
+        tr.onStepFrame(1);
+        return;
+      }
       if (
         e.key === "ArrowLeft" &&
         !e.shiftKey &&
-        !e.metaKey &&
-        !e.ctrlKey &&
-        !e.altKey &&
+        noMods &&
         tr.onJumpPrevCut &&
         tr.canJumpPrev !== false
       ) {
@@ -754,9 +1293,7 @@ export const CapCutEditorShell: React.FC<CapCutEditorShellProps> = ({
       if (
         e.key === "ArrowRight" &&
         !e.shiftKey &&
-        !e.metaKey &&
-        !e.ctrlKey &&
-        !e.altKey &&
+        noMods &&
         tr.onJumpNextCut &&
         tr.canJumpNext !== false
       ) {
@@ -764,8 +1301,61 @@ export const CapCutEditorShell: React.FC<CapCutEditorShellProps> = ({
         tr.onJumpNextCut();
         return;
       }
+      if ((lower === "s" || lower === "b") && noMods && !e.shiftKey && tr.onSplitAtPlayhead && tr.canSplitAtPlayhead) {
+        e.preventDefault();
+        tr.onSplitAtPlayhead();
+        return;
+      }
+      if ((e.key === "Delete" || e.key === "Backspace") && noMods && tr.onDeleteSelected && tr.canDeleteSelected) {
+        e.preventDefault();
+        tr.onDeleteSelected();
+        return;
+      }
+      if (lower === "m" && noMods && !e.shiftKey) {
+        e.preventDefault();
+        dispatchTimelineCmd("toggle-marker");
+        return;
+      }
+      if (lower === "n" && noMods && !e.shiftKey) {
+        e.preventDefault();
+        dispatchTimelineCmd("toggle-snap");
+        return;
+      }
+      if (lower === "i" && noMods && !e.shiftKey) {
+        e.preventDefault();
+        dispatchTimelineCmd("loop-in");
+        return;
+      }
+      if (lower === "o" && noMods && !e.shiftKey) {
+        e.preventDefault();
+        dispatchTimelineCmd("loop-out");
+        return;
+      }
+      if (lower === "x" && e.altKey) {
+        e.preventDefault();
+        dispatchTimelineCmd("loop-clear");
+        return;
+      }
+      if ((e.key === "=" || e.key === "+") && noMods) {
+        e.preventDefault();
+        dispatchTimelineCmd("zoom-in");
+        return;
+      }
+      if (e.key === "-" && noMods) {
+        e.preventDefault();
+        dispatchTimelineCmd("zoom-out");
+        return;
+      }
+      if (e.key === "0" && noMods) {
+        e.preventDefault();
+        dispatchTimelineCmd("zoom-fit");
+        return;
+      }
+      if (e.key === "Escape" && noMods && onClearSelectionRef.current) {
+        onClearSelectionRef.current();
+        return;
+      }
       if ((e.metaKey || e.ctrlKey) && !e.altKey) {
-        const lower = e.key.toLowerCase();
         if (lower === "z" && !e.shiftKey && tr.onUndo && tr.canUndo) {
           e.preventDefault();
           tr.onUndo();
@@ -788,7 +1378,7 @@ export const CapCutEditorShell: React.FC<CapCutEditorShellProps> = ({
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setIsFullscreen(false);
+      if (e.key === "Escape" && !shortcutsOpenRef.current) setIsFullscreen(false);
     };
     window.addEventListener("keydown", onKey);
     return () => {
@@ -796,6 +1386,8 @@ export const CapCutEditorShell: React.FC<CapCutEditorShellProps> = ({
       window.removeEventListener("keydown", onKey);
     };
   }, [isFullscreen]);
+
+  const activeFps = transport.fps || 30;
 
   return (
     <div
@@ -835,6 +1427,16 @@ export const CapCutEditorShell: React.FC<CapCutEditorShellProps> = ({
               {qualityPill}
             </button>
           )}
+
+          <button
+            type="button"
+            className="cc-classic-toggle cc-pro-hide-xs"
+            onClick={() => setShortcutsOpen(true)}
+            title="Клавишни комбинации на видео редактора (?)"
+            aria-label="Клавишни комбинации"
+          >
+            <Keyboard size={13} />
+          </button>
 
           <button
             type="button"
@@ -914,14 +1516,27 @@ export const CapCutEditorShell: React.FC<CapCutEditorShellProps> = ({
         )}
       </div>
 
-      {/* 3. CapCut Transport Strip */}
+      {/* 3. Pro NLE Transport Strip */}
       <div className="cc-transport">
         <div className="cc-transport-left">
-          <span className="cc-timecode">
-            <span className="cc-timecode-now">{formatCapCutTime(transport.currentTimeSec)}</span>
+          <button
+            type="button"
+            className="cc-timecode cc-timecode-btn"
+            onClick={toggleTimecodeMode}
+            title={
+              timecodeMode === "smpte"
+                ? `SMPTE таймкод (${activeFps}fps) — кликни за десети от секундата`
+                : `Таймкод — кликни за SMPTE кадри (${activeFps}fps)`
+            }
+          >
+            <span className="cc-timecode-now">
+              {formatProTimecode(transport.currentTimeSec, timecodeMode, activeFps)}
+            </span>
             <span className="cc-timecode-sep">/</span>
-            <span className="cc-timecode-dur">{formatCapCutTime(transport.durationSec)}</span>
-          </span>
+            <span className="cc-timecode-dur">
+              {formatProTimecode(transport.durationSec, timecodeMode, activeFps)}
+            </span>
+          </button>
           {transport.extraLeft}
         </div>
 
@@ -933,9 +1548,21 @@ export const CapCutEditorShell: React.FC<CapCutEditorShellProps> = ({
               disabled={transport.canJumpPrev === false}
               onClick={transport.onJumpPrevCut}
               aria-label="Предишен кадър"
-              title="Предишен кадър (←)"
+              title="Предишен разрез (←)"
             >
               <SkipBack size={13} />
+            </button>
+          )}
+          {transport.onStepFrame && (
+            <button
+              type="button"
+              className="cc-step-btn cc-pro-hide-xs"
+              disabled={transport.playDisabled}
+              onClick={() => transport.onStepFrame?.(-1)}
+              aria-label="Назад 1 кадър"
+              title="Назад 1 кадър (, или Shift+←)"
+            >
+              <ChevronLeft size={13} />
             </button>
           )}
           <button
@@ -944,10 +1571,22 @@ export const CapCutEditorShell: React.FC<CapCutEditorShellProps> = ({
             disabled={transport.playDisabled}
             onClick={transport.onTogglePlay}
             aria-label={transport.isPlaying ? "Пауза" : "Пусни"}
-            title={transport.isPlaying ? "Пауза (Space)" : "Пусни (Space)"}
+            title={transport.isPlaying ? "Пауза (Space / K)" : "Пусни (Space / K)"}
           >
             {transport.isPlaying ? <Pause size={18} /> : <Play size={18} style={{ marginLeft: 2 }} />}
           </button>
+          {transport.onStepFrame && (
+            <button
+              type="button"
+              className="cc-step-btn cc-pro-hide-xs"
+              disabled={transport.playDisabled}
+              onClick={() => transport.onStepFrame?.(1)}
+              aria-label="Напред 1 кадър"
+              title="Напред 1 кадър (. или Shift+→)"
+            >
+              <ChevronRight size={13} />
+            </button>
+          )}
           {transport.onJumpNextCut && (
             <button
               type="button"
@@ -955,7 +1594,7 @@ export const CapCutEditorShell: React.FC<CapCutEditorShellProps> = ({
               disabled={transport.canJumpNext === false}
               onClick={transport.onJumpNextCut}
               aria-label="Следващ кадър"
-              title="Следващ кадър (→)"
+              title="Следващ разрез (→)"
             >
               <SkipForward size={13} />
             </button>
@@ -963,6 +1602,16 @@ export const CapCutEditorShell: React.FC<CapCutEditorShellProps> = ({
         </div>
 
         <div className="cc-transport-right">
+          {transport.onCyclePlaybackRate && (
+            <button
+              type="button"
+              className={`cc-pro-rate-btn ${(transport.playbackRate || 1) !== 1 ? "is-custom" : ""}`}
+              onClick={transport.onCyclePlaybackRate}
+              title="Скорост на прегледа (L)"
+            >
+              {(transport.playbackRate || 1).toFixed(transport.playbackRate && transport.playbackRate % 1 !== 0 ? 1 : 0)}×
+            </button>
+          )}
           {transport.extraRight}
           {transport.onUndo && (
             <button
@@ -1045,6 +1694,8 @@ export const CapCutEditorShell: React.FC<CapCutEditorShellProps> = ({
           })}
         </div>
       </div>
+
+      <ProShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
     </div>
   );
 };
@@ -1091,4 +1742,3 @@ export const TikTokSafeZoneOverlay: React.FC = () => (
     <div className="cc-tt-safe-badge">✓ TikTok Safe</div>
   </div>
 );
-

@@ -66,9 +66,41 @@ import {
   CapCutCenterTimeline,
   CapCutEditorShell,
   TikTokSafeZoneOverlay,
+  useCompositionGridGuide,
   useTikTokSafeZoneGuide,
   type CapCutToolItem,
+  type TimelineSnapGuideState,
 } from "./CapCutEditorShell";
+import {
+  ProFilmstripLayer,
+  ProTransitionDiamond,
+  ProWaveformCanvas,
+  type ProMinimapSegment,
+  type ProTimelineTrackDef,
+} from "./ProTimelineWidgets";
+import {
+  ProAudioMixerPanel,
+  ProBeforeAfterHandle,
+  ProBrandPresetsPanel,
+  ProColorGradingLab,
+  ProCompositionGridOverlay,
+  ProCoverPickerCard,
+  ProPreExportChecklist,
+} from "./ProEditorPanels";
+import {
+  applyPresetToClipColorGrade,
+  applyPresetToProEdit,
+  evaluateClipPreExportChecks,
+  type ProBrandStylePreset,
+} from "../../shared/pro-editor-presets";
+import { captureProCoverFrame } from "../pro-cover-generator";
+import {
+  computeClipSplitSourceTime,
+  extractWaveformPeaksFromAudioBuffer,
+  findMagneticSnapTarget,
+  synthesizeTextCadencePeaks,
+  type TimelineSnapCandidate,
+} from "../../shared/pro-timeline-utils";
 import {
   OverlayLayoutControls,
   StageOverlayDragLayer,
@@ -176,6 +208,29 @@ export interface ClipCapCutStudioProps {
   onToggleClipZone: (clip: LoadedDirectorClip) => void;
   onChangeClipShotTag: (clip: LoadedDirectorClip, nextTag: PhotoShotTag) => void;
   onMoveClip: (idx: number, dir: -1 | 1) => void;
+  onReorderClip?: (fromIdx: number, toIdx: number) => void;
+  onTrimClip?: (
+    clipIdx: number,
+    nextStartSec: number,
+    nextEndSec: number,
+    opts?: { recordUndo?: boolean },
+  ) => void;
+  onSplitClipAtTime?: (clipIdx: number, splitSrcSec: number) => void;
+  onDuplicateClip?: (clipIdx: number) => void;
+  onUpdateClipGradeOverride?: (
+    clipIdx: number,
+    override: LoadedDirectorClip["customGradeOverride"],
+  ) => void;
+  onApplyClipGradeToAll?: (clipIdx: number) => void;
+  onUpdateClipManualCrop?: (
+    clipIdx: number,
+    cropX: number | undefined,
+    cropY: number | undefined,
+  ) => void;
+  canUndo?: boolean;
+  canRedo?: boolean;
+  onUndo?: () => void;
+  onRedo?: () => void;
   onRemoveClip: (clipIndex: number) => void;
   onChangeClipSpeed: (clipIndex: number, speed: number | undefined) => void;
   onOpenClipTrim: (clipIndex: number) => void;
@@ -213,6 +268,7 @@ type ClipSheetId =
   | "clip_edit"
   | "clips"
   | "voice"
+  | "mixer"
   | "engine"
   | "style"
   | "car"
@@ -270,14 +326,46 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
   const [carSearch, setCarSearch] = useState<string>("");
   const [showRenderedMonitor, setShowRenderedMonitor] = useState<boolean>(false);
   const [showSafeZoneGuide, setShowSafeZoneGuide] = useTikTokSafeZoneGuide();
+  const [showGridGuide, setShowGridGuide] = useCompositionGridGuide();
+  const [compareBeforeAfter, setCompareBeforeAfter] = useState<boolean>(false);
+  const [compareSplitPct, setCompareSplitPct] = useState<number>(50);
+  const [capturedCover, setCapturedCover] = useState<{
+    dataUrl: string;
+    blob: Blob;
+    filename: string;
+  } | null>(null);
+  const [capturingCover, setCapturingCover] = useState<boolean>(false);
+  const [playbackRate, setPlaybackRate] = useState<number>(1);
+  const [videoTrackLocked, setVideoTrackLocked] = useState<boolean>(false);
+  const [voiceTrackMuted, setVoiceTrackMuted] = useState<boolean>(false);
+  const [engineTrackMuted, setEngineTrackMuted] = useState<boolean>(false);
+  const [clipTrimDrag, setClipTrimDrag] = useState<{
+    segIdx: number;
+    edge: "left" | "right";
+    durSec: number;
+    deltaSec: number;
+  } | null>(null);
+  const [clipReorderDrag, setClipReorderDrag] = useState<{
+    fromArrIdx: number;
+    targetInsertIdx: number;
+  } | null>(null);
 
   const stageVideoRef = useRef<HTMLVideoElement | null>(null);
   const activeClipUrlRef = useRef<{ clipId: string; url: string } | null>(null);
+  const activeTimelineDragCleanupRef = useRef<(() => void) | null>(null);
   const playheadRef = useRef<number>(0);
   const isPlayingRef = useRef<boolean>(false);
+  const playbackRateRef = useRef<number>(1);
   playheadRef.current = playheadSec;
   isPlayingRef.current = isPlaying;
+  playbackRateRef.current = playbackRate;
   const [activeClipVideoUrl, setActiveClipVideoUrl] = useState<string>("");
+
+  useEffect(() => {
+    return () => {
+      activeTimelineDragCleanupRef.current?.();
+    };
+  }, []);
 
   const includedClipsCount = useMemo(() => clips.filter((c) => c.included).length, [clips]);
   const totalDurSec = Math.max(0.5, timeline.totalDurationSec || 0.5);
@@ -384,21 +472,86 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
           } catch {}
         }
         try {
-          vid.playbackRate = Math.max(0.25, Math.min(3.0, ramp.instantaneousVelocity));
+          vid.playbackRate = Math.max(
+            0.25,
+            Math.min(4.0, ramp.instantaneousVelocity * playbackRateRef.current),
+          );
         } catch {}
       }
-      vid.muted = !activeSeg.hasHumanSpeech;
+      vid.muted = voiceTrackMuted || !activeSeg.hasHumanSpeech;
       if (isPlayingRef.current && vid.paused) {
         void vid.play().catch(() => {});
       }
     },
-    [activeSeg, activeClipVideoUrl, showRenderedMonitor, isOutroAtPlayhead, speedRampsEnabled],
+    [
+      activeSeg,
+      activeClipVideoUrl,
+      showRenderedMonitor,
+      isOutroAtPlayhead,
+      speedRampsEnabled,
+      playbackRate,
+      voiceTrackMuted,
+    ],
   );
 
   // Seek lightweight preview <video> to match playhead within active segment
   useEffect(() => {
     syncStageVideoToTime(false);
   }, [playheadSec, syncStageVideoToTime]);
+
+  // Live pixel-for-pixel ungraded Before/After canvas (draws active <video> frame with filter:none — 0 extra decoders!)
+  const beforeAfterCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  useEffect(() => {
+    if (!compareBeforeAfter || showRenderedMonitor || isOutroAtPlayhead) return;
+    let rafId = 0;
+    const paint = () => {
+      const canvas = beforeAfterCanvasRef.current;
+      const vid = stageVideoRef.current;
+      if (canvas && vid && vid.videoWidth > 0 && vid.videoHeight > 0) {
+        const targetW = 360;
+        const targetH = 640;
+        if (canvas.width !== targetW || canvas.height !== targetH) {
+          canvas.width = targetW;
+          canvas.height = targetH;
+        }
+        const ctx = canvas.getContext("2d");
+        if (ctx) {
+          ctx.clearRect(0, 0, targetW, targetH);
+          const vAspect = vid.videoWidth / vid.videoHeight;
+          const cAspect = targetW / targetH;
+          const cx = Math.max(0.08, Math.min(0.92, activeSeg?.cropXRatio ?? 0.5));
+          const cy = Math.max(0.12, Math.min(0.88, activeSeg?.cropYRatio ?? 0.52));
+          let sx = 0;
+          let sy = 0;
+          let sw = vid.videoWidth;
+          let sh = vid.videoHeight;
+          if (vAspect > cAspect) {
+            sw = vid.videoHeight * cAspect;
+            sx = Math.max(0, Math.min(vid.videoWidth - sw, cx * vid.videoWidth - sw / 2));
+          } else {
+            sh = vid.videoWidth / cAspect;
+            sy = Math.max(0, Math.min(vid.videoHeight - sh, cy * vid.videoHeight - sh / 2));
+          }
+          try {
+            ctx.drawImage(vid, sx, sy, sw, sh, 0, 0, targetW, targetH);
+          } catch {}
+        }
+      }
+      if (isPlayingRef.current) {
+        rafId = window.requestAnimationFrame(paint);
+      }
+    };
+    paint();
+    const vid = stageVideoRef.current;
+    const onSeeked = () => paint();
+    vid?.addEventListener("seeked", onSeeked);
+    vid?.addEventListener("loadeddata", onSeeked);
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      vid?.removeEventListener("seeked", onSeeked);
+      vid?.removeEventListener("loadeddata", onSeeked);
+    };
+  }, [compareBeforeAfter, showRenderedMonitor, isOutroAtPlayhead, playheadSec, isPlaying, activeSeg, activeClipVideoUrl]);
 
   // Smooth rAF playback across all timeline segments (auto-resuming across clip transitions!)
   useEffect(() => {
@@ -414,7 +567,7 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
         vid.pause();
       } catch {}
     } else if (vid && activeClipVideoUrl) {
-      vid.muted = !activeSeg?.hasHumanSpeech;
+      vid.muted = voiceTrackMuted || !activeSeg?.hasHumanSpeech;
       void vid.play().catch(() => {});
     }
     let rafId = 0;
@@ -427,7 +580,7 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
         setIsPlaying(false);
         return;
       }
-      const dt = Math.min(0.08, Math.max(0, (now - lastTs) / 1000));
+      const dt = Math.min(0.08, Math.max(0, (now - lastTs) / 1000)) * playbackRateRef.current;
       lastTs = now;
       const next = playheadRef.current + dt;
       if (next >= totalDurSec) {
@@ -553,7 +706,40 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
       .slice(0, 50);
   }, [inventory, carSearch]);
 
-  // Primary Bottom Bar (CapCut clean 6-icon strip)
+  const handleCaptureClipCover = async () => {
+    if (capturingCover) return;
+    setCapturingCover(true);
+    try {
+      const res = await captureProCoverFrame({
+        mediaEl: stageVideoRef.current,
+        cssFilter: cssGrade.filter,
+        carTitle: customTitle || selectedCar?.title || IS_AUTO_DEALER.name,
+        priceText: leasingQuote?.priceBadgeText || selectedCar?.priceText || undefined,
+        leasingLine: leasingQuote?.hasPrice
+          ? `20%: ${leasingQuote.downPaymentValueText} • ${leasingQuote.monthlyValueText}`
+          : undefined,
+        zoneLabel: activeClip
+          ? formatShortZoneBadge(activeClip.zone || "exterior", activeClip.shotTag, activeClip.exactBadgeBg)
+          : undefined,
+        cropXRatio: activeSeg?.cropXRatio ?? 0.5,
+        cropYRatio: activeSeg?.cropYRatio ?? 0.52,
+        aspect: "9:16",
+      });
+      if (res) setCapturedCover(res);
+    } finally {
+      setCapturingCover(false);
+    }
+  };
+
+  const handleApplyBrandPreset = (preset: ProBrandStylePreset) => {
+    props.onSetColorGrade((cur) => applyPresetToClipColorGrade(cur, preset));
+    props.onSetProEdit((cur) => applyPresetToProEdit(cur, preset));
+    if (typeof preset.speedRampsEnabled === "boolean") {
+      props.onSetSpeedRampsEnabled(preset.speedRampsEnabled);
+    }
+  };
+
+  // Primary Bottom Bar (CapCut Pro 7-icon strip with Audio Mixer)
   const primaryTools: CapCutToolItem[] = [
     {
       id: "clips",
@@ -566,6 +752,11 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
       id: "voice",
       label: "Глас",
       icon: <Mic size={19} />,
+    },
+    {
+      id: "mixer",
+      label: "Миксер",
+      icon: <Volume2 size={19} />,
     },
     {
       id: "engine",
@@ -603,10 +794,20 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
         },
         {
           id: "ctx_edit",
-          label: "Скорост",
+          label: "Инспектор",
           icon: <Sliders size={19} />,
           onClick: () => setActiveSheet("clip_edit"),
         },
+        ...(props.onDuplicateClip
+          ? [
+              {
+                id: "ctx_dup",
+                label: "Дублирай",
+                icon: <Copy size={19} />,
+                onClick: () => props.onDuplicateClip?.(selectedClip.clipIndex),
+              },
+            ]
+          : []),
         {
           id: "ctx_zone",
           label: selectedClip.zone === "interior" ? "Интериор" : "Екстериор",
@@ -647,13 +848,14 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
     : null;
 
   const sheetTitleMap: Record<Exclude<ClipSheetId, null>, string> = {
-    clip_edit: selectedClip ? `Клип #${selectedClip.clipIndex + 1} — Скорост & Тип` : "Настройки на клипа",
+    clip_edit: selectedClip ? `Клип #${selectedClip.clipIndex + 1} — Pro Инспектор` : "Настройки на клипа",
     clips: `Видео клипове (${includedClipsCount}/${clips.length})`,
     voice: "БГ Диктор & Текст",
+    mixer: "Pro Аудио Миксер (Глас & Двигател)",
     engine: "Звук на двигателя FX",
-    style: "Цветове, Стабилизация & Елементи",
+    style: "Цветове (Pro Lab), Шаблони & FX",
     car: `Кола от IS AUTO (${inventory.length})`,
-    export: "Експорт 1080×1920 MP4",
+    export: "Експорт 1080×1920 MP4 & Корица",
   };
 
   // Status banner
@@ -1144,6 +1346,23 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
             )}
           </div>
         )}
+        {compareBeforeAfter && !showRenderedMonitor && activeClip && !isOutroAtPlayhead && (
+          <>
+            <canvas
+              ref={beforeAfterCanvasRef}
+              aria-hidden="true"
+              className="cc-pro-ba-raw-layer"
+              style={{
+                clipPath: `inset(0 ${100 - compareSplitPct}% 0 0)`,
+              }}
+            />
+            <ProBeforeAfterHandle
+              splitPct={compareSplitPct}
+              onChangeSplitPct={setCompareSplitPct}
+            />
+          </>
+        )}
+        {showGridGuide && <ProCompositionGridOverlay />}
         {(showSafeZoneGuide || dragLayoutMode) && <TikTokSafeZoneOverlay />}
         <StageOverlayDragLayer
           active={dragLayoutMode && !showRenderedMonitor && clips.length > 0 && !isOutroAtPlayhead}
@@ -1164,6 +1383,26 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
           title="Мести с пръст или мишка колата, писанията, цените и субтитрите"
         >
           ✋ {dragLayoutMode ? "Готово" : "Позиции"}
+        </button>
+      )}
+      {includedClipsCount > 0 && !showRenderedMonitor && (
+        <button
+          type="button"
+          className={`cc-stage-chip ${compareBeforeAfter ? "active" : ""}`}
+          onClick={() => setCompareBeforeAfter((v) => !v)}
+          title="Сравни на живо Оригинал ↔ Кино цвят"
+        >
+          ◐ Сравни
+        </button>
+      )}
+      {includedClipsCount > 0 && (
+        <button
+          type="button"
+          className={`cc-stage-chip ${showGridGuide ? "active" : ""}`}
+          onClick={() => setShowGridGuide((v) => !v)}
+          title="Композиционна решетка 3×3 (Rule of Thirds)"
+        >
+          ⊞ 3×3
         </button>
       )}
       {includedClipsCount > 0 && (
@@ -1198,24 +1437,469 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
     </>
   );
 
-  // CapCut Multi-Track Filmstrip Timeline
+  // Pro NLE Timeline Computed Data: Waveforms, Subtitle Phrase Blocks, Split Eligibility, Track Headers & Minimap
+  const engineWaveformPeaks = useMemo(
+    () => extractWaveformPeaksFromAudioBuffer(carSoundRawBuffer, 260),
+    [carSoundRawBuffer],
+  );
+
+  const narratorCadencePeaks = useMemo(
+    () => synthesizeTextCadencePeaks(voiceoverText, 160),
+    [voiceoverText],
+  );
+
+  const hasEngineTrack = Boolean(timeline.carSoundSchedule && carSoundRawBuffer);
+  const hasVoiceTrack = Boolean(
+    voiceConfig.mode !== "human_only" &&
+      voiceConfig.aiVoiceChoice !== "none" &&
+      timeline.narratorStartSec !== null,
+  );
+
+  const clipSubtitleBlocks = useMemo(() => {
+    const blocks: Array<{
+      id: string;
+      startSec: number;
+      endSec: number;
+      text: string;
+      indexLabel: string;
+    }> = [];
+    if (!hasVoiceTrack) return blocks;
+
+    // Prefer per-segment narrationText when Shot Plan / synced narration exists
+    const segsWithText = timeline.segments.filter(
+      (s) => !s.isEngineIntroCover && s.narrationText && s.narrationText.trim().length > 0,
+    );
+    if (segsWithText.length > 0) {
+      segsWithText.forEach((s, i) => {
+        blocks.push({
+          id: `seg_txt_${s.clipId}_${i}`,
+          startSec: s.outStart,
+          endSec: s.outEnd,
+          text: s.narrationText!.trim(),
+          indexLabel: `Т${i + 1}`,
+        });
+      });
+      return blocks;
+    }
+
+    // Fallback: split full voiceover into readable timeline phrases across [narratorStartSec..bodyDurSec]
+    const fullText = voiceoverText.trim();
+    const startAt = Math.max(0, timeline.narratorStartSec ?? 0);
+    const span = Math.max(0.8, bodyDurSec - startAt);
+    if (!fullText) {
+      blocks.push({
+        id: "empty_vo",
+        startSec: startAt,
+        endSec: Math.max(startAt + 1.5, bodyDurSec),
+        text: "Натисни, за да добавиш дикторски текст",
+        indexLabel: "🎙️ БГ",
+      });
+      return blocks;
+    }
+    const rawClauses = fullText
+      .split(/(?<=[.!?,;])\s+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const clauses = rawClauses.length > 0 ? rawClauses : [fullText];
+    const totalChars = Math.max(1, clauses.reduce((acc, c) => acc + c.length, 0));
+    let cursor = startAt;
+    clauses.forEach((clause, idx) => {
+      const share = (clause.length / totalChars) * span;
+      const end = idx === clauses.length - 1 ? bodyDurSec : Math.min(bodyDurSec, cursor + Math.max(0.4, share));
+      blocks.push({
+        id: `vo_clause_${idx}`,
+        startSec: cursor,
+        endSec: Math.max(cursor + 0.25, end),
+        text: clause,
+        indexLabel: `Т${idx + 1}`,
+      });
+      cursor = end;
+    });
+    return blocks;
+  }, [hasVoiceTrack, timeline.segments, timeline.narratorStartSec, voiceoverText, bodyDurSec]);
+
+  const splitCandidate = useMemo(() => {
+    if (!props.onSplitClipAtTime || videoTrackLocked || isOutroAtPlayhead || !activeSeg) return null;
+    const clip = clips.find((c) => c.clipIndex === activeSeg.clipIndex);
+    if (!clip) return null;
+    const splitSrc = computeClipSplitSourceTime({
+      playheadSec,
+      segOutStart: activeSeg.outStart,
+      segOutEnd: activeSeg.outEnd,
+      srcStart: activeSeg.startSec,
+      srcEnd: activeSeg.endSec,
+      minFragmentSec: 0.35,
+    });
+    if (splitSrc === null) return null;
+    return { clipIndex: clip.clipIndex, splitSrcSec: splitSrc };
+  }, [props.onSplitClipAtTime, videoTrackLocked, isOutroAtPlayhead, activeSeg, clips, playheadSec]);
+
+  const handleSplitPlayheadClip = useCallback(() => {
+    if (!splitCandidate || !props.onSplitClipAtTime) return;
+    setIsPlaying(false);
+    props.onSplitClipAtTime(splitCandidate.clipIndex, splitCandidate.splitSrcSec);
+  }, [splitCandidate, props.onSplitClipAtTime]);
+
+  const activeTransitionLabel = useMemo(() => {
+    const packId: ProTransitionPackId = proEdit.transitionPack || "pro_auto";
+    return PRO_TRANSITION_PACK_SPECS[packId]?.nameBg || "Кино преход";
+  }, [proEdit.transitionPack]);
+
+  const clipTrackDefs = useMemo<ProTimelineTrackDef[]>(() => {
+    const list: ProTimelineTrackDef[] = [
+      {
+        id: "v1",
+        badge: "V1",
+        label: "Видео",
+        kind: "video",
+        heightPx: 62,
+        locked: videoTrackLocked,
+        onToggleLock: () => setVideoTrackLocked((v) => !v),
+      },
+    ];
+    if (hasVoiceTrack) {
+      list.push({
+        id: "t1",
+        badge: "T",
+        label: "Текст",
+        kind: "subtitle",
+        heightPx: 34,
+        muted: !subtitlesEnabled,
+        onToggleMute: () => props.onSetSubtitlesEnabled(!subtitlesEnabled),
+      });
+      list.push({
+        id: "a1",
+        badge: "A1",
+        label: "Глас",
+        kind: "audio",
+        heightPx: 30,
+        muted: voiceTrackMuted,
+        onToggleMute: () => setVoiceTrackMuted((v) => !v),
+      });
+    }
+    if (hasEngineTrack) {
+      list.push({
+        id: "a2",
+        badge: "A2",
+        label: "Двигател",
+        kind: "engine",
+        heightPx: 32,
+        muted: engineTrackMuted || !carSoundConfig.enabled,
+        onToggleMute: () => {
+          setEngineTrackMuted((v) => !v);
+          props.onSetCarSoundConfig((prev) => ({ ...prev, enabled: !prev.enabled }));
+        },
+      });
+    }
+    return list;
+  }, [
+    videoTrackLocked,
+    hasVoiceTrack,
+    hasEngineTrack,
+    subtitlesEnabled,
+    voiceTrackMuted,
+    engineTrackMuted,
+    carSoundConfig.enabled,
+    props.onSetSubtitlesEnabled,
+    props.onSetCarSoundConfig,
+  ]);
+
+  const clipMinimapSegments = useMemo<ProMinimapSegment[]>(() => {
+    const segs: ProMinimapSegment[] = timeline.segments.map((seg, idx) => {
+      const clip = clips.find((c) => c.clipIndex === seg.clipIndex);
+      return {
+        startSec: seg.outStart,
+        endSec: seg.outEnd,
+        color: clip?.zone === "interior" ? "#38bdf8" : "#e2e8f0",
+        selected: selectedSegIdx === idx,
+      };
+    });
+    if (outroEnabled && timeline.outroDurationSec > 0.05) {
+      segs.push({
+        startSec: bodyDurSec,
+        endSec: totalDurSec,
+        color: "#e62e3d",
+      });
+    }
+    return segs;
+  }, [timeline.segments, clips, selectedSegIdx, outroEnabled, timeline.outroDurationSec, bodyDurSec, totalDurSec]);
+
+  const startClipEdgeTrim = (
+    e: React.PointerEvent<HTMLDivElement>,
+    segIdx: number,
+    edge: "left" | "right",
+    pxPerSec: number,
+    snapEnabled: boolean,
+    markers: Array<{ sec: number; label: string }>,
+    setDragLock: (locked: boolean) => void,
+    setSnapGuide: (guide: TimelineSnapGuideState | null) => void,
+  ) => {
+    if (videoTrackLocked || !props.onTrimClip) return;
+    const seg = timeline.segments[segIdx];
+    const clip = seg ? clips.find((c) => c.clipIndex === seg.clipIndex) : null;
+    if (!seg || !clip) return;
+
+    e.stopPropagation();
+    e.preventDefault();
+    setIsPlaying(false);
+    activeTimelineDragCleanupRef.current?.();
+
+    const startClientX = e.clientX;
+    const speed = Math.max(0.25, seg.speed || clip.customSpeed || 1);
+    const origSrcStart = Math.max(0, clip.trimStartSec ?? seg.startSec);
+    const origSrcEnd = Math.min(
+      clip.duration,
+      clip.trimEndSec > origSrcStart + 0.1 ? clip.trimEndSec : seg.endSec,
+    );
+    const origOutEdge = edge === "left" ? seg.outStart : seg.outEnd;
+    let recordedUndo = false;
+
+    const snapCandidates: TimelineSnapCandidate[] = [
+      { sec: playheadRef.current, kind: "playhead", label: "Игла" },
+      ...markers.map((m) => ({ sec: m.sec, kind: "marker" as const, label: m.label })),
+    ];
+    if (timeline.narratorStartSec !== null) {
+      snapCandidates.push({ sec: timeline.narratorStartSec, kind: "cut", label: "Диктор" });
+    }
+    if (timeline.carSoundSchedule) {
+      snapCandidates.push({ sec: timeline.carSoundSchedule.outEnd, kind: "cut", label: "Двигател" });
+    }
+
+    setDragLock(true);
+    setClipTrimDrag({
+      segIdx,
+      edge,
+      durSec: (origSrcEnd - origSrcStart) / speed,
+      deltaSec: 0,
+    });
+
+    const onMove = (ev: PointerEvent) => {
+      const dxPx = ev.clientX - startClientX;
+      const rawOutDeltaSec = dxPx / Math.max(14, pxPerSec);
+      const rawOutEdge = origOutEdge + rawOutDeltaSec;
+      const snapRes = findMagneticSnapTarget(rawOutEdge, snapCandidates, pxPerSec, {
+        enabled: snapEnabled,
+        thresholdPx: 9,
+      });
+      const outDeltaSec = snapRes.snapped ? snapRes.sec - origOutEdge : rawOutDeltaSec;
+      const srcDeltaSec = outDeltaSec * speed;
+
+      let nextSrcStart = origSrcStart;
+      let nextSrcEnd = origSrcEnd;
+      if (edge === "left") {
+        nextSrcStart = Number(
+          Math.max(0, Math.min(origSrcEnd - 0.35, origSrcStart + srcDeltaSec)).toFixed(2),
+        );
+      } else {
+        nextSrcEnd = Number(
+          Math.max(origSrcStart + 0.35, Math.min(clip.duration, origSrcEnd + srcDeltaSec)).toFixed(2),
+        );
+      }
+
+      setSnapGuide(snapRes.snapped && snapRes.targetSec !== null ? { sec: snapRes.targetSec, label: snapRes.label } : null);
+      setClipTrimDrag({
+        segIdx,
+        edge,
+        durSec: Math.max(0.1, (nextSrcEnd - nextSrcStart) / speed),
+        deltaSec: edge === "left" ? nextSrcStart - origSrcStart : nextSrcEnd - origSrcEnd,
+      });
+      props.onTrimClip?.(clip.clipIndex, nextSrcStart, nextSrcEnd, { recordUndo: !recordedUndo });
+      recordedUndo = true;
+    };
+
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", cleanup);
+      window.removeEventListener("pointercancel", cleanup);
+      setDragLock(false);
+      setSnapGuide(null);
+      setClipTrimDrag(null);
+      activeTimelineDragCleanupRef.current = null;
+    };
+
+    activeTimelineDragCleanupRef.current = cleanup;
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", cleanup);
+    window.addEventListener("pointercancel", cleanup);
+  };
+
+  const startClipBlockPointerDown = (
+    e: React.PointerEvent<HTMLDivElement>,
+    segIdx: number,
+    clipArrIdx: number,
+    pxPerSec: number,
+    setDragLock: (locked: boolean) => void,
+  ) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    const seg = timeline.segments[segIdx];
+    if (!seg) return;
+
+    const isTouch = e.pointerType !== "mouse";
+    if (!isTouch) {
+      e.stopPropagation();
+    }
+
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let draggingReorder = false;
+    let movedBeforeLongPress = false;
+    let touchLongPressArmed = false;
+    let latestTargetIdx = clipArrIdx;
+    let latestTargetSegIdx = segIdx;
+    let longPressTimer: number | null = null;
+
+    const selectAndSeek = () => {
+      setIsPlaying(false);
+      setSelectedSegIdx(segIdx);
+      const nextT = seg.outStart + 0.04;
+      playheadRef.current = nextT;
+      setPlayheadSec(nextT);
+    };
+
+    if (videoTrackLocked || !props.onReorderClip || clips.length < 2 || clipArrIdx < 0) {
+      if (!isTouch) {
+        selectAndSeek();
+        return;
+      }
+      // On touch, only select on clean tap (don't block native horizontal scroll!)
+      const onTouchUp = (ev: PointerEvent) => {
+        window.removeEventListener("pointerup", onTouchUp);
+        window.removeEventListener("pointercancel", onTouchCancel);
+        if (Math.hypot(ev.clientX - startX, ev.clientY - startY) < 8) {
+          selectAndSeek();
+        }
+      };
+      const onTouchCancel = () => {
+        window.removeEventListener("pointerup", onTouchUp);
+        window.removeEventListener("pointercancel", onTouchCancel);
+      };
+      window.addEventListener("pointerup", onTouchUp);
+      window.addEventListener("pointercancel", onTouchCancel);
+      return;
+    }
+
+    activeTimelineDragCleanupRef.current?.();
+
+    if (isTouch) {
+      longPressTimer = window.setTimeout(() => {
+        longPressTimer = null;
+        if (!movedBeforeLongPress) {
+          touchLongPressArmed = true;
+          draggingReorder = true;
+          setIsPlaying(false);
+          setDragLock(true);
+          setClipReorderDrag({ fromArrIdx: clipArrIdx, targetInsertIdx: clipArrIdx });
+        }
+      }, 280);
+    }
+
+    const onMove = (ev: PointerEvent) => {
+      const dx = ev.clientX - startX;
+      const dy = ev.clientY - startY;
+      if (!draggingReorder) {
+        if (isTouch) {
+          if (Math.hypot(dx, dy) > 8) {
+            movedBeforeLongPress = true;
+            if (longPressTimer !== null) {
+              window.clearTimeout(longPressTimer);
+              longPressTimer = null;
+            }
+          }
+          return;
+        }
+        if (Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy) * 1.1) {
+          draggingReorder = true;
+          setIsPlaying(false);
+          setDragLock(true);
+          setClipReorderDrag({ fromArrIdx: clipArrIdx, targetInsertIdx: clipArrIdx });
+        } else {
+          return;
+        }
+      }
+      if (isTouch && !touchLongPressArmed) return;
+
+      // Compute insertion index based on timeline segment midpoints
+      const approxSec = seg.outStart + (seg.outEnd - seg.outStart) / 2 + dx / Math.max(16, pxPerSec);
+      let insertAt = timeline.segments.length - 1;
+      for (let i = 0; i < timeline.segments.length; i++) {
+        const s = timeline.segments[i];
+        const mid = (s.outStart + s.outEnd) / 2;
+        if (approxSec < mid) {
+          insertAt = i;
+          break;
+        }
+      }
+      latestTargetSegIdx = insertAt;
+      const targetSegClip = timeline.segments[insertAt];
+      const mappedArrIdx = targetSegClip
+        ? clips.findIndex((c) => c.clipIndex === targetSegClip.clipIndex)
+        : clipArrIdx;
+      latestTargetIdx = mappedArrIdx >= 0 ? mappedArrIdx : clipArrIdx;
+      setClipReorderDrag({ fromArrIdx: clipArrIdx, targetInsertIdx: latestTargetIdx });
+    };
+
+    const cleanup = () => {
+      if (longPressTimer !== null) {
+        window.clearTimeout(longPressTimer);
+        longPressTimer = null;
+      }
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      activeTimelineDragCleanupRef.current = null;
+      setDragLock(false);
+      setClipReorderDrag(null);
+    };
+
+    const onCancel = () => cleanup();
+
+    const onUp = () => {
+      const wasReorder = draggingReorder;
+      const wasScrolled = movedBeforeLongPress;
+      const dest = latestTargetIdx;
+      const destSegIdx = latestTargetSegIdx;
+      cleanup();
+      if (wasReorder) {
+        if (dest !== clipArrIdx) {
+          props.onReorderClip?.(clipArrIdx, dest);
+          setSelectedSegIdx(destSegIdx);
+        }
+      } else if (!wasScrolled) {
+        selectAndSeek();
+      }
+    };
+
+    activeTimelineDragCleanupRef.current = cleanup;
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+  };
+
+  // CapCut Pro Multi-Track Filmstrip & Waveform Timeline
   const timelineNode =
     timeline.segments.length > 0 ? (
       <CapCutCenterTimeline
         durationSec={totalDurSec}
         currentTimeSec={playheadSec}
         isPlaying={isPlaying}
-        onSeek={(t) => {
-          setIsPlaying(false);
+        fps={targetFps}
+        tracks={clipTrackDefs}
+        minimapSegments={clipMinimapSegments}
+        onSplitAtPlayhead={props.onSplitClipAtTime ? handleSplitPlayheadClip : undefined}
+        canSplitAtPlayhead={Boolean(splitCandidate)}
+        splitTitle="Раздели клипа точно под иглата (S)"
+        onSeek={(t, opts) => {
+          if (!opts?.keepPlaying) {
+            setIsPlaying(false);
+          }
           playheadRef.current = t;
           setPlayheadSec(t);
         }}
-        timelineKey={`clips_${clips.length}`}
+        timelineKey={selectedCar?.id || "clip_director"}
         onEmptyTrackTap={() => setSelectedSegIdx(null)}
         headerLeft={
-          <span>
-            <strong style={{ color: "#fff" }}>{timeline.segments.length}</strong> кадъра • Докосни клип за
-            рязане/скорост
+          <span className="cc-pro-tl-count">
+            <strong style={{ color: "#fff" }}>{timeline.segments.length}</strong> клипа
           </span>
         }
         headerRight={
@@ -1232,12 +1916,13 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
           ) : null
         }
       >
-        {({ halfW, pxPerSec }) => (
+        {({ halfW, pxPerSec, snapEnabled, markers, setDragLock, setSnapGuide }) => (
           <>
-            {/* Track 1: Video Clip Filmstrip + Optional Outro Block + CapCut '+' Tile */}
-            <div className="cc-track-row main-media">
+            {/* Track 1 (V1): Video Clip Filmstrip + Direct Trim Handles + Transition Diamonds + Outro + '+' Tile */}
+            <div className={`cc-track-row main-media ${videoTrackLocked ? "is-locked-track" : ""}`}>
               {timeline.segments.map((seg, idx) => {
                 const clip = clips.find((c) => c.clipIndex === seg.clipIndex);
+                const clipArrIdx = clip ? clips.findIndex((c) => c.clipId === clip.clipId) : -1;
                 const left = halfW + seg.outStart * pxPerSec;
                 const dur = Math.max(0.05, seg.outEnd - seg.outStart);
                 const nextStart =
@@ -1246,6 +1931,12 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
                 const width = Math.min(maxNonOverlapPx, Math.max(10, dur * pxPerSec - 2));
                 const isSelected = selectedSegIdx === idx;
                 const isActiveNow = !isOutroAtPlayhead && activeSegIndex === idx;
+                const isDraggingThisReorder =
+                  clipReorderDrag !== null && clipReorderDrag.fromArrIdx === clipArrIdx;
+                const showDropBefore =
+                  clipReorderDrag !== null &&
+                  clipReorderDrag.targetInsertIdx === clipArrIdx &&
+                  clipReorderDrag.fromArrIdx !== clipArrIdx;
                 const shortLbl = clip
                   ? formatShortZoneBadge(clip.zone || "exterior", clip.shotTag, clip.exactBadgeBg).replace(
                       /^(?:ЕКСТЕРИОР|ИНТЕРИОР)\s*•\s*/i,
@@ -1253,49 +1944,142 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
                     )
                   : `Клип ${seg.clipIndex + 1}`;
                 const speedVal = seg.speed || 1;
+                const hasSpeedRamp = speedRampsEnabled || Math.abs(speedVal - 1) > 0.05;
+                const trimDelta = clipTrimDrag?.segIdx === idx ? clipTrimDrag : null;
 
                 return (
-                  <div
-                    key={`${seg.clipId}_${idx}`}
-                    data-capcut-interactive="true"
-                    className={[
-                      "cc-clip-block",
-                      `zone-${clip?.zone || "exterior"}`,
-                      isActiveNow ? "is-active-now" : "",
-                      isSelected ? "is-selected" : "",
-                    ]
-                      .filter(Boolean)
-                      .join(" ")}
-                    style={{ left, width }}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setIsPlaying(false);
-                      setSelectedSegIdx(idx);
-                      const nextT = seg.outStart + 0.04;
-                      playheadRef.current = nextT;
-                      setPlayheadSec(nextT);
-                    }}
-                  >
-                    <div className="cc-clip-inner">
-                      {clip?.thumbDataUrl && (
-                        <img src={clip.thumbDataUrl} alt={shortLbl} className="cc-clip-bg" />
-                      )}
-                      <div className="cc-clip-scrim" />
-                      <div className="cc-clip-top">
-                        <span>
-                          К{seg.clipIndex + 1}
-                          {width >= 68 && Math.abs(speedVal - 1) > 0.05 ? ` • ${speedVal.toFixed(1)}×` : ""}
-                        </span>
-                        {width >= 52 && <span className="cc-clip-dur">{dur.toFixed(1)}s</span>}
-                      </div>
-                      {width >= 38 && (
-                        <div className="cc-clip-bottom">
-                          {clip?.zone === "interior" ? "🛋️ " : "☀ "}
-                          {shortLbl}
+                  <React.Fragment key={`${seg.clipId}_${idx}`}>
+                    {showDropBefore && (
+                      <div className="cc-pro-reorder-indicator" style={{ left: left - 2 }} />
+                    )}
+
+                    <div
+                      data-capcut-interactive="true"
+                      className={[
+                        "cc-clip-block",
+                        `zone-${clip?.zone || "exterior"}`,
+                        isActiveNow ? "is-active-now" : "",
+                        isSelected ? "is-selected" : "",
+                        isDraggingThisReorder ? "is-reordering" : "",
+                      ]
+                        .filter(Boolean)
+                        .join(" ")}
+                      style={{ left, width }}
+                      onPointerDown={(e) =>
+                        startClipBlockPointerDown(e, idx, clipArrIdx, pxPerSec, setDragLock)
+                      }
+                    >
+                      <div className="cc-clip-inner">
+                        <ProFilmstripLayer
+                          frames={clip?.keyframeAssets || []}
+                          fallbackThumb={clip?.thumbDataUrl}
+                          srcStart={seg.startSec}
+                          srcEnd={seg.endSec}
+                          widthPx={width}
+                          alt={shortLbl}
+                        />
+                        <div className="cc-clip-scrim" />
+
+                        {hasSpeedRamp && width >= 42 && (
+                          <svg
+                            className="cc-pro-speed-curve"
+                            viewBox="0 0 100 18"
+                            preserveAspectRatio="none"
+                            aria-hidden="true"
+                          >
+                            <path
+                              d="M 2 14 C 22 14, 34 4, 50 4 C 66 4, 78 14, 98 14"
+                              fill="none"
+                              stroke="rgba(251, 191, 36, 0.85)"
+                              strokeWidth="1.8"
+                            />
+                          </svg>
+                        )}
+
+                        <div className="cc-clip-top">
+                          <span>
+                            К{seg.clipIndex + 1}
+                            {width >= 66 && Math.abs(speedVal - 1) > 0.05
+                              ? ` • ${speedVal.toFixed(1)}×`
+                              : ""}
+                          </span>
+                          {width >= 50 && <span className="cc-clip-dur">{dur.toFixed(1)}s</span>}
                         </div>
+                        {width >= 38 && (
+                          <div className="cc-clip-bottom">
+                            {clip?.zone === "interior" ? "🛋️ " : "☀ "}
+                            {shortLbl}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Direct Left & Right Pro Trim Handles when selected */}
+                      {isSelected && !videoTrackLocked && props.onTrimClip && (
+                        <>
+                          <div
+                            data-capcut-interactive="true"
+                            className={`cc-trim-handle left ${trimDelta?.edge === "left" ? "dragging" : ""}`}
+                            onPointerDown={(e) =>
+                              startClipEdgeTrim(
+                                e,
+                                idx,
+                                "left",
+                                pxPerSec,
+                                snapEnabled,
+                                markers,
+                                setDragLock,
+                                setSnapGuide,
+                              )
+                            }
+                            onClick={(e) => e.stopPropagation()}
+                            title="Плъзни за изрязване началото на клипа"
+                          >
+                            {trimDelta?.edge === "left" && (
+                              <span className="cc-drag-pill">
+                                {trimDelta.durSec.toFixed(2)}s ({trimDelta.deltaSec >= 0 ? "+" : ""}
+                                {trimDelta.deltaSec.toFixed(2)}s)
+                              </span>
+                            )}
+                          </div>
+                          <div
+                            data-capcut-interactive="true"
+                            className={`cc-trim-handle right ${trimDelta?.edge === "right" ? "dragging" : ""}`}
+                            onPointerDown={(e) =>
+                              startClipEdgeTrim(
+                                e,
+                                idx,
+                                "right",
+                                pxPerSec,
+                                snapEnabled,
+                                markers,
+                                setDragLock,
+                                setSnapGuide,
+                              )
+                            }
+                            onClick={(e) => e.stopPropagation()}
+                            title="Плъзни за изрязване края на клипа"
+                          >
+                            {trimDelta?.edge === "right" && (
+                              <span className="cc-drag-pill">
+                                {trimDelta.durSec.toFixed(2)}s ({trimDelta.deltaSec >= 0 ? "+" : ""}
+                                {trimDelta.deltaSec.toFixed(2)}s)
+                              </span>
+                            )}
+                          </div>
+                        </>
                       )}
                     </div>
-                  </div>
+
+                    {/* Interactive Transition Diamond between consecutive clips */}
+                    {idx + 1 < timeline.segments.length && width >= 26 && (
+                      <ProTransitionDiamond
+                        leftPx={halfW + timeline.segments[idx + 1].outStart * pxPerSec}
+                        label={activeTransitionLabel}
+                        active={activeSheet === "style"}
+                        onClick={() => setActiveSheet("style")}
+                      />
+                    )}
+                  </React.Fragment>
                 );
               })}
 
@@ -1340,53 +2124,125 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
               </button>
             </div>
 
-            {/* Track 2: Engine Sound + Bulgarian Narrator / Shot Plan */}
-            <div className="cc-track-row audio-track">
-              {timeline.carSoundSchedule && carSoundRawBuffer && (
+            {/* Track 2 (T): Segmented Bulgarian Subtitles / Narration Clauses */}
+            {hasVoiceTrack && (
+              <div
+                className={`cc-track-row sub-track compact ${!subtitlesEnabled ? "is-muted-track" : ""}`}
+              >
+                {clipSubtitleBlocks.map((blk, bIdx) => {
+                  const left = halfW + blk.startSec * pxPerSec;
+                  const nextStart =
+                    bIdx + 1 < clipSubtitleBlocks.length
+                      ? clipSubtitleBlocks[bIdx + 1].startSec
+                      : blk.endSec;
+                  const rawW = Math.max(12, (blk.endSec - blk.startSec) * pxPerSec - 2);
+                  const maxW = Math.max(12, (nextStart - blk.startSec) * pxPerSec - 2);
+                  const width = Math.min(maxW, rawW);
+                  const isNow = playheadSec >= blk.startSec && playheadSec < blk.endSec;
+                  return (
+                    <div
+                      key={blk.id}
+                      data-capcut-interactive="true"
+                      className={`cc-sub-block ${isNow ? "is-active-now" : ""}`}
+                      style={{ left, width, top: 2, bottom: 2, padding: width < 38 ? "0 4px" : "0 7px" }}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setIsPlaying(false);
+                        playheadRef.current = blk.startSec + 0.02;
+                        setPlayheadSec(blk.startSec + 0.02);
+                        setActiveSheet("voice");
+                      }}
+                      title={blk.text}
+                    >
+                      <span className="cc-sub-idx">{blk.indexLabel}</span>
+                      {width >= 44 && <span className="cc-sub-text">{blk.text}</span>}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Track 3 (A1): Bulgarian Narrator Audio Waveform Envelope */}
+            {hasVoiceTrack && timeline.narratorStartSec !== null && (
+              <div className={`cc-track-row audio-track ${voiceTrackMuted ? "is-muted-track" : ""}`}>
                 <div
                   data-capcut-interactive="true"
-                  className="cc-engine-block"
+                  className="cc-wave-track-box is-clickable"
+                  style={{
+                    left: halfW + timeline.narratorStartSec * pxPerSec,
+                    width: Math.max(
+                      64,
+                      Math.max(1.0, bodyDurSec - timeline.narratorStartSec) * pxPerSec,
+                    ),
+                  }}
+                  onClick={() => setActiveSheet("voice")}
+                  title="БГ Диктор — кликни за редакция на гласа и текста"
+                >
+                  <ProWaveformCanvas
+                    peaks={narratorCadencePeaks}
+                    durationSec={Math.max(1.0, bodyDurSec - timeline.narratorStartSec)}
+                    widthPx={Math.max(
+                      64,
+                      Math.round(Math.max(1.0, bodyDurSec - timeline.narratorStartSec) * pxPerSec),
+                    )}
+                    heightPx={28}
+                    accent="emerald"
+                    isEstimated
+                    muted={voiceTrackMuted}
+                  />
+                  <span className="cc-pro-wave-tag">🎙️ БГ Глас</span>
+                </div>
+              </div>
+            )}
+
+            {/* Track 4 (A2): Real Decoded Car Engine Sound Waveform */}
+            {hasEngineTrack && timeline.carSoundSchedule && (
+              <div
+                className={`cc-track-row audio-track engine-track ${
+                  engineTrackMuted || !carSoundConfig.enabled ? "is-muted-track" : ""
+                }`}
+              >
+                <div
+                  data-capcut-interactive="true"
+                  className="cc-engine-block cc-engine-wave-box"
                   style={{
                     left: halfW + timeline.carSoundSchedule.outStart * pxPerSec,
                     width: Math.max(
-                      54,
+                      58,
                       (timeline.carSoundSchedule.outEnd - timeline.carSoundSchedule.outStart) *
                         pxPerSec,
                     ),
-                    cursor: "pointer",
                   }}
                   onClick={() => setActiveSheet("engine")}
+                  title="Реален звук на двигателя — кликни за FX и настройки"
                 >
-                  🏎️ Двигател ({(timeline.carSoundSchedule.outEnd - timeline.carSoundSchedule.outStart).toFixed(1)}s)
-                </div>
-              )}
-
-              {voiceConfig.mode !== "human_only" &&
-                voiceConfig.aiVoiceChoice !== "none" &&
-                timeline.narratorStartSec !== null && (
-                  <div
-                    data-capcut-interactive="true"
-                    className="cc-sub-block"
-                    style={{
-                      left: halfW + timeline.narratorStartSec * pxPerSec,
-                      width: Math.max(
-                        72,
-                        Math.max(1.5, timeline.bodyDurationSec - timeline.narratorStartSec) *
+                  <ProWaveformCanvas
+                    peaks={engineWaveformPeaks}
+                    durationSec={Math.max(
+                      0.5,
+                      timeline.carSoundSchedule.outEnd - timeline.carSoundSchedule.outStart,
+                    )}
+                    widthPx={Math.max(
+                      58,
+                      Math.round(
+                        (timeline.carSoundSchedule.outEnd - timeline.carSoundSchedule.outStart) *
                           pxPerSec,
                       ),
-                      top: 0,
-                      bottom: 0,
-                      cursor: "pointer",
-                    }}
-                    onClick={() => setActiveSheet("voice")}
-                  >
-                    <span className="cc-sub-idx">🎙️ БГ</span>
-                    <span className="cc-sub-text">
-                      {voiceoverText.trim() || "Натисни, за да добавиш дикторски текст"}
-                    </span>
-                  </div>
-                )}
-            </div>
+                    )}
+                    heightPx={30}
+                    accent="amber"
+                    muted={engineTrackMuted || !carSoundConfig.enabled}
+                  />
+                  <span className="cc-pro-wave-tag amber">
+                    🏎️ Двигател (
+                    {(timeline.carSoundSchedule.outEnd - timeline.carSoundSchedule.outStart).toFixed(
+                      1,
+                    )}
+                    s)
+                  </span>
+                </div>
+              </div>
+            )}
           </>
         )}
       </CapCutCenterTimeline>
@@ -1399,6 +2255,12 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
   // Sheet Contents (1 clean focused panel at a time)
   const renderSheetContent = () => {
     if (activeSheet === "clip_edit" && selectedClip) {
+      const curCropX = selectedClip.manualCropXRatio ?? selectedClip.subjectCenterX ?? 0.5;
+      const curCropY = selectedClip.manualCropYRatio ?? selectedClip.subjectCenterY ?? 0.52;
+      const hasManualCrop =
+        typeof selectedClip.manualCropXRatio === "number" ||
+        typeof selectedClip.manualCropYRatio === "number";
+
       return (
         <>
           <div className="cc-sheet-section">
@@ -1426,7 +2288,106 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
                 );
               })}
             </div>
+            <label className="cc-pro-slider-row" style={{ marginTop: 6 }}>
+              <div className="cc-pro-slider-meta">
+                <span>Плавна скорост (0.35× – 2.50×)</span>
+                <strong>{(selectedClip.customSpeed ?? 1).toFixed(2)}×</strong>
+              </div>
+              <input
+                type="range"
+                min={0.35}
+                max={2.5}
+                step={0.05}
+                value={selectedClip.customSpeed ?? 1}
+                onChange={(e) =>
+                  props.onChangeClipSpeed(selectedClip.clipIndex, Number(e.target.value))
+                }
+              />
+            </label>
           </div>
+
+          {props.onUpdateClipManualCrop && (
+            <div className="cc-sheet-section">
+              <div className="cc-pro-lab-card">
+                <div className="cc-pro-lab-head">
+                  <span className="cc-pro-lab-title">🎯 9:16 Кадриране (Pan X / Y)</span>
+                  {hasManualCrop && (
+                    <button
+                      type="button"
+                      className="cc-pro-mini-chip"
+                      onClick={() =>
+                        props.onUpdateClipManualCrop?.(selectedClip.clipIndex, undefined, undefined)
+                      }
+                    >
+                      <RotateCcw size={10} /> Авто AI
+                    </button>
+                  )}
+                </div>
+                <div className="cc-pro-slider-grid">
+                  <label className="cc-pro-slider-row">
+                    <div className="cc-pro-slider-meta">
+                      <span>Хоризонтално (X)</span>
+                      <strong>{Math.round(curCropX * 100)}%</strong>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.08}
+                      max={0.92}
+                      step={0.02}
+                      value={curCropX}
+                      onChange={(e) =>
+                        props.onUpdateClipManualCrop?.(
+                          selectedClip.clipIndex,
+                          Number(e.target.value),
+                          curCropY,
+                        )
+                      }
+                    />
+                  </label>
+                  <label className="cc-pro-slider-row">
+                    <div className="cc-pro-slider-meta">
+                      <span>Вертикално (Y)</span>
+                      <strong>{Math.round(curCropY * 100)}%</strong>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.12}
+                      max={0.88}
+                      step={0.02}
+                      value={curCropY}
+                      onChange={(e) =>
+                        props.onUpdateClipManualCrop?.(
+                          selectedClip.clipIndex,
+                          curCropX,
+                          Number(e.target.value),
+                        )
+                      }
+                    />
+                  </label>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {props.onUpdateClipGradeOverride && (
+            <div className="cc-sheet-section">
+              <ProColorGradingLab
+                mode="clip"
+                clipOverride={selectedClip.customGradeOverride}
+                clipLabel={`Клип #${selectedClip.clipIndex + 1}`}
+                onChangeClip={(nextOv) =>
+                  props.onUpdateClipGradeOverride?.(selectedClip.clipIndex, nextOv)
+                }
+                onApplyClipToAll={
+                  props.onApplyClipGradeToAll
+                    ? () => props.onApplyClipGradeToAll?.(selectedClip.clipIndex)
+                    : undefined
+                }
+                compareActive={compareBeforeAfter}
+                onToggleCompare={() => setCompareBeforeAfter((v) => !v)}
+              />
+            </div>
+          )}
 
           <div className="cc-sheet-section">
             <div className="cc-sheet-label">Какво се вижда в клипа (HUD надпис)</div>
@@ -1446,6 +2407,14 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
                 </option>
               ))}
             </select>
+            <label className="cc-toggle-row" style={{ marginTop: 4 }}>
+              <span>Включен във финалния монтаж</span>
+              <input
+                type="checkbox"
+                checked={selectedClip.included}
+                onChange={() => props.onToggleClipInclude(selectedClip)}
+              />
+            </label>
             <div className="cc-pill-row">
               <button
                 type="button"
@@ -1454,6 +2423,15 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
               >
                 <Scissors size={13} /> Отвори точен тример
               </button>
+              {props.onDuplicateClip && (
+                <button
+                  type="button"
+                  className="cc-pill-btn"
+                  onClick={() => props.onDuplicateClip?.(selectedClip.clipIndex)}
+                >
+                  <Copy size={13} /> Дублирай
+                </button>
+              )}
               <button
                 type="button"
                 className="cc-pill-btn"
@@ -1464,6 +2442,23 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
             </div>
           </div>
         </>
+      );
+    }
+
+    if (activeSheet === "mixer") {
+      return (
+        <div className="cc-sheet-section">
+          <ProAudioMixerPanel
+            voiceConfig={voiceConfig}
+            onSetVoiceConfig={props.onSetVoiceConfig}
+            carSoundConfig={carSoundConfig}
+            hasCarSound={Boolean(carSoundRawBuffer)}
+            onSetCarSoundConfig={props.onSetCarSoundConfig}
+            onAuditionVoice={props.onAuditionVoice}
+            onAuditionEngine={() => props.onAuditionCarSound("fx")}
+            voiceBusy={voiceAuditionState === "synthesizing"}
+          />
+        </div>
       );
     }
 
@@ -1725,6 +2720,26 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
       return (
         <>
           <div className="cc-sheet-section">
+            <ProBrandPresetsPanel
+              onApplyPreset={handleApplyBrandPreset}
+              onBuildCurrentSnapshot={(nameBg) => ({
+                id: `custom_${Date.now().toString(36)}`,
+                nameBg,
+                descBg: "Потребителски IS AUTO видео шаблон",
+                badge: "⭐",
+                colorGrade: { ...colorGrade },
+                proEdit: {
+                  transitionPack: proEdit.transitionPack,
+                  captionStyle: proEdit.captionStyle,
+                  stabilizationMode: proEdit.stabilizationMode,
+                  overlayLayout: { ...normClipOverlayLayout },
+                },
+                speedRampsEnabled,
+              })}
+            />
+          </div>
+
+          <div className="cc-sheet-section">
             <div className="cc-sheet-label">Цветови филтър (Pro Color Grading)</div>
             <div className="cc-pill-row">
               {PRESET_LIST.map((pid) => {
@@ -1740,6 +2755,15 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
                   </button>
                 );
               })}
+            </div>
+            <div style={{ marginTop: 8 }}>
+              <ProColorGradingLab
+                mode="global"
+                colorGrade={colorGrade}
+                onChangeGlobal={(patch) => props.onSetColorGrade((p) => ({ ...p, ...patch }))}
+                compareActive={compareBeforeAfter}
+                onToggleCompare={() => setCompareBeforeAfter((v) => !v)}
+              />
             </div>
           </div>
 
@@ -1933,8 +2957,51 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
     }
 
     if (activeSheet === "export") {
+      const preExportChecks = evaluateClipPreExportChecks({
+        includedClipsCount,
+        totalDurationSec: totalDurSec,
+        hasTitle: Boolean((customTitle || selectedCar?.title || "").trim()),
+        priceEur: customPriceEur || selectedCar?.priceEur || 0,
+        voiceMode: voiceConfig.mode,
+        aiVoiceChoice: voiceConfig.aiVoiceChoice,
+        voiceoverText,
+        carSoundEnabled: carSoundConfig.enabled,
+        hasCarSoundBuffer: Boolean(carSoundRawBuffer),
+        brandingEnabled,
+        subtitlesEnabled,
+        targetFps,
+      });
+
       return (
         <>
+          <div className="cc-sheet-section">
+            <ProPreExportChecklist
+              checks={preExportChecks}
+              onFixAction={(id) => setActiveSheet(id as ClipSheetId)}
+            />
+          </div>
+
+          <div className="cc-sheet-section">
+            <ProCoverPickerCard
+              coverDataUrl={capturedCover?.dataUrl || null}
+              busy={capturingCover}
+              onCaptureCurrentFrame={() => void handleCaptureClipCover()}
+              onDownloadCover={
+                capturedCover
+                  ? () =>
+                      void downloadMediaSafely({
+                        kind: "cover",
+                        blob: capturedCover.blob,
+                        url: capturedCover.dataUrl,
+                        fileName: capturedCover.filename,
+                        ext: "jpg",
+                        mimeType: "image/jpeg",
+                      })
+                  : undefined
+              }
+            />
+          </div>
+
           <div className="cc-sheet-section">
             <div className="cc-sheet-label">Качество 1080×1920</div>
             <div className="cc-pill-row">
@@ -2079,6 +3146,33 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
         isPlaying,
         onTogglePlay: handleTogglePlay,
         playDisabled: timeline.segments.length === 0,
+        fps: targetFps,
+        onStepFrame: (dir) => {
+          setIsPlaying(false);
+          const step = 1 / Math.max(24, targetFps || 30);
+          const next = Math.max(0, Math.min(totalDurSec, Number((playheadRef.current + dir * step).toFixed(3))));
+          playheadRef.current = next;
+          setPlayheadSec(next);
+        },
+        playbackRate,
+        onCyclePlaybackRate: () => {
+          const rates = [0.5, 1, 1.5, 2];
+          const idx = rates.indexOf(playbackRate);
+          setPlaybackRate(rates[(idx + 1) % rates.length]);
+        },
+        onSplitAtPlayhead: props.onSplitClipAtTime ? handleSplitPlayheadClip : undefined,
+        canSplitAtPlayhead: Boolean(splitCandidate),
+        onDeleteSelected: selectedClip
+          ? () => {
+              props.onRemoveClip(selectedClip.clipIndex);
+              setSelectedSegIdx(null);
+            }
+          : undefined,
+        canDeleteSelected: Boolean(selectedClip && !videoTrackLocked),
+        canUndo: Boolean(props.canUndo),
+        canRedo: Boolean(props.canRedo),
+        onUndo: props.onUndo,
+        onRedo: props.onRedo,
         onJumpPrevCut:
           timeline.segments.length > 0
             ? () => {

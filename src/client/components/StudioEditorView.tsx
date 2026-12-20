@@ -98,6 +98,7 @@ import {
 } from "./OverlayLayoutControls";
 import { PhotoCapCutStudio } from "./PhotoCapCutStudio";
 import { PhotoStudioTimeline } from "./PhotoStudioTimeline";
+import { extractWaveformPeaksFromAudioBuffer } from "../../shared/pro-timeline-utils";
 import {
   DEFAULT_PHOTO_OVERLAY_LAYOUT,
   normalizeVideoOverlayLayout,
@@ -405,6 +406,50 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
       syncedAudioDurationSec > 0.5 &&
       syncedAudioScriptKey === fullScriptTextKey,
   );
+
+  const [voiceWaveformPeaks, setVoiceWaveformPeaks] = useState<number[]>([]);
+
+  useEffect(() => {
+    if (!hasSyncedVoiceAudio || !audioPreviewUrl) {
+      setVoiceWaveformPeaks([]);
+      return;
+    }
+    let cancelled = false;
+    const decodePeaks = async () => {
+      try {
+        const res = await fetch(audioPreviewUrl);
+        if (!res.ok || cancelled) return;
+        const arrBuf = await res.arrayBuffer();
+        if (cancelled || arrBuf.byteLength === 0) return;
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+        if (!AudioCtx) return;
+        const ctx = new AudioCtx();
+        try {
+          const decoded = await ctx.decodeAudioData(arrBuf.slice(0));
+          if (!cancelled) {
+            setVoiceWaveformPeaks(extractWaveformPeaksFromAudioBuffer(decoded, 300));
+          }
+        } finally {
+          void ctx.close().catch(() => {});
+        }
+      } catch {
+        // Silently fall back to cadence peaks
+      }
+    };
+    void decodePeaks();
+    return () => {
+      cancelled = true;
+    };
+  }, [hasSyncedVoiceAudio, audioPreviewUrl]);
+
+  const [voicePreviewMuted, setVoicePreviewMuted] = useState<boolean>(false);
+  useEffect(() => {
+    if (audioRef.current) {
+      audioRef.current.muted = voicePreviewMuted;
+    }
+  }, [voicePreviewMuted, audioPreviewUrl]);
 
   const effectiveTimelineDurationOverride = hasSyncedVoiceAudio
     ? syncedAudioDurationSec || undefined
@@ -1670,6 +1715,9 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
           currentTimeSec={timelineTimeSec}
           isPlaying={timelinePlaying}
           hasSyncedVoiceAudio={hasSyncedVoiceAudio}
+          voiceWaveformPeaks={voiceWaveformPeaks}
+          voicePreviewMuted={voicePreviewMuted}
+          onToggleVoicePreviewMute={() => setVoicePreviewMuted((v) => !v)}
           loadingVoicePreview={previewingAudioId === "full_script"}
           selectedSlotIndex={safeActiveSlotIdx}
           activeMonitorSlot={activeMonitorSlot}

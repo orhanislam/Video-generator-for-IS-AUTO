@@ -61,9 +61,34 @@ import {
   CapCutCenterTimeline,
   CapCutEditorShell,
   TikTokSafeZoneOverlay,
+  useCompositionGridGuide,
   useTikTokSafeZoneGuide,
   type CapCutToolItem,
+  type TimelineSnapGuideState,
 } from "./CapCutEditorShell";
+import {
+  ProTransitionDiamond,
+  ProWaveformCanvas,
+  type ProMinimapSegment,
+  type ProTimelineTrackDef,
+} from "./ProTimelineWidgets";
+import {
+  ProBrandPresetsPanel,
+  ProCompositionGridOverlay,
+  ProCoverPickerCard,
+  ProPreExportChecklist,
+} from "./ProEditorPanels";
+import {
+  evaluatePhotoPreExportChecks,
+  type ProBrandStylePreset,
+} from "../../shared/pro-editor-presets";
+import { captureProCoverFrame } from "../pro-cover-generator";
+import {
+  computeSlotSplitWordCountAtTime,
+  findMagneticSnapTarget,
+  synthesizeTextCadencePeaks,
+  type TimelineSnapCandidate,
+} from "../../shared/pro-timeline-utils";
 import {
   OverlayLayoutControls,
   StageOverlayDragLayer,
@@ -92,6 +117,8 @@ export interface PhotoCapCutStudioProps {
   currentTimeSec: number;
   isPlaying: boolean;
   hasSyncedVoiceAudio: boolean;
+  voiceWaveformPeaks?: number[];
+  voicePreviewMuted?: boolean;
   loadingVoicePreview: boolean;
   selectedSlotIndex: number;
   activeMonitorSlot: SyncedTimelineSlot | null;
@@ -135,6 +162,7 @@ export interface PhotoCapCutStudioProps {
   onSeek: (timeSec: number) => void;
   onTogglePlay: () => void;
   onPlayWithVoice: () => void;
+  onToggleVoicePreviewMute?: () => void;
   onSelectSlot: (slotIndex: number, seekToStart?: boolean) => void;
   onPinSlotPhoto: (segmentId: string, pinKey: string, photoId: string | null) => void;
   onShiftSlotBoundary: (segmentId: string, pinKey: string, nextShiftSec: number, opts?: { recordUndo?: boolean }) => void;
@@ -194,6 +222,7 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
     currentTimeSec,
     isPlaying,
     hasSyncedVoiceAudio,
+    voiceWaveformPeaks = [],
     loadingVoicePreview,
     selectedSlotIndex,
     activeMonitorSlot,
@@ -236,7 +265,25 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
   const [activeSheet, setActiveSheet] = useState<PhotoSheetId>(null);
   const [explicitSelection, setExplicitSelection] = useState<boolean>(false);
   const [showSafeZoneGuide, setShowSafeZoneGuide] = useTikTokSafeZoneGuide();
+  const [showGridGuide, setShowGridGuide] = useCompositionGridGuide();
   const [dragLayoutMode, setDragLayoutMode] = useState<boolean>(false);
+  const [photoTrackLocked, setPhotoTrackLocked] = useState<boolean>(false);
+  const [localVoiceMuted, setLocalVoiceMuted] = useState<boolean>(false);
+  const effectiveVoiceMuted = props.voicePreviewMuted ?? localVoiceMuted;
+  const handleToggleVoiceMute = () => {
+    if (props.onToggleVoicePreviewMute) {
+      props.onToggleVoicePreviewMute();
+    } else {
+      setLocalVoiceMuted((v) => !v);
+    }
+  };
+  const stagePhotoImgRef = useRef<HTMLImageElement | null>(null);
+  const [capturedCover, setCapturedCover] = useState<{
+    dataUrl: string;
+    blob: Blob;
+    filename: string;
+  } | null>(null);
+  const [capturingCover, setCapturingCover] = useState<boolean>(false);
   const [copiedCaption, setCopiedCaption] = useState<boolean>(false);
   const [photoFilter, setPhotoFilter] = useState<"all" | "exterior" | "interior">("all");
   const [carSearch, setCarSearch] = useState<string>("");
@@ -396,17 +443,27 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
     e: React.PointerEvent<HTMLDivElement>,
     idx: number,
     pxPerSec: number,
+    snapEnabled: boolean,
+    markers: Array<{ sec: number; label: string }>,
     setDragLock: (locked: boolean) => void,
+    setSnapGuide: (guide: TimelineSnapGuideState | null) => void,
   ) => {
+    if (photoTrackLocked) return;
     e.stopPropagation();
     e.preventDefault();
     const slot = slots[idx];
     if (!slot || !slot.clausePinKey) return;
     const seg = segmentById.get(slot.segmentId);
     const initialShift = seg?.clauseEndShiftSec?.[slot.clausePinKey] ?? 0;
+    const origBoundarySec = slot.endSec;
     const startX = e.clientX;
     let lastShift = initialShift;
     let recordedInitialUndo = false;
+
+    const snapCandidates: TimelineSnapCandidate[] = [
+      { sec: currentTimeSec, kind: "playhead", label: "Игла" },
+      ...markers.map((m) => ({ sec: m.sec, kind: "marker" as const, label: m.label })),
+    ];
 
     activeDragCleanupRef.current?.();
     setDragLock(true);
@@ -414,9 +471,20 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
 
     const onMove = (ev: PointerEvent) => {
       const dx = ev.clientX - startX;
-      const deltaSec = dx / Math.max(18, pxPerSec);
-      const nextShift = Number(Math.max(-3.0, Math.min(3.0, initialShift + deltaSec)).toFixed(2));
-      if (Math.abs(nextShift - lastShift) < 0.03) return;
+      const rawDeltaSec = dx / Math.max(18, pxPerSec);
+      const rawBoundarySec = origBoundarySec + rawDeltaSec;
+      const snapRes = findMagneticSnapTarget(rawBoundarySec, snapCandidates, pxPerSec, {
+        enabled: snapEnabled,
+        thresholdPx: 9,
+      });
+      const effectiveDelta = snapRes.snapped ? snapRes.sec - origBoundarySec : rawDeltaSec;
+      const nextShift = Number(Math.max(-3.0, Math.min(3.0, initialShift + effectiveDelta)).toFixed(2));
+      setSnapGuide(
+        snapRes.snapped && snapRes.targetSec !== null
+          ? { sec: snapRes.targetSec, label: snapRes.label }
+          : null,
+      );
+      if (Math.abs(nextShift - lastShift) < 0.02) return;
       lastShift = nextShift;
       setDragShiftInfo({ idx, shiftSec: nextShift });
       props.onShiftSlotBoundary(slot.segmentId, slot.clausePinKey!, nextShift, {
@@ -430,6 +498,7 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
       window.removeEventListener("pointerup", cleanup);
       window.removeEventListener("pointercancel", cleanup);
       setDragLock(false);
+      setSnapGuide(null);
       setDragShiftInfo(null);
       activeDragCleanupRef.current = null;
     };
@@ -438,6 +507,30 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", cleanup);
     window.addEventListener("pointercancel", cleanup);
+  };
+
+  const activePlayheadSlot = useMemo(() => {
+    if (slots.length === 0) return null;
+    return (
+      slots.find(
+        (s, i) => currentTimeSec >= s.startSec && (currentTimeSec < s.endSec || i === slots.length - 1),
+      ) || slots[safeIdx] || null
+    );
+  }, [slots, currentTimeSec, safeIdx]);
+
+  const canSplitAtPlayhead = Boolean(
+    !photoTrackLocked && activePlayheadSlot && activePlayheadSlot.splitEligible && activePlayheadSlot.clausePinKey,
+  );
+
+  const handleSplitSlotAtPlayhead = () => {
+    if (!canSplitAtPlayhead || !activePlayheadSlot || !activePlayheadSlot.clausePinKey) return;
+    const splitWords = computeSlotSplitWordCountAtTime({
+      playheadSec: currentTimeSec,
+      slotStartSec: activePlayheadSlot.startSec,
+      slotEndSec: activePlayheadSlot.endSec,
+      wordCount: activePlayheadSlot.wordCount || 2,
+    });
+    props.onSplitSlot(activePlayheadSlot.segmentId, activePlayheadSlot.clausePinKey, splitWords);
   };
 
   // Primary Bottom Bar (CapCut clean 6-icon strip)
@@ -731,6 +824,7 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
                 }}
               >
                 <img
+                  ref={stagePhotoImgRef}
                   src={activeMonitorPhotoSrc}
                   alt={activeMonitorBadgeText}
                   style={{ transform: `scale(${monitorKenBurnsScale.toFixed(4)})` }}
@@ -739,6 +833,7 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
             </>
           ) : (
             <img
+              ref={stagePhotoImgRef}
               src={activeMonitorPhotoSrc}
               alt={activeMonitorBadgeText}
               className="live-stage-photo"
@@ -873,6 +968,7 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
           <p>Изберете снимки или генерирайте сценарий от долната лента.</p>
         </div>
       )}
+      {showGridGuide && <ProCompositionGridOverlay />}
       {aspectRatio === "9:16" && (showSafeZoneGuide || dragLayoutMode) && <TikTokSafeZoneOverlay />}
       <StageOverlayDragLayer
         active={dragLayoutMode && !showRenderedVideoInMonitor && Boolean(activeMonitorSlot)}
@@ -883,7 +979,7 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
     </div>
   );
 
-  // Floating stage chips (toggle between Live Edit, Interactive Drag Mode, Safe-Zone, and Ready Video)
+  // Floating stage chips (toggle between Live Edit, Interactive Drag Mode, Grid, Safe-Zone, and Ready Video)
   const stageFloatingRight = (
     <>
       <button
@@ -904,6 +1000,14 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
           ✋ Позиции
         </button>
       )}
+      <button
+        type="button"
+        className={`cc-stage-chip ${showGridGuide ? "active" : ""}`}
+        onClick={() => setShowGridGuide((v) => !v)}
+        title="Композиционна решетка 3×3 (Rule of Thirds)"
+      >
+        ⊞ 3×3
+      </button>
       {aspectRatio === "9:16" && (
         <button
           type="button"
@@ -928,19 +1032,79 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
     </>
   );
 
-  // CapCut Center-Playhead Multi-Track Timeline
+  const fullSpokenScript = useMemo(
+    () => slots.map((s) => s.spokenClause).filter(Boolean).join(" "),
+    [slots],
+  );
+
+  const effectiveVoicePeaks = useMemo(() => {
+    if (voiceWaveformPeaks.length > 0) return voiceWaveformPeaks;
+    return synthesizeTextCadencePeaks(fullSpokenScript, 180);
+  }, [voiceWaveformPeaks, fullSpokenScript]);
+
+  const photoTrackDefs = useMemo<ProTimelineTrackDef[]>(
+    () => [
+      {
+        id: "v1_photos",
+        badge: "V1",
+        label: "Снимки",
+        kind: "video",
+        heightPx: 62,
+        locked: photoTrackLocked,
+        onToggleLock: () => setPhotoTrackLocked((v) => !v),
+      },
+      {
+        id: "t1_subs",
+        badge: "T",
+        label: "Субтитри",
+        kind: "subtitle",
+        heightPx: 34,
+        muted: !branding.showSubtitles,
+        onToggleMute: () => props.onUpdateBranding({ showSubtitles: !branding.showSubtitles }),
+      },
+      {
+        id: "a1_voice",
+        badge: "A1",
+        label: "Глас",
+        kind: "audio",
+        heightPx: 30,
+        muted: effectiveVoiceMuted,
+        onToggleMute: handleToggleVoiceMute,
+      },
+    ],
+    [photoTrackLocked, branding.showSubtitles, effectiveVoiceMuted, props.onUpdateBranding, props.onToggleVoicePreviewMute],
+  );
+
+  const photoMinimapSegments = useMemo<ProMinimapSegment[]>(
+    () =>
+      slots.map((slot, idx) => ({
+        startSec: slot.startSec,
+        endSec: slot.endSec,
+        color: slot.zone === "interior" ? "#38bdf8" : "#e2e8f0",
+        selected: explicitSelection && idx === safeIdx,
+      })),
+    [slots, explicitSelection, safeIdx],
+  );
+
+  // CapCut Pro Center-Playhead Multi-Track Timeline (Photos + Subtitles + Real Voice Waveform)
   const timeline = (
     <CapCutCenterTimeline
       durationSec={totalDurationSec}
       currentTimeSec={currentTimeSec}
       isPlaying={isPlaying}
+      fps={targetFps}
       initialPxPerSec={78}
+      tracks={photoTrackDefs}
+      minimapSegments={photoMinimapSegments}
+      onSplitAtPlayhead={handleSplitSlotAtPlayhead}
+      canSplitAtPlayhead={canSplitAtPlayhead}
+      splitTitle="Раздели кадъра точно на иглата (S)"
       onSeek={(t) => props.onSeek(t)}
       timelineKey={car.id}
       onEmptyTrackTap={() => setExplicitSelection(false)}
       headerLeft={
-        <span>
-          Кадър <strong style={{ color: "#fff" }}>{safeIdx + 1}</strong>/{slots.length} • Плъзни с пръст
+        <span className="cc-pro-tl-count">
+          Кадър <strong style={{ color: "#fff" }}>{safeIdx + 1}</strong>/{slots.length}
         </span>
       }
       headerRight={
@@ -957,12 +1121,13 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
         ) : null
       }
     >
-      {({ halfW, pxPerSec, setDragLock }) => (
+      {({ halfW, pxPerSec, snapEnabled, markers, setDragLock, setSnapGuide }) => (
         <>
-          {/* Track 1: Photo Filmstrip with CapCut White Trim Handles */}
-          <div className="cc-track-row main-media">
+          {/* Track 1 (V1): Photo Filmstrip with CapCut White Trim Handles & Transition Diamonds */}
+          <div className={`cc-track-row main-media ${photoTrackLocked ? "is-locked-track" : ""}`}>
             {slots.map((slot, idx) => {
               const ph = photoById.get(slot.photoId);
+              const seg = segmentById.get(slot.segmentId);
               const thumb = ph ? getThumbSrc(ph) : "";
               const left = halfW + slot.startSec * pxPerSec;
               const dur = Math.max(0.05, slot.endSec - slot.startSec);
@@ -973,6 +1138,14 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
               const isActiveNow =
                 currentTimeSec >= slot.startSec &&
                 (currentTimeSec < slot.endSec || idx === slots.length - 1);
+              const isPinned = Boolean(
+                seg && slot.clausePinKey && seg.clausePhotoOverrides?.[slot.clausePinKey],
+              );
+              const hasManualShift = Boolean(
+                seg &&
+                  slot.clausePinKey &&
+                  Math.abs(seg.clauseEndShiftSec?.[slot.clausePinKey] ?? 0) > 0.03,
+              );
               const shortBadge = ph
                 ? formatShortZoneBadge(
                     ph.zone,
@@ -981,62 +1154,97 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
                   ).replace(/^(?:ЕКСТЕРИОР|ИНТЕРИОР)\s*•\s*/i, "")
                 : "Снимка";
               const canDragRight =
+                !photoTrackLocked &&
                 slot.mergeEligible &&
                 idx + 1 < slots.length &&
                 slots[idx + 1].segmentId === slot.segmentId;
 
               return (
-                <div
-                  key={`${slot.segmentId}_${idx}_${slot.photoId}`}
-                  data-capcut-interactive="true"
-                  className={[
-                    "cc-clip-block",
-                    `zone-${slot.zone}`,
-                    isActiveNow ? "is-active-now" : "",
-                    isSelected ? "is-selected" : "",
-                  ]
-                    .filter(Boolean)
-                    .join(" ")}
-                  style={{ left, width }}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setExplicitSelection(true);
-                    props.onSelectSlot(idx, true);
-                  }}
-                >
-                  <div className="cc-clip-inner">
-                    {thumb && <img src={thumb} alt={shortBadge} className="cc-clip-bg" />}
-                    <div className="cc-clip-scrim" />
-                    <div className="cc-clip-top">
-                      <span>#{idx + 1}</span>
-                      {width >= 52 && <span className="cc-clip-dur">{dur.toFixed(1)}s</span>}
+                <React.Fragment key={`${slot.segmentId}_${idx}_${slot.photoId}`}>
+                  <div
+                    data-capcut-interactive="true"
+                    className={[
+                      "cc-clip-block",
+                      `zone-${slot.zone}`,
+                      isActiveNow ? "is-active-now" : "",
+                      isSelected ? "is-selected" : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" ")}
+                    style={{ left, width }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setExplicitSelection(true);
+                      props.onSelectSlot(idx, true);
+                    }}
+                    onDoubleClick={(e) => {
+                      e.stopPropagation();
+                      setExplicitSelection(true);
+                      props.onSelectSlot(idx, true);
+                      setActiveSheet("replace_photo");
+                    }}
+                  >
+                    <div className="cc-clip-inner">
+                      {thumb && (
+                        <img src={thumb} alt={shortBadge} className="cc-clip-bg" draggable={false} />
+                      )}
+                      <div className="cc-clip-scrim" />
+                      <div className="cc-clip-top">
+                        <span>
+                          #{idx + 1}
+                          {isPinned ? " 📌" : ""}
+                          {hasManualShift ? " ⏱" : ""}
+                        </span>
+                        {width >= 52 && <span className="cc-clip-dur">{dur.toFixed(1)}s</span>}
+                      </div>
+                      {width >= 36 && <div className="cc-clip-bottom">{shortBadge}</div>}
                     </div>
-                    {width >= 36 && <div className="cc-clip-bottom">{shortBadge}</div>}
+
+                    {isSelected && canDragRight && (
+                      <div
+                        data-capcut-interactive="true"
+                        className={`cc-trim-handle right ${dragShiftInfo?.idx === idx ? "dragging" : ""}`}
+                        onPointerDown={(e) =>
+                          startBoundaryDrag(
+                            e,
+                            idx,
+                            pxPerSec,
+                            snapEnabled,
+                            markers,
+                            setDragLock,
+                            setSnapGuide,
+                          )
+                        }
+                        onClick={(e) => e.stopPropagation()}
+                        title="Плъзни за смяна на точния момент на преход"
+                      >
+                        {dragShiftInfo?.idx === idx && (
+                          <span className="cc-drag-pill">
+                            {dragShiftInfo.shiftSec >= 0 ? "+" : ""}
+                            {dragShiftInfo.shiftSec.toFixed(2)}s
+                          </span>
+                        )}
+                      </div>
+                    )}
                   </div>
 
-                  {isSelected && canDragRight && (
-                    <div
-                      data-capcut-interactive="true"
-                      className={`cc-trim-handle right ${dragShiftInfo?.idx === idx ? "dragging" : ""}`}
-                      onPointerDown={(e) => startBoundaryDrag(e, idx, pxPerSec, setDragLock)}
-                      onClick={(e) => e.stopPropagation()}
-                      title="Плъзни за смяна на точния момент на преход"
-                    >
-                      {dragShiftInfo?.idx === idx && (
-                        <span className="cc-drag-pill">
-                          {dragShiftInfo.shiftSec >= 0 ? "+" : ""}
-                          {dragShiftInfo.shiftSec.toFixed(2)}s
-                        </span>
-                      )}
-                    </div>
+                  {idx + 1 < slots.length && width >= 24 && (
+                    <ProTransitionDiamond
+                      leftPx={halfW + slots[idx + 1].startSec * pxPerSec}
+                      label="Плавен преход"
+                      active={activeSheet === "style"}
+                      onClick={() => setActiveSheet("style")}
+                    />
                   )}
-                </div>
+                </React.Fragment>
               );
             })}
           </div>
 
-          {/* Track 2: Aligned Spoken Text / Subtitles */}
-          <div className="cc-track-row sub-track">
+          {/* Track 2 (T): Aligned Spoken Text / Subtitles */}
+          <div
+            className={`cc-track-row sub-track compact ${!branding.showSubtitles ? "is-muted-track" : ""}`}
+          >
             {slots.map((slot, idx) => {
               const left = halfW + slot.startSec * pxPerSec;
               const dur = Math.max(0.05, slot.endSec - slot.startSec);
@@ -1064,12 +1272,56 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
                     setExplicitSelection(true);
                     props.onSelectSlot(idx, true);
                   }}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation();
+                    setExplicitSelection(true);
+                    props.onSelectSlot(idx, true);
+                    setActiveSheet("text");
+                  }}
+                  title={`${slot.spokenClause} • Двоен клик за редакция`}
                 >
                   <span className="cc-sub-idx">Т{idx + 1}</span>
                   {width >= 44 && <span className="cc-sub-text">{slot.spokenClause}</span>}
                 </div>
               );
             })}
+          </div>
+
+          {/* Track 3 (A1): Real Bulgarian Voice Waveform (aligned 1:1 to photo cuts) */}
+          <div className={`cc-track-row audio-track ${effectiveVoiceMuted ? "is-muted-track" : ""}`}>
+            <div
+              data-capcut-interactive="true"
+              className="cc-wave-track-box is-clickable"
+              style={{
+                left: halfW,
+                width: Math.max(80, Math.round(totalDurationSec * pxPerSec)),
+              }}
+              onClick={() => {
+                if (!hasSyncedVoiceAudio && !loadingVoicePreview) {
+                  props.onPlayWithVoice();
+                } else {
+                  setActiveSheet("voice");
+                }
+              }}
+              title={
+                hasSyncedVoiceAudio
+                  ? "Реална аудио вълна на БГ диктора — кликни за гласови настройки"
+                  : "Приблизителен ритъм на речта — кликни за генериране на реалния БГ глас"
+              }
+            >
+              <ProWaveformCanvas
+                peaks={effectiveVoicePeaks}
+                durationSec={totalDurationSec}
+                widthPx={Math.max(80, Math.round(totalDurationSec * pxPerSec))}
+                heightPx={30}
+                accent="emerald"
+                isEstimated={voiceWaveformPeaks.length === 0}
+                muted={effectiveVoiceMuted}
+              />
+              <span className="cc-pro-wave-tag">
+                {voiceWaveformPeaks.length > 0 ? "🎙️ БГ Глас (реален)" : "🎙️ БГ Глас"}
+              </span>
+            </div>
           </div>
         </>
       )}
@@ -1496,6 +1748,31 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
       return (
         <>
           <div className="cc-sheet-section">
+            <ProBrandPresetsPanel
+              onApplyPreset={(preset: ProBrandStylePreset) => {
+                if (preset.photoLayout) {
+                  updateOverlayLayout(preset.photoLayout);
+                }
+                if (preset.photoFramingMode) {
+                  props.onSetFramingMode(
+                    preset.photoFramingMode === "full_bleed_pan"
+                      ? "full_bleed_pan"
+                      : "cinema_stage",
+                  );
+                }
+              }}
+              onBuildCurrentSnapshot={(nameBg) => ({
+                id: `custom_photo_${Date.now().toString(36)}`,
+                nameBg,
+                descBg: "Потребителски Photo Studio шаблон",
+                badge: "⭐",
+                photoLayout: { ...normOverlayLayout },
+                photoFramingMode: framingMode === "full_bleed_pan" ? "full_bleed_pan" : "smart_contain_blur",
+              })}
+            />
+          </div>
+
+          <div className="cc-sheet-section">
             <div className="cc-sheet-label">Формат & Кадриране</div>
             <div className="cc-pill-row">
               <button
@@ -1641,8 +1918,122 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
     }
 
     if (activeSheet === "export") {
+      const photoChecks = evaluatePhotoPreExportChecks({
+        slotsCount: slots.length,
+        totalDurationSec,
+        hasSyncedVoiceAudio,
+        priceEur: car.priceEur || 0,
+        showSubtitles: branding.showSubtitles,
+        targetFps,
+      });
+
+      const handleCapturePhotoCover = async () => {
+        if (capturingCover) return;
+        setCapturingCover(true);
+        let tempObjectUrl: string | null = null;
+        try {
+          const activePhotoObj = activeMonitorSlot ? photoById.get(activeMonitorSlot.photoId) : null;
+          const candidateSrcs = Array.from(
+            new Set(
+              [
+                activePhotoObj?.localPreviewUrl || "",
+                activeMonitorPhotoSrc || "",
+                activePhotoObj ? getThumbSrc(activePhotoObj) : "",
+              ].filter(Boolean),
+            ),
+          );
+
+          const tryLoadCorsImg = (src: string, useCrossOrigin: boolean) =>
+            new Promise<HTMLImageElement | null>((resolve) => {
+              const img = new Image();
+              if (useCrossOrigin && !src.startsWith("data:") && !src.startsWith("blob:")) {
+                img.crossOrigin = "anonymous";
+              }
+              img.onload = () => resolve(img);
+              img.onerror = () => resolve(null);
+              img.src = src;
+            });
+
+          let imgEl: HTMLImageElement | null = null;
+          for (const src of candidateSrcs) {
+            imgEl = await tryLoadCorsImg(src, true);
+            if (imgEl && imgEl.naturalWidth > 0) break;
+            // Secondary CORS blob fetch fallback (handles some CDNs that reject img.crossOrigin cache reuse)
+            if (/^https?:\/\//i.test(src)) {
+              try {
+                const resp = await fetch(src, { mode: "cors" });
+                if (resp.ok) {
+                  const blob = await resp.blob();
+                  tempObjectUrl = URL.createObjectURL(blob);
+                  imgEl = await tryLoadCorsImg(tempObjectUrl, false);
+                  if (imgEl && imgEl.naturalWidth > 0) break;
+                }
+              } catch {}
+            }
+          }
+
+          // Final fallback: already-loaded monitor <img> element (verified taint-safe inside captureProCoverFrame)
+          if (
+            (!imgEl || imgEl.naturalWidth === 0) &&
+            stagePhotoImgRef.current &&
+            stagePhotoImgRef.current.complete &&
+            stagePhotoImgRef.current.naturalWidth > 0
+          ) {
+            imgEl = stagePhotoImgRef.current;
+          }
+
+          const quote = calculateCarLeasingQuote(car);
+          const res = await captureProCoverFrame({
+            mediaEl: imgEl,
+            carTitle: car.title,
+            priceText: quote.priceBadgeText || car.priceText,
+            leasingLine: quote.hasPrice
+              ? `20%: ${quote.downPaymentValueText} • ${quote.monthlyValueText}`
+              : undefined,
+            zoneLabel: activeMonitorBadgeText || undefined,
+            aspect: aspectRatio === "16:9" ? "16:9" : "9:16",
+          });
+          if (res) setCapturedCover(res);
+        } finally {
+          if (tempObjectUrl) {
+            try {
+              URL.revokeObjectURL(tempObjectUrl);
+            } catch {}
+          }
+          setCapturingCover(false);
+        }
+      };
+
       return (
         <>
+          <div className="cc-sheet-section">
+            <ProPreExportChecklist
+              checks={photoChecks}
+              onFixAction={(id) => setActiveSheet(id as PhotoSheetId)}
+            />
+          </div>
+
+          <div className="cc-sheet-section">
+            <ProCoverPickerCard
+              coverDataUrl={capturedCover?.dataUrl || null}
+              busy={capturingCover}
+              onCaptureCurrentFrame={() => void handleCapturePhotoCover()}
+              onDownloadCover={
+                capturedCover
+                  ? () =>
+                      void downloadMediaSafely({
+                        kind: "cover",
+                        blob: capturedCover.blob,
+                        url: capturedCover.dataUrl,
+                        fileName: capturedCover.filename,
+                        ext: "jpg",
+                        mimeType: "image/jpeg",
+                      })
+                  : undefined
+              }
+            />
+          </div>
+
           <div className="cc-sheet-section">
             <div className="cc-sheet-label">Качество & FPS</div>
             <div className="cc-pill-row">
@@ -1831,6 +2222,22 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
         durationSec: totalDurationSec,
         isPlaying,
         onTogglePlay: props.onTogglePlay,
+        fps: targetFps,
+        onStepFrame: (dir) => {
+          const step = 1 / Math.max(24, targetFps || 30);
+          const next = Math.max(0, Math.min(totalDurationSec, Number((currentTimeSec + dir * step).toFixed(3))));
+          props.onSeek(next);
+        },
+        onSplitAtPlayhead: handleSplitSlotAtPlayhead,
+        canSplitAtPlayhead,
+        onDeleteSelected:
+          explicitSelection && selectedSlot && !photoTrackLocked
+            ? () => {
+                props.onRemoveSlotClause(selectedSlot.segmentId, selectedSlot.spokenClause);
+                setExplicitSelection(false);
+              }
+            : undefined,
+        canDeleteSelected: Boolean(explicitSelection && selectedSlot && !photoTrackLocked),
         onJumpPrevCut:
           slots.length > 1
             ? () => {

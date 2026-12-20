@@ -45,6 +45,7 @@ import {
   type VideoOverlayLayoutConfig,
 } from "../../shared/video-overlay-layout";
 import type { ClientCarListing } from "../api";
+import { isMobileConstrainedBrowser } from "../clip-analyzer";
 import type { PresenterRenderResult } from "../presenter-video-client";
 import { downloadMediaSafely } from "../video-download";
 import {
@@ -52,8 +53,26 @@ import {
   CapCutEditorShell,
   TikTokSafeZoneOverlay,
   formatCapCutTime,
+  useCompositionGridGuide,
   type CapCutToolItem,
+  type TimelineSnapGuideState,
 } from "./CapCutEditorShell";
+import {
+  ProFilmstripLayer,
+  type ProMinimapSegment,
+  type ProTimelineTrackDef,
+} from "./ProTimelineWidgets";
+import {
+  ProCompositionGridOverlay,
+  ProCoverPickerCard,
+  ProPreExportChecklist,
+} from "./ProEditorPanels";
+import { evaluatePresenterPreExportChecks } from "../../shared/pro-editor-presets";
+import { captureProCoverFrame } from "../pro-cover-generator";
+import {
+  findMagneticSnapTarget,
+  type TimelineSnapCandidate,
+} from "../../shared/pro-timeline-utils";
 import {
   OverlayLayoutControls,
   StageOverlayDragLayer,
@@ -267,11 +286,29 @@ export const PresenterCapCutStudio: React.FC<PresenterCapCutStudioProps> = (prop
   const [snapEnabled, setSnapEnabled] = useState<boolean>(true);
   const [rippleMode, setRippleMode] = useState<boolean>(false);
   const [showRenderedMonitor, setShowRenderedMonitor] = useState<boolean>(false);
+  const [showGridGuide, setShowGridGuide] = useCompositionGridGuide();
+  const [capturedCover, setCapturedCover] = useState<{
+    dataUrl: string;
+    blob: Blob;
+    filename: string;
+  } | null>(null);
+  const [capturingCover, setCapturingCover] = useState<boolean>(false);
+  const [playbackRate, setPlaybackRate] = useState<number>(1);
+  const [subsTrackLocked, setSubsTrackLocked] = useState<boolean>(false);
+  const [calloutsTrackLocked, setCalloutsTrackLocked] = useState<boolean>(false);
+  const [audioTrackMuted, setAudioTrackMuted] = useState<boolean>(false);
+  const [selectedCalloutId, setSelectedCalloutId] = useState<string | null>(null);
+  const [filmstripFrames, setFilmstripFrames] = useState<Array<{ tSec: number; dataUrl: string }>>([]);
   const [dragInfo, setDragInfo] = useState<{
     cueId: string;
     startSec: number;
     endSec: number;
     deltaSec: number;
+  } | null>(null);
+  const [calloutDragInfo, setCalloutDragInfo] = useState<{
+    calloutId: string;
+    startSec: number;
+    endSec: number;
   } | null>(null);
   const activeDragCleanupRef = useRef<(() => void) | null>(null);
   const cuesRef = useRef(cues);
@@ -291,6 +328,108 @@ export const PresenterCapCutStudio: React.FC<PresenterCapCutStudioProps> = (prop
     if (!renderResult) setShowRenderedMonitor(false);
   }, [renderResult]);
 
+  // Keep video playbackRate and mute state synchronized with Pro Timeline controls
+  useEffect(() => {
+    const vid = videoRef.current;
+    if (!vid) return;
+    try {
+      vid.playbackRate = playbackRate;
+      vid.muted = audioTrackMuted;
+    } catch {}
+  }, [playbackRate, audioTrackMuted, videoRef, sourceUrl]);
+
+  // Lightweight async video filmstrip extraction for V1 track (low-memory 96px thumbnails, auto-disposes decoder;
+  // skipped on constrained mobile/iOS Safari to avoid allocating a second simultaneous 4K hardware video decoder)
+  useEffect(() => {
+    if (!sourceUrl || effectiveDurationSec < 0.5 || isMobileConstrainedBrowser()) {
+      setFilmstripFrames([]);
+      return;
+    }
+    let cancelled = false;
+    const sampleCount = Math.max(6, Math.min(14, Math.ceil(effectiveDurationSec / 2.2)));
+    const vid = document.createElement("video");
+    vid.muted = true;
+    vid.playsInline = true;
+    vid.preload = "auto";
+    vid.crossOrigin = "anonymous";
+    vid.src = sourceUrl;
+
+    const extract = async () => {
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const t = window.setTimeout(() => reject(new Error("timeout")), 4000);
+          vid.onloadeddata = () => {
+            window.clearTimeout(t);
+            resolve();
+          };
+          vid.onerror = () => {
+            window.clearTimeout(t);
+            reject(new Error("video error"));
+          };
+        });
+        if (cancelled) return;
+        const canvas = document.createElement("canvas");
+        const aspect = vid.videoWidth && vid.videoHeight ? vid.videoWidth / vid.videoHeight : 9 / 16;
+        const h = 72;
+        const w = Math.max(40, Math.min(128, Math.round(h * aspect)));
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return;
+
+        const out: Array<{ tSec: number; dataUrl: string }> = [];
+        for (let i = 0; i < sampleCount; i++) {
+          if (cancelled) return;
+          const tSec = Number(
+            Math.min(
+              Math.max(0.05, effectiveDurationSec - 0.1),
+              ((i + 0.5) / sampleCount) * effectiveDurationSec,
+            ).toFixed(2),
+          );
+          await new Promise<void>((resolve) => {
+            const to = window.setTimeout(resolve, 650);
+            vid.onseeked = () => {
+              window.clearTimeout(to);
+              resolve();
+            };
+            try {
+              vid.currentTime = tSec;
+            } catch {
+              window.clearTimeout(to);
+              resolve();
+            }
+          });
+          if (cancelled) return;
+          try {
+            ctx.drawImage(vid, 0, 0, w, h);
+            out.push({ tSec, dataUrl: canvas.toDataURL("image/jpeg", 0.55) });
+          } catch {}
+        }
+        if (!cancelled && out.length > 0) {
+          setFilmstripFrames(out);
+        }
+      } catch {
+        // Non-fatal: timeline works cleanly without filmstrip frames
+      } finally {
+        try {
+          vid.pause();
+          vid.removeAttribute("src");
+          vid.load();
+        } catch {}
+      }
+    };
+
+    void extract();
+    return () => {
+      cancelled = true;
+      try {
+        vid.pause();
+        vid.removeAttribute("src");
+        vid.load();
+      } catch {}
+    };
+  }, [sourceUrl, effectiveDurationSec]);
+
   const laneLayout = useMemo(() => computeSubtitleTimelineLanes(cues), [cues]);
   const subsTrackHeight = Math.max(
     42,
@@ -306,20 +445,34 @@ export const PresenterCapCutStudio: React.FC<PresenterCapCutStudioProps> = (prop
     [cues, selectedCue],
   );
 
+  const activeOrSelectedCue = useMemo(() => {
+    if (selectedCue) return selectedCue;
+    if (activeCueId) return cues.find((c) => c.id === activeCueId) || null;
+    return cues.find((c) => currentTime >= c.startSec && currentTime <= c.endSec) || null;
+  }, [selectedCue, activeCueId, cues, currentTime]);
+
   const canSplitSelectedCue = useMemo(() => {
-    if (!selectedCue) return false;
+    if (!selectedCue || subsTrackLocked) return false;
     const words = selectedCue.text.trim().split(/\s+/).filter(Boolean);
     if (words.length < 2) return false;
     return selectedCue.endSec - selectedCue.startSec >= 0.35;
-  }, [selectedCue]);
+  }, [selectedCue, subsTrackLocked]);
+
+  const canSplitPlayheadCue = useMemo(() => {
+    if (!activeOrSelectedCue || subsTrackLocked) return false;
+    const words = activeOrSelectedCue.text.trim().split(/\s+/).filter(Boolean);
+    if (words.length < 2) return false;
+    return activeOrSelectedCue.endSec - activeOrSelectedCue.startSec >= 0.35;
+  }, [activeOrSelectedCue, subsTrackLocked]);
 
   const handleSplitSelectedCue = () => {
-    if (!selectedCue) return;
+    const targetCue = activeOrSelectedCue;
+    if (!targetCue || subsTrackLocked) return;
     const splitAt =
-      currentTime > selectedCue.startSec + 0.12 && currentTime < selectedCue.endSec - 0.12
+      currentTime > targetCue.startSec + 0.12 && currentTime < targetCue.endSec - 0.12
         ? currentTime
-        : Number(((selectedCue.startSec + selectedCue.endSec) / 2).toFixed(2));
-    const res = splitPresenterCueAtTime(cues, selectedCue.id, splitAt);
+        : Number(((targetCue.startSec + targetCue.endSec) / 2).toFixed(2));
+    const res = splitPresenterCueAtTime(cues, targetCue.id, splitAt);
     if (res) {
       props.onCuesChange(res.cues, { recordUndoFrom: cues });
       props.onSelectCue(res.rightCue.id);
@@ -332,8 +485,9 @@ export const PresenterCapCutStudio: React.FC<PresenterCapCutStudioProps> = (prop
     cue: PresenterSubtitleCue,
     pxPerSec: number,
     setDragLock: (locked: boolean) => void,
+    setSnapGuide: (guide: TimelineSnapGuideState | null) => void,
   ) => {
-    if (rendering) return;
+    if (rendering || subsTrackLocked) return;
     e.stopPropagation();
     e.preventDefault();
     activeDragCleanupRef.current?.();
@@ -347,6 +501,7 @@ export const PresenterCapCutStudio: React.FC<PresenterCapCutStudioProps> = (prop
     const snapSec = snapEnabled ? Math.min(0.28, Math.max(0.06, 12 / Math.max(18, pxPerSec))) : 0;
 
     setDragLock(true);
+    setSelectedCalloutId(null);
     const wasAlreadySelected = selectedCueId === cue.id;
     props.onSelectCue(cue.id);
 
@@ -370,6 +525,14 @@ export const PresenterCapCutStudio: React.FC<PresenterCapCutStudioProps> = (prop
         latestCues = res.cues;
         const mStart = res.movedCue?.startSec ?? origStart;
         const mEnd = res.movedCue?.endSec ?? origEnd;
+        setSnapGuide(
+          res.snappedAtSec !== null
+            ? {
+                sec: res.snappedAtSec,
+                label: res.snappedKind === "playhead" ? "Игла" : "Субтитър",
+              }
+            : null,
+        );
         setDragInfo({
           cueId: cue.id,
           startSec: mStart,
@@ -393,6 +556,14 @@ export const PresenterCapCutStudio: React.FC<PresenterCapCutStudioProps> = (prop
         latestCues = res.cues;
         const rStart = res.resizedCue?.startSec ?? origStart;
         const rEnd = res.resizedCue?.endSec ?? origEnd;
+        setSnapGuide(
+          res.snappedAtSec !== null
+            ? {
+                sec: res.snappedAtSec,
+                label: res.snappedKind === "playhead" ? "Игла" : "Субтитър",
+              }
+            : null,
+        );
         setDragInfo({
           cueId: cue.id,
           startSec: rStart,
@@ -408,6 +579,7 @@ export const PresenterCapCutStudio: React.FC<PresenterCapCutStudioProps> = (prop
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onUp);
       setDragLock(false);
+      setSnapGuide(null);
       setDragInfo(null);
       activeDragCleanupRef.current = null;
     };
@@ -422,6 +594,113 @@ export const PresenterCapCutStudio: React.FC<PresenterCapCutStudioProps> = (prop
         if (wasAlreadySelected) {
           setActiveSheet("edit_cue");
         }
+      }
+    };
+
+    activeDragCleanupRef.current = cleanup;
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+  };
+
+  const beginCalloutDrag = (
+    e: React.PointerEvent<HTMLDivElement>,
+    kind: "move" | "resize-start" | "resize-end",
+    co: PresenterCallout,
+    pxPerSec: number,
+    markers: Array<{ sec: number; label: string }>,
+    setDragLock: (locked: boolean) => void,
+    setSnapGuide: (guide: TimelineSnapGuideState | null) => void,
+  ) => {
+    if (rendering || calloutsTrackLocked) return;
+    e.stopPropagation();
+    e.preventDefault();
+    activeDragCleanupRef.current?.();
+
+    const startX = e.clientX;
+    const origStart = co.startSec;
+    const origEnd = co.endSec;
+    const origDur = Math.max(0.4, origEnd - origStart);
+    let moved = false;
+
+    const snapCandidates: TimelineSnapCandidate[] = [
+      { sec: currentTimeRef.current, kind: "playhead", label: "Игла" },
+      ...markers.map((m) => ({ sec: m.sec, kind: "marker" as const, label: m.label })),
+      ...cuesRef.current.flatMap((c) => [
+        { sec: c.startSec, kind: "cue" as const, label: "Субтитър" },
+        { sec: c.endSec, kind: "cue" as const, label: "Субтитър" },
+      ]),
+    ];
+
+    setDragLock(true);
+    props.onSelectCue(null);
+    setSelectedCalloutId(co.id);
+
+    const onMove = (ev: PointerEvent) => {
+      const dx = ev.clientX - startX;
+      if (!moved && Math.abs(dx) < 4) return;
+      moved = true;
+      const dt = dx / Math.max(18, pxPerSec);
+      let nextStart = origStart;
+      let nextEnd = origEnd;
+      let snapHit: { sec: number; label?: string | null } | null = null;
+
+      if (kind === "move") {
+        const rawStart = Math.max(0, Math.min(effectiveDurationSec - origDur, origStart + dt));
+        const sn = findMagneticSnapTarget(rawStart, snapCandidates, pxPerSec, {
+          enabled: snapEnabled,
+          thresholdPx: 9,
+          minSec: 0,
+          maxSec: Math.max(0, effectiveDurationSec - origDur),
+        });
+        nextStart = Number(sn.sec.toFixed(2));
+        nextEnd = Number(Math.min(effectiveDurationSec, nextStart + origDur).toFixed(2));
+        if (sn.snapped && sn.targetSec !== null) snapHit = { sec: sn.targetSec, label: sn.label };
+      } else if (kind === "resize-start") {
+        const sn = findMagneticSnapTarget(origStart + dt, snapCandidates, pxPerSec, {
+          enabled: snapEnabled,
+          thresholdPx: 9,
+          minSec: 0,
+          maxSec: Math.max(0, origEnd - 0.4),
+        });
+        nextStart = Number(sn.sec.toFixed(2));
+        if (sn.snapped && sn.targetSec !== null) snapHit = { sec: sn.targetSec, label: sn.label };
+      } else {
+        const sn = findMagneticSnapTarget(origEnd + dt, snapCandidates, pxPerSec, {
+          enabled: snapEnabled,
+          thresholdPx: 9,
+          minSec: origStart + 0.4,
+          maxSec: effectiveDurationSec,
+        });
+        nextEnd = Number(sn.sec.toFixed(2));
+        if (sn.snapped && sn.targetSec !== null) snapHit = { sec: sn.targetSec, label: sn.label };
+      }
+
+      setSnapGuide(snapHit);
+      setCalloutDragInfo({ calloutId: co.id, startSec: nextStart, endSec: nextEnd });
+      props.onCalloutsChange(
+        calloutsRef.current.map((item) =>
+          item.id === co.id ? { ...item, startSec: nextStart, endSec: nextEnd } : item,
+        ),
+      );
+    };
+
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      setDragLock(false);
+      setSnapGuide(null);
+      setCalloutDragInfo(null);
+      activeDragCleanupRef.current = null;
+    };
+
+    const onUp = () => {
+      const wasMoved = moved;
+      cleanup();
+      if (!wasMoved && kind === "move") {
+        props.onSeek(Math.min(effectiveDurationSec, origStart + 0.05));
+        setActiveSheet("callouts");
       }
     };
 
@@ -761,6 +1040,7 @@ export const PresenterCapCutStudio: React.FC<PresenterCapCutStudioProps> = (prop
           </div>
         </div>
       )}
+      {showGridGuide && <ProCompositionGridOverlay />}
       {showSafeZoneGuide && showingRendered && options.aspectRatio === "9:16" && (
         <TikTokSafeZoneOverlay />
       )}
@@ -785,6 +1065,14 @@ export const PresenterCapCutStudio: React.FC<PresenterCapCutStudioProps> = (prop
           ✋ {dragLayoutMode ? "Готово" : "Позиции"}
         </button>
       )}
+      <button
+        type="button"
+        className={`cc-stage-chip ${showGridGuide ? "active" : ""}`}
+        onClick={() => setShowGridGuide((v) => !v)}
+        title="Композиционна решетка 3×3 (Rule of Thirds)"
+      >
+        ⊞ 3×3
+      </button>
       <button
         type="button"
         className="cc-stage-chip"
@@ -817,19 +1105,102 @@ export const PresenterCapCutStudio: React.FC<PresenterCapCutStudioProps> = (prop
     </>
   ) : null;
 
-  // Timeline (CapCut fixed center needle + audio waveform + draggable/resizable subtitle blocks)
+  const presenterTrackDefs = useMemo<ProTimelineTrackDef[]>(() => {
+    const list: ProTimelineTrackDef[] = [];
+    if (filmstripFrames.length > 0) {
+      list.push({
+        id: "v1_presenter",
+        badge: "V1",
+        label: "Видео",
+        kind: "video",
+        heightPx: 42,
+      });
+    }
+    list.push({
+      id: "a1_voice",
+      badge: "A1",
+      label: "Глас",
+      kind: "audio",
+      heightPx: 30,
+      muted: audioTrackMuted,
+      onToggleMute: () => setAudioTrackMuted((v) => !v),
+    });
+    list.push({
+      id: "t1_cues",
+      badge: "T",
+      label: "Субтитри",
+      kind: "subtitle",
+      heightPx: subsTrackHeight,
+      locked: subsTrackLocked,
+      onToggleLock: () => setSubsTrackLocked((v) => !v),
+    });
+    if (callouts.length > 0) {
+      list.push({
+        id: "fx_callouts",
+        badge: "🏷️",
+        label: "Табелки",
+        kind: "callout",
+        heightPx: 30,
+        locked: calloutsTrackLocked,
+        onToggleLock: () => setCalloutsTrackLocked((v) => !v),
+      });
+    }
+    return list;
+  }, [
+    filmstripFrames.length,
+    audioTrackMuted,
+    subsTrackHeight,
+    subsTrackLocked,
+    callouts.length,
+    calloutsTrackLocked,
+  ]);
+
+  const presenterMinimapSegments = useMemo<ProMinimapSegment[]>(() => {
+    const segs: ProMinimapSegment[] = cues.map((c) => ({
+      startSec: c.startSec,
+      endSec: c.endSec,
+      color: "#f59e0b",
+      selected: c.id === selectedCueId,
+    }));
+    for (const sr of diagnostics?.silenceRanges || []) {
+      segs.push({
+        startSec: sr.startSec,
+        endSec: sr.endSec,
+        color: "rgba(239, 68, 68, 0.72)",
+      });
+    }
+    return segs;
+  }, [cues, selectedCueId, diagnostics?.silenceRanges]);
+
+  // Timeline (CapCut Pro fixed center needle + V1 filmstrip + audio waveform + draggable/resizable subtitles & callouts)
   const timeline = sourceUrl ? (
     <CapCutCenterTimeline
       durationSec={effectiveDurationSec}
       currentTimeSec={currentTime}
       isPlaying={isPlaying}
-      onSeek={props.onSeek}
+      fps={outputFps}
+      tracks={presenterTrackDefs}
+      minimapSegments={presenterMinimapSegments}
+      snapEnabled={snapEnabled}
+      onToggleSnap={() => setSnapEnabled((v) => !v)}
+      onSplitAtPlayhead={handleSplitSelectedCue}
+      canSplitAtPlayhead={canSplitPlayheadCue}
+      splitTitle="Раздели субтитъра на иглата (S)"
+      onSeek={(t, opts) => {
+        props.onSeek(t, opts);
+        if (opts?.keepPlaying && videoRef.current?.paused) {
+          void videoRef.current.play().catch(() => {});
+        }
+      }}
       onScrubEnd={props.onScrubEnd}
       timelineKey={sourceUrl}
-      onEmptyTrackTap={() => props.onSelectCue(null)}
+      onEmptyTrackTap={() => {
+        props.onSelectCue(null);
+        setSelectedCalloutId(null);
+      }}
       headerLeft={
-        <span>
-          <strong style={{ color: "#fff" }}>{cues.length}</strong> субтитри • Плъзни с пръст • Хвани таб за местене
+        <span className="cc-pro-tl-count">
+          <strong style={{ color: "#fff" }}>{cues.length}</strong> субт.
         </span>
       }
       headerRight={
@@ -841,19 +1212,40 @@ export const PresenterCapCutStudio: React.FC<PresenterCapCutStudioProps> = (prop
             padding: "0 6px",
             fontSize: 10.5,
             gap: 3,
-            color: snapEnabled ? "#38bdf8" : "#64748b",
+            color: rippleMode ? "#f59e0b" : "#94a3b8",
           }}
-          onClick={() => setSnapEnabled((v) => !v)}
-          title="Магнитно прилепване"
+          onClick={() => setRippleMode((v) => !v)}
+          title="Ripple режим — местенето на субтитър измества и следващите"
         >
-          <Magnet size={11} /> Магнит
+          <Magnet size={11} /> Ripple
         </button>
       }
     >
-      {({ halfW, pxPerSec, setDragLock }) => (
+      {({ halfW, pxPerSec, markers, setDragLock, setSnapGuide }) => (
         <>
-          {/* Track 1: Audio Waveform (shows exact voice syllables under center needle!) */}
-          <div className="cc-track-row audio-track">
+          {/* Track 0 (V1): Lightweight Presenter Video Filmstrip */}
+          {filmstripFrames.length > 0 && (
+            <div className="cc-track-row presenter-video-track">
+              <div
+                className="cc-presenter-filmstrip-box"
+                style={{
+                  left: halfW,
+                  width: Math.max(80, Math.round(effectiveDurationSec * pxPerSec)),
+                }}
+              >
+                <ProFilmstripLayer
+                  frames={filmstripFrames}
+                  srcStart={0}
+                  srcEnd={effectiveDurationSec}
+                  widthPx={Math.max(80, Math.round(effectiveDurationSec * pxPerSec))}
+                />
+                <div className="cc-presenter-filmstrip-scrim" />
+              </div>
+            </div>
+          )}
+
+          {/* Track 1 (A1): Audio Waveform + Clickable Silence Zones */}
+          <div className={`cc-track-row audio-track ${audioTrackMuted ? "is-muted-track" : ""}`}>
             <div
               className="cc-wave-track-box"
               style={{ left: halfW, width: Math.max(80, Math.round(effectiveDurationSec * pxPerSec)) }}
@@ -864,11 +1256,33 @@ export const PresenterCapCutStudio: React.FC<PresenterCapCutStudioProps> = (prop
                 durationSec={effectiveDurationSec}
                 widthPx={Math.max(80, Math.round(effectiveDurationSec * pxPerSec))}
               />
+              {(diagnostics?.silenceRanges || []).map((sr, sIdx) => {
+                const sLeft = sr.startSec * pxPerSec;
+                const sWidth = Math.max(8, (sr.endSec - sr.startSec) * pxPerSec);
+                if (sWidth < 14) return null;
+                return (
+                  <button
+                    key={`sil_${sIdx}`}
+                    type="button"
+                    data-capcut-interactive="true"
+                    className="cc-pro-silence-hit"
+                    style={{ left: sLeft, width: sWidth }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      props.onSeek(sr.startSec);
+                    }}
+                    title={`Пауза ${(sr.endSec - sr.startSec).toFixed(1)}s (${formatCapCutTime(sr.startSec)}) — кликни за скок`}
+                  />
+                );
+              })}
             </div>
           </div>
 
-          {/* Track 2: Draggable & Resizable Subtitle Blocks */}
-          <div className="cc-track-row" style={{ height: subsTrackHeight }}>
+          {/* Track 2 (T): Draggable & Resizable Subtitle Blocks */}
+          <div
+            className={`cc-track-row ${subsTrackLocked ? "is-locked-track" : ""}`}
+            style={{ height: subsTrackHeight }}
+          >
             {cues.map((cue, idx) => {
               const left = halfW + cue.startSec * pxPerSec;
               const lane = laneLayout.laneByCueId[cue.id] ?? 0;
@@ -895,7 +1309,9 @@ export const PresenterCapCutStudio: React.FC<PresenterCapCutStudioProps> = (prop
                     .filter(Boolean)
                     .join(" ")}
                   style={{ left, width, top, height: LANE_H }}
-                  onPointerDown={(e) => beginCueDrag(e, "move", cue, pxPerSec, setDragLock)}
+                  onPointerDown={(e) =>
+                    beginCueDrag(e, "move", cue, pxPerSec, setDragLock, setSnapGuide)
+                  }
                   onDoubleClick={() => {
                     props.onSelectCue(cue.id);
                     setActiveSheet("edit_cue");
@@ -907,11 +1323,13 @@ export const PresenterCapCutStudio: React.FC<PresenterCapCutStudioProps> = (prop
                     </span>
                   )}
 
-                  {isSelected && (
+                  {isSelected && !subsTrackLocked && (
                     <div
                       data-capcut-interactive="true"
                       className="cc-trim-handle left"
-                      onPointerDown={(e) => beginCueDrag(e, "resize-start", cue, pxPerSec, setDragLock)}
+                      onPointerDown={(e) =>
+                        beginCueDrag(e, "resize-start", cue, pxPerSec, setDragLock, setSnapGuide)
+                      }
                       onClick={(e) => e.stopPropagation()}
                     />
                   )}
@@ -919,11 +1337,13 @@ export const PresenterCapCutStudio: React.FC<PresenterCapCutStudioProps> = (prop
                   <span className="cc-sub-idx">#{idx + 1}</span>
                   <span className="cc-sub-text">{cue.text}</span>
 
-                  {isSelected && (
+                  {isSelected && !subsTrackLocked && (
                     <div
                       data-capcut-interactive="true"
                       className="cc-trim-handle right"
-                      onPointerDown={(e) => beginCueDrag(e, "resize-end", cue, pxPerSec, setDragLock)}
+                      onPointerDown={(e) =>
+                        beginCueDrag(e, "resize-end", cue, pxPerSec, setDragLock, setSnapGuide)
+                      }
                       onClick={(e) => e.stopPropagation()}
                     />
                   )}
@@ -944,26 +1364,76 @@ export const PresenterCapCutStudio: React.FC<PresenterCapCutStudioProps> = (prop
             </button>
           </div>
 
-          {/* Track 3: Callouts (when present) */}
+          {/* Track 3 (🏷️): Draggable & Resizable Callouts */}
           {callouts.length > 0 && (
-            <div className="cc-track-row callout-track">
-              {callouts.map((co) => (
-                <div
-                  key={co.id}
-                  data-capcut-interactive="true"
-                  className="cc-callout-block"
-                  style={{
-                    left: halfW + co.startSec * pxPerSec,
-                    width: Math.max(46, (co.endSec - co.startSec) * pxPerSec),
-                  }}
-                  onClick={() => {
-                    props.onSeek(co.startSec + 0.05);
-                    setActiveSheet("callouts");
-                  }}
-                >
-                  🏷️ {co.text}
-                </div>
-              ))}
+            <div className={`cc-track-row callout-track ${calloutsTrackLocked ? "is-locked-track" : ""}`}>
+              {callouts.map((co) => {
+                const isCoSelected = selectedCalloutId === co.id;
+                const isCoDragging = calloutDragInfo?.calloutId === co.id;
+                return (
+                  <div
+                    key={co.id}
+                    data-capcut-interactive="true"
+                    className={`cc-callout-block ${isCoSelected ? "is-selected" : ""}`}
+                    style={{
+                      left: halfW + co.startSec * pxPerSec,
+                      width: Math.max(46, (co.endSec - co.startSec) * pxPerSec),
+                    }}
+                    onPointerDown={(e) =>
+                      beginCalloutDrag(e, "move", co, pxPerSec, markers, setDragLock, setSnapGuide)
+                    }
+                    onDoubleClick={(e) => {
+                      e.stopPropagation();
+                      setActiveSheet("callouts");
+                    }}
+                    title={`${co.text} (${formatCapCutTime(co.startSec)} → ${formatCapCutTime(co.endSec)}) • Влачи за местене`}
+                  >
+                    {isCoDragging && calloutDragInfo && (
+                      <span className="cc-drag-pill">
+                        {formatCapCutTime(calloutDragInfo.startSec)} →{" "}
+                        {formatCapCutTime(calloutDragInfo.endSec)}
+                      </span>
+                    )}
+                    {isCoSelected && !calloutsTrackLocked && (
+                      <div
+                        data-capcut-interactive="true"
+                        className="cc-trim-handle left"
+                        onPointerDown={(e) =>
+                          beginCalloutDrag(
+                            e,
+                            "resize-start",
+                            co,
+                            pxPerSec,
+                            markers,
+                            setDragLock,
+                            setSnapGuide,
+                          )
+                        }
+                        onClick={(e) => e.stopPropagation()}
+                      />
+                    )}
+                    <span className="cc-callout-text">🏷️ {co.text}</span>
+                    {isCoSelected && !calloutsTrackLocked && (
+                      <div
+                        data-capcut-interactive="true"
+                        className="cc-trim-handle right"
+                        onPointerDown={(e) =>
+                          beginCalloutDrag(
+                            e,
+                            "resize-end",
+                            co,
+                            pxPerSec,
+                            markers,
+                            setDragLock,
+                            setSnapGuide,
+                          )
+                        }
+                        onClick={(e) => e.stopPropagation()}
+                      />
+                    )}
+                  </div>
+                );
+              })}
             </div>
           )}
         </>
@@ -1486,8 +1956,63 @@ export const PresenterCapCutStudio: React.FC<PresenterCapCutStudioProps> = (prop
     }
 
     if (activeSheet === "export") {
+      const presenterChecks = evaluatePresenterPreExportChecks({
+        hasVideo: Boolean(sourceUrl),
+        durationSec: effectiveDurationSec,
+        cuesCount: cues.length,
+        cuesNeuralAligned,
+        hasLinkedCar: Boolean(options.carTitle?.trim()),
+        outputFps,
+      });
+
+      const handleCapturePresenterCover = async () => {
+        if (capturingCover) return;
+        setCapturingCover(true);
+        try {
+          const res = await captureProCoverFrame({
+            mediaEl: videoRef.current,
+            carTitle: options.carTitle || filename || "IS AUTO Варна",
+            priceText: options.carPriceText || undefined,
+            aspect: options.aspectRatio === "16:9" ? "16:9" : "9:16",
+          });
+          if (res) setCapturedCover(res);
+        } finally {
+          setCapturingCover(false);
+        }
+      };
+
       return (
         <>
+          <div className="cc-sheet-section">
+            <ProPreExportChecklist
+              checks={presenterChecks}
+              onFixAction={(id) => setActiveSheet(id as PresenterSheetId)}
+            />
+          </div>
+
+          {sourceUrl && (
+            <div className="cc-sheet-section">
+              <ProCoverPickerCard
+                coverDataUrl={capturedCover?.dataUrl || null}
+                busy={capturingCover}
+                onCaptureCurrentFrame={() => void handleCapturePresenterCover()}
+                onDownloadCover={
+                  capturedCover
+                    ? () =>
+                        void downloadMediaSafely({
+                          kind: "cover",
+                          blob: capturedCover.blob,
+                          url: capturedCover.dataUrl,
+                          fileName: capturedCover.filename,
+                          ext: "jpg",
+                          mimeType: "image/jpeg",
+                        })
+                    : undefined
+                }
+              />
+            </div>
+          )}
+
           {runtimeMode === "static_cloud" && (
             <div className="cc-sheet-section">
               <div className="cc-sheet-label">Къде да се рендира</div>
@@ -1656,6 +2181,38 @@ export const PresenterCapCutStudio: React.FC<PresenterCapCutStudioProps> = (prop
         isPlaying,
         onTogglePlay: props.onTogglePlay,
         playDisabled: !sourceUrl,
+        fps: outputFps,
+        onStepFrame: (dir) => {
+          const step = 1 / Math.max(24, outputFps || 30);
+          const next = Math.max(
+            0,
+            Math.min(effectiveDurationSec, Number((currentTime + dir * step).toFixed(3))),
+          );
+          props.onSeek(next);
+        },
+        playbackRate,
+        onCyclePlaybackRate: () => {
+          const rates = [0.5, 1, 1.5, 2];
+          const idx = rates.indexOf(playbackRate);
+          setPlaybackRate(rates[(idx + 1) % rates.length]);
+        },
+        onSplitAtPlayhead: handleSplitSelectedCue,
+        canSplitAtPlayhead: canSplitPlayheadCue,
+        onDeleteSelected:
+          selectedCue && !subsTrackLocked
+            ? () => {
+                props.onDeleteCue(selectedCue.id);
+                props.onSelectCue(null);
+              }
+            : selectedCalloutId && !calloutsTrackLocked
+              ? () => {
+                  props.onCalloutsChange(callouts.filter((c) => c.id !== selectedCalloutId));
+                  setSelectedCalloutId(null);
+                }
+              : undefined,
+        canDeleteSelected: Boolean(
+          (selectedCue && !subsTrackLocked) || (selectedCalloutId && !calloutsTrackLocked),
+        ),
         onJumpPrevCut:
           sourceUrl && cues.length > 0
             ? () => {

@@ -341,6 +341,9 @@ export interface ClipOpticalSummary {
   sharpnessScore: number;
   subjectCenterX: number;
   subjectCenterY?: number;
+  /** Optional manual 9:16 crop focus override set by user in Per-Clip Inspector (0.08..0.92). */
+  manualCropXRatio?: number;
+  manualCropYRatio?: number;
   subjectWidthRatio: number;
   recommendedFraming: "smart_crop" | "blur_bg";
   autoExposureOffset: number;
@@ -4148,6 +4151,12 @@ export function buildAllClipsTimeline(params: {
 
     if (opts?.altCropOffset) {
       segCropX = round2(clamp(segCropX + opts.altCropOffset, 0.15, 0.85));
+    }
+    if (typeof clip.manualCropXRatio === "number" && Number.isFinite(clip.manualCropXRatio)) {
+      segCropX = round2(clamp(clip.manualCropXRatio, 0.08, 0.92));
+    }
+    if (typeof clip.manualCropYRatio === "number" && Number.isFinite(clip.manualCropYRatio)) {
+      segCropY = round2(clamp(clip.manualCropYRatio, 0.12, 0.88));
     }
 
     if (endSec - startSec < 0.25) {
