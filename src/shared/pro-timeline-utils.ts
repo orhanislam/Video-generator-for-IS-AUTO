@@ -89,14 +89,20 @@ export function formatProTimecode(
  */
 export function formatRulerLabel(sec: number, showSubSecond: boolean): string {
   const safe = Math.max(0, Number.isFinite(sec) ? sec : 0);
-  const mins = Math.floor(safe / 60);
-  const rem = safe - mins * 60;
-  if (showSubSecond && Math.abs(rem - Math.round(rem)) > 0.02) {
-    const whole = Math.floor(rem);
-    const tenths = Math.round((rem - whole) * 10) % 10;
-    return `${String(mins).padStart(2, "0")}:${String(whole).padStart(2, "0")}.${tenths}`;
+  if (showSubSecond) {
+    const totalTenths = Math.round(safe * 10);
+    if (totalTenths % 10 !== 0) {
+      const mins = Math.floor(totalTenths / 600);
+      const remTenths = totalTenths - mins * 600;
+      const whole = Math.floor(remTenths / 10);
+      const tenths = remTenths % 10;
+      return `${String(mins).padStart(2, "0")}:${String(whole).padStart(2, "0")}.${tenths}`;
+    }
   }
-  return `${String(mins).padStart(2, "0")}:${String(Math.round(rem)).padStart(2, "0")}`;
+  const totalSecs = Math.round(safe);
+  const mins = Math.floor(totalSecs / 60);
+  const remSecs = totalSecs - mins * 60;
+  return `${String(mins).padStart(2, "0")}:${String(remSecs).padStart(2, "0")}`;
 }
 
 /**
@@ -255,6 +261,7 @@ export function findMagneticSnapTarget(
 export function extractWaveformPeaksFromChannelData(
   channelData: Float32Array | readonly number[],
   targetBars: number = 320,
+  secondChannelData?: Float32Array | readonly number[] | null,
 ): number[] {
   const len = channelData.length;
   if (len === 0) return [];
@@ -262,6 +269,7 @@ export function extractWaveformPeaksFromChannelData(
   const blockSize = Math.max(1, Math.floor(len / count));
   const rawPeaks = new Array<number>(count);
   let maxPeak = 0.0001;
+  const hasCh1 = Boolean(secondChannelData && secondChannelData.length > 0);
 
   for (let i = 0; i < count; i++) {
     const start = Math.floor((i / count) * len);
@@ -270,7 +278,11 @@ export function extractWaveformPeaksFromChannelData(
     const stride = Math.max(1, Math.floor((end - start) / 64));
     let peak = 0;
     for (let j = start; j < end; j += stride) {
-      const abs = Math.abs(channelData[j] || 0);
+      let abs = Math.abs(channelData[j] || 0);
+      if (hasCh1 && j < secondChannelData!.length) {
+        const abs1 = Math.abs(secondChannelData![j] || 0);
+        if (abs1 > abs) abs = abs1;
+      }
       if (abs > peak) peak = abs;
     }
     rawPeaks[i] = peak;
@@ -293,7 +305,8 @@ export function extractWaveformPeaksFromAudioBuffer(
   if (!buffer || buffer.length === 0 || buffer.numberOfChannels === 0) return [];
   try {
     const ch0 = buffer.getChannelData(0);
-    return extractWaveformPeaksFromChannelData(ch0, targetBars);
+    const ch1 = buffer.numberOfChannels >= 2 ? buffer.getChannelData(1) : null;
+    return extractWaveformPeaksFromChannelData(ch0, targetBars, ch1);
   } catch {
     return [];
   }
@@ -339,9 +352,20 @@ export function normalizeLoopRange(
 ): TimelineLoopRange | null {
   if (!range) return null;
   const safeDur = Math.max(0.5, Number.isFinite(durationSec) ? durationSec : 1);
-  let inSec = Math.max(0, Math.min(safeDur - minSpanSec, range.inSec));
-  let outSec = Math.max(inSec + minSpanSec, Math.min(safeDur, range.outSec));
-  if (outSec <= inSec + 0.05) {
+  const effMinSpan = Math.min(
+    Math.max(0.05, Number.isFinite(minSpanSec) ? minSpanSec : 0.25),
+    safeDur * 0.5,
+  );
+  let rawIn = Number.isFinite(range.inSec) ? range.inSec : 0;
+  let rawOut = Number.isFinite(range.outSec) ? range.outSec : safeDur;
+  if (rawIn > rawOut) {
+    const tmp = rawIn;
+    rawIn = rawOut;
+    rawOut = tmp;
+  }
+  let inSec = Math.max(0, Math.min(safeDur - effMinSpan, rawIn));
+  let outSec = Math.max(inSec + effMinSpan, Math.min(safeDur, rawOut));
+  if (outSec <= inSec + 0.04) {
     inSec = 0;
     outSec = safeDur;
   }

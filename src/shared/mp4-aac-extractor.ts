@@ -141,6 +141,13 @@ function parseEsdsAudioSpecificConfig(
       if (flags & 0x20) pos += 2;
     } else if (tag === 0x04) {
       // DecoderConfigDescriptor: objectTypeIndication (1) + streamType (1) + bufferSizeDB (3) + maxBitrate (4) + avgBitrate (4) = 13 bytes
+      if (pos < end) {
+        const oti = u8[pos];
+        // Reject MP3-in-MP4 (0x69, 0x6B), AC-3 (0xA5), E-AC-3 (0xA6), Opus (0xAD) inside `mp4a`
+        if (oti !== 0x40 && oti !== 0x66 && oti !== 0x67 && oti !== 0x68) {
+          return null;
+        }
+      }
       pos += 13;
     } else if (tag === 0x05) {
       // DecoderSpecificInfo (AudioSpecificConfig)
@@ -176,8 +183,8 @@ function parseEsdsAudioSpecificConfig(
       }
       const chCfg = readBits(4);
 
-      // For explicit HE-AAC (SBR = 5) or HE-AACv2 (PS = 29), capture extension sampling frequency
-      // so raw MP4 muxing preserves full SBR bandwidth instead of stripping to core half-rate!
+      // For explicit HE-AAC (SBR = 5) or HE-AACv2 (PS = 29), or implicit backward-compatible SBR (`syncExtensionType == 0x2b7`),
+      // capture extension sampling frequency so raw MP4 muxing preserves full SBR bandwidth instead of stripping to core half-rate!
       let extSampleRate: number | undefined;
       if (audioObjectType === 5 || audioObjectType === 29) {
         const extSrIdx = readBits(4);
@@ -185,6 +192,26 @@ function parseEsdsAudioSpecificConfig(
           extSampleRate = readBits(24);
         } else if (extSrIdx >= 0 && extSrIdx < MPEG4_SAMPLE_RATES.length) {
           extSampleRate = MPEG4_SAMPLE_RATES[extSrIdx];
+        }
+      } else if (ascLen * 8 - bitPos >= 16) {
+        // GASpecificConfig (3 bits: frameLengthFlag, dependsOnCoreCoder=0, extensionFlag=0) followed by 11-bit syncExtensionType 0x2b7
+        const depCore = (readBits(3) >> 1) & 1;
+        if (depCore === 0 && ascLen * 8 - bitPos >= 16) {
+          const syncExt = readBits(11);
+          if (syncExt === 0x2b7) {
+            const extAot = readBits(5);
+            if (extAot === 5 || extAot === 29) {
+              const sbrPresent = readBits(1);
+              if (sbrPresent === 1 && ascLen * 8 - bitPos >= 4) {
+                const extSrIdx = readBits(4);
+                if (extSrIdx === 0x0f && ascLen * 8 - bitPos >= 24) {
+                  extSampleRate = readBits(24);
+                } else if (extSrIdx >= 0 && extSrIdx < MPEG4_SAMPLE_RATES.length) {
+                  extSampleRate = MPEG4_SAMPLE_RATES[extSrIdx];
+                }
+              }
+            }
+          }
         }
       }
 
@@ -219,12 +246,26 @@ function parseMp4aSampleEntry(
   // AudioSampleEntry header: 6 reserved + 2 data_ref_idx = 8 bytes; QuickTime version (uint16) at +8
   if (entryStart + 28 > entryEnd) return null;
   const qtVersion = dv.getUint16(entryStart + 8, false);
-  const channelCount = Math.max(1, Math.min(7, dv.getUint16(entryStart + 16, false) || 2));
-  const sampleRate = dv.getUint16(entryStart + 24, false) || 44100;
+  let channelCount = Math.max(1, Math.min(7, dv.getUint16(entryStart + 16, false) || 2));
+  let sampleRate = dv.getUint16(entryStart + 24, false) || 44100;
 
   let childrenOffset = entryStart + 28;
-  if (qtVersion === 1) childrenOffset += 16;
-  else if (qtVersion === 2) childrenOffset += 36;
+  if (qtVersion === 1) {
+    childrenOffset += 16;
+  } else if (qtVersion === 2) {
+    // QuickTime Sound Sample Description v2: float64 audioSampleRate at +32, uint32 numAudioChannels at +40
+    if (entryStart + 64 <= entryEnd) {
+      const v2Rate = dv.getFloat64(entryStart + 32, false);
+      const v2Ch = dv.getUint32(entryStart + 40, false);
+      if (Number.isFinite(v2Rate) && v2Rate >= 7350 && v2Rate <= 192000) {
+        sampleRate = Math.round(v2Rate);
+      }
+      if (v2Ch >= 1 && v2Ch <= 8) {
+        channelCount = Math.min(7, v2Ch);
+      }
+    }
+    childrenOffset += 36;
+  }
 
   const fallback: AacCodecInfo = {
     adtsProfileMinus1: 1, // AAC-LC
@@ -236,13 +277,15 @@ function parseMp4aSampleEntry(
     const childBoxes = listBoxes(u8, dv, childrenOffset, entryEnd);
     for (const cb of childBoxes) {
       if (cb.type === "esds") {
-        return parseEsdsAudioSpecificConfig(u8, cb.dataStart, cb.end) || fallback;
+        const parsed = parseEsdsAudioSpecificConfig(u8, cb.dataStart, cb.end);
+        return parsed;
       }
       if (cb.type === "wave") {
         const waveChildren = listBoxes(u8, dv, cb.dataStart, cb.end);
         const esds = waveChildren.find((w) => w.type === "esds");
         if (esds) {
-          return parseEsdsAudioSpecificConfig(u8, esds.dataStart, esds.end) || fallback;
+          const parsed = parseEsdsAudioSpecificConfig(u8, esds.dataStart, esds.end);
+          return parsed;
         }
       }
     }
@@ -266,7 +309,10 @@ export function isLikelyMp4Container(input: ArrayBuffer | Uint8Array): boolean {
     tag === "styp" ||
     tag === "wide" ||
     tag === "free" ||
-    tag === "skip"
+    tag === "skip" ||
+    tag === "pdin" ||
+    tag === "uuid" ||
+    tag === "meta"
   );
 }
 
@@ -382,7 +428,8 @@ function locateMp4AacTrackFrames(u8: Uint8Array): {
         for (let i = 0; i < chunkCount && stco.dataStart + 8 + i * 4 + 4 <= stco.end; i++) {
           chunkOffsets.push(readU32(dv, stco.dataStart + 8 + i * 4));
         }
-      } else if (co64 && co64.dataStart + 8 <= co64.end) {
+      }
+      if (chunkOffsets.length === 0 && co64 && co64.dataStart + 8 <= co64.end) {
         const chunkCount = readU32(dv, co64.dataStart + 4);
         for (let i = 0; i < chunkCount && co64.dataStart + 8 + i * 8 + 8 <= co64.end; i++) {
           chunkOffsets.push(readU64AsNumber(dv, co64.dataStart + 8 + i * 8));

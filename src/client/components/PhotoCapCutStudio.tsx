@@ -159,14 +159,14 @@ export interface PhotoCapCutStudioProps {
   onSwitchToClassic: () => void;
   onSelectCar: (car: ClientCarListing) => void;
   onSetMonitorMode: (mode: "timeline" | "rendered") => void;
-  onSeek: (timeSec: number) => void;
+  onSeek: (timeSec: number, opts?: { fromScrub?: boolean; keepPlaying?: boolean }) => void;
   onTogglePlay: () => void;
   onPlayWithVoice: () => void;
   onToggleVoicePreviewMute?: () => void;
   onSelectSlot: (slotIndex: number, seekToStart?: boolean) => void;
   onPinSlotPhoto: (segmentId: string, pinKey: string, photoId: string | null) => void;
   onShiftSlotBoundary: (segmentId: string, pinKey: string, nextShiftSec: number, opts?: { recordUndo?: boolean }) => void;
-  onSplitSlot: (segmentId: string, pinKey: string, wordCount: number) => void;
+  onSplitSlot: (segmentId: string, pinKey: string, wordCount: number, splitWordIndex?: number) => void;
   onMergeSlotWithNext: (segmentId: string, pinKey: string, parentKey?: string, nextParentKey?: string) => void;
   onEditSlotClauseText: (segmentId: string, oldText: string, newText: string, parentKey?: string) => void;
   onRemoveSlotClause: (segmentId: string, clauseText: string) => void;
@@ -524,13 +524,19 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
 
   const handleSplitSlotAtPlayhead = () => {
     if (!canSplitAtPlayhead || !activePlayheadSlot || !activePlayheadSlot.clausePinKey) return;
+    const totalWords = activePlayheadSlot.wordCount || 2;
     const splitWords = computeSlotSplitWordCountAtTime({
       playheadSec: currentTimeSec,
       slotStartSec: activePlayheadSlot.startSec,
       slotEndSec: activePlayheadSlot.endSec,
-      wordCount: activePlayheadSlot.wordCount || 2,
+      wordCount: totalWords,
     });
-    props.onSplitSlot(activePlayheadSlot.segmentId, activePlayheadSlot.clausePinKey, splitWords);
+    props.onSplitSlot(
+      activePlayheadSlot.segmentId,
+      activePlayheadSlot.clausePinKey,
+      totalWords,
+      splitWords,
+    );
   };
 
   // Primary Bottom Bar (CapCut clean 6-icon strip)
@@ -579,32 +585,41 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
             label: "Смяна",
             icon: <ImageIcon size={19} />,
             accent: "primary",
-            onClick: () => setActiveSheet("replace_photo"),
+            disabled: photoTrackLocked,
+            onClick: () => {
+              if (!photoTrackLocked) setActiveSheet("replace_photo");
+            },
           },
           {
             id: "ctx_split",
             label: "Раздели",
             icon: <Scissors size={19} />,
-            disabled: !selectedSlot.splitEligible,
-            onClick: () =>
-              props.onSplitSlot(
-                selectedSlot.segmentId,
-                selectedSlot.clausePinKey || "",
-                selectedSlot.wordCount || 2,
-              ),
+            disabled: photoTrackLocked || !selectedSlot.splitEligible,
+            onClick: () => {
+              if (!photoTrackLocked) {
+                props.onSplitSlot(
+                  selectedSlot.segmentId,
+                  selectedSlot.clausePinKey || "",
+                  selectedSlot.wordCount || 2,
+                );
+              }
+            },
           },
           {
             id: "ctx_merge",
             label: "Слей",
             icon: <Link2 size={19} />,
-            disabled: !selectedSlot.mergeEligible,
-            onClick: () =>
-              props.onMergeSlotWithNext(
-                selectedSlot.segmentId,
-                selectedSlot.clausePinKey || "",
-                selectedSlot.forcedSplitParentKey,
-                nextSlot?.forcedSplitParentKey,
-              ),
+            disabled: photoTrackLocked || !selectedSlot.mergeEligible,
+            onClick: () => {
+              if (!photoTrackLocked) {
+                props.onMergeSlotWithNext(
+                  selectedSlot.segmentId,
+                  selectedSlot.clausePinKey || "",
+                  selectedSlot.forcedSplitParentKey,
+                  nextSlot?.forcedSplitParentKey,
+                );
+              }
+            },
           },
           {
             id: "ctx_text",
@@ -617,9 +632,12 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
             label: "Изтрий",
             icon: <Trash2 size={19} />,
             accent: "danger",
+            disabled: photoTrackLocked,
             onClick: () => {
-              props.onRemoveSlotClause(selectedSlot.segmentId, selectedSlot.spokenClause);
-              setExplicitSelection(false);
+              if (!photoTrackLocked) {
+                props.onRemoveSlotClause(selectedSlot.segmentId, selectedSlot.spokenClause);
+                setExplicitSelection(false);
+              }
             },
           },
         ]
@@ -1099,7 +1117,7 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
       onSplitAtPlayhead={handleSplitSlotAtPlayhead}
       canSplitAtPlayhead={canSplitAtPlayhead}
       splitTitle="Раздели кадъра точно на иглата (S)"
-      onSeek={(t) => props.onSeek(t)}
+      onSeek={props.onSeek}
       timelineKey={car.id}
       onEmptyTrackTap={() => setExplicitSelection(false)}
       headerLeft={
@@ -1181,7 +1199,9 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
                       e.stopPropagation();
                       setExplicitSelection(true);
                       props.onSelectSlot(idx, true);
-                      setActiveSheet("replace_photo");
+                      if (!photoTrackLocked) {
+                        setActiveSheet("replace_photo");
+                      }
                     }}
                   >
                     <div className="cc-clip-inner">
@@ -1795,14 +1815,24 @@ export const PhotoCapCutStudio: React.FC<PhotoCapCutStudioProps> = (props) => {
                 <button
                   type="button"
                   className={`cc-pill-btn ${framingMode === "cinema_stage" ? "active" : ""}`}
-                  onClick={() => props.onSetFramingMode("cinema_stage")}
+                  onClick={() => {
+                    props.onSetFramingMode("cinema_stage");
+                    if (normOverlayLayout.carVisibilityMode === "full_bleed") {
+                      updateOverlayLayout({ carVisibilityMode: "car_stage" });
+                    }
+                  }}
                 >
                   Цяла кола (Cinema Stage)
                 </button>
                 <button
                   type="button"
                   className={`cc-pill-btn ${framingMode === "full_bleed_pan" ? "active" : ""}`}
-                  onClick={() => props.onSetFramingMode("full_bleed_pan")}
+                  onClick={() => {
+                    props.onSetFramingMode("full_bleed_pan");
+                    if (normOverlayLayout.carVisibilityMode === "car_stage") {
+                      updateOverlayLayout({ carVisibilityMode: "full_bleed" });
+                    }
+                  }}
                 >
                   Пълен екран (Pan)
                 </button>

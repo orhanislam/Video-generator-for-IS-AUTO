@@ -11,6 +11,8 @@
     "start": "NODE_ENV=production tsx src/server/index.ts",
     "typecheck": "tsc --noEmit",
     "test": "tsx src/server/__tests__/studio-pipeline.test.ts",
+    "test:unit": "node scripts/run-all-tests.mjs --fast",
+    "test:all": "node scripts/run-all-tests.mjs --full",
     "test:pro-fx": "tsx src/server/__tests__/cinema-pro-fx.test.ts",
     "test:stabilizer": "tsx src/server/__tests__/super-pro-stabilizer.test.ts",
     "test:presenter": "tsx src/server/__tests__/presenter-video.test.ts",

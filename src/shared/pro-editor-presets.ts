@@ -95,7 +95,7 @@ export const BUILTIN_PRO_STYLE_PRESETS: ProBrandStylePreset[] = [
     speedRampsEnabled: true,
     photoLayout: {
       ...DEFAULT_PHOTO_OVERLAY_LAYOUT,
-      carVisibilityMode: "car_stage",
+      carVisibilityMode: "full_bleed",
     },
     photoFramingMode: "full_bleed_pan",
   },

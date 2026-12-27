@@ -35,16 +35,16 @@ const FACTORY_ADMIN_CODE_ITEM_RX =
 
 /** Sales boilerplate / contact / price chatter that must never be narrated as a "fact". */
 const BOILERPLATE_RX =
-  /лизинг|бартер|кредит|застраховк|за\s+повече\s+информаци|обадете|обаждане|свържете|звънете|пишете|тел\.?\s*:?|телефон|вайбър|viber|whatsapp|уотсап|оглед|тест\s*драйв|цена|евро|\beur\b|€|лева|\bлв\b|\bддс\b|фактура\s+с\s+ддс|договаряне|отстъпка|автокъща|автосалон|mobile\.?bg|bazar|добавяне|наличен\s+в|търсите|следете|абонирайте|харесайте|споделете|адрес|работно\s+време|допълнително\s+оборудване|данни\s+за\s+контакт|\bid\b|обява|продава\s+се|продавам|предлагаме\s+ви|вземане\s+на\s+коли|изкупуване/iu;
+  /лизинг|бартер|кредит|застраховк|за\s+повече\s+информаци|обадете|обаждане|свържете|звънете|пишете|(?<!\p{L})тел(?:\.|\s*:|(?![\p{L}]))|телефон|вайбър|viber|whatsapp|уотсап|(?<!\p{L})оглед(?!ал\p{L}*)|тест\s*драйв|(?<!\p{L})цена(?!\p{L})|(?<!\p{L})евро(?!\p{L})(?!\s*[4567]\b)|\beur\b|€|(?<!\p{L})лева(?!\p{L})|(?<!\p{L})лв\.?(?!\p{L})|(?<!\p{L})ддс(?!\p{L})|фактура\s+с\s+ддс|договаряне|отстъпка|автокъща|автосалон|mobile\.?bg|bazar|добавяне|наличен\s+в|търсите|следете|абонирайте|харесайте|споделете|(?<!\p{L})адрес|работно\s+време|допълнително\s+оборудване|данни\s+за\s+контакт|\bid\b|(?<!\p{L})обява|продава\s+се|продавам|предлагаме\s+ви|вземане\s+на\s+коли|изкупуване/iu;
 
 const INTERIOR_FACT_RX =
-  /салон|интериор|седалк|кожа|кожен|алкантара|волан|мултимед|навигаци|климат|табло|подгрев|обдух|озвучаван|аудио|камер|таван|сенник|вътрешн|кабина/iu;
+  /салон|интериор|седалк|кожа|кожен|алкантара|волан|мултимед|навигаци|климат|табло|подгрев|обдух|озвучаван|озвучител|аудио|камер|таван|сенник|вътрешн|кабина/iu;
 const EXTERIOR_FACT_RX =
   /джант|спирач|керамич|фар[ове]?\b|\bled\b|боя|лак|купе|броня|покрив|гуми|стъкла|ауспух|решетк|каросери|външн|спойлер|огледал/iu;
 const MECHANICAL_FACT_RX =
-  /двигател|мотор|ходова|скоростн|кутия|турбо|разход|задвижване|4x4|4matic|quattro|xdrive|окачване|спирачк|съединител|верига|ангренаж|масл[оа]|филтр|дпф|egr|adblue|инжектор/iu;
+  /двигател|мотор|ходова|скоростн|кутия|турбо|разход|задвижване|4x4|4matic|quattro|xdrive|окачване|спирачк|съединител|верига|ангренаж|масл[оа]|филтр|дпф|egr|adblue|инжектор|евро\s*[567]/iu;
 const HISTORY_FACT_RX =
-  /сервиз|обслужва|фактури|сервизна\s+книжка|история|първи\s+собственик|един\s+собственик|собственик|гаранци|произход|внос|германия|швейцария|италия|белгия|холандия|австрия|реален\s+пробег|потвърден\s+пробег|пробег\s+(?:от|по)/iu;
+  /сервиз|обслужва|фактури|сервизна\s+книжка|история|първи\s+собственик|един\s+собственик|собственик|гаранци|произход|внос|германия|швейцария|италия|белгия|холандия|австрия|реален\s+пробег|реални\s+километр|потвърден\s+пробег|пробег\s+(?:от|по)|каско/iu;
 const CONDITION_FACT_RX =
   /състояни|запазен|без\s+(?:забележк|удар|ръжд|бои|вложения|инвестици|проблем)|не\s+е\s+(?:бил|участвал|пушен)|нов[аио]?\s+(?:гуми|накладки|дискове|масл|аку|съединител)|смен[еи]н|подмен[еи]н|обслужен|перфектн|безупречн|отличн|гаражиран|непушач|нерегистрир/iu;
 
@@ -122,7 +122,7 @@ export function extractListingFacts(
     if (sentence.length < 16 || sentence.length > 118 || wordCount < 3) continue;
     const cyrLetters = (sentence.match(/[\u0400-\u04FF]/g) || []).length;
     if (cyrLetters < sentence.replace(/[^\p{L}]/gu, "").length * 0.5) continue; // mostly Latin codes
-    if (/^\W*[A-Z0-9\s\-/.]{4,}$/.test(sentence)) continue; // codes
+    if (/^[^\p{L}\p{N}]*[A-Z0-9\s\-/.]{4,}$/u.test(sentence)) continue; // pure ASCII code lines only
     const key = factKey(sentence);
     if (!key || seen.has(key)) continue;
     seen.add(key);
@@ -156,6 +156,12 @@ export function extractExtrasFromDescription(
   const pushItem = (rawPart: string): boolean => {
     let item = rawPart
       .replace(/^[\s\-–—*•·.:;,!?)]+/u, "")
+      // Strip leading factory BMW / Mercedes / VAG option codes ("S337A ", "02VH ", "413 ", "P20 ")
+      // while preserving real rim sizes like "20 цолови" / "21\" AMG" / "360 камера"
+      .replace(
+        /^(?:S\d{3}[A-Z]|0[0-9A-Z]{3}|A0\d{2}|KV[A-Z0-9]{2}|P\d{2}|\d{3}[A-Z]|(?!360\b)\d{3}(?=\s+\p{Lu}))[\s\-–:]+/u,
+        "",
+      )
       .replace(/[\s\-–—:;,.!?]+$/u, "")
       .replace(/\s+/g, " ")
       .trim();
@@ -193,15 +199,34 @@ export function extractExtrasFromDescription(
   };
 
   // Detect BMW/German factory VIN option code dumps ("02VH Integral active front steering 0337 M Sports package...")
-  const vinCodeMatches = cleaned.match(/\b(?:0[0-9A-Z]{3}|A0\d{2}|KV[A-Z0-9]{2})\s+[A-Z]/g) || [];
+  // without discarding Bulgarian extras listed above or below the VIN block!
+  const vinCodeRx = /\b(?:S\d{3}[A-Z]|0[0-9A-Z]{3}|A0\d{2}|KV[A-Z0-9]{2})\s+[A-ZА-Я]/gu;
+  const vinCodeMatches = cleaned.match(vinCodeRx) || [];
   if (vinCodeMatches.length >= 3) {
-    const vinChunks = cleaned.split(/\s+(?=(?:0[0-9A-Z]{3}|A0\d{2}|KV[A-Z0-9]{2})\s+[A-Z])/);
-    for (const chunk of vinChunks) {
-      const stripped = chunk.replace(/^(?:0[0-9A-Z]{3}|A0\d{2}|KV[A-Z0-9]{2})\s+/, "").trim();
-      if (!stripped) continue;
-      if (pushItem(stripped)) return items;
+    const linesWithVinSplit = cleaned.split(/\n+/);
+    for (const rawLine of linesWithVinSplit) {
+      const lineTrim = rawLine.trim();
+      if (!lineTrim) continue;
+      if (/\b(?:S\d{3}[A-Z]|0[0-9A-Z]{3}|A0\d{2}|KV[A-Z0-9]{2})\s+[A-ZА-Я]/u.test(lineTrim)) {
+        const vinChunks = lineTrim.split(
+          /\s+(?=(?:S\d{3}[A-Z]|0[0-9A-Z]{3}|A0\d{2}|KV[A-Z0-9]{2})\s+[A-ZА-Я])/u,
+        );
+        for (const chunk of vinChunks) {
+          if (pushItem(chunk)) return items;
+        }
+      } else {
+        for (const subSent of lineTrim.split(/(?<=[.!?])\s+|\s[-–—*•]\s|\s\|\s/u)) {
+          const sTrim = subSent.trim();
+          if (!sTrim) continue;
+          const parts = sTrim.split(/\s*[,;•·|+]\s*/u);
+          if (parts.length === 1 && sTrim.split(/\s+/).length > 6) continue;
+          for (const part of parts) {
+            if (pushItem(part)) return items;
+          }
+        }
+      }
     }
-    if (items.length > 0) return items;
+    return items;
   }
 
   const lines = cleaned.split(/\n+|(?<=[.!?])\s+|\s[-–—*•]\s|\s\|\s/u);

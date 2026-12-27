@@ -1329,7 +1329,7 @@ export function drawServerHudFrame(params: {
 
   const resolvedLayout = resolveClipDirectorOverlayLayout(params.overlayLayout, W, H);
 
-  if (params.brandingEnabled) {
+  if (params.brandingEnabled || params.zoneIndicatorEnabled) {
     const x0 = resolvedLayout.titleAnchor.leftX;
     const rightMaxX = resolvedLayout.titleAnchor.rightX;
     const maxColW = resolvedLayout.titleAnchor.maxWidth;
@@ -1345,20 +1345,22 @@ export function drawServerHudFrame(params: {
       compactReveal = heroReveal > 0.005 ? 0 : compactIn * compactOut;
     }
 
-    const topGradH = Math.round(365 + heroReveal * 155);
-    const gTop = ctx.createLinearGradient(0, 0, 0, topGradH);
-    gTop.addColorStop(0, `rgba(6, 8, 13, ${(0.36 + heroReveal * 0.18).toFixed(3)})`);
-    gTop.addColorStop(0.64, `rgba(6, 8, 13, ${(0.16 + heroReveal * 0.12).toFixed(3)})`);
-    gTop.addColorStop(1, "rgba(6, 8, 13, 0)");
-    ctx.fillStyle = gTop;
-    ctx.fillRect(0, 0, W, topGradH);
+    if (params.brandingEnabled) {
+      const topGradH = Math.round(365 + heroReveal * 155);
+      const gTop = ctx.createLinearGradient(0, 0, 0, topGradH);
+      gTop.addColorStop(0, `rgba(6, 8, 13, ${(0.36 + heroReveal * 0.18).toFixed(3)})`);
+      gTop.addColorStop(0.64, `rgba(6, 8, 13, ${(0.16 + heroReveal * 0.12).toFixed(3)})`);
+      gTop.addColorStop(1, "rgba(6, 8, 13, 0)");
+      ctx.fillStyle = gTop;
+      ctx.fillRect(0, 0, W, topGradH);
 
-    const gBot = ctx.createLinearGradient(0, H - 520, 0, H);
-    gBot.addColorStop(0, "rgba(6, 8, 13, 0)");
-    gBot.addColorStop(0.55, "rgba(6, 8, 13, 0.24)");
-    gBot.addColorStop(1, "rgba(6, 8, 13, 0.56)");
-    ctx.fillStyle = gBot;
-    ctx.fillRect(0, H - 520, W, 520);
+      const gBot = ctx.createLinearGradient(0, H - 520, 0, H);
+      gBot.addColorStop(0, "rgba(6, 8, 13, 0)");
+      gBot.addColorStop(0.55, "rgba(6, 8, 13, 0.24)");
+      gBot.addColorStop(1, "rgba(6, 8, 13, 0.56)");
+      ctx.fillStyle = gBot;
+      ctx.fillRect(0, H - 520, W, 520);
+    }
 
     const rawTitle = (params.customTitle || params.car?.title || "IS AUTO ВАРНА")
       .split("/")[0]
@@ -1388,13 +1390,13 @@ export function drawServerHudFrame(params: {
       ctx.globalAlpha = entranceEase * alphaMul;
       const finalPriceTxt = quote.finalPriceBadgeText;
       const netTagTxt = quote.netPriceSubText;
-
       const pricePillH = 66;
       const keepSafe = params.overlayLayout?.keepInsideSafeZone !== false;
       const priceRowRightX = keepSafe
         ? Math.min(pRightMax, tiktokSafeRightXForBox(pTopY, pricePillH))
         : pRightMax;
       const priceRowMaxW = Math.max(280, priceRowRightX - px0);
+
       const maxFinalPillW = netTagTxt ? Math.round(priceRowMaxW * 0.69) : priceRowMaxW;
       const fpPx = fitSingleLineFontPx(ctx, finalPriceTxt, maxFinalPillW - 40, 40, 22, 900);
       ctx.font = `900 ${fpPx}px ${FONT_STACK}`;
@@ -1496,7 +1498,7 @@ export function drawServerHudFrame(params: {
       rightReservedW = zw + 12;
     }
 
-    if (compactReveal > 0.01) {
+    if (params.brandingEnabled && compactReveal > 0.01) {
       ctx.save();
       ctx.globalAlpha = entranceEase * compactReveal;
       const availCompactW = Math.max(300, maxColW - rightReservedW);
@@ -1571,7 +1573,7 @@ export function drawServerHudFrame(params: {
       ctx.restore();
     }
 
-    if (heroReveal > 0.01) {
+    if (params.brandingEnabled && heroReveal > 0.01) {
       ctx.save();
       ctx.globalAlpha = entranceEase * heroReveal;
 
@@ -1659,7 +1661,7 @@ export function drawServerHudFrame(params: {
       ctx.restore();
     }
 
-    if (separatePrice && quote.hasPrice) {
+    if (params.brandingEnabled && separatePrice && quote.hasPrice) {
       drawServerPriceAndLeasingCard(
         resolvedLayout.priceAnchor.leftX,
         resolvedLayout.priceAnchor.rightX,
@@ -3001,7 +3003,7 @@ function computeDeterministicServerHudCacheKey(params: {
   }
 
   let zoneKey = "nozone";
-  if (params.brandingEnabled && params.zoneIndicatorEnabled && seg) {
+  if (params.zoneIndicatorEnabled && seg) {
     const clipMeta = segClipMeta;
     const srcT = evaluateCinemaSpeedRamp(seg, Math.max(0, t - seg.outStart)).srcT;
     const vis = clipMeta
@@ -3337,14 +3339,28 @@ async function executeServerClipRenderPipeline(
     const hasCleanAmbienceBed =
       atmosphere.resolvedExteriorMode !== "none" && bgCfg.cleanBrollUnderAmbience !== false;
 
-    const resolveServerEnginePresetEq = (preset?: string): string =>
-      preset === "iphone_16_pro_crystal" || preset === "raw_denoised" || !preset
-        ? "highpass=f=40,equalizer=f=88:t=q:w=1.0:g=1.8,equalizer=f=295:t=q:w=1.3:g=-2.1,equalizer=f=2550:t=q:w=1.05:g=2.1,equalizer=f=4850:t=q:w=1.15:g=2.2,treble=g=1.5:f=9600"
+    const bassGrowlScale =
+      0.4 +
+      Math.max(0, Math.min(1, Number.isFinite(manifest.carSoundConfig.bassGrowl) ? manifest.carSoundConfig.bassGrowl : 0.6)) *
+        1.1;
+    const resolveServerEnginePresetEq = (preset?: string): string => {
+      const bg = (base: number) => (base * bassGrowlScale).toFixed(2);
+      return preset === "iphone_16_pro_crystal" || preset === "raw_denoised" || !preset
+        ? `highpass=f=40,equalizer=f=88:t=q:w=1.0:g=${bg(1.8)},equalizer=f=295:t=q:w=1.3:g=-2.1,equalizer=f=2550:t=q:w=1.05:g=2.1,equalizer=f=4850:t=q:w=1.15:g=2.2,treble=g=1.5:f=9600`
         : preset === "amg_deep_bass"
-          ? "highpass=f=40,equalizer=f=82:t=q:w=1.0:g=4.8,equalizer=f=340:t=q:w=1.3:g=-2.8,equalizer=f=2200:t=q:w=1.1:g=2.4,equalizer=f=4850:t=q:w=1.15:g=1.9"
+          ? `highpass=f=40,equalizer=f=82:t=q:w=1.0:g=${bg(4.8)},equalizer=f=340:t=q:w=1.3:g=-2.8,equalizer=f=2200:t=q:w=1.1:g=2.4,equalizer=f=4850:t=q:w=1.15:g=1.9`
           : preset === "sport_crackle"
-            ? "highpass=f=46,equalizer=f=105:t=q:w=1.1:g=2.8,equalizer=f=310:t=q:w=1.3:g=-2.2,equalizer=f=2850:t=q:w=1.0:g=3.6,equalizer=f=4900:t=q:w=1.1:g=3.2,treble=g=2.1:f=8200"
-            : "highpass=f=40,equalizer=f=95:t=q:w=1.0:g=2.8,equalizer=f=310:t=q:w=1.3:g=-2.2,equalizer=f=2450:t=q:w=1.1:g=2.4,equalizer=f=4850:t=q:w=1.15:g=2.2,treble=g=1.5:f=8000";
+            ? `highpass=f=46,equalizer=f=105:t=q:w=1.1:g=${bg(2.8)},equalizer=f=310:t=q:w=1.3:g=-2.2,equalizer=f=2850:t=q:w=1.0:g=3.6,equalizer=f=4900:t=q:w=1.1:g=3.2,treble=g=2.1:f=8200`
+            : `highpass=f=40,equalizer=f=95:t=q:w=1.0:g=${bg(2.8)},equalizer=f=310:t=q:w=1.3:g=-2.2,equalizer=f=2450:t=q:w=1.1:g=2.4,equalizer=f=4850:t=q:w=1.15:g=2.2,treble=g=1.5:f=8000`;
+    };
+    const voiceBoostLinear = Math.max(
+      0.4,
+      Math.min(2.2, Number.isFinite(manifest.voiceConfig.voiceBoost) ? manifest.voiceConfig.voiceBoost : 1.0),
+    );
+    const duckDb = Number.isFinite(manifest.voiceConfig.duckBackgroundDb)
+      ? Math.max(-36, Math.min(-3, manifest.voiceConfig.duckBackgroundDb))
+      : -16;
+    const duckLinear = Math.pow(10, duckDb / 20);
 
     const addMonoIntoStereoAt = (
       mono: Float32Array,
@@ -3379,6 +3395,16 @@ async function executeServerClipRenderPipeline(
       }
     };
 
+    const speechClarityChain =
+      manifest.voiceConfig.clarityEq === false
+        ? "highpass=f=85,acompressor=threshold=-18dB:ratio=2.2"
+        : "highpass=f=90,equalizer=f=260:t=q:w=1.2:g=-3.0,equalizer=f=2800:t=q:w=1.1:g=3.5,acompressor=threshold=-18dB:ratio=2.6";
+    const noiseRed = Math.max(0, Math.min(1, manifest.voiceConfig.noiseReduction ?? 0.55));
+    const speechAfChain =
+      noiseRed > 0.08
+        ? `afftdn=nr=${Math.round(6 + noiseRed * 16)}:nf=-42,${speechClarityChain}`
+        : speechClarityChain;
+
     for (const seg of timeline.segments) {
       if (
         timeline.carSoundSchedule &&
@@ -3397,13 +3423,13 @@ async function executeServerClipRenderPipeline(
           inputPath: clipPath,
           startSec: seg.startSec,
           durationSec: srcDur,
-          afChain:
-            "highpass=f=90,equalizer=f=260:t=q:w=1.2:g=-3.0,equalizer=f=2800:t=q:w=1.1:g=3.5,acompressor=threshold=-18dB:ratio=2.6",
+          afChain: speechAfChain,
           tmpDir: stagingDir,
           tag: `speech_${seg.idx}`,
         });
         if (cleanVoice) {
-          const g = manifest.voiceConfig.mode === "ai_narrator_lead" ? 0.55 : 0.95;
+          const g =
+            (manifest.voiceConfig.mode === "ai_narrator_lead" ? 0.55 : 0.95) * voiceBoostLinear;
           addMonoIntoStereoAt(cleanVoice, seg.outStart, outDur, g, true);
         }
       } else if (
@@ -3448,9 +3474,7 @@ async function executeServerClipRenderPipeline(
         });
         if (broll) {
           const baseGain = hasActiveNarrator
-            ? hasCleanAmbienceBed
-              ? 0.018
-              : 0.032
+            ? (hasCleanAmbienceBed ? 0.12 : 0.22) * duckLinear
             : hasCleanAmbienceBed
               ? 0.12
               : 0.28;
@@ -3564,7 +3588,7 @@ async function executeServerClipRenderPipeline(
                 })
               : rawSlice;
           const outDur = ((s1 - s0) / MASTER_SAMPLE_RATE) / rate;
-          addMonoIntoStereoAt(pacedSlice, pl.outStartSec, outDur, 0.96, true);
+          addMonoIntoStereoAt(pacedSlice, pl.outStartSec, outDur, 0.96 * voiceBoostLinear, true);
         }
       }
     }

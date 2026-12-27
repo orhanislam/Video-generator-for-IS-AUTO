@@ -7,6 +7,7 @@ import type {
   ScriptSegment,
   WordTiming,
 } from "./types.js";
+import { splitCleanDisplayTokens } from "./acoustic-subtitle-aligner.js";
 import { resolveGeminiTextModelsForChoice } from "./gemini-model-resolver.js";
 import { calculateCarLeasingQuote } from "./leasing-calculator.js";
 import { researchModelArticlesBg } from "./model-research.js";
@@ -145,7 +146,7 @@ const EXTERIOR_TEXT_TRIGGERS = [
 ];
 
 const EXPLICIT_EXTERIOR_GLASS_MIRROR_RX =
-  /външн[ио]\s+огледал|сгъваеми.*огледал|огледал\w*\s+в\s+цвета|задно\s+стъкло|предното\s+стъкло|предно\s+стъкло|странични\s+стъкла|задна\s+чистачка|чистачк|измиване\s+на\s+предното|измиване\s+на\s+фаров|автоматично\s+(?:включване|активиране|регулиране)[^,]*фаров|капак\s+на\s+багажното|тониран[иа]|ламиниран[иа]\s+стъкл|топлоотразяващ/i;
+  /външн[ио]\s+огледал|сгъваеми.*огледал|огледал\p{L}*\s+в\s+цвета|задно\s+стъкло|предното\s+стъкло|предно\s+стъкло|странични\s+стъкла|задна\s+чистачка|чистачк|измиване\s+на\s+предното|измиване\s+на\s+фаров|автоматично\s+(?:включване|активиране|регулиране)[^,]*фаров|капак\s+на\s+багажното|тониран[иа]|ламиниран[иа]\s+стъкл|топлоотразяващ/iu;
 
 const EXPLICIT_INTERIOR_RX =
   /интериор|\binterior\b|салон|кожа|кожен|leather|nappa|merino|veganza|алкантар|alkantar|dinamica|designo|manufaktur|велур|velours|стелки|floor\s*mats|седалк|\bseat|лумбал|lumbar|мултиконтурн|multicontour|chauffeur|energizing|warmth\s+comfort|air\s+balance|пречистване\s+на\s+въздуха|подгрев|отопляем|обдухван|вентилац|масаж|памет|\bmemory\b|isofix|изофикс|подлакът|поставки\s+за\s+чаш|cup\s*hold|педали|волан|мултиволан|steering\s+wheel|табло|арматурн|бордови\s*компют|тахометър|virtual|head[\-\s]?up|\bhud\b|хед[\-\s]?ъп|mbux|hyperscreen|hyper\s*screen|natural\s+interaction|live\s+operating|навигац|\bnavi\b|мултимеди|екран|дисплей|carplay|android|app[\-\s]?connect|bluetooth|usb|aux|cd\/dvd|твърд\s+диск|радио|dab\+|аудио|\baudio\b|озвуч|infinity|bose|burmester|harman|bowers|meridian|bang|гласово\s+управлени|климатик|климатроник|air\s+condition|зонов|йонизатор|амбиент|ambient|вътрешно\s+огледало|огледало\s+за\s+обратно|mirror\s+with\s+automatic|fine[\-\s]?wood|fineline|махагон|таван|щора|sun[\-\s]?blind|багажното\s+отделение|съхранение|скоростна\s+кутия|скоростна|gearbox|автомат|automatic|\bdsg\b|tiptronic|\bf1\b|камер[аи]|camera|surround\s+view|parkassist|parking\s+assistant|дистанционно\s+паркиране|дистроник|distronic|driving\s+assistant|active\s+guard|pre[\-\s]?safe|пътни\s+ленти|lane\s+assist|side\s+ass|blind\s+spot|мъртва\s+зона|безключов|keyless|вакуум|soft\s*close|start\s*\/\s*stop|старт[\s\/]*стоп|\beco\b|въздушн[аи]\s+възглавниц|airbag|аварийно\s+спиране|remote\s+control|прагове|смартфон|индуктивн|пожарогасител|парково\s+отопление|допълнително\s+отопление|sport\s+chrono|chrono|облегалки\s+за\s+глава|задни\s+забавления|rse\b|innovation\s+package|night\s+vision|нощно\s+виждане/i;
@@ -171,8 +172,8 @@ export function categorizeExtras(allExtras: string[]): {
 
   for (const rawEntry of allExtras) {
     const subParts = String(rawEntry || "")
-      .split(/\.\s+(?=[\p{Lu}])/u)
-      .map((p) => p.trim())
+      .split(/(?<!(?<![\p{L}])(?:г|лв|км|бр|см|ч|мин|сек))\.\s+(?=[\p{Lu}])/u)
+      .map((p) => p.replace(/[.]+$/u, "").trim())
       .filter(Boolean);
     for (const raw of subParts) {
       const rawTrimmed = raw;
@@ -193,9 +194,9 @@ export function categorizeExtras(allExtras: string[]): {
       if (seen.has(dedupeKey)) continue;
       seen.add(dedupeKey);
 
-      // 1. Explicit interior-word override (e.g. "AMG Line интериор" must NEVER land in exterior).
+      // 1. Explicit interior-word override (e.g. "AMG Line интериор" / "Затъмнен интериор" must NEVER land in exterior).
       //    Note: JS `\b` is ASCII-only, so Cyrillic "интериор" must NOT use `\b`.
-      if (/интериор|\binterior\b|салон/i.test(clean)) {
+      if (/интериор|\binterior\b|салон/iu.test(clean)) {
         interiorExtras.push(clean);
         continue;
       }
@@ -242,20 +243,20 @@ export function resolveSpokenBrandModelBg(
     .replace(/\s+/g, " ")
     .trim();
 
-  // Strip trailing feature tags sometimes glued before the first "/" (e.g. "Porsche Macan BOSE")
+  // Strip trailing feature tags sometimes glued before the first "/" (e.g. "Porsche Macan BOSE", "Audi Q8 панорама")
   const cleanedHead = rawHead
     .replace(
-      /\s+(?:bose|burmester|burm\.?|harman|bowers|bang|meridian|hud|head[\-\s]?up|панорама|пано\.?|камера|дистроник|обдухване|подгрев|алкантар\w*|шибедах|ambient|амбиент|rse|hyper\s*screen|chrono|вакуум|керамика|navi)\b.*$/iu,
+      /\s+(?:bose|burmester|burm\.?|harman|bowers|bang|meridian|hud|head[\-\s]?up|панорам\p{L}*|пано\.?|камер\p{L}*|дистроник|обдухван\p{L}*|подгрев|алкантар\p{L}*|шибедах|ambient|амбиент\p{L}*|rse|hyper\s*screen|chrono|вакуум|керамик\p{L}*|navi)(?![\p{L}\p{N}]).*$/iu,
       "",
     )
-    .replace(/\b(\d{3})\s+([diex])\b/g, "$1$2")
+    .replace(/\b(\d{3})\s+(L?[diex]|de)\b/gi, "$1$2")
     .trim();
 
   if (make && model) {
-    const base = `${make} ${model}`.replace(/\b(\d{3})\s+([diex])\b/g, "$1$2").trim();
+    const base = `${make} ${model}`.replace(/\b(\d{3})\s+(L?[diex]|de)\b/gi, "$1$2").trim();
     if (
       cleanedHead.length > base.length &&
-      cleanedHead.length <= base.length + 28 &&
+      cleanedHead.length <= base.length + 42 &&
       cleanedHead.toLowerCase().startsWith(base.toLowerCase())
     ) {
       return cleanedHead;
@@ -1205,10 +1206,7 @@ function buildEstimatedWordTimingsForSegment(
   startSec: number,
   endSec: number,
 ): WordTiming[] {
-  const tokens = String(seg.text || "")
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean);
+  const tokens = splitCleanDisplayTokens(String(seg.text || "").trim());
   if (tokens.length === 0) return [];
   const totalDur = Math.max(0.4, endSec - startSec);
   const weights = tokens.map((tok) => {
@@ -1744,10 +1742,14 @@ export function buildClauseSyncedShotTimeline(
       } else {
         const zonePool = clause.zone === "interior" ? intPool : extPool;
         const fallbackPool = clause.zone === "interior" ? extPool : intPool;
-        const preferredTags: PhotoShotTag[] =
-          slots.length === 0 && segSlots.length === 0 && clause.feat.zone === "exterior" && !clause.feat.featureKey
-            ? ["ext_front_34", "ext_front_hero", "ext_side_profile", "ext_rear_34"]
-            : clause.feat.preferredTags;
+        const forceHeroOpener =
+          slots.length === 0 &&
+          segSlots.length === 0 &&
+          clause.zone === "exterior" &&
+          !clause.feat.featureKey;
+        const preferredTags: PhotoShotTag[] = forceHeroOpener
+          ? ["ext_front_34", "ext_front_hero", "ext_side_profile", "ext_rear_34"]
+          : clause.feat.preferredTags;
 
         const picked = pickBestPhotoForClause({
           zone: clause.zone,
@@ -2027,11 +2029,14 @@ export function updateClauseTextInSegment(
 
   let nextText = seg.text;
   const tokens = cleanOld.split(/\s+/).filter(Boolean);
+  const tokenPattern = tokens
+    .map((t) => (/^[—–-]+$/.test(t) ? "[—–-]+" : escapeRegexLiteral(t).replace(/[—–-]+/g, "[—–-]+")))
+    .join("\\s+");
   let replaced = false;
   if (tokens.length > 0) {
     // Prefer a boundary-anchored match so short clauses never match inside a longer unrelated word
     const boundaryRx = new RegExp(
-      `(^|[\\s(„"«'\\[,;—–-])(${tokens.map(escapeRegexLiteral).join("\\s+")})(?=[\\s,.;!?…)”"»'\\]—–-]|$)`,
+      `(^|[\\s(„"«'\\[,;—–-])(${tokenPattern})(?=[\\s,.;!?…)”"»'\\]—–-]|$)`,
       "iu",
     );
     const bm = boundaryRx.exec(nextText);
@@ -2050,7 +2055,7 @@ export function updateClauseTextInSegment(
       const rep = buildReplacement(before);
       nextText = before + rep + nextText.slice(exactIdx + cleanOld.length);
     } else if (tokens.length > 0) {
-      const rx = new RegExp(tokens.map(escapeRegexLiteral).join("\\s+"), "i");
+      const rx = new RegExp(tokenPattern, "i");
       const m = rx.exec(nextText);
       if (m && m.index !== undefined) {
         const before = nextText.slice(0, m.index);
@@ -2140,10 +2145,13 @@ export function removeClauseFromSegment(
   if (!cleanOld) return seg;
 
   const tokens = cleanOld.split(/\s+/).filter(Boolean);
+  const removeTokenPattern = tokens
+    .map((t) => (/^[—–-]+$/.test(t) ? "[—–-]+" : escapeRegexLiteral(t).replace(/[—–-]+/g, "[—–-]+")))
+    .join("\\s+");
   let nextText = seg.text;
   if (tokens.length > 0) {
     const rx = new RegExp(
-      `(^|[\\s(„"«'\\[])(${tokens.map(escapeRegexLiteral).join("\\s+")})[,;]?\\s*(?=[\\s,.;!?…)”"»'\\]—–-]|$)`,
+      `(^|[\\s(„"«'\\[,;—–-])(${removeTokenPattern})[,;]?\\s*(?=[\\s,.;!?…)”"»'\\]—–-]|$)`,
       "iu",
     );
     nextText = nextText.replace(rx, "$1");
@@ -2718,10 +2726,10 @@ const COMMON_EXTRA_RX =
  * always headlines the narration instead of generic everyday features.
  */
 const FLAGSHIP_LUXURY_EXTRA_RX =
-  /burmester|bowers\s*&\s*wilkins|bang\s*&\s*olufsen|bose|harman\s*kardon|meridian|naim|focal|hyperscreen|hyper\s*screen|augmented\s+reality|добавена\s+реалност|head[\-\s]?up|хед[\-\s]?ъп|задни\s+забавления|екрани\s+за\s+задните|масаж|мултиконтурн|chauffeur|energizing|air\s+balance|magic\s+vision|pre[\-\s]?safe\s+impulse|sport\s+chrono|керамичн\w*\s+спирач|pccb|airmatic|въздушно\s+окачване|адаптивно\s+окачване|integral\s+active|завиващ\s+заден|natural\s+interaction|нощно\s+виждане|night\s+vision|вакуум\s+на\s+вратите|soft\s*close|manufaktur|designo|dinamica|nappa|merino|алкантар|amg\s+track|amg\s+driver|stronger\s+than\s+time|digital\s+light|лазерн\w*\s+фаров|матричн\w*|multibeam|панорам\w*\s+(?:стъклен\s+)?(?:покрив|люк)|2[0-3]-цолови|карбон|carbon/iu;
+  /burmester|bowers\s*&\s*wilkins|bang\s*&\s*olufsen|bose|harman\s*kardon|meridian|naim|focal|hyperscreen|hyper\s*screen|augmented\s+reality|добавена\s+реалност|head[\-\s]?up|хед[\-\s]?ъп|задни\s+забавления|екрани\s+за\s+задните|масаж|мултиконтурн|chauffeur|energizing|air\s+balance|magic\s+vision|pre[\-\s]?safe\s+impulse|sport\s+chrono|керамичн\p{L}*\s+спирач|pccb|airmatic|въздушно\s+окачване|адаптивно\s+окачване|integral\s+active|завиващ\s+заден|natural\s+interaction|нощно\s+виждане|night\s+vision|вакуум\s+на\s+вратите|soft\s*close|manufaktur|designo|dinamica|nappa|merino|алкантар|amg\s+track|amg\s+driver|stronger\s+than\s+time|digital\s+light|лазерн\p{L}*\s+фаров|матричн\p{L}*|multibeam|панорам\p{L}*\s+(?:стъклен\s+)?(?:покрив|люк)|2[0-3]-цолови|карбон|carbon/iu;
 
 const STRONG_PREMIUM_EXTRA_RX =
-  /360-градусов|surround\s+view|дистроник|distronic|driving\s+assistant\s+professional|parking\s+assistant\s+professional|дистанционно\s+паркиране|warmth\s+comfort|обдухване|вентилиран|14-посочн|с\s+памет|амбиентн\w*|m\s+sport|amg\s+line|s-?line|shadow\s+line|фино\s+дърво|fineline|парково\s+отопление|led\s+проекция|gt\s+sport|емблемата\s+на\s+porsche|live\s+cockpit|дигитално\s+табло|4matic|quattro|xdrive|шибедах|кожен\s+салон|подгрев\s+на\s+седалките|отопляем\s+волан/iu;
+  /360-градусов|surround\s+view|дистроник|distronic|driving\s+assistant\s+professional|parking\s+assistant\s+professional|дистанционно\s+паркиране|warmth\s+comfort|обдухване|вентилиран|14-посочн|с\s+памет|амбиентн\p{L}*|m\s+sport|amg\s+line|s-?line|shadow\s+line|фино\s+дърво|fineline|парково\s+отопление|led\s+проекция|gt\s+sport|емблемата\s+на\s+porsche|live\s+cockpit|дигитално\s+табло|4matic|quattro|xdrive|шибедах|кожен\s+салон|подгрев\s+на\s+седалките|отопляем\s+волан/iu;
 
 function scoreLuxurySignatureExtra(clean: string): number {
   if (COMMON_EXTRA_RX.test(clean)) return 0;
@@ -3681,7 +3689,32 @@ export function buildBulgarianScriptWithMeta(
             ? presetEligible
             : allEligible;
 
-  const chosenHook = candidatePool[Math.floor(rng() * candidatePool.length)] || HOOK_TEMPLATES[0];
+  let hookIdx = Math.floor(rng() * candidatePool.length);
+  if (!isRandomized && candidatePool.length > 1) {
+    const idTailMatch = String(car.id || "").match(/(\d{1,12})\D*$/);
+    if (idTailMatch) {
+      const seqNum = Number.parseInt(idTailMatch[1].slice(-9), 10);
+      if (Number.isFinite(seqNum)) {
+        const gcd = (a: number, b: number): number => {
+          let x = Math.abs(a);
+          let y = Math.abs(b);
+          while (y !== 0) {
+            const t = x % y;
+            x = y;
+            y = t;
+          }
+          return x;
+        };
+        let stride = Math.max(1, Math.floor(candidatePool.length * 0.61803398875));
+        while (gcd(stride, candidatePool.length) !== 1) {
+          stride = (stride % candidatePool.length) + 1;
+        }
+        const presetOffset = hashStringToUint32(`${preset}::${clipSigInput}`) % candidatePool.length;
+        hookIdx = (seqNum * stride + presetOffset) % candidatePool.length;
+      }
+    }
+  }
+  const chosenHook = candidatePool[hookIdx] || HOOK_TEMPLATES[0];
 
   const extBridgeFn =
     EXTERIOR_BRIDGE_TEMPLATES[Math.floor(rng() * EXTERIOR_BRIDGE_TEMPLATES.length)];
@@ -4206,7 +4239,7 @@ ${sceneRulesBlock}`;
 
 /** Different storytelling angles so consecutive videos do not share one skeleton. */
 const NARRATIVE_STRUCTURES_BG: string[] = [
-  "РАЗКАЗ ОТ ПЪРВО ЛИЦЕ: говори като шофьор, който току-що е седнал зад волана — сцените следват усещанията, не списъка с екстри.",
+  "РАЗКАЗ ПРЕЗ УСЕЩАНЕТО ЗАД ВОЛАНА: въведете зрителя („Вие“) сякаш току-що сяда зад волана — сцените следват усещанията, не списъка с екстри.",
   "НАЧАЛО С НАЙ-СИЛНИЯ ФАКТ: отвори с най-необичайния факт или екстра от описанието на ТАЗИ кола и построй останалото около него.",
   "РЕТОРИЧЕН ВЪПРОС: започни с изискан въпрос към зрителя, на който сценарият отговаря сцена по сцена.",
   "СРАВНЕНИЕ С ОЧАКВАНЕТО: „обикновено за тази цена получавате… а тук…“ — но само с факти от описанието, без неверни твърдения за други коли.",
@@ -4217,8 +4250,8 @@ const NARRATIVE_STRUCTURES_BG: string[] = [
 ];
 
 const SCENE2_OPENERS_BG: string[] = [
-  "преход през действие, напр. „Сядаме зад волана…“",
-  "преход през усещане, напр. „Вътре те посреща…“",
+  "преход през действие, напр. „Сядате зад волана…“",
+  "преход през усещане, напр. „Вътре Ви посреща…“",
   "преход през детайл, като започнеш директно с най-интересната вътрешна екстра",
   "преход през въпрос към зрителя",
   "преход през контраст между външния вид и салона",
@@ -4228,7 +4261,7 @@ const SCENE2_OPENERS_BG: string[] = [
 const CTA_STYLES_BG: string[] = [
   "покана за тест драйв с конкретна причина да дойде днес",
   "кратка и уверена покана без възклицателен знак повече от един път",
-  "покана във формата „Елате и го видете на живо“ със собствени думи",
+  "покана във формата „Елате и го вижте на живо“ със собствени думи",
   "финал с намигване към зрителя и адреса",
   "финал, който връща към най-силния факт от началото и после казва къде да дойде",
   "кратко обобщение на ползата и адреса",

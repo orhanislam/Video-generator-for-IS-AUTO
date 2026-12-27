@@ -161,7 +161,12 @@ export function expandSingleDisplayWordToSpokenPieces(word: NeuralAlignInputWord
   if (!sourceText) return [];
 
   // Already pure Bulgarian Cyrillic word (fastest path, preserves natural colloquial forms like "двайсет", "коня")
-  if (!rawSpoken && /^[\p{Script=Cyrillic}'\-.,;:!?…"„“”«»()]+$/u.test(sourceText)) {
+  // Exclude Cyrillic shorthand abbreviations ("г.", "к.с.", "км", "лв.", "сек.", "ДДС", "Нм", "мет.", "дистр.") so they expand to full spoken words!
+  const isCyrillicAbbrev =
+    /^(?:г\.?|к\.?\s*с\.?|км\.?|лв\.?|сек\.?|куб\.?(?:\s*см\.?)?|ддс|нм|бр\.?|хил\.?|млн\.?|мет\.|дистр\.?|ис\s*ауто)[.,;:!?…"„“”«»()]*$/iu.test(
+      sourceText,
+    );
+  if (!rawSpoken && !isCyrillicAbbrev && /^[\p{Script=Cyrillic}'\-.,;:!?…"„“”«»()]+$/u.test(sourceText)) {
     const clean = normalizeTokenForOmniAsr(sourceText);
     if (clean) return [clean];
   }

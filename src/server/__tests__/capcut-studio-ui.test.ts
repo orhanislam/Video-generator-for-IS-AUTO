@@ -106,16 +106,21 @@ console.log("  ✓ 6. CapCut CSS layout, preview blur/photo scoping, non-overlap
 // 7. Verify Zoom-Aware TikTok Safe-Zone across renderers, live previews, and visual TikTok overlay guide
 const serverRendererSrc = readFile("src/server/video-renderer.ts");
 const browserRendererSrc = readFile("src/client/browser-video-renderer.ts");
+const sharedOverlayLayoutSrc = readFile("src/shared/video-overlay-layout.ts");
 assert.ok(
   serverRendererSrc.includes("const colLeft = 132;") &&
     serverRendererSrc.includes("const lowerW = 698;") &&
     serverRendererSrc.includes("const lowerLeft = Math.round((W - lowerW) / 2);") &&
+    serverRendererSrc.includes("resolvePhotoVideoOverlayLayout") &&
     serverRendererSrc.includes("maxBottomY?: number") &&
     browserRendererSrc.includes("const colLeft = 132;") &&
     browserRendererSrc.includes("const lowerW = 698;") &&
     browserRendererSrc.includes("const lowerLeft = Math.round((W - lowerW) / 2);") &&
-    browserRendererSrc.includes("maxBottomY?: number"),
-  "Server and browser Photo Slideshow renderers must share centered vertical TikTok cover layout and strict maxBottomY bounds",
+    browserRendererSrc.includes("resolvePhotoVideoOverlayLayout") &&
+    browserRendererSrc.includes("maxBottomY?: number") &&
+    sharedOverlayLayoutSrc.includes("Math.round(132 * sx)") &&
+    sharedOverlayLayoutSrc.includes("Math.round(830 * sx)"),
+  "Server and browser Photo Slideshow renderers must share centered vertical TikTok cover layout and strict Zoom-Aware TikTok Safe-Zone bounds via resolvePhotoVideoOverlayLayout",
 );
 assert.ok(
   cssSrc.includes(".cc-tiktok-safe-overlay") &&

@@ -146,12 +146,17 @@ export async function writeWavAndMp3Master(params: {
  * Microsoft Edge Neural Bulgarian Male Voice `bg-BG-BorislavNeural` (`--rate=-5% --pitch=-2Hz`)
  * mastered with Shure SM7B broadcast EQ + millisecond WordBoundary alignment.
  */
+let edgeTtsModuleUnavailable = false;
+
 async function synthesizeWithBorislavNeuralTts(
   spokenText: string,
   outMp3Path: string,
   voiceName = "bg-BG-BorislavNeural",
   preserveExactTimeline = true,
 ): Promise<{ engineLabel: string; nativeSpokenWords?: RawSpokenWordTiming[] }> {
+  if (edgeTtsModuleUnavailable) {
+    throw new Error("python3 edge_tts module is not installed in this environment");
+  }
   const voice = /KalinaNeural/i.test(voiceName) ? "bg-BG-KalinaNeural" : "bg-BG-BorislavNeural";
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "isauto_borislav_"));
   const txtFile = path.join(tmpDir, "input.txt");
@@ -180,23 +185,36 @@ async function synthesizeWithBorislavNeuralTts(
         ],
         { timeout: 30_000 },
       );
-    } catch {
-      await execFileAsync(
-        "python3",
-        [
-          "-m",
-          "edge_tts",
-          "--voice",
-          voice,
-          "--rate=-2%",
-          "--pitch=-1Hz",
-          "--file",
-          txtFile,
-          "--write-media",
-          rawMp3,
-        ],
-        { timeout: 30_000 },
-      );
+    } catch (firstErr: any) {
+      const stderr1 = String(firstErr?.stderr || firstErr?.message || "");
+      if (/No module named ['"]?edge_tts/i.test(stderr1)) {
+        edgeTtsModuleUnavailable = true;
+        throw new Error("python3 edge_tts module is not installed in this environment");
+      }
+      try {
+        await execFileAsync(
+          "python3",
+          [
+            "-m",
+            "edge_tts",
+            "--voice",
+            voice,
+            "--rate=-2%",
+            "--pitch=-1Hz",
+            "--file",
+            txtFile,
+            "--write-media",
+            rawMp3,
+          ],
+          { timeout: 30_000 },
+        );
+      } catch (secondErr: any) {
+        const stderr2 = String(secondErr?.stderr || secondErr?.message || "");
+        if (/No module named ['"]?edge_tts/i.test(stderr2)) {
+          edgeTtsModuleUnavailable = true;
+        }
+        throw secondErr;
+      }
     }
 
     const st = await fs.stat(rawMp3).catch(() => null);
@@ -212,9 +230,9 @@ async function synthesizeWithBorislavNeuralTts(
       }
     } catch {}
 
-    // Omit silenceremove when WordBoundary timestamps are active so timeline offsets stay 0ms-accurate!
+    // Omit silenceremove whenever WordBoundary timestamps are active so timeline offsets stay 0ms-accurate!
     const sm7bChain =
-      preserveExactTimeline && nativeSpokenWords
+      preserveExactTimeline || Boolean(nativeSpokenWords)
         ? "highpass=f=65,equalizer=f=125:t=q:w=1.0:g=2.2,equalizer=f=3200:t=q:w=1.2:g=1.4"
         : "silenceremove=start_periods=1:start_silence=0.04:start_threshold=-45dB," +
           "areverse,silenceremove=start_periods=1:start_silence=0.05:start_threshold=-45dB,areverse," +

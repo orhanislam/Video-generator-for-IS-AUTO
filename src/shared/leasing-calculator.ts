@@ -72,14 +72,26 @@ export function detectCarVatMode(
   car: Pick<CarListing, "priceText" | "vatNote">,
 ): CarVatMode {
   const combined = `${car.vatNote || ""} ${car.priceText || ""}`.toLowerCase();
-  if (/без\s*ддс|\+\s*ддс|excl\.?\s*vat/i.test(combined)) {
-    return "excl_vat";
-  }
+  const hasExplicitInclPrimary =
+    /(?:цената\s+е\s+с\s+ддс|крайна\s+цена\s+с\s+ддс|(?:^|[\s(])с\s*ддс|вкл(?:ючен|\.?)\s*ддс|с\s+вкл(?:ючен|\.?)\s*ддс)/iu.test(
+      combined,
+    );
+  const hasSecondaryExportNoVat =
+    /(?:възможн\p{L}*|опция|експорт|износ|фирм\p{L}*)[^.!\n]{0,40}без\s*ддс|без\s*ддс\s+за\s+(?:експорт|износ|фирм)/iu.test(
+      combined,
+    );
   if (
-    /(?:^|[\s(])с\s*ддс|вкл(?:ючен|\.?)\s*ддс|с\s+вкл(?:ючен|\.?)\s*ддс/i.test(combined) &&
-    !/без\s*ддс|освободен|не\s+се\s+начислява/i.test(combined)
+    hasExplicitInclPrimary &&
+    (!/без\s*ддс|освободен|не\s+се\s+начислява/iu.test(combined) || hasSecondaryExportNoVat)
   ) {
     return "incl_vat";
+  }
+  if (
+    /без\s*ддс|(?:\+|плюс)\s*(?:20\s*%\s*)?ддс|excl\.?\s*vat|\bnetto\b|(?<!\p{L})нето(?:\s+цена)?(?!\p{L})/iu.test(
+      combined,
+    )
+  ) {
+    return "excl_vat";
   }
   return "vat_exempt";
 }
@@ -220,9 +232,9 @@ export function calculateCarLeasingQuote(
   const spokenOfferVariants: string[] = [
     spokenOfferSentence,
     `Цената е ${rawPriceStr} евро${vatWord}. С ${pctInt}% първоначална вноска от ${downStr} евро плащате по ${monthlyStr} евро на месец.`,
-    `${downStr} евро първоначална вноска и ${monthlyStr} евро месечно — толкова ви дели от този автомобил на цена ${rawPriceStr} евро${vatWord}.`,
+    `С ${pctInt}% първоначална вноска от ${downStr} евро и ${monthlyStr} евро месечно — толкова ви дели от този автомобил на цена ${rawPriceStr} евро${vatWord}.`,
     `Само ${monthlyStr} евро на месец при ${pctInt}% първоначална вноска от ${downStr} евро. Цената на автомобила е ${rawPriceStr} евро${vatWord}.`,
-    `Купувате го за ${rawPriceStr} евро${vatWord}, а с лизинг — ${downStr} евро отначало и ${monthlyStr} евро всеки месец.`,
+    `Купувате го за ${rawPriceStr} евро${vatWord}, а с лизинг при ${pctInt}% първоначална вноска — ${downStr} евро отначало и ${monthlyStr} евро всеки месец.`,
     `Лизингът е лесен: ${pctInt}% първоначална вноска, тоест ${downStr} евро, и ${monthlyStr} евро месечна вноска. Цената е ${rawPriceStr} евро${vatWord}.`,
   ];
 

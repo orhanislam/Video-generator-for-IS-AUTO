@@ -220,6 +220,9 @@ export async function encryptBinaryChunkAesGcm(
   mediaKeyB64: string,
 ): Promise<Uint8Array> {
   const keyBytes = base64ToBytes(mediaKeyB64);
+  if (keyBytes.byteLength !== 32) {
+    throw new Error("Невалиден AES-256 медиен ключ (изискват се точно 32 байта).");
+  }
   const key = await globalThis.crypto.subtle.importKey(
     "raw",
     toExactArrayBuffer(keyBytes),
@@ -248,6 +251,9 @@ export async function decryptBinaryChunkAesGcm(
     throw new Error("Повреден криптиран медиен пакет.");
   }
   const keyBytes = base64ToBytes(mediaKeyB64);
+  if (keyBytes.byteLength !== 32) {
+    throw new Error("Невалиден AES-256 медиен ключ (изискват се точно 32 байта).");
+  }
   const key = await globalThis.crypto.subtle.importKey(
     "raw",
     toExactArrayBuffer(keyBytes),

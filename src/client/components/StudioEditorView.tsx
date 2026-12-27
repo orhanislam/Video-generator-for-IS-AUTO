@@ -910,9 +910,16 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     setMonitorMode("timeline");
   };
 
-  const handleSplitSlot = (segmentId: string, pinKey: string, wordCount: number) => {
+  const handleSplitSlot = (
+    segmentId: string,
+    pinKey: string,
+    wordCount: number,
+    splitWordIndex?: number,
+  ) => {
     commitSegmentsUpdate((prev) =>
-      prev.map((s) => (s.id === segmentId ? splitClauseInSegment(s, pinKey, wordCount) : s)),
+      prev.map((s) =>
+        s.id === segmentId ? splitClauseInSegment(s, pinKey, wordCount, splitWordIndex) : s,
+      ),
     );
     setMonitorMode("timeline");
   };
@@ -991,7 +998,10 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     });
   };
 
-  const handleSeekTimeline = (timeSec: number) => {
+  const handleSeekTimeline = (
+    timeSec: number,
+    opts?: { fromScrub?: boolean; keepPlaying?: boolean },
+  ) => {
     const clamped = Math.max(0, Math.min(timelineTotalDurSec, timeSec));
     timelineTimeRef.current = clamped;
     setTimelineTimeSec(clamped);
@@ -1002,6 +1012,9 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
           audioRef.current.duration || clamped,
           clamped,
         );
+        if (opts?.keepPlaying && timelinePlaying && audioRef.current.paused) {
+          void audioRef.current.play().catch(() => {});
+        }
       } catch {}
     }
     const idx = previewSyncSlots.findIndex(

@@ -36,6 +36,29 @@ function drawRoundedRect(
   ctx.closePath();
 }
 
+function fitEllipsisText(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxWidth: number,
+): string {
+  const clean = (text || "").trim();
+  if (!clean || ctx.measureText(clean).width <= maxWidth) return clean;
+  let lo = 1;
+  let hi = clean.length;
+  let best = `${clean.slice(0, 1)}…`;
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const candidate = `${clean.slice(0, mid).trimEnd()}…`;
+    if (ctx.measureText(candidate).width <= maxWidth) {
+      best = candidate;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best;
+}
+
 function wrapCoverTitle(
   ctx: CanvasRenderingContext2D,
   text: string,
@@ -51,16 +74,16 @@ function wrapCoverTitle(
     if (ctx.measureText(test).width <= maxWidth) {
       cur = test;
     } else {
-      lines.push(cur);
+      lines.push(fitEllipsisText(ctx, cur, maxWidth));
       cur = words[i];
       if (lines.length === maxLines - 1) {
         const rest = [cur, ...words.slice(i + 1)].join(" ");
-        cur = rest;
+        cur = fitEllipsisText(ctx, rest, maxWidth);
         break;
       }
     }
   }
-  lines.push(cur);
+  lines.push(fitEllipsisText(ctx, cur, maxWidth));
   return lines.slice(0, maxLines);
 }
 
@@ -165,7 +188,8 @@ export async function captureProCoverFrame(
   // IS AUTO Brand Pill
   ctx.save();
   ctx.font = "900 32px Inter, system-ui, sans-serif";
-  const brandLabel = `IS AUTO ВАРНА${opts.zoneLabel ? `  •  ${opts.zoneLabel.toUpperCase()}` : ""}`;
+  const rawBrandLabel = `IS AUTO ВАРНА${opts.zoneLabel ? `  •  ${opts.zoneLabel.toUpperCase()}` : ""}`;
+  const brandLabel = fitEllipsisText(ctx, rawBrandLabel, safeMaxW - 44);
   const brandW = Math.min(safeMaxW, ctx.measureText(brandLabel).width + 58);
   drawRoundedRect(ctx, centerX - brandW / 2, brandY - 28, brandW, 56, 28);
   ctx.fillStyle = "rgba(230, 46, 61, 0.94)";
@@ -173,7 +197,7 @@ export async function captureProCoverFrame(
   ctx.fillStyle = "#ffffff";
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  ctx.fillText(brandLabel, centerX, brandY);
+  ctx.fillText(brandLabel, centerX, brandY, Math.max(120, brandW - 36));
   ctx.restore();
 
   // Car Title (centered, bold, drop-shadowed)
@@ -189,7 +213,7 @@ export async function captureProCoverFrame(
   ctx.fillStyle = "#ffffff";
   const titleStartY = brandY + 86;
   titleLines.forEach((line, i) => {
-    ctx.fillText(line, centerX, titleStartY + i * 74);
+    ctx.fillText(line, centerX, titleStartY + i * 74, safeMaxW);
   });
   ctx.restore();
 
@@ -198,7 +222,8 @@ export async function captureProCoverFrame(
   if (opts.priceText) {
     ctx.save();
     ctx.font = "900 54px Inter, system-ui, sans-serif";
-    const pw = Math.min(safeMaxW, ctx.measureText(opts.priceText).width + 80);
+    const fittedPrice = fitEllipsisText(ctx, opts.priceText, safeMaxW - 56);
+    const pw = Math.min(safeMaxW, ctx.measureText(fittedPrice).width + 80);
     drawRoundedRect(ctx, centerX - pw / 2, priceY - 44, pw, 88, 22);
     ctx.fillStyle = "rgba(10, 12, 18, 0.88)";
     ctx.fill();
@@ -208,21 +233,22 @@ export async function captureProCoverFrame(
     ctx.fillStyle = "#ffffff";
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    ctx.fillText(opts.priceText, centerX, priceY);
+    ctx.fillText(fittedPrice, centerX, priceY, Math.max(120, pw - 44));
     ctx.restore();
   }
 
   if (opts.leasingLine) {
     ctx.save();
     ctx.font = "800 30px Inter, system-ui, sans-serif";
-    const lw = Math.min(safeMaxW, ctx.measureText(opts.leasingLine).width + 52);
+    const fittedLeasing = fitEllipsisText(ctx, opts.leasingLine, safeMaxW - 40);
+    const lw = Math.min(safeMaxW, ctx.measureText(fittedLeasing).width + 52);
     drawRoundedRect(ctx, centerX - lw / 2, priceY + 60, lw, 52, 16);
     ctx.fillStyle = "rgba(15, 23, 42, 0.86)";
     ctx.fill();
     ctx.fillStyle = "#fde68a";
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    ctx.fillText(opts.leasingLine, centerX, priceY + 86);
+    ctx.fillText(fittedLeasing, centerX, priceY + 86, Math.max(120, lw - 32));
     ctx.restore();
   }
 
@@ -233,7 +259,12 @@ export async function captureProCoverFrame(
   ctx.textAlign = "center";
   ctx.shadowColor = "rgba(0,0,0,0.85)";
   ctx.shadowBlur = 10;
-  ctx.fillText(`${IS_AUTO_DEALER.phone}  •  ${IS_AUTO_DEALER.address}`, centerX, priceY + 148);
+  const fittedFooter = fitEllipsisText(
+    ctx,
+    `${IS_AUTO_DEALER.phone}  •  ${IS_AUTO_DEALER.address}`,
+    safeMaxW,
+  );
+  ctx.fillText(fittedFooter, centerX, priceY + 148, safeMaxW);
   ctx.restore();
 
   const dataUrl = canvas.toDataURL("image/jpeg", 0.92);

@@ -338,7 +338,6 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
   const [playbackRate, setPlaybackRate] = useState<number>(1);
   const [videoTrackLocked, setVideoTrackLocked] = useState<boolean>(false);
   const [voiceTrackMuted, setVoiceTrackMuted] = useState<boolean>(false);
-  const [engineTrackMuted, setEngineTrackMuted] = useState<boolean>(false);
   const [clipTrimDrag, setClipTrimDrag] = useState<{
     segIdx: number;
     edge: "left" | "right";
@@ -351,6 +350,7 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
   } | null>(null);
 
   const stageVideoRef = useRef<HTMLVideoElement | null>(null);
+  const renderedVideoRef = useRef<HTMLVideoElement | null>(null);
   const activeClipUrlRef = useRef<{ clipId: string; url: string } | null>(null);
   const activeTimelineDragCleanupRef = useRef<(() => void) | null>(null);
   const playheadRef = useRef<number>(0);
@@ -711,8 +711,8 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
     setCapturingCover(true);
     try {
       const res = await captureProCoverFrame({
-        mediaEl: stageVideoRef.current,
-        cssFilter: cssGrade.filter,
+        mediaEl: stageVideoRef.current || renderedVideoRef.current,
+        cssFilter: showRenderedMonitor && renderResult ? undefined : cssGrade.filter,
         carTitle: customTitle || selectedCar?.title || IS_AUTO_DEALER.name,
         priceText: leasingQuote?.priceBadgeText || selectedCar?.priceText || undefined,
         leasingLine: leasingQuote?.hasPrice
@@ -721,8 +721,8 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
         zoneLabel: activeClip
           ? formatShortZoneBadge(activeClip.zone || "exterior", activeClip.shotTag, activeClip.exactBadgeBg)
           : undefined,
-        cropXRatio: activeSeg?.cropXRatio ?? 0.5,
-        cropYRatio: activeSeg?.cropYRatio ?? 0.52,
+        cropXRatio: showRenderedMonitor && renderResult ? 0.5 : (activeSeg?.cropXRatio ?? 0.5),
+        cropYRatio: showRenderedMonitor && renderResult ? 0.5 : (activeSeg?.cropYRatio ?? 0.52),
         aspect: "9:16",
       });
       if (res) setCapturedCover(res);
@@ -790,7 +790,10 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
           label: "Изрежи",
           icon: <Scissors size={19} />,
           accent: "primary",
-          onClick: () => props.onOpenClipTrim(selectedClip.clipIndex),
+          disabled: videoTrackLocked,
+          onClick: () => {
+            if (!videoTrackLocked) props.onOpenClipTrim(selectedClip.clipIndex);
+          },
         },
         {
           id: "ctx_edit",
@@ -804,7 +807,10 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
                 id: "ctx_dup",
                 label: "Дублирай",
                 icon: <Copy size={19} />,
-                onClick: () => props.onDuplicateClip?.(selectedClip.clipIndex),
+                disabled: videoTrackLocked,
+                onClick: () => {
+                  if (!videoTrackLocked) props.onDuplicateClip?.(selectedClip.clipIndex);
+                },
               },
             ]
           : []),
@@ -812,24 +818,36 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
           id: "ctx_zone",
           label: selectedClip.zone === "interior" ? "Интериор" : "Екстериор",
           icon: <ArrowLeftRight size={19} />,
-          onClick: () => props.onToggleClipZone(selectedClip),
+          disabled: videoTrackLocked,
+          onClick: () => {
+            if (!videoTrackLocked) props.onToggleClipZone(selectedClip);
+          },
         },
         {
           id: "ctx_left",
           label: "Наляво",
           icon: <ChevronLeft size={19} />,
-          disabled: selectedClipArrayPos <= 0,
+          disabled: videoTrackLocked || selectedClipArrayPos <= 0,
           onClick: () => {
-            if (selectedClipArrayPos > 0) props.onMoveClip(selectedClipArrayPos, -1);
+            if (!videoTrackLocked && selectedClipArrayPos > 0) {
+              props.onMoveClip(selectedClipArrayPos, -1);
+            }
           },
         },
         {
           id: "ctx_right",
           label: "Надясно",
           icon: <ChevronRight size={19} />,
-          disabled: selectedClipArrayPos < 0 || selectedClipArrayPos >= clips.length - 1,
+          disabled:
+            videoTrackLocked ||
+            selectedClipArrayPos < 0 ||
+            selectedClipArrayPos >= clips.length - 1,
           onClick: () => {
-            if (selectedClipArrayPos >= 0 && selectedClipArrayPos < clips.length - 1) {
+            if (
+              !videoTrackLocked &&
+              selectedClipArrayPos >= 0 &&
+              selectedClipArrayPos < clips.length - 1
+            ) {
               props.onMoveClip(selectedClipArrayPos, 1);
             }
           },
@@ -839,9 +857,12 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
           label: "Изтрий",
           icon: <Trash2 size={19} />,
           accent: "danger",
+          disabled: videoTrackLocked,
           onClick: () => {
-            props.onRemoveClip(selectedClip.clipIndex);
-            setSelectedSegIdx(null);
+            if (!videoTrackLocked) {
+              props.onRemoveClip(selectedClip.clipIndex);
+              setSelectedSegIdx(null);
+            }
           },
         },
       ]
@@ -1053,6 +1074,7 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
       >
         {showRenderedMonitor && renderResult ? (
           <video
+            ref={renderedVideoRef}
             key={renderResult.url}
             src={renderResult.url}
             poster={renderResult.coverUrl || activeClip?.thumbDataUrl}
@@ -1448,7 +1470,15 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
     [voiceoverText],
   );
 
-  const hasEngineTrack = Boolean(timeline.carSoundSchedule && carSoundRawBuffer);
+  const hasEngineTrack = Boolean(carSoundRawBuffer);
+  const engineDisplaySchedule = useMemo(() => {
+    if (timeline.carSoundSchedule) return timeline.carSoundSchedule;
+    const estDur = Math.min(
+      totalDurSec,
+      Math.max(1.2, Math.min(6.8, carSoundRawBuffer?.duration || 4.0)),
+    );
+    return { outStart: 0, outEnd: estDur };
+  }, [timeline.carSoundSchedule, totalDurSec, carSoundRawBuffer]);
   const hasVoiceTrack = Boolean(
     voiceConfig.mode !== "human_only" &&
       voiceConfig.aiVoiceChoice !== "none" &&
@@ -1522,17 +1552,42 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
     if (!props.onSplitClipAtTime || videoTrackLocked || isOutroAtPlayhead || !activeSeg) return null;
     const clip = clips.find((c) => c.clipIndex === activeSeg.clipIndex);
     if (!clip) return null;
-    const splitSrc = computeClipSplitSourceTime({
-      playheadSec,
-      segOutStart: activeSeg.outStart,
-      segOutEnd: activeSeg.outEnd,
-      srcStart: activeSeg.startSec,
-      srcEnd: activeSeg.endSec,
-      minFragmentSec: 0.35,
-    });
+    let splitSrc: number | null = null;
+    if (speedRampsEnabled && activeSeg.outEnd - activeSeg.outStart > 0.1) {
+      const rel = (playheadSec - activeSeg.outStart) / (activeSeg.outEnd - activeSeg.outStart);
+      if (rel > 0.02 && rel < 0.98) {
+        const rampedSrc = evaluateCinemaSpeedRamp(
+          activeSeg,
+          Math.max(0, playheadSec - activeSeg.outStart),
+        ).srcT;
+        if (
+          rampedSrc - activeSeg.startSec >= 0.35 &&
+          activeSeg.endSec - rampedSrc >= 0.35
+        ) {
+          splitSrc = Number(rampedSrc.toFixed(3));
+        }
+      }
+    } else {
+      splitSrc = computeClipSplitSourceTime({
+        playheadSec,
+        segOutStart: activeSeg.outStart,
+        segOutEnd: activeSeg.outEnd,
+        srcStart: activeSeg.startSec,
+        srcEnd: activeSeg.endSec,
+        minFragmentSec: 0.35,
+      });
+    }
     if (splitSrc === null) return null;
     return { clipIndex: clip.clipIndex, splitSrcSec: splitSrc };
-  }, [props.onSplitClipAtTime, videoTrackLocked, isOutroAtPlayhead, activeSeg, clips, playheadSec]);
+  }, [
+    props.onSplitClipAtTime,
+    videoTrackLocked,
+    isOutroAtPlayhead,
+    activeSeg,
+    clips,
+    playheadSec,
+    speedRampsEnabled,
+  ]);
 
   const handleSplitPlayheadClip = useCallback(() => {
     if (!splitCandidate || !props.onSplitClipAtTime) return;
@@ -1584,9 +1639,8 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
         label: "Двигател",
         kind: "engine",
         heightPx: 32,
-        muted: engineTrackMuted || !carSoundConfig.enabled,
+        muted: !carSoundConfig.enabled,
         onToggleMute: () => {
-          setEngineTrackMuted((v) => !v);
           props.onSetCarSoundConfig((prev) => ({ ...prev, enabled: !prev.enabled }));
         },
       });
@@ -1598,7 +1652,6 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
     hasEngineTrack,
     subtitlesEnabled,
     voiceTrackMuted,
-    engineTrackMuted,
     carSoundConfig.enabled,
     props.onSetSubtitlesEnabled,
     props.onSetCarSoundConfig,
@@ -2196,20 +2249,20 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
             )}
 
             {/* Track 4 (A2): Real Decoded Car Engine Sound Waveform */}
-            {hasEngineTrack && timeline.carSoundSchedule && (
+            {hasEngineTrack && engineDisplaySchedule && (
               <div
                 className={`cc-track-row audio-track engine-track ${
-                  engineTrackMuted || !carSoundConfig.enabled ? "is-muted-track" : ""
+                  !carSoundConfig.enabled ? "is-muted-track" : ""
                 }`}
               >
                 <div
                   data-capcut-interactive="true"
                   className="cc-engine-block cc-engine-wave-box"
                   style={{
-                    left: halfW + timeline.carSoundSchedule.outStart * pxPerSec,
+                    left: halfW + engineDisplaySchedule.outStart * pxPerSec,
                     width: Math.max(
                       58,
-                      (timeline.carSoundSchedule.outEnd - timeline.carSoundSchedule.outStart) *
+                      (engineDisplaySchedule.outEnd - engineDisplaySchedule.outStart) *
                         pxPerSec,
                     ),
                   }}
@@ -2220,22 +2273,22 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
                     peaks={engineWaveformPeaks}
                     durationSec={Math.max(
                       0.5,
-                      timeline.carSoundSchedule.outEnd - timeline.carSoundSchedule.outStart,
+                      engineDisplaySchedule.outEnd - engineDisplaySchedule.outStart,
                     )}
                     widthPx={Math.max(
                       58,
                       Math.round(
-                        (timeline.carSoundSchedule.outEnd - timeline.carSoundSchedule.outStart) *
+                        (engineDisplaySchedule.outEnd - engineDisplaySchedule.outStart) *
                           pxPerSec,
                       ),
                     )}
                     heightPx={30}
                     accent="amber"
-                    muted={engineTrackMuted || !carSoundConfig.enabled}
+                    muted={!carSoundConfig.enabled}
                   />
                   <span className="cc-pro-wave-tag amber">
                     🏎️ Двигател (
-                    {(timeline.carSoundSchedule.outEnd - timeline.carSoundSchedule.outStart).toFixed(
+                    {(engineDisplaySchedule.outEnd - engineDisplaySchedule.outStart).toFixed(
                       1,
                     )}
                     s)
@@ -3028,7 +3081,7 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
             <button
               type="button"
               className="cc-cta-btn"
-              disabled={rendering || includedClipsCount === 0}
+              disabled={rendering || includedClipsCount === 0 || timeline.segments.length === 0}
               onClick={props.onStartRender}
             >
               <Film size={16} />
@@ -3134,7 +3187,7 @@ export const ClipCapCutStudio: React.FC<ClipCapCutStudioProps> = (props) => {
       exportLabel={rendering ? `${renderPct}%` : "Експорт"}
       exportBusy={rendering}
       exportProgress={renderPct}
-      exportDisabled={includedClipsCount === 0}
+      exportDisabled={includedClipsCount === 0 || timeline.segments.length === 0}
       onExportClick={() => setActiveSheet("export")}
       onSwitchToClassic={props.onSwitchToClassic}
       statusBanner={statusBanner}

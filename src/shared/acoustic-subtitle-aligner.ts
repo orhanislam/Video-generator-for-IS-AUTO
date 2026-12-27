@@ -106,7 +106,7 @@ function computeBulgarianPhoneticWeight(cleanWord: string): number {
   );
 }
 
-function splitCleanDisplayTokens(text: string): string[] {
+export function splitCleanDisplayTokens(text: string): string[] {
   const raw = String(text || "")
     .trim()
     .split(/\s+/)
@@ -141,23 +141,44 @@ function splitCleanDisplayTokens(text: string): string[] {
       continue;
     }
 
-    // Merge space-separated 3-digit thousand groups ("49" + "900" -> "49 900", "30" + "000" -> "30 000")
-    // while keeping phone prefixes like "0899" separate
-    if (/^[1-9]\d{0,2}$/.test(tok) && next && /^\d{3}([.,;:!?…]*)$/.test(next)) {
-      let merged = `${tok} ${next}`;
-      let step = 1;
-      // Support 6+ digit grouped values like "1 250 000"
-      if (
-        !/[.,;:!?…]$/.test(next) &&
-        raw[i + 2] &&
-        /^\d{3}([.,;:!?…]*)$/.test(raw[i + 2])
-      ) {
-        merged = `${merged} ${raw[i + 2]}`;
-        step = 2;
-      }
-      tokens.push(merged);
-      i += step;
+    // Keep phone number digit groups unmerged ("0899 266 666", "+359 899 266 666")
+    if (/^(?:0[89]\d{2}|\+359)$/.test(prevClean) && /^\d{3}$/.test(tok)) {
+      tokens.push(tok);
       continue;
+    }
+    const prevPrevClean =
+      tokens.length > 1
+        ? tokens[tokens.length - 2].replace(/[.,;:!?…—–\s]+$/gu, "")
+        : "";
+    if (/^\+359$/.test(prevPrevClean) && /^\d{3}$/.test(prevClean) && /^\d{3}$/.test(tok)) {
+      tokens.push(tok);
+      continue;
+    }
+
+    // Merge space-separated 3-digit thousand groups ("49" + "900" -> "49 900", "30" + "000" -> "30 000")
+    // while keeping phone prefixes and 3-digit model + 3-digit HP/kW/Nm ("S 500 435 к.с.") separate!
+    if (/^[1-9]\d{0,2}$/.test(tok) && next && /^\d{3}([.,;:!?…]*)$/.test(next)) {
+      const afterNext = raw[i + 2] || "";
+      const hasSecondGroup =
+        !/[.,;:!?…]$/.test(next) &&
+        Boolean(afterNext) &&
+        /^\d{3}([.,;:!?…]*)$/.test(afterNext);
+      const isModelPlusPower =
+        tok.length === 3 &&
+        !hasSecondGroup &&
+        /^(?:к\.?\s*с\.?|конски|kwh|kw|нм|nm)(?![\p{L}\p{N}])/iu.test(afterNext);
+      if (!isModelPlusPower) {
+        let merged = `${tok} ${next}`;
+        let step = 1;
+        // Support 6+ digit grouped values like "1 250 000"
+        if (hasSecondGroup) {
+          merged = `${merged} ${raw[i + 2]}`;
+          step = 2;
+        }
+        tokens.push(merged);
+        i += step;
+        continue;
+      }
     }
 
     tokens.push(tok);
@@ -166,10 +187,26 @@ function splitCleanDisplayTokens(text: string): string[] {
   return tokens;
 }
 
-function detectPausePrior(token: string, isLastInNonFinalSegment: boolean): 0 | 1 | 2 | 3 {
+const DOTTED_UNIT_ABBREV_RX =
+  /^(?:г|к\.?\s*с|км|лв|сек|куб\.?\s*см|бр|хил|млн|мет|дистр|мес|(?:€|eur|евро|лв\.?|bgn)\/мес)\.$/iu;
+
+function isMidSentenceAfterAbbrev(nextTok: string | undefined): boolean {
+  if (!nextTok) return false;
+  const trimmed = nextTok.trim().replace(/^[„"«(]+/u, "");
+  return /^[\p{Ll}\d]/u.test(trimmed);
+}
+
+function detectPausePrior(
+  token: string,
+  isLastInNonFinalSegment: boolean,
+  nextTok?: string,
+): 0 | 1 | 2 | 3 {
   if (isLastInNonFinalSegment) return 3;
   const trimmed = token.trim();
   if (/[—–\-]$/.test(trimmed)) return 1;
+  if (DOTTED_UNIT_ABBREV_RX.test(trimmed) && isMidSentenceAfterAbbrev(nextTok)) {
+    return 0;
+  }
   if (/[.!?…]["”»)]*$/.test(trimmed)) return 2;
   if (/[,;:]["”»)]*$/.test(trimmed)) return 1;
   return 0;
@@ -178,7 +215,11 @@ function detectPausePrior(token: string, isLastInNonFinalSegment: boolean): 0 | 
 function stripPunctTrailing(tok: string): { core: string; punct: string } {
   const m = tok.match(/^(.*?)([.,;:!?…\s—–\-"]*)$/);
   if (!m) return { core: tok, punct: "" };
-  const trailing = m[2].replace(/\s*—\s*/g, "").trim();
+  const hasDashPause = /\s*—\s*$/.test(m[2]);
+  let trailing = m[2].replace(/\s*—\s*/g, "").trim();
+  if (hasDashPause && !trailing) {
+    trailing = ",";
+  }
   return { core: m[1], punct: trailing };
 }
 
@@ -188,39 +229,53 @@ function expandDisplayTokenToSpoken(
   nextTok: string | undefined,
   nextNextTok: string | undefined,
 ): string {
+  const hadTrailingEmDash = /\s*—$/.test(tok);
   const cleanTok = tok.replace(/\s*—$/g, "").trim();
   const prevClean = prevTok ? prevTok.replace(/\s*—$/g, "").trim() : "";
   const nextClean = nextTok ? nextTok.replace(/\s*—$/g, "").trim() : "";
   const nextNextClean = nextNextTok ? nextNextTok.replace(/\s*—$/g, "").trim() : "";
 
-  const { core, punct } = stripPunctTrailing(cleanTok);
+  const { core, punct: rawPunct } = stripPunctTrailing(cleanTok);
+  const isMidSentAbbrev =
+    rawPunct === "." &&
+    DOTTED_UNIT_ABBREV_RX.test(cleanTok) &&
+    isMidSentenceAfterAbbrev(nextTok);
+  const punct = isMidSentAbbrev
+    ? hadTrailingEmDash
+      ? ","
+      : ""
+    : rawPunct || (hadTrailingEmDash ? "," : "");
 
-  // 1. Phone numbers split across 3 tokens ("0899" "266" "666")
+  // 1. Phone numbers split across tokens ("0899" "266" "666" or "+359" "899" "266" "666")
   if (
-    /^08\d{2}$/.test(core) &&
+    /^0[89]\d{2}$/.test(core) &&
     nextClean &&
     /^\d{3}$/.test(nextClean.replace(/[.,;:!?…]/g, "")) &&
     nextNextClean &&
     /^\d{3}[.,;:!?…]*$/.test(nextNextClean)
   ) {
     const tail = Number(core.slice(2));
+    const prefixWord = core.startsWith("09") ? "нула девет" : "нула осем";
     const p1 =
       tail >= 10
-        ? `нула осем ${integerToBulgarianWords(tail, "neuter")}`
+        ? `${prefixWord} ${integerToBulgarianWords(tail, "neuter")}`
         : core
             .split("")
             .map((d) => integerToBulgarianWords(Number(d), "neuter"))
             .join(" ");
-    return `${p1}${punct}`;
+    return `${p1},${punct === "," ? "" : punct}`;
+  }
+  if (/^\+359$/.test(core)) {
+    return `плюс триста петдесет и девет${punct || ","}`;
   }
   if (
     prevClean &&
-    /^08\d{2}$/.test(prevClean) &&
+    /^(?:0[89]\d{2}|\+359)$/.test(prevClean) &&
     /^\d{3}$/.test(core) &&
     nextClean &&
     /^\d{3}[.,;:!?…]*$/.test(nextClean)
   ) {
-    return `${integerToBulgarianWords(Number(core), "neuter")}${punct}`;
+    return `${integerToBulgarianWords(Number(core), "neuter")}${punct || ","}`;
   }
   if (
     prevClean &&
@@ -230,7 +285,7 @@ function expandDisplayTokenToSpoken(
     return `${integerToBulgarianWords(Number(core), "neuter")}${punct}`;
   }
 
-  // 2. Context-aware numeric & percentage tokens
+  // 2. Context-aware numeric & percentage tokens (supporting space, comma, or dot thousand separators)
   const pctMatch = core.match(/^(\d{1,3})%$/);
   if (pctMatch) {
     const pctVal = Number(pctMatch[1]);
@@ -239,21 +294,23 @@ function expandDisplayTokenToSpoken(
       : `${integerToBulgarianWords(pctVal, "masculine")} процента${punct}`;
   }
 
-  const collapsedNum = core.replace(/[\s\u00A0]/g, "");
+  const collapsedNum = core
+    .replace(/[\s\u00A0]/g, "")
+    .replace(/^([1-9]\d{0,2})((?:[.,]\d{3})+)$/, (_m, h, tl) => h + String(tl).replace(/[.,]/g, ""));
   if (/^\d{1,7}$/.test(collapsedNum)) {
     const numVal = Number(collapsedNum);
     const nextNoPunct = nextClean.toLowerCase();
     if (/^%[.,;:!?…]*$/i.test(nextNoPunct)) {
       return `${integerToBulgarianWords(numVal, "masculine")}${punct}`;
     }
-    if (/^(?:г\.?|година)[.,;:!?…]*$/i.test(nextNoPunct) && numVal >= 1980 && numVal <= 2039) {
+    if (/^(?:г\.?|година)[.,;:!?…]*$/i.test(nextNoPunct) && numVal >= 1900 && numVal <= 2039) {
       return `${yearToBulgarianFeminineOrdinal(numVal)}${punct}`;
     }
-    if (/^(?:к\.?\s*с\.?|конски)[.,;:!?…]*$/i.test(nextNoPunct)) {
+    if (/^(?:к\.?\s*с\.?|конски|сек\.?)[.,;:!?…]*$/iu.test(nextNoPunct)) {
       return `${integerToBulgarianWords(numVal, "feminine")}${punct}`;
     }
     if (
-      /^(?:км\.?|километра|километър|куб\.?\s*см\.?|кубика|лв\.?|лева|kwh|kw)[.,;:!?…]*$/i.test(
+      /^(?:км\.?|километра|километър|куб\.?\s*см\.?|кубика|лв\.?|лева|kwh|kw|нм|nm)[.,;:!?…]*$/iu.test(
         nextNoPunct,
       )
     ) {
@@ -280,6 +337,8 @@ function expandDisplayTokenToSpoken(
   if (/^(?:&|&amp;)$/i.test(core)) return `енд${punct}`;
   if (/^\/$/.test(core) && prevClean && nextClean) return "и";
   if (/^ддс$/iu.test(core)) return `Де Де Се${punct}`;
+  if (/^(?:нм|nm)$/iu.test(core)) return `нютонметра${punct}`;
+  if (/^сек\.?$/iu.test(core)) return `секунди${punct}`;
   if (/^(?:€|eur)$/i.test(core)) return `евро${punct}`;
   if (/^лв\.?$/i.test(core)) return `лева${punct}`;
   if (/^kwh$/i.test(core)) return `киловатчаса${punct}`;
@@ -307,6 +366,18 @@ function expandDisplayTokenToSpoken(
   }
   if (/^(?:AUTO|АУТО)$/iu.test(core) && prevClean && /^(?:IS|ИС)$/iu.test(prevClean)) {
     return `Ауто${punct}`;
+  }
+  if (/^Virtual$/i.test(core) && nextClean && /^Cockpit[.,;:!?…]*$/i.test(nextClean)) {
+    return `виртуален`;
+  }
+  if (/^Cockpit$/i.test(core) && prevClean && /^Virtual$/i.test(prevClean)) {
+    return `кокпит${punct}`;
+  }
+  if (/^Head[\-]?Up$/i.test(core) && nextClean && /^Display[.,;:!?…]*$/i.test(nextClean)) {
+    return `хед ъп`;
+  }
+  if (/^Display$/i.test(core) && prevClean && /^Head[\-]?Up$/i.test(prevClean)) {
+    return `дисплей${punct}`;
   }
   if (/^Side$/i.test(core) && nextClean && /^Ass(?:i|\.|ist)?[.,;:!?…]*$/i.test(nextClean)) {
     return `Сайд`;
@@ -358,7 +429,10 @@ function expandDisplayTokenToSpoken(
   }
 
   // 5. Fallback to full normalizer on single token
-  return normalizeBulgarianCarTextForStudioTts(cleanTok);
+  const normalizedSingle = normalizeBulgarianCarTextForStudioTts(cleanTok);
+  return hadTrailingEmDash && !/[,.;:!?]$/.test(normalizedSingle)
+    ? `${normalizedSingle},`
+    : normalizedSingle;
 }
 
 /**
@@ -383,7 +457,7 @@ export function buildDisplayToSpokenMapForSegments(segments: ScriptSegment[]): D
       const nextNextTok = tIdx + 2 < cleanDisplayToks.length ? cleanDisplayToks[tIdx + 2] : undefined;
 
       const isLastTokInSeg = tIdx === cleanDisplayToks.length - 1;
-      const pausePrior = detectPausePrior(dispWord, isLastTokInSeg && !isLastSegment);
+      const pausePrior = detectPausePrior(dispWord, isLastTokInSeg && !isLastSegment, nextTok);
 
       const expandedPhrase = expandDisplayTokenToSpoken(dispWord, prevTok, nextTok, nextNextTok);
       const rawSpokenPieces = expandedPhrase
@@ -1375,6 +1449,15 @@ export function alignAcousticPcmToSpokenTokens(
     }
   }
 
+  // Enforce non-overlapping monotonicity across acoustic islands
+  for (let i = 0; i < out.length; i++) {
+    const st = Math.max(0, i > 0 ? Math.max(out[i].start, out[i - 1].end) : out[i].start);
+    const maxEn = i + 1 < out.length && out[i + 1].start > st + 0.01 ? out[i + 1].start : out[i].end;
+    const en = Math.max(st + 0.01, maxEn);
+    out[i].start = Number(st.toFixed(3));
+    out[i].end = Number(en.toFixed(3));
+  }
+
   return out;
 }
 
@@ -1438,6 +1521,33 @@ function lexicalSimilarity(a: string, b: string): number {
   return Math.max(editSimilarity(a, b), bigramSimilarity(a, b));
 }
 
+function sanitizeMonotonicSpokenTimings(
+  items: RawSpokenWordTiming[],
+  totalAudioDurSec: number,
+): RawSpokenWordTiming[] {
+  const n = items.length;
+  if (n === 0) return items;
+  const safeDur = Math.max(0.05, Number.isFinite(totalAudioDurSec) ? totalAudioDurSec : 1);
+  const minWordDur = Math.min(0.012, safeDur / Math.max(2, n * 2));
+  let prevEnd = 0;
+  for (let i = 0; i < n; i++) {
+    const maxStartForRemaining = Math.max(0, safeDur - (n - i) * minWordDur);
+    let st = Number.isFinite(items[i].start) ? items[i].start : prevEnd;
+    st = Math.max(prevEnd, Math.min(maxStartForRemaining, st));
+    const nextRawStart =
+      i + 1 < n && Number.isFinite(items[i + 1].start) && items[i + 1].start > st + minWordDur
+        ? items[i + 1].start
+        : safeDur;
+    const maxEndForRemaining = Math.max(st + minWordDur, safeDur - (n - 1 - i) * minWordDur);
+    let en = Number.isFinite(items[i].end) ? items[i].end : st + minWordDur;
+    en = Math.max(st + minWordDur, Math.min(maxEndForRemaining, Math.min(nextRawStart, en)));
+    items[i].start = Number(st.toFixed(3));
+    items[i].end = Number(Math.max(items[i].start, en).toFixed(3));
+    prevEnd = items[i].end;
+  }
+  return items;
+}
+
 /**
  * Aligns native spoken word timestamps from ElevenLabs or EdgeTTS (`WordBoundary`)
  * onto `expectedTokens` (`displayMap.flatSpokenTokens`) via monotonic Cyrillic DP,
@@ -1450,14 +1560,18 @@ export function alignExternalSpokenTimingsToExpected(
 ): RawSpokenWordTiming[] {
   const M = expectedTokens.length;
   const N = externalTimings.length;
+  const safeTotalDur = Math.max(0.05, Number.isFinite(totalAudioDurSec) ? totalAudioDurSec : 1);
   if (M === 0) return [];
   if (N === 0) {
-    const step = Math.max(0.15, totalAudioDurSec / M);
-    return expectedTokens.map((t, i) => ({
-      word: t.raw,
-      start: Number((i * step).toFixed(3)),
-      end: Number(((i + 1) * step).toFixed(3)),
-    }));
+    const step = safeTotalDur / M;
+    return sanitizeMonotonicSpokenTimings(
+      expectedTokens.map((t, i) => ({
+        word: t.raw,
+        start: Number((i * step).toFixed(3)),
+        end: Number(((i + 1) * step).toFixed(3)),
+      })),
+      safeTotalDur,
+    );
   }
 
   // Exact count & high lexical match fast path (typical for EdgeTTS & ElevenLabs)
@@ -1469,11 +1583,17 @@ export function alignExternalSpokenTimingsToExpected(
       if (a !== b && lexicalSimilarity(a, b) < 0.55) mismatches++;
     }
     if (mismatches <= Math.max(2, Math.floor(M * 0.15))) {
-      return expectedTokens.map((t, i) => ({
-        word: t.raw,
-        start: Number(Math.max(0, externalTimings[i].start).toFixed(3)),
-        end: Number(Math.min(totalAudioDurSec, Math.max(externalTimings[i].start + 0.04, externalTimings[i].end)).toFixed(3)),
-      }));
+      return sanitizeMonotonicSpokenTimings(
+        expectedTokens.map((t, i) => ({
+          word: t.raw,
+          start: Math.max(0, externalTimings[i].start),
+          end: Math.min(
+            safeTotalDur,
+            Math.max(externalTimings[i].start + 0.02, externalTimings[i].end),
+          ),
+        })),
+        safeTotalDur,
+      );
     }
   }
 
@@ -1587,8 +1707,8 @@ export function alignExternalSpokenTimingsToExpected(
         start: Number(Math.max(0, externalTimings[sp.sStart].start).toFixed(3)),
         end: Number(
           Math.min(
-            totalAudioDurSec,
-            Math.max(externalTimings[sp.sStart].start + 0.04, externalTimings[sp.sEnd].end),
+            safeTotalDur,
+            Math.max(externalTimings[sp.sStart].start + 0.02, externalTimings[sp.sEnd].end),
           ).toFixed(3),
         ),
       };
@@ -1597,7 +1717,7 @@ export function alignExternalSpokenTimingsToExpected(
     }
   }
 
-  // Smoothly interpolate any rare missing expected tokens
+  // Smoothly interpolate any rare missing expected tokens without crossing nextStart
   let ptr = 0;
   while (ptr < M) {
     if (out[ptr].start >= 0) {
@@ -1610,20 +1730,23 @@ export function alignExternalSpokenTimingsToExpected(
     const prevEnd = ptr > 0 ? out[ptr - 1].end : Math.max(0, externalTimings[0]?.start ?? 0);
     const nextStart =
       gEnd < M
-        ? out[gEnd].start
-        : Math.min(totalAudioDurSec, Math.max(prevEnd + gapN * 0.22, externalTimings[N - 1]?.end ?? totalAudioDurSec));
-    const avail = Math.max(0.08 * gapN, nextStart - prevEnd);
+        ? Math.max(prevEnd + 0.01 * gapN, out[gEnd].start)
+        : Math.min(
+            safeTotalDur,
+            Math.max(prevEnd + gapN * 0.08, externalTimings[N - 1]?.end ?? safeTotalDur),
+          );
+    const avail = Math.max(0.01 * gapN, nextStart - prevEnd);
     const step = avail / gapN;
     for (let g = 0; g < gapN; g++) {
       const s = prevEnd + g * step;
-      const e = Math.min(totalAudioDurSec, Math.max(s + 0.05, prevEnd + (g + 1) * step));
+      const e = Math.min(safeTotalDur, prevEnd + (g + 1) * step);
       out[ptr + g].start = Number(s.toFixed(3));
-      out[ptr + g].end = Number(e.toFixed(3));
+      out[ptr + g].end = Number(Math.max(s + 0.008, e).toFixed(3));
     }
     ptr = gEnd;
   }
 
-  return out;
+  return sanitizeMonotonicSpokenTimings(out, safeTotalDur);
 }
 
 /**

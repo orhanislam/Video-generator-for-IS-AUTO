@@ -72,13 +72,15 @@ function testPhotoStudioVoiceAndPrebundledSegmentParity(): void {
   const photoStudioSegs = buildDeterministicBulgarianScript(car, "luxury_review");
   assert.equal(photoStudioSegs.length, 3, "Photo Studio generates 3 natural conversational scenes");
 
-  // Simulate staticBundle.tts map keyed by normalized Photo Studio segment texts
+  // Simulate staticBundle.tts map keyed by normalized Photo Studio segment texts across all 3 presets (matching scripts/build-static-tts-pack.ts)
   const fakePrebundledTtsMap: Record<string, { audio: string; words: [] }> = {};
-  for (const s of photoStudioSegs) {
-    fakePrebundledTtsMap[normalizeBulgarianTextKey(s.text)] = {
-      audio: "data:audio/mpeg;base64,SUQz",
-      words: [],
-    };
+  for (const preset of ["luxury_review", "dynamic_reel", "leasing_offer"] as const) {
+    for (const s of buildDeterministicBulgarianScript(car, preset)) {
+      fakePrebundledTtsMap[normalizeBulgarianTextKey(s.text)] = {
+        audio: "data:audio/mpeg;base64,SUQz",
+        words: [],
+      };
+    }
   }
 
   const clipScript = buildListingAutoScript(car);

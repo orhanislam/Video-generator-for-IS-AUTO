@@ -1226,6 +1226,8 @@ export const CapCutEditorShell: React.FC<CapCutEditorShellProps> = ({
       const tr = transportRef.current;
       const noMods = !e.metaKey && !e.ctrlKey && !e.altKey;
       const lower = e.key.toLowerCase();
+      const code = e.code || "";
+      const isKey = (letter: string, keyCode: string) => lower === letter || code === keyCode;
 
       if (e.key === "?" && !e.metaKey && !e.ctrlKey && !e.altKey) {
         e.preventDefault();
@@ -1237,19 +1239,19 @@ export const CapCutEditorShell: React.FC<CapCutEditorShellProps> = ({
         shellEl.dispatchEvent(new CustomEvent("cc-pro-timeline-cmd", { detail: { cmd } }));
       };
 
-      if ((e.code === "Space" || (lower === "k" && !e.shiftKey)) && noMods) {
+      if ((e.code === "Space" || (isKey("k", "KeyK") && !e.shiftKey)) && noMods) {
         if (!tr.playDisabled) {
           e.preventDefault();
           tr.onTogglePlay();
         }
         return;
       }
-      if (lower === "j" && noMods && !e.shiftKey && tr.onStepFrame) {
+      if (isKey("j", "KeyJ") && noMods && !e.shiftKey && tr.onStepFrame) {
         e.preventDefault();
         tr.onStepFrame(-1);
         return;
       }
-      if (lower === "l" && noMods && !e.shiftKey) {
+      if (isKey("l", "KeyL") && noMods && !e.shiftKey) {
         if (tr.isPlaying && tr.onCyclePlaybackRate) {
           e.preventDefault();
           tr.onCyclePlaybackRate();
@@ -1262,7 +1264,7 @@ export const CapCutEditorShell: React.FC<CapCutEditorShellProps> = ({
         }
       }
       if (
-        ((e.key === "," && !e.shiftKey) || (e.key === "ArrowLeft" && e.shiftKey)) &&
+        (((e.key === "," || code === "Comma") && !e.shiftKey) || (e.key === "ArrowLeft" && e.shiftKey)) &&
         noMods &&
         tr.onStepFrame
       ) {
@@ -1271,7 +1273,7 @@ export const CapCutEditorShell: React.FC<CapCutEditorShellProps> = ({
         return;
       }
       if (
-        ((e.key === "." && !e.shiftKey) || (e.key === "ArrowRight" && e.shiftKey)) &&
+        (((e.key === "." || code === "Period") && !e.shiftKey) || (e.key === "ArrowRight" && e.shiftKey)) &&
         noMods &&
         tr.onStepFrame
       ) {
@@ -1301,7 +1303,13 @@ export const CapCutEditorShell: React.FC<CapCutEditorShellProps> = ({
         tr.onJumpNextCut();
         return;
       }
-      if ((lower === "s" || lower === "b") && noMods && !e.shiftKey && tr.onSplitAtPlayhead && tr.canSplitAtPlayhead) {
+      if (
+        (isKey("s", "KeyS") || isKey("b", "KeyB")) &&
+        noMods &&
+        !e.shiftKey &&
+        tr.onSplitAtPlayhead &&
+        tr.canSplitAtPlayhead
+      ) {
         e.preventDefault();
         tr.onSplitAtPlayhead();
         return;
@@ -1311,27 +1319,27 @@ export const CapCutEditorShell: React.FC<CapCutEditorShellProps> = ({
         tr.onDeleteSelected();
         return;
       }
-      if (lower === "m" && noMods && !e.shiftKey) {
+      if (isKey("m", "KeyM") && noMods && !e.shiftKey) {
         e.preventDefault();
         dispatchTimelineCmd("toggle-marker");
         return;
       }
-      if (lower === "n" && noMods && !e.shiftKey) {
+      if (isKey("n", "KeyN") && noMods && !e.shiftKey) {
         e.preventDefault();
         dispatchTimelineCmd("toggle-snap");
         return;
       }
-      if (lower === "i" && noMods && !e.shiftKey) {
+      if (isKey("i", "KeyI") && noMods && !e.shiftKey) {
         e.preventDefault();
         dispatchTimelineCmd("loop-in");
         return;
       }
-      if (lower === "o" && noMods && !e.shiftKey) {
+      if (isKey("o", "KeyO") && noMods && !e.shiftKey) {
         e.preventDefault();
         dispatchTimelineCmd("loop-out");
         return;
       }
-      if (lower === "x" && e.altKey) {
+      if (isKey("x", "KeyX") && e.altKey) {
         e.preventDefault();
         dispatchTimelineCmd("loop-clear");
         return;
@@ -1356,11 +1364,11 @@ export const CapCutEditorShell: React.FC<CapCutEditorShellProps> = ({
         return;
       }
       if ((e.metaKey || e.ctrlKey) && !e.altKey) {
-        if (lower === "z" && !e.shiftKey && tr.onUndo && tr.canUndo) {
+        if (isKey("z", "KeyZ") && !e.shiftKey && tr.onUndo && tr.canUndo) {
           e.preventDefault();
           tr.onUndo();
         } else if (
-          ((lower === "z" && e.shiftKey) || lower === "y") &&
+          ((isKey("z", "KeyZ") && e.shiftKey) || isKey("y", "KeyY")) &&
           tr.onRedo &&
           tr.canRedo
         ) {

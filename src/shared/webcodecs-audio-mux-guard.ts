@@ -87,7 +87,7 @@ function toUint8ArrayView(src?: AllowSharedBufferSource): Uint8Array | null {
  * AAC WebCodecs encoder emits ADTS instead of raw access units expected by MP4 `mp4a`.
  */
 export function stripAdtsHeaderIfPresent(data: Uint8Array): Uint8Array {
-  if (data.byteLength > 9 && data[0] === 0xff && (data[1] & 0xf6) === 0xf0) {
+  if (data.byteLength >= 8 && data[0] === 0xff && (data[1] & 0xf6) === 0xf0) {
     const aacFrameLength =
       ((data[3] & 0x03) << 11) | (data[4] << 3) | ((data[5] >> 5) & 0x07);
     const hasCrc = (data[1] & 0x01) === 0;
@@ -135,7 +135,7 @@ export function buildAacLcAudioSpecificConfig(sampleRate: number, channels: numb
 }
 
 /**
- * Extracts a pure 2..5-byte MPEG-4 AudioSpecificConfig from WebCodecs AAC `decoderConfig.description`.
+ * Extracts a pure 2..7-byte MPEG-4 AudioSpecificConfig from WebCodecs AAC `decoderConfig.description`.
  * Unwraps full `esds` magic cookies emitted by Apple AudioToolbox (macOS/iOS starting with tag `0x03`)
  * so `mp4-muxer` never double-wraps an `esds` inside `TAG(5)`.
  */
@@ -147,7 +147,7 @@ export function extractOrBuildAacAudioSpecificConfig(
   if (!rawDesc || rawDesc.byteLength < 2) {
     return buildAacLcAudioSpecificConfig(sampleRate, channels);
   }
-  if (rawDesc.byteLength <= 5 && rawDesc[0] !== 0x03) {
+  if (rawDesc.byteLength <= 7 && rawDesc[0] !== 0x03) {
     return new Uint8Array(rawDesc);
   }
 
@@ -159,7 +159,7 @@ export function extractOrBuildAacAudioSpecificConfig(
       rawDesc[i + 3] === 0x80
     ) {
       const len = rawDesc[i + 4];
-      if (len >= 2 && len <= 5 && i + 5 + len <= rawDesc.byteLength) {
+      if (len >= 2 && len <= 16 && i + 5 + len <= rawDesc.byteLength) {
         return new Uint8Array(rawDesc.slice(i + 5, i + 5 + len));
       }
     }
@@ -168,9 +168,9 @@ export function extractOrBuildAacAudioSpecificConfig(
   for (let i = 0; i <= rawDesc.byteLength - 4; i++) {
     if (rawDesc[i] === 0x05) {
       const len = rawDesc[i + 1];
-      if (len >= 2 && len <= 5 && i + 2 + len <= rawDesc.byteLength) {
+      if (len >= 2 && len <= 16 && i + 2 + len <= rawDesc.byteLength) {
         const aot = (rawDesc[i + 2] >> 3) & 0x1f;
-        if (aot >= 1 && aot <= 5) {
+        if ((aot >= 1 && aot <= 5) || aot === 29) {
           return new Uint8Array(rawDesc.slice(i + 2, i + 2 + len));
         }
       }
@@ -233,8 +233,8 @@ export function createAudioChunkSanitizer(opts: {
         timestampUs = nextFallbackPtsUs;
       }
 
-      if (lastEmittedPtsUs >= 0 && timestampUs < lastEmittedPtsUs) {
-        timestampUs = lastEmittedPtsUs;
+      if (lastEmittedPtsUs >= 0 && timestampUs <= lastEmittedPtsUs) {
+        timestampUs = lastEmittedPtsUs + 1;
       }
 
       lastEmittedPtsUs = timestampUs;
@@ -615,6 +615,19 @@ export function createVideoChunkSanitizer(opts: {
             }
             const kept = sliceNalus.length > 0 ? sliceNalus : nalus;
             data = encodeNalusToAvcc(kept);
+          }
+        } else {
+          // Some hardware encoders omit `decoderConfig.description` while emitting length-prefixed AVCC with in-band SPS/PPS
+          const view = new DataView(input.data.buffer, input.data.byteOffset, input.data.byteLength);
+          let off = 0;
+          while (off + 4 <= input.data.byteLength) {
+            const len = view.getUint32(off, false);
+            if (len === 0 || off + 4 + len > input.data.byteLength) break;
+            const nalu = input.data.subarray(off + 4, off + 4 + len);
+            const nType = nalu[0] & 0x1f;
+            if (nType === 7) cachedSps = new Uint8Array(nalu);
+            else if (nType === 8) cachedPps = new Uint8Array(nalu);
+            off += 4 + len;
           }
         }
 

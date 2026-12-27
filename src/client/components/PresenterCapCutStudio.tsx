@@ -757,36 +757,46 @@ export const PresenterCapCutStudio: React.FC<PresenterCapCutStudioProps> = (prop
             label: "Текст",
             icon: <Pencil size={19} />,
             accent: "primary",
-            onClick: () => setActiveSheet("edit_cue"),
+            disabled: subsTrackLocked || rendering,
+            onClick: () => {
+              if (!subsTrackLocked) setActiveSheet("edit_cue");
+            },
           },
           {
             id: "ctx_split",
             label: "Раздели",
             icon: <Scissors size={19} />,
-            disabled: !canSplitSelectedCue || rendering,
+            disabled: subsTrackLocked || !canSplitSelectedCue || rendering,
             onClick: handleSplitSelectedCue,
           },
           {
             id: "ctx_add",
             label: "+ Тук",
             icon: <Plus size={19} />,
-            disabled: rendering,
-            onClick: () => props.onAddCueAtTime(Number(currentTime.toFixed(2))),
+            disabled: subsTrackLocked || rendering,
+            onClick: () => {
+              if (!subsTrackLocked) props.onAddCueAtTime(Number(currentTime.toFixed(2)));
+            },
           },
           {
             id: "ctx_ripple",
             label: rippleMode ? "+ Следващи" : "Само таба",
             icon: <Link2 size={19} />,
             active: rippleMode,
-            onClick: () => setRippleMode((v) => !v),
+            disabled: subsTrackLocked,
+            onClick: () => {
+              if (!subsTrackLocked) setRippleMode((v) => !v);
+            },
           },
           {
             id: "ctx_delete",
             label: "Изтрий",
             icon: <Trash2 size={19} />,
             accent: "danger",
-            disabled: rendering,
-            onClick: () => props.onDeleteCue(selectedCue.id),
+            disabled: subsTrackLocked || rendering,
+            onClick: () => {
+              if (!subsTrackLocked) props.onDeleteCue(selectedCue.id);
+            },
           },
         ]
       : null;

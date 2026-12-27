@@ -328,7 +328,13 @@ export function extractBazarBgPageCards(
     const externalId = extractBazarBgExternalId(href);
     if (!/^bazar_\d+$/.test(externalId) || metaById.has(externalId)) return;
 
-    const priceRaw = $(container).find(".price").first().text().replace(/\s+/g, " ").trim();
+    const priceNode = $(container).find(".price").first().clone();
+    priceNode.find("del, s, strike, .old-price, [class*='old'], [class*='lease'], [class*='lizing']").remove();
+    const priceRaw = priceNode
+      .text()
+      .replace(/\b\d[\d\s.,]*\s*(?:€|eur|евро|лв\.?|bgn)\s*\/\s*мес\.?/gi, " ")
+      .replace(/\s+/g, " ")
+      .trim();
     const priceEur = parseListingPriceEur(priceRaw);
     const dateRaw = $(container).find(".date").first().text().replace(/\s+/g, " ").trim();
     const parsedDate = parseBulgarianListingDate(dateRaw, nowMs);
@@ -396,8 +402,11 @@ export function decodeHtmlBuffer(buf: Buffer, contentType = ""): string {
     return new TextDecoder("windows-1251").decode(buf);
   }
   const utf8 = new TextDecoder("utf-8").decode(buf);
+  if (ctLow.includes("utf-8") && !utf8.includes("\uFFFD")) {
+    return utf8;
+  }
   if (
-    /charset=["']?windows-1251/i.test(utf8) ||
+    (/charset=["']?windows-1251/i.test(utf8) && !ctLow.includes("utf-8")) ||
     (utf8.includes("\uFFFD") && !ctLow.includes("utf-8"))
   ) {
     return new TextDecoder("windows-1251").decode(buf);
@@ -795,8 +804,9 @@ export async function parseMobileBgDetailHtml(
     ccStr.match(/(\d{3,4})\s*(?:куб|см|cc)/i) ||
     (specMap["кубатура"] || "").match(/(\d{3,4})/);
   let displacementCc = ccM ? Number(ccM[1]) : 0;
-  if (!displacementCc) {
-    const litM = title.match(/\b([1-6])\.([0-9])\b/);
+  if (!displacementCc && !/\bID\.\d\b/i.test(title)) {
+    const cleanedForLiters = title.replace(/\b(?:Bluetooth|USB|CarPlay|Android|Wi-?Fi|HDMI|Версия|Version)\s*[1-9]\.\d\b/gi, " ");
+    const litM = cleanedForLiters.match(/(?<![A-Za-zА-Яа-я.])([1-6])\.([0-9])\b/);
     if (litM) displacementCc = Number(`${litM[1]}${litM[2]}00`);
   }
 
@@ -1005,8 +1015,11 @@ export async function parseIsAutoOfficialDetailHtml(
   const color = findAfterLabel("Цвят:") || "";
 
   let displacementCc = 0;
-  const litM = title.match(/\b([1-6])\.([0-9])\b/);
-  if (litM) displacementCc = Number(`${litM[1]}${litM[2]}00`);
+  if (!/\bID\.\d\b/i.test(title)) {
+    const cleanedForLiters = title.replace(/\b(?:Bluetooth|USB|CarPlay|Android|Wi-?Fi|HDMI|Версия|Version)\s*[1-9]\.\d\b/gi, " ");
+    const litM = cleanedForLiters.match(/(?<![A-Za-zА-Яа-я.])([1-6])\.([0-9])\b/);
+    if (litM) displacementCc = Number(`${litM[1]}${litM[2]}00`);
+  }
 
   // Description & extras
   const descIdx = bodyLines.findIndex((l) => l === "Описание");
@@ -1287,8 +1300,9 @@ export async function parseBazarBgDetailHtml(
   const ccRaw = specMap["кубатура"] || "";
   const ccM = ccRaw.match(/(\d{3,4})/);
   let displacementCc = ccM ? Number(ccM[1]) : 0;
-  if (!displacementCc) {
-    const litM = title.match(/\b([1-6])\.([0-9])\b/);
+  if (!displacementCc && !/\bID\.\d\b/i.test(title)) {
+    const cleanedForLiters = title.replace(/\b(?:Bluetooth|USB|CarPlay|Android|Wi-?Fi|HDMI|Версия|Version)\s*[1-9]\.\d\b/gi, " ");
+    const litM = cleanedForLiters.match(/(?<![A-Za-zА-Яа-я.])([1-6])\.([0-9])\b/);
     if (litM) displacementCc = Number(`${litM[1]}${litM[2]}00`);
   }
 
@@ -1474,16 +1488,19 @@ export interface ScanInventoryOptions {
 
 function mergeManualPhotoOverrides(fresh: CarListing, existing?: CarListing): CarListing {
   if (!existing) return fresh;
-  const overridesByUrl = new Map(
-    existing.photos
-      .filter((p) => p.manualOverride || p.excluded)
-      .map((p) => [p.url, p]),
-  );
-  if (overridesByUrl.size === 0) return fresh;
+  const overridesByKey = new Map<string, CarListing["photos"][number]>();
+  for (const p of existing.photos) {
+    if (!p.manualOverride && !p.excluded) continue;
+    overridesByKey.set(p.url, p);
+    const canon = extractCanonicalPhotoKey(p.url);
+    if (canon) overridesByKey.set(`canon:${canon}`, p);
+  }
+  if (overridesByKey.size === 0) return fresh;
   return {
     ...fresh,
     photos: fresh.photos.map((p) => {
-      const ov = overridesByUrl.get(p.url);
+      const canon = extractCanonicalPhotoKey(p.url);
+      const ov = overridesByKey.get(p.url) || (canon ? overridesByKey.get(`canon:${canon}`) : undefined);
       if (!ov) return p;
       return {
         ...p,
@@ -2895,10 +2912,18 @@ export async function scanIsAutoInventory(options?: ScanInventoryOptions): Promi
             if (c.id.startsWith("bazar_")) snapBazarIds.add(c.id);
             if (c.linkedBazarId) snapBazarIds.add(c.linkedBazarId);
           }
-          for (const c of prevInventory) {
+          for (const c of keptExistingCars) {
             if (snapById.has(c.id)) continue;
             if (c.linkedBazarId && snapBazarIds.has(c.linkedBazarId)) continue;
             if (strictNoTentOnly && !c.isOutdoorDaylight) continue;
+            snapById.set(c.id, c);
+            if (c.id.startsWith("bazar_")) snapBazarIds.add(c.id);
+            if (c.linkedBazarId) snapBazarIds.add(c.linkedBazarId);
+          }
+          for (const c of prevInventory) {
+            if (snapById.has(c.id)) continue;
+            if (c.linkedBazarId && snapBazarIds.has(c.linkedBazarId)) continue;
+            if (strictNoTentOnly && !c.isOutdoorDaylight && c.source !== "manual_import") continue;
             snapById.set(c.id, c);
           }
           const snapList = Array.from(snapById.values()).sort((a, b) => {
@@ -2906,7 +2931,21 @@ export async function scanIsAutoInventory(options?: ScanInventoryOptions): Promi
             const numDiff = extractNumericListingId(b.id) - extractNumericListingId(a.id);
             return numDiff !== 0 ? numDiff : b.scannedAt - a.scannedAt;
           });
-          await saveInventory(snapList);
+          await updateInventoryAtomic((latestOnDisk) => {
+            const latestById = new Map(latestOnDisk.map((c) => [c.id, c]));
+            const mergedSnap = snapList.map((car) => {
+              const live = latestById.get(car.id);
+              return live ? mergeManualPhotoOverrides(car, live) : car;
+            });
+            const mergedIds = new Set(mergedSnap.map((c) => c.id));
+            for (const live of latestOnDisk) {
+              if (live.source === "manual_import" && !mergedIds.has(live.id)) {
+                mergedSnap.unshift(live);
+                mergedIds.add(live.id);
+              }
+            }
+            return { cars: mergedSnap, result: mergedSnap };
+          });
         }
         await options?.onPageCheckpoint?.({
           pageNumber: pageNum,

@@ -119,21 +119,21 @@ export interface BuildPhotoStudioAiPromptOptions {
  */
 export function buildPhotoStudioAiPrompt(opts: BuildPhotoStudioAiPromptOptions): string {
   const effectiveScene: PhotoStudioAiSceneId =
-    opts.shotZone === "interior" &&
-    opts.sceneId !== "pro_outdoor_cleanup" &&
-    opts.sceneId !== "natural_color_pro"
-      ? "interior_detail_pro"
-      : opts.sceneId;
+    opts.shotZone === "interior" ? "interior_detail_pro" : opts.sceneId;
 
   const carContext = opts.carTitleHint
     ? `The hero vehicle is a ${opts.carTitleHint.trim()}. `
     : "";
 
   const strictCarGuard =
-    "STRICT FIDELITY RULE: Keep the EXACT same hero vehicle from the input photo with 100% fidelity — " +
-    "preserve its exact body shape, paint color, alloy wheels/rims, brake calipers, headlights, grille, emblems, " +
-    "mirrors, camera perspective, and angle. Do NOT hallucinate different wheels, body kits, badges, or alter any " +
-    "real features of the car. ";
+    effectiveScene === "interior_detail_pro"
+      ? "STRICT FIDELITY RULE: Keep the EXACT same vehicle cabin and interior elements from the input photo with 100% fidelity — " +
+        "preserve the exact steering wheel, dashboard, seats, upholstery color/stitching, displays, trim, camera perspective, and angle. " +
+        "Do NOT hallucinate different trim, emblems, or alter any real features of the cabin. "
+      : "STRICT FIDELITY RULE: Keep the EXACT same hero vehicle from the input photo with 100% fidelity — " +
+        "preserve its exact body shape, paint color, alloy wheels/rims, brake calipers, headlights, grille, emblems, " +
+        "mirrors, camera perspective, and angle. Do NOT hallucinate different wheels, body kits, badges, or alter any " +
+        "real features of the car. ";
 
   const plateInstruction = opts.replaceLicensePlate
     ? `LICENSE PLATE: If a license plate is visible on the hero car, cleanly replace ONLY the plate text/surface with a sleek glossy black European dealership plate reading "${(
@@ -303,7 +303,11 @@ export async function enhanceCarPhotoWithGeminiAi(params: {
       }
 
       const parts: any[] = json?.candidates?.[0]?.content?.parts || [];
-      const imgPart = parts.find((p) => p?.inlineData?.data || p?.inline_data?.data);
+      const imgPart =
+        [...parts]
+          .reverse()
+          .find((p) => !p?.thought && (p?.inlineData?.data || p?.inline_data?.data)) ||
+        parts.find((p) => p?.inlineData?.data || p?.inline_data?.data);
       const outB64: string | undefined = imgPart?.inlineData?.data || imgPart?.inline_data?.data;
       const outMime: string =
         imgPart?.inlineData?.mimeType || imgPart?.inline_data?.mime_type || "image/jpeg";
@@ -431,7 +435,9 @@ export async function detectLicensePlateBoxWithGeminiVision(params: {
 
       if (!res.ok) continue;
       const json: any = await res.json().catch(() => ({}));
-      const txt = json?.candidates?.[0]?.content?.parts?.[0]?.text;
+      const parts: any[] = json?.candidates?.[0]?.content?.parts || [];
+      const textPart = parts.find((p) => !p?.thought && typeof p?.text === "string" && p.text.trim());
+      const txt = textPart?.text;
       if (!txt) continue;
       const parsed = JSON.parse(txt);
       if (typeof parsed?.found !== "boolean") continue;

@@ -415,8 +415,29 @@ export async function readJobs(): Promise<RenderedVideoJob[]> {
   return readJsonSafe<RenderedVideoJob[]>(JOBS_FILE, []);
 }
 
+function unlinkJobArtifactsSafe(job: RenderedVideoJob | undefined): Promise<unknown[]> {
+  if (!job) return Promise.resolve([]);
+  const ops: Promise<unknown>[] = [];
+  const checkInsideRenders = (fp: string | undefined): fp is string => {
+    if (!fp) return false;
+    const rel = path.relative(path.resolve(RENDERS_DIR), path.resolve(fp));
+    return Boolean(rel && !rel.startsWith("..") && !path.isAbsolute(rel));
+  };
+  if (checkInsideRenders(job.videoFilePath)) {
+    ops.push(fs.unlink(path.resolve(job.videoFilePath)).catch(() => {}));
+  }
+  if (checkInsideRenders(job.coverFilePath)) {
+    ops.push(fs.unlink(path.resolve(job.coverFilePath)).catch(() => {}));
+  }
+  if (typeof job.id === "string" && /^[a-zA-Z0-9_-]{1,120}$/.test(job.id)) {
+    ops.push(fs.unlink(path.join(RENDERS_DIR, `${job.id}.mp3`)).catch(() => {}));
+    ops.push(fs.unlink(path.join(RENDERS_DIR, `${job.id}.srt`)).catch(() => {}));
+  }
+  return Promise.all(ops);
+}
+
 export async function saveJob(job: RenderedVideoJob): Promise<void> {
-  await withFileLock(JOBS_FILE, async () => {
+  const evicted = await withFileLock(JOBS_FILE, async () => {
     const jobs = await readJobs();
     const idx = jobs.findIndex((j) => j.id === job.id);
     if (idx >= 0) {
@@ -424,8 +445,14 @@ export async function saveJob(job: RenderedVideoJob): Promise<void> {
     } else {
       jobs.unshift(job);
     }
-    await writeJsonAtomicUnlocked(JOBS_FILE, jobs.slice(0, 100));
+    const kept = jobs.slice(0, 100);
+    const removed = jobs.slice(100);
+    await writeJsonAtomicUnlocked(JOBS_FILE, kept);
+    return removed;
   });
+  for (const oldJob of evicted) {
+    await unlinkJobArtifactsSafe(oldJob);
+  }
 }
 
 export async function updateJob(
@@ -450,13 +477,8 @@ export async function deleteJob(jobId: string): Promise<RenderedVideoJob[]> {
     await writeJsonAtomicUnlocked(JOBS_FILE, remaining);
     return { target: found, next: remaining };
   });
-  if (target?.videoFilePath) {
-    await fs.unlink(target.videoFilePath).catch(() => {});
-  }
-  if (target?.coverFilePath) {
-    await fs.unlink(target.coverFilePath).catch(() => {});
-  }
-  if (/^[a-zA-Z0-9_-]{1,120}$/.test(jobId)) {
+  await unlinkJobArtifactsSafe(target);
+  if (!target && /^[a-zA-Z0-9_-]{1,120}$/.test(jobId)) {
     await fs.unlink(path.join(RENDERS_DIR, `${jobId}.mp3`)).catch(() => {});
     await fs.unlink(path.join(RENDERS_DIR, `${jobId}.srt`)).catch(() => {});
   }

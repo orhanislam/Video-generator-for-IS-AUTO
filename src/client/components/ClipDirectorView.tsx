@@ -2935,14 +2935,32 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
   const clipRedoStackRef = useRef<ClipTimelineHistoryEntry[]>([]);
   const [, setClipHistoryTick] = useState(0);
 
+  const sweepEvictedHistoryClipUrls = (evictedEntries: readonly ClipTimelineHistoryEntry[]) => {
+    for (const entry of evictedEntries) {
+      for (const c of entry.clips) {
+        if (c.objectUrl && !isUrlStillReferenced(c.objectUrl, clipsRef.current)) {
+          releaseVideoElementDecoder(c.videoEl, c.objectUrl);
+        }
+      }
+    }
+  };
+
   const pushClipUndoSnapshot = () => {
     const snap: ClipTimelineHistoryEntry = {
       clips: clipsRef.current.map((c) => ({ ...c })),
       carSoundConfig: { ...latestStateRef.current.carSoundConfig },
       shotPlan: shotPlanRef.current ? shotPlanRef.current.map((r) => ({ ...r, clipIds: [...r.clipIds] })) : null,
     };
+    const evictedUndo =
+      clipUndoStackRef.current.length > 24
+        ? clipUndoStackRef.current.slice(0, clipUndoStackRef.current.length - 24)
+        : [];
+    const evictedRedo = clipRedoStackRef.current;
     clipUndoStackRef.current = [...clipUndoStackRef.current.slice(-24), snap];
     clipRedoStackRef.current = [];
+    if (evictedUndo.length > 0 || evictedRedo.length > 0) {
+      sweepEvictedHistoryClipUrls([...evictedUndo, ...evictedRedo]);
+    }
     setClipHistoryTick((n) => n + 1);
   };
 
@@ -3020,6 +3038,29 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     }
   };
 
+  const syncShotPlanOrderWithClips = (reindexed: LoadedDirectorClip[]) => {
+    if (!shotPlanRef.current || shotPlanRef.current.length === 0) return;
+    const rankByClipId = new Map<string, number>();
+    reindexed.forEach((c, idx) => rankByClipId.set(c.clipId, idx));
+    setShotPlan((prev) => {
+      if (!prev || prev.length <= 1) return prev;
+      const introRows = prev.filter((r) => isEngineIntroRow(r));
+      const bodyRows = prev.filter((r) => !isEngineIntroRow(r));
+      const sortedBody = [...bodyRows].sort((a, b) => {
+        const ra = a.clipIds.reduce(
+          (min, id) => Math.min(min, rankByClipId.get(id) ?? Number.MAX_SAFE_INTEGER),
+          Number.MAX_SAFE_INTEGER,
+        );
+        const rb = b.clipIds.reduce(
+          (min, id) => Math.min(min, rankByClipId.get(id) ?? Number.MAX_SAFE_INTEGER),
+          Number.MAX_SAFE_INTEGER,
+        );
+        return ra - rb;
+      });
+      return [...introRows, ...sortedBody];
+    });
+  };
+
   const reorderClip = (fromIdx: number, toIdx: number) => {
     const currentClips = clipsRef.current;
     if (
@@ -3039,6 +3080,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     clipsRef.current = reindexed;
     setClips(reindexed);
     remapCarSoundSourceClip(currentClips, reindexed);
+    syncShotPlanOrderWithClips(reindexed);
   };
 
   const splitClipAtSourceTime = (clipIndex: number, splitSrcSec: number) => {
@@ -3052,6 +3094,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
 
     pushClipUndoSnapshot();
     const splitRounded = Number(splitSrcSec.toFixed(2));
+    const sharedBinaryId = orig.sourceBinaryId || orig.clipId;
     const leftClip: LoadedDirectorClip = {
       ...orig,
       trimStartSec: startSec,
@@ -3062,6 +3105,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     const rightClip: LoadedDirectorClip = {
       ...orig,
       clipId: `${orig.clipId}_sp_${Date.now().toString(36)}`,
+      sourceBinaryId: sharedBinaryId,
       trimStartSec: splitRounded,
       trimEndSec: endSec,
       manualTrimLocked: true,
@@ -3074,19 +3118,36 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     setClips(reindexed);
     remapCarSoundSourceClip(currentClips, reindexed);
 
-    // Keep active Shot Plan synchronized so the newly split right clip is immediately visible!
+    // Keep active Shot Plan synchronized and split narration proportionally instead of repeating it twice!
     if (shotPlanRef.current && shotPlanRef.current.length > 0) {
+      const ratio = Math.max(0.15, Math.min(0.85, (splitRounded - startSec) / Math.max(0.7, endSec - startSec)));
       setShotPlan((prev) => {
         if (!prev) return prev;
         const rowIdx = prev.findIndex((r) => !isEngineIntroRow(r) && r.clipIds.includes(orig.clipId));
         if (rowIdx < 0) return prev;
         const origRow = prev[rowIdx];
+        const rawWords = (origRow.text || "").trim().split(/\s+/).filter(Boolean);
+        let leftText = origRow.text || "";
+        let rightText = "";
+        if (rawWords.length >= 2) {
+          const splitWordIdx = Math.max(1, Math.min(rawWords.length - 1, Math.round(rawWords.length * ratio)));
+          leftText = rawWords.slice(0, splitWordIdx).join(" ");
+          rightText = rawWords.slice(splitWordIdx).join(" ");
+        }
         const nextRows = [...prev];
-        nextRows[rowIdx] = { ...origRow, trimStartSec: startSec, trimEndSec: splitRounded };
+        nextRows[rowIdx] = {
+          ...origRow,
+          text: leftText,
+          autoText: leftText,
+          trimStartSec: startSec,
+          trimEndSec: splitRounded,
+        };
         nextRows.splice(rowIdx + 1, 0, {
           ...origRow,
           id: `${origRow.id}_sp_${Date.now().toString(36)}`,
           clipIds: [rightClip.clipId],
+          text: rightText,
+          autoText: rightText,
           trimStartSec: splitRounded,
           trimEndSec: endSec,
         });
@@ -3119,6 +3180,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     const copy: LoadedDirectorClip = {
       ...orig,
       clipId: `${orig.clipId}_dup_${Date.now().toString(36)}`,
+      sourceBinaryId: orig.sourceBinaryId || orig.clipId,
       manualTrimLocked: true,
     };
     const next = [...currentClips];
@@ -3128,7 +3190,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     setClips(reindexed);
     remapCarSoundSourceClip(currentClips, reindexed);
 
-    // Keep active Shot Plan synchronized so the duplicated clip appears immediately!
+    // Keep active Shot Plan synchronized as visual B-roll without duplicating the spoken sentence!
     if (shotPlanRef.current && shotPlanRef.current.length > 0) {
       setShotPlan((prev) => {
         if (!prev) return prev;
@@ -3140,6 +3202,8 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
           ...origRow,
           id: `${origRow.id}_dup_${Date.now().toString(36)}`,
           clipIds: [copy.clipId],
+          text: "",
+          autoText: "",
         });
         return nextRows;
       });
@@ -3187,6 +3251,7 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     clipsRef.current = reindexed;
     setClips(reindexed);
     remapCarSoundSourceClip(currentClips, reindexed);
+    syncShotPlanOrderWithClips(reindexed);
   };
 
   const removeClip = (clipIndex: number) => {
@@ -4151,6 +4216,14 @@ export const ClipDirectorView: React.FC<ClipDirectorViewProps> = ({
     for (const c of clipsRef.current) {
       releaseVideoElementDecoder(c.videoEl, c.objectUrl);
     }
+    for (const entry of [...clipUndoStackRef.current, ...clipRedoStackRef.current]) {
+      for (const c of entry.clips) {
+        releaseVideoElementDecoder(c.videoEl, c.objectUrl);
+      }
+    }
+    clipUndoStackRef.current = [];
+    clipRedoStackRef.current = [];
+    setClipHistoryTick((n) => n + 1);
     clipsRef.current = [];
     setClips([]);
     setPreviewClipIdx(0);

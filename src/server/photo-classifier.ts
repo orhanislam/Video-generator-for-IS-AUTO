@@ -1494,7 +1494,14 @@ export async function reclassifyCachedCarGalleryPhotos(
       let localPath = p.localCachePath || "";
       let buffer: Buffer | null = null;
       if (localPath) {
-        buffer = await fs.readFile(localPath).catch(() => null);
+        const resolvedBase = path.resolve(PHOTO_CACHE_DIR);
+        const resolvedLocal = path.resolve(localPath);
+        const rel = path.relative(resolvedBase, resolvedLocal);
+        if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+          buffer = await fs.readFile(resolvedLocal).catch(() => null);
+        } else {
+          localPath = "";
+        }
       }
       if (!buffer) {
         const fetched = await fetchAndCachePhoto(p.url);

@@ -1726,13 +1726,15 @@ export const PhotoStudioView: React.FC<PhotoStudioViewProps> = ({
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable) return;
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") {
+      const lower = e.key.toLowerCase();
+      const code = e.code || "";
+      if ((e.metaKey || e.ctrlKey) && (lower === "z" || code === "KeyZ")) {
         e.preventDefault();
         if (e.shiftKey) handleRedo();
         else handleUndo();
         return;
       }
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "y") {
+      if ((e.metaKey || e.ctrlKey) && (lower === "y" || code === "KeyY")) {
         e.preventDefault();
         handleRedo();
         return;

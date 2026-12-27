@@ -1387,6 +1387,7 @@ export async function mixMasterTimelineAudio(params: {
   if (hasActiveNarrator && ttsAudioBuffer && timeline.narratorStartSec !== null) {
     const ttsMonoSrc = ttsAudioBuffer.getChannelData(0);
     const ttsSr = ttsAudioBuffer.sampleRate;
+    const narratorGain = Math.max(0.4, Math.min(2.2, Number.isFinite(voiceConfig.voiceBoost) ? voiceConfig.voiceBoost : 1.0));
 
     if (params.narratorPlacements && params.narratorPlacements.length > 0) {
       const hasMultipleSlices = params.narratorPlacements.length > 1;
@@ -1405,11 +1406,11 @@ export async function mixMasterTimelineAudio(params: {
         if (hasMultipleSlices || rate !== 1.0) {
           const fade = Math.min(0.006, outDur * 0.25);
           ttsGain.gain.setValueAtTime(0.001, outS);
-          ttsGain.gain.linearRampToValueAtTime(1.0, outS + fade);
-          ttsGain.gain.setValueAtTime(1.0, outS + Math.max(fade, outDur - fade));
+          ttsGain.gain.linearRampToValueAtTime(narratorGain, outS + fade);
+          ttsGain.gain.setValueAtTime(narratorGain, outS + Math.max(fade, outDur - fade));
           ttsGain.gain.linearRampToValueAtTime(0.001, outS + outDur);
         } else {
-          ttsGain.gain.setValueAtTime(1.0, outS);
+          ttsGain.gain.setValueAtTime(narratorGain, outS);
         }
         ttsNode.connect(ttsGain);
         ttsGain.connect(master.destination);
@@ -1423,7 +1424,7 @@ export async function mixMasterTimelineAudio(params: {
             ttsMonoSrc.length - 1,
             Math.max(0, Math.floor((srcS + (k / MASTER_SAMPLE_RATE) * rate) * ttsSr)),
           );
-          voiceRefPcm[dst0 + k] += ttsMonoSrc[srcIdx];
+          voiceRefPcm[dst0 + k] += ttsMonoSrc[srcIdx] * narratorGain;
         }
         hasAnyAudio = true;
       }
@@ -1431,17 +1432,17 @@ export async function mixMasterTimelineAudio(params: {
       const ttsNode = master.createBufferSource();
       ttsNode.buffer = ttsAudioBuffer;
       const ttsGain = master.createGain();
-      ttsGain.gain.setValueAtTime(1.0, 0);
+      ttsGain.gain.setValueAtTime(narratorGain, 0);
 
       scheduleMergedDuckWindows(
         ttsGain.gain,
-        1.0,
+        narratorGain,
         0,
         timeline.totalDurationSec,
         timeline.narratorDuckWindows.map((dw) => ({
           startSec: Math.max(0, dw.startSec),
           endSec: Math.max(Math.max(0, dw.startSec) + 0.08, dw.endSec),
-          targetGain: dw.gainLinear,
+          targetGain: dw.gainLinear * narratorGain,
         })),
         0.045,
         0.11,
@@ -1461,7 +1462,7 @@ export async function mixMasterTimelineAudio(params: {
           ttsMonoSrc.length - 1,
           Math.floor((k / MASTER_SAMPLE_RATE) * ttsSr),
         );
-        voiceRefPcm[dst0 + k] += ttsMonoSrc[srcIdx];
+        voiceRefPcm[dst0 + k] += ttsMonoSrc[srcIdx] * narratorGain;
       }
       hasAnyAudio = true;
     }

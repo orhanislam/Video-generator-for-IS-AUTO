@@ -298,26 +298,29 @@ export function renderCompleteStudioPhotoToCanvas(params: {
       if (effectivePreFrameMode === "original") {
         gCtx.drawImage(params.sourceCanvas, 0, 0, workW, workH);
       } else {
-        // Apply any user fine-tuning exposure/contrast/vibrance tweaks cleanly or copy direct AI result
+        // Apply any user fine-tuning exposure/contrast/vibrance/vignette tweaks smoothly without re-injecting base preset contrast
         const hasManualColorTrim =
           Math.abs(params.settings.exposureOffset) > 0.01 ||
           Math.abs(params.settings.contrastOffset) > 0.01 ||
           Math.abs(params.settings.shadowsOffset) > 0.01 ||
           Math.abs(params.settings.highlightsOffset) > 0.01 ||
           Math.abs(params.settings.temperatureOffset) > 0.01 ||
-          Math.abs(params.settings.vibranceOffset) > 0.01;
+          Math.abs(params.settings.vibranceOffset) > 0.01 ||
+          Math.abs(params.settings.vignetteOffset ?? 0) > 0.01 ||
+          Math.abs(params.settings.dehaze ?? 0) > 0.01;
         if (hasManualColorTrim) {
           const fineOnlySettings: PhotoStudioEditSettings = {
             ...params.settings,
+            preset: "natural_true_color",
             backdropMode: "selective_grade",
             autoToneEnabled: false,
-            intensity: 0.25,
-            carPop: 0.18,
+            intensity: 0,
+            carPop: 0,
             bgSeparation: 0,
             skyDrama: 0,
             groundAnchor: 0,
-            dehaze: 0,
-            sharpness: 0.2,
+            dehaze: params.settings.dehaze ?? 0,
+            sharpness: 0,
             foliageCalm: 0,
             overcastSkyRescue: 0,
           };

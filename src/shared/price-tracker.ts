@@ -199,9 +199,9 @@ export function parseListingPriceEur(rawText: string): number {
   const isBgn = hasBgn && !hasEur;
 
   // Bounded 1-to-7 digit or thousands-grouped price token so preceding model/year digits
-  // (e.g. "Mercedes S 500 2021 74 900 €" or "BMW 530 125 900 €") never concatenate into the price.
+  // (e.g. "Mercedes S 500 2021 74 900 €", "49,900 €", or "125,900.50 EUR") never concatenate into the price.
   const priceTokenPat =
-    "(?<![\\d.,])([1-9][ \\t.]\\d{3}[ \\t.]\\d{3}(?:[.,]\\d{1,2})?|\\d{1,3}[ \\t.]\\d{3}(?:[.,]\\d{1,2})?|\\d{1,7}(?:[.,]\\d{1,2})?)(?!\\d)";
+    "(?<![\\d.,])([1-9][ \\t.,]\\d{3}[ \\t.,]\\d{3}(?:[.,]\\d{1,2})?|\\d{1,3}[ \\t.,]\\d{3}(?:[.,]\\d{1,2})?|\\d{1,7}(?:[.,]\\d{1,2})?)(?!\\d)";
 
   let rawNum: string | null = null;
   if (hasEur) {
@@ -220,7 +220,7 @@ export function parseListingPriceEur(rawText: string): number {
   if (!rawNum) return 0;
 
   const token = rawNum.replace(/\s+/g, "");
-  // Detect decimal cents suffix like `.50` or `,17` (exactly 1-2 digits after last separator)
+  // Detect decimal cents suffix like `.50` or `,17` (strictly 2 digits after last separator when thousands grouping is also present, or 1-2 digits otherwise)
   const decMatch = token.match(/^([\d.,]+)[.,](\d{1,2})$/);
   let parsed = 0;
   if (decMatch) {
@@ -267,7 +267,14 @@ export function parseBulgarianListingDate(
 
   const low = raw.toLowerCase();
   const nowSofia = getSofiaParts(nowMs);
-  const timeMatch = low.match(/(?:в\s+)?(\d{1,2}):(\d{2})(?:\s*ч\.?)?/);
+  // Require either "в HH:MM", trailing "ч", leading 2-digit padded hour after date/comma/space,
+  // and exclude scale ratios like "мащаб 1:18" / "01:18" unless accompanied by "в" or "ч."!
+  const timeMatch =
+    low.match(/(?:(?<![а-яa-z0-9])в\s+)([01]?\d|2[0-3]):([0-5]\d)(?:\s*ч\.?)?(?!\d)/i) ||
+    low.match(/(?<![а-яa-z0-9:])([01]?\d|2[0-3]):([0-5]\d)\s*ч\.?(?![а-яa-z0-9])/i) ||
+    (!/мащаб|scale|съотношение/i.test(low)
+      ? low.match(/(?:(?:\d{4}\s*г?\.?|днес|вчера|[а-я]{3,10})[\s,]+)(?:в\s+)?([01]\d|2[0-3]):([0-5]\d)(?![:\d])/i)
+      : null);
   const hasExplicitTime = Boolean(timeMatch);
   const hour = timeMatch ? Math.min(23, Number(timeMatch[1])) : 12;
   const minute = timeMatch ? Math.min(59, Number(timeMatch[2])) : 0;

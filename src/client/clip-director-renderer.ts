@@ -562,6 +562,7 @@ export function drawBrandingOverlay(
   bodyDurationSec = 20.0,
   drawAtmosphericGradients = true,
   overlayLayout?: Partial<VideoOverlayLayoutConfig> | null,
+  showBrandHud = true,
 ): void {
   const resolvedLayout = resolveClipDirectorOverlayLayout(overlayLayout, W, H);
   const x0 = resolvedLayout.titleAnchor.leftX;
@@ -580,7 +581,7 @@ export function drawBrandingOverlay(
     compactReveal = heroReveal > 0.005 ? 0 : compactIn * compactOut;
   }
 
-  if (drawAtmosphericGradients) {
+  if (drawAtmosphericGradients && showBrandHud) {
     const topGradH = Math.round(365 + heroReveal * 155);
     const gTop = ctx.createLinearGradient(0, 0, 0, topGradH);
     gTop.addColorStop(0, `rgba(6, 8, 13, ${(0.36 + heroReveal * 0.18).toFixed(3)})`);
@@ -729,6 +730,11 @@ export function drawBrandingOverlay(
     ctx.textAlign = "left";
     drawCrispOutlinedText(ctx, shortZoneLabel, zx + 33, baseTopY + pillH / 2 + 1, "#f8fafc", 2.8);
     rightReservedW = zw + 12;
+  }
+
+  if (!showBrandHud) {
+    ctx.restore();
+    return;
   }
 
   // Compact 2-Row Cinema Floating Header during middle B-roll
@@ -4573,7 +4579,7 @@ export async function tryRenderWebCodecsMp4(
           inBoundary ? { kind: inBoundary.clientKind, durationSec: inBoundary.durationSec } : null,
         );
 
-        if (input.brandingEnabled) {
+        if (input.brandingEnabled || input.zoneIndicatorEnabled !== false) {
           drawBrandingOverlay(
             ctx,
             input.selectedCar,
@@ -4582,8 +4588,9 @@ export async function tryRenderWebCodecsMp4(
             input.zoneIndicatorEnabled !== false ? activeVision : null,
             t,
             timeline.bodyDurationSec,
-            true,
+            input.brandingEnabled,
             proEdit.overlayLayout,
+            input.brandingEnabled,
           );
         }
 
@@ -5276,7 +5283,7 @@ export async function renderFallbackMediaRecorder(
         inBoundary ? { kind: inBoundary.clientKind, durationSec: inBoundary.durationSec } : null,
       );
 
-      if (input.brandingEnabled) {
+      if (input.brandingEnabled || input.zoneIndicatorEnabled !== false) {
         drawBrandingOverlay(
           backCtx,
           input.selectedCar,
@@ -5285,8 +5292,9 @@ export async function renderFallbackMediaRecorder(
           input.zoneIndicatorEnabled !== false ? activeVision : null,
           t,
           timeline.bodyDurationSec,
-          true,
+          input.brandingEnabled,
           proEdit.overlayLayout,
+          input.brandingEnabled,
         );
       }
       const activeEngineBadge = resolveActiveEngineBadgeOverlay(

@@ -147,6 +147,7 @@ export function integerToBulgarianWords(n: number, gender: NumberGender = "neute
  */
 export function yearToBulgarianFeminineOrdinal(year: number): string {
   if (year === 2000) return "двехилядната";
+  if (year === 1900) return "хиляда и деветстотната";
   if (year > 2000 && year < 2100) {
     const rem = year - 2000;
     if (rem < 20 && FEMININE_YEAR_ORDINALS_UNDER_20[rem]) {
@@ -159,8 +160,11 @@ export function yearToBulgarianFeminineOrdinal(year: number): string {
     const unit = rem % 10;
     return `две хиляди ${TENS[tens / 10]} и ${FEMININE_YEAR_ORDINALS_UNDER_20[unit] || UNITS[unit]}`;
   }
-  if (year >= 1980 && year < 2000) {
+  if (year > 1900 && year < 2000) {
     const rem = year - 1900;
+    if (rem < 20 && FEMININE_YEAR_ORDINALS_UNDER_20[rem]) {
+      return `хиляда деветстотин и ${FEMININE_YEAR_ORDINALS_UNDER_20[rem]}`;
+    }
     if (rem % 10 === 0 && FEMININE_YEAR_TENS_ORDINALS[rem]) {
       return `хиляда деветстотин и ${FEMININE_YEAR_TENS_ORDINALS[rem]}`;
     }
@@ -223,24 +227,45 @@ export function normalizeBulgarianCarTextForStudioTts(rawText: string): string {
   );
 
   // 1. Phone numbers FIRST (before collapsing space-separated thousands!):
-  // "0899 266 666" -> natural 3-group spoken Bulgarian digits
-  t = t.replace(/\b(08\d{2})[\s\-]?(\d{3})[\s\-]?(\d{3})\b/g, (_m, g1, g2, g3) => {
-    const pairMap: Record<string, string> = {
-      "08": "нула осем",
-    };
+  // "+359 899 266 666" / "0899 266 666" -> natural spoken Bulgarian digit groups
+  t = t.replace(/(?<!\w)\+359[\s\-]?(\d{3})[\s\-]?(\d{3})[\s\-]?(\d{3})\b/g, (_m, g1, g2, g3) => {
+    const p1 = Number(g1) >= 100 ? integerToBulgarianWords(Number(g1), "neuter") : phoneDigitsToWords(g1);
+    const p2 = Number(g2) >= 100 ? integerToBulgarianWords(Number(g2), "neuter") : phoneDigitsToWords(g2);
+    const p3 = Number(g3) >= 100 ? integerToBulgarianWords(Number(g3), "neuter") : phoneDigitsToWords(g3);
+    return `плюс триста петдесет и девет, ${p1}, ${p2}, ${p3}`;
+  });
+  t = t.replace(/(?<!\w)\+359\b/g, "плюс триста петдесет и девет");
+  t = t.replace(/\b(0[89]\d{2})[\s\-]?(\d{3})[\s\-]?(\d{3})\b/g, (_m, g1, g2, g3) => {
+    const prefixWord = g1.startsWith("09") ? "нула девет" : "нула осем";
     const p1 =
-      g1.startsWith("08") && Number(g1.slice(2)) >= 10
-        ? `${pairMap["08"]} ${integerToBulgarianWords(Number(g1.slice(2)), "neuter")}`
+      Number(g1.slice(2)) >= 10
+        ? `${prefixWord} ${integerToBulgarianWords(Number(g1.slice(2)), "neuter")}`
         : phoneDigitsToWords(g1);
     const p2 = Number(g2) >= 100 ? integerToBulgarianWords(Number(g2), "neuter") : phoneDigitsToWords(g2);
     const p3 = Number(g3) >= 100 ? integerToBulgarianWords(Number(g3), "neuter") : phoneDigitsToWords(g3);
     return `${p1}, ${p2}, ${p3}`;
   });
 
-  // 2. Collapse space-separated thousands ("29 900" -> "29900", "185 000" -> "185000", "1 250 000" -> "1250000")
-  t = t.replace(/\b(\d{1,3})((?:[\s\u00A0]\d{3})+)(?!\d)/g, (_m, head, tail) => {
-    return head + String(tail).replace(/[\s\u00A0]/g, "");
+  // 2a. Collapse single-token comma/dot-separated thousands ("125,000" -> "125000", "49,900" -> "49900", "125.000" -> "125000")
+  t = t.replace(/\b([1-9]\d{0,2})((?:,\d{3})+)(?!\d)/g, (_m, head, tail) => {
+    return head + String(tail).replace(/,/g, "");
   });
+  t = t.replace(/\b([1-9]\d{0,2})((?:\.\d{3})+)(?!\d)/g, (_m, head, tail) => {
+    return head + String(tail).replace(/\./g, "");
+  });
+
+  // 2b. Collapse space-separated thousands ("29 900" -> "29900", "185 000" -> "185000", "1 250 000" -> "1250000")
+  // WITHOUT merging 3-digit model badge + 3-digit HP/kW/Nm (e.g. "Mercedes S 500 435 к.с.")!
+  t = t.replace(
+    /\b([1-9]\d{0,2})((?:[\s\u00A0]\d{3})+)(?!\d)(\s*(?:к\.?\s*с\.?|конски|kWh|kW|Нм|Nm)(?![\p{L}\p{N}]))?/giu,
+    (full, head, tail, powerUnit) => {
+      const cleanTail = String(tail).replace(/[\s\u00A0]/g, "");
+      if (String(head).length === 3 && cleanTail.length === 3 && powerUnit) {
+        return full;
+      }
+      return `${head}${cleanTail}${powerUnit || ""}`;
+    },
+  );
 
   // 3. Building codes ("сграда B6" / "сграда В6" / "сграда Б6" -> "сграда Бе шест")
   t = t.replace(
@@ -251,9 +276,31 @@ export function normalizeBulgarianCarTextForStudioTts(rawText: string): string {
   // 3b. Expand truncated "мет." -> "металик"
   t = t.replace(/(?<!\p{L})мет\.(?!\p{L})/giu, "металик");
 
-  // 3b2. Split glued model prefixes ("C220d" -> "C 220d", "GLE400d" -> "GLE 400d", "XC90" -> "XC 90", "RAV4" -> "RAV 4")
+  // 3b1. Single-token acceleration range ("0-100" -> "от нула до сто") & speed unit ("км/ч" -> "километра в час")
+  t = t.replace(/\b0[\-–]100\b/g, "от нула до сто");
+  t = t.replace(/(?<![\p{L}\p{N}])км\/ч(?![\p{L}\p{N}])/giu, "километра в час");
+
+  // 3b2. BMW xDrive/sDrive glued drivetrain badges ("xDrive30d" -> "екс драйв тридесет Де", "sDrive20i" -> "ес драйв двадесет И")
+  t = t.replace(/\b([xs])Drive(\d{2,3})(de|[dDiIeE])?\b/gi, (_m, xs, num, sfx) => {
+    const driveWord = String(xs).toLowerCase() === "s" ? "ес драйв" : "екс драйв";
+    const numWords = integerToBulgarianWords(Number(num), "neuter");
+    if (!sfx) return `${driveWord} ${numWords}`;
+    const sfxWord = /^de$/i.test(sfx)
+      ? "Де Е"
+      : /^d$/i.test(sfx)
+        ? "Де"
+        : /^e$/i.test(sfx)
+          ? "Е"
+          : "И";
+    return `${driveWord} ${numWords} ${sfxWord}`;
+  });
+
+  // 3b3. AMG S-model badges ("C63s" -> "Це шестдесет и три Ес", "GT63s" -> "Джи Ти шестдесет и три Ес")
+  t = t.replace(/\b(GL[CEKS]|GT|[CEGS])(63|53|43)[sS]\b/g, "$1$2 Ес");
+
+  // 3b4. Split glued model prefixes ("C220d" -> "C 220d", "GLE400d" -> "GLE 400d", "XC90" -> "XC 90", "RAV4" -> "RAV 4")
   t = t.replace(
-    /\b(GL[ABCEKS]|CL[AES]|SL[CK]?|ML|XC|RAV|[CEGS])(\d{1,3}(?:de|[dDiIeE])?)\b/g,
+    /\b(GL[ABCEKS]|CL[AES]|SL[CK]?|ML|XC|RAV|[CEGS])(\d{1,3}(?:de|Ld|Li|xd|xi|[dDiIeEhH])?)\b/g,
     "$1 $2",
   );
 
@@ -269,7 +316,8 @@ export function normalizeBulgarianCarTextForStudioTts(rawText: string): string {
     },
   );
 
-  // 3d. BMW / Mercedes M-performance & diesel/petrol/hybrid model suffixes ("M60I" -> "Ем 60 И", "M50d" -> "Ем 50 Де", "330e" -> "330 Е", "35d" -> "35 Де", "300de" -> "300 Де Е")
+  // 3d. BMW / Mercedes / Lexus M-performance & diesel/petrol/hybrid/long-wheelbase model suffixes
+  // ("M60I" -> "Ем 60 И", "740Ld" -> "740 Ел Де", "530xd" -> "530 Екс Де", "450h" -> "450 ейч", "300de" -> "300 Де Е")
   t = t.replace(/\bM(\d{2,3})(de|[iIdDeE])\b/g, (_m, num, lettr) => {
     const spokenLet = /^de$/i.test(lettr)
       ? "Де Е"
@@ -281,15 +329,27 @@ export function normalizeBulgarianCarTextForStudioTts(rawText: string): string {
     return `Ем ${integerToBulgarianWords(Number(num), "neuter")} ${spokenLet}`;
   });
   t = t.replace(
-    /\b([1-8]\d{2}|[1-6]\d)(de|[dDiIeE])\b/g,
+    /\b([1-8]\d{2}|[1-6]\d)(Ld|Li|xd|xi|de|[dDiIeEhH])\b/g,
     (_m, num, lettr) => {
-      const spokenLet = /^de$/i.test(lettr)
-        ? "Де Е"
-        : /^d$/i.test(lettr)
-          ? "Де"
-          : /^e$/i.test(lettr)
-            ? "Е"
-            : "И";
+      const low = String(lettr).toLowerCase();
+      const spokenLet =
+        low === "ld"
+          ? "Ел Де"
+          : low === "li"
+            ? "Ел И"
+            : low === "xd"
+              ? "Екс Де"
+              : low === "xi"
+                ? "Екс И"
+                : low === "de"
+                  ? "Де Е"
+                  : low === "d"
+                    ? "Де"
+                    : low === "e"
+                      ? "Е"
+                      : low === "h"
+                        ? "ейч"
+                        : "И";
       return `${integerToBulgarianWords(Number(num), "neuter")} ${spokenLet}`;
     },
   );
@@ -299,32 +359,56 @@ export function normalizeBulgarianCarTextForStudioTts(rawText: string): string {
       `${integerToBulgarianWords(Number(num), "neuter")} ${/^de$/i.test(sfx) ? "Де Е" : "Де"}`,
   );
 
-  // 3e. Rim sizes ("20-цолови" -> "двадесет цолови", "21-цолови" -> "двадесет и един цолови")
+  // 3e. Rim sizes ("20-цолови" -> "двадесет цолови", "21-цолова" -> "двадесет и една цолова")
   t = t.replace(
     /\b(1[5-9]|2[0-4])[\-\s]цолов(и|а|о)?(?!\p{L})/giu,
-    (_m, num, ending) => `${integerToBulgarianWords(Number(num), "masculine")} цолов${ending || ""}`,
+    (_m, num, ending) => {
+      const lowEnd = String(ending || "").toLowerCase();
+      const g: NumberGender = lowEnd === "а" ? "feminine" : lowEnd === "о" ? "neuter" : "masculine";
+      return `${integerToBulgarianWords(Number(num), g)} цолов${ending || ""}`;
+    },
   );
 
-  // 4. Engine displacement decimals ("3.5 V6" -> "три цяло и пет Ве шест", "2.0 TDI" -> "две нула Те Де И")
-  t = t.replace(/\b([1-6])[\.,]([0-9])\b/g, (_m, a, b) => {
+  // 4. Engine displacement & acceleration decimals ("3.5 V6" -> "три цяло и пет Ве шест", "2.0 TDI" -> "две нула Те Де И")
+  t = t.replace(/\b([1-9])[\.,]([0-9])\b/g, (_m, a, b) => {
     const na = Number(a);
     const nb = Number(b);
-    if (nb === 0) {
+    if (nb === 0 && na <= 6) {
       return `${integerToBulgarianWords(na, "neuter")} нула`;
     }
     return `${integerToBulgarianWords(na, "neuter")} цяло и ${integerToBulgarianWords(nb, "neuter")}`;
   });
 
-  // 5. Years: "2023 г." or "2023 година" -> "две хиляди двадесет и трета година"
+  // 5. Years: "1979 г.", "2023 г." or "2023 година" -> "две хиляди двадесет и трета година"
   t = t.replace(
-    /\b(19[89]\d|20[0-3]\d)\s*(?:г\.|година)(?=\s|$|[,.!?);:/—–-])/gi,
+    /\b(19\d{2}|20[0-3]\d)\s*(?:г\.|година)(?=\s|$|[,.!?);:/—–-])/gi,
     (_m, y) => `${yearToBulgarianFeminineOrdinal(Number(y))} година`,
   );
 
-  // 6. Currency, horsepower, displacement, mileage, kWh, kW with proper grammatical gender
+  // 6. Currency, monthly installments (€/мес.), horsepower, torque, seconds, displacement, mileage, kWh, kW with proper grammatical gender
+  t = t.replace(
+    /(?:€|EUR|евро)\s*\/\s*мес\.(?=\s+[\p{Ll}\d])/giu,
+    "евро на месец",
+  );
+  t = t.replace(
+    /(?:€|EUR|евро)\s*\/\s*мес(?:\.|ец)?(?=\s|$|[,.!?);:—–-])/giu,
+    (m) => (m.endsWith(".") ? "евро на месец." : "евро на месец"),
+  );
+  t = t.replace(
+    /(?:лв\.?|лева|BGN)\s*\/\s*мес\.(?=\s+[\p{Ll}\d])/giu,
+    "лева на месец",
+  );
+  t = t.replace(
+    /(?:лв\.?|лева|BGN)\s*\/\s*мес(?:\.|ец)?(?=\s|$|[,.!?);:—–-])/giu,
+    (m) => (m.endsWith(".") ? "лева на месец." : "лева на месец"),
+  );
   t = t.replace(
     /\b(\d{1,7})\s*(?:€|EUR|евро)(?=\s|$|[,.!?);:/—–-])/gi,
     (_m, n) => `${integerToBulgarianWords(Number(n), "neuter")} евро`,
+  );
+  t = t.replace(
+    /(?<![\p{L}\p{N}])€(?=\s|$|[,.!?);:/—–-])/gu,
+    "евро",
   );
   t = t.replace(
     /\b(\d{1,7})\s*(?:лв\.?|лева)(?=\s|$|[,.!?);:/—–-])/gi,
@@ -333,6 +417,14 @@ export function normalizeBulgarianCarTextForStudioTts(rawText: string): string {
   t = t.replace(
     /\b(\d{2,4})\s*(?:к\.?\s*с\.?|конски сили)(?=\s|$|[,.!?);:/—–-])/gi,
     (_m, n) => `${integerToBulgarianWords(Number(n), "feminine")} конски сили`,
+  );
+  t = t.replace(
+    /\b(\d{2,4})\s*(?:Нм|Nm)(?=\s|$|[,.!?);:/—–-])/giu,
+    (_m, n) => `${integerToBulgarianWords(Number(n), "masculine")} нютонметра`,
+  );
+  t = t.replace(
+    /\b(\d{1,3})\s*сек\.?(?=\s|$|[,.!?);:/—–-])/giu,
+    (_m, n) => `${integerToBulgarianWords(Number(n), "feminine")} секунди`,
   );
   t = t.replace(
     /\b(\d{3,5})\s*(?:куб\.?\s*см\.?|кубика)(?=\s|$|[,.!?);:/—–-])/gi,
@@ -362,6 +454,8 @@ export function normalizeBulgarianCarTextForStudioTts(rawText: string): string {
     [/\bIS\s*AUTO\b/gi, "И Ес Ауто"],
     [/\bISauto\b/gi, "И Ес Ауто"],
     [/(?<!\p{L})ДДС(?!\p{L})/giu, "Де Де Се"],
+    [/(?<![\p{L}\p{N}])(?:Нм|Nm)(?![\p{L}\p{N}])/giu, "нютонметра"],
+    [/(?<![\p{L}\p{N}])сек\.(?!\p{L})/giu, "секунди"],
     [/(?<!\p{L})Дистр\.?(?!\p{L})/giu, "Дистроник"],
     [/(?<!\p{L})МултиВолан(?!\p{L})/gu, "мултиволан"],
     [/\bStart\s*\/\s*Stop\b/gi, "Старт Стоп"],
@@ -373,8 +467,8 @@ export function normalizeBulgarianCarTextForStudioTts(rawText: string): string {
     [/\bkW\b/gi, "киловата"],
     [/(?<![\p{L}\p{N}])DAB\+/giu, "Даб плюс"],
     [/\bDAB\b/gi, "Даб"],
-    [/\bAmbient\s+interior\s+light\b/gi, "амбиентно осветление"],
-    [/\bAmbient\+?/gi, "амбиентно осветление"],
+    [/\bAmbient\s+interior\s+light\b/gi, "амбиентно интериорно осветление"],
+    [/\bAmbient\+?(?![\p{L}\p{N}])/giu, "амбиентно осветление"],
     [/\bBrake\s+Energy\s+Regeneration\b/gi, "регенерация на спирачната енергия"],
     [/\bPRE[\-\s]?SAFE\b/gi, "Пре Сейф"],
     [/\bPLUS\b/gi, "Плюс"],
@@ -401,6 +495,7 @@ export function normalizeBulgarianCarTextForStudioTts(rawText: string): string {
     [/\bMacan\b/gi, "Макан"],
     [/\bCayman\b/gi, "Кайман"],
     [/\bBoxster\b/gi, "Бокстер"],
+    [/\b4S\b/g, "четири Ес"],
     [/\bToyota\b/gi, "Тойота"],
     [/\bTacoma\b/gi, "Такома"],
     [/\bTundra\b/gi, "Тундра"],
@@ -425,10 +520,12 @@ export function normalizeBulgarianCarTextForStudioTts(rawText: string): string {
     [/\bRS5\b/gi, "Ер Ес пет"],
     [/\bRS6\b/gi, "Ер Ес шест"],
     [/\bRS7\b/gi, "Ер Ес седем"],
+    [/\bRS\b/g, "Ер Ес"],
     [/\bR8\b/gi, "Ер осем"],
     [/\bSQ5\b/gi, "Ес Кю пет"],
     [/\bSQ7\b/gi, "Ес Кю седем"],
     [/\bSQ8\b/gi, "Ес Кю осем"],
+    [/\bSQ\b/g, "Ес Кю"],
     [/\bQ2\b/gi, "Кю две"],
     [/\bQ3\b/gi, "Кю три"],
     [/\bQ4\b/gi, "Кю четири"],
@@ -460,7 +557,20 @@ export function normalizeBulgarianCarTextForStudioTts(rawText: string): string {
     [/\bMultibeam\b/gi, "Мултибийм"],
     [/\bCompetition\b/gi, "Компетишън"],
     [/\bPerformance\b/gi, "Перформанс"],
-    [/\bBiTurbo\b/gi, "Битурбо"],
+    [/\bBi[\-]?Turbo\b/gi, "Битурбо"],
+    [/\bTurbo\b/gi, "Турбо"],
+    [/\bE[\-]Hybrid\b/gi, "Е Хибрид"],
+    [/\bHybrid\b/gi, "Хибрид"],
+    [/\b9G[\-]Tronic\b/gi, "девет джи троник"],
+    [/\b7G[\-]Tronic\b/gi, "седем джи троник"],
+    [/\bS[\-]Tronic\b/gi, "Ес троник"],
+    [/\bG[\-]Tronic\b/gi, "Джи троник"],
+    [/\bTiptronic\b/gi, "Типтроник"],
+    [/\bSteptronic\b/gi, "Стептроник"],
+    [/\bMultitronic\b/gi, "Мултитроник"],
+    [/\bPDK\b/g, "Пе Де Ка"],
+    [/\bZF\b/g, "Зет Еф"],
+    [/\b8HP\b/gi, "осем Ейч Пи"],
     [/\bBMW\b/g, "Бе Ем Ве"],
     [/\bConnectedDrive\b/gi, "Кънектед Драйв"],
     [/\bM2\b/g, "Ем две"],
@@ -520,9 +630,11 @@ export function normalizeBulgarianCarTextForStudioTts(rawText: string): string {
     [/\bBurmester\b/gi, "Бурместер"],
     [/\bBose\b/gi, "Боуз"],
     [/Bang&Olufsen/gi, "Банг и Олуфсен"],
+    [/(?<![\p{L}\p{N}])B&O(?![\p{L}\p{N}])/giu, "Банг и Олуфсен"],
     [/\bBang\b/gi, "Банг"],
     [/\bOlufsen\b/gi, "Олуфсен"],
     [/Bower[s]?&Wilkins/gi, "Бауърс енд Уилкинс"],
+    [/(?<![\p{L}\p{N}])B&W(?![\p{L}\p{N}])/giu, "Бауърс енд Уилкинс"],
     [/\bBowers\b/gi, "Бауърс"],
     [/\bWilkins\b/gi, "Уилкинс"],
     [/\bHarman\b/gi, "Харман"],
@@ -648,6 +760,7 @@ export function normalizeBulgarianCarTextForStudioTts(rawText: string): string {
     [/\b4M\b/g, "Форматик"],
     [/\b4Motion\b/gi, "Формоушън"],
     [/\bxDrive\b/gi, "екс драйв"],
+    [/\bsDrive\b/gi, "ес драйв"],
     [/\bquattro\b/gi, "куатро"],
     [/\bAWD\b/gi, "четири по четири"],
     [/\b4x4\b/gi, "четири по четири"],
@@ -680,10 +793,13 @@ export function normalizeBulgarianCarTextForStudioTts(rawText: string): string {
     [/\bHead[\-\s]?Up\b/gi, "хед ъп"],
     [/\bHuD(?=\s+дисплей)/giu, "хед ъп"],
     [/\bHuD\b/gi, "хед ъп дисплей"],
+    [/\bDisplay\b/gi, "дисплей"],
     [/\bSide\s*Ass(?:i|\.|ist)?\b/gi, "Сайд Асист"],
     [/\bLane\s*Assist\b/gi, "Лейн Асист"],
     [/\bAssist\b/gi, "Асист"],
     [/\bMemory\b/gi, "памет на седалките"],
+    [/\bVirtual(?=\s+Cockpit\b)/gi, "виртуален"],
+    [/\bCockpit\b/gi, "кокпит"],
     [/\bVirtual\b/gi, "дигитално табло"],
     [/\bNavigation\b/gi, "Навигейшън"],
     [/\bNavi\b/gi, "навигация"],
@@ -727,9 +843,12 @@ export function normalizeBulgarianCarTextForStudioTts(rawText: string): string {
   t = t.replace(/\b(\d{1,6})\b/g, (_m, n) => integerToBulgarianWords(Number(n), "neuter"));
 
   return t
-    .replace(/\.\s*,/g, ",")
+    .replace(/([\p{L}\p{N}%.,!?])\s+[—–-]{1,2}(?=\s|$)/gu, "$1,")
+    .replace(/(?:^|\s)[—–-]{1,2}(?=\s|$)/gu, " ")
+    .replace(/([.!?])\s*,/g, "$1")
     .replace(/\.\.+/g, ".")
-    .replace(/\s+([,.!?])/g, "$1")
+    .replace(/\s+([,.;:!?…])/g, "$1")
+    .replace(/(?:^|\s)[,.;:!?…]+(?=\s|$)/g, " ")
     .replace(/,\s*,+/g, ",")
     .replace(/\s{2,}/g, " ")
     .trim();

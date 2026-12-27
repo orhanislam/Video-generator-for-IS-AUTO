@@ -62,6 +62,7 @@ import {
 import {
   deleteJob,
   ensureDataDirs,
+  isMaskedSecret,
   PHOTO_CACHE_DIR,
   readAutopilotConfig,
   readInventory,
@@ -90,6 +91,7 @@ import { synthesizeSingleBulgarianClip } from "./tts-engine.js";
 import { publishJobToUploadPost } from "./upload-post.js";
 import { renderCarCommercialVideo } from "./video-renderer.js";
 import {
+  assertSafeExternalHttpUrl,
   assertSafeExternalHttpUrlWithDns,
   isPathInsideDir,
   timingSafeEqualString,
@@ -114,8 +116,6 @@ function isAllowedCorsOrigin(origin: string | undefined): boolean {
     const host = parsed.hostname.toLowerCase();
     if (host === "localhost" || host === "127.0.0.1" || host === "::1") return true;
     if (parsed.protocol === "https:" && host === "orhanislam.github.io") return true;
-    if (parsed.protocol === "https:" && host.endsWith(".hf.space")) return true;
-    if (parsed.protocol === "https:" && host.endsWith(".trycloudflare.com")) return true;
     return false;
   } catch {
     return false;
@@ -433,6 +433,13 @@ app.post("/api/watcher/run-now", async (req, res) => {
 
 // 2c. Fast live price-change & mobile.bg update-date check for all БЕЗ ШАТРА cars
 app.post("/api/prices/check", async (_req, res) => {
+  if (activeScanState.running || isCatalogWatcherRunning()) {
+    res.status(409).json({
+      ok: false,
+      error: "В момента тече сканиране на каталога. Изчакайте да приключи.",
+    });
+    return;
+  }
   try {
     const result = await syncOutdoorCarPricesAndDates({
       fetchExactTimeForRecent: true,
@@ -454,7 +461,7 @@ app.post("/api/import-listing", async (req, res) => {
   try {
     const rawUrl = typeof req.body?.url === "string" ? req.body.url.trim() : "";
     const rawHtml = typeof req.body?.html === "string" ? req.body.html.trim() : "";
-    if (rawUrl && !rawHtml) {
+    if (rawUrl) {
       await assertSafeExternalHttpUrlWithDns(rawUrl, { label: "URL на обява" });
     }
     const settings = await readSettings();
@@ -973,7 +980,7 @@ app.post("/api/render", async (req, res) => {
       ? {
           ...payload.carSnapshot,
           photos: Array.isArray(payload.carSnapshot.photos)
-            ? payload.carSnapshot.photos.map(({ localCachePath: _ignored, ...p }) => p)
+            ? payload.carSnapshot.photos.slice(0, 60).map(({ localCachePath: _ignored, ...p }) => p)
             : [],
         }
       : undefined;
@@ -1288,10 +1295,26 @@ app.post("/api/jobs/:jobId/publish", async (req, res) => {
 // 9. Studio Settings & Autopilot Configuration
 app.post("/api/settings", async (req, res) => {
   try {
-    const saved = await saveSettings(req.body || {});
+    const body = req.body || {};
+    if (typeof body.dealerUrl === "string" && body.dealerUrl.trim() && !isMaskedSecret(body.dealerUrl)) {
+      assertSafeExternalHttpUrl(body.dealerUrl.trim(), { label: "URL на дилър" });
+    }
+    if (
+      typeof body.mobileBgProxyUrl === "string" &&
+      body.mobileBgProxyUrl.trim() &&
+      !isMaskedSecret(body.mobileBgProxyUrl)
+    ) {
+      assertSafeExternalHttpUrl(body.mobileBgProxyUrl.trim(), {
+        label: "Proxy URL",
+        allowCredentials: true,
+      });
+    }
+    const saved = await saveSettings(body);
     res.json({ ok: true, settings: toClientSafeSettings(saved) });
   } catch (err: any) {
-    res.status(500).json({ ok: false, error: err?.message || String(err) });
+    const msg = err?.message || String(err);
+    const status = /Невалиден|Непозволен|Забранен|Липсва хост/.test(msg) ? 400 : 500;
+    res.status(status).json({ ok: false, error: msg });
   }
 });
 

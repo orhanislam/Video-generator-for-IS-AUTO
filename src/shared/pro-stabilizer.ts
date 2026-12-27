@@ -1478,7 +1478,7 @@ export function sanitizeAndAnalyzeVidstabTrf(
       continue;
     }
 
-    const headerMatch = /^Frame\s+(\d+)\s+\(List\s+(\d+)\s+\[(.*)\]\)$/.exec(trimmed);
+    const headerMatch = /^Frame\s+(\d+)\s+\(List\s+(-?\d+)\s+\[(.*)\]\)$/.exec(trimmed);
     if (!headerMatch) {
       outLines.push(line);
       continue;

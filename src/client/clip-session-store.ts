@@ -656,11 +656,17 @@ async function saveClipStudioSessionToIdbImpl(params: SaveClipSessionParams): Pr
     }
 
     const activeBinaryIds = new Set<string>([...pendingUploadKeys, ...inProgressStagingBinaryIds]);
+    const persistedBinaryStatus = new Map<string, boolean>();
     const serializedClips: PersistedClipItem[] = [];
 
     for (const c of params.clips) {
-      activeBinaryIds.add(c.clipId);
-      const persistedBin = await persistFileAsBinaryChunks(db, c.clipId, c.file);
+      const binaryId = c.sourceBinaryId || c.clipId;
+      activeBinaryIds.add(binaryId);
+      let persistedBin = persistedBinaryStatus.get(binaryId);
+      if (persistedBin === undefined) {
+        persistedBin = await persistFileAsBinaryChunks(db, binaryId, c.file);
+        persistedBinaryStatus.set(binaryId, persistedBin);
+      }
       const {
         file,
         objectUrl: _o,
@@ -675,6 +681,7 @@ async function saveClipStudioSessionToIdbImpl(params: SaveClipSessionParams): Pr
 
       serializedClips.push({
         ...opticalAndMeta,
+        sourceBinaryId: binaryId !== c.clipId ? binaryId : opticalAndMeta.sourceBinaryId,
         // Omit fragile external File pointer once raw ArrayBuffer chunks are safely in `clip_media_binaries`!
         ...(persistedBin ? {} : { file }),
         hasPersistedBinaryChunks: persistedBin,
@@ -775,24 +782,40 @@ export async function restoreClipStudioSessionFromIdb(): Promise<{
     const hydratedClips: LoadedDirectorClip[] = [];
     const expiredClipNames: string[] = [];
     const isLegacyV1 = (raw.schemaVersion ?? 1) < 2;
+    const restoredFilesByBinaryId = new Map<string, File>();
 
     for (let i = 0; i < (raw.clips || []).length; i++) {
       const item = raw.clips[i];
       if (!item) continue;
 
+      const binaryId = item.sourceBinaryId || item.clipId;
       // 1. Primary path: reconstruct pure byte-backed File from `clip_media_binaries` ArrayBuffer chunks
-      let hydratedFile = await restoreFileFromBinaryChunks(
-        db,
-        item.clipId,
-        item.filename || `clip_${i + 1}.mp4`,
-      );
+      let hydratedFile: File | null = restoredFilesByBinaryId.get(binaryId) ?? null;
+      if (!hydratedFile) {
+        hydratedFile = await restoreFileFromBinaryChunks(
+          db,
+          binaryId,
+          item.filename || `clip_${i + 1}.mp4`,
+        );
+        if (!hydratedFile && item.sourceBinaryId && item.sourceBinaryId !== item.clipId) {
+          hydratedFile = await restoreFileFromBinaryChunks(
+            db,
+            item.clipId,
+            item.filename || `clip_${i + 1}.mp4`,
+          );
+        }
+        if (hydratedFile) {
+          restoredFilesByBinaryId.set(binaryId, hydratedFile);
+        }
+      }
 
       // 2. Legacy v1..v3 migration path: verify if raw `item.file` is still readable, and migrate immediately!
       if (!hydratedFile && item.file) {
         const readable = await probeFileActuallyReadable(item.file);
         if (readable) {
           hydratedFile = item.file;
-          await persistFileAsBinaryChunks(db, item.clipId, item.file).catch(() => {});
+          restoredFilesByBinaryId.set(binaryId, hydratedFile);
+          await persistFileAsBinaryChunks(db, binaryId, item.file).catch(() => {});
         }
       }
 

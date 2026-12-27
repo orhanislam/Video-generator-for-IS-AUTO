@@ -1762,8 +1762,11 @@ export function splitVoiceoverTextIntoStudioSegments(
     .replace(/(?<![\p{L}\p{N}])([Кк])\.(\s*)([Сс])\./gu, `$1${DOT_GUARD}$2$3.`)
     .replace(/(?<![\p{L}\p{N}])(куб|Куб)\.(\s*)(см|См)\.(?!\s+\p{Lu})/gu, `$1${DOT_GUARD}$2$3${DOT_GUARD}`)
     .replace(/(?<![\p{L}\p{N}])(куб|Куб)\.(\s*)(см|См)\./gu, `$1${DOT_GUARD}$2$3.`)
-    // Single-dot unit abbreviations ("2023 г.", "4.0 л.", "850 лв."): guard unless followed by new sentence uppercase
-    .replace(/(?<![\p{L}\p{N}])(г|Г|л|Л|мес|Мес|лв|Лв|ЛВ|ч|бр|Бр|км|Км|см|См|мм|хил|млн)\.(?!\s+\p{Lu})/gu, `$1${DOT_GUARD}`);
+    // Single-dot unit abbreviations ("2023 г.", "4.0 л.", "850 лв.", "4.2 сек."): guard unless followed by new sentence uppercase
+    .replace(
+      /(?<![\p{L}\p{N}])(г|Г|л|Л|мес|Мес|лв|Лв|ЛВ|ч|бр|Бр|км|Км|см|См|мм|сек|Сек|хил|млн|мет|Мет|дистр|Дистр)\.(?!\s+\p{Lu})/gu,
+      `$1${DOT_GUARD}`,
+    );
 
   const rawSentences = guarded
     .split(/(?<=[.!?…])\s+/)

@@ -399,6 +399,8 @@ export interface ClipOpticalSummary {
   engineSpliceRevWindow?: { startSec: number; endSec: number } | null;
   /** Set true if analyzed while screen was locked and WebKit produced blank video frames; silently refreshed on return. */
   needsVisualFrameRefresh?: boolean;
+  /** Optional shared IndexedDB binary key when a clip was split or duplicated from an existing clip. */
+  sourceBinaryId?: string;
 }
 
 export type VoiceMixMode =
@@ -3872,7 +3874,8 @@ export function buildAllClipsTimeline(params: {
   ): { startSec: number; endSec: number } | null => {
     const dur = Math.max(0.4, clip.duration);
     const s = clamp(clip.trimStartSec, 0, Math.max(0, dur - 0.3));
-    const e = clamp(clip.trimEndSec > s + 0.25 ? clip.trimEndSec : dur, s + 0.3, dur);
+    const rawEnd = clip.trimEndSec > 0 ? clip.trimEndSec : dur;
+    const e = clamp(rawEnd, Math.min(dur, s + 0.3), dur);
     const untouched = clip.trimStartSec <= 0.03 && Math.abs(e - dur) <= 0.06;
     if (clip.manualTrimLocked || (clip.autoTrimApplied === false && !untouched)) {
       return { startSec: round2(s), endSec: round2(e) };
@@ -3987,8 +3990,8 @@ export function buildAllClipsTimeline(params: {
     const userMaxEnd = opts?.ignoreManualTrim
       ? clip.duration
       : clamp(
-          clip.trimEndSec > userMinStart + 0.25 ? clip.trimEndSec : clip.duration,
-          userMinStart + 0.3,
+          clip.trimEndSec > 0 ? clip.trimEndSec : clip.duration,
+          Math.min(clip.duration, userMinStart + 0.3),
           clip.duration,
         );
     const userUntouchedTrim =

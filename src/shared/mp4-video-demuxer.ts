@@ -257,17 +257,18 @@ function parseElstTimingTicks(
   edts: IsoBox | undefined,
   mvhdTimescale: number,
   trackTimescale: number,
-): { mediaTimeTicks: number; emptyDelayTicks: number } {
-  if (!edts) return { mediaTimeTicks: 0, emptyDelayTicks: 0 };
+): { mediaTimeTicks: number; emptyDelayTicks: number; segmentDurationSec: number } {
+  if (!edts) return { mediaTimeTicks: 0, emptyDelayTicks: 0, segmentDurationSec: 0 };
   const elst = listBoxes(u8, dv, edts.dataStart, edts.end).find((b) => b.type === "elst");
   if (!elst || elst.dataStart + 8 > elst.end) {
-    return { mediaTimeTicks: 0, emptyDelayTicks: 0 };
+    return { mediaTimeTicks: 0, emptyDelayTicks: 0, segmentDurationSec: 0 };
   }
   const ver = u8[elst.dataStart];
   const count = readU32(dv, elst.dataStart + 4);
   const entrySize = ver === 1 ? 20 : 12;
   let emptyDelayTicks = 0;
   let mediaTimeTicks = 0;
+  let segmentDurationSec = 0;
 
   for (let i = 0; i < count && elst.dataStart + 8 + (i + 1) * entrySize <= elst.end; i++) {
     const base = elst.dataStart + 8 + i * entrySize;
@@ -279,10 +280,13 @@ function parseElstTimingTicks(
       }
     } else if (mediaTime >= 0) {
       mediaTimeTicks = mediaTime;
+      if (mvhdTimescale > 0 && segDur > 0) {
+        segmentDurationSec = segDur / mvhdTimescale + (trackTimescale > 0 ? emptyDelayTicks / trackTimescale : 0);
+      }
       break;
     }
   }
-  return { mediaTimeTicks, emptyDelayTicks };
+  return { mediaTimeTicks, emptyDelayTicks, segmentDurationSec };
 }
 
 /**
@@ -370,8 +374,11 @@ function parsePrimaryVideoTrackFromMoovPayload(
     }
 
     const edts = trakBoxes.find((b) => b.type === "edts");
-    const { mediaTimeTicks: elstMediaTimeTicks, emptyDelayTicks: elstEmptyDelayTicks } =
-      parseElstTimingTicks(moovPayload, dv, edts, mvhdTimescale, timescale);
+    const {
+      mediaTimeTicks: elstMediaTimeTicks,
+      emptyDelayTicks: elstEmptyDelayTicks,
+      segmentDurationSec: elstSegmentDurationSec,
+    } = parseElstTimingTicks(moovPayload, dv, edts, mvhdTimescale, timescale);
 
     const minf = mdiaBoxes.find((b) => b.type === "minf");
     if (!minf) continue;
@@ -543,7 +550,8 @@ function parsePrimaryVideoTrackFromMoovPayload(
       for (let i = 0; i < chunkCount && stco.dataStart + 8 + i * 4 + 4 <= stco.end; i++) {
         chunkOffsets.push(readU32(dv, stco.dataStart + 8 + i * 4));
       }
-    } else if (co64 && co64.dataStart + 8 <= co64.end) {
+    }
+    if (chunkOffsets.length === 0 && co64 && co64.dataStart + 8 <= co64.end) {
       const chunkCount = readU32(dv, co64.dataStart + 4);
       for (let i = 0; i < chunkCount && co64.dataStart + 8 + i * 8 + 8 <= co64.end; i++) {
         chunkOffsets.push(readU64AsNumber(dv, co64.dataStart + 8 + i * 8));
@@ -681,6 +689,8 @@ function parsePrimaryVideoTrackFromMoovPayload(
       const sz = sampleSizes[i];
       if (sz <= 0 || off < 0 || off + sz > totalFileByteLength) continue;
       const isKey = stss ? syncSet.has(i) || i === 0 : true;
+      // Never feed WebCodecs VideoDecoder a leading delta frame if sample 0 was skipped
+      if (samples.length === 0 && !isKey) continue;
       const dtsUs = Math.round((dtsTicks[i] / timescale) * 1_000_000);
       const ptsUs = Math.round(((dtsTicks[i] + ctsOffsets[i] + ptsShiftTicks) / timescale) * 1_000_000);
       const durationUs = Math.max(1, Math.round((durTicks[i] / timescale) * 1_000_000));
@@ -708,12 +718,16 @@ function parsePrimaryVideoTrackFromMoovPayload(
       4000,
       Math.round(sumDurationUs / Math.max(1, samples.length)),
     );
-    const totalDurSec =
+    const rawTotalDurSec =
       elstMediaTimeTicks > 0 && maxPtsUs > 0
         ? (maxPtsUs + meanSampleDurationUs) / 1_000_000
         : mdhdDurationTicks > 0
           ? mdhdDurationTicks / timescale
           : (curDts || samples.length * (timescale / 30)) / timescale;
+    const totalDurSec =
+      elstSegmentDurationSec > 0 && elstSegmentDurationSec < rawTotalDurSec
+        ? elstSegmentDurationSec
+        : rawTotalDurSec;
 
     const candidate: DemuxedMp4VideoTrack = {
       codecFourcc: vidEntry.type,
