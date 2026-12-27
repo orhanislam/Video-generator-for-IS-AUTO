@@ -49,6 +49,9 @@ jobs:
       - name: Install dependencies
         run: npm ci --no-audit --no-fund
 
+      - name: TypeScript typecheck
+        run: npm run typecheck
+
       - name: Rebuild UI and publish to GitHub Pages preserving live static-data catalog
         run: |
           if [ -d ".gh-pages-seed/static-data" ]; then

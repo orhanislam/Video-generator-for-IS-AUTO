@@ -557,6 +557,24 @@ function detectNonExteriorFromClipEmbedding(
   const binExtProb = binPreds.find((p) => p.label === CLIP_BINARY_EXT)?.score ?? 1;
   if (binExtProb < 0.47) return true;
 
+  // Fine-grained zone check catches infotainment/MMI screens that draw a car silhouette graphic
+  // (which can nudge binary ext/int near 0.5 while fine-grained interior screen labels dominate).
+  if (binExtProb < 0.65) {
+    const finePreds = scoreClipZeroShotFromEmbedding(
+      embFull,
+      CLIP_ALL_ZONE_LABELS,
+      textEmbMap,
+    );
+    let fineExtProb = 0;
+    for (const p of finePreds) {
+      if (CLIP_EXT_FULL_LABELS.includes(p.label) || CLIP_EXT_DETAIL_LABELS.includes(p.label)) {
+        fineExtProb += p.score;
+      }
+    }
+    const ensembleExtProb = binExtProb * 0.55 + fineExtProb * 0.45;
+    if (ensembleExtProb < 0.44) return true;
+  }
+
   const logoPreds = scoreClipZeroShotFromEmbedding(
     embFull,
     [CLIP_REAL_VEHICLE, CLIP_PLAIN_LOGO],

@@ -2718,8 +2718,8 @@ export function computeGimbalCameraPose(
   const easedP = 0.46 * p + 0.54 * smootherstep01(p);
   const dir = seg.idx % 2 === 0 ? 1 : -1;
   const anchorY = Math.max(
-    0.22,
-    Math.min(0.78, Number.isFinite(seg.cropYRatio) ? (seg.cropYRatio as number) : 0.52),
+    0.12,
+    Math.min(0.88, Number.isFinite(seg.cropYRatio) ? (seg.cropYRatio as number) : 0.52),
   );
 
   if (seg.hasHumanSpeech) {
@@ -2738,7 +2738,7 @@ export function computeGimbalCameraPose(
     Math.min(isHorizontal ? 0.96 : 1, seg.cropXRatio + dir * (easedP - 0.5) * 2 * panSpan),
   );
   const tiltSpan = isHorizontal ? 0.011 : 0.02;
-  const cropY = Math.max(0.18, Math.min(0.82, anchorY + (0.5 - easedP) * 2 * tiltSpan));
+  const cropY = Math.max(0.12, Math.min(0.88, anchorY + (0.5 - easedP) * 2 * tiltSpan));
 
   let baseZoom: number;
   if (isHorizontal) {
@@ -4503,7 +4503,7 @@ export async function tryRenderWebCodecsMp4(
         const pose = disableSyntheticDrift
           ? {
               cropX: Math.max(0, Math.min(1, seg.cropXRatio)),
-              cropY: Math.max(0.22, Math.min(0.78, seg.cropYRatio ?? 0.52)),
+              cropY: Math.max(0.12, Math.min(0.88, seg.cropYRatio ?? 0.52)),
               zoomFactor: 1.0,
             }
           : computeGimbalCameraPose(seg, ramp.normalizedProgress, ramp.whipIntensity, vw > vh);
@@ -5204,7 +5204,7 @@ export async function renderFallbackMediaRecorder(
       const pose = disableSyntheticDrift
         ? {
             cropX: Math.max(0, Math.min(1, seg.cropXRatio)),
-            cropY: Math.max(0.22, Math.min(0.78, seg.cropYRatio ?? 0.52)),
+            cropY: Math.max(0.12, Math.min(0.88, seg.cropYRatio ?? 0.52)),
             zoomFactor: 1.0,
           }
         : computeGimbalCameraPose(

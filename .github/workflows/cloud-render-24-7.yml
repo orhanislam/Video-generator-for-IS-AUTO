@@ -93,10 +93,39 @@ jobs:
               write_output(True)
               raise SystemExit(0)
 
-          # Read public CLOUD_QUEUE_NTFY_TOPIC & CLOUD_QUEUE_TEXTDB_KEY from main
-          cfg_url = f"https://raw.githubusercontent.com/{repo}/main/src/shared/cloud-queue-config.ts"
-          with urllib.request.urlopen(urllib.request.Request(cfg_url, headers={"User-Agent": "is-auto-precheck"}), timeout=10) as r:
-              cfg_src = r.read().decode("utf-8")
+          # Read public CLOUD_QUEUE_NTFY_TOPIC & CLOUD_QUEUE_TEXTDB_KEY from main (with retry + API fallback for transient 503s)
+          import time
+          cfg_src = ""
+          cfg_sources = [
+              (f"https://raw.githubusercontent.com/{repo}/main/src/shared/cloud-queue-config.ts", {"User-Agent": "is-auto-precheck"}),
+          ]
+          if gh_token:
+              cfg_sources.append((
+                  f"https://api.github.com/repos/{repo}/contents/src/shared/cloud-queue-config.ts?ref=main",
+                  {
+                      "Authorization": f"Bearer {gh_token}",
+                      "Accept": "application/vnd.github.raw+json",
+                      "User-Agent": "is-auto-precheck",
+                  },
+              ))
+          for attempt in range(3):
+              for cfg_url, cfg_headers in cfg_sources:
+                  try:
+                      with urllib.request.urlopen(urllib.request.Request(cfg_url, headers=cfg_headers), timeout=10) as r:
+                          cfg_src = r.read().decode("utf-8")
+                      if cfg_src:
+                          break
+                  except Exception as ex:
+                      print(f"config fetch warning (attempt {attempt + 1}): {ex}")
+              if cfg_src:
+                  break
+              time.sleep(1.5 * (attempt + 1))
+
+          if not cfg_src:
+              print("Transient GitHub error fetching cloud-queue-config.ts -> skipping this poll cycle cleanly.")
+              write_output(False)
+              raise SystemExit(0)
+
           m_ntfy = re.search(r'CLOUD_QUEUE_NTFY_TOPIC\s*=\s*"([^"]+)"', cfg_src)
           m_textdb = re.search(r'CLOUD_QUEUE_TEXTDB_KEY\s*=\s*"([^"]+)"', cfg_src)
           topic = m_ntfy.group(1) if m_ntfy else ""
@@ -106,7 +135,6 @@ jobs:
               write_output(False)
               raise SystemExit(0)
 
-          import time
           now_ts = int(time.time())
           processed = set()
           for rel in ("processed-queue.json", "index.json"):

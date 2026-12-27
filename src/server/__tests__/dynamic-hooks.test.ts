@@ -19,7 +19,7 @@ function loadOrCreateTestInventory(): CarListing[] {
       if (Array.isArray(parsed)) loaded = parsed;
     } catch {}
   }
-  if (loaded.length >= 14) return loaded;
+  if (loaded.length >= 18) return loaded;
 
   const fixtureSpecs: Array<[string, string, string, string, number, string, number, string]> = [
     ["fix_101", "Mercedes-Benz CLE 300 4MATIC AMG Line", "Mercedes-Benz", "CLE 300", 49900, "Бензин", 258, "Син"],
@@ -36,12 +36,16 @@ function loadOrCreateTestInventory(): CarListing[] {
     ["fix_112", "Mercedes-AMG G 63 V8 BiTurbo", "Mercedes-Benz", "G 63 AMG", 149900, "Бензин", 585, "Матов"],
     ["fix_113", "BMW 740d xDrive Individual Executive", "BMW", "740d", 88900, "Дизел", 300, "Тъмносин"],
     ["fix_114", "Audi e-tron GT quattro 93kWh", "Audi", "e-tron GT", 74900, "Електричество", 530, "Сив"],
+    ["fix_115", "Lexus RX 450h+ Luxury AWD", "Lexus", "RX 450h+", 71900, "Хибрид", 309, "Бял"],
+    ["fix_116", "Mercedes-Benz GLE 400d 4MATIC Coupe", "Mercedes-Benz", "GLE 400d", 68900, "Дизел", 330, "Сив"],
+    ["fix_117", "BMW X6 M50i xDrive Competition", "BMW", "X6 M50i", 82900, "Бензин", 530, "Черен"],
+    ["fix_118", "Porsche Macan GTS PDK Sport Chrono", "Porsche", "Macan GTS", 76900, "Бензин", 440, "Червен"],
   ];
 
   const existingIds = new Set(loaded.map((c) => c.id));
   const out = [...loaded];
   for (const [id, title, make, model, priceEur, fuel, powerHp, color] of fixtureSpecs) {
-    if (out.length >= 14) break;
+    if (out.length >= 18) break;
     if (existingIds.has(id)) continue;
     out.push({
       id,

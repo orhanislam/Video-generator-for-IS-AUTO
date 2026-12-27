@@ -108,12 +108,14 @@ const serverRendererSrc = readFile("src/server/video-renderer.ts");
 const browserRendererSrc = readFile("src/client/browser-video-renderer.ts");
 assert.ok(
   serverRendererSrc.includes("const colLeft = 132;") &&
-    serverRendererSrc.includes("const lowerRight = 830;") &&
+    serverRendererSrc.includes("const lowerW = 698;") &&
+    serverRendererSrc.includes("const lowerLeft = Math.round((W - lowerW) / 2);") &&
     serverRendererSrc.includes("maxBottomY?: number") &&
     browserRendererSrc.includes("const colLeft = 132;") &&
-    browserRendererSrc.includes("const lowerRight = 830;") &&
+    browserRendererSrc.includes("const lowerW = 698;") &&
+    browserRendererSrc.includes("const lowerLeft = Math.round((W - lowerW) / 2);") &&
     browserRendererSrc.includes("maxBottomY?: number"),
-  "Server and browser Photo Slideshow renderers must share strict Zoom-Aware TikTok Safe-Zone bounds (colLeft=132, lowerRight=830, maxBottomY)",
+  "Server and browser Photo Slideshow renderers must share centered vertical TikTok cover layout and strict maxBottomY bounds",
 );
 assert.ok(
   cssSrc.includes(".cc-tiktok-safe-overlay") &&

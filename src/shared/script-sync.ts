@@ -169,49 +169,56 @@ export function categorizeExtras(allExtras: string[]): {
   const interiorExtras: string[] = [];
   const seen = new Set<string>();
 
-  for (const raw of allExtras) {
-    const rawTrimmed = String(raw || "").trim();
-    if (
-      rawTrimmed.length < 3 ||
-      FRAGMENT_OR_NOISE_EXTRA_RX.test(rawTrimmed) ||
-      /^0[0-9A-Z]{3}$/i.test(rawTrimmed) ||
-      FORBIDDEN_SPOKEN_PAINT_JARGON_RX.test(rawTrimmed)
-    ) {
-      continue;
-    }
-    const clean =
-      /\d\s*x\s*(1[6-9]|2[0-4])\b/i.test(rawTrimmed) || /\([^)]*$/.test(rawTrimmed)
-        ? cleanShortExtra(rawTrimmed)
-        : rawTrimmed;
-    if (clean.length < 3 || FORBIDDEN_SPOKEN_PAINT_JARGON_RX.test(clean)) continue;
-    const dedupeKey = clean.toLowerCase();
-    if (seen.has(dedupeKey)) continue;
-    seen.add(dedupeKey);
+  for (const rawEntry of allExtras) {
+    const subParts = String(rawEntry || "")
+      .split(/\.\s+(?=[\p{Lu}])/u)
+      .map((p) => p.trim())
+      .filter(Boolean);
+    for (const raw of subParts) {
+      const rawTrimmed = raw;
+      if (
+        rawTrimmed.length < 3 ||
+        FRAGMENT_OR_NOISE_EXTRA_RX.test(rawTrimmed) ||
+        /^0[0-9A-Z]{3}$/i.test(rawTrimmed) ||
+        FORBIDDEN_SPOKEN_PAINT_JARGON_RX.test(rawTrimmed)
+      ) {
+        continue;
+      }
+      const clean =
+        /\d\s*x\s*(1[6-9]|2[0-4])\b/i.test(rawTrimmed) || /\([^)]*$/.test(rawTrimmed)
+          ? cleanShortExtra(rawTrimmed)
+          : rawTrimmed;
+      if (clean.length < 3 || FORBIDDEN_SPOKEN_PAINT_JARGON_RX.test(clean)) continue;
+      const dedupeKey = clean.toLowerCase();
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
 
-    // 1. Explicit interior-word override (e.g. "AMG Line интериор" must NEVER land in exterior)
-    if (/\bинтериор\b|\binterior\b|салон/i.test(clean)) {
-      interiorExtras.push(clean);
-      continue;
-    }
+      // 1. Explicit interior-word override (e.g. "AMG Line интериор" must NEVER land in exterior).
+      //    Note: JS `\b` is ASCII-only, so Cyrillic "интериор" must NOT use `\b`.
+      if (/интериор|\binterior\b|салон/i.test(clean)) {
+        interiorExtras.push(clean);
+        continue;
+      }
 
-    // 2. Explicit exterior glass/mirror/wiper/tailgate override
-    //    (prevents "отопляем*" interior stem from pulling heated mirrors/rear window inside)
-    if (EXPLICIT_EXTERIOR_GLASS_MIRROR_RX.test(clean)) {
-      exteriorExtras.push(clean);
-      continue;
-    }
+      // 2. Explicit exterior glass/mirror/wiper/tailgate override
+      //    (prevents "отопляем*" interior stem from pulling heated mirrors/rear window inside)
+      if (EXPLICIT_EXTERIOR_GLASS_MIRROR_RX.test(clean)) {
+        exteriorExtras.push(clean);
+        continue;
+      }
 
-    const isInt = EXPLICIT_INTERIOR_RX.test(clean);
-    const isExt = EXPLICIT_EXTERIOR_RX.test(clean);
+      const isInt = EXPLICIT_INTERIOR_RX.test(clean);
+      const isExt = EXPLICIT_EXTERIOR_RX.test(clean);
 
-    if (isInt && !isExt) {
-      interiorExtras.push(clean);
-    } else if (isExt && !isInt) {
-      exteriorExtras.push(clean);
-    } else if (isInt && isExt) {
-      interiorExtras.push(clean);
+      if (isInt && !isExt) {
+        interiorExtras.push(clean);
+      } else if (isExt && !isInt) {
+        exteriorExtras.push(clean);
+      } else if (isInt && isExt) {
+        interiorExtras.push(clean);
+      }
+      // Neutral safety/chassis items (ABS, ESP, ASR, etc.) stay in car.extras without polluting spoken zones
     }
-    // Neutral safety/chassis items (ABS, ESP, ASR, etc.) stay in car.extras without polluting spoken zones
   }
 
   return {

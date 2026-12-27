@@ -257,7 +257,16 @@ async function runTests() {
     assert.equal(scriptSegs[0].zone, "exterior");
     assert.equal(scriptSegs[1].zone, "interior");
     assert.equal(scriptSegs[2].zone, "exterior");
-    assert.ok(scriptSegs[2].text.includes("20% първоначална вноска"));
+    const carQuote = calculateCarLeasingQuote(car);
+    if (carQuote.hasPrice) {
+      const validOfferTexts = carQuote.spokenOfferVariants?.length
+        ? carQuote.spokenOfferVariants
+        : [carQuote.spokenOfferSentence];
+      assert.ok(
+        validOfferTexts.some((v) => scriptSegs[2].text.includes(v)),
+        `Expected closing script for ${car.id} to include one of the calculated 20% leasing variants, got: "${scriptSegs[2].text}"`,
+      );
+    }
   }
   console.log(`✔ Test 6 passed: Zero exterior/interior extra leaks verified across all ${inventory.length} cars`);
 

@@ -69,7 +69,7 @@ function makeSampleRs6Car(): CarListing {
 function testPhotoStudioVoiceAndPrebundledSegmentParity(): void {
   console.log("1. Testing 1:1 Photo Studio script & pre-bundled BorislavNeural segment parity...");
   const car = makeSampleRs6Car();
-  const photoStudioSegs = buildDeterministicBulgarianScript(car, "dynamic_reel");
+  const photoStudioSegs = buildDeterministicBulgarianScript(car, "luxury_review");
   assert.equal(photoStudioSegs.length, 3, "Photo Studio generates 3 natural conversational scenes");
 
   // Simulate staticBundle.tts map keyed by normalized Photo Studio segment texts

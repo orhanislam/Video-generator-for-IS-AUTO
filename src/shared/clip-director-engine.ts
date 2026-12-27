@@ -4027,6 +4027,14 @@ export function buildAllClipsTimeline(params: {
           clip.qualityTimeline && clip.qualityTimeline.length >= 3
             ? selectBestClipSubwindow(clip, Math.min(clip.duration, 2.5), { ignoreAutoTrimBounds: true })
             : { cropXRatio: clamp(clip.subjectCenterX, 0.12, 0.88), cropYRatio: clamp(clip.subjectCenterY ?? 0.52, 0.24, 0.76) };
+        const effectiveCropX =
+          typeof clip.manualCropXRatio === "number" && Number.isFinite(clip.manualCropXRatio)
+            ? round2(clamp(clip.manualCropXRatio, 0.08, 0.92))
+            : refined.cropXRatio;
+        const effectiveCropY =
+          typeof clip.manualCropYRatio === "number" && Number.isFinite(clip.manualCropYRatio)
+            ? round2(clamp(clip.manualCropYRatio, 0.12, 0.88))
+            : refined.cropYRatio;
         const keepAudio = clip.hasAudioTrack;
         return [
           {
@@ -4038,8 +4046,8 @@ export function buildAllClipsTimeline(params: {
             zone: clip.zone || "exterior",
             shotTag: clip.shotTag,
             framing: clip.recommendedFraming,
-            cropXRatio: refined.cropXRatio,
-            cropYRatio: refined.cropYRatio,
+            cropXRatio: effectiveCropX,
+            cropYRatio: effectiveCropY,
             shotLabelBg: `Клип ${clip.clipIndex + 1} • Запалване`,
             overlayCaption: null,
             audioRole: "car_sound",
@@ -4057,8 +4065,8 @@ export function buildAllClipsTimeline(params: {
             zone: clip.zone || "exterior",
             shotTag: clip.shotTag,
             framing: clip.recommendedFraming,
-            cropXRatio: refined.cropXRatio,
-            cropYRatio: refined.cropYRatio,
+            cropXRatio: effectiveCropX,
+            cropYRatio: effectiveCropY,
             shotLabelBg: `Клип ${clip.clipIndex + 1} • Подаване на газ`,
             overlayCaption: null,
             audioRole: "car_sound",
@@ -5527,11 +5535,16 @@ export function buildAllClipsTimeline(params: {
           : selectBestClipSubwindow(srcClip, takeSpanSrc, {
               ignoreAutoTrimBounds: true,
             });
-        const altCrop = clamp(
-          subWin.cropXRatio + (passIdx % 2 === 0 ? 0.07 : -0.07),
-          0.16,
-          0.84,
-        );
+        const hasManualX =
+          typeof srcClip.manualCropXRatio === "number" && Number.isFinite(srcClip.manualCropXRatio);
+        const hasManualY =
+          typeof srcClip.manualCropYRatio === "number" && Number.isFinite(srcClip.manualCropYRatio);
+        const altCrop = hasManualX
+          ? round2(clamp(srcClip.manualCropXRatio!, 0.08, 0.92))
+          : clamp(subWin.cropXRatio + (passIdx % 2 === 0 ? 0.07 : -0.07), 0.16, 0.84);
+        const contCropY = hasManualY
+          ? round2(clamp(srcClip.manualCropYRatio!, 0.12, 0.88))
+          : subWin.cropYRatio;
         rawSegments.push({
           clipIndex: srcClip.clipIndex,
           clipId: srcClip.clipId,
@@ -5542,7 +5555,7 @@ export function buildAllClipsTimeline(params: {
           shotTag: srcClip.shotTag,
           framing: srcClip.recommendedFraming,
           cropXRatio: altCrop,
-          cropYRatio: subWin.cropYRatio,
+          cropYRatio: contCropY,
           shotLabelBg: `Клип ${srcClip.clipIndex + 1} • Детайл`,
           overlayCaption: null,
           audioRole: "broll",

@@ -193,4 +193,62 @@ assert.ok(
 );
 console.log("  ✓ 5. Live Before/After canvas and CORS-safe Cover Picker regression guards verified");
 
+// 6. Manual crop focus parity across startup_and_rev engine splices, continuation cuts, and client renderer
+const engineClipWithManualCrop: ClipOpticalSummary = {
+  ...mockClip,
+  clipId: "clip_engine_manual",
+  audioRole: "car_sound",
+  engineEventRole: "startup_and_rev",
+  engineSpliceStartupWindow: { startSec: 0.4, endSec: 2.0 },
+  engineSpliceRevWindow: { startSec: 3.0, endSec: 4.8 },
+  trimStartSec: 0,
+  trimEndSec: 6,
+  manualTrimLocked: false,
+  manualCropXRatio: 0.18,
+  manualCropYRatio: 0.84,
+};
+const tlEngine = buildAllClipsTimeline({
+  clips: [engineClipWithManualCrop],
+  carSoundConfig: { ...DEFAULT_CAR_SOUND_CONFIG, enabled: false },
+  voiceConfig: DEFAULT_VOICE_MIX_CONFIG,
+  ttsDurationSec: 6,
+  outroEnabled: false,
+  speedRampsEnabled: false,
+});
+assert.ok(tlEngine.segments.length >= 2, "startup_and_rev clip should produce startup and rev segments");
+assert.equal(tlEngine.segments[0].cropXRatio, 0.18);
+assert.equal(tlEngine.segments[0].cropYRatio, 0.84);
+assert.equal(tlEngine.segments[1].cropXRatio, 0.18);
+assert.equal(tlEngine.segments[1].cropYRatio, 0.84);
+
+const tlLong = buildAllClipsTimeline({
+  clips: [
+    {
+      ...mockClip,
+      duration: 3.0,
+      trimStartSec: 0,
+      trimEndSec: 3.0,
+      manualCropXRatio: 0.2,
+      manualCropYRatio: 0.85,
+    },
+  ],
+  carSoundConfig: DEFAULT_CAR_SOUND_CONFIG,
+  voiceConfig: DEFAULT_VOICE_MIX_CONFIG,
+  ttsDurationSec: 12,
+  outroEnabled: false,
+  speedRampsEnabled: false,
+});
+assert.ok(tlLong.segments.length >= 2, "Long target duration should generate continuation cut segments");
+for (const s of tlLong.segments) {
+  assert.equal(s.cropXRatio, 0.2, "Continuation cuts must preserve manualCropXRatio");
+  assert.equal(s.cropYRatio, 0.85, "Continuation cuts must preserve manualCropYRatio");
+}
+
+const clipRendererSrc = readFile("src/client/clip-director-renderer.ts");
+assert.ok(
+  !clipRendererSrc.includes("Math.max(0.22, Math.min(0.78, seg.cropYRatio"),
+  "Client renderer must honor the full 0.12..0.88 manualCropYRatio range without narrowing to 0.22..0.78",
+);
+console.log("  ✓ 6. Manual crop parity across startup_and_rev, continuation cuts & client renderer verified");
+
 console.log("\n✅ ALL PRO VIDEO EDITOR SUITE TESTS PASSED!");
