@@ -21,14 +21,19 @@ import { promisify } from "node:util";
 import {
   classifyIsAutoVideoFormat,
   parseTikTokStudioCsv,
+  SALAFI_ISAUTO_RULES_BG,
   type TikTokAccountOverview,
   type TikTokAnalyticsSnapshot,
   type TikTokVideoMetric,
+  type WatchedVideoMemory,
 } from "../shared/isauto-bot-engine.js";
+import { resolveLatestGeminiModels } from "../shared/gemini-model-resolver.js";
 
 const execFileAsync = promisify(execFile);
 
 const DATA_SNAPSHOT_PATH = path.resolve(process.cwd(), "data", "tiktok-analytics.json");
+const WATCHED_CACHE_PATH = path.resolve(process.cwd(), "data", "watched-videos-cache.json");
+const SERVER_COOKIES_PATH = path.resolve(process.cwd(), "data", "tiktok-studio-cookies.secret");
 const PUBLIC_SNAPSHOT_PATH = path.resolve(
   process.cwd(),
   "public",
@@ -141,8 +146,13 @@ export async function syncTikTokAccountAnalytics(params?: {
 }): Promise<TikTokAnalyticsSnapshot> {
   const handle = sanitizeTikTokHandle(params?.handle || "isauto.varna");
   const maxVideos = Math.max(10, Math.min(100, Number(params?.maxVideos || 60)));
+  const savedServerCookies = await readServerTikTokCookiesRaw();
   const rawCookies = normalizeCookiesToNetscape(
-    params?.cookiesTxt || process.env.ISAUTO_TIKTOK_COOKIES_TXT || process.env.TIKTOK_COOKIES_TXT || "",
+    params?.cookiesTxt ||
+      savedServerCookies ||
+      process.env.ISAUTO_TIKTOK_COOKIES_TXT ||
+      process.env.TIKTOK_COOKIES_TXT ||
+      "",
   );
 
   let tmpCookiePath: string | null = null;
@@ -368,3 +378,389 @@ export async function importTikTokStudioCsvToServer(
   await savePersistedTikTokAnalytics(res.snapshot, false);
   return res;
 }
+
+async function readServerTikTokCookiesRaw(): Promise<string> {
+  try {
+    return (await fs.readFile(SERVER_COOKIES_PATH, "utf-8")).trim();
+  } catch {
+    return "";
+  }
+}
+
+export async function getTikTokStudioConnectionStatus(): Promise<{
+  connected: boolean;
+  loggedInUsername: string | null;
+  hasCookies: boolean;
+}> {
+  const rawCookies = normalizeCookiesToNetscape(
+    (await readServerTikTokCookiesRaw()) ||
+      process.env.ISAUTO_TIKTOK_COOKIES_TXT ||
+      process.env.TIKTOK_COOKIES_TXT ||
+      "",
+  );
+  if (!rawCookies) {
+    return { connected: false, loggedInUsername: null, hasCookies: false };
+  }
+  const tmpCookiePath = path.join(os.tmpdir(), `isauto-tt-chk-${process.pid}-${Date.now()}.txt`);
+  try {
+    await fs.writeFile(tmpCookiePath, rawCookies, { mode: 0o600 });
+    const acct = await curlJsonWithCookies(
+      tmpCookiePath,
+      "https://www.tiktok.com/passport/web/account/info/?aid=1459",
+    );
+    const username = typeof acct?.data?.username === "string" ? acct.data.username : null;
+    return {
+      connected: Boolean(username),
+      loggedInUsername: username,
+      hasCookies: true,
+    };
+  } finally {
+    await fs.rm(tmpCookiePath, { force: true }).catch(() => {});
+  }
+}
+
+export async function saveTikTokStudioCookiesOnServer(cookiesTxt: string): Promise<{
+  connected: boolean;
+  loggedInUsername: string | null;
+}> {
+  const normalized = normalizeCookiesToNetscape(cookiesTxt);
+  if (!normalized) {
+    await fs.rm(SERVER_COOKIES_PATH, { force: true }).catch(() => {});
+    return { connected: false, loggedInUsername: null };
+  }
+  await fs.mkdir(path.dirname(SERVER_COOKIES_PATH), { recursive: true });
+  await fs.writeFile(SERVER_COOKIES_PATH, normalized, { mode: 0o600 });
+  const status = await getTikTokStudioConnectionStatus();
+  return { connected: status.connected, loggedInUsername: status.loggedInUsername };
+}
+
+export async function readWatchedVideosCache(): Promise<WatchedVideoMemory[]> {
+  try {
+    const raw = await fs.readFile(WATCHED_CACHE_PATH, "utf-8");
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr : [];
+  } catch {
+    return [];
+  }
+}
+
+async function upsertWatchedVideoCache(entry: WatchedVideoMemory): Promise<WatchedVideoMemory[]> {
+  const existing = await readWatchedVideosCache();
+  const next = [entry, ...existing.filter((x) => x.videoId !== entry.videoId)].slice(0, 20);
+  await fs.mkdir(path.dirname(WATCHED_CACHE_PATH), { recursive: true });
+  await fs.writeFile(WATCHED_CACHE_PATH, JSON.stringify(next, null, 2), "utf-8");
+  return next;
+}
+
+async function uploadVideoToGeminiFilesApi(
+  apiKey: string,
+  mp4Path: string,
+  displayName: string,
+): Promise<{ fileUri: string; fileName: string }> {
+  const stat = await fs.stat(mp4Path);
+  const bytes = await fs.readFile(mp4Path);
+
+  // Start resumable upload
+  const initRes = await fetch(
+    `https://generativelanguage.googleapis.com/upload/v1beta/files?key=${encodeURIComponent(apiKey)}`,
+    {
+      method: "POST",
+      headers: {
+        "X-Goog-Upload-Protocol": "resumable",
+        "X-Goog-Upload-Command": "start",
+        "X-Goog-Upload-Header-Content-Length": String(stat.size),
+        "X-Goog-Upload-Header-Content-Type": "video/mp4",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ file: { display_name: displayName } }),
+    },
+  );
+  const uploadUrl = initRes.headers.get("x-goog-upload-url");
+  if (!initRes.ok || !uploadUrl) {
+    throw new Error(`Gemini Files API start failed (HTTP ${initRes.status})`);
+  }
+
+  const upRes = await fetch(uploadUrl, {
+    method: "POST",
+    headers: {
+      "Content-Length": String(stat.size),
+      "X-Goog-Upload-Offset": "0",
+      "X-Goog-Upload-Command": "upload, finalize",
+    },
+    body: bytes,
+  });
+  const upJson: any = await upRes.json().catch(() => ({}));
+  if (!upRes.ok || !upJson?.file?.uri) {
+    throw new Error(upJson?.error?.message || `Gemini Files API upload failed (HTTP ${upRes.status})`);
+  }
+
+  const fileName: string = upJson.file.name;
+  const fileUri: string = upJson.file.uri;
+
+  // Poll until ACTIVE (usually 2-6 seconds)
+  for (let i = 0; i < 25; i++) {
+    const chk = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/${fileName}?key=${encodeURIComponent(apiKey)}`,
+    );
+    const cj: any = await chk.json().catch(() => ({}));
+    if (cj?.state === "ACTIVE") return { fileUri, fileName };
+    if (cj?.state === "FAILED") throw new Error("Gemini не успя да обработи видео файла.");
+    await new Promise((r) => setTimeout(r, 1200));
+  }
+  return { fileUri, fileName };
+}
+
+/**
+ * Real-Time TikTok Video Watcher:
+ * Downloads the real MP4 video via `yt-dlp`, fetches live TikTok Studio Watch Time metrics
+ * (when matching cookies are configured), sends FULL VIDEO + AUDIO to Gemini, and caches
+ * the timestamped visual/audio breakdown so the user can chat about it in real time!
+ */
+export async function watchTikTokVideoRealtime(params: {
+  videoUrlOrId: string;
+  handle?: string;
+  apiKey: string;
+  modelChoice?: string;
+  userQuestion?: string;
+  salafiStrict?: boolean;
+  cookiesTxt?: string;
+}): Promise<{ watched: WatchedVideoMemory; replyText: string; modelUsed: string }> {
+  const apiKey = String(params.apiKey || "").trim();
+  if (!apiKey) {
+    throw new Error(
+      "Липсва Gemini API ключ. Въведи активен Gemini ключ в „AI Бот & TikTok“ или „Видеа & Настройки“.",
+    );
+  }
+
+  const handle = sanitizeTikTokHandle(params.handle || "isauto.varna");
+  const rawRef = String(params.videoUrlOrId || "").trim();
+  const videoUrl = /^https?:\/\//i.test(rawRef)
+    ? rawRef
+    : `https://www.tiktok.com/@${handle}/video/${rawRef.replace(/[^\d]/g, "")}`;
+
+  const rawCookies = normalizeCookiesToNetscape(
+    params.cookiesTxt ||
+      (await readServerTikTokCookiesRaw()) ||
+      process.env.ISAUTO_TIKTOK_COOKIES_TXT ||
+      process.env.TIKTOK_COOKIES_TXT ||
+      "",
+  );
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "isauto-watch-"));
+  let tmpCookiePath: string | null = null;
+  let uploadedGeminiFileName: string | null = null;
+
+  try {
+    if (rawCookies) {
+      tmpCookiePath = path.join(tmpDir, "cookies.txt");
+      await fs.writeFile(tmpCookiePath, rawCookies, { mode: 0o600 });
+    }
+
+    const mp4Path = path.join(tmpDir, "clip.mp4");
+    const ytdlpBaseArgs = [
+      "-f",
+      "mp4[filesize<18M]/mp4/best",
+      "--print-json",
+      "--no-warnings",
+      "-o",
+      mp4Path,
+      videoUrl,
+    ];
+
+    let metaJsonText = "";
+    try {
+      const res = await execFileAsync(
+        "yt-dlp",
+        [...(tmpCookiePath ? ["--cookies", tmpCookiePath] : []), ...ytdlpBaseArgs],
+        { timeout: 90_000, maxBuffer: 25 * 1024 * 1024 },
+      );
+      metaJsonText = res.stdout;
+    } catch {
+      // Retry without cookies in case session belongs to a different account
+      const res = await execFileAsync("yt-dlp", ytdlpBaseArgs, {
+        timeout: 90_000,
+        maxBuffer: 25 * 1024 * 1024,
+      });
+      metaJsonText = res.stdout;
+    }
+
+    const metaLine = metaJsonText
+      .split(/\r?\n/)
+      .reverse()
+      .find((l) => l.trim().startsWith("{"));
+    const meta: any = metaLine ? JSON.parse(metaLine) : {};
+    const videoId = String(meta.id || rawRef.match(/(\d{15,22})/)?.[1] || `vid_${Date.now()}`);
+    const title = String(meta.title || meta.description || "").replace(/\s+/g, " ").trim() || "TikTok видео";
+    const durationSec = Math.round(Number(meta.duration || 0));
+    const views = Math.round(Number(meta.view_count || 0));
+    const likes = Math.round(Number(meta.like_count || 0));
+    const comments = Math.round(Number(meta.comment_count || 0));
+    const actualHandle = String(meta.uploader_id || meta.channel || handle).replace(/^@/, "");
+
+    // Fetch LIVE TikTok Studio Watch Time metrics for this exact video if cookies match the account
+    let avgWatchTimeSec: number | null = null;
+    let avgWatchPct: number | null = null;
+    let totalWatchTimeSec: number | null = null;
+    let newFollowers: number | null = null;
+
+    if (tmpCookiePath && /^\d{15,22}$/.test(videoId)) {
+      const reqs = [
+        { insigh_type: "video_total_duration", aweme_id: videoId },
+        { insigh_type: "video_per_duration", aweme_id: videoId },
+        { insigh_type: "video_uv", aweme_id: videoId },
+        { insigh_type: "video_new_followers", aweme_id: videoId },
+      ];
+      const studioData = await curlJsonWithCookies(
+        tmpCookiePath,
+        `https://www.tiktok.com/aweme/v2/data/insight/?aid=1988&type_requests=${encodeURIComponent(
+          JSON.stringify(reqs),
+        )}`,
+      );
+      if (studioData) {
+        const totMs = studioData?.video_total_duration?.value;
+        const perMs = studioData?.video_per_duration?.value;
+        const nf = studioData?.video_new_followers?.value;
+        if (typeof totMs === "number") totalWatchTimeSec = Number((totMs / 1000).toFixed(1));
+        if (typeof perMs === "number") {
+          avgWatchTimeSec = Number((perMs / 1000).toFixed(2));
+          if (durationSec > 0) {
+            avgWatchPct = Number(((avgWatchTimeSec / durationSec) * 100).toFixed(1));
+          }
+        }
+        if (typeof nf === "number") newFollowers = nf;
+      }
+    }
+
+    const stat = await fs.stat(mp4Path);
+    let mediaPart: Record<string, unknown>;
+    if (stat.size <= 11 * 1024 * 1024) {
+      const b64 = (await fs.readFile(mp4Path)).toString("base64");
+      mediaPart = {
+        inline_data: {
+          mime_type: "video/mp4",
+          data: b64,
+        },
+      };
+    } else {
+      const uploaded = await uploadVideoToGeminiFilesApi(apiKey, mp4Path, `isauto_${videoId}.mp4`);
+      uploadedGeminiFileName = uploaded.fileName;
+      mediaPart = {
+        file_data: {
+          mime_type: "video/mp4",
+          file_uri: uploaded.fileUri,
+        },
+      };
+    }
+
+    const wtSummary =
+      avgWatchTimeSec !== null
+        ? `LIVE TikTok Studio Watch Time: средно ${avgWatchTimeSec}s (${avgWatchPct ?? "?"}% от ${durationSec}s), общо ${
+            totalWatchTimeSec ? `${(totalWatchTimeSec / 3600).toFixed(1)} ч.` : "-"
+          }, нови последователи: +${newFollowers ?? 0}.`
+        : `Публични метрики на живо: ${views.toLocaleString("bg-BG")} гледания, ${likes} харесвания, ${comments} коментара, дължина ${durationSec} сек.`;
+
+    const analysisPrompt = [
+      `Изгледай и ИЗСЛУШАЙ ВНИМАТЕЛНО това реално TikTok видео от @${actualHandle} (Автокъща IS AUTO Варна).`,
+      `Заглавие: „${title}“`,
+      wtSummary,
+      params.userQuestion?.trim()
+        ? `Конкретен въпрос от Орхан: ${params.userQuestion.trim()}`
+        : `Направи подробен, брутално честен режисьорски разбор на видеото (картина + звук + текст + темпо) и кажи ТОЧНО как да го подобрим за максимален Watch Time — 1 подобрена версия САМ и 1 идея за диалог С БОЖИЛ.`,
+      ``,
+      `СТРУКТУРА НА РАЗБОРА (на чист български):`,
+      `1) 🎬 Какво точно видях и чух във видеото (резюме по секунди: 0:00–0:03, среда, финал — опиши реалните кадри, говора, звука на мотора/ефектите и субтитрите).`,
+      `2) ⏱️ Диагноза на Watch Time & Куката (0:00–0:03): защо зрителят остава или скролва? Къде пада темпото?`,
+      `3) 🛡️ Селефи Халал одит: има ли музика/инструменти (задължително 0%!), има ли преувеличение/неподходящи кадри?`,
+      `4) 🚀 3–5 КОНКРЕТНИ поправки (с точни секунди и кадри) за следващото снимане.`,
+      `5) 🎙️ Подобрена кука + готов мини-сценарий: (А) САМ и (Б) С БОЖИЛ (истински разговор, 0% музика, без измислени скечове).`,
+    ].join("\n");
+
+    const systemInstruction = [
+      `Ти си личният AI видео режисьор и TikTok Studio анализатор на Автокъща IS AUTO Варна (Орхан и Божил).`,
+      params.salafiStrict !== false ? SALAFI_ISAUTO_RULES_BG : "",
+      `Никога не си измисляй какво има във видеото — коментирай САМО реалната картина и звук, които току-що изгледа.`,
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+
+    const visionModels = await resolveLatestGeminiModels(apiKey, "vision");
+    const candidates = params.modelChoice && params.modelChoice !== "auto_pro" && params.modelChoice !== "template_bg"
+      ? Array.from(new Set([params.modelChoice, ...visionModels]))
+      : visionModels;
+
+    let replyText = "";
+    let modelUsed = "";
+    let lastErr = "Gemini не отговори.";
+
+    for (const model of candidates.slice(0, 4)) {
+      try {
+        const res = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+            model,
+          )}:generateContent?key=${encodeURIComponent(apiKey)}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              system_instruction: { parts: [{ text: systemInstruction }] },
+              contents: [{ role: "user", parts: [mediaPart, { text: analysisPrompt }] }],
+              generationConfig: { temperature: 0.55, maxOutputTokens: 3200 },
+            }),
+          },
+        );
+        const j: any = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          lastErr = `[${model}] ${j?.error?.message || `HTTP ${res.status}`}`;
+          continue;
+        }
+        const parts = j?.candidates?.[0]?.content?.parts;
+        const txt = Array.isArray(parts)
+          ? parts.map((p: any) => (typeof p?.text === "string" ? p.text : "")).join("").trim()
+          : "";
+        if (txt) {
+          replyText = txt;
+          modelUsed = model;
+          break;
+        }
+      } catch (err: any) {
+        lastErr = `[${model}] ${err?.message || String(err)}`;
+      }
+    }
+
+    if (!replyText) {
+      throw new Error(`Неуспешен видео анализ от Gemini (${lastErr}).`);
+    }
+
+    const watched: WatchedVideoMemory = {
+      videoId,
+      url: videoUrl,
+      title,
+      handle: actualHandle,
+      watchedAt: new Date().toISOString(),
+      durationSec,
+      views,
+      likes,
+      comments,
+      avgWatchTimeSec,
+      avgWatchPct,
+      totalWatchTimeSec,
+      newFollowers,
+      aiNotes: replyText,
+      modelUsed,
+    };
+
+    await upsertWatchedVideoCache(watched);
+    return { watched, replyText, modelUsed };
+  } finally {
+    if (uploadedGeminiFileName) {
+      await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/${uploadedGeminiFileName}?key=${encodeURIComponent(
+          apiKey,
+        )}`,
+        { method: "DELETE" },
+      ).catch(() => {});
+    }
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+

@@ -81,6 +81,24 @@ export interface BotVisualAttachment {
   framesBase64: string[]; // pure base64 (without data:... prefix)
 }
 
+export interface WatchedVideoMemory {
+  videoId: string;
+  url: string;
+  title: string;
+  handle: string;
+  watchedAt: string;
+  durationSec: number;
+  views: number;
+  likes: number;
+  comments: number;
+  avgWatchTimeSec?: number | null;
+  avgWatchPct?: number | null;
+  totalWatchTimeSec?: number | null;
+  newFollowers?: number | null;
+  aiNotes: string; // Timestamped visual + audio breakdown from Gemini watching the real MP4
+  modelUsed?: string;
+}
+
 export interface BotChatMessage {
   id: string;
   role: "user" | "assistant";
@@ -90,7 +108,18 @@ export interface BotChatMessage {
   carId?: string;
   carTitle?: string;
   attachmentSummary?: string;
+  watchedVideoId?: string;
   modelUsed?: string;
+}
+
+/**
+ * Extracts a TikTok video URL (including vm.tiktok.com / vt.tiktok.com / @user/video/ID) from chat text.
+ */
+export function extractTikTokVideoUrl(text: string): string | null {
+  const m = String(text || "").match(
+    /https?:\/\/(?:(?:www|m|vm|vt)\.)?tiktok\.com\/[^\s<>"')]+/i,
+  );
+  return m ? m[0].replace(/[.,!?;:]+$/, "") : null;
 }
 
 export interface FormatPerformanceSummary {
@@ -623,11 +652,30 @@ export const SALAFI_ISAUTO_RULES_BG = `СТРОГИ 100% СЕЛЕФИ ХАЛАЛ
 5. ВНИМАТЕЛНО С ЛИЗИНГА (ПРЕДПАЗЛИВОСТ ОТ РИБА): Акцентирай върху наличност, проверена история, директен бартер, обратно изкупуване и доставка по поръчка. НЕ агитирай и не възхвалявай лихвено финансиране; споменавай „възможност за лизинг“ само сухо/фактологично ако Орхан изрично го поиска за конкретния сценарий.
 6. БЕЗ РИСУВАНИ/АНИМИРАНИ ХОРА: Предпочитай реални кадри с камера (живо заснемане на колите, Орхан и Божил) или чиста типография/инфографика без анимирани лица.`;
 
+export function buildWatchedVideosContextText(
+  watchedVideos: WatchedVideoMemory[] | null | undefined,
+): string {
+  if (!watchedVideos || watchedVideos.length === 0) return "";
+  const recent = watchedVideos.slice(0, 4);
+  const blocks = recent.map((w, idx) => {
+    const wt =
+      typeof w.avgWatchTimeSec === "number"
+        ? ` | Ср. Watch Time: ${w.avgWatchTimeSec}s (${w.avgWatchPct ?? "?"}%)`
+        : "";
+    return [
+      `[ИЗГЛЕДАНО ВИДЕО #${idx + 1} (РЕАЛНА КАРТИНА + ЗВУК): "${w.title}" | ${w.views.toLocaleString("bg-BG")} гл., ${w.likes} лайка, ${w.durationSec}s${wt}]`,
+      w.aiNotes.slice(0, 2200),
+    ].join("\n");
+  });
+  return `НАСКОРО ИЗГЛЕДАНИ ОТ ТЕБ КЛИПОВЕ НА ЖИВО (ПОМНИ ГИ В РАЗГОВОРА):\n${blocks.join("\n\n")}`;
+}
+
 export function buildIsAutoBotSystemPrompt(params: {
   castMode: BotCastMode;
   selectedCar?: CarListing | null;
   inventory: CarListing[];
   tiktokSnapshot?: TikTokAnalyticsSnapshot | null;
+  watchedVideos?: WatchedVideoMemory[];
   salafiStrict?: boolean;
 }): string {
   const modeHint =
@@ -638,6 +686,8 @@ export function buildIsAutoBotSystemPrompt(params: {
         : params.castMode === "analytics"
           ? "ТЕКУЩ РЕЖИМ: 📊 АНАЛИЗ НА TIKTOK ВИДЕА & ИДЕИ — анализирай реалните цифри на @isauto.varna (гледания, лайкове, дължина, Watch Time), посочи какво работи най-добре и дай конкретен план кое видео да снима Орхан САМ и кое с БОЖИЛ."
           : "ТЕКУЩ РЕЖИМ: 🤖 АВТОМАТИЧЕН — адаптирай се спрямо въпроса на Орхан (соло сценарий, дуо с Божил, анализ на видеа или идеи).";
+
+  const watchedBlock = buildWatchedVideosContextText(params.watchedVideos);
 
   return [
     `Ти си личният AI режисьор, сценарист и TikTok анализатор на Автокъща IS AUTO Варна (Бизнес Парк Варна, сграда Б6 • тел. 0899 266 666 • isauto.net • isautovarna.mobile.bg • TikTok: @isauto.varna).`,
@@ -656,15 +706,17 @@ export function buildIsAutoBotSystemPrompt(params: {
     `  3) За ДУО с Божил: редувай ясно **ОРХАН:** и **БОЖИЛ:**`,
     `  4) 📋 „ЧИСТ ТЕКСТ ЗА ЧЕТЕНЕ“ в края (само думите за директно копиране / телепромптер)`,
     `  5) ✅ Кратка Селефи проверка (1 ред: без музика, без лъжа, честни факти)`,
-    `- Когато Орхан качи видео/кадри за анализ: огледай внимателно кадрите (светлина, рамкиране, TikTok Safe Zone, кука в първите секунди, темпо, халал съответствие) и дай конкретни поправки.`,
+    `- Когато Орхан качи видео или натисне „Изгледай на живо“: огледай внимателно всяка секунда (картина + звук + светлина + TikTok Safe Zone + кука 0–3s + темпо + халал одит) и дай конкретни поправки с точни секунди.`,
     ``,
+    watchedBlock,
+    watchedBlock ? `` : undefined,
     buildSelectedCarContextText(params.selectedCar),
     ``,
     buildTikTokContextText(params.tiktokSnapshot),
     ``,
     buildInventoryDigestText(params.inventory),
   ]
-    .filter((l) => l !== undefined)
+    .filter((l): l is string => l !== undefined)
     .join("\n");
 }
 

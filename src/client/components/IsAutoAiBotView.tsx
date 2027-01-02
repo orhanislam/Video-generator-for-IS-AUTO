@@ -5,10 +5,12 @@ import {
   Car,
   Check,
   Copy,
+  Eye,
   ExternalLink,
   FileSpreadsheet,
   KeyRound,
   Paperclip,
+  Radio,
   RefreshCw,
   Send,
   ShieldCheck,
@@ -25,6 +27,7 @@ import type { ClientCarListing } from "../api";
 import {
   buildIsAutoBotSystemPrompt,
   computeTikTokAnalyticsSummary,
+  extractTikTokVideoUrl,
   parseTikTokStudioCsv,
   sendIsAutoBotChat,
   type BotCastMode,
@@ -32,6 +35,7 @@ import {
   type BotVisualAttachment,
   type TikTokAnalyticsSnapshot,
   type TikTokVideoMetric,
+  type WatchedVideoMemory,
 } from "../../shared/isauto-bot-engine";
 
 interface IsAutoAiBotViewProps {
@@ -44,8 +48,16 @@ interface IsAutoAiBotViewProps {
   onNotify?: (text: string) => void;
 }
 
+interface StudioConnectionStatus {
+  connected: boolean;
+  loggedInUsername: string | null;
+  hasCookies: boolean;
+}
+
 const LS_BOT_CHAT_HISTORY = "isauto_ai_bot_history_v1";
 const LS_BOT_TIKTOK_SNAPSHOT = "isauto_ai_bot_tiktok_snapshot_v1";
+const LS_BOT_WATCHED_VIDEOS = "isauto_ai_bot_watched_v1";
+const LS_BOT_LIVE_SERVER_URL = "isauto_ai_bot_live_server_url_v1";
 
 function loadSavedHistory(): BotChatMessage[] {
   try {
@@ -70,6 +82,22 @@ function loadSavedTikTokSnapshot(): TikTokAnalyticsSnapshot | null {
   } catch {
     return null;
   }
+}
+
+function loadSavedWatchedVideos(): WatchedVideoMemory[] {
+  try {
+    const raw = localStorage.getItem(LS_BOT_WATCHED_VIDEOS);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.slice(0, 12) : [];
+  } catch {
+    return [];
+  }
+}
+
+function normalizeServerBase(url?: string | null): string {
+  const s = String(url || "").trim().replace(/\/+$/, "");
+  return /^https?:\/\//i.test(s) ? s : "";
 }
 
 function extractCleanSpokenBlock(text: string): string {
@@ -108,7 +136,10 @@ async function extractFramesFromFile(file: File): Promise<BotVisualAttachment> {
     video.preload = "auto";
 
     await new Promise<void>((resolve, reject) => {
-      const t = window.setTimeout(() => reject(new Error("Времето за зареждане на видеото изтече.")), 15000);
+      const t = window.setTimeout(
+        () => reject(new Error("Времето за зареждане на видеото изтече.")),
+        15000,
+      );
       video.onloadedmetadata = () => {
         window.clearTimeout(t);
         resolve();
@@ -184,6 +215,7 @@ export const IsAutoAiBotView: React.FC<IsAutoAiBotViewProps> = ({
   const [messages, setMessages] = useState<BotChatMessage[]>(() => loadSavedHistory());
   const [inputText, setInputText] = useState("");
   const [sending, setSending] = useState(false);
+  const [watchingVideoId, setWatchingVideoId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState("");
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
@@ -193,18 +225,47 @@ export const IsAutoAiBotView: React.FC<IsAutoAiBotViewProps> = ({
   const [tiktokSnapshot, setTiktokSnapshot] = useState<TikTokAnalyticsSnapshot | null>(() =>
     loadSavedTikTokSnapshot(),
   );
+  const [watchedVideos, setWatchedVideos] = useState<WatchedVideoMemory[]>(() =>
+    loadSavedWatchedVideos(),
+  );
+  const [studioStatus, setStudioStatus] = useState<StudioConnectionStatus | null>(null);
+
   const [tiktokHandle, setTiktokHandle] = useState("isauto.varna");
   const [syncingTikTok, setSyncingTikTok] = useState(false);
   const [showStudioImport, setShowStudioImport] = useState(false);
   const [studioCsvText, setStudioCsvText] = useState("");
   const [studioCookiesInput, setStudioCookiesInput] = useState("");
+  const [savingCookies, setSavingCookies] = useState(false);
+
   const [showInlineKeyBox, setShowInlineKeyBox] = useState(false);
   const [inlineGeminiKey, setInlineGeminiKey] = useState("");
+
+  const [customLiveServerUrl, setCustomLiveServerUrl] = useState<string>(() => {
+    try {
+      return localStorage.getItem(LS_BOT_LIVE_SERVER_URL) || "";
+    } catch {
+      return "";
+    }
+  });
+  const [liveServerOnline, setLiveServerOnline] = useState(runtimeMode === "node_server");
 
   const abortRef = useRef<AbortController | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const csvFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Resolve real-time backend URL (same-origin on Node/Cloud Run, or custom live server URL on GitHub Pages)
+  const liveApiBase = useMemo(() => {
+    if (runtimeMode === "node_server") return "";
+    return (
+      normalizeServerBase(customLiveServerUrl) ||
+      normalizeServerBase(settings?.cloudRenderServerUrl)
+    );
+  }, [runtimeMode, customLiveServerUrl, settings?.cloudRenderServerUrl]);
+
+  const hasLiveBackend = runtimeMode === "node_server" || Boolean(liveApiBase);
+
+  const apiUrl = (pathSuffix: string) => `${liveApiBase}${pathSuffix}`;
 
   const effectiveApiKey = useMemo(() => {
     const k = String(settings?.geminiApiKey || "").trim();
@@ -214,7 +275,7 @@ export const IsAutoAiBotView: React.FC<IsAutoAiBotViewProps> = ({
 
   const hasUsableGeminiKey = Boolean(effectiveApiKey || settings?.hasGeminiApiKey);
 
-  // Persist chat history
+  // Persist chat history & watched videos memory
   useEffect(() => {
     try {
       localStorage.setItem(LS_BOT_CHAT_HISTORY, JSON.stringify(messages.slice(-40)));
@@ -223,34 +284,49 @@ export const IsAutoAiBotView: React.FC<IsAutoAiBotViewProps> = ({
     }
   }, [messages]);
 
-  // Auto-load TikTok analytics snapshot on mount (server API first, then static-data seed for GitHub Pages)
+  useEffect(() => {
+    try {
+      localStorage.setItem(LS_BOT_WATCHED_VIDEOS, JSON.stringify(watchedVideos.slice(0, 12)));
+    } catch {
+      // ignore
+    }
+  }, [watchedVideos]);
+
+  // Auto-load live TikTok analytics, Studio status, and watched videos memory
   useEffect(() => {
     let cancelled = false;
-    const loadInitialSnapshot = async () => {
-      try {
-        if (runtimeMode === "node_server") {
-          const r = await fetch("/api/tiktok/analytics", { cache: "no-store" });
+    const loadInitial = async () => {
+      if (hasLiveBackend) {
+        try {
+          const r = await fetch(apiUrl("/api/tiktok/analytics"), { cache: "no-store" });
           if (r.ok) {
             const j = await r.json();
-            if (!cancelled && j?.snapshot?.videos?.length) {
-              setTiktokSnapshot((prev) => {
-                // Keep local CSV Watch Time if newer and richer
-                if (
-                  prev?.overview?.studioWatchTimeAvailable &&
-                  !j.snapshot.overview?.studioWatchTimeAvailable
-                ) {
-                  return prev;
-                }
-                return j.snapshot;
-              });
-              return;
+            if (!cancelled) {
+              setLiveServerOnline(true);
+              if (j?.studioStatus) setStudioStatus(j.studioStatus);
+              if (Array.isArray(j?.watchedVideos) && j.watchedVideos.length > 0) {
+                setWatchedVideos(j.watchedVideos);
+              }
+              if (j?.snapshot?.videos?.length) {
+                setTiktokSnapshot((prev) => {
+                  if (
+                    prev?.overview?.studioWatchTimeAvailable &&
+                    !j.snapshot.overview?.studioWatchTimeAvailable
+                  ) {
+                    return prev;
+                  }
+                  return j.snapshot;
+                });
+                return;
+              }
             }
           }
+        } catch {
+          if (!cancelled) setLiveServerOnline(false);
         }
-      } catch {
-        // fallback to static-data seed
       }
 
+      // Fallback to static-data seed for GitHub Pages
       try {
         const res = await fetch(`./static-data/tiktok-analytics.json?t=${Date.now()}`, {
           cache: "no-store",
@@ -270,18 +346,18 @@ export const IsAutoAiBotView: React.FC<IsAutoAiBotViewProps> = ({
           }
         }
       } catch {
-        // optional seed not yet generated
+        // optional
       }
     };
-    void loadInitialSnapshot();
+    void loadInitial();
     return () => {
       cancelled = true;
     };
-  }, [runtimeMode]);
+  }, [hasLiveBackend, liveApiBase]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, sending]);
+  }, [messages, sending, watchingVideoId]);
 
   const summary = useMemo(() => computeTikTokAnalyticsSummary(tiktokSnapshot), [tiktokSnapshot]);
 
@@ -292,9 +368,51 @@ export const IsAutoAiBotView: React.FC<IsAutoAiBotViewProps> = ({
       await onSaveSettings({ geminiApiKey: trimmed });
       setInlineGeminiKey("");
       setShowInlineKeyBox(false);
-      onNotify?.("✅ Gemini API ключът е запазен! Можеш да пишеш с бота.");
+      onNotify?.("✅ Gemini API ключът е запазен! Ботът е готов.");
     } catch (err: any) {
       setErrorMsg(err?.message || "Грешка при запазване на Gemini ключа.");
+    }
+  };
+
+  const handleSaveLiveServerUrl = (val: string) => {
+    setCustomLiveServerUrl(val);
+    try {
+      localStorage.setItem(LS_BOT_LIVE_SERVER_URL, val.trim());
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleSaveStudioCookies = async () => {
+    if (!hasLiveBackend) {
+      setErrorMsg(
+        "За директна връзка в реално време с TikTok Studio е нужен активен IS AUTO сървър (Cloud Run / локален Node). На статичен GitHub Pages използвай CSV импорта по-горе.",
+      );
+      return;
+    }
+    setSavingCookies(true);
+    setErrorMsg("");
+    try {
+      const res = await fetch(apiUrl("/api/tiktok/studio-cookies"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ cookiesTxt: studioCookiesInput.trim() }),
+      });
+      const j = await res.json();
+      if (!res.ok || !j.ok) throw new Error(j.error || "Грешка при запазване на cookies.");
+      setStudioStatus(j.studioStatus);
+      setStudioCookiesInput("");
+      if (j.studioStatus?.connected) {
+        onNotify?.(
+          `🟢 Свързан в реално време с TikTok Studio за @${j.studioStatus.loggedInUsername}! Натисни „Обнови“ за Watch Time.`,
+        );
+      } else {
+        setErrorMsg("Cookies бяха записани, но TikTok не върна активна сесия (може да са изтекли).");
+      }
+    } catch (err: any) {
+      setErrorMsg(err?.message || "Грешка при връзка с TikTok Studio.");
+    } finally {
+      setSavingCookies(false);
     }
   };
 
@@ -333,8 +451,8 @@ export const IsAutoAiBotView: React.FC<IsAutoAiBotViewProps> = ({
     setSyncingTikTok(true);
     setErrorMsg("");
     try {
-      if (runtimeMode === "node_server") {
-        const res = await fetch("/api/tiktok/sync", {
+      if (hasLiveBackend) {
+        const res = await fetch(apiUrl("/api/tiktok/sync"), {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -345,12 +463,14 @@ export const IsAutoAiBotView: React.FC<IsAutoAiBotViewProps> = ({
         });
         const j = await res.json();
         if (!res.ok || !j.ok) throw new Error(j.error || "Неуспешна синхронизация от TikTok.");
+        setLiveServerOnline(true);
         setTiktokSnapshot(j.snapshot);
+        if (j.studioStatus) setStudioStatus(j.studioStatus);
         localStorage.setItem(LS_BOT_TIKTOK_SNAPSHOT, JSON.stringify(j.snapshot));
         setStudioCookiesInput("");
         onNotify?.(
-          `✅ Заредени ${j.snapshot.videos.length} видеа от @${j.snapshot.overview.handle}${
-            j.snapshot.overview.studioWatchTimeAvailable ? " (с TikTok Studio Watch Time!)" : ""
+          `🟢 На живо: заредени ${j.snapshot.videos.length} видеа от @${j.snapshot.overview.handle}${
+            j.snapshot.overview.studioWatchTimeAvailable ? " + LIVE TikTok Studio Watch Time!" : ""
           }`,
         );
       } else {
@@ -359,7 +479,7 @@ export const IsAutoAiBotView: React.FC<IsAutoAiBotViewProps> = ({
         });
         if (!res.ok) {
           throw new Error(
-            "Няма качен static-data/tiktok-analytics.json. Използвай бутона „Импорт от TikTok Studio CSV“ или пусни GitHub Action „Sync TikTok Analytics“.",
+            "Няма качен static-data/tiktok-analytics.json. Използвай „Studio Watch Time“ за CSV импорт или свържи жив сървър.",
           );
         }
         const snap = (await res.json()) as TikTokAnalyticsSnapshot;
@@ -377,12 +497,16 @@ export const IsAutoAiBotView: React.FC<IsAutoAiBotViewProps> = ({
   const handleImportStudioCsv = async (rawCsv: string) => {
     setErrorMsg("");
     try {
-      const parsed = parseTikTokStudioCsv(rawCsv, tiktokSnapshot, tiktokHandle.trim() || "isauto.varna");
+      const parsed = parseTikTokStudioCsv(
+        rawCsv,
+        tiktokSnapshot,
+        tiktokHandle.trim() || "isauto.varna",
+      );
       setTiktokSnapshot(parsed.snapshot);
       localStorage.setItem(LS_BOT_TIKTOK_SNAPSHOT, JSON.stringify(parsed.snapshot));
 
-      if (runtimeMode === "node_server") {
-        await fetch("/api/tiktok/import-csv", {
+      if (hasLiveBackend) {
+        await fetch(apiUrl("/api/tiktok/import-csv"), {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -395,7 +519,7 @@ export const IsAutoAiBotView: React.FC<IsAutoAiBotViewProps> = ({
       setStudioCsvText("");
       setShowStudioImport(false);
       onNotify?.(
-        `✅ Импортирани ${parsed.importedCount} реда от TikTok Studio (${parsed.matchedCount} обединени с @${parsed.snapshot.overview.handle})! Ботът вече вижда Watch Time.`,
+        `✅ Импортирани ${parsed.importedCount} реда от TikTok Studio (${parsed.matchedCount} обединени с @${parsed.snapshot.overview.handle})!`,
       );
     } catch (err: any) {
       setErrorMsg(err?.message || "Грешка при четене на TikTok Studio CSV.");
@@ -410,6 +534,80 @@ export const IsAutoAiBotView: React.FC<IsAutoAiBotViewProps> = ({
     await handleImportStudioCsv(text);
   };
 
+  /**
+   * Real-time video watcher: downloads the actual TikTok MP4 on the live backend,
+   * pulls live TikTok Studio Watch Time, sends FULL VIDEO + AUDIO to Gemini,
+   * and posts the second-by-second director critique straight into the chat!
+   */
+  const handleWatchVideoLive = async (v: TikTokVideoMetric) => {
+    if (sending || watchingVideoId) return;
+    if (!hasLiveBackend || !liveServerOnline) {
+      // Fallback to stats-only chat analysis with a clear note
+      const wtPart =
+        typeof v.avgWatchTimeSec === "number"
+          ? `, ср. Watch Time ${v.avgWatchTimeSec}s (${v.avgWatchPct ?? "?"}%)`
+          : "";
+      const prompt = `Анализирай това видео от @${tiktokSnapshot?.overview.handle || "isauto.varna"}: „${v.title}“ (${v.date}, ${v.views.toLocaleString("bg-BG")} гледания, ${v.likes} харесвания, ${v.durationSec}s${wtPart}). Кажи ми как да го подобрим за по-висок Watch Time и дай 1 сценарий САМ и 1 диалог С БОЖИЛ (100% селефи халал).`;
+      void handleSend(prompt, "analytics");
+      return;
+    }
+
+    setErrorMsg("");
+    setWatchingVideoId(v.id);
+    setSending(true);
+    setCastMode("analytics");
+
+    const userMsg: BotChatMessage = {
+      id: `u_${Date.now()}`,
+      role: "user",
+      text: `👁️ Изгледай на живо (картина + звук + Watch Time): „${v.title}“ (${v.views.toLocaleString("bg-BG")} гл.) и ми кажи точно какво да подобрим!`,
+      createdAt: Date.now(),
+      castMode: "analytics",
+      watchedVideoId: v.id,
+    };
+    setMessages((prev) => [...prev, userMsg]);
+
+    try {
+      const res = await fetch(apiUrl("/api/tiktok/watch-video"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          videoUrlOrId: v.url || v.id,
+          handle: tiktokSnapshot?.overview.handle || tiktokHandle,
+          apiKey: effectiveApiKey || undefined,
+          modelChoice: settings.geminiTextModel || "auto_pro",
+          salafiStrict,
+        }),
+      });
+      const j = await res.json();
+      if (!res.ok || !j.ok) {
+        throw new Error(j.error || "Неуспешно гледане на видеото на живо.");
+      }
+      if (Array.isArray(j.watchedVideos)) {
+        setWatchedVideos(j.watchedVideos);
+      } else if (j.watched) {
+        setWatchedVideos((prev) => [j.watched, ...prev.filter((x) => x.videoId !== j.watched.videoId)].slice(0, 12));
+      }
+
+      const botMsg: BotChatMessage = {
+        id: `a_${Date.now()}`,
+        role: "assistant",
+        text: j.replyText,
+        createdAt: Date.now(),
+        castMode: "analytics",
+        watchedVideoId: v.id,
+        modelUsed: `${j.modelUsed || "gemini"} • 🎬 Видео+Звук`,
+      };
+      setMessages((prev) => [...prev, botMsg]);
+      onNotify?.(`🎬 Ботът изгледа „${v.title.slice(0, 36)}“ (видео + звук) и го запамети за чата!`);
+    } catch (err: any) {
+      setErrorMsg(err?.message || "Грешка при гледане на видеото на живо.");
+    } finally {
+      setWatchingVideoId(null);
+      setSending(false);
+    }
+  };
+
   const handleSend = async (overrideText?: string, overrideMode?: BotCastMode) => {
     const prompt = (overrideText ?? inputText).trim();
     if (!prompt || sending) return;
@@ -418,6 +616,8 @@ export const IsAutoAiBotView: React.FC<IsAutoAiBotViewProps> = ({
 
     setErrorMsg("");
     const currentAttachment = attachment;
+    const pastedTikTokUrl = extractTikTokVideoUrl(prompt);
+
     const userMsg: BotChatMessage = {
       id: `u_${Date.now()}`,
       role: "user",
@@ -430,11 +630,12 @@ export const IsAutoAiBotView: React.FC<IsAutoAiBotViewProps> = ({
         ? currentAttachment.kind === "video_frames"
           ? `🎬 Видео: ${currentAttachment.fileName} (${currentAttachment.framesBase64.length} кадъра)`
           : `🖼️ Снимка: ${currentAttachment.fileName}`
-        : undefined,
+        : pastedTikTokUrl && liveServerOnline
+          ? `👁️ Автоматично гледане на TikTok линка (видео + звук)`
+          : undefined,
     };
 
-    const nextHistory = [...messages, userMsg];
-    setMessages(nextHistory);
+    setMessages((prev) => [...prev, userMsg]);
     if (!overrideText) setInputText("");
     setAttachment(null);
     setSending(true);
@@ -446,9 +647,9 @@ export const IsAutoAiBotView: React.FC<IsAutoAiBotViewProps> = ({
       let replyText = "";
       let modelUsed = "";
 
-      if (runtimeMode === "node_server" && !effectiveApiKey) {
-        // Use server-side Gemini key when running on local Node server
-        const res = await fetch("/api/bot/chat", {
+      if (hasLiveBackend && liveServerOnline && (!effectiveApiKey || Boolean(pastedTikTokUrl))) {
+        // Route through real-time server (supports auto-watching pasted TikTok links + server API key + live Studio data!)
+        const res = await fetch(apiUrl("/api/bot/chat"), {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           signal: controller.signal,
@@ -459,22 +660,28 @@ export const IsAutoAiBotView: React.FC<IsAutoAiBotViewProps> = ({
             carId: selectedCar?.id || "",
             history: messages.slice(-12),
             tiktokSnapshot,
+            watchedVideos,
             attachment: currentAttachment,
+            apiKey: effectiveApiKey || undefined,
             modelChoice: settings.geminiTextModel || "auto_pro",
           }),
         });
         const j = await res.json();
         if (!res.ok || !j.ok) {
-          throw new Error(j.error || "Грешка при връзка с AI бота на сървъра.");
+          throw new Error(j.error || "Грешка при връзка с живия AI бот сървър.");
         }
         replyText = j.text;
-        modelUsed = j.modelUsed || "gemini";
+        modelUsed = j.watched ? `${j.modelUsed || "gemini"} • 🎬 Видео+Звук` : j.modelUsed || "gemini";
+        if (Array.isArray(j.watchedVideos)) {
+          setWatchedVideos(j.watchedVideos);
+        }
       } else {
         const systemPrompt = buildIsAutoBotSystemPrompt({
           castMode: activeMode,
           selectedCar,
           inventory,
           tiktokSnapshot,
+          watchedVideos,
           salafiStrict,
         });
         const res = await sendIsAutoBotChat({
@@ -513,25 +720,20 @@ export const IsAutoAiBotView: React.FC<IsAutoAiBotViewProps> = ({
     }
   };
 
-  const handleAnalyzeSingleVideo = (v: TikTokVideoMetric) => {
-    const wtPart =
-      typeof v.avgWatchTimeSec === "number"
-        ? `, среден Watch Time ${v.avgWatchTimeSec} сек. (${v.avgWatchPct ?? "?"}%)`
-        : "";
-    const prompt = `Анализирай това видео от @${tiktokSnapshot?.overview.handle || "isauto.varna"}: „${v.title}“ (${v.date}, ${v.views.toLocaleString("bg-BG")} гледания, ${v.likes} харесвания, ${v.comments} коментара, дължина ${v.durationSec} сек.${wtPart}). Кажи ми защо се е представило така и ми дай 1 готов сценарий САМ и 1 готов диалог С БОЖИЛ в подобна посока (100% селефи халал, без музика).`;
-    void handleSend(prompt, "analytics");
-  };
-
   const quickPrompts: Array<{ label: string; mode: BotCastMode; text: string }> = [
     {
-      label: selectedCar ? `🎙️ Соло сценарий за ${selectedCar.title.slice(0, 24)}` : "🎙️ Соло сценарий за кола (45s)",
+      label: selectedCar
+        ? `🎙️ Соло сценарий за ${selectedCar.title.slice(0, 22)}`
+        : "🎙️ Соло сценарий за кола (45s)",
       mode: "solo",
       text: selectedCar
         ? `Напиши ми готов TikTok сценарий (45–55 сек.), който да снимам САМ пред камера за ${selectedCar.title}. Силна кука в първите 3 секунди за висок Watch Time, 100% селефи халал без музика.`
         : "Избери най-интересната кола от наличността в IS AUTO Варна и ми напиши готов TikTok сценарий (45–55 сек.), който да снимам САМ (силна кука, висок Watch Time, без музика).",
     },
     {
-      label: selectedCar ? `👥 С Божил: диалог за ${selectedCar.title.slice(0, 20)}` : "👥 С Божил: диалог за 1 кола",
+      label: selectedCar
+        ? `👥 С Божил: диалог за ${selectedCar.title.slice(0, 18)}`
+        : "👥 С Божил: диалог за 1 кола",
       mode: "duo_bojil",
       text: selectedCar
         ? `Напиши ми естествен диалог (50–60 сек.) за МЕН и БОЖИЛ пред ${selectedCar.title} — истински разговор и реални въпроси/факти без измислени скечове и без музика.`
@@ -540,7 +742,7 @@ export const IsAutoAiBotView: React.FC<IsAutoAiBotViewProps> = ({
     {
       label: "⚔️ Аз + Божил: Сравнение на 2 коли",
       mode: "duo_bojil",
-      text: "Избери 2 налични коли от каталога на IS AUTO Варна, които са интересни за сравнение (напр. BMW vs Mercedes или бензин vs дизел/електричка), и напиши силен реален разговор между МЕН и БОЖИЛ (55 сек.) за висок Watch Time, 100% по селефи принцип без музика.",
+      text: "Избери 2 налични коли от каталога на IS AUTO Варна за сравнение и напиши силен реален разговор между МЕН и БОЖИЛ (55 сек.) за висок Watch Time, 100% по селефи принцип без музика.",
     },
     {
       label: "📊 Анализирай @isauto.varna + 6 идеи",
@@ -548,9 +750,9 @@ export const IsAutoAiBotView: React.FC<IsAutoAiBotViewProps> = ({
       text: "Анализирай реалните ни видеа в @isauto.varna (гледания, формати, дължина и Watch Time) и ми дай конкретен план: 3 идеи какви видеа да снимам САМ и 3 идеи какви видеа да снимам С БОЖИЛ тази седмица, всички 100% по селефи принцип.",
     },
     {
-      label: "🏢 Видео „Ела в IS AUTO“ (като 125K хита)",
+      label: "🏢 Ново видео „Ела в IS AUTO“ (125K формат)",
       mode: "duo_bojil",
-      text: "Най-гледаното ни видео е обиколката на IS AUTO Варна (125 000 гледания). Напиши ми нов, още по-силен сценарий за обиколка на шоурума и наличните коли — 1 вариант САМ и 1 вариант С БОЖИЛ (40–45 сек., без музика, 100% честен и халал).",
+      text: "Най-гледаното ни видео е обиколката на IS AUTO Варна (125 000 гледания). Напиши ми нов, още по-силен сценарий — 1 вариант САМ и 1 вариант С БОЖИЛ (40–45 сек., без музика, 100% честен и халал).",
     },
   ];
 
@@ -564,21 +766,32 @@ export const IsAutoAiBotView: React.FC<IsAutoAiBotViewProps> = ({
           </div>
           <div>
             <h2 style={{ margin: 0, fontSize: 18, fontWeight: 800 }}>
-              IS AUTO AI Бот — Сценарист & TikTok Анализатор
+              IS AUTO AI Бот — Реално време TikTok Studio & Видео Режисьор
             </h2>
             <p style={{ margin: "2px 0 0", fontSize: 12.5, color: "var(--text-secondary)" }}>
-              Пиши си свободно за сценарии <strong>САМ</strong> и с <strong>БОЖИЛ</strong>, анализирай видеата на{" "}
-              <strong>@{tiktokSnapshot?.overview.handle || "isauto.varna"}</strong> и качвай клипове за разбор.
+              Гледа реалните клипове на <strong>@{tiktokSnapshot?.overview.handle || "isauto.varna"}</strong> (картина + звук + Watch Time) и пише сценарии <strong>САМ</strong> и с <strong>БОЖИЛ</strong>.
             </p>
           </div>
         </div>
 
         <div className="bot-header-actions">
+          <span
+            className={`autopilot-pill ${liveServerOnline ? "on" : "off"}`}
+            title={
+              liveServerOnline
+                ? "Свързан с живия IS AUTO сървър: ботът може да тегли и гледа TikTok клипове + чете TikTok Studio на живо!"
+                : "Отворено като статична страница. Свържи жив IS AUTO сървър (Cloud Run / локален Node) в „Studio Watch Time“ за гледане на TikTok линкове в реално време."
+            }
+          >
+            <Radio size={13} />
+            {liveServerOnline ? "Реално време ON" : "Статичен режим"}
+          </span>
+
           <button
             type="button"
             className={`btn btn-sm ${salafiStrict ? "btn-primary" : "btn-ghost"}`}
             onClick={() => setSalafiStrict((v) => !v)}
-            title="Строг 100% Селефи Халал режим: 0% музика, без лъжливи скечове, честна търговия, без харам кадри"
+            title="Строг 100% Селефи Халал режим: 0% музика, без лъжливи скечове, честна търговия"
             style={
               salafiStrict
                 ? {
@@ -596,7 +809,7 @@ export const IsAutoAiBotView: React.FC<IsAutoAiBotViewProps> = ({
             type="button"
             className={`btn btn-sm ${hasUsableGeminiKey ? "btn-secondary" : "btn-primary"}`}
             onClick={() => setShowInlineKeyBox((v) => !v)}
-            title="Настройка на Gemini API ключ за чата с бота"
+            title="Настройка на Gemini API ключ за чата и гледането на видеа"
           >
             <KeyRound size={14} />
             {hasUsableGeminiKey ? "Gemini AI Готов" : "Въведи Gemini ключ"}
@@ -618,9 +831,12 @@ export const IsAutoAiBotView: React.FC<IsAutoAiBotViewProps> = ({
         </div>
       </div>
 
-      {/* Optional inline Gemini key setup */}
+      {/* Inline Gemini key setup */}
       {showInlineKeyBox && (
-        <div className="panel" style={{ padding: "12px 16px", display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+        <div
+          className="panel"
+          style={{ padding: "12px 16px", display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}
+        >
           <span style={{ fontSize: 13, fontWeight: 600 }}>Gemini API ключ (AIza...):</span>
           <input
             type="password"
@@ -640,7 +856,10 @@ export const IsAutoAiBotView: React.FC<IsAutoAiBotViewProps> = ({
       )}
 
       {errorMsg && (
-        <div className="alert-banner error" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+        <div
+          className="alert-banner error"
+          style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}
+        >
           <span>{errorMsg}</span>
           <button type="button" className="btn btn-ghost btn-sm" onClick={() => setErrorMsg("")}>
             <X size={14} />
@@ -651,7 +870,6 @@ export const IsAutoAiBotView: React.FC<IsAutoAiBotViewProps> = ({
       <div className="bot-grid">
         {/* LEFT COLUMN: INTERACTIVE CHAT */}
         <section className="panel bot-chat-panel">
-          {/* Controls bar: Cast Mode + Car Picker */}
           <div className="bot-controls-bar">
             <div className="bot-mode-pills" role="group" aria-label="Режим на бота">
               {(
@@ -713,28 +931,75 @@ export const IsAutoAiBotView: React.FC<IsAutoAiBotViewProps> = ({
             ))}
           </div>
 
+          {/* Watched Videos Active Memory Strip */}
+          {watchedVideos.length > 0 && (
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                flexWrap: "wrap",
+                padding: "6px 10px",
+                borderRadius: 9,
+                background: "rgba(16, 185, 129, 0.1)",
+                border: "1px solid rgba(16, 185, 129, 0.28)",
+                fontSize: 11.5,
+              }}
+            >
+              <Eye size={13} style={{ color: "#34d399", flexShrink: 0 }} />
+              <span style={{ color: "#a7f3d0", fontWeight: 700 }}>Изгледани клипове в паметта:</span>
+              {watchedVideos.slice(0, 3).map((w) => (
+                <span key={w.videoId} className="bot-msg-tag">
+                  🎬 {w.title.slice(0, 26)}
+                </span>
+              ))}
+            </div>
+          )}
+
           {/* Messages Stream */}
           <div className="bot-messages-list">
             {messages.length === 0 ? (
               <div className="bot-empty-state">
                 <Sparkles size={34} style={{ color: "var(--accent-red)", marginBottom: 8 }} />
                 <h3 style={{ margin: "0 0 6px", fontSize: 16 }}>
-                  Готов съм, Орхан! Какво видео ще подготвим за IS AUTO?
+                  Готов съм, Орхан! Кликни „👁️ Изгледай“ на някой клип или ми пиши!
                 </h3>
-                <p style={{ margin: "0 auto 14px", maxWidth: 520, fontSize: 13, color: "var(--text-secondary)", lineHeight: 1.55 }}>
-                  Можеш да си пишеш с мен за сценарии <strong>САМ</strong> или <strong>с БОЖИЛ</strong> (100% по
-                  селефи принцип — без музика, без измислени лъжливи скечове, честни факти), да поискаш разбор на{" "}
-                  <strong>@{tiktokSnapshot?.overview.handle || "isauto.varna"}</strong>, или да прикачиш свое видео
-                  (📎) за директен визуален анализ на куката и Watch Time.
+                <p
+                  style={{
+                    margin: "0 auto 14px",
+                    maxWidth: 540,
+                    fontSize: 13,
+                    color: "var(--text-secondary)",
+                    lineHeight: 1.55,
+                  }}
+                >
+                  Можеш да натиснеш <strong>„👁️ Изгледай на живо“</strong> на всяко видео вдясно (или да поставиш
+                  директно TikTok линк тук), за да изгледам реалната картина + звук + Watch Time и да обсъдим как да
+                  подобрим видеата <strong>САМ</strong> и <strong>с БОЖИЛ</strong> (100% селефи халал, 0% музика).
                 </p>
-                <div style={{ display: "flex", gap: 8, justifyContent: "center", flexWrap: "wrap", fontSize: 12, color: "var(--text-muted)" }}>
-                  <span>🚗 Налични коли в контекста: <strong>{inventory.length}</strong></span>
+                <div
+                  style={{
+                    display: "flex",
+                    gap: 8,
+                    justifyContent: "center",
+                    flexWrap: "wrap",
+                    fontSize: 12,
+                    color: "var(--text-muted)",
+                  }}
+                >
+                  <span>🚗 Налични коли: <strong>{inventory.length}</strong></span>
                   <span>•</span>
-                  <span>📊 Заредени TikTok видеа: <strong>{tiktokSnapshot?.videos.length || 0}</strong></span>
+                  <span>📊 TikTok видеа: <strong>{tiktokSnapshot?.videos.length || 0}</strong></span>
                   <span>•</span>
                   <span>
-                    ⏱️ TikTok Studio Watch Time:{" "}
-                    <strong>{summary?.videosWithWatchTime ? `${summary.videosWithWatchTime} видеа` : "готов за CSV импорт"}</strong>
+                    ⏱️ Watch Time:{" "}
+                    <strong>
+                      {summary?.videosWithWatchTime
+                        ? `${summary.videosWithWatchTime} видеа`
+                        : studioStatus?.connected
+                          ? `Studio @${studioStatus.loggedInUsername}`
+                          : "свържи Studio"}
+                    </strong>
                   </span>
                 </div>
               </div>
@@ -742,9 +1007,7 @@ export const IsAutoAiBotView: React.FC<IsAutoAiBotViewProps> = ({
               messages.map((m) => (
                 <div key={m.id} className={`bot-msg ${m.role === "user" ? "bot-msg-user" : "bot-msg-assistant"}`}>
                   <div className="bot-msg-meta">
-                    <span className="bot-msg-author">
-                      {m.role === "user" ? "Орхан" : "IS AUTO AI Бот"}
-                    </span>
+                    <span className="bot-msg-author">{m.role === "user" ? "Орхан" : "IS AUTO AI Бот"}</span>
                     {m.castMode && m.castMode !== "auto" && (
                       <span className="bot-msg-tag">
                         {m.castMode === "solo"
@@ -795,7 +1058,9 @@ export const IsAutoAiBotView: React.FC<IsAutoAiBotViewProps> = ({
                   <span className="bot-msg-author">IS AUTO AI Бот</span>
                 </div>
                 <div className="bot-msg-body">
-                  Мисля и пиша сценария / анализа по селефи принцип...
+                  {watchingVideoId
+                    ? "👁️ Тегля видеото от TikTok, проверявам Watch Time и гледам реалната картина + звук..."
+                    : "Мисля и пиша сценария / разбора по селефи принцип..."}
                 </div>
               </div>
             )}
@@ -808,7 +1073,7 @@ export const IsAutoAiBotView: React.FC<IsAutoAiBotViewProps> = ({
               <Video size={15} style={{ color: "var(--status-sky)" }} />
               <span>
                 {attachment.kind === "video_frames"
-                  ? `Видео „${attachment.fileName}“ (${attachment.durationSec?.toFixed(1) || "?"}s • ${attachment.framesBase64.length} кадъра за анализ)`
+                  ? `Видео „${attachment.fileName}“ (${attachment.durationSec?.toFixed(1) || "?"}s • ${attachment.framesBase64.length} кадъра)`
                   : `Снимка „${attachment.fileName}“`}
               </span>
               <button
@@ -836,7 +1101,7 @@ export const IsAutoAiBotView: React.FC<IsAutoAiBotViewProps> = ({
               className="btn btn-secondary btn-sm bot-attach-btn"
               disabled={sending || extractingAtt}
               onClick={() => fileInputRef.current?.click()}
-              title="Качи видео (.mp4/.mov) или снимка, за да я изгледа и анализира ботът"
+              title="Качи видео (.mp4/.mov) от устройството, за да го огледа ботът"
             >
               <Paperclip size={15} />
               {extractingAtt ? "Четене..." : "Видео"}
@@ -846,11 +1111,11 @@ export const IsAutoAiBotView: React.FC<IsAutoAiBotViewProps> = ({
               className="input bot-textarea"
               rows={2}
               placeholder={
-                castMode === "duo_bojil"
-                  ? "Пиши ми какво видео искаш да снимаш с Божил (напр. „Направи диалог за BMW M8 vs Mercedes GLE без музика“)..."
-                  : castMode === "solo"
-                    ? "Пиши ми какво соло видео искаш да снимаш сам (напр. „Кратко 40-сек. ревю на Audi RS6“)..."
-                    : "Пиши ми свободно — искаш ли сценарий САМ, диалог с БОЖИЛ, или анализ на TikTok видеата..."
+                liveServerOnline
+                  ? "Пиши ми или постави TikTok линк (https://www.tiktok.com/...) — ще изгледам клипа на живо и ще обсъдим как да го подобрим..."
+                  : castMode === "duo_bojil"
+                    ? "Пиши ми какво видео искаш да снимаш с Божил..."
+                    : "Пиши ми за сценарий САМ, диалог с БОЖИЛ или разбор на видеата..."
               }
               value={inputText}
               onChange={(e) => setInputText(e.target.value)}
@@ -884,12 +1149,12 @@ export const IsAutoAiBotView: React.FC<IsAutoAiBotViewProps> = ({
           </div>
         </section>
 
-        {/* RIGHT COLUMN: TIKTOK & TIKTOK STUDIO ANALYTICS DASHBOARD */}
+        {/* RIGHT COLUMN: REAL-TIME TIKTOK & TIKTOK STUDIO PANEL */}
         <aside className="panel bot-analytics-panel">
           <div className="bot-analytics-header">
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
               <BarChart3 size={17} style={{ color: "var(--accent-red)" }} />
-              <strong>TikTok Анализ • @{tiktokSnapshot?.overview.handle || tiktokHandle}</strong>
+              <strong>TikTok Studio • @{tiktokSnapshot?.overview.handle || tiktokHandle}</strong>
             </div>
             <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
               <button
@@ -897,34 +1162,94 @@ export const IsAutoAiBotView: React.FC<IsAutoAiBotViewProps> = ({
                 className="btn btn-secondary btn-sm"
                 disabled={syncingTikTok}
                 onClick={() => void handleSyncTikTok()}
-                title="Обнови списъка с видеа от TikTok"
+                title="Обнови списъка с видеа и Watch Time на живо"
               >
                 <RefreshCw size={13} className={syncingTikTok ? "spin" : ""} />
-                {syncingTikTok ? "Обновява..." : "Обнови"}
+                {syncingTikTok ? "Чете..." : "Обнови на живо"}
               </button>
               <button
                 type="button"
                 className="btn btn-ghost btn-sm"
                 onClick={() => setShowStudioImport((v) => !v)}
-                title="Импортирай Watch Time CSV от TikTok Studio"
+                title="Свържи TikTok Studio (cookies за реално време или CSV импорт)"
               >
-                <FileSpreadsheet size={13} /> Studio Watch Time
+                <FileSpreadsheet size={13} /> Studio Връзка
               </button>
             </div>
           </div>
 
-          {/* TikTok Studio CSV / Cookies Import Drawer */}
+          {/* Studio Connection Status Banner */}
+          {studioStatus && (
+            <div
+              style={{
+                padding: "6px 10px",
+                borderRadius: 8,
+                fontSize: 11.5,
+                background: studioStatus.connected
+                  ? "rgba(16, 185, 129, 0.12)"
+                  : "rgba(245, 158, 11, 0.1)",
+                border: studioStatus.connected
+                  ? "1px solid rgba(16, 185, 129, 0.35)"
+                  : "1px solid rgba(245, 158, 11, 0.3)",
+                color: studioStatus.connected ? "#a7f3d0" : "#fde68a",
+              }}
+            >
+              {studioStatus.connected
+                ? `🟢 TikTok Studio LIVE сесия: @${studioStatus.loggedInUsername}`
+                : "🟡 TikTok Studio сесията не е свързана — добави cookies за @isauto.varna в „Studio Връзка“ за LIVE Watch Time."}
+            </div>
+          )}
+
+          {/* TikTok Studio Connection / Live Server / CSV Import Drawer */}
           {showStudioImport && (
             <div className="bot-studio-import-box">
               <div style={{ fontSize: 12.5, fontWeight: 700, marginBottom: 6 }}>
-                📊 Импорт на Watch Time от TikTok Studio
+                🔴 Връзка в реално време с TikTok Studio
               </div>
-              <p style={{ margin: "0 0 8px", fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45 }}>
-                В TikTok Studio → Analytics → Content → <strong>Download data (CSV)</strong>, след което избери файла
-                или постави таблицата тук. Ботът веднага ще обедини <strong>Watch Time</strong> и{" "}
-                <strong>% доизглеждане</strong> с всяко видео на <strong>@{tiktokHandle}</strong>!
-              </p>
 
+              {runtimeMode === "static_cloud" && (
+                <div style={{ marginBottom: 10 }}>
+                  <label style={{ display: "block", fontSize: 11.5, color: "var(--text-secondary)", marginBottom: 4 }}>
+                    URL на живия IS AUTO сървър (Cloud Run / VPS / Render) за гледане на клипове на живо:
+                  </label>
+                  <input
+                    type="url"
+                    className="input"
+                    placeholder="https://is-auto-bot-xxxx.run.app"
+                    value={customLiveServerUrl}
+                    onChange={(e) => handleSaveLiveServerUrl(e.target.value)}
+                    style={{ fontSize: 12, padding: "5px 8px", width: "100%" }}
+                  />
+                </div>
+              )}
+
+              {hasLiveBackend && (
+                <div style={{ marginBottom: 10, paddingBottom: 10, borderBottom: "1px solid rgba(255,255,255,0.08)" }}>
+                  <label style={{ display: "block", fontSize: 11.5, color: "var(--text-secondary)", marginBottom: 4 }}>
+                    TikTok Studio Cookies за <strong>@{tiktokHandle}</strong> (cookies.txt или JSON от Cookie-Editor — пазят се само на сървъра):
+                  </label>
+                  <textarea
+                    className="input"
+                    rows={2}
+                    placeholder="Постави cookies за @isauto.varna за LIVE Watch Time..."
+                    value={studioCookiesInput}
+                    onChange={(e) => setStudioCookiesInput(e.target.value)}
+                    style={{ fontSize: 11, width: "100%", marginBottom: 6 }}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={savingCookies || !studioCookiesInput.trim()}
+                    onClick={() => void handleSaveStudioCookies()}
+                  >
+                    {savingCookies ? "Проверявам..." : "Свържи TikTok Studio на живо"}
+                  </button>
+                </div>
+              )}
+
+              <div style={{ fontSize: 12, fontWeight: 700, marginBottom: 4 }}>
+                Или импортирай CSV от TikTok Studio:
+              </div>
               <div style={{ display: "flex", gap: 6, marginBottom: 8, flexWrap: "wrap" }}>
                 <input
                   type="text"
@@ -932,7 +1257,7 @@ export const IsAutoAiBotView: React.FC<IsAutoAiBotViewProps> = ({
                   value={tiktokHandle}
                   onChange={(e) => setTiktokHandle(e.target.value)}
                   placeholder="TikTok профил (isauto.varna)"
-                  style={{ fontSize: 12, padding: "5px 8px", flex: "1 1 130px" }}
+                  style={{ fontSize: 12, padding: "5px 8px", flex: "1 1 120px" }}
                 />
                 <input
                   ref={csvFileInputRef}
@@ -943,7 +1268,7 @@ export const IsAutoAiBotView: React.FC<IsAutoAiBotViewProps> = ({
                 />
                 <button
                   type="button"
-                  className="btn btn-primary btn-sm"
+                  className="btn btn-secondary btn-sm"
                   onClick={() => csvFileInputRef.current?.click()}
                 >
                   <FileSpreadsheet size={13} /> Качи Studio CSV
@@ -952,8 +1277,8 @@ export const IsAutoAiBotView: React.FC<IsAutoAiBotViewProps> = ({
 
               <textarea
                 className="input"
-                rows={3}
-                placeholder="Или постави CSV / TSV редове директно от TikTok Studio..."
+                rows={2}
+                placeholder="Или постави CSV / TSV редове от TikTok Studio..."
                 value={studioCsvText}
                 onChange={(e) => setStudioCsvText(e.target.value)}
                 style={{ fontSize: 11.5, width: "100%", marginBottom: 6 }}
@@ -963,35 +1288,9 @@ export const IsAutoAiBotView: React.FC<IsAutoAiBotViewProps> = ({
                   type="button"
                   className="btn btn-secondary btn-sm"
                   onClick={() => void handleImportStudioCsv(studioCsvText)}
-                  style={{ marginBottom: 8 }}
                 >
                   Импортирай поставения текст
                 </button>
-              )}
-
-              {runtimeMode === "node_server" && (
-                <details style={{ marginTop: 6, fontSize: 11.5 }}>
-                  <summary style={{ cursor: "pointer", color: "var(--text-secondary)" }}>
-                    Директна синхронизация с TikTok Studio Cookies (само локален сървър)
-                  </summary>
-                  <textarea
-                    className="input"
-                    rows={2}
-                    placeholder="Постави cookies.txt или JSON от Cookie-Editor за @isauto.varna (използват се еднократно в паметта)..."
-                    value={studioCookiesInput}
-                    onChange={(e) => setStudioCookiesInput(e.target.value)}
-                    style={{ fontSize: 11, width: "100%", marginTop: 6 }}
-                  />
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-sm"
-                    disabled={syncingTikTok || !studioCookiesInput.trim()}
-                    onClick={() => void handleSyncTikTok()}
-                    style={{ marginTop: 6 }}
-                  >
-                    Синхронизирай Watch Time от Studio API
-                  </button>
-                </details>
               )}
             </div>
           )}
@@ -1040,57 +1339,77 @@ export const IsAutoAiBotView: React.FC<IsAutoAiBotViewProps> = ({
                 </div>
               </div>
 
-              {/* Top Videos List (Clickable -> Send to Bot) */}
-              <div className="bot-analytics-section" style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
+              {/* Top Videos List (Clickable -> Watch Real MP4 Live!) */}
+              <div
+                className="bot-analytics-section"
+                style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}
+              >
                 <div className="bot-section-title">
-                  Топ видеа на @{tiktokSnapshot?.overview.handle} (кликни за анализ)
+                  Видеа на @{tiktokSnapshot?.overview.handle} (кликни за реално гледане)
                 </div>
                 <div className="bot-video-list">
-                  {summary.topByViews.slice(0, 10).map((v) => (
-                    <div key={v.id} className="bot-video-card">
-                      <div className="bot-video-title" title={v.title}>
-                        {v.title || "Без заглавие"}
+                  {summary.topByViews.slice(0, 12).map((v) => {
+                    const isAlreadyWatched = watchedVideos.some((w) => w.videoId === v.id);
+                    const isWatchingNow = watchingVideoId === v.id;
+                    return (
+                      <div key={v.id} className="bot-video-card">
+                        <div className="bot-video-title" title={v.title}>
+                          {v.title || "Без заглавие"}
+                        </div>
+                        <div className="bot-video-stats">
+                          <span>👁️ {v.views.toLocaleString("bg-BG")}</span>
+                          <span>❤️ {v.likes}</span>
+                          <span>⏱️ {v.durationSec}s</span>
+                          {typeof v.avgWatchTimeSec === "number" && (
+                            <span className="bot-wt-badge">
+                              WT {v.avgWatchTimeSec}s ({v.avgWatchPct ?? "?"}%)
+                            </span>
+                          )}
+                          {isAlreadyWatched && (
+                            <span className="bot-wt-badge">🎬 Изгледано</span>
+                          )}
+                        </div>
+                        <div className="bot-video-actions">
+                          <button
+                            type="button"
+                            className={`btn btn-sm ${liveServerOnline ? "btn-primary" : "btn-secondary"}`}
+                            disabled={sending}
+                            onClick={() => void handleWatchVideoLive(v)}
+                            style={{ fontSize: 11.5, padding: "4px 9px" }}
+                            title={
+                              liveServerOnline
+                                ? "Изтегли клипа на живо и го изгледай (картина + звук + Watch Time)"
+                                : "Анализирай метриките и дай подобрен сценарий"
+                            }
+                          >
+                            <Eye size={12} />
+                            {isWatchingNow
+                              ? "Гледам клипа..."
+                              : liveServerOnline
+                                ? "Изгледай на живо"
+                                : "Анализирай & сценарий"}
+                          </button>
+                          <a
+                            href={v.url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="btn btn-ghost btn-sm"
+                            style={{ fontSize: 11.5, padding: "4px 8px" }}
+                            title="Отвори видеото в TikTok"
+                          >
+                            <ExternalLink size={12} />
+                          </a>
+                        </div>
                       </div>
-                      <div className="bot-video-stats">
-                        <span>👁️ {v.views.toLocaleString("bg-BG")}</span>
-                        <span>❤️ {v.likes}</span>
-                        <span>⏱️ {v.durationSec}s</span>
-                        {typeof v.avgWatchTimeSec === "number" && (
-                          <span className="bot-wt-badge">
-                            WT {v.avgWatchTimeSec}s ({v.avgWatchPct ?? "?"}%)
-                          </span>
-                        )}
-                      </div>
-                      <div className="bot-video-actions">
-                        <button
-                          type="button"
-                          className="btn btn-secondary btn-sm"
-                          disabled={sending}
-                          onClick={() => handleAnalyzeSingleVideo(v)}
-                          style={{ fontSize: 11.5, padding: "4px 8px" }}
-                        >
-                          <Sparkles size={12} /> Анализирай & дай сценарий
-                        </button>
-                        <a
-                          href={v.url}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="btn btn-ghost btn-sm"
-                          style={{ fontSize: 11.5, padding: "4px 8px" }}
-                          title="Отвори видеото в TikTok"
-                        >
-                          <ExternalLink size={12} />
-                        </a>
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
             </>
           ) : (
             <div style={{ padding: 20, textAlign: "center", color: "var(--text-secondary)", fontSize: 13 }}>
-              Няма заредени TikTok статистики. Натисни <strong>„Обнови“</strong> или{" "}
-              <strong>„Studio Watch Time“</strong>, за да качиш данните от TikTok Studio.
+              Няма заредени TikTok статистики. Натисни <strong>„Обнови на живо“</strong> или{" "}
+              <strong>„Studio Връзка“</strong>.
             </div>
           )}
         </aside>

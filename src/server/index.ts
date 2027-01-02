@@ -60,12 +60,17 @@ import {
   transcribePresenterSessionWithGemini,
 } from "./presenter-video-processor.js";
 import {
+  getTikTokStudioConnectionStatus,
   importTikTokStudioCsvToServer,
   readPersistedTikTokAnalytics,
+  readWatchedVideosCache,
+  saveTikTokStudioCookiesOnServer,
   syncTikTokAccountAnalytics,
+  watchTikTokVideoRealtime,
 } from "./tiktok-analytics.js";
 import {
   buildIsAutoBotSystemPrompt,
+  extractTikTokVideoUrl,
   sendIsAutoBotChat,
   type BotCastMode,
   type BotChatMessage,
@@ -1388,13 +1393,39 @@ app.delete("/api/ledger/:carId", async (req, res) => {
   }
 });
 
-// 10. IS AUTO AI Bot & TikTok / TikTok Studio Analytics Endpoints
+// 10. IS AUTO AI Bot & Real-Time TikTok Studio / Video Watcher Endpoints
 app.get("/api/tiktok/analytics", async (_req, res) => {
   try {
-    const snapshot = await readPersistedTikTokAnalytics();
-    res.json({ ok: true, snapshot });
+    const [snapshot, watchedVideos, studioStatus] = await Promise.all([
+      readPersistedTikTokAnalytics(),
+      readWatchedVideosCache(),
+      getTikTokStudioConnectionStatus(),
+    ]);
+    res.json({ ok: true, snapshot, watchedVideos, studioStatus });
   } catch (err: any) {
     res.status(500).json({ ok: false, error: err?.message || String(err) });
+  }
+});
+
+app.get("/api/tiktok/studio-status", async (_req, res) => {
+  try {
+    const [studioStatus, watchedVideos] = await Promise.all([
+      getTikTokStudioConnectionStatus(),
+      readWatchedVideosCache(),
+    ]);
+    res.json({ ok: true, studioStatus, watchedVideos });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err?.message || String(err) });
+  }
+});
+
+app.post("/api/tiktok/studio-cookies", async (req, res) => {
+  try {
+    const cookiesTxt = String(req.body?.cookiesTxt || "");
+    const status = await saveTikTokStudioCookiesOnServer(cookiesTxt);
+    res.json({ ok: true, studioStatus: { ...status, hasCookies: Boolean(cookiesTxt.trim()) } });
+  } catch (err: any) {
+    res.status(400).json({ ok: false, error: err?.message || String(err) });
   }
 });
 
@@ -1409,7 +1440,37 @@ app.post("/api/tiktok/sync", async (req, res) => {
       cookiesTxt,
       writePublicSeed: false,
     });
-    res.json({ ok: true, snapshot });
+    const studioStatus = await getTikTokStudioConnectionStatus();
+    res.json({ ok: true, snapshot, studioStatus });
+  } catch (err: any) {
+    res.status(400).json({ ok: false, error: err?.message || String(err) });
+  }
+});
+
+app.post("/api/tiktok/watch-video", async (req, res) => {
+  try {
+    const videoUrlOrId = String(req.body?.videoUrlOrId || req.body?.videoId || req.body?.url || "").trim();
+    if (!videoUrlOrId) {
+      res.status(400).json({ ok: false, error: "Подай линк или ID на TikTok видео за гледане." });
+      return;
+    }
+    const settings = await readSettings();
+    const apiKey =
+      (typeof req.body?.apiKey === "string" && req.body.apiKey.trim()) ||
+      settings.geminiApiKey ||
+      process.env.GEMINI_API_KEY ||
+      "";
+    const result = await watchTikTokVideoRealtime({
+      videoUrlOrId,
+      handle: typeof req.body?.handle === "string" ? req.body.handle : "isauto.varna",
+      apiKey,
+      modelChoice: req.body?.modelChoice || settings.geminiTextModel || "auto_pro",
+      userQuestion: typeof req.body?.userQuestion === "string" ? req.body.userQuestion : undefined,
+      salafiStrict: req.body?.salafiStrict !== false,
+      cookiesTxt: typeof req.body?.cookiesTxt === "string" ? req.body.cookiesTxt : undefined,
+    });
+    const watchedVideos = await readWatchedVideosCache();
+    res.json({ ok: true, ...result, watchedVideos });
   } catch (err: any) {
     res.status(400).json({ ok: false, error: err?.message || String(err) });
   }
@@ -1443,24 +1504,52 @@ app.post("/api/bot/chat", async (req, res) => {
     const attachment: BotVisualAttachment | null = req.body?.attachment || null;
     const carId = typeof req.body?.carId === "string" ? req.body.carId : "";
 
-    const [settings, inventory, persistedTikTok] = await Promise.all([
+    const [settings, inventory, persistedTikTok, cachedWatched] = await Promise.all([
       readSettings(),
       readInventory(),
       readPersistedTikTokAnalytics(),
+      readWatchedVideosCache(),
     ]);
     const apiKey =
       (typeof req.body?.apiKey === "string" && req.body.apiKey.trim()) ||
       settings.geminiApiKey ||
       process.env.GEMINI_API_KEY ||
       "";
+
+    // Auto-watch if user pasted a TikTok video link directly in chat!
+    const pastedTikTokUrl = extractTikTokVideoUrl(userText);
+    if (pastedTikTokUrl && !attachment) {
+      const watchedRes = await watchTikTokVideoRealtime({
+        videoUrlOrId: pastedTikTokUrl,
+        handle: persistedTikTok?.overview?.handle || "isauto.varna",
+        apiKey,
+        modelChoice: req.body?.modelChoice || settings.geminiTextModel || "auto_pro",
+        userQuestion: userText,
+        salafiStrict,
+      });
+      const updatedWatched = await readWatchedVideosCache();
+      res.json({
+        ok: true,
+        text: watchedRes.replyText,
+        modelUsed: watchedRes.modelUsed,
+        watched: watchedRes.watched,
+        watchedVideos: updatedWatched,
+      });
+      return;
+    }
+
     const selectedCar = carId ? inventory.find((c) => c.id === carId) || null : null;
     const tiktokSnapshot = req.body?.tiktokSnapshot || persistedTikTok || null;
+    const watchedVideos = Array.isArray(req.body?.watchedVideos) && req.body.watchedVideos.length > 0
+      ? req.body.watchedVideos
+      : cachedWatched;
 
     const systemPrompt = buildIsAutoBotSystemPrompt({
       castMode,
       selectedCar,
       inventory,
       tiktokSnapshot,
+      watchedVideos,
       salafiStrict,
     });
 
@@ -1472,7 +1561,7 @@ app.post("/api/bot/chat", async (req, res) => {
       userText,
       attachment,
     });
-    res.json({ ok: true, ...reply });
+    res.json({ ok: true, ...reply, watchedVideos });
   } catch (err: any) {
     res.status(400).json({ ok: false, error: err?.message || String(err) });
   }

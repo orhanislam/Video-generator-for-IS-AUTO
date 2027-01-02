@@ -8,6 +8,7 @@ ENV HF_HOME=/app/data/hf-cache
 ENV TRANSFORMERS_CACHE=/app/data/hf-cache
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl \
     ffmpeg \
     python3 \
     python3-pip \
@@ -15,7 +16,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     fonts-dejavu-core \
     ca-certificates \
     tzdata \
-  && pip3 install --break-system-packages --no-cache-dir edge-tts \
+  && pip3 install --break-system-packages --no-cache-dir edge-tts yt-dlp \
   && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

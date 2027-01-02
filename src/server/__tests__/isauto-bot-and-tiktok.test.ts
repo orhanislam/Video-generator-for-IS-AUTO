@@ -5,9 +5,11 @@ import {
   buildIsAutoBotSystemPrompt,
   classifyIsAutoVideoFormat,
   computeTikTokAnalyticsSummary,
+  extractTikTokVideoUrl,
   parseDurationToSec,
   parseTikTokStudioCsv,
   type TikTokAnalyticsSnapshot,
+  type WatchedVideoMemory,
 } from "../../shared/isauto-bot-engine.js";
 import type { CarListing } from "../../shared/types.js";
 
@@ -179,6 +181,44 @@ async function run() {
   });
   assert.match(soloPrompt, /САМО ОРХАН \(СОЛО\)/);
   console.log("  ✔ 5. System prompt verified (Salafi Halal rules + Solo/Bojil Duo + Car + Studio Watch Time)");
+
+  // 6. Real-time TikTok link detection & watched video memory injection
+  assert.equal(
+    extractTikTokVideoUrl("Виж това https://www.tiktok.com/@isauto.varna/video/7725950014966484257! Какво да оправим?"),
+    "https://www.tiktok.com/@isauto.varna/video/7725950014966484257",
+  );
+  assert.equal(
+    extractTikTokVideoUrl("Прати го на https://vm.tiktok.com/ZGe12345/."),
+    "https://vm.tiktok.com/ZGe12345/",
+  );
+  assert.equal(extractTikTokVideoUrl("Напиши ми сценарий с Божил"), null);
+
+  const watchedMem: WatchedVideoMemory[] = [
+    {
+      videoId: "7725950014966484257",
+      url: "https://www.tiktok.com/@isauto.varna/video/7725950014966484257",
+      title: "Семеен V8-мак - BMW M8 Gran Coupe",
+      handle: "isauto.varna",
+      watchedAt: "2027-01-02T12:00:00Z",
+      durationSec: 63,
+      views: 3259,
+      likes: 67,
+      comments: 0,
+      avgWatchTimeSec: 15.2,
+      avgWatchPct: 24.1,
+      aiNotes: "0:00–0:03 студен старт на V8 ауспуха, водещият говори спокойно пред шоурума, 0% музика.",
+    },
+  ];
+  const memPrompt = buildIsAutoBotSystemPrompt({
+    castMode: "duo_bojil",
+    inventory: [sampleCar],
+    tiktokSnapshot: merged.snapshot,
+    watchedVideos: watchedMem,
+    salafiStrict: true,
+  });
+  assert.match(memPrompt, /НАСКОРО ИЗГЛЕДАНИ ОТ ТЕБ КЛИПОВЕ НА ЖИВО/);
+  assert.match(memPrompt, /студен старт на V8 ауспуха/);
+  console.log("  ✔ 6. Real-time TikTok link extraction & watched-video memory verified");
 
   console.log("\n✅ ALL IS AUTO AI BOT & TIKTOK ANALYTICS TESTS PASSED!");
 }
