@@ -217,6 +217,14 @@ async function main() {
     if (isOnlyUi && seedDir && (await pathExists(path.join(seedDir, "static-data")))) {
       await fs.rm(staticDataDir, { recursive: true, force: true }).catch(() => {});
       await fs.cp(path.join(seedDir, "static-data"), staticDataDir, { recursive: true });
+      // Ensure freshest tiktok-analytics.json from data/ or public/static-data/ is included
+      const dataTt = path.resolve(repoCwd, "data", "tiktok-analytics.json");
+      const pubTt = path.resolve(repoCwd, "public", "static-data", "tiktok-analytics.json");
+      if (await pathExists(dataTt)) {
+        await fs.copyFile(dataTt, path.join(staticDataDir, "tiktok-analytics.json"));
+      } else if (await pathExists(pubTt) && !(await pathExists(path.join(staticDataDir, "tiktok-analytics.json")))) {
+        await fs.copyFile(pubTt, path.join(staticDataDir, "tiktok-analytics.json"));
+      }
       console.log("[gh-pages] Preserved existing static-data/ catalog (--only-ui).");
     } else if (!isOnlyUi) {
       await fs.rm(staticDataDir, { recursive: true, force: true }).catch(() => {});
@@ -483,6 +491,19 @@ async function main() {
           JSON.stringify(rawWatcherPersisted),
           "utf-8",
         );
+      }
+
+      // Preserve or copy TikTok analytics snapshot for IS AUTO AI Bot
+      const ttCandidates = [
+        path.join(dataDir, "tiktok-analytics.json"),
+        path.resolve(repoCwd, "public", "static-data", "tiktok-analytics.json"),
+        seedDir ? path.join(seedDir, "static-data", "tiktok-analytics.json") : "",
+      ].filter(Boolean);
+      for (const cand of ttCandidates) {
+        if (await pathExists(cand)) {
+          await fs.copyFile(cand, path.join(staticDataDir, "tiktok-analytics.json"));
+          break;
+        }
       }
 
       console.log(

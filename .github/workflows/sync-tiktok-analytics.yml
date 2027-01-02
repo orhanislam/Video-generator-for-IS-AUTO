@@ -1,0 +1,64 @@
+name: IS AUTO Varna — Sync @isauto.varna TikTok Analytics for AI Bot
+
+on:
+  workflow_dispatch:
+    inputs:
+      handle:
+        description: "TikTok профил (по подразбиране isauto.varna)"
+        required: false
+        type: string
+        default: "isauto.varna"
+  schedule:
+    # Refreshes @isauto.varna views/likes/comments (and Watch Time if ISAUTO_TIKTOK_COOKIES_TXT secret is configured)
+    - cron: "15 */6 * * *"
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: is-auto-github-pages-sync
+  cancel-in-progress: false
+
+jobs:
+  sync-tiktok-analytics:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TZ: Europe/Sofia
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      ISAUTO_TIKTOK_COOKIES_TXT: ${{ secrets.ISAUTO_TIKTOK_COOKIES_TXT }}
+    steps:
+      - name: Checkout main repository
+        uses: actions/checkout@v4
+
+      - name: Checkout current gh-pages snapshot (shallow depth=1)
+        continue-on-error: true
+        run: |
+          git clone --branch gh-pages --single-branch --depth 1 \
+            "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+            .gh-pages-seed
+          rm -rf .gh-pages-seed/.git
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install yt-dlp & dependencies
+        run: |
+          pip3 install --quiet --break-system-packages yt-dlp
+          npm ci --no-audit --no-fund
+
+      - name: Sync TikTok & TikTok Studio analytics for @isauto.varna
+        run: |
+          HANDLE="${{ inputs.handle || 'isauto.varna' }}"
+          npx tsx scripts/sync-tiktok-analytics.ts --handle="$HANDLE" --max=60
+
+      - name: Republish GitHub Pages preserving catalog + fresh TikTok analytics
+        run: |
+          if [ -d ".gh-pages-seed/static-data" ]; then
+            node scripts/deploy-github-pages.mjs --only-ui --seed-dir=.gh-pages-seed
+          fi

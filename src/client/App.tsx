@@ -13,6 +13,7 @@ import {
   Play,
   Radar,
   RotateCcw,
+  Sparkles,
   Tag,
   Trash2,
   Upload,
@@ -51,6 +52,9 @@ const ClipDirectorView = lazy(() =>
 const InventoryView = lazy(() =>
   import("./components/InventoryView").then((m) => ({ default: m.InventoryView })),
 );
+const IsAutoAiBotView = lazy(() =>
+  import("./components/IsAutoAiBotView").then((m) => ({ default: m.IsAutoAiBotView })),
+);
 const PhotoStudioView = lazy(() =>
   import("./components/PhotoStudioView").then((m) => ({ default: m.PhotoStudioView })),
 );
@@ -84,6 +88,7 @@ type StudioTab =
   | "photo_studio"
   | "studio"
   | "presenter"
+  | "ai_bot"
   | "autopilot"
   | "archive";
 
@@ -141,6 +146,9 @@ export const App: React.FC = () => {
       }
       if (q === "presenter" || q === "subtitles" || h === "presenter" || h === "subtitles") {
         return "presenter";
+      }
+      if (q === "bot" || q === "ai_bot" || h === "bot" || h === "ai-bot") {
+        return "ai_bot";
       }
     }
     return "inventory";
@@ -989,6 +997,17 @@ export const App: React.FC = () => {
           </button>
 
           <button
+            id="nav-ai-bot"
+            type="button"
+            className={`nav-tab ${activeTab === "ai_bot" ? "active" : ""}`}
+            onClick={() => setActiveTab("ai_bot")}
+            title="AI Бот за сценарии (сам и с Божил) + анализ на TikTok видеа и Watch Time (100% Селефи Халал)"
+          >
+            <Sparkles size={16} />
+            AI Бот & TikTok
+          </button>
+
+          <button
             id="nav-autopilot"
             type="button"
             className={`nav-tab ${activeTab === "autopilot" ? "active" : ""}`}
@@ -1635,6 +1654,16 @@ export const App: React.FC = () => {
                     onDeleteJob={handleDeleteJob}
                   />
                 ) : null
+              ) : activeTab === "ai_bot" ? (
+                <IsAutoAiBotView
+                  inventory={inventory}
+                  selectedCar={selectedCar}
+                  settings={settings}
+                  runtimeMode={runtimeMode}
+                  onSelectCar={(c) => setSelectedCarId(c ? c.id : null)}
+                  onSaveSettings={handleSaveSettings}
+                  onNotify={showTemporaryNotice}
+                />
               ) : activeTab === "autopilot" ? (
                 <AutopilotView
                   autopilot={autopilot}

@@ -60,6 +60,18 @@ import {
   transcribePresenterSessionWithGemini,
 } from "./presenter-video-processor.js";
 import {
+  importTikTokStudioCsvToServer,
+  readPersistedTikTokAnalytics,
+  syncTikTokAccountAnalytics,
+} from "./tiktok-analytics.js";
+import {
+  buildIsAutoBotSystemPrompt,
+  sendIsAutoBotChat,
+  type BotCastMode,
+  type BotChatMessage,
+  type BotVisualAttachment,
+} from "../shared/isauto-bot-engine.js";
+import {
   deleteJob,
   ensureDataDirs,
   isMaskedSecret,
@@ -1373,6 +1385,96 @@ app.delete("/api/ledger/:carId", async (req, res) => {
     });
   } catch (err: any) {
     res.status(500).json({ ok: false, error: err?.message || String(err) });
+  }
+});
+
+// 10. IS AUTO AI Bot & TikTok / TikTok Studio Analytics Endpoints
+app.get("/api/tiktok/analytics", async (_req, res) => {
+  try {
+    const snapshot = await readPersistedTikTokAnalytics();
+    res.json({ ok: true, snapshot });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err?.message || String(err) });
+  }
+});
+
+app.post("/api/tiktok/sync", async (req, res) => {
+  try {
+    const handle = typeof req.body?.handle === "string" ? req.body.handle : "isauto.varna";
+    const maxVideos = Number(req.body?.maxVideos || 60);
+    const cookiesTxt = typeof req.body?.cookiesTxt === "string" ? req.body.cookiesTxt : undefined;
+    const snapshot = await syncTikTokAccountAnalytics({
+      handle,
+      maxVideos,
+      cookiesTxt,
+      writePublicSeed: false,
+    });
+    res.json({ ok: true, snapshot });
+  } catch (err: any) {
+    res.status(400).json({ ok: false, error: err?.message || String(err) });
+  }
+});
+
+app.post("/api/tiktok/import-csv", async (req, res) => {
+  try {
+    const csvText = String(req.body?.csvText || "");
+    const handle = typeof req.body?.handle === "string" ? req.body.handle : undefined;
+    if (!csvText.trim()) {
+      res.status(400).json({ ok: false, error: "Липсва CSV/TSV съдържание от TikTok Studio." });
+      return;
+    }
+    const result = await importTikTokStudioCsvToServer(csvText, handle);
+    res.json({ ok: true, ...result });
+  } catch (err: any) {
+    res.status(400).json({ ok: false, error: err?.message || String(err) });
+  }
+});
+
+app.post("/api/bot/chat", async (req, res) => {
+  try {
+    const userText = String(req.body?.userText || "").trim();
+    if (!userText) {
+      res.status(400).json({ ok: false, error: "Въведи съобщение към бота." });
+      return;
+    }
+    const castMode: BotCastMode = req.body?.castMode || "auto";
+    const salafiStrict = req.body?.salafiStrict !== false;
+    const history: BotChatMessage[] = Array.isArray(req.body?.history) ? req.body.history : [];
+    const attachment: BotVisualAttachment | null = req.body?.attachment || null;
+    const carId = typeof req.body?.carId === "string" ? req.body.carId : "";
+
+    const [settings, inventory, persistedTikTok] = await Promise.all([
+      readSettings(),
+      readInventory(),
+      readPersistedTikTokAnalytics(),
+    ]);
+    const apiKey =
+      (typeof req.body?.apiKey === "string" && req.body.apiKey.trim()) ||
+      settings.geminiApiKey ||
+      process.env.GEMINI_API_KEY ||
+      "";
+    const selectedCar = carId ? inventory.find((c) => c.id === carId) || null : null;
+    const tiktokSnapshot = req.body?.tiktokSnapshot || persistedTikTok || null;
+
+    const systemPrompt = buildIsAutoBotSystemPrompt({
+      castMode,
+      selectedCar,
+      inventory,
+      tiktokSnapshot,
+      salafiStrict,
+    });
+
+    const reply = await sendIsAutoBotChat({
+      apiKey,
+      modelChoice: req.body?.modelChoice || settings.geminiTextModel || "auto_pro",
+      systemPrompt,
+      history,
+      userText,
+      attachment,
+    });
+    res.json({ ok: true, ...reply });
+  } catch (err: any) {
+    res.status(400).json({ ok: false, error: err?.message || String(err) });
   }
 });
 
